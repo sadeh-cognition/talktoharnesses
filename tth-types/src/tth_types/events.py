@@ -273,6 +273,8 @@ class AssistantMessageCompletedPayload(BaseModel):
     turn_id: UUID
     message_id: UUID
     text: str
+    # The model the provider says wrote the message, when it reports one.
+    model: str | None = None
 
 
 class ReasoningStartedPayload(BaseModel):

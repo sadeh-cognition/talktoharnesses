@@ -1,9 +1,10 @@
 """MCP servers named in a harness configuration: support gate and provider shapes.
 
 Every split maps the same ``HarnessMcpServer`` records onto its provider's
-wire format. Keeping the mappings here means the four supporting kinds
-(Claude Code, Cursor, Grok, Codex) cannot drift apart in how they encode a
-server, and a new server field only has to be threaded through once.
+wire format. Keeping the shared mappings here means Claude Code, Cursor, Grok
+and Codex cannot drift apart in how they encode a server, and a new server
+field only has to be threaded through once. OpenCode and Muse Code map servers
+in their own splits; Prime Agent supports none.
 """
 
 from __future__ import annotations
