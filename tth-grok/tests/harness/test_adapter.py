@@ -284,6 +284,45 @@ async def test_submit_allowed_after_prompt_resolves() -> None:
     await adapter.close(session)
 
 
+@pytest.mark.parametrize("resume", [False, True])
+async def test_turn_model_override_switches_and_restores_the_session_model(
+    resume: bool,
+) -> None:
+    proc = _FakeAcpProcess(agent_version="1.0.5")
+    adapter, session = await _started_adapter(proc, resume=resume)
+
+    async def turn(model: str | None) -> None:
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi", model=model))
+        await asyncio.sleep(0.05)
+
+    try:
+        for model in ("grok-other", "grok-other", None, None):
+            await turn(model)
+        switches = [
+            request["params"]["modelId"]
+            for request in proc.requests
+            if request["method"] == "session/set_model"
+        ]
+        assert switches == ["grok-other", "grok-default"]
+        assert proc.grok_model == "grok-default"
+    finally:
+        await adapter.close(session)
+
+
+async def test_rejected_turn_model_fails_the_submit() -> None:
+    proc = _FakeAcpProcess(agent_version="1.0.5")
+    adapter, session = await _started_adapter(proc)
+    try:
+        with pytest.raises(DomainError, match="grok rejected model") as exc:
+            await adapter.submit(
+                session, TurnRequest(turn_id=uuid4(), prompt="hi", model="grok-unknown")
+            )
+        assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+        assert not [r for r in proc.requests if r["method"] == "session/prompt"]
+    finally:
+        await adapter.close(session)
+
+
 async def test_start_passes_configured_mcp_servers_over_acp() -> None:
     proc = _FakeAcpProcess(agent_version="1.0.5")
     release = match_release("grok 1.0.5 (5115b46bc9) [stable]", platform="linux")

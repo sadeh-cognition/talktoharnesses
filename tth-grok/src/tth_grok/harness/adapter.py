@@ -80,6 +80,10 @@ class GrokAdapter:
         self._pending_interactions: dict[UUID, PendingAcpInteraction] = {}
         self._closed = False
         self._active_turn_id: UUID | None = None
+        # The session's own model and the one it is set to now; a per-turn
+        # override switches it and the next turn without one switches back.
+        self._baseline_model: str | None = None
+        self._active_model: str | None = None
 
     def bind_process(self, process: ProcessHandle) -> None:
         self._process = process
@@ -124,6 +128,7 @@ class GrokAdapter:
             auth_methods=self._auth_methods,
         )
         session_id = _require_session_id(result)
+        self._track_session_model(result, request.configuration.model)
         self._normalizer.set_session(session_id, resync=False)
         session = HarnessSession(
             conversation_id=request.conversation_id,
@@ -157,6 +162,7 @@ class GrokAdapter:
         session_id = _session_id_or_none(result) or request.native_session_id
         if not session_id:
             raise DomainError(ErrorCode.PROTOCOL_ERROR, "session result missing sessionId")
+        self._track_session_model(result, request.configuration.model)
         self._normalizer.set_session(session_id, resync=False)
         session = HarnessSession(
             conversation_id=request.conversation_id,
@@ -189,6 +195,7 @@ class GrokAdapter:
                     "requested_turn_id": str(request.turn_id),
                 },
             )
+        await self._apply_turn_model(session.native_session_id, request.model)
         self._normalizer.begin_turn(request.turn_id)
         self._active_turn_id = request.turn_id
         future, _delivered = await self._connection.request(
@@ -203,6 +210,37 @@ class GrokAdapter:
             self._watch_prompt(future),
             name=f"grok-prompt-{request.turn_id}",
         )
+
+    def _track_session_model(self, result: object, configured: str | None) -> None:
+        # What the session reports is what it runs, after resolving the
+        # configured --model; restoring names that id.
+        self._baseline_model = _current_model_id(result) or configured
+        self._active_model = self._baseline_model
+
+    async def _apply_turn_model(self, session_id: str, requested: str | None) -> None:
+        target = requested if requested is not None else self._baseline_model
+        if target is None or target == self._active_model:
+            return
+        if self._baseline_model is None:
+            raise DomainError(
+                ErrorCode.PROVIDER_INCOMPATIBLE,
+                "grok did not report the session's model, so a turn model override "
+                "could not be undone",
+            )
+        assert self._connection is not None
+        future, _delivered = await self._connection.request(
+            "session/set_model",
+            {"sessionId": session_id, "modelId": target},
+        )
+        try:
+            await future
+        except JsonRpcRemoteError as exc:
+            raise DomainError(
+                ErrorCode.PROVIDER_INCOMPATIBLE,
+                f"grok rejected model {target}: {exc.message}",
+                details={"model": target, "remote_code": exc.code},
+            ) from exc
+        self._active_model = target
 
     async def steer(self, session: HarnessSession, request: SteerRequest) -> bool:
         self._require_session(session)
@@ -493,6 +531,13 @@ class GrokAdapter:
             raise DomainError(ErrorCode.INVALID_STATE, "adapter has no active session")
         if self._closed:
             raise DomainError(ErrorCode.INVALID_STATE, "adapter is closed")
+
+
+def _current_model_id(result: object) -> str | None:
+    """``models.currentModelId`` from a session/new or session/load result."""
+    models = _map_dict(_map_dict(result).get("models"))
+    current = models.get("currentModelId")
+    return current if isinstance(current, str) and current else None
 
 
 def _session_id_or_none(result: Any) -> str | None:

@@ -79,6 +79,9 @@ class _FakeAcpProcess:
         self.requests: list[dict[str, Any]] = []
         self._cursor_mode = "agent"
         self._cursor_model = "default"
+        # Grok reports its session model and switches it with session/set_model.
+        self.grok_models: tuple[str, ...] = ("grok-default", "grok-other")
+        self.grok_model = "grok-default"
         self._cursor_params: dict[str, str] = {}
 
     @property
@@ -211,6 +214,8 @@ class _FakeAcpProcess:
             payload: dict[str, Any] = {"sessionId": self._session_id}
             if self._is_cursor:
                 payload["configOptions"] = self._cursor_config_options()
+            else:
+                payload["models"] = self._grok_model_state()
             await self._reply(req_id, payload)
         elif method == "session/load":
             sid_obj = _option_get(msg.get("params") or {}, "sessionId")
@@ -218,7 +223,16 @@ class _FakeAcpProcess:
             payload = {"sessionId": sid}
             if self._is_cursor:
                 payload["configOptions"] = self._cursor_config_options()
+            else:
+                payload["models"] = self._grok_model_state()
             await self._reply(req_id, payload)
+        elif method == "session/set_model" and not self._is_cursor:
+            model_id = _option_get(msg.get("params") or {}, "modelId")
+            if model_id not in self.grok_models:
+                await self._reply_error(req_id, -32602, "Invalid params")
+                return
+            self.grok_model = str(model_id)
+            await self._reply(req_id, {"_meta": {"model": {"Ok": model_id}}})
         elif method == "session/set_config_option" and self._is_cursor:
             await self._respond_set_config_option(req_id, msg.get("params") or {})
         elif method == "session/prompt":
@@ -228,6 +242,12 @@ class _FakeAcpProcess:
             return
         elif req_id is not None:
             await self._reply(req_id, {})
+
+    def _grok_model_state(self) -> dict[str, Any]:
+        return {
+            "currentModelId": self.grok_model,
+            "availableModels": [{"modelId": model, "name": model} for model in self.grok_models],
+        }
 
     async def _respond_set_config_option(self, req_id: object, params: object) -> None:
         params_map: dict[str, Any] = (

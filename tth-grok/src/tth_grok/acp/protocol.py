@@ -61,7 +61,8 @@ def grok_acp_protocol() -> AcpProtocolConfig:
     )
 
     return AcpProtocolConfig(
-        outbound_methods=ALLOWED_OUTBOUND_METHODS,
+        # Grok switches a session's model for per-turn overrides.
+        outbound_methods=ALLOWED_OUTBOUND_METHODS | {"session/set_model"},
         inbound_request_methods=ALLOWED_INBOUND_METHODS | {"_x.ai/ask_user_question"},
         control_notifications=GROK_CONTROL_NOTIFICATIONS,
         session_update_validator=is_allowlisted_session_update,
