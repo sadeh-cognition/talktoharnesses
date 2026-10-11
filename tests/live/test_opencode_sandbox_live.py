@@ -15,7 +15,6 @@ from pathlib import Path
 import pytest
 from tests.live.helpers import (
     LiveHttp,
-    assert_rtk_rewrite,
     isolated_sandbox_environment,
     run_live_gate,
 )
@@ -58,6 +57,7 @@ async def test_live_opencode_through_tth_docker_sandbox(live_http: LiveHttp) -> 
             working_directory=str(live_http.workspace),
             model=os.environ.get("TALKTOHARNESSES_OPENCODE_MODEL", "opencode/big-pickle"),
         ),
+        question_tool="question",
+        rtk="hook",
         min_resume_interactions=0,
-        after_create=assert_rtk_rewrite,
     )

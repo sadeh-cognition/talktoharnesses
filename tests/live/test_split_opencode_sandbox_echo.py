@@ -20,9 +20,9 @@ from tests.live.helpers import (
     TERMINAL_TYPES,
     LiveHttp,
     isolated_sandbox_environment,
+    probe_until_ready,
     scoped_configuration,
 )
-from tests.live.test_split_claude_sandbox_echo import probe_until_ready
 
 from talktoharnesses.django.asgi import get_service
 from talktoharnesses.domain.enums import HarnessKind

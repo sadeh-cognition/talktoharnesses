@@ -58,12 +58,13 @@ class RtkInitSpec:
     # Created before ``rtk init``: rtk 0.49 writes its files atomically via a
     # temp file in the target directory and does not create missing parents.
     home_directories: tuple[str, ...]
-    # Python statements run after a successful ``rtk init``.
-    post_init_python: str = ""
+    # For a kind without an RTK hook: the rules file (relative to the home)
+    # that RTK's Codex rules are inlined into after ``rtk init``.
+    rules_file: str | None = None
 
 
 # ``--codex`` rejects ``--auto-patch`` (nothing to patch: rules file only).
-_CODEX_RULES = RtkInitSpec(("--codex",), (".codex",), _adopt_codex_rules(".codex/AGENTS.md"))
+_CODEX_RULES = RtkInitSpec(("--codex",), (".codex",), rules_file=".codex/AGENTS.md")
 
 RTK_INIT_SPECS: dict[HarnessKind, RtkInitSpec] = {
     HarnessKind.CODEX: _CODEX_RULES,
@@ -74,9 +75,7 @@ RTK_INIT_SPECS: dict[HarnessKind, RtkInitSpec] = {
     ),
     # Grok appends ~/.grok/AGENTS.md to its system prompt; the Codex files
     # rtk init leaves under ~/.grok's sibling ~/.codex are unread there.
-    HarnessKind.GROK: RtkInitSpec(
-        ("--codex",), (".codex", ".grok"), _adopt_codex_rules(".grok/AGENTS.md")
-    ),
+    HarnessKind.GROK: RtkInitSpec(("--codex",), (".codex", ".grok"), rules_file=".grok/AGENTS.md"),
     # Muse reads ~/.codex/AGENTS.md as personal rules unless
     # ``context.foreign_personal_rules`` is off.
     HarnessKind.MUSE: _CODEX_RULES,
@@ -97,7 +96,7 @@ def rtk_init_command(kind: HarnessKind) -> list[str] | None:
                 for directory in spec.home_directories
             ),
             f"subprocess.run({['rtk', 'init', '--global', *spec.init_args]!r}, check=True)",
-            spec.post_init_python,
+            _adopt_codex_rules(spec.rules_file) if spec.rules_file else "",
         ]
     )
     return ["python", "-c", script]

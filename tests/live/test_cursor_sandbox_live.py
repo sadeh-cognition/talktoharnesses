@@ -11,19 +11,14 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator
 from pathlib import Path
-from uuid import UUID
 
 import pytest
 from tests.live.helpers import (
     LiveHttp,
-    LiveStream,
-    assert_rtk_rewrite,
     isolated_sandbox_environment,
     run_live_gate,
-    unique_prompt,
 )
 
-from talktoharnesses.client import AsyncTalkToHarnessesClient
 from talktoharnesses.domain.enums import HarnessKind
 from talktoharnesses.domain.models import HarnessConfiguration
 
@@ -52,36 +47,6 @@ def cursor_sandbox_environment(
         yield
 
 
-async def _assert_baseline(client: AsyncTalkToHarnessesClient, conversation_id: UUID) -> None:
-    snapshot = await client.get_conversation(conversation_id)
-    assert snapshot.detail.model == _MODEL
-    assert snapshot.detail.mode == _MODE
-
-
-async def _after_create(
-    stream: LiveStream,
-    client: AsyncTalkToHarnessesClient,
-    conversation_id: UUID,
-) -> None:
-    await _assert_baseline(client, conversation_id)
-    override = await client.submit_turn(
-        conversation_id,
-        prompt=unique_prompt("override-turn"),
-        idempotency_key=f"cursor-override-{conversation_id}",
-        model="composer-2.5[fast=true]",
-    )
-    await stream.collect_turn(override.turn.id)
-    await _assert_baseline(client, conversation_id)
-    restore = await client.submit_turn(
-        conversation_id,
-        prompt=unique_prompt("restore-turn"),
-        idempotency_key=f"cursor-restore-{conversation_id}",
-    )
-    await stream.collect_turn(restore.turn.id)
-    await _assert_baseline(client, conversation_id)
-    await assert_rtk_rewrite(stream, client, conversation_id)
-
-
 async def test_live_cursor_through_tth_docker_sandbox(live_http: LiveHttp) -> None:
     await run_live_gate(
         live_http,
@@ -91,5 +56,7 @@ async def test_live_cursor_through_tth_docker_sandbox(live_http: LiveHttp) -> No
             model=_MODEL,
             mode=_MODE,
         ),
-        after_create=_after_create,
+        question_tool="AskQuestion",
+        rtk="hook",
+        override_model="composer-2.5[fast=true]",
     )

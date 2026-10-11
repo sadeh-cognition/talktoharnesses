@@ -48,4 +48,6 @@ async def test_live_codex_through_tth_docker_sandbox(live_http: LiveHttp) -> Non
             model="gpt-6-astra",
             mode="workspace_write",
         ),
+        question_tool="request_user_input",
+        rtk="rules",
     )

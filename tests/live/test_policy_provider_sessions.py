@@ -21,6 +21,7 @@ from tests.live.helpers import (
 from talktoharnesses.domain.enums import HarnessKind
 from talktoharnesses.domain.events import ConversationEvent
 from talktoharnesses.domain.models import HarnessConfiguration
+from talktoharnesses.remote.sandbox import DEFAULT_ENV_PASSTHROUGH
 from talktoharnesses.remote.sandbox_auth import AUTH_FILE_DEFAULTS
 
 pytestmark = pytest.mark.skipif(
@@ -37,6 +38,10 @@ def provider_scope(
 ) -> Iterator[HarnessKind]:
     kind = HarnessKind(request.param)
     spec = AUTH_FILE_DEFAULTS[kind]
+    # Without the API keys a kind could fall back to, the seeded login file is
+    # what the session proves.
+    for name in DEFAULT_ENV_PASSTHROUGH.get(kind, ()):
+        monkeypatch.delenv(name, raising=False)
     with isolated_sandbox_environment(
         monkeypatch,
         tmp_path_factory,

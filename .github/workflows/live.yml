@@ -4,7 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       providers:
-        description: Comma-separated providers to run (grok,cursor,codex,claude,opencode,prime_agent,muse) or all
+        description: >-
+          Comma-separated providers to run (grok,cursor,codex,claude,opencode,prime_agent,muse),
+          infra for the credential-free Docker gates, or all
         required: true
         default: all
 
@@ -12,10 +14,59 @@ env:
   UV_VERSION: "0.12.3"
   PYTHON_VERSION: "3.11"
 
-# Each job runs the kind's Docker sandbox gate: the runner needs Docker and
-# the provider's auth file in the runner user's HOME. The image is pre-built
-# so pytest timeouts are not spent on the build.
+# Each provider job runs the kind's Docker sandbox gate: the runner needs Docker
+# and the provider's auth file in the runner user's HOME. The image is pre-built
+# so pytest timeouts are not spent on the build. The infra job needs only
+# Docker: its gates run the splits' echo adapters, never a provider.
 jobs:
+  live-infra:
+    name: Live infrastructure
+    if: ${{ inputs.providers == 'all' || contains(inputs.providers, 'infra') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked --extra django --extra client
+      - name: Build sandbox and proxy images
+        run: |
+          ./deploy/build-splits.sh latest claude codex opencode
+          TAG=live docker buildx bake --load proxy
+      - name: Sandbox, gateway and image gates
+        env:
+          TALKTOHARNESSES_SANDBOX_DOCKER: "1"
+          TALKTOHARNESSES_SANDBOX_WORKSPACE: "1"
+        run: |
+          uv run pytest tests/live/test_sandbox_docker.py -q --tb=short
+          uv run pytest tests/live/test_custom_sandbox_image_live.py -q --tb=short
+          uv run pytest tests/live/test_sandbox_workspace_live.py -q --tb=short
+      - name: Split integration gates
+        env:
+          TALKTOHARNESSES_SPLIT_INTEGRATION: "1"
+        run: |
+          uv run pytest tests/live/test_split_claude_sandbox_echo.py -q --tb=short
+          uv run pytest tests/live/test_split_opencode_sandbox_echo.py -q --tb=short
+      - name: Proxy restart and container gates
+        env:
+          TALKTOHARNESSES_PROXY_RESTART: "1"
+          TALKTOHARNESSES_PROXY_CONTAINER: "1"
+          TALKTOHARNESSES_PROXY_IMAGE: tth-proxy:live
+        run: uv run pytest tests/live/external -q --tb=short --basetemp="$RUNNER_TEMP/live"
+      - name: Upload proxy logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-infra-logs
+          path: |
+            ${{ runner.temp }}/live/**/*.log
+            ${{ runner.temp }}/live/**/uvicorn.out
+          if-no-files-found: ignore
+
   live-grok:
     name: Live Grok
     if: ${{ inputs.providers == 'all' || contains(inputs.providers, 'grok') }}

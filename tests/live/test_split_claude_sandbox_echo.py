@@ -12,20 +12,20 @@ import asyncio
 import os
 from collections.abc import Iterator
 from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from tests.live.helpers import (
     TERMINAL_TYPES,
     LiveHttp,
     isolated_sandbox_environment,
+    probe_until_ready,
     scoped_configuration,
 )
 
-from talktoharnesses.client import APIError, AsyncTalkToHarnessesClient
 from talktoharnesses.domain.enums import HarnessKind
 from talktoharnesses.domain.events import ConversationEvent, event_turn_id
-from talktoharnesses.domain.models import HarnessConfiguration, HarnessProbeProjection
+from talktoharnesses.domain.models import HarnessConfiguration
 
 # Opt-in like every live gate: tests/live session fixtures repoint the default
 # database, so this must never run inside the default suite. Requires Docker.
@@ -33,25 +33,6 @@ pytestmark = pytest.mark.skipif(
     os.environ.get("TALKTOHARNESSES_SPLIT_INTEGRATION") != "1",
     reason="set TALKTOHARNESSES_SPLIT_INTEGRATION=1",
 )
-
-
-async def probe_until_ready(
-    client: AsyncTalkToHarnessesClient,
-    harness_id: UUID,
-    *,
-    deadline_seconds: float = 1500.0,
-) -> HarnessProbeProjection:
-    """Probe, retrying while the sandbox is being prepared (image build/boot)."""
-    deadline = asyncio.get_running_loop().time() + deadline_seconds
-    while True:
-        try:
-            return await client.probe_harness(harness_id, timeout=120.0)
-        except APIError as exc:
-            if exc.code != "sandbox_preparing":
-                raise
-            if asyncio.get_running_loop().time() > deadline:
-                raise AssertionError("sandbox was still preparing at the deadline") from exc
-            await asyncio.sleep(5.0)
 
 
 @pytest.fixture(autouse=True)

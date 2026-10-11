@@ -79,7 +79,9 @@ def test_derived_image_follows_its_base_and_superseded_images_are_removed(
             timeout=600,
         ) as first:
             created.append(first)
-            output = client.containers.run(
+            # Detached: a blocking run returns no output unless the daemon logs
+            # with json-file or journald (Docker's "local" driver is common).
+            container = client.containers.run(
                 first,
                 entrypoint=["sh", "-c"],
                 command=[
@@ -87,8 +89,13 @@ def test_derived_image_follows_its_base_and_superseded_images_are_removed(
                     " && cat tth-live-shift EOT tth-live-script"
                 ],
                 network_disabled=True,
-                remove=True,
-            ).decode()
+                detach=True,
+            )
+            try:
+                assert container.wait(timeout=120)["StatusCode"] == 0
+                output = container.logs(stdout=True, stderr=False).decode()
+            finally:
+                container.remove(force=True)
             # The trailer restored the split's user and working directory.
             assert output.split() == [
                 "agent",

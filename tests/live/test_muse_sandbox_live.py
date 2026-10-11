@@ -54,6 +54,8 @@ async def test_live_muse_through_tth_docker_sandbox(live_http: LiveHttp) -> None
             working_directory=str(live_http.workspace),
             model=os.environ.get("TALKTOHARNESSES_MUSE_MODEL"),
         ),
+        question_tool="request_user_input",
+        rtk="rules",
         min_create_interactions=0,
         min_resume_interactions=0,
         use_shell=False,

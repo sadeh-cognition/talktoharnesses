@@ -51,6 +51,8 @@ async def test_live_grok_through_tth_docker_sandbox(live_http: LiveHttp) -> None
             kind=HarnessKind.GROK,
             working_directory=str(live_http.workspace),
         ),
+        question_tool="AskUserQuestion",
+        rtk="rules",
     )
 
 
@@ -68,5 +70,8 @@ async def test_live_grok_yolo_edit_tool_through_tth_docker_sandbox(live_http: Li
             yolo=True,
             working_directory=str(live_http.workspace),
         ),
+        # The default-mode gate above covers questions and RTK.
+        question_tool=None,
+        rtk=None,
         prompt_fn=unique_edit_prompt,
     )

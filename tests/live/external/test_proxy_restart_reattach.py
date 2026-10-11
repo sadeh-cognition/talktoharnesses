@@ -1,0 +1,254 @@
+"""A turn in flight survives a proxy crash by reattaching to its split session.
+
+Enable with ``TALKTOHARNESSES_PROXY_RESTART=1`` (Docker required, no provider
+login: the split runs its echo adapter). The proxy runs as a child process and
+is SIGKILLed while two delayed echo turns are in flight, each in its own
+sandbox scope. During the outage the victim's split container is restarted,
+so its session is gone; the survivor's split keeps its detached session.
+After the restart the survivor's turn must finish where the committed events
+left off, and the victim's must settle as lost.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
+from uuid import UUID, uuid4
+
+import pytest
+from tests.live.external_proxy import SubprocessProxy
+from tests.live.helpers import (
+    TERMINAL_TYPES,
+    assistant_text,
+    close_stream,
+    probe_until_ready,
+    scoped_configuration,
+)
+
+from talktoharnesses.client import AsyncTalkToHarnessesClient, ConversationStreamItem
+from talktoharnesses.domain.enums import HarnessKind
+from talktoharnesses.domain.events import (
+    AssistantMessageCompletedPayload,
+    AssistantMessageDeltaPayload,
+    ConversationEvent,
+    SessionResumedPayload,
+    SessionStartedPayload,
+    TurnOutcomeUnknownPayload,
+    event_turn_id,
+)
+from talktoharnesses.domain.models import HarnessConfiguration
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("TALKTOHARNESSES_PROXY_RESTART") != "1",
+    reason="set TALKTOHARNESSES_PROXY_RESTART=1 (needs Docker; uses the echo split)",
+)
+
+# Long enough that both turns are still in flight when the proxy dies.
+_DELAY_SECONDS = 10
+_PROMPT = f"[echo-delay={_DELAY_SECONDS}] restart probe"
+
+
+@dataclass
+class _InFlight:
+    conversation_id: UUID
+    scope: str
+    native_session_id: str
+    turn_id: UUID
+    command_id: UUID
+    # The last event sequence seen before the crash.
+    sequence: int = 0
+
+
+async def _until(
+    items: AsyncIterator[ConversationStreamItem],
+    predicate: Callable[[ConversationEvent], bool],
+    *,
+    timeout: float = 60.0,
+) -> list[ConversationEvent]:
+    collected: list[ConversationEvent] = []
+
+    async def run() -> None:
+        async for item in items:
+            if not isinstance(item, ConversationEvent):
+                continue
+            collected.append(item)
+            if predicate(item):
+                return
+        raise AssertionError(f"stream ended early: {[e.type for e in collected]}")
+
+    await asyncio.wait_for(run(), timeout=timeout)
+    return collected
+
+
+async def _open_conversation(
+    proxy: SubprocessProxy, client: AsyncTalkToHarnessesClient
+) -> _InFlight:
+    """A conversation in a new scope, with one completed turn and a delayed one in flight."""
+    before = set(proxy.scopes())
+    configuration = await scoped_configuration(
+        client,
+        HarnessConfiguration(
+            kind=HarnessKind.CLAUDE, working_directory=str(proxy.layout.workspace)
+        ),
+    )
+    harness = await client.create_harness(
+        name=f"restart-{uuid4().hex[:6]}", configuration=configuration
+    )
+    await probe_until_ready(client, harness.id)
+    (scope,) = set(proxy.scopes()) - before
+    snapshot = await client.create_conversation(harness.id, title="restart-gate")
+    conversation_id = snapshot.detail.conversation.id
+    items = client.stream_conversation_events(conversation_id)
+    try:
+        warmup = await client.submit_turn(
+            conversation_id, prompt="warm up", idempotency_key=f"warm-{uuid4().hex}"
+        )
+        warm = await _until(
+            items,
+            lambda e: e.type in TERMINAL_TYPES and event_turn_id(e) == warmup.turn.id,
+        )
+        native = next(
+            e.payload.native_session_id
+            for e in warm
+            if isinstance(e.payload, SessionStartedPayload)
+        )
+        assert native is not None
+        submitted = await client.submit_turn(
+            conversation_id, prompt=_PROMPT, idempotency_key=f"probe-{uuid4().hex}"
+        )
+        window = await _until(
+            items,
+            lambda e: (
+                isinstance(e.payload, AssistantMessageDeltaPayload)
+                and event_turn_id(e) == submitted.turn.id
+            ),
+        )
+    finally:
+        await close_stream(items)
+    return _InFlight(
+        conversation_id=conversation_id,
+        scope=scope,
+        native_session_id=native,
+        turn_id=submitted.turn.id,
+        command_id=submitted.command.id,
+        sequence=window[-1].sequence,
+    )
+
+
+def _restart_container(name: str) -> None:
+    import docker
+
+    client = docker.from_env()
+    try:
+        client.containers.get(name).restart(timeout=5)
+    finally:
+        client.close()
+
+
+async def test_crashed_proxy_reattaches_live_split_sessions(
+    subprocess_proxy: SubprocessProxy,
+) -> None:
+    proxy = subprocess_proxy
+    async with proxy.client() as client:
+        survivor = await _open_conversation(proxy, client)
+        victim = await _open_conversation(proxy, client)
+
+    async def committed() -> None:
+        while not all(
+            proxy.mid_turn_committed(f.conversation_id, f.command_id) for f in (survivor, victim)
+        ):
+            await asyncio.sleep(0.1)
+
+    await asyncio.wait_for(committed(), timeout=_DELAY_SECONDS / 2)
+    await proxy.kill()
+    # The victim's split loses its detached session with the container.
+    await asyncio.to_thread(_restart_container, victim.scope)
+    await proxy.restart()
+
+    async with proxy.client() as client:
+        items = client.stream_conversation_events(
+            survivor.conversation_id, after_sequence=survivor.sequence
+        )
+        try:
+            window = await _until(
+                items,
+                lambda e: e.type in TERMINAL_TYPES and event_turn_id(e) == survivor.turn_id,
+                timeout=120,
+            )
+        finally:
+            await close_stream(items)
+        assert window[0].sequence == survivor.sequence + 1
+        assert window[-1].type == "turn_completed", proxy.logs()[-4000:]
+        completed = [
+            e.payload.text
+            for e in window
+            if isinstance(e.payload, AssistantMessageCompletedPayload)
+        ]
+        assert completed == ["echo: restart probe"]
+        assert assistant_text(window).endswith("restart probe")
+        unexpected = [
+            e.type
+            for e in window
+            if e.type.startswith("session_") or e.type in {"turn_outcome_unknown", "turn_failed"}
+        ]
+        assert not unexpected, unexpected
+        assert ("reattach", "session_reattached", "success") in proxy.recovery_attempts(
+            survivor.conversation_id
+        )
+
+        items = client.stream_conversation_events(
+            victim.conversation_id, after_sequence=victim.sequence
+        )
+        try:
+            lost = await _until(
+                items,
+                lambda e: e.type in TERMINAL_TYPES and event_turn_id(e) == victim.turn_id,
+                timeout=120,
+            )
+            assert lost[-1].type == "turn_outcome_unknown", proxy.logs()[-4000:]
+            assert isinstance(lost[-1].payload, TurnOutcomeUnknownPayload)
+            assert lost[-1].payload.message == "turn_lost_on_restart"
+            assert any(
+                reason == "turn_lost_on_restart"
+                for _, reason, _ in proxy.recovery_attempts(victim.conversation_id)
+            )
+            assert f"reattach_failed conversation={victim.conversation_id}" in proxy.logs()
+
+            # The next turns: the survivor's runtime is live, the victim resumes natively.
+            follow_up = await client.submit_turn(
+                victim.conversation_id, prompt="after", idempotency_key=f"after-{uuid4().hex}"
+            )
+            resumed = await _until(
+                items,
+                lambda e: e.type in TERMINAL_TYPES and event_turn_id(e) == follow_up.turn.id,
+                timeout=120,
+            )
+        finally:
+            await close_stream(items)
+        assert resumed[-1].type == "turn_completed"
+        assert [
+            e.payload.native_session_id
+            for e in resumed
+            if isinstance(e.payload, SessionResumedPayload)
+        ] == [victim.native_session_id]
+
+        snapshot = await client.get_conversation(survivor.conversation_id)
+        items = client.stream_conversation_events(
+            survivor.conversation_id, after_sequence=snapshot.sequence
+        )
+        try:
+            follow_up = await client.submit_turn(
+                survivor.conversation_id, prompt="after", idempotency_key=f"after-{uuid4().hex}"
+            )
+            after = await _until(
+                items,
+                lambda e: e.type in TERMINAL_TYPES and event_turn_id(e) == follow_up.turn.id,
+                timeout=120,
+            )
+        finally:
+            await close_stream(items)
+        assert after[-1].type == "turn_completed"
+        # The reattached runtime runs it: no session is started or resumed.
+        assert not [e.type for e in after if e.type.startswith("session_")]

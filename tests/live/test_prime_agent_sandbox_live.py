@@ -54,6 +54,11 @@ async def test_live_prime_agent_through_tth_docker_sandbox(live_http: LiveHttp) 
             working_directory=str(live_http.workspace),
             model=os.environ.get("TALKTOHARNESSES_PRIME_AGENT_MODEL"),
         ),
+        # Prime Agent asks through TTH's injected tool; it has no approvals,
+        # no RTK, and no MCP support.
+        question_tool="request_user_input",
+        rtk=None,
+        mcp=False,
         min_create_interactions=0,
         min_resume_interactions=0,
         use_shell=False,
