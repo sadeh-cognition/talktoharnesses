@@ -592,6 +592,12 @@ class CursorAdapter:
             return
 
         stop_reason = "end_turn"
+        # Known upstream gap: Cursor Agent leaves PromptResponse.usage unset in
+        # ACP mode and never sends usage_update, so Cursor turns end without a
+        # usage_updated event (Cursor confirmed it as a bug:
+        # https://forum.cursor.com/t/160395). Last checked on 2026.09.23-86fc751.
+        # Do not fill the gap from headless stream-json or by estimating tokens;
+        # this mapping starts working as soon as Cursor sends the field.
         usage: object = None
         if isinstance(result, dict):
             result_map = _map_dict(cast(object, result))

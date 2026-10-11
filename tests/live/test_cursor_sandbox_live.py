@@ -47,6 +47,10 @@ def cursor_sandbox_environment(
         yield
 
 
+# Expected to fail at the shared create-turn usage assertion until Cursor Agent
+# reports token usage over ACP (https://forum.cursor.com/t/160395). The gate
+# stays strict on purpose so the upstream gap remains visible; see the Cursor
+# notes in SUPPORTED_HARNESSES.md.
 async def test_live_cursor_through_tth_docker_sandbox(live_http: LiveHttp) -> None:
     await run_live_gate(
         live_http,
