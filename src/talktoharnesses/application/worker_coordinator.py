@@ -184,6 +184,16 @@ class WorkerCoordinator:
             worker_id,
             lease_duration=self._policy.lease_duration,
         )
+        if not self._fences:
+            # Nothing here backs a lease yet: any held under this id belong to
+            # a dead process that had the same id, and recovery claims them.
+            expired = await self._persistence.expire_conversation_leases(worker_id)
+            if expired:
+                logger.warning(
+                    "expired %d conversation leases left by a previous worker_id=%s",
+                    expired,
+                    worker_id,
+                )
         self._worker_id = worker_id
         self._draining = False
         self._initial_recovery_complete = False

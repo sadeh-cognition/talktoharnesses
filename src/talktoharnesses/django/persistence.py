@@ -2608,6 +2608,19 @@ class DjangoPersistence:
             row.save(update_fields=("runtime_lease_expires_at",))
         return tuple(lost)
 
+    async def expire_conversation_leases(self, worker_id: str) -> int:
+        return await sync_to_async(self._expire_conversation_leases, thread_sensitive=True)(
+            worker_id
+        )
+
+    @transaction.atomic
+    def _expire_conversation_leases(self, worker_id: str) -> int:
+        now = _db_now()
+        return ConversationAggregate.objects.filter(
+            runtime_worker_id=worker_id,
+            runtime_lease_expires_at__gte=now,
+        ).update(runtime_lease_expires_at=now - timedelta(microseconds=1))
+
     async def release_conversation_lease(
         self,
         conversation_id: UUID,

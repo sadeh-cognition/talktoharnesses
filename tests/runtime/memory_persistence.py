@@ -1507,6 +1507,15 @@ class MemoryPersistence:
             self.ownership[conversation_id] = (worker_id, fence, lease_expires)
         return tuple(lost)
 
+    async def expire_conversation_leases(self, worker_id: str) -> int:
+        now = datetime.now(UTC)
+        expired = 0
+        for conversation_id, (owner, fence, expires_at) in list(self.ownership.items()):
+            if owner == worker_id and expires_at >= now:
+                self.ownership[conversation_id] = (owner, fence, now - timedelta(microseconds=1))
+                expired += 1
+        return expired
+
     async def release_conversation_lease(
         self,
         conversation_id: UUID,

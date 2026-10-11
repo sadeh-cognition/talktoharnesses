@@ -217,6 +217,35 @@ async def test_same_worker_reacquire_is_idempotent() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_restart_under_the_dead_workers_id_recovers_its_conversations() -> None:
+    """A restarted container's PID 1 reuses the worker id of the process that died.
+
+    The leases that process held are still live, but no runtime of the new
+    process backs them, so startup recovery must claim them instead of the
+    heartbeat renewing them forever.
+    """
+    persistence = MemoryPersistence()
+    cid, _, _ = _seed_live_state(persistence)
+    persistence.ownership[cid] = ("worker-a", 1, datetime.now(UTC) + timedelta(seconds=30))
+    persistence.worker_leases["sqlite-supervisor"] = {
+        "worker_id": "worker-a",
+        "expires_at": datetime.now(UTC) + timedelta(seconds=30),
+    }
+    coordinator, _, runtime = _coordinator(persistence)
+    runtime.reattach_for_recovery = AsyncMock()  # type: ignore[method-assign]
+
+    await coordinator.acquire_and_heartbeat("worker-a")
+    await coordinator.run_initial_recovery()
+
+    try:
+        assert cid in coordinator.owned_fences
+        assert coordinator.owned_fences[cid] > 1
+        assert [a.trigger for a in persistence.recovery_attempts.values()] == ["startup"]
+    finally:
+        await coordinator.finish_shutdown()
+
+
+@pytest.mark.asyncio
 async def test_initial_recovery_marks_ready_bits() -> None:
     coordinator, _, _ = _coordinator()
     await coordinator.acquire_and_heartbeat("worker-a")

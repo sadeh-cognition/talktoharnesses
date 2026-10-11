@@ -309,6 +309,15 @@ class Persistence(Protocol):
         """Renew conversation leases owned by ``worker_id``; return lost fences."""
         ...
 
+    async def expire_conversation_leases(self, worker_id: str) -> int:
+        """Expire every conversation lease ``worker_id`` holds; return how many.
+
+        A process that starts under the id of one that died (same host and
+        pid, as PID 1 of a restarted container is) backs none of those leases,
+        so recovery must claim them rather than the heartbeat renew them.
+        """
+        ...
+
     async def release_conversation_lease(
         self,
         conversation_id: UUID,

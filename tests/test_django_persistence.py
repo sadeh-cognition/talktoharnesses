@@ -820,6 +820,44 @@ async def test_claim_expired_conversations_and_lease_edges() -> None:
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
+async def test_expired_leases_of_a_reused_worker_id_are_claimed_again() -> None:
+    from talktoharnesses.django.models import ConversationAggregate
+    from talktoharnesses.domain.enums import ConversationStatus
+
+    now = datetime.now(UTC)
+    persistence = DjangoPersistence()
+    held = _bound_state("owner", now)
+    other = _bound_state("owner-2", now)
+    for state in (held, other):
+        await persistence.save_snapshot(
+            state.model_copy(
+                update={
+                    "conversation": state.conversation.model_copy(
+                        update={"status": ConversationStatus.RUNNING}
+                    )
+                }
+            )
+        )
+    for state, worker in ((held, "asgi-host-1"), (other, "asgi-other-1")):
+        await ConversationAggregate.objects.filter(conversation_id=state.conversation.id).aupdate(
+            runtime_worker_id=worker,
+            runtime_fence=4,
+            runtime_lease_expires_at=now + timedelta(seconds=30),
+        )
+    # A live lease under one's own id is never reclaimed by that id.
+    assert await persistence.claim_expired_conversations("asgi-host-1", 10, lease_duration=30) == ()
+
+    assert await persistence.expire_conversation_leases("asgi-host-1") == 1
+
+    claimed = await persistence.claim_expired_conversations("asgi-host-1", 10, lease_duration=30)
+    assert [(item.conversation_id, item.fence) for item in claimed] == [(held.conversation.id, 5)]
+    untouched = await ConversationAggregate.objects.aget(conversation_id=other.conversation.id)
+    assert untouched.runtime_lease_expires_at is not None
+    assert untouched.runtime_lease_expires_at > now
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.asyncio
 async def test_fenced_session_rotation_and_stale_owner() -> None:
     from talktoharnesses.django.models import ConversationAggregate
 
