@@ -51,6 +51,7 @@ ALLOWED_SESSION_UPDATE_KINDS: frozenset[str] = frozenset(
         "session_info_update",
         "available_commands_update",
         "current_mode_update",
+        "config_option_update",
     }
 )
 
@@ -149,6 +150,16 @@ class _CurrentModeUpdate(_Strict):
     currentModeId: str
 
 
+class _ConfigOptionUpdate(_Strict):
+    """Sent after the session's configuration changes, e.g. on session/set_model."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, populate_by_name=True)
+
+    sessionUpdate: Literal["config_option_update"]
+    configOptions: list[Any]
+    meta: Any | None = Field(default=None, alias="_meta")
+
+
 SessionUpdate = Annotated[
     _TextUpdate
     | _ToolCallUpdate
@@ -156,7 +167,8 @@ SessionUpdate = Annotated[
     | _UsageUpdate
     | _SessionInfoUpdate
     | _AvailableCommandsUpdate
-    | _CurrentModeUpdate,
+    | _CurrentModeUpdate
+    | _ConfigOptionUpdate,
     Field(discriminator="sessionUpdate"),
 ]
 

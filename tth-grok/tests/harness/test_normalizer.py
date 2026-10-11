@@ -298,6 +298,35 @@ def test_current_mode_update_is_allowlisted_and_informational() -> None:
     assert normalizer.on_session_update(params) == []
 
 
+def test_config_option_update_after_a_model_switch_is_informational() -> None:
+    # Captured from grok 1.0.50 right after session/set_model.
+    params = {
+        "sessionId": "s",
+        "update": {
+            "sessionUpdate": "config_option_update",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "grok-4.5",
+                    "options": [
+                        {"value": "grok-4.7", "name": "Grok 4.7"},
+                        {"value": "grok-4.5", "name": "Grok 4.5"},
+                    ],
+                }
+            ],
+        },
+    }
+    assert is_allowlisted_session_update(params)
+
+    normalizer = GrokNormalizer()
+    normalizer.set_session("s")
+    normalizer.begin_turn(uuid4())
+    assert normalizer.on_session_update(params) == []
+
+
 def test_tool_arguments_are_redacted_before_emission() -> None:
     n = GrokNormalizer()
     n.set_redaction_patterns(("SECRET",))

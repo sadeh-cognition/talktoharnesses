@@ -187,6 +187,7 @@ class AcpSessionNormalizer:
             "session_info_update",
             "available_commands_update",
             "current_mode_update",
+            "config_option_update",
             "user_message_chunk",
         }:
             return []
