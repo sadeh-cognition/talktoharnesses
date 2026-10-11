@@ -263,7 +263,8 @@ class CodexNormalizer:
             return []
         name = self._tool_names.get(note.item_id, note.item_type)
         outcome = ToolOutcome.SUCCESS
-        if note.status and note.status.lower() in {"failed", "error"}:
+        # A declined command or patch never ran: the approval was refused.
+        if note.status and note.status.lower() in {"failed", "error", "declined"}:
             outcome = ToolOutcome.FAILURE
         return [
             ToolCompletedPayload(

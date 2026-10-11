@@ -64,6 +64,8 @@ class FakeCodex:
         self.closed = False
         self.threads: list[FakeThread] = []
         self.start_kwargs: dict[str, object] = {}
+        # Mirrors BrokerAsyncCodex: the model each thread reported.
+        self.thread_models: dict[str, str] = {}
         self._id = str(uuid4())
         FakeCodex.instances.append(self)
 
@@ -80,12 +82,13 @@ class FakeCodex:
         self.start_kwargs = kwargs
         thread = FakeThread(id=f"thread-{self._id}")
         self.threads.append(thread)
+        self.thread_models[thread.id] = str(kwargs.get("model") or "gpt-default")
         return thread
 
     async def thread_resume(self, thread_id: str, **kwargs: object) -> FakeThread:
-        del kwargs
         thread = FakeThread(id=thread_id)
         self.threads.append(thread)
+        self.thread_models[thread.id] = str(kwargs.get("model") or "gpt-default")
         return thread
 
 

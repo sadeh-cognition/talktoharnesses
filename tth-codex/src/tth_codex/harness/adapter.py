@@ -157,6 +157,9 @@ def _build_broker_async_codex(
             self._init = None
             self._initialized = False
             self._init_lock = asyncio.Lock()
+            # The model each started or resumed thread reported; AsyncThread
+            # is slotted, so it cannot carry it.
+            self.thread_models: dict[str, str] = {}
 
         async def thread_start(self, **kwargs: Any) -> Any:
             await self._ensure_initialized()
@@ -167,6 +170,7 @@ def _build_broker_async_codex(
                 model=kwargs.get("model"),
             )
             started = await self._client.thread_start(params)
+            self.thread_models[started.thread.id] = started.model
             return AsyncThread(self, started.thread.id)
 
         async def thread_resume(self, thread_id: str, **kwargs: Any) -> Any:
@@ -178,7 +182,8 @@ def _build_broker_async_codex(
                 cwd=kwargs.get("cwd"),
                 model=kwargs.get("model"),
             )
-            await self._client.thread_resume(thread_id, params)
+            resumed = await self._client.thread_resume(thread_id, params)
+            self.thread_models[thread_id] = resumed.model
             return AsyncThread(self, thread_id)
 
     return BrokerAsyncCodex(
@@ -224,6 +229,10 @@ class CodexAdapter:
         self._pending_interactions: dict[UUID, asyncio.Future[InteractionAnswer]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
+        # Codex keeps a turn's model for later turns, so a per-turn override
+        # is undone by naming the thread's own model on the next turn.
+        self._thread_model: str | None = None
+        self._active_model: str | None = None
 
     def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None:
         self._normalizer.set_redaction_patterns(patterns)
@@ -274,6 +283,7 @@ class CodexAdapter:
             effort=request.configuration.effort,
         )
         self._session = session
+        self._track_thread_model(thread_id, request.configuration.model)
         return session
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
@@ -311,6 +321,7 @@ class CodexAdapter:
             effort=request.configuration.effort,
         )
         self._session = session
+        self._track_thread_model(thread_id, request.configuration.model)
         return session
 
     async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
@@ -319,18 +330,42 @@ class CodexAdapter:
             raise DomainError(ErrorCode.INVALID_STATE, "codex thread not started")
         if self._stream_task is not None and not self._stream_task.done():
             raise DomainError(ErrorCode.INVALID_STATE, "codex turn already active")
-        self._normalizer.begin_turn(request.turn_id)
         turn_options: dict[str, Any] = {}
+        model = self._turn_model(request.model)
+        if model is not None:
+            turn_options["model"] = model
+        self._normalizer.begin_turn(request.turn_id)
         if session.effort:
             from openai_codex.types import ReasoningEffort
 
             turn_options["effort"] = ReasoningEffort(session.effort)
         handle = await self._thread.turn(request.prompt, **turn_options)
+        if model is not None:
+            self._active_model = model
         self._turn_handle = handle
         self._stream_task = asyncio.create_task(
             self._consume_stream(handle),
             name=f"codex-stream-{request.turn_id}",
         )
+
+    def _track_thread_model(self, thread_id: str, configured: str | None) -> None:
+        reported = getattr(self._client, "thread_models", {}).get(thread_id)
+        # What the thread reports is what it runs; restoring names that id.
+        self._thread_model = reported if isinstance(reported, str) and reported else configured
+        self._active_model = self._thread_model
+
+    def _turn_model(self, requested: str | None) -> str | None:
+        """The model to name on ``turn/start``, or None to keep the current one."""
+        target = requested if requested is not None else self._thread_model
+        if target is None or target == self._active_model:
+            return None
+        if self._thread_model is None:
+            raise DomainError(
+                ErrorCode.PROVIDER_INCOMPATIBLE,
+                "codex did not report the thread's model, so a turn model override "
+                "could not be undone",
+            )
+        return target
 
     async def steer(self, session: HarnessSession, request: SteerRequest) -> bool:
         self._require_session(session)

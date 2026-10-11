@@ -379,6 +379,8 @@ class CodexUserInputParams(CodexServerRequest):
     item_id: str = Field(alias="itemId")
     questions: list[CodexUserInputQuestion]
     auto_resolution_ms: int | None = Field(default=None, alias="autoResolutionMs")
+    # Sent by 0.159; the request is answered the same way either way.
+    is_blocking: bool | None = Field(default=None, alias="isBlocking")
 
     def canonical_questions(self) -> tuple[CanonicalQuestion, ...]:
         return canonical_questions(

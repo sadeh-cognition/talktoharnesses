@@ -111,7 +111,7 @@ async def test_thread_start_override_forces_user_reviewer(
 
     async def fake_thread_start(params: object) -> SimpleNamespace:
         started["params"] = params
-        return SimpleNamespace(thread=SimpleNamespace(id="thr-1"))
+        return SimpleNamespace(thread=SimpleNamespace(id="thr-1"), model="gpt-test")
 
     monkeypatch.setattr(client, "_ensure_initialized", fake_ensure)
     monkeypatch.setattr(client._client, "thread_start", fake_thread_start)
@@ -140,11 +140,12 @@ async def test_thread_start_and_resume_yolo_uses_never_without_reviewer(
 
     async def fake_thread_start(params: object) -> SimpleNamespace:
         started["params"] = params
-        return SimpleNamespace(thread=SimpleNamespace(id="thr-yolo"))
+        return SimpleNamespace(thread=SimpleNamespace(id="thr-yolo"), model="gpt-test")
 
-    async def fake_thread_resume(thread_id: str, params: object) -> None:
+    async def fake_thread_resume(thread_id: str, params: object) -> SimpleNamespace:
         del thread_id
         resumed["params"] = params
+        return SimpleNamespace(model="gpt-test")
 
     monkeypatch.setattr(client, "_ensure_initialized", fake_ensure)
     monkeypatch.setattr(client._client, "thread_start", fake_thread_start)

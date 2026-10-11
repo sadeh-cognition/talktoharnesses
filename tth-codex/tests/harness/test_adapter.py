@@ -101,6 +101,53 @@ async def test_start_submit_terminal_without_final_and_steer(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [None, "gpt-configured"])
+async def test_turn_model_override_is_undone_on_the_next_turn(
+    monkeypatch: pytest.MonkeyPatch, configured: str | None
+) -> None:
+    """Codex keeps a turn's model, so the next plain turn names the baseline."""
+    FakeCodex.instances.clear()
+
+    async def fake_probe(config: HarnessConfiguration):
+        from tth_codex.harness.compatibility import match_release
+
+        release = match_release(sdk_version="0.159.2", runtime_version="0.159.2", platform="linux")
+        return release.to_harness_capabilities(), release
+
+    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
+    config = harness_config().model_copy(update={"model": configured})
+    adapter = CodexAdapter(client_factory=FakeCodex)
+    await adapter.probe(config)
+    session = await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=config,
+            launch=launch_snapshot(),
+        )
+    )
+
+    async def turn(model: str | None) -> None:
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi", model=model))
+        async for item in adapter.events(session):
+            if isinstance(item, TurnCompletedPayload):
+                return
+
+    for model in ("gpt-override", "gpt-override", None, None):
+        await turn(model)
+
+    baseline = configured or "gpt-default"
+    handles = FakeCodex.instances[0].threads[0].handles
+    assert [handle.options.get("model") for handle in handles] == [
+        "gpt-override",
+        None,
+        baseline,
+        None,
+    ]
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
 async def test_two_conversations_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
     FakeCodex.instances.clear()
 
@@ -249,6 +296,8 @@ async def test_brokered_user_input_handler_awaits_structured_answers(
             "threadId": session.native_session_id,
             "turnId": "turn-1",
             "itemId": "question-1",
+            # Codex 0.159 sends it with every request.
+            "isBlocking": False,
             "questions": [
                 {
                     "id": "scope",
@@ -487,6 +536,71 @@ def test_command_item_is_named_as_a_tool_and_carries_its_command_as_an_argument(
     )
     assert [e.tool_name for e in completed if isinstance(e, ToolCompletedPayload)] == [
         "commandExecution"
+    ]
+
+
+@pytest.mark.parametrize("native_type", ["commandExecution", "fileChange"])
+def test_declined_item_completes_as_a_failure(native_type: str) -> None:
+    """A denied approval ends its item ``declined``; the tool never ran."""
+    from openai_codex.generated.v2_all import (
+        CommandExecutionThreadItem,
+        FileChangeThreadItem,
+        ItemCompletedNotification,
+        ItemStartedNotification,
+        ThreadItem,
+    )
+    from openai_codex.models import Notification
+    from tth_types.enums import ToolOutcome
+    from tth_types.events import ToolCompletedPayload
+
+    def item(status: str) -> ThreadItem:
+        if native_type == "commandExecution":
+            return ThreadItem(
+                root=CommandExecutionThreadItem.model_validate(
+                    {
+                        "id": "item-1",
+                        "type": native_type,
+                        "command": "python3 -c pass",
+                        "commandActions": [],
+                        "cwd": "/work",
+                        "status": status,
+                    }
+                )
+            )
+        return ThreadItem(
+            root=FileChangeThreadItem.model_validate(
+                {"id": "item-1", "type": native_type, "changes": [], "status": status}
+            )
+        )
+
+    adapter = CodexAdapter(client_factory=FakeCodex)
+    normalizer = CodexNormalizer()
+    normalizer.set_session("thread-1")
+    normalizer.begin_turn(uuid4())
+    started = adapter._coerce_notification(
+        Notification(
+            method="item/started",
+            payload=ItemStartedNotification(
+                item=item("inProgress"), started_at_ms=1, thread_id="thread-1", turn_id="turn-1"
+            ),
+        )
+    )
+    assert started is not None
+    normalizer.on_notification(started)
+    completed = adapter._coerce_notification(
+        Notification(
+            method="item/completed",
+            payload=ItemCompletedNotification(
+                item=item("declined"), completed_at_ms=2, thread_id="thread-1", turn_id="turn-1"
+            ),
+        )
+    )
+    assert completed is not None
+
+    events = normalizer.on_notification(completed)
+
+    assert [e.outcome for e in events if isinstance(e, ToolCompletedPayload)] == [
+        ToolOutcome.FAILURE
     ]
 
 
@@ -911,6 +1025,7 @@ async def test_build_broker_async_codex_thread_start_and_resume(
     class _Started:
         def __init__(self) -> None:
             self.thread = _Thread("broker-thread")
+            self.model = "gpt-test"
 
     class FakeSyncClient:
         def __init__(self, config: object = None, approval_handler: object = None) -> None:
@@ -928,8 +1043,9 @@ async def test_build_broker_async_codex_thread_start_and_resume(
             started.append(params)
             return _Started()
 
-        async def thread_resume(self, thread_id: str, params: object) -> None:
+        async def thread_resume(self, thread_id: str, params: object) -> SimpleNamespace:
             resumed.append((thread_id, params))
+            return SimpleNamespace(model="gpt-test")
 
     class FakeAsyncCodex:
         pass
