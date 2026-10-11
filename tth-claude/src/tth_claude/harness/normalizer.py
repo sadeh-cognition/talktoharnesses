@@ -68,6 +68,7 @@ class ClaudeNormalizer:
         self._resync_mode = False
         self._message_id: UUID | None = None
         self._message_text = ""
+        self._message_model: str | None = None
         self._message_seq = 0
         self._has_assistant_message = False
         self._reasoning_id: UUID | None = None
@@ -91,6 +92,7 @@ class ClaudeNormalizer:
         self._active_turn_id = turn_id
         self._message_id = None
         self._message_text = ""
+        self._message_model = None
         self._message_seq = 0
         self._has_assistant_message = False
         self._reasoning_id = None
@@ -233,6 +235,7 @@ class ClaudeNormalizer:
         events: list[HarnessEvent] = list(self._assistant_usage(msg))
         for block in msg.content:
             if isinstance(block, ClaudeTextBlock):
+                self._message_model = msg.model or self._message_model
                 events.extend(self._text(block.text, msg.message_id))
             elif isinstance(block, ClaudeThinkingBlock):
                 events.extend(self._thinking(block.thinking))
@@ -426,10 +429,12 @@ class ClaudeNormalizer:
                     turn_id=self._active_turn_id,
                     message_id=self._message_id,
                     text=self._message_text,
+                    model=self._message_model,
                 )
             )
             self._message_id = None
             self._message_text = ""
+            self._message_model = None
         return events
 
     def _redact(self, text: str) -> str:

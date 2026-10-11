@@ -403,3 +403,33 @@ def test_missing_or_invalid_cost_is_not_reported(amount: float | None) -> None:
     assert len(events) == 2
     assert isinstance(events[0], UsageUpdatedPayload)
     assert isinstance(events[1], TurnCompletedPayload)
+
+
+def test_completed_message_names_the_model_that_wrote_it() -> None:
+    from tth_types.events import AssistantMessageCompletedPayload
+
+    n = ClaudeNormalizer()
+    n.set_session("sess-1")
+
+    def turn(model: str) -> list[str | None]:
+        n.begin_turn(uuid4())
+        n.on_message(
+            ClaudeAssistantMessage(
+                content=[ClaudeTextBlock(text="hello")],
+                model=model,
+                session_id="sess-1",
+            )
+        )
+        terminal = n.on_message(
+            ClaudeResultMessage(
+                subtype="success",
+                session_id="sess-1",
+                is_error=False,
+                stop_reason="end_turn",
+                result="hello",
+            )
+        )
+        return [e.model for e in terminal if isinstance(e, AssistantMessageCompletedPayload)]
+
+    assert turn("claude-opus-5-5") == ["claude-opus-5-5"]
+    assert turn("") == [None]

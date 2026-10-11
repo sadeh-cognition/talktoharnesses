@@ -78,6 +78,9 @@ class ClaudeAdapter:
         self._pending_interactions: dict[UUID, asyncio.Future[InteractionAnswer]] = {}
         self._closed = False
         self._native_session_id: str | None = None
+        # The model the SDK client is currently set to; a per-turn override
+        # switches it and the next turn without one switches back.
+        self._active_model: str | None = None
 
     def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None:
         self._normalizer.set_redaction_patterns(patterns)
@@ -122,6 +125,7 @@ class ClaudeAdapter:
             effort=request.configuration.effort,
         )
         self._session = session
+        self._active_model = session.model
         return session
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
@@ -151,6 +155,7 @@ class ClaudeAdapter:
             effort=request.configuration.effort,
         )
         self._session = session
+        self._active_model = session.model
         return session
 
     async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
@@ -159,6 +164,11 @@ class ClaudeAdapter:
             raise DomainError(ErrorCode.INVALID_STATE, "claude client not connected")
         if self._response_task is not None and not self._response_task.done():
             raise DomainError(ErrorCode.INVALID_STATE, "claude turn already active")
+        assert self._session is not None
+        target_model = request.model if request.model is not None else self._session.model
+        if target_model != self._active_model:
+            await self._client.set_model(target_model)
+            self._active_model = target_model
         self._normalizer.begin_turn(request.turn_id)
         await self._client.query(request.prompt)
         self._response_task = asyncio.create_task(
@@ -407,6 +417,10 @@ class ClaudeAdapter:
         tool_input: dict[str, Any],
         context: Any,
     ) -> Any:
+        if tool_name == "AskUserQuestion":
+            # Asking is not a side effect: publish the questions themselves,
+            # not an approval that cannot carry the answers.
+            return await self._ask_user_question(tool_name, tool_input)
         interaction_id = uuid4()
         loop = asyncio.get_running_loop()
         future: asyncio.Future[InteractionAnswer] = loop.create_future()
@@ -428,16 +442,23 @@ class ClaudeAdapter:
         tool_input: dict[str, Any],
         context: Any,
     ) -> Any:
+        del context
         if tool_name != "AskUserQuestion":
             return self._to_permission_result(
                 ApprovalDecision.ALLOW_ONCE,
                 updated_input=tool_input,
             )
+        return await self._ask_user_question(tool_name, tool_input)
+
+    async def _ask_user_question(
+        self,
+        tool_name: str,
+        tool_input: dict[str, Any],
+    ) -> Any:
         interaction_id = uuid4()
         loop = asyncio.get_running_loop()
         future: asyncio.Future[InteractionAnswer] = loop.create_future()
         self._pending_interactions[interaction_id] = future
-        del context
         questions_obj = tool_input.get("questions")
         questions: list[dict[str, Any]] = []
         if isinstance(questions_obj, list):

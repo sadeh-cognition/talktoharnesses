@@ -54,6 +54,7 @@ class FakeClaudeClient:
     interrupted: bool = False
     disconnected: bool = False
     responses: list[dict[str, object]] | None = None
+    models: list[str | None] = field(default_factory=list[str | None])
 
     def __post_init__(self) -> None:
         resume = _option_get(self.options, "resume")
@@ -99,6 +100,9 @@ class FakeClaudeClient:
 
     async def interrupt(self) -> None:
         self.interrupted = True
+
+    async def set_model(self, model: str | None = None) -> None:
+        self.models.append(model)
 
 
 def _config() -> HarnessConfiguration:
@@ -171,6 +175,45 @@ async def test_start_submit_no_steer(monkeypatch: pytest.MonkeyPatch) -> None:
     assert clients[0].interrupted is True
     await adapter.close(session)
     assert clients[0].disconnected is True
+
+
+@pytest.mark.asyncio
+async def test_turn_model_override_switches_and_restores_the_configured_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("tth_claude.harness.adapter.probe_claude", _claude_release_probe)
+    clients: list[FakeClaudeClient] = []
+
+    def factory(options: object) -> FakeClaudeClient:
+        client = FakeClaudeClient(options=options)
+        clients.append(client)
+        return client
+
+    config = _config().model_copy(update={"model": "sonnet"})
+    adapter = ClaudeAdapter(client_factory=factory)
+    await adapter.probe(config)
+    session = await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=config,
+            launch=_launch(),
+        )
+    )
+
+    async def turn(model: str | None) -> None:
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi", model=model))
+        async for item in adapter.events(session):
+            if getattr(item, "type", None) == "turn_completed":
+                return
+
+    await asyncio.wait_for(turn("opus"), timeout=2.0)
+    await asyncio.wait_for(turn("opus"), timeout=2.0)
+    await asyncio.wait_for(turn(None), timeout=2.0)
+    await asyncio.wait_for(turn(None), timeout=2.0)
+
+    assert clients[0].models == ["opus", "sonnet"]
+    await adapter.close(session)
 
 
 @pytest.mark.asyncio
@@ -597,6 +640,63 @@ async def test_yolo_routes_ask_user_question_and_auto_allows_other_tools() -> No
         **tool_input,
         "answers": {"Pick a color": "Blue"},
     }
+
+
+@pytest.mark.asyncio
+async def test_default_publishes_ask_user_question_as_a_structured_question() -> None:
+    """Without yolo, AskUserQuestion still carries its answers, not an approval."""
+    from tth_types.adapter import HarnessInteractionRequest, HarnessSession
+    from tth_types.enums import InteractionKind
+    from tth_types.harness import InteractionAnswer
+
+    adapter = ClaudeAdapter()
+    session = HarnessSession(
+        conversation_id=uuid4(),
+        binding_id=uuid4(),
+        kind=HarnessKind.CLAUDE,
+        native_session_id="claude-1",
+    )
+    adapter._session = session
+    adapter._normalizer.set_session("claude-1")
+    adapter._normalizer.begin_turn(uuid4())
+    tool_input = {
+        "questions": [
+            {
+                "question": "Pick a color",
+                "header": "Color",
+                "options": [
+                    {"label": "Red", "description": "Use red"},
+                    {"label": "Blue", "description": "Use blue"},
+                ],
+                "multiSelect": False,
+            }
+        ]
+    }
+
+    task = asyncio.create_task(
+        adapter._can_use_tool(
+            "AskUserQuestion",
+            tool_input,
+            SimpleNamespace(tool_use_id="tool-1"),
+        )
+    )
+    event = await asyncio.wait_for(adapter._event_q.get(), timeout=1.0)
+    assert isinstance(event, HarnessInteractionRequest)
+    assert event.payload.kind is InteractionKind.STRUCTURED_QUESTION
+    await adapter.answer_interaction(
+        session,
+        InteractionAnswer(
+            interaction_id=event.payload.interaction_id,
+            answers={"question-1": ["Red"]},
+        ),
+    )
+    result = await asyncio.wait_for(task, timeout=1.0)
+    updated_input = (
+        cast(dict[str, object], result).get("updatedInput")
+        if isinstance(result, dict)
+        else getattr(result, "updated_input", None)
+    )
+    assert updated_input == {**tool_input, "answers": {"Pick a color": "Red"}}
 
 
 @pytest.mark.asyncio
