@@ -28,8 +28,9 @@ RUN apt-get update \
     && corepack enable \
     && rm -rf /var/lib/apt/lists/*
 
-RUN groupadd --gid ${GID} agent \
-    && useradd --uid ${UID} --gid ${GID} --create-home --shell /bin/bash agent \
+RUN if [ "${UID}" = 0 ] || [ "${GID}" = 0 ]; then echo "UID and GID must be the host user's, not root's: agent would run as root" >&2; exit 1; fi \
+    && (getent group ${GID} >/dev/null || groupadd --gid ${GID} agent) \
+    && useradd --non-unique --uid ${UID} --gid ${GID} --create-home --shell /bin/bash agent \
     && mkdir -p /data \
     && chown ${UID}:${GID} /data
 

@@ -162,6 +162,13 @@ _SERVICE_UV_ENV = " ".join(
     )
 )
 
+# The service user must not alias root (deploy/gateway.Dockerfile has the same check).
+_REFUSE_ROOT_IDS = (
+    'if [ "${{UID}}" = 0 ] || [ "${{GID}}" = 0 ]; then'
+    " echo \"UID and GID must be the host user's, not root's: {user} would run as root\" >&2;"
+    " exit 1; fi"
+)
+
 
 def _run(steps: list[str]) -> str:
     return "RUN " + " \\\n    && ".join(steps)
@@ -219,10 +226,16 @@ ARG NODE_MAJOR=22""",
     blocks += [
         "ENV PYTHONUNBUFFERED=1",
         _run(apt),
+        # The host GID or UID can already exist in the base image (macOS's GID
+        # 20 is Debian's dialout): reuse that group, and give agent the UID
+        # alongside the existing user, rather than fail the build. Root's ids
+        # are refused, which --non-unique would otherwise accept.
         _run(
             [
-                "groupadd --gid ${GID} agent",
-                "useradd --uid ${UID} --gid ${GID} --create-home --shell /bin/bash agent",
+                _REFUSE_ROOT_IDS.format(user="agent"),
+                "(getent group ${GID} >/dev/null || groupadd --gid ${GID} agent)",
+                "useradd --non-unique --uid ${UID} --gid ${GID} --create-home"
+                " --shell /bin/bash agent",
                 "mkdir -p /data",
                 "chown ${UID}:${GID} /data",
             ]

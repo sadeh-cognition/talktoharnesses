@@ -360,11 +360,16 @@ class CredentialVault:
 
 
 def atomic_json(path: Path, value: Any) -> None:
+    atomic_write_text(path, json.dumps(value))
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Replace ``path`` with ``text`` atomically; a new file is its owner's only (0600)."""
     temporary = path.with_name(path.name + "." + secrets.token_hex(8) + ".tmp")
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with os.fdopen(descriptor, "w") as stream:
-            json.dump(value, stream)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)

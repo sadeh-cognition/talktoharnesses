@@ -7,7 +7,7 @@ audiences:
 tags:
   - type/operation
   - audience/developer
-last_verified: 2026-09-30
+last_verified: 2026-10-10
 verified_against_commit: 73482d6bcc51fe31bfc92000e8f6874bdf2de8bb
 ---
 
@@ -16,7 +16,7 @@ verified_against_commit: 73482d6bcc51fe31bfc92000e8f6874bdf2de8bb
 After completing code changes, run `make lint` and resolve any reported issues before handing off. Typical local checks:
 
 ```bash
-uv sync --extra django --extra client
+uv sync --extra host    # django, client and gateway: what host/ runs with
 uv run ruff check .
 uv run ruff format --check .
 uv run pyrefly check

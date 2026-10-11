@@ -2100,6 +2100,17 @@ django = [
 gateway = [
     { name = "mitmproxy", marker = "python_full_version >= '3.12'" },
 ]
+host = [
+    { name = "django" },
+    { name = "django-ninja" },
+    { name = "docker" },
+    { name = "httpx" },
+    { name = "loguru" },
+    { name = "mitmproxy", marker = "python_full_version >= '3.12'" },
+    { name = "pyjwt" },
+    { name = "python-dotenv" },
+    { name = "uvicorn" },
+]
 postgres = [
     { name = "psycopg", extra = ["binary"] },
 ]
@@ -2138,11 +2149,12 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2" },
     { name = "pyjwt", marker = "extra == 'django'", specifier = ">=2.8" },
     { name = "python-dotenv", marker = "extra == 'django'", specifier = ">=1" },
+    { name = "talktoharnesses", extras = ["django", "client", "gateway"], marker = "extra == 'host'" },
     { name = "talktoharnesses", extras = ["django", "postgres", "client"], marker = "extra == 'all'" },
     { name = "tth-types", editable = "tth-types" },
     { name = "uvicorn", marker = "extra == 'django'" },
 ]
-provides-extras = ["django", "postgres", "client", "all", "gateway"]
+provides-extras = ["django", "postgres", "client", "all", "gateway", "host"]
 
 [package.metadata.requires-dev]
 dev = [

@@ -103,7 +103,10 @@ The proxy does not store provider credentials.
 
 ## Authentication
 
-- Issue tokens with trusted in-process `talktoharnesses.django.auth.issue_token(user)`.
+- Issue tokens with trusted in-process `talktoharnesses.django.auth.issue_token(user)`,
+  or with `python manage.py talktoharnesses_issue_token [--username agentbahn]
+  [--output-file PATH]`, which creates the service user if needed and reuses its
+  current token while it stays valid for `--min-valid-days` (see the README).
 - Hosts with the standard Django admin installed can issue a token from
   `/admin/talktoharnesses/apitoken/add/`. The form selects an active Django user
   and shows the raw token only on the immediate success page.

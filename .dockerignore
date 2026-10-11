@@ -1,8 +1,21 @@
 .git
+# Agent worktrees and settings (hundreds of MB in a working checkout).
+.claude
 .venv
 **/.venv
 **/__pycache__
 .pytest_cache
+**/.pytest_cache
+**/.ruff_cache
 node_modules
-*.sqlite3
-*.jsonl
+# Anywhere in the tree (a bare pattern only matches the context root): the dev
+# database host/db.sqlite3 and its -wal/-shm files hold users and conversations.
+**/*.sqlite3*
+**/*.jsonl
+**/*.log
+**/.coverage
+**/coverage.json
+**/htmlcov
+# Secrets never belong in an image (the proxy image copies the whole tree).
+.env
+**/.env

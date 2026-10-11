@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -121,3 +122,84 @@ def test_rendered_dockerfiles_are_current() -> None:
     for kind, split in SPLITS.items():
         rendered = (ROOT / f"tth-{kind}" / "Dockerfile").read_text()
         assert rendered == render_dockerfile(split), f"tth-{kind}/Dockerfile is stale"
+
+
+def _user_creation(dockerfile: str) -> str:
+    """The shell command of the ``RUN`` instruction that creates the service user."""
+    instruction = next(
+        block
+        for block in re.split(r"\n(?=[A-Z]+ )", dockerfile)
+        if block.startswith("RUN ") and "useradd" in block
+    )
+    return instruction.removeprefix("RUN ").replace("\\\n", " ")
+
+
+@pytest.mark.parametrize(
+    "dockerfile",
+    [
+        pytest.param(render_dockerfile(SPLITS["claude"]), id="split"),
+        pytest.param((ROOT / "deploy" / "gateway.Dockerfile").read_text(), id="gateway"),
+    ],
+)
+@pytest.mark.parametrize("existing", [True, False])
+def test_user_creation_reuses_a_host_gid_the_base_image_has(
+    tmp_path: Path, dockerfile: str, existing: bool
+) -> None:
+    """macOS hosts pass GID 20, which Debian already names dialout."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "calls"
+    for tool in ("groupadd", "useradd", "mkdir", "chown"):
+        stub = bin_dir / tool
+        stub.write_text(f'#!/bin/sh\necho "{tool} $*" >> {log}\n')
+        stub.chmod(0o755)
+    getent = bin_dir / "getent"
+    found = "true" if existing else "false"
+    getent.write_text(f'#!/bin/sh\necho "getent $*" >> {log}\n[ "$2" = 20 ] && {found}\n')
+    getent.chmod(0o755)
+    command = _user_creation(dockerfile).replace("${GID}", "20").replace("${UID}", "501")
+
+    subprocess.run(
+        ["/bin/sh", "-ec", command],
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+        check=True,
+    )
+
+    calls = log.read_text().splitlines()
+    assert ("groupadd --gid 20" in " ".join(calls)) is not existing
+    useradd = next(call for call in calls if call.startswith("useradd "))
+    # By number, whichever name the group has; a UID the image has is shared.
+    assert "--gid 20" in useradd and "--uid 501" in useradd and "--non-unique" in useradd
+
+
+@pytest.mark.parametrize(
+    "dockerfile",
+    [
+        pytest.param(render_dockerfile(SPLITS["claude"]), id="split"),
+        pytest.param((ROOT / "deploy" / "gateway.Dockerfile").read_text(), id="gateway"),
+    ],
+)
+@pytest.mark.parametrize(("uid", "gid"), [("0", "1000"), ("1000", "0")])
+def test_user_creation_refuses_root_ids(
+    tmp_path: Path, dockerfile: str, uid: str, gid: str
+) -> None:
+    """--non-unique would otherwise let the service user alias root."""
+    log = tmp_path / "calls"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("getent", "groupadd", "useradd", "mkdir", "chown"):
+        stub = bin_dir / tool
+        stub.write_text(f'#!/bin/sh\necho "{tool} $*" >> {log}\n')
+        stub.chmod(0o755)
+    command = _user_creation(dockerfile).replace("${GID}", gid).replace("${UID}", uid)
+
+    result = subprocess.run(
+        ["/bin/sh", "-ec", command],
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode != 0
+    assert "not root's" in result.stderr
+    assert not log.exists()

@@ -143,3 +143,11 @@ def test_documented_cleanup_command_is_importable() -> None:
 
     command = load_command_class("talktoharnesses.django", "talktoharnesses_cleanup")
     assert command is not None
+
+
+@pytest.mark.django_db
+def test_documented_issue_token_command_is_importable() -> None:
+    from django.core.management import load_command_class
+
+    command = load_command_class("talktoharnesses.django", "talktoharnesses_issue_token")
+    assert command is not None

@@ -21,7 +21,12 @@ from talktoharnesses.remote import custom_images, scope_layout
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.sandbox import SandboxConfig, SandboxRecordData
 from talktoharnesses.remote.scope_layout import ScopeLayout
-from talktoharnesses.remote.scope_reaper import ReapReport, ScopeReaper, ScopeReaperPolicy
+from talktoharnesses.remote.scope_reaper import (
+    ReapReport,
+    ScopeReaper,
+    ScopeReaperPolicy,
+    _missing_mount,
+)
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
 
 NOW = 2_000_000_000.0
@@ -143,7 +148,8 @@ def _manager(
 ) -> ScopedSandboxManager:
     """A manager whose reclaiming, and the reaper's passes, reach ``docker``."""
     return ScopedSandboxManager(
-        SandboxConfig(),
+        # Every mounted path lies under an operator-approved root.
+        SandboxConfig(mount_roots=(str(tmp_path),)),
         store=store or FakeStore(),
         policies=Mock(),
         state_root=tmp_path / "states",
@@ -257,6 +263,44 @@ async def test_scope_whose_worktree_is_gone_is_purged(
     assert not state.exists() and store.rows == set()
     # The lock outlives the scope, so a waiting preparer never holds a removed one.
     assert (manager.state_root / ".locks" / (SCOPE + ".lock")).exists()
+
+
+@pytest.mark.parametrize("root_state", ["missing", "empty"])
+async def test_unmounted_mount_root_never_purges_its_scopes(
+    tmp_path: Path, relays: list[Path], caplog: pytest.LogCaptureFixture, root_state: str
+) -> None:
+    """A proxy container started without its project mount must not purge every session."""
+    root = tmp_path / "dev"
+    worktree = root / "project"
+    store = FakeStore(SCOPE)
+    docker = FakeDocker()
+    manager = ScopedSandboxManager(
+        SandboxConfig(mount_roots=(str(root),)),
+        store=store,
+        policies=Mock(),
+        state_root=tmp_path / "states",
+        client_factory=lambda: docker,
+    )
+    docker.add_scope(SCOPE)
+    state = _state(manager.state_root, SCOPE, mounted=worktree, used=NOW - HOUR)
+    if root_state == "empty":
+        root.mkdir()
+
+    report = await _reaper(manager).reap_once()
+
+    assert report == ReapReport()
+    assert len(docker.volumes.items) == 2 and state.exists() and store.rows == {SCOPE}
+    assert f"not purging sandbox scope {SCOPE}" in caplog.text
+    # A root dropped from the configuration protects its scopes the same way.
+    root.mkdir(exist_ok=True)
+    (root / "other-project").mkdir()
+    manager.config = manager.config.model_copy(update={"mount_roots": ()})
+    assert await _reaper(manager).reap_once() == ReapReport()
+    assert "under no configured mount root" in caplog.text
+    manager.config = manager.config.model_copy(update={"mount_roots": (str(root),)})
+    # Once the root is back, a worktree that is really gone still purges its scope.
+    assert await _reaper(manager).reap_once() == ReapReport(purged=(SCOPE,))
+    assert docker.volumes.items == {} and store.rows == set()
 
 
 async def test_purge_ttl_reclaims_session_state_unless_disabled(
@@ -542,3 +586,27 @@ async def test_disabled_reaper_removes_no_images(tmp_path: Path) -> None:
     await _reaper(manager, ScopeReaperPolicy(enabled=False)).tick()
 
     manager.collect_images.assert_not_awaited()
+
+
+@pytest.mark.parametrize("unmounted_first", [True, False])
+def test_missing_mount_does_not_depend_on_the_order_of_the_paths(
+    tmp_path: Path, unmounted_first: bool
+) -> None:
+    """One missing path under an unmounted root keeps the scope, whichever comes first."""
+    mounted, unmounted = tmp_path / "mounted", tmp_path / "unmounted"
+    (mounted / "kept").mkdir(parents=True)
+    gone, stranded = mounted / "deleted-worktree", unmounted / "worktree"
+    paths = [stranded, gone] if unmounted_first else [gone, stranded]
+    layout = ScopeLayout(SCOPE, tmp_path / "states")
+    layout.state.mkdir(parents=True)
+    layout.mounts_file.write_text(
+        json.dumps(
+            {"container_id": "c", "sources": {str(path): "/d" + str(path) for path in paths}}
+        )
+    )
+
+    assert not _missing_mount(layout, (mounted, unmounted))
+    assert _missing_mount(layout, (mounted,)) is False
+    stranded.parent.mkdir()
+    stranded.mkdir()
+    assert _missing_mount(layout, (mounted, unmounted))

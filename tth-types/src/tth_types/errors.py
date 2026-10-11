@@ -59,6 +59,13 @@ _PUBLIC_MESSAGES: Final[dict[ErrorCode, str]] = {
 
 _DEFAULT_PUBLIC_MESSAGE: Final = "conflict"
 _SAFE_VERSION_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .()_\[\]\-]{0,127}$")
+# Operator-set values a credential message may name (see _credential_message).
+_SAFE_KIND = re.compile(r"[a-z][a-z_]{0,31}")
+_SAFE_VARIABLE = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")
+# A login file relative to $HOME; clients never see the host's absolute paths.
+_SAFE_LOGIN = re.compile(
+    r"[A-Za-z0-9._][A-Za-z0-9._-]{0,63}(/[A-Za-z0-9._][A-Za-z0-9._-]{0,63}){0,7}"
+)
 
 # Fixed vocabulary for sandbox failures; details["reason"] values outside this
 # table fall back to the generic sandbox_unavailable message.
@@ -74,6 +81,20 @@ _SANDBOX_UNAVAILABLE_REASONS: Final[dict[str, str]] = {
     ),
     "auth_file_missing": (
         "provider credential file for this harness was not found on the TalkToHarnesses host"
+    ),
+    "credential_missing": (
+        "no provider credential is configured for this harness on the TalkToHarnesses host"
+    ),
+    "path_on_volume": (
+        "a path the sandbox needs is on a Docker named volume of the TalkToHarnesses "
+        "container; mount a host directory there instead"
+    ),
+    "path_not_bind_mounted": (
+        "a path the sandbox needs is under no bind mount of the TalkToHarnesses "
+        "container; mount a host directory there"
+    ),
+    "gateway_network_missing": (
+        "the Docker network named by TTH_GATEWAY_NETWORK does not exist on the TalkToHarnesses host"
     ),
     "health_timeout": "sandbox container did not become healthy",
     "port_conflict": "sandbox port is already in use on the TalkToHarnesses host",
@@ -112,6 +133,9 @@ def public_message(code: ErrorCode, *, details: Mapping[str, Any] | None = None)
         if version_message is not None:
             return version_message
     if code is ErrorCode.SANDBOX_UNAVAILABLE:
+        credential_message = _credential_message(details)
+        if credential_message is not None:
+            return credential_message
         reason_message = _reason_message(_SANDBOX_UNAVAILABLE_REASONS, details)
         if reason_message is not None:
             return reason_message
@@ -120,6 +144,58 @@ def public_message(code: ErrorCode, *, details: Mapping[str, Any] | None = None)
         if reason_message is not None:
             return reason_message
     return _PUBLIC_MESSAGES.get(code, _DEFAULT_PUBLIC_MESSAGE)
+
+
+def _safe(pattern: re.Pattern[str], value: object) -> str | None:
+    return value if isinstance(value, str) and pattern.fullmatch(value) else None
+
+
+def _credential_message(details: Mapping[str, Any] | None) -> str | None:
+    """Name the host-side fix for a missing credential, from operator-set values only.
+
+    Every value comes from the proxy host's configuration (the kind, its login
+    file under ``$HOME``, and environment variable names), never from a
+    request, and is still checked; anything unexpected falls back to the fixed
+    wording. Absolute paths, which name the host's users and layout, stay in
+    the host log.
+    """
+    if details is None:
+        return None
+    reason = details.get("reason")
+    kind = _safe(_SAFE_KIND, details.get("kind"))
+    if kind is None:
+        return None
+    if reason == "auth_file_missing":
+        variable = _safe(_SAFE_VARIABLE, details.get("variable"))
+        if variable is None:
+            return None
+        return (
+            f"the {kind} credential file that {variable} names was not found on the "
+            f"TalkToHarnesses host; log in there or set {variable} to an existing credential file"
+        )
+    if reason != "credential_missing":
+        return None
+    variable = _safe(_SAFE_VARIABLE, details.get("auth_file_variable"))
+    raw_keys: object = details.get("api_key_variables", [])
+    if variable is None or not isinstance(raw_keys, list):
+        return None
+    api_keys: list[str] = []
+    for raw_key in cast(list[object], raw_keys):
+        key = _safe(_SAFE_VARIABLE, raw_key)
+        if key is None:
+            return None
+        api_keys.append(key)
+    fixes: list[str] = []
+    raw_login = details.get("login")
+    if raw_login is not None:
+        login = _safe(_SAFE_LOGIN, raw_login)
+        if login is None or ".." in login.split("/"):
+            return None
+        fixes.append(f"log in so that ~/{login} exists")
+    fixes.append(f"set {variable} to a credential file")
+    fixes.extend(f"set {key}" for key in api_keys)
+    alternatives = fixes[0] if len(fixes) == 1 else ", ".join(fixes[:-1]) + ", or " + fixes[-1]
+    return f"no {kind} credentials on the TalkToHarnesses host: {alternatives}"
 
 
 def _reason_message(table: Mapping[str, str], details: Mapping[str, Any] | None) -> str | None:

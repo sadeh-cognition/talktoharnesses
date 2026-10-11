@@ -196,7 +196,12 @@ def authenticate_bearer_sync(authorization_header: str | None) -> Any:
     parts = authorization_header.split(" ", 1)
     if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
         raise AuthenticationFailed()
-    raw_token = parts[1].strip()
+    user, _ = authenticate_token_sync(parts[1].strip())
+    return user
+
+
+def authenticate_token_sync(raw_token: str) -> tuple[Any, datetime]:
+    """Validate a raw token; return its active user and when the token expires."""
     claims = _decode_unverified_claims(raw_token)
     sub = str(claims["sub"])
     jti = str(claims["jti"])
@@ -214,7 +219,34 @@ def authenticate_bearer_sync(authorization_header: str | None) -> Any:
         raise AuthenticationFailed()
     if row.expires_at < datetime.now(UTC):
         raise AuthenticationFailed()
-    return user
+    return user, row.expires_at
+
+
+def replacement_expiry_sync(raw_token: str, user: Any) -> datetime | None:
+    """When ``user``'s current token replaced ``raw_token``, when that replacement expires.
+
+    That is the case for a token this signing key issued to ``user``, expired or
+    not, whose ``jti`` is no longer the stored one: it was rotated or reissued
+    since. ``None`` for anything else, including a token of another user or key.
+    """
+    try:
+        cfg = validate_jwt_settings()
+        claims: dict[str, Any] = jwt.decode(
+            raw_token,
+            cfg.signing_key,
+            algorithms=[_JWT_ALGORITHM],
+            audience=JWT_AUDIENCE,
+            issuer=JWT_ISSUER,
+            options={"require": ["sub", "jti", "iat", "exp"], "verify_exp": False},
+        )
+    except (DomainError, jwt.PyJWTError):
+        return None
+    if str(claims["sub"]) != str(user.pk):
+        return None
+    row = ApiToken.objects.filter(user_id=user.pk).first()
+    if row is None or hmac.compare_digest(row.jti_digest, _digest(str(claims["jti"]))):
+        return None
+    return row.expires_at
 
 
 async def authenticate_bearer(authorization_header: str | None) -> Any:

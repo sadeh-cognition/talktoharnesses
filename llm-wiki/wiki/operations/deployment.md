@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/operation
   - audience/developer
-last_verified: 2026-09-05
-verified_against_commit: 92bdf81138628204f7b58df5f1f80545abdbbde3
+last_verified: 2026-10-11
+verified_against_commit: e36de368e3104ceede16c456e14c97ca9daae60b
 ---
 
 # Deployment
@@ -20,7 +20,19 @@ Wrap ASGI with `talktoharnesses_lifespan`. Run `python manage.py migrate` once b
 Initial client tokens are issued inside the trusted host. A host using the
 standard Django admin can enable `/admin/` and generate a token for an active
 Django user from the TTH API tokens admin. The raw value must be copied from the
-immediate result page into the client's secret configuration.
+immediate result page into the client's secret configuration. Deployment
+scripts run `manage.py talktoharnesses_issue_token` instead, which is
+idempotent: it creates the service user and keeps a current token that still
+stays valid long enough (see
+[Authenticate with JWT](../requirements/authenticate-with-jwt.md)).
+
+The repository's own host (`host/settings.py`) reads `TTH_SECRET_KEY` and
+`TALKTOHARNESSES_JWT_SIGNING_KEY` from a `*_FILE` variable first (the file's
+stripped content), then the plain variable, then a generated file in
+`TTH_SECRETS_DIR`, and only then falls back to fixed local-development keys,
+which it refuses when `TTH_DEBUG` is off. A blank variable counts as unset.
+`TALKTOHARNESSES_TOKEN_TTL_DAYS` (default 30, a positive whole number) sets
+the token lifetime.
 
 SQLite is single-supervisor. PostgreSQL is the multi-worker profile. Harness kinds need no enablement configuration: the proxy spawns each kind's Docker sandbox on demand, builds a missing image locally, records the sandbox and its split token in the database, and reattaches to running containers after a restart. CLI/SDK discovery and provider authentication belong to the split. Managed Docker splits use the proxy's documented container restrictions.
 
@@ -44,9 +56,85 @@ container on its next request. The operator contract is in the repository's
 `deploy/README.md` (Toolchains and caches, Workspace setup); see
 [Provision sandbox workspaces](../requirements/provision-sandbox-workspaces.md).
 
+## Proxy container
+
+`deploy/proxy.Dockerfile` (bake target `proxy`, image `tth-proxy:<tag>`) runs
+the proxy itself in a container for single-host bundles such as a Docker
+Compose file beside Agentbahn. The image holds the repository tree, the docker
+CLI with buildx and git, and drives the host daemon through the mounted socket.
+Its entrypoint, `deploy/proxy-entrypoint.sh`, starts as root, adopts
+`HOST_UID`/`HOST_GID` (reusing a GID the image already has) plus the socket's
+group, prepares the data directories (each of `TTH_DB_PATH`,
+`TTH_SANDBOX_STATE_DIR`, `TTH_LOG_FILE` and `TTH_SECRETS_DIR` moves on its
+own, but must be the proxy's own: `/`, system directories such as `/var/log`
+and directories holding a project root are refused, since they are handed
+over recursively, and a read-only one is left as it is with a warning) and
+drops privileges with `setpriv`. `serve` and `manage` then generate
+missing keys as that user; a container started as another user skips the root
+setup and generates them the same way, or fails saying it cannot. Subcommands are `serve` (refuses to start while a
+`TTH_SANDBOX_MOUNT_ROOTS` entry is missing, migrates, writes the API token to
+`TTH_TOKEN_OUTPUT_FILE` when set, serves on port 8010), `images [KIND ...]`
+and `manage ARGS...`. A token the client rotated through the API since is not
+reissued on restart while it is valid, so the client keeps working; a missing
+token file, or one whose token is merely close to expiry, always gets a new
+token. `host/settings.py` refuses to run as root while the database or log
+directory belongs to another user, so a plain `docker exec` (root) cannot
+leave files the server can no longer write.
+
+Two proxy settings make this work. `TTH_GATEWAY_NETWORK` attaches every scope
+gateway to a network the proxy shares, without a host port, and the proxy
+reaches it as `http://<scope>-gateway:8080/split`. Bind sources are translated
+for the daemon: `TTH_HOST_PATH_MAP` (a JSON object of proxy path prefix to
+daemon path) or, in a container, the container's own bind mounts read through
+the Docker API. The container is found by the full id in
+`/proc/self/mountinfo` or the cgroup path, or by a hostname that is a prefix
+of its id, never by a container name. Each bind maps to the `Source` Docker
+reports, except that Docker Desktop for macOS's `/host_mnt/<host path>` maps
+to the host path (not yet verified on a Mac). Paths on a named volume of the
+proxy container fail with `sandbox_unavailable`, reason `path_on_volume`, and
+paths under no bind mount with reason `path_not_bind_mounted`, because Docker
+Desktop resolves bind sources on the host and silently creates missing ones
+there. The data directory (`/var/lib/tth`) must therefore be a host directory.
+An inspection that fails (Docker unreachable) fails the preparation with
+`docker_unavailable` and is retried, never replaced by untranslated paths.
+These path checks (the state directory, the login and every project and
+read-only root), the credential check and the `TTH_GATEWAY_NETWORK` check
+run before any image build or container. The sources the proxy asked for are
+recorded with each sandbox container and in the gateway's configuration, so a
+corrected host path map recreates both instead of reusing empty binds. A ready
+record whose gateway address belongs to another `TTH_GATEWAY_NETWORK` setting
+(the proxy moved into or out of a container) counts as not running, and the
+next preparation moves the gateway.
+
+Evidence: `deploy/proxy.Dockerfile`, `deploy/proxy-entrypoint.sh`,
+`docker-bake.hcl`, `src/talktoharnesses/remote/host_paths.py`,
+`src/talktoharnesses/remote/isolated_sandbox.py`,
+`src/talktoharnesses/remote/sandbox.py`, `host/settings.py`,
+`src/talktoharnesses/django/management/commands/talktoharnesses_issue_token.py`,
+and the operator
+contract in the repository's `deploy/README.md` (Running the proxy in a
+container). Tests: `tests/unit/remote/test_host_paths.py`,
+`tests/unit/remote/test_isolated_sandbox.py`, `tests/unit/test_host_settings.py`
+`tests/unit/django/test_issue_token_command.py` and
+`tests/test_render_dockerfiles.py`. On 2026-10-09 a spike on WSL2 with
+Docker Desktop (daemon 29.8.2) ran the container on a user-defined network
+with the socket, a scratch Git project and `~/.claude` mounted at their host
+paths, issued the token through `serve`, and completed one Claude turn through
+the official client, then another after recreating the container on the same
+data directory. A named volume at `/var/lib/tth` failed as described above.
+After a hard kill, a new container cannot start until the SQLite worker lease
+(30 seconds) expires.
+
+The split and gateway images reuse a host GID that the Debian base image
+already has (macOS's GID 20 is `dialout`) and share an existing UID, instead of
+failing the build. UID or GID 0 fails the build, so the agent and gateway
+users never alias root.
+
 ## Related
 
 - [Engineering deployment source](../../raw/engineering/deployment.md)
+- [Reclaim sandbox scopes](../requirements/reclaim-sandbox-scopes.md)
+- [Project sandbox policies](../requirements/project-sandbox-policies.md)
 - [Authenticate with JWT](../requirements/authenticate-with-jwt.md)
 - [Host Django ASGI with readiness](../requirements/host-django-asgi-with-readiness.md)
 - [Upgrading](upgrading.md)

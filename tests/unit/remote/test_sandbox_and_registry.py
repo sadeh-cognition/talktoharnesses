@@ -291,6 +291,7 @@ def test_create_container_always_bind_mounts_roots(tmp_path: Path) -> None:
         "target": str(tmp_path),
         "source": str(tmp_path),
         "type": "bind",
+        "read_only": False,
     } in runs[0]["mounts"]
     assert runs[0]["security_opt"] == ["no-new-privileges:true"]
     # grok's multi-threaded CLI needs more pid headroom than the other kinds.
@@ -534,9 +535,26 @@ def test_config_from_env_discovers_provider_auth_files(tmp_path: Path) -> None:
         auth_file.write_text(f"test-{kind.value}-auth", encoding="utf-8")
         expected[kind] = str(auth_file)
 
-    config = SandboxConfig.from_env({"HOME": str(tmp_path)})
+    environ = {"HOME": str(tmp_path)}
+    config = SandboxConfig.from_env(environ)
 
-    assert config.auth_files == expected
+    # Default logins are looked up on use, not frozen at startup.
+    assert config.auth_files == {}
+    assert {kind: config.auth_file(kind, environ) for kind in HarnessKind} == expected
+
+
+def test_config_from_env_warns_about_an_explicit_auth_file_that_is_missing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    missing = tmp_path / "missing.json"
+
+    config = SandboxConfig.from_env(
+        {"HOME": str(tmp_path), "TTH_SANDBOX_CLAUDE_AUTH_FILE": str(missing)}
+    )
+
+    # Kept, so the kind fails with auth_file_missing instead of using an API key.
+    assert config.auth_files[HarnessKind.CLAUDE] == str(missing)
+    assert f"TTH_SANDBOX_CLAUDE_AUTH_FILE points at {missing}" in caplog.text
 
 
 def test_config_from_env_auth_file_overrides(tmp_path: Path) -> None:
@@ -764,6 +782,7 @@ def test_seed_provider_auth_copies_only_auth_file(
         image=f"tth-{kind.value}:latest",
         auth_file=str(auth_file),
         home_volume=f"tth-{kind.value}-home",
+        daemon_source="/daemon/view/auth.json",
     )
 
     assert len(calls) == 1
@@ -774,7 +793,8 @@ def test_seed_provider_auth_copies_only_auth_file(
     assert calls[0]["mounts"] == [
         {
             "target": f"/seed/{target_filename}",
-            "source": str(auth_file),
+            # The daemon binds its own view of the proxy's file.
+            "source": "/daemon/view/auth.json",
             "type": "bind",
             "read_only": True,
         },
@@ -803,6 +823,7 @@ def test_seed_provider_auth_rejects_missing_configured_file(
             image=f"tth-{kind.value}:latest",
             auth_file=missing,
             home_volume=f"tth-{kind.value}-home",
+            daemon_source=missing,
         )
 
     assert excinfo.value.code is ErrorCode.SANDBOX_UNAVAILABLE

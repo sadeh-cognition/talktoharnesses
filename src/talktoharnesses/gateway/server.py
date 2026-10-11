@@ -60,6 +60,8 @@ class GatewayConfig(BaseModel):
     auth_file: str | None = None
     # Host bind identity used during reconciliation; the gateway opens auth_file.
     auth_source: str | None = None
+    # The daemon sources of the gateway's binds, also only for reconciliation.
+    mount_sources: dict[str, str] = Field(default_factory=dict)
     api_keys: dict[str, str] = Field(default_factory=dict, repr=False)
     cursor_login_file: str = "/state/cursor-login.json"
 
@@ -419,9 +421,7 @@ class GatewayEventLoop(asyncio.SelectorEventLoop):
         if flags & socket.AI_PASSIVE:
             return addresses
         try:
-            public = bool(addresses) and all(
-                public_address(str(item[4][0])) for item in addresses
-            )
+            public = bool(addresses) and all(public_address(str(item[4][0])) for item in addresses)
         except ValueError:
             public = False
         if not public:

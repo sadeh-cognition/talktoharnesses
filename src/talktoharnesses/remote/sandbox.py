@@ -14,7 +14,7 @@ import asyncio
 import logging
 import os
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,7 +33,15 @@ from talktoharnesses.remote.docker_ops import (
 )
 from talktoharnesses.remote.docker_ops import kind_slug as _kind_slug
 from talktoharnesses.remote.docker_ops import rewrite_loopback_url as rewrite_loopback_url
+from talktoharnesses.remote.host_paths import (
+    HOST_PATH_MAP_ENV,
+    HostPathMap,
+    HostPaths,
+    HostPathsUnavailable,
+    UnbindablePath,
+)
 from talktoharnesses.remote.sandbox_auth import AuthFileSpec as AuthFileSpec
+from talktoharnesses.remote.sandbox_auth import HostCredentials as HostCredentials
 from talktoharnesses.remote.sandbox_workspace import TOOLCHAIN_ENV as TOOLCHAIN_ENV
 from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupFailed as WorkspaceSetupFailed
 from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupOutcome as WorkspaceSetupOutcome
@@ -61,6 +69,16 @@ DEFAULT_ENV_PASSTHROUGH: dict[HarnessKind, tuple[str, ...]] = {
     HarnessKind.PRIME_AGENT: (),
     HarnessKind.MUSE: ("META_API_KEY",),
 }
+
+# Kinds whose sandboxes may start without any host credential. Unset, that is
+# OpenCode, whose free models need none (as every kind could before credentials
+# were checked); a value, even blank, replaces the default.
+CREDENTIAL_OPTIONAL_ENV = "TTH_SANDBOX_CREDENTIAL_OPTIONAL"
+DEFAULT_CREDENTIAL_OPTIONAL = frozenset({HarnessKind.OPENCODE})
+
+# An operator-only split test/embedding hook a kind may pass through: a Python
+# import path, not a credential.
+SPLIT_ADAPTER_FACTORY_ENV = "TTH_SPLIT_ADAPTER_FACTORY"
 
 _OTEL_ENDPOINT_ENV = "OTEL_EXPORTER_OTLP_ENDPOINT"
 _OTEL_HEADERS_ENV = "OTEL_EXPORTER_OTLP_HEADERS"
@@ -111,7 +129,13 @@ class SandboxConfig(BaseModel):
     # roots must live under one of them.
     mount_roots: tuple[str, ...] = ()
     env_passthrough: dict[HarnessKind, tuple[str, ...]] = {}
+    # Login files configured through TTH_SANDBOX_<KIND>_AUTH_FILE; default
+    # logins under $HOME are looked up on use (see auth_file), so logging in or
+    # out needs no restart.
     auth_files: dict[HarnessKind, str] = {}
+    # TTH_SANDBOX_CREDENTIAL_OPTIONAL: kinds whose sandboxes may start without
+    # any host credential (a free model, or a provider the project configures).
+    credential_optional: frozenset[HarnessKind] = frozenset()
     forward_otel_headers: bool = False
     health_timeout: float = 90.0
     health_poll_interval: float = 1.0
@@ -121,6 +145,14 @@ class SandboxConfig(BaseModel):
     # working directory; TTH_WORKSPACE_SETUP=0 is the operator kill switch.
     workspace_setup_enabled: bool = True
     workspace_setup_timeout: float = DEFAULT_WORKSPACE_SETUP_TIMEOUT
+    # TTH_HOST_PATH_MAP: the proxy's path prefixes and the paths the Docker
+    # daemon binds for them. None detects them when the proxy runs in a
+    # container (see host_paths); {} turns translation off.
+    host_path_map: dict[str, str] | None = None
+    # TTH_GATEWAY_NETWORK: an existing Docker network the proxy shares with
+    # the scope gateways, which it then reaches by container name instead of
+    # a published loopback port (a proxy in a container has no host loopback).
+    gateway_network: str | None = None
 
     @classmethod
     def from_env(cls, environ: dict[str, str] | None = None) -> SandboxConfig:
@@ -135,7 +167,7 @@ class SandboxConfig(BaseModel):
             raw = env.get(f"TTH_SANDBOX_ENV_{kind.value.upper()}")
             if raw is not None:
                 passthrough[kind] = tuple(name.strip() for name in raw.split(",") if name.strip())
-        auth_files = sandbox_auth.auth_files_from_env(env)
+        auth_files = sandbox_auth.configured_auth_files(env)
         home = env.get("HOME")
         raw_mount_roots = env.get("TTH_SANDBOX_MOUNT_ROOTS")
         if raw_mount_roots is not None:
@@ -143,18 +175,114 @@ class SandboxConfig(BaseModel):
         else:
             mount_roots = (str(Path(home) / "dev"),) if home else ()
         raw_setup_timeout = env.get("TTH_WORKSPACE_SETUP_TIMEOUT")
+        raw_optional = env.get(CREDENTIAL_OPTIONAL_ENV)
+        credential_optional = (
+            DEFAULT_CREDENTIAL_OPTIONAL
+            if raw_optional is None
+            else frozenset(
+                _harness_kind(name.strip(), CREDENTIAL_OPTIONAL_ENV)
+                for name in raw_optional.split(",")
+                if name.strip()
+            )
+        )
+        raw_path_map = env.get(HOST_PATH_MAP_ENV, "").strip()
+        host_path_map = (
+            {str(source): target for source, target in HostPathMap.parse(raw_path_map).entries}
+            if raw_path_map
+            else None
+        )
         return cls(
             ports=ports,
             image_tag=env.get("TTH_SANDBOX_IMAGE_TAG", "latest"),
             mount_roots=mount_roots,
             env_passthrough=passthrough,
             auth_files=auth_files,
+            credential_optional=credential_optional,
             forward_otel_headers=env.get("TTH_SANDBOX_FORWARD_OTEL_HEADERS") == "1",
             workspace_setup_enabled=env.get("TTH_WORKSPACE_SETUP") != "0",
             workspace_setup_timeout=(
                 float(raw_setup_timeout) if raw_setup_timeout else DEFAULT_WORKSPACE_SETUP_TIMEOUT
             ),
+            host_path_map=host_path_map,
+            gateway_network=env.get("TTH_GATEWAY_NETWORK", "").strip() or None,
         )
+
+    def host_credentials(self, kind: HarnessKind, environ: Mapping[str, str]) -> HostCredentials:
+        """``kind``'s credential sources: its auth file and the passthrough API keys
+        ``environ`` sets (``HOME`` there locates the default login).
+
+        A blank variable is no credential: Compose files pass optional keys as
+        ``KEY: ${KEY:-}``, and a blank API key would replace the host login.
+        """
+        names = tuple(
+            name for name in self.env_passthrough.get(kind, ()) if name != SPLIT_ADAPTER_FACTORY_ENV
+        )
+        return HostCredentials(
+            kind=kind,
+            auth_file=self.auth_file(kind, environ),
+            api_keys={name: value for name in names if (value := environ.get(name, "").strip())},
+            api_key_variables=names,
+            default_auth_file=sandbox_auth.default_auth_file(
+                environ, sandbox_auth.AUTH_FILE_DEFAULTS[kind]
+            ),
+            optional=kind in self.credential_optional,
+        )
+
+    def auth_file(self, kind: HarnessKind, environ: Mapping[str, str]) -> str | None:
+        """``kind``'s login file: the one configured at startup, else as ``environ``
+        resolves it now, so a default login created or deleted under its ``HOME``
+        needs no proxy restart. Setting the kind's variable, even blank, rules out
+        the default.
+        """
+        configured = self.auth_files.get(kind)
+        if configured is not None:
+            return configured
+        return sandbox_auth.auth_file_from_env(environ, sandbox_auth.AUTH_FILE_DEFAULTS[kind])
+
+    def current_auth_files(self, environ: Mapping[str, str]) -> list[str]:
+        """Every kind's login file, as :meth:`auth_file` finds it now."""
+        return [path for kind in HarnessKind if (path := self.auth_file(kind, environ))]
+
+    def split_adapter_factory(self, kind: HarnessKind, environ: Mapping[str, str]) -> str | None:
+        """The :data:`SPLIT_ADAPTER_FACTORY_ENV` hook, when the kind passes it through."""
+        if SPLIT_ADAPTER_FACTORY_ENV not in self.env_passthrough.get(kind, ()):
+            return None
+        return environ.get(SPLIT_ADAPTER_FACTORY_ENV, "").strip() or None
+
+    def host_paths(self, client_factory: Callable[[], Any] | None = None) -> HostPaths:
+        """A resolver for :attr:`host_path_map`; share one per proxy process.
+
+        ``client_factory`` defaults to :func:`docker_ops.docker_client`, looked
+        up when the resolver first needs Docker.
+        """
+        explicit = self.host_path_map
+        return HostPaths(
+            HostPathMap.from_mapping(explicit) if explicit is not None else None,
+            client_factory or (lambda: docker_ops.docker_client()),
+        )
+
+
+def _harness_kind(name: str, variable: str) -> HarnessKind:
+    """``name`` as a kind value (``prime_agent``) or image slug (``prime-agent``),
+    the form :mod:`talktoharnesses.remote.credential_table` prints."""
+    for kind in HarnessKind:
+        if name in (kind.value, _kind_slug(kind)):
+            return kind
+    known = ", ".join(_kind_slug(kind) for kind in HarnessKind)
+    raise ValueError(f"{variable} names an unknown harness {name!r} (known: {known})")
+
+
+def credentialed_kinds(environ: Mapping[str, str]) -> list[HarnessKind]:
+    """The kinds whose sandboxes can start under ``environ``, in :class:`HarnessKind`
+    order: they find a usable provider credential (``HOME`` there locates the
+    default logins), or ``TTH_SANDBOX_CREDENTIAL_OPTIONAL`` lets them start without.
+
+    Raises :class:`ValueError` for an invalid TalkToHarnesses environment.
+    """
+    config = SandboxConfig.from_env(dict(environ))
+    return [
+        kind for kind in HarnessKind if config.host_credentials(kind, environ).problem() is None
+    ]
 
 
 @dataclass(frozen=True)
@@ -211,6 +339,9 @@ class SandboxManager:
 
     config: SandboxConfig
     store: SandboxStore | None = None
+    # Translates bind sources for the daemon; created from the config on first
+    # use unless the owner shares one.
+    host_paths: HostPaths | None = None
     _locks: dict[HarnessKind, asyncio.Lock] = field(default_factory=dict[HarnessKind, asyncio.Lock])
     _endpoints: dict[HarnessKind, SplitEndpoint] = field(
         default_factory=dict[HarnessKind, SplitEndpoint]
@@ -239,6 +370,35 @@ class SandboxManager:
 
     def _port_for(self, kind: HarnessKind) -> int:
         return self.config.ports.get(kind, DEFAULT_PORTS[kind])
+
+    def _daemon_path(self, path: str | Path) -> str:
+        """Blocking on first use; the bind source the Docker daemon resolves for ``path``."""
+        if self.host_paths is None:
+            # Through _docker_client, so whatever replaces it reaches Docker here too.
+            self.host_paths = self.config.host_paths(lambda: self._docker_client(None))
+        try:
+            return self.host_paths.translate(path)
+        except UnbindablePath as exc:
+            raise DomainError(
+                ErrorCode.SANDBOX_UNAVAILABLE,
+                str(exc),
+                details={"reason": exc.reason, "path": str(path)},
+            ) from exc
+        except HostPathsUnavailable as exc:
+            raise DomainError(
+                ErrorCode.SANDBOX_UNAVAILABLE, str(exc), details={"reason": "docker_unavailable"}
+            ) from exc
+
+    def _bind(
+        self, mount_type: Any, target: str, source: str | Path, *, read_only: bool = False
+    ) -> Any:
+        """Blocking on first use; a bind mount of the proxy's ``source`` at ``target``.
+
+        Every bind goes through here, so none skips :meth:`_daemon_path`.
+        """
+        return mount_type(
+            target=target, source=self._daemon_path(source), type="bind", read_only=read_only
+        )
 
     def _mount_roots(self) -> tuple[str, ...]:
         """Host roots bind-mounted into every sandbox (patched by live gates)."""
@@ -419,14 +579,16 @@ class SandboxManager:
         return endpoint
 
     async def _start_container(self, kind: HarnessKind, token: str) -> None:
-        """Build the image when it is missing, then run the container.
+        """Check the prerequisites, build the image when it is missing, then run
+        the container.
 
-        Docker failures from either step become SANDBOX_UNAVAILABLE with a
+        Docker failures from any step become SANDBOX_UNAVAILABLE with a
         classified reason; subclasses override only the blocking steps.
         """
         from docker.errors import DockerException
 
         try:
+            await asyncio.to_thread(self._check_prerequisites, kind)
             await asyncio.to_thread(self._ensure_image, kind)
             await asyncio.to_thread(self._ensure_container, kind, token)
         except DockerException as exc:
@@ -568,8 +730,13 @@ class SandboxManager:
                 return False
         return True
 
-    def _docker_client(self, kind: HarnessKind) -> Any:
+    def _docker_client(self, kind: HarnessKind | None) -> Any:
+        """``kind`` names the sandbox in failures; ``None`` for work shared by every kind."""
         return docker_ops.docker_client(kind)
+
+    def _check_prerequisites(self, kind: HarnessKind) -> None:
+        """Blocking; raises what would fail the preparation, before an image
+        build (up to the build timeout) or any container work."""
 
     def _ensure_image(self, kind: HarnessKind) -> None:
         """Blocking; builds the split image locally when it is missing."""
@@ -706,7 +873,7 @@ class SandboxManager:
             # Identical container path: harness configs and git worktrees
             # embed absolute host paths.
             host_path = str(Path(root))
-            mounts.append(mount_type(target=host_path, source=host_path, type="bind"))
+            mounts.append(self._bind(mount_type, host_path, host_path))
         client.containers.run(
             image,
             name=name,

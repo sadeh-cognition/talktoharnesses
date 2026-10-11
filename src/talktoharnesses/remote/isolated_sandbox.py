@@ -8,8 +8,10 @@ import json
 import os
 import secrets
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 from tth_types.enums import ErrorCode, HarnessKind
@@ -18,10 +20,13 @@ from tth_types.harness import HarnessMcpServer
 from tth_types.sandbox import SandboxPolicyRevision
 
 from talktoharnesses.gateway.credentials import CredentialVault, UnsupportedCredential, atomic_json
-from talktoharnesses.gateway.routes import GATEWAY_HOST
+from talktoharnesses.gateway.routes import GATEWAY_HOST, GATEWAY_PORT
 from talktoharnesses.remote import custom_images, docker_ops, sandbox_auth, sandbox_rtk
+from talktoharnesses.remote.host_paths import HostPaths
 from talktoharnesses.remote.mcp_relay import ROUTES_FILE, ensure_mcp_relay, register_mcp_servers
 from talktoharnesses.remote.sandbox import (
+    SPLIT_ADAPTER_FACTORY_ENV,
+    HostCredentials,
     SandboxConfig,
     SandboxManager,
     SandboxStore,
@@ -33,6 +38,8 @@ from talktoharnesses.remote.sandbox_workspace import TOOLCHAIN_ENV
 from talktoharnesses.remote.scope_layout import SCOPE_LABEL, ScopeLayout
 
 GATEWAY_IMAGE = "tth-policy-gateway"
+# The gateway's proxy for its sandbox, which reaches it as GATEWAY_HOST.
+_GATEWAY_PROXY = f"http://{GATEWAY_HOST}:{GATEWAY_PORT}"
 CA_MOUNT_PATHS = ("/etc/tth/ca.pem", "/etc/ssl/certs/ca-certificates.crt")
 
 
@@ -41,10 +48,13 @@ class SandboxMounts(BaseModel):
 
     Docker Desktop can replace host paths with opaque VM paths. Keep that
     translation in private host state so reuse still checks exact sources.
+    ``requested`` holds the sources the proxy asked for, so a changed host path
+    map (``TTH_HOST_PATH_MAP`` or the detected mounts) recreates the container.
     """
 
     container_id: str
     sources: dict[str, str]
+    requested: dict[str, str] = {}
 
     @classmethod
     def inspect(cls, container: Any) -> SandboxMounts:
@@ -58,6 +68,15 @@ class SandboxMounts(BaseModel):
         )
 
 
+@dataclass(frozen=True)
+class _Prerequisites:
+    """What :meth:`IsolatedSandbox._check_prerequisites` found, for the container step."""
+
+    credentials: HostCredentials
+    gateway_network: str
+    gateway_ports: dict[str, tuple[str, None]]
+
+
 class IsolatedSandbox(SandboxManager):
     def __init__(
         self,
@@ -68,19 +87,23 @@ class IsolatedSandbox(SandboxManager):
         name: str,
         roots: tuple[str, ...],
         state_root: Path,
+        host_paths: HostPaths | None = None,
     ) -> None:
-        super().__init__(config, store=store)
+        super().__init__(config, store=store, host_paths=host_paths)
         self.revision = revision
         self.name = name
         self.roots = roots
         self.layout = ScopeLayout(name, state_root)
         self.state = self.layout.state
-        self.gateway_port = 0
+        # Where the proxy reaches the gateway, once it runs (see _gateway_address).
+        self.gateway_address = ("127.0.0.1", 0)
         self.gateway_image = f"{GATEWAY_IMAGE}:{config.image_tag}"
         # The image each kind's split container runs: its base image, or the
         # image derived from it by the policy's Dockerfile text.
         self._split_images: dict[HarnessKind, str] = {}
         self._users: set[object] = set()
+        # Checked before the image build, consumed by _ensure_container.
+        self._prerequisites: dict[HarnessKind, _Prerequisites] = {}
 
     def acquire(self, user: object) -> None:
         """Mark the scope in use by ``user`` until :meth:`release`."""
@@ -99,9 +122,17 @@ class IsolatedSandbox(SandboxManager):
         return self.name
 
     async def running_endpoint(self, kind: HarnessKind) -> SplitEndpoint | None:
+        """The ready endpoint, unless the proxy no longer reaches the gateway there.
+
+        A record made under another ``TTH_GATEWAY_NETWORK`` (the proxy moved into
+        a container, or out of one) names an address this process cannot reach;
+        the next preparation moves the gateway.
+        """
         endpoint = await super().running_endpoint(kind)
-        if endpoint is not None and await asyncio.to_thread(
-            self._container_running, self.layout.gateway
+        if (
+            endpoint is not None
+            and urlsplit(endpoint.base_url).hostname == self._gateway_host()
+            and await asyncio.to_thread(self._container_running, self.layout.gateway)
         ):
             return endpoint
         return None
@@ -168,10 +199,48 @@ class IsolatedSandbox(SandboxManager):
         return (*self.roots, *self.revision.policy.read_only_roots)
 
     def _port_for(self, kind: HarnessKind) -> int:
-        return self.gateway_port
+        return self.gateway_address[1]
 
     def _base_url(self, kind: HarnessKind) -> str:
-        return f"http://127.0.0.1:{self.gateway_port}/split"
+        host, port = self.gateway_address
+        return f"http://{host}:{port}/split"
+
+    def _gateway_placement(
+        self, client: Any, kind: HarnessKind
+    ) -> tuple[str, dict[str, tuple[str, None]]]:
+        """Blocking; the network the gateway joins besides the scope's own, and
+        the ports it publishes.
+
+        A proxy sharing ``TTH_GATEWAY_NETWORK`` with the gateways reaches them
+        by name, so nothing is published; otherwise the gateway publishes its
+        port on the host's loopback.
+        """
+        from docker.errors import NotFound
+
+        name = self.config.gateway_network
+        if not name:
+            return "bridge", {f"{GATEWAY_PORT}/tcp": ("127.0.0.1", None)}
+        try:
+            client.networks.get(name)
+        except NotFound:
+            raise DomainError(
+                ErrorCode.SANDBOX_UNAVAILABLE,
+                f"TTH_GATEWAY_NETWORK names the Docker network {name!r}, which does not exist",
+                details={"kind": kind.value, "reason": "gateway_network_missing"},
+            ) from None
+        return name, {}
+
+    def _gateway_host(self) -> str:
+        """The host this process reaches the scope's gateway on (see _gateway_address)."""
+        return self.layout.gateway if self.config.gateway_network else "127.0.0.1"
+
+    def _gateway_address(self, gateway: Any) -> tuple[str, int]:
+        """Where the proxy reaches the running ``gateway``: its published loopback
+        port, else its name on the shared network, whose DNS resolves it."""
+        published = gateway.attrs["NetworkSettings"]["Ports"].get(f"{GATEWAY_PORT}/tcp")
+        if published:
+            return "127.0.0.1", int(published[0]["HostPort"])
+        return self.layout.gateway, GATEWAY_PORT
 
     def _ensure_gateway_image(self, client: Any, kind: HarnessKind) -> None:
         from docker.errors import ImageNotFound
@@ -201,10 +270,47 @@ class IsolatedSandbox(SandboxManager):
                 timeout=self.config.build_timeout,
             )
 
+    def _credentials(self, kind: HarnessKind) -> HostCredentials:
+        """Blocking; the kind's credential sources, or the reason it has none."""
+        credentials = self.config.host_credentials(kind, os.environ)
+        problem = credentials.problem()
+        if problem is not None:
+            raise problem
+        return credentials
+
+    def _check_prerequisites(self, kind: HarnessKind) -> None:
+        """Blocking; before any image build or container work, a kind without a
+        usable credential, a bind source the daemon cannot reach (the state
+        directory, the login, a project or read-only root), and a missing
+        gateway network fail first."""
+        credentials = self._credentials(kind)
+        self._daemon_path(self.state)
+        if credentials.auth_file:
+            self._daemon_path(Path(credentials.auth_file).resolve().parent)
+        self._requested_sources()
+        network, ports = self._gateway_placement(self._docker_client(kind), kind)
+        self._prerequisites[kind] = _Prerequisites(credentials, network, ports)
+
+    def _checked_prerequisites(self, kind: HarnessKind) -> _Prerequisites:
+        """Blocking; what :meth:`_check_prerequisites` found, checking now when it
+        did not run. The login is checked again: an image build may have taken
+        minutes, and a login gone since must fail as such."""
+        checked = self._prerequisites.pop(kind, None)
+        if checked is None:
+            self._check_prerequisites(kind)
+            checked = self._prerequisites.pop(kind)
+        elif (problem := checked.credentials.problem()) is not None:
+            raise problem
+        return checked
+
     def _ensure_container(self, kind: HarnessKind, token: str) -> None:
         from docker.errors import NotFound
         from docker.types import Mount
 
+        prerequisites = self._checked_prerequisites(kind)
+        credentials = prerequisites.credentials
+        auth_file, keys = credentials.auth_file, credentials.api_keys
+        adapter_factory = self.config.split_adapter_factory(kind, os.environ)
         with self.layout.locked():
             self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
             client = self._docker_client(kind)
@@ -216,15 +322,6 @@ class IsolatedSandbox(SandboxManager):
                     {"seed": secrets.token_hex(32), "split_token": secrets.token_urlsafe(32)},
                 )
             identity = json.loads(identity_path.read_text())
-            auth_file = self.config.auth_files.get(kind)
-            keys = {
-                key: os.environ[key]
-                for key in self.config.env_passthrough.get(kind, ())
-                if key in os.environ
-            }
-            # Existing operator-only split test/embedding override is a Python
-            # import path, not a credential. All credential sources stay proxied.
-            adapter_factory = keys.pop("TTH_SPLIT_ADAPTER_FACTORY", None)
             vault = CredentialVault(
                 kind=kind,
                 seed=identity["seed"],
@@ -272,7 +369,7 @@ class IsolatedSandbox(SandboxManager):
                         "from mitmproxy.certs import CertStore; "
                         "CertStore.from_store('/state/ca', 'mitmproxy', 2048)"
                     ],
-                    mounts=[Mount(target="/state", source=str(self.state), type="bind")],
+                    mounts=[self._bind(Mount, "/state", self.state)],
                     network_disabled=True,
                     cap_drop=["ALL"],
                     security_opt=["no-new-privileges:true"],
@@ -292,6 +389,7 @@ class IsolatedSandbox(SandboxManager):
                         auth_file=str(virtual_file),
                         image=image,
                         home_volume=self.layout.home_volume,
+                        daemon_source=self._daemon_path(virtual_file),
                     )
                 sandbox_rtk.seed_rtk_config(
                     client, Mount, kind=kind, image=image, home_volume=self.layout.home_volume
@@ -300,24 +398,24 @@ class IsolatedSandbox(SandboxManager):
                     **TOOLCHAIN_ENV,
                     **virtual_env,
                     "TTH_SPLIT_TOKEN": identity["split_token"],
-                    "HTTPS_PROXY": f"http://{GATEWAY_HOST}:8080",
-                    "https_proxy": f"http://{GATEWAY_HOST}:8080",
+                    "HTTPS_PROXY": _GATEWAY_PROXY,
+                    "https_proxy": _GATEWAY_PROXY,
                     "NO_PROXY": "localhost,127.0.0.1,::1",
                     "no_proxy": "localhost,127.0.0.1,::1",
                     "NODE_USE_ENV_PROXY": "1",
                     "NODE_EXTRA_CA_CERTS": "/etc/tth/ca.pem",
-                    "npm_config_proxy": f"http://{GATEWAY_HOST}:8080",
-                    "npm_config_https_proxy": f"http://{GATEWAY_HOST}:8080",
+                    "npm_config_proxy": _GATEWAY_PROXY,
+                    "npm_config_https_proxy": _GATEWAY_PROXY,
                     "npm_config_cafile": "/etc/tth/ca.pem",
                     "SSL_CERT_FILE": "/etc/tth/ca.pem",
                     "REQUESTS_CA_BUNDLE": "/etc/tth/ca.pem",
                     "UV_NATIVE_TLS": "true",
                     "OTEL_SDK_DISABLED": "true",
                     "NODE_NO_WARNINGS": "1",
-                    "TTH_COMMAND_CHECK_URL": f"http://{GATEWAY_HOST}:8080/__tth/command-check",
+                    "TTH_COMMAND_CHECK_URL": f"{_GATEWAY_PROXY}/__tth/command-check",
                 }
                 if adapter_factory:
-                    environment["TTH_SPLIT_ADAPTER_FACTORY"] = adapter_factory
+                    environment[SPLIT_ADAPTER_FACTORY_ENV] = adapter_factory
                 self._reconcile_container(
                     client,
                     Mount,
@@ -332,15 +430,16 @@ class IsolatedSandbox(SandboxManager):
             sandbox = client.containers.get(self.name)
             sandbox.reload()
             address = sandbox.attrs["NetworkSettings"]["Networks"][network_name]["IPAddress"]
-            gateway_mounts = [Mount(target="/state", source=str(self.state), type="bind")]
+            gateway_binds: dict[str, Path] = {"/state": self.state}
             gateway_auth = None
             source = None
             if auth_file:
                 source = Path(auth_file).resolve(strict=True)
-                gateway_mounts.append(
-                    Mount(target="/credentials", source=str(source.parent), type="bind")
-                )
+                gateway_binds["/credentials"] = source.parent
                 gateway_auth = "/credentials/" + source.name
+            gateway_mounts = [
+                self._bind(Mount, target, bound) for target, bound in gateway_binds.items()
+            ]
             gateway_config = {
                 # The gateway never needs the image text, and older gateway
                 # images reject the field.
@@ -354,6 +453,10 @@ class IsolatedSandbox(SandboxManager):
                 "split_address": address,
                 "auth_file": gateway_auth,
                 "auth_source": str(source) if source is not None else None,
+                # A changed host path map moves the binds, so the gateway is recreated.
+                "mount_sources": {
+                    target: self._daemon_path(bound) for target, bound in gateway_binds.items()
+                },
                 "api_keys": keys,
             }
             config_path = self.layout.config_file
@@ -361,6 +464,8 @@ class IsolatedSandbox(SandboxManager):
                 not config_path.exists() or json.loads(config_path.read_text()) != gateway_config
             )
             gateway_name = self.layout.gateway
+            gateway_network = prerequisites.gateway_network
+            gateway_ports = prerequisites.gateway_ports
             try:
                 gateway = client.containers.get(gateway_name)
                 # Compare the recorded image id: after a rebuild the old image
@@ -372,6 +477,7 @@ class IsolatedSandbox(SandboxManager):
                     config_changed
                     or gateway.status != "running"
                     or gateway.attrs["Image"] != client.images.get(self.gateway_image).id
+                    or gateway_network not in gateway.attrs["NetworkSettings"]["Networks"]
                 ):
                     gateway.remove(force=True)
                     gateway = None
@@ -385,8 +491,8 @@ class IsolatedSandbox(SandboxManager):
                     self.gateway_image,
                     name=gateway_name,
                     mounts=gateway_mounts,
-                    network="bridge",
-                    ports={"8080/tcp": ("127.0.0.1", None)},
+                    network=gateway_network,
+                    ports=gateway_ports,
                     cap_drop=["ALL"],
                     security_opt=["no-new-privileges:true"],
                     sysctls={"net.ipv4.ip_forward": "0", "net.ipv6.conf.all.forwarding": "0"},
@@ -401,9 +507,7 @@ class IsolatedSandbox(SandboxManager):
             if gateway.status != "running":
                 gateway.start()
             gateway.reload()
-            self.gateway_port = int(
-                gateway.attrs["NetworkSettings"]["Ports"]["8080/tcp"][0]["HostPort"]
-            )
+            self.gateway_address = self._gateway_address(gateway)
             # Sessions configured by an earlier proxy process keep their
             # gateway MCP URLs; serve those routes again.
             if (self.state / ROUTES_FILE).exists():
@@ -428,12 +532,9 @@ class IsolatedSandbox(SandboxManager):
             "/data",
             *CA_MOUNT_PATHS,
         }
-        recorded_mounts = self.layout.mounts_file
         return (
             image in (container.image.tags or [])
-            and recorded_mounts.exists()
-            and SandboxMounts.model_validate_json(recorded_mounts.read_text())
-            == SandboxMounts.inspect(container)
+            and self._mounts_match(container)
             and set(mounts) == expected_paths
             and all(actual_env.get(key) == value for key, value in environment.items())
             and set(attrs["NetworkSettings"]["Networks"]) == {self.layout.network}
@@ -454,6 +555,37 @@ class IsolatedSandbox(SandboxManager):
             )
         )
 
+    def _mounts_match(self, container: Any) -> bool:
+        """Blocking; ``container`` has the binds recorded at its creation, and
+        those are the sources the current host path map asks for."""
+        recorded_file = self.layout.mounts_file
+        if not recorded_file.exists():
+            return False
+        recorded = SandboxMounts.model_validate_json(recorded_file.read_text())
+        inspected = SandboxMounts.inspect(container)
+        return (
+            recorded.container_id == inspected.container_id
+            and recorded.sources == inspected.sources
+            and recorded.requested == self._requested_sources()
+        )
+
+    def _split_binds(self) -> dict[str, tuple[Path | str, bool]]:
+        """The split container's binds: target, the proxy's source, read-only."""
+        certificate = self.state / "ca-public.pem"
+        return {
+            **{target: (certificate, True) for target in CA_MOUNT_PATHS},
+            # Identical container paths: harness configs and git worktrees
+            # embed absolute host paths.
+            **{root: (root, False) for root in self.roots},
+            **{root: (root, True) for root in self.revision.policy.read_only_roots},
+        }
+
+    def _requested_sources(self) -> dict[str, str]:
+        """Blocking on first use; the daemon source of each split bind."""
+        return {
+            target: self._daemon_path(source) for target, (source, _) in self._split_binds().items()
+        }
+
     def _create_container(
         self,
         client: Any,
@@ -468,18 +600,8 @@ class IsolatedSandbox(SandboxManager):
             mount_type(target="/home/agent", source=self.layout.home_volume, type="volume"),
             mount_type(target="/data", source=self.layout.data_volume, type="volume"),
             *(
-                mount_type(
-                    target=target,
-                    source=str(self.state / "ca-public.pem"),
-                    type="bind",
-                    read_only=True,
-                )
-                for target in CA_MOUNT_PATHS
-            ),
-            *(mount_type(target=root, source=root, type="bind") for root in self.roots),
-            *(
-                mount_type(target=root, source=root, type="bind", read_only=True)
-                for root in self.revision.policy.read_only_roots
+                self._bind(mount_type, target, source, read_only=read_only)
+                for target, (source, read_only) in self._split_binds().items()
             ),
         ]
         container = client.containers.run(
@@ -499,4 +621,7 @@ class IsolatedSandbox(SandboxManager):
             labels={SCOPE_LABEL: name},
         )
         container.reload()
-        atomic_json(self.layout.mounts_file, SandboxMounts.inspect(container).model_dump())
+        recorded = SandboxMounts.inspect(container).model_copy(
+            update={"requested": self._requested_sources()}
+        )
+        atomic_json(self.layout.mounts_file, recorded.model_dump())

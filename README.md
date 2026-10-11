@@ -71,9 +71,10 @@ choose the OTLP/HTTP collector endpoint (unset means
 with `OTEL_SDK_DISABLED=true` and do not receive host collector credentials.
 
 The host process (`host/settings.py`) loads an env file with python-dotenv
-before reading any setting: `TTH_ENV_FILE` if set, else
-`~/.config/agentbahn/env` (shared with agentbahn so both services point at the
-same collector), else `.env` in the repo root. A missing file is fine, and
+before reading any setting: `TTH_ENV_FILE` if set, else agentbahn's own
+override `AGENTBAHN_ENV_FILE`, else `~/.config/agentbahn/env` (shared with
+agentbahn so both services point at the same collector), else `.env` in the
+repo root. A missing file is fine, and
 variables already in the process environment take precedence.
 
 ## Quick start (Django)
@@ -156,6 +157,26 @@ from talktoharnesses.django.auth import issue_token_sync
 user, _ = get_user_model().objects.get_or_create(username="example-client")
 print(issue_token_sync(user).token)
 '
+```
+
+For deployment scripts, `talktoharnesses_issue_token` does the same idempotently:
+it creates the service user (`--username`, default `agentbahn`) with an unusable
+password if needed, and reuses the current token (from `--current-token-file`,
+else the `TALKTOHARNESSES_API_TOKEN` variable, else the `--output-file`) while it
+authenticates for that user and expires no sooner than `--min-valid-days`
+(default 7) from now. A current token that was replaced since (rotated
+through the API, or reissued through the admin) is left alone while the
+replacement is valid, so the client holding it keeps working: the command
+warns and prints `"replaced": true` without a token. Only the token the client
+reads counts for that (the `--output-file` one when given, so a missing file
+always gets a token), and never one that still authenticates. Otherwise, or with
+`--force`, it issues a new one. It prints `{"username", "token",
+"expires_at", "reused"}` as JSON; with `--output-file PATH` it writes only
+the bare token to `PATH` (mode 0600, replaced atomically) and leaves `token`
+out of the output:
+
+```bash
+python manage.py talktoharnesses_issue_token --output-file /run/secrets/tth-token
 ```
 
 Treat the printed value as a secret. Pass it as a bearer token:
@@ -271,7 +292,7 @@ MCP URLs carrying userinfo or a query string are rejected.
 ## Development
 
 ```bash
-uv sync --extra django --extra client --extra gateway
+uv sync --extra host    # django, client and gateway: what host/ runs with
 uv run ruff check .
 uv run ruff format --check .
 uv run pyrefly check

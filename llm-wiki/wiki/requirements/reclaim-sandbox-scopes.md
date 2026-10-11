@@ -38,7 +38,12 @@ A reaper started with the ASGI lifespan reclaims scopes in two tiers.
 - **Session state is kept longer.** The `-home` and `-data` volumes, the
   private state directory and the sandbox row are purged in two cases: when a
   host path the scope mounts no longer exists (its worktree was deleted), or
-  after the purge idle period (default 90 days, `0` keeps them).
+  after the purge idle period (default 90 days, `0` keeps them). A missing
+  path under a `TTH_SANDBOX_MOUNT_ROOTS` entry that is itself missing or empty,
+  or under no configured entry any more, does not count: the root is
+  unmounted (a proxy container started without it, or the operator dropped
+  it), so the pass logs a warning and keeps the scope. Every missing path is
+  judged, so the order of a scope's mounts never changes the outcome.
 
 Only scopes whose state directory is under the proxy's sandbox state root are
 considered. The directory proves ownership and holds the evidence of use, so
@@ -151,6 +156,8 @@ associated uncommitted worktree changes.
 - dead and idle stops that keep volumes and state
 - purges on a missing worktree and after the purge period, and purges
   disabled with `0`
+- no purge while the worktree's mount root is missing, empty or no longer
+  configured, whichever order the scope's missing paths come in
 - scopes in use, released scopes, and use recorded while reclaiming is off
 - on-demand stops that keep volumes, state and row, and refuse scopes in use
 - scopes owned by another state root, symlinks and foreign names

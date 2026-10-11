@@ -30,13 +30,14 @@ class ScopedSandboxManager:
         store: SandboxStore,
         policies: SandboxPolicyStore,
         state_root: Path | None = None,
-        client_factory: Callable[[], Any] = docker_ops.docker_client,
+        client_factory: Callable[[], Any] | None = None,
     ) -> None:
         self.config = config
         self.store = store
         self.policies = policies
-        # Blocking; how reclaiming and the reaper reach Docker.
-        self.client_factory = client_factory
+        # Blocking; how reclaiming and the reaper reach Docker (docker_ops.docker_client,
+        # looked up on use, by default).
+        self.client_factory = client_factory or (lambda: docker_ops.docker_client())
         self.state_root = (
             state_root
             or Path(
@@ -44,7 +45,13 @@ class ScopedSandboxManager:
             ).expanduser()
         ).resolve()
         self.instances: dict[str, IsolatedSandbox] = {}
+        # One resolver for every scope: in a container it inspects it once.
+        self.host_paths = config.host_paths(self.client_factory)
         self._retiring: dict[str, asyncio.Future[None]] = {}
+
+    def _credential_sources(self) -> list[Path]:
+        """Blocking; every kind's current login file, resolved."""
+        return [Path(source).resolve() for source in self.config.current_auth_files(os.environ)]
 
     async def for_configuration(self, configuration: HarnessConfiguration) -> IsolatedSandbox:
         ref = configuration.sandbox_policy
@@ -95,6 +102,7 @@ class ScopedSandboxManager:
                 "Read-only dependencies must be outside the writable project roots.",
             )
         allowed = tuple(Path(path).resolve() for path in self.config.mount_roots)
+        credentials = await asyncio.to_thread(self._credential_sources)
         for raw in (*roots, *revision.policy.read_only_roots):
             path = Path(raw)
             if not any(path.is_relative_to(parent) for parent in allowed):
@@ -106,10 +114,7 @@ class ScopedSandboxManager:
                 raise DomainError(
                     ErrorCode.SANDBOX_POLICY_DENIED, "Gateway state cannot be mounted."
                 )
-            if any(
-                Path(source).resolve().is_relative_to(path)
-                for source in self.config.auth_files.values()
-            ):
+            if any(source.is_relative_to(path) for source in credentials):
                 raise DomainError(
                     ErrorCode.SANDBOX_POLICY_DENIED, "Host credentials cannot be mounted."
                 )
@@ -128,6 +133,7 @@ class ScopedSandboxManager:
                 name=name,
                 roots=roots,
                 state_root=self.state_root,
+                host_paths=self.host_paths,
             )
         return self.instances[name]
 

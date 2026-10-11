@@ -37,6 +37,10 @@ all = [
 gateway = [
     "mitmproxy>=12,<13 ; python_full_version >= '3.12'",
 ]
+# What the Django host (host/) runs with: the proxy, the client and the gateway.
+host = [
+    "talktoharnesses[django,client,gateway]",
+]
 
 [dependency-groups]
 dev = [

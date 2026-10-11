@@ -712,3 +712,126 @@ rejects the response, naming only the field keys; the gateway logs them as
 `tests/unit/gateway/test_sandbox_policy.py` and
 `tests/unit/gateway/test_gateway_http.py`. Record the behavior in
 [Project sandbox policies](requirements/project-sandbox-policies.md).
+
+## [2026-10-09] update | Streamline installing and running the proxy
+
+Against baseline `e36de36` plus this working tree: a
+`talktoharnesses_issue_token` command issues or keeps a service user's API
+token for deployment scripts; `host/settings.py` reads `*_FILE` keys, a
+generated `TTH_SECRETS_DIR` and `TALKTOHARNESSES_TOKEN_TTL_DAYS`; split and
+gateway images reuse a host GID the base image has; a kind without credentials
+fails with `credential_missing` naming the fixes, and a missing configured
+login with `auth_file_missing`. For running the proxy in a container,
+`TTH_GATEWAY_NETWORK` reaches scope gateways by name, bind sources are
+translated through `TTH_HOST_PATH_MAP` or the container's own mounts, the
+reaper keeps scopes whose mount root is unmounted, and `deploy/proxy.Dockerfile`
+with its entrypoint packages the proxy. A WSL2 Docker Desktop spike completed
+Claude turns through the container. An API key variable that is set but empty
+no longer counts as a credential (`IsolatedSandbox._credential_sources`,
+`tests/unit/remote/test_isolated_sandbox.py`): Agentbahn's Compose test passed
+`ANTHROPIC_API_KEY=` and the sandbox's Claude sent the blank key instead of the
+mounted login, which Anthropic refused with 401. Recorded in
+[Deployment](operations/deployment.md),
+[Authenticate with JWT](requirements/authenticate-with-jwt.md),
+[Reclaim sandbox scopes](requirements/reclaim-sandbox-scopes.md) and
+[Project sandbox policies](requirements/project-sandbox-policies.md).
+
+## [2026-10-10] update | One credential model, the host extra, and the shared env file
+
+Against baseline `e36de36` plus this working tree, after a review of the
+streamlined installation:
+
+- `SandboxConfig.host_credentials` returns a `HostCredentials` whose
+  `problem()` decides whether a kind's sandboxes can start; both
+  `IsolatedSandbox._ensure_container` and the new `credentialed_kinds(environ)`
+  use it, so Agentbahn's doctor asks TTH which harnesses are ready instead of
+  re-deriving it. The credential errors' messages are the public ones from
+  `tth_types.errors.public_message`, not a second rendering.
+- `python -m talktoharnesses.remote.credential_table` prints each kind's login
+  file variable, default path and API key variables for installers.
+- The gateway's own `credential_missing` denial was removed: the proxy refuses
+  a kind without credentials before it writes any gateway configuration, so
+  that path could not run. Scoped gateways keep `GATEWAY_PORT` from
+  `gateway.routes`, the proxy's address for a gateway is read once it runs,
+  and every bind mount goes through `SandboxManager._bind`.
+- A `host` extra (`django`, `client`, `gateway`) is what the Django host runs
+  with; `host/settings.py` also honours `AGENTBAHN_ENV_FILE` after
+  `TTH_ENV_FILE`, and an unreadable `*_FILE` secret is `ImproperlyConfigured`.
+
+Recorded in [Project sandbox policies](requirements/project-sandbox-policies.md)
+and [Development Guidelines](operations/development-guidelines.md).
+
+## [2026-10-11] update | Fixes from a review of the streamlined installation
+
+Against baseline `e36de36` plus this working tree, after a code review:
+
+- `host/settings.py` treats blank key variables as unset, as the container
+  entrypoint does, refuses its fixed local-development keys when `TTH_DEBUG`
+  is off, and rejects a blank-but-set or non-positive
+  `TALKTOHARNESSES_TOKEN_TTL_DAYS` with `ImproperlyConfigured` (blank keeps
+  30). The entrypoint generates missing keys in `serve` and `manage` as the
+  service user, so a container started with `--user` gets them too.
+- The proxy image no longer sets `TTH_DATA_DIR`, which pinned nothing: each
+  data path variable moves on its own, and a blank one keeps its default.
+- Split and gateway images refuse UID or GID 0, which `useradd --non-unique`
+  would have accepted.
+- In a container, bind source translation never falls back to untranslated
+  paths when Docker cannot be reached (`docker_unavailable`, retried), refuses
+  paths under no bind mount (`path_not_bind_mounted`), finds its own container
+  by full id before hostname and never by a container name, and maps Docker
+  Desktop for macOS's `/host_mnt/<path>` to the host path. The default Docker
+  client and container check are looked up on use, through the manager's own
+  `_docker_client`.
+- The credential, bind path and `TTH_GATEWAY_NETWORK` checks run in
+  `_check_prerequisites`, before any image build or container. A default login
+  created after startup is found without a restart, and
+  `TTH_SANDBOX_CREDENTIAL_OPTIONAL` lets listed kinds start without a
+  credential.
+- `talktoharnesses_issue_token` keeps a token that was rotated through the API
+  or issued elsewhere while it is valid, instead of invalidating it on every
+  `serve`.
+
+Recorded in [Deployment](operations/deployment.md),
+[Authenticate with JWT](requirements/authenticate-with-jwt.md) and
+[Project sandbox policies](requirements/project-sandbox-policies.md).
+
+## [2026-10-11] update | Fixes from a second review of the streamlined installation
+
+Against baseline `e36de36` plus this working tree, after an `xhigh` code review:
+
+- `.dockerignore` excludes `*.sqlite3*`, `*.jsonl`, `*.log` and coverage
+  output anywhere in the tree; the bare patterns matched only the context
+  root, so `deploy/proxy.Dockerfile`'s `COPY . .` took in `host/db.sqlite3`.
+- `talktoharnesses_issue_token` treats only the token the client reads (the
+  `--output-file` one when given) as replaced, and never while a candidate
+  still authenticates: an older variable token no longer stops the renewal of
+  a current token close to expiry, and a missing token file always gets one.
+  Writing goes through the gateway's `atomic_write_text`.
+- The proxy entrypoint refuses to hand `/`, system directories and directories
+  holding a project root to `HOST_UID` recursively, and leaves a read-only
+  data directory as it is; `host/settings.py` refuses root over a database or
+  log directory another user owns (`docker exec` runs as root).
+- `IsolatedSandbox` records the bind sources it asked for, beside those Docker
+  reports, and puts the gateway's in its configuration (`mount_sources`), so a
+  changed host path map recreates both. Project and read-only roots are
+  translated in `_check_prerequisites`, whose credentials and gateway
+  placement `_ensure_container` reuses. `running_endpoint` ignores a record
+  whose gateway host belongs to another `TTH_GATEWAY_NETWORK` setting.
+- Default logins are looked up on use (`sandbox_auth.configured_auth_files`
+  keeps only `TTH_SANDBOX_<KIND>_AUTH_FILE` paths), so a logout falls back to
+  an API key as `credentialed_kinds` reports. `TTH_SANDBOX_CREDENTIAL_OPTIONAL`
+  accepts image slugs (`prime-agent`) and defaults to `opencode`, keeping its
+  free models working after the upgrade. Credential messages give API clients
+  the login relative to `$HOME`; only the host log has absolute paths.
+- The reaper judges every missing mount of a scope and keeps scopes whose
+  path lies under no configured mount root.
+
+Tests: `tests/unit/django/test_issue_token_command.py`,
+`tests/test_proxy_entrypoint.py`, `tests/unit/test_host_settings.py`,
+`tests/unit/remote/test_isolated_sandbox.py`,
+`tests/unit/remote/test_sandbox_and_registry.py` and
+`tests/unit/remote/test_scope_reaper.py`. Recorded in
+[Deployment](operations/deployment.md),
+[Authenticate with JWT](requirements/authenticate-with-jwt.md),
+[Reclaim sandbox scopes](requirements/reclaim-sandbox-scopes.md) and
+[Project sandbox policies](requirements/project-sandbox-policies.md).

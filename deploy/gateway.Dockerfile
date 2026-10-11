@@ -3,7 +3,11 @@ FROM python:3.12-slim-bookworm
 COPY --from=uv /uv /usr/local/bin/uv
 ARG UID=1000
 ARG GID=1000
-RUN groupadd --gid ${GID} gateway && useradd --uid ${UID} --gid ${GID} --create-home gateway
+# Reuse a host GID or UID the base image already has (macOS's GID 20 is dialout),
+# but never root's: --non-unique would accept them.
+RUN if [ "${UID}" = 0 ] || [ "${GID}" = 0 ]; then echo "UID and GID must be the host user's, not root's: gateway would run as root" >&2; exit 1; fi \
+    && (getent group ${GID} >/dev/null || groupadd --gid ${GID} gateway) \
+    && useradd --non-unique --uid ${UID} --gid ${GID} --create-home gateway
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY tth-types ./tth-types

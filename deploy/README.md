@@ -82,7 +82,10 @@ Agentbahn's project Sandbox settings handle this lifecycle.
 
 `ScopedSandboxManager` records scope identities in `talktoharnesses_sandbox`
 and reuses compatible containers across proxy restarts. The gateway exposes an
-ephemeral loopback port for host control; the split exposes no host port.
+ephemeral loopback port for host control; the split exposes no host port. With
+`TTH_GATEWAY_NETWORK` set (a proxy in a container, see
+[Running the proxy in a container](#running-the-proxy-in-a-container)) the
+gateway publishes nothing and the proxy reaches it by container name instead.
 Startup/builds can return `sandbox_preparing`; retry shortly.
 
 `TTH_SANDBOX_MOUNT_ROOTS` (default `$HOME/dev`) limits which host paths policies
@@ -94,6 +97,23 @@ mounted into agents.
 Tuning environment:
 
 - `TTH_SANDBOX_MOUNT_ROOTS`: colon-separated operator-approved mount roots.
+- `TTH_GATEWAY_NETWORK`: name of an existing Docker network the proxy is
+  attached to. Each scope gateway joins it (besides its internal scope
+  network) without publishing a host port, and the proxy uses
+  `http://<scope>-gateway:8080/split` for the split and its health checks.
+  A missing network fails preparation with `sandbox_unavailable`, reason
+  `gateway_network_missing`, before any image build or container. Unset keeps
+  the loopback port.
+- `TTH_HOST_PATH_MAP`: where the Docker daemon finds the proxy's paths, for
+  the bind mounts TTH asks it to create (projects, read-only roots, the
+  scope state directory and CA certificate, the credential directory). A JSON
+  object of `{"<path in the proxy>": "<path the daemon binds>"}`; the longest
+  matching prefix wins, whole path components only, and other paths pass
+  unchanged (unlike the detected map, which refuses them). `{}` turns
+  translation off. Unset, a proxy in a container reads
+  its own bind mounts through the Docker API (see
+  [Running the proxy in a container](#running-the-proxy-in-a-container)); a
+  proxy on the host uses its paths as they are.
 - `TTH_SANDBOX_IMAGE_TAG`: tag shared by split and gateway images.
 - `TTH_SANDBOX_STATE_DIR`: private gateway state, default
   `$HOME/.local/state/talktoharnesses/sandboxes`; keep it outside project mounts.
@@ -106,7 +126,27 @@ Tuning environment:
   `.codex/auth.json`, `.claude/.credentials.json`,
   `.local/share/opencode/auth.json`, `.prime/config.json`, and `.config/muse/auth.json`.
   Log in on the host; do not log in inside agent containers. Unsupported native
-  secret formats fail with `credential_proxy_unsupported`.
+  secret formats fail with `credential_proxy_unsupported`. A kind with neither
+  a credential file nor one of its API key variables fails with
+  `sandbox_unavailable`, reason `credential_missing`, whose message names the
+  expected file (relative to the proxy's `$HOME`; the host log has the full
+  path), the `TTH_SANDBOX_<KIND>_AUTH_FILE` variable and the API key
+  variables. Both checks run before any image build or container. Default
+  logins are looked up on each preparation: one created after the proxy
+  started is found without a restart, and after a logout an API key that is
+  set takes over. A configured auth file (the variable set) that does not
+  exist fails with reason `auth_file_missing`, naming the variable (the host
+  log adds the path), and is logged at startup.
+- `TTH_SANDBOX_CREDENTIAL_OPTIONAL`: comma-separated kinds (such as
+  `opencode,muse`; kind values or the image slugs `credential_table` prints,
+  so `prime-agent` and `prime_agent` both work) whose sandboxes start without
+  any host credential, for a free model or a provider the project configures
+  itself. Unset, it is `opencode`, whose free models need none; set it, even
+  blank, to change that. A configured auth file that does not exist still
+  fails. An unknown kind fails startup. Installers read these
+  defaults from `python -m talktoharnesses.remote.credential_table`, one
+  `kind|auth file variable|login under $HOME|API key variables` line per kind,
+  which runs in the proxy image without Django settings.
 
 The gateway substitutes credentials only on admitted provider authentication
 fields, rotates host refresh tokens under a file lock, verifies upstream TLS,
@@ -173,7 +213,10 @@ per Agentbahn workflow run) adds a scope. The proxy reclaims them in two tiers:
   keep harness sessions and caches, so old conversations still resume
   natively. They are purged when a host path the scope mounts no longer exists
   (its worktree was deleted), or after `TTH_SANDBOX_PURGE_IDLE_SECONDS`
-  (default 7776000, 90 days; `0` keeps them).
+  (default 7776000, 90 days; `0` keeps them). A missing path under a
+  `TTH_SANDBOX_MOUNT_ROOTS` entry that is itself missing or empty does not
+  count: that root is not mounted (a proxy container started without it, a
+  detached drive), so the pass logs a warning and keeps the scope.
 
 Each scope needs its own Docker network, and Docker's default address pools
 allow only about 30 bridge networks. Keep the container idle period short, or
@@ -209,6 +252,156 @@ using, deletes the lock files of derived images that are gone, and skips image
 cleanup when Docker is unreachable. Images rebuilt before the `tth.image`
 label existed are not recognized; remove those once with `docker image prune`.
 BuildKit's build cache is not touched; reclaim it with `docker builder prune`.
+
+## Running the proxy in a container
+
+`deploy/proxy.Dockerfile` packages the proxy for a single-host bundle, such as
+a Docker Compose file that runs Agentbahn beside it. Build it from the repo
+root with `TAG=<tag> docker buildx bake proxy` (image `tth-proxy:<tag>`). The
+image holds the whole repository, so it can build missing split and gateway
+images from their contexts, plus the docker CLI with buildx and git. The proxy
+still drives the host's Docker daemon through its socket: sandboxes, gateways
+and images are created next to the proxy container, not inside it.
+
+Mounts:
+
+| Mount | Why |
+|---|---|
+| `/var/run/docker.sock` | the daemon the proxy drives |
+| every project root at its host path, e.g. `-v "$HOME/dev:$HOME/dev"` | sandboxes mount projects at the paths clients name (harness configurations and Git worktrees embed absolute paths); list them in `TTH_SANDBOX_MOUNT_ROOTS` |
+| each provider login directory at its host path, e.g. `-v "$HOME/.claude:$HOME/.claude"` | the gateway reads the host login and rotates it in place; mount the directory, not the file, and name the file with `TTH_SANDBOX_<KIND>_AUTH_FILE` (the container's `$HOME` is not yours) |
+| a host directory at `/var/lib/tth`, e.g. `-v "$HOME/.local/state/tth:/var/lib/tth"` | database, scope state, log and generated keys; a **host directory**, not a named volume (see below) |
+
+Environment:
+
+- `HOST_UID`, `HOST_GID` (default 1000): `id -u` and `id -g` of the host user
+  who owns the projects and logins. The entrypoint starts as root, reuses or
+  creates that group and user (a GID such as macOS's 20 that the image
+  already has is reused), adds the Docker socket's group, gives the user a
+  writable `TTH_HOME` (default `/home/tth`), hands it the data directories,
+  and drops privileges with `setpriv`. Images the proxy builds embed the same
+  ids, so files agents write in a project stay the host user's. `HOST_UID=0`
+  is refused, and so is a socket the user still cannot use.
+- `TTH_SANDBOX_MOUNT_ROOTS` (required): colon-separated project roots, each
+  mounted at the same path. `serve` refuses to start while one does not exist
+  in the container.
+- `TTH_SANDBOX_<KIND>_AUTH_FILE`: the mounted login file per kind, e.g.
+  `TTH_SANDBOX_CLAUDE_AUTH_FILE=$HOME/.claude/.credentials.json`. API key
+  variables (`ANTHROPIC_API_KEY` and the like) work as on the host. A key
+  that is set wins over the login inside the sandbox; an empty one counts as
+  unset, so a Compose file may pass optional keys as `KEY: ${KEY:-}`.
+- `TTH_GATEWAY_NETWORK`: a user-defined bridge network the proxy container is
+  attached to (`--network`). Without it the proxy cannot reach the gateways'
+  loopback ports from inside its container.
+- `TTH_HOST_PATH_MAP`: only when the daemon sees the proxy's paths elsewhere
+  and automatic detection is not enough (see below).
+- `TTH_ALLOWED_HOSTS`: the host names clients use, comma-separated, for
+  example `tth,localhost,127.0.0.1` for a Compose service named `tth`. Keep
+  `127.0.0.1`: the image's health check uses it.
+- `TTH_TOKEN_OUTPUT_FILE`: when set, `serve` runs
+  `talktoharnesses_issue_token --username "$TTH_TOKEN_USERNAME" --output-file
+  "$TTH_TOKEN_OUTPUT_FILE"` (user `agentbahn` by default) before it starts,
+  so the client finds a valid token there. The file is mode 0600 and owned by
+  `HOST_UID`; a client in another container must run as that user to read it.
+  When the client rotated the file's token through the API (or the admin
+  issued another), the command keeps that replacement while it is valid
+  instead of invalidating it: the file stays stale, a warning says so, and the
+  output reports `"replaced": true`. A missing or empty file always gets a
+  token, and a file token that is merely close to expiry is renewed, whatever
+  `TALKTOHARNESSES_API_TOKEN` holds. `manage talktoharnesses_issue_token
+  --output-file ... --force` writes a new one.
+- `TTH_SECRET_KEY` / `TTH_SECRET_KEY_FILE`, `TALKTOHARNESSES_JWT_SIGNING_KEY` /
+  `TALKTOHARNESSES_JWT_SIGNING_KEY_FILE`: when none is set (blank counts as
+  unset), `serve` and `manage` write random keys to `$TTH_SECRETS_DIR` once, and
+  the settings read them from there, so tokens survive restarts and
+  `docker exec` sessions use the same keys. A container started as another
+  user (`--user`, Compose `user:`) skips the root setup and generates them as
+  that user, which then needs write access to the directory, or fails saying
+  so. With `TTH_DEBUG=0` (the image's default) the settings refuse to fall back
+  to the fixed local development keys.
+- `TALKTOHARNESSES_TOKEN_TTL_DAYS` (default 30), `TTH_SANDBOX_IMAGE_TAG`,
+  `TTH_PORT` (default 8010) and the other variables of this document.
+- Image defaults: `TTH_DEBUG=0`, `TTH_LOG_LEVEL=INFO`,
+  `TTH_DB_PATH=/var/lib/tth/db/db.sqlite3`,
+  `TTH_SANDBOX_STATE_DIR=/var/lib/tth/sandboxes`,
+  `TTH_LOG_FILE=/var/lib/tth/log/backend.log`,
+  `TTH_SECRETS_DIR=/var/lib/tth/secrets`, and
+  `OTEL_EXPORTER_OTLP_ENDPOINT=false` (the OpenTelemetry SDK is a dev
+  dependency and not installed). Each data path moves on its own, so mount a
+  host directory wherever you point it; the entrypoint treats a blank one as
+  its default. Each data directory (and that of `TTH_TOKEN_OUTPUT_FILE`) must
+  be the proxy's own: the entrypoint hands it to `HOST_UID` recursively, so it
+  refuses `/`, system directories such as `/var/log`, and any directory that
+  holds a project root. One it cannot hand over (a read-only mount) is left
+  as it is, with a warning.
+
+Subcommands (the container's command; the entrypoint runs each as `HOST_UID`
+from `/app`):
+
+- `serve` (default): check the mount roots, `migrate`, write the token when
+  `TTH_TOKEN_OUTPUT_FILE` is set, then serve `host.asgi:application` on
+  `0.0.0.0:$TTH_PORT`. Extra arguments go to Uvicorn.
+- `images [KIND ...]`: `deploy/build-splits.sh` with `TTH_SANDBOX_IMAGE_TAG`
+  (default `latest`): the kinds' images (all by default) and the gateway.
+  Needs only the socket and `HOST_UID`/`HOST_GID`.
+- `manage ARGS...`: `python host/manage.py ARGS`. Use it for one-off commands
+  in a running container, `docker exec <container> /app/deploy/proxy-entrypoint.sh
+  manage talktoharnesses_issue_token`, so they run as `HOST_UID` rather than
+  root. A plain `docker exec` runs as root, and the settings refuse root while
+  the database or log directory belongs to another user (a log or SQLite
+  journal root created there would lock the server out); `docker exec -u
+  "$HOST_UID"` works too.
+
+```sh
+docker network create tth
+docker run -d --name tth --network tth --restart unless-stopped \
+  -p 127.0.0.1:8010:8010 \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v "$HOME/dev:$HOME/dev" \
+  -v "$HOME/.claude:$HOME/.claude" \
+  -v "$HOME/.local/state/tth:/var/lib/tth" \
+  -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+  -e TTH_SANDBOX_MOUNT_ROOTS="$HOME/dev" \
+  -e TTH_SANDBOX_CLAUDE_AUTH_FILE="$HOME/.claude/.credentials.json" \
+  -e TTH_GATEWAY_NETWORK=tth \
+  -e TTH_ALLOWED_HOSTS=tth,localhost,127.0.0.1 \
+  -e TTH_TOKEN_OUTPUT_FILE=/var/lib/tth/token/agentbahn \
+  tth-proxy:<tag>
+```
+
+**Bind sources.** The daemon resolves every bind source on the host, while
+the proxy knows its own paths. Unless `TTH_HOST_PATH_MAP` is set, a proxy in a
+container (it has `/.dockerenv`) inspects its own container through the API
+(found by the full id in `/proc/self/mountinfo` or the cgroup path, else by a
+hostname that is a prefix of its id) and translates each path by the bind
+mount it lies under, from destination to the `Source` that `docker inspect`
+reports. On native Linux a same-path mount reports its own path. On Docker
+Desktop for WSL2 a distro path reports
+`/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/<distro>/<hash>`, which
+the daemon binds as is. On Docker Desktop for macOS a path reports
+`/host_mnt/<host path>`, and the proxy binds the host path, as the docker CLI
+would; that case is not yet verified on a Mac. When the translation is wrong
+for your daemon, set `TTH_HOST_PATH_MAP`.
+
+A path the proxy cannot hand to the daemon fails preparation with
+`sandbox_unavailable` before an image build or container: on a **named
+volume** of the proxy container, reason `path_on_volume`, because the volume's
+`/var/lib/docker/volumes/<name>/_data` is no host path on Docker Desktop,
+which would instead create an empty directory of that name on the host (or in
+the WSL distro); under **no bind mount** at all, in the container's own file
+system or a tmpfs, reason `path_not_bind_mounted`. Mount a host directory at
+`/var/lib/tth` (or at least at `TTH_SANDBOX_STATE_DIR`) and the login
+directories. When the daemon cannot be reached to inspect the container,
+preparation fails with reason `docker_unavailable` and the next one retries;
+it never falls back to untranslated paths.
+
+**Restarts.** SQLite admits one supervisor at a time through a worker lease
+(30 seconds) held under the container's hostname. After a
+`docker kill` or a crash, a *new* container (for example `docker rm -f` and
+`run`, or a Compose recreate) fails startup with `worker lease unavailable`
+until the old lease expires, about 30 seconds; `--restart unless-stopped`
+retries until then. Stop the container gracefully (`docker stop`) so shutdown
+releases the lease and settles in-flight turns.
 
 ## Toolchains and caches
 
@@ -482,6 +675,6 @@ provider without requiring unrelated tool features:
 
 ```sh
 TTH_SANDBOX_IMAGE_TAG=latest TALKTOHARNESSES_POLICY_PROVIDERS=1 \
-  uv run --extra django --extra client --extra gateway pytest \
+  uv run --extra host pytest \
   tests/live/test_policy_provider_sessions.py -q
 ```

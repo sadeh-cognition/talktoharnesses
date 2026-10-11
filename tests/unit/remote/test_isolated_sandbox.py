@@ -16,13 +16,28 @@ from tth_types.sandbox import SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevi
 
 from talktoharnesses.gateway.server import GatewayConfig
 from talktoharnesses.remote import custom_images, docker_ops
+from talktoharnesses.remote.host_paths import HostPathMap, HostPaths
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
-from talktoharnesses.remote.sandbox import SandboxConfig, SandboxManager
+from talktoharnesses.remote.sandbox import (
+    SandboxConfig,
+    SandboxManager,
+    SplitEndpoint,
+    credentialed_kinds,
+)
 
 
 @pytest.mark.parametrize(
     "failure",
-    ["none", "attachment", "replacement", "credentials", "stopped_gateway", "custom_image"],
+    [
+        "none",
+        "attachment",
+        "replacement",
+        "credentials",
+        "stopped_gateway",
+        "custom_image",
+        "gateway_network",
+        "host_paths",
+    ],
 )
 def test_launch_keeps_secrets_and_public_network_outside_agent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
@@ -42,12 +57,21 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
         ),
     )
     manager = IsolatedSandbox(
-        SandboxConfig(auth_files={HarnessKind.CODEX: str(auth)}),
+        SandboxConfig(
+            auth_files={HarnessKind.CODEX: str(auth)},
+            gateway_network="tth-proxy" if failure == "gateway_network" else None,
+        ),
         store=None,
         revision=revision,
         name="scope",
         roots=(str(root),),
         state_root=tmp_path / "private",
+        # A proxy in a container: the daemon binds its paths from elsewhere.
+        host_paths=HostPaths(
+            HostPathMap.from_mapping({str(tmp_path): "/vm/bind"}), client_factory=Mock()
+        )
+        if failure == "host_paths"
+        else None,
     )
     client: Any = Mock()
     network: Any = Mock()
@@ -118,8 +142,10 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
         container.attrs = {
             "Image": client.images.get.return_value.id,
             "NetworkSettings": {
-                "Networks": dict[str, object](),
-                "Ports": {"8080/tcp": [{"HostPort": "19234"}]},
+                "Networks": {kwargs["network"]: dict[str, object]()},
+                "Ports": {"8080/tcp": [{"HostPort": "19234"}]}
+                if kwargs["ports"]
+                else dict[str, object](),
             },
         }
         container.start.side_effect = lambda: setattr(container, "status", "running")
@@ -163,7 +189,58 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
     assert "ports" not in sandbox
     assert "real-secret" not in (manager.state / "virtual-auth.json").read_text()
     assert "real-secret" not in containers["scope"].attrs["Config"]["Env"]
+    if failure == "gateway_network":
+        # A proxy in a container shares a network with the gateways and
+        # reaches them by name; nothing is published on the host.
+        assert gateways[0]["network"] == "tth-proxy" and gateways[0]["ports"] == {}
+        assert manager.gateway_address == ("scope-gateway", 8080)
+        assert manager._base_url(HarnessKind.CODEX) == "http://scope-gateway:8080/split"
+        client.networks.get.assert_any_call("tth-proxy")
+        manager._ensure_container(HarnessKind.CODEX, "host-only-control")
+        assert len(gateways) == 1
+        # Leaving the shared network recreates the gateway with a loopback port.
+        manager.config = manager.config.model_copy(update={"gateway_network": None})
+        manager._ensure_container(HarnessKind.CODEX, "host-only-control")
+        assert len(gateways) == 2 and gateways[1]["network"] == "bridge"
+        assert manager._base_url(HarnessKind.CODEX) == "http://127.0.0.1:19234/split"
+        return
+    if failure == "host_paths":
+        binds = [
+            mount
+            for call in (*runs, *gateways)
+            for mount in call.get("mounts", [])
+            if mount["Type"] == "bind"
+        ]
+        # The CA store and gateway state, the credential directory, the seeded
+        # virtual login, the CA certificates and the project, at least.
+        targets = {mount["Target"] for mount in binds}
+        assert {"/state", "/credentials", "/etc/tth/ca.pem", str(root)} <= targets
+        assert any(target.startswith("/seed/") for target in targets)
+        for mount in binds:
+            assert Path(mount["Source"]).is_relative_to("/vm/bind"), mount
+        project = next(mount for mount in binds if mount["Target"] == str(root))
+        assert project["Source"] == "/vm/bind/project"
+        # A corrected host path map moves every bind, so the split and the
+        # gateway are recreated rather than reused with the old sources.
+        matching = {
+            "image": "tth-codex:latest",
+            "name": "scope",
+            "environment": sandbox["environment"],
+        }
+        assert manager._container_matches(containers["scope"], HarnessKind.CODEX, **matching)
+        manager.host_paths = HostPaths(
+            HostPathMap.from_mapping({str(tmp_path): "/vm/fixed"}), client_factory=Mock()
+        )
+        assert not manager._container_matches(containers["scope"], HarnessKind.CODEX, **matching)
+        manager._ensure_container(HarnessKind.CODEX, "host-only-control")
+        assert len([call for call in runs if call.get("name") == "scope"]) == 2
+        assert len(gateways) == 2
+        for mount in gateways[1]["mounts"]:
+            assert Path(mount["Source"]).is_relative_to("/vm/fixed"), mount
+        return
     assert gateways[0]["network"] == "bridge"
+    assert gateways[0]["ports"] == {"8080/tcp": ("127.0.0.1", None)}
+    assert manager._base_url(HarnessKind.CODEX) == "http://127.0.0.1:19234/split"
     assert gateways[0]["sysctls"]["net.ipv4.ip_forward"] == "0"
     assert network.connect.call_args.kwargs["aliases"] == ["tth-gateway.invalid"]
     config = json.loads((manager.state / "config.json").read_text())
@@ -186,7 +263,7 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
     assert config["control_token"] == "host-only-control"
     assert config["auth_file"] == "/credentials/auth.json"
     assert config["split_token"] != config["control_token"]
-    assert manager.gateway_port == 19234
+    assert manager.gateway_address == ("127.0.0.1", 19234)
     # Only a sandbox with MCP routes gets a host relay, including after a
     # proxy restart where no split has been configured yet.
     assert relays == []
@@ -394,3 +471,422 @@ def test_derived_image_is_built_before_the_scope_lock_is_taken(
     [options] = built
     assert options["base_tag"] == "tth-codex:latest"
     assert json.loads(manager.layout.image_file.read_text())["base_image"] == "tth-codex:latest"
+
+
+def _unreachable_docker(kind: HarnessKind) -> Any:
+    raise AssertionError(f"credential checks must fail before Docker is used for {kind}")
+
+
+def _credential_scope(tmp_path: Path, config: SandboxConfig) -> IsolatedSandbox:
+    root = tmp_path / "project"
+    root.mkdir()
+    return IsolatedSandbox(
+        config,
+        store=None,
+        revision=SandboxPolicyRevision(
+            ref=SandboxPolicyRef(id=uuid4(), revision=1),
+            policy=SandboxPolicy(project_root=str(root)),
+        ),
+        name="scope",
+        roots=(str(root),),
+        state_root=tmp_path / "private",
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "api_keys", "login", "fixes"),
+    [
+        (
+            HarnessKind.CLAUDE,
+            ("ANTHROPIC_API_KEY",),
+            ".claude/.credentials.json",
+            "set TTH_SANDBOX_CLAUDE_AUTH_FILE to a credential file, or set ANTHROPIC_API_KEY",
+        ),
+        (
+            HarnessKind.PRIME_AGENT,
+            (),
+            ".prime/config.json",
+            "or set TTH_SANDBOX_PRIME_AGENT_AUTH_FILE to a credential file",
+        ),
+    ],
+)
+def test_kind_without_any_credential_names_the_fixes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: HarnessKind,
+    api_keys: tuple[str, ...],
+    login: str,
+    fixes: str,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in api_keys:
+        monkeypatch.delenv(name, raising=False)
+    manager = _credential_scope(tmp_path, SandboxConfig(env_passthrough={kind: api_keys}))
+    monkeypatch.setattr(manager, "_docker_client", _unreachable_docker)
+
+    with pytest.raises(DomainError) as excinfo:
+        manager._ensure_container(kind, "control")
+
+    error = excinfo.value
+    assert error.code is ErrorCode.SANDBOX_UNAVAILABLE
+    assert error.details["reason"] == "credential_missing"
+    expected = tmp_path / login
+    public = public_message(error.code, details=error.details)
+    assert public == (
+        f"no {kind.value} credentials on the TalkToHarnesses host: "
+        f"log in so that ~/{login} exists, {fixes}"
+    )
+    # Clients never learn the host's paths; the logged message adds the full one.
+    assert str(tmp_path) not in public
+    assert error.message == f"{public} ({expected})"
+
+
+def test_api_key_alone_is_enough() -> None:
+    config = SandboxConfig(
+        env_passthrough={HarnessKind.CLAUDE: ("ANTHROPIC_API_KEY", "TTH_SPLIT_ADAPTER_FACTORY")}
+    )
+    environ = {"ANTHROPIC_API_KEY": "real-key", "TTH_SPLIT_ADAPTER_FACTORY": "tests.fake:factory"}
+
+    credentials = config.host_credentials(HarnessKind.CLAUDE, environ)
+
+    assert credentials.problem() is None
+    assert credentials.auth_file is None
+    assert credentials.api_keys == {"ANTHROPIC_API_KEY": "real-key"}
+    assert config.split_adapter_factory(HarnessKind.CLAUDE, environ) == "tests.fake:factory"
+    # The adapter override alone is not a credential.
+    del environ["ANTHROPIC_API_KEY"]
+    problem = config.host_credentials(HarnessKind.CLAUDE, environ).problem()
+    assert problem is not None and problem.details["api_key_variables"] == ["ANTHROPIC_API_KEY"]
+
+
+def test_an_empty_api_key_is_no_credential(tmp_path: Path) -> None:
+    auth_file = tmp_path / ".claude" / ".credentials.json"
+    auth_file.parent.mkdir()
+    auth_file.write_text("{}")
+    names = ("ANTHROPIC_API_KEY",)
+    environ = {"ANTHROPIC_API_KEY": " ", "HOME": str(tmp_path / "elsewhere")}
+    with_login = SandboxConfig(
+        env_passthrough={HarnessKind.CLAUDE: names},
+        auth_files={HarnessKind.CLAUDE: str(auth_file)},
+    ).host_credentials(HarnessKind.CLAUDE, environ)
+
+    # The host login is used alone, not displaced by the blank key.
+    assert with_login.problem() is None
+    assert (with_login.auth_file, with_login.api_keys) == (str(auth_file), {})
+    without_login = SandboxConfig(env_passthrough={HarnessKind.CLAUDE: names}).host_credentials(
+        HarnessKind.CLAUDE, environ
+    )
+    problem = without_login.problem()
+    assert problem is not None and problem.details["reason"] == "credential_missing"
+
+
+def test_credentialed_kinds_follow_the_proxy_environment(tmp_path: Path) -> None:
+    claude_login = tmp_path / ".claude" / ".credentials.json"
+    claude_login.parent.mkdir()
+    claude_login.write_text("{}")
+    environ = {
+        "HOME": str(tmp_path),
+        "OPENAI_API_KEY": "sk-test",
+        # Blank, so no credential.
+        "XAI_API_KEY": " ",
+        # A configured login that is gone is not usable, even with an API key.
+        "TTH_SANDBOX_CURSOR_AUTH_FILE": str(tmp_path / "gone.json"),
+        "CURSOR_API_KEY": "cursor-key",
+        # Passthrough overrides count: Muse reads its key from another variable.
+        "TTH_SANDBOX_ENV_MUSE": "MY_META_KEY",
+        "MY_META_KEY": "meta-key",
+    }
+
+    assert credentialed_kinds(environ) == [
+        HarnessKind.CODEX,
+        HarnessKind.CLAUDE,
+        # Optional by default.
+        HarnessKind.OPENCODE,
+        HarnessKind.MUSE,
+    ]
+    with pytest.raises(ValueError):
+        credentialed_kinds({**environ, "TTH_SPLIT_PORT_CLAUDE": "not-a-port"})
+
+
+def test_configured_auth_file_that_is_gone_fails_clearly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = str(tmp_path / "gone" / "auth.json")
+    manager = _credential_scope(tmp_path, SandboxConfig(auth_files={HarnessKind.CODEX: missing}))
+    monkeypatch.setattr(manager, "_docker_client", _unreachable_docker)
+
+    with pytest.raises(DomainError) as excinfo:
+        manager._ensure_container(HarnessKind.CODEX, "control")
+
+    error = excinfo.value
+    assert error.code is ErrorCode.SANDBOX_UNAVAILABLE
+    assert error.details == {
+        "kind": "codex",
+        "reason": "auth_file_missing",
+        "path": missing,
+        "variable": "TTH_SANDBOX_CODEX_AUTH_FILE",
+    }
+    public = public_message(error.code, details=error.details)
+    assert public == (
+        "the codex credential file that TTH_SANDBOX_CODEX_AUTH_FILE names was not found on "
+        "the TalkToHarnesses host; log in there or set TTH_SANDBOX_CODEX_AUTH_FILE to an "
+        "existing credential file"
+    )
+    assert error.message == f"{public} ({missing})"
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"reason": "credential_missing", "kind": "codex", "auth_file_variable": "bad name"},
+        {
+            "reason": "credential_missing",
+            "kind": "codex",
+            "auth_file_variable": "TTH_SANDBOX_CODEX_AUTH_FILE",
+            "login": "../relative/path",
+        },
+        {
+            "reason": "credential_missing",
+            "kind": "codex",
+            "auth_file_variable": "TTH_SANDBOX_CODEX_AUTH_FILE",
+            "login": "/home/relative/.codex/auth.json",
+        },
+        {
+            "reason": "credential_missing",
+            "kind": "codex",
+            "auth_file_variable": "TTH_SANDBOX_CODEX_AUTH_FILE",
+            "api_key_variables": ["OPENAI_API_KEY\nINJECTED"],
+        },
+        {"reason": "auth_file_missing", "kind": "codex", "path": "/x", "variable": "V\nW"},
+        {"reason": "auth_file_missing", "kind": "Codex!", "path": "/x", "variable": "V"},
+    ],
+)
+def test_credential_messages_fall_back_to_fixed_wording(details: dict[str, object]) -> None:
+    message = public_message(ErrorCode.SANDBOX_UNAVAILABLE, details=details)
+    assert "\n" not in message and "INJECTED" not in message and "relative" not in message
+    assert message.endswith("on the TalkToHarnesses host")
+
+
+def test_missing_gateway_network_is_reported(tmp_path: Path) -> None:
+    manager = _credential_scope(tmp_path, SandboxConfig(gateway_network="tth-absent"))
+    client: Any = Mock()
+    client.networks.get.side_effect = NotFound("tth-absent")
+
+    with pytest.raises(DomainError) as excinfo:
+        manager._gateway_placement(client, HarnessKind.CODEX)
+
+    assert excinfo.value.details == {"kind": "codex", "reason": "gateway_network_missing"}
+    assert "TTH_GATEWAY_NETWORK" in public_message(
+        excinfo.value.code, details=excinfo.value.details
+    )
+
+
+@pytest.mark.parametrize("problem", ["credential_missing", "gateway_network_missing"])
+async def test_prerequisites_fail_before_any_image_build_or_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    """A missing image would otherwise be built first, for up to the build timeout."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    auth = tmp_path / "auth.json"
+    auth.write_text('{"tokens":{"access_token":"real-secret"}}')
+    missing_credential = problem == "credential_missing"
+    manager = _credential_scope(
+        tmp_path,
+        SandboxConfig(
+            env_passthrough={HarnessKind.CODEX: ("OPENAI_API_KEY",)},
+            auth_files={} if missing_credential else {HarnessKind.CODEX: str(auth)},
+            gateway_network=None if missing_credential else "tth-absent",
+        ),
+    )
+    client: Any = Mock()
+    client.networks.get.side_effect = NotFound("tth-absent")
+    monkeypatch.setattr(manager, "_docker_client", _returning(client))
+
+    def no_build(kind: HarnessKind) -> None:
+        raise AssertionError(f"no image build for {kind} before the prerequisites hold")
+
+    monkeypatch.setattr(manager, "_ensure_image", no_build)
+
+    with pytest.raises(DomainError) as excinfo:
+        await manager._start_container(HarnessKind.CODEX, "control")
+
+    assert excinfo.value.details["reason"] == problem
+    client.containers.run.assert_not_called()
+    client.containers.create.assert_not_called()
+    client.networks.create.assert_not_called()
+
+
+def test_a_login_created_after_startup_is_found(tmp_path: Path) -> None:
+    """The credential_missing message says to log in; that must work without a restart."""
+    environ = {"HOME": str(tmp_path)}
+    config = SandboxConfig.from_env(environ)
+    assert config.host_credentials(HarnessKind.CLAUDE, environ).problem() is not None
+    login = tmp_path / ".claude" / ".credentials.json"
+    login.parent.mkdir()
+    login.write_text("{}")
+
+    credentials = config.host_credentials(HarnessKind.CLAUDE, environ)
+
+    assert credentials.problem() is None and credentials.auth_file == str(login)
+    assert config.current_auth_files(environ) == [str(login)]
+    # Setting the kind's variable, even blank, still rules the default out.
+    blank = {**environ, "TTH_SANDBOX_CLAUDE_AUTH_FILE": ""}
+    assert config.host_credentials(HarnessKind.CLAUDE, blank).auth_file is None
+
+
+def test_a_default_login_deleted_after_startup_falls_back_to_the_api_key(
+    tmp_path: Path,
+) -> None:
+    """Startup must not freeze a default login: after a logout the key is used,
+    as credentialed_kinds reports."""
+    login = tmp_path / ".claude" / ".credentials.json"
+    login.parent.mkdir()
+    login.write_text("{}")
+    environ = {"HOME": str(tmp_path)}
+    config = SandboxConfig.from_env(environ)
+    login.unlink()
+    with_key = {**environ, "ANTHROPIC_API_KEY": "sk-test"}
+
+    credentials = config.host_credentials(HarnessKind.CLAUDE, with_key)
+
+    assert credentials.auth_file is None and credentials.problem() is None
+    assert HarnessKind.CLAUDE in credentialed_kinds(with_key)
+    reason = config.host_credentials(HarnessKind.CLAUDE, environ).problem()
+    assert reason is not None and reason.details["reason"] == "credential_missing"
+
+
+def test_optional_credential_kinds_start_without_one(tmp_path: Path) -> None:
+    environ = {"HOME": str(tmp_path), "TTH_SANDBOX_CREDENTIAL_OPTIONAL": " opencode , muse,"}
+    config = SandboxConfig.from_env(environ)
+
+    assert config.credential_optional == {HarnessKind.OPENCODE, HarnessKind.MUSE}
+    assert config.host_credentials(HarnessKind.OPENCODE, environ).problem() is None
+    assert config.host_credentials(HarnessKind.CLAUDE, environ).problem() is not None
+    assert credentialed_kinds(environ) == [
+        kind for kind in HarnessKind if kind in {HarnessKind.OPENCODE, HarnessKind.MUSE}
+    ]
+    # A configured login that is gone still fails rather than starting without it.
+    gone = {**environ, "TTH_SANDBOX_OPENCODE_AUTH_FILE": str(tmp_path / "gone.json")}
+    problem = SandboxConfig.from_env(gone).host_credentials(HarnessKind.OPENCODE, gone).problem()
+    assert problem is not None and problem.details["reason"] == "auth_file_missing"
+    with pytest.raises(ValueError, match="unknown harness 'gpt'"):
+        SandboxConfig.from_env({"TTH_SANDBOX_CREDENTIAL_OPTIONAL": "gpt"})
+
+
+def test_optional_credential_kinds_accept_the_credential_table_slugs() -> None:
+    """Installers build the list from credential_table, which prints image slugs."""
+    config = SandboxConfig.from_env({"TTH_SANDBOX_CREDENTIAL_OPTIONAL": "prime-agent,prime_agent"})
+
+    assert config.credential_optional == {HarnessKind.PRIME_AGENT}
+
+
+def test_opencode_starts_without_a_credential_unless_the_operator_says_otherwise(
+    tmp_path: Path,
+) -> None:
+    """OpenCode's free models need no credential, so upgrades keep them working."""
+    environ = {"HOME": str(tmp_path)}
+
+    assert SandboxConfig.from_env(environ).credential_optional == {HarnessKind.OPENCODE}
+    assert credentialed_kinds(environ) == [HarnessKind.OPENCODE]
+    blank = {**environ, "TTH_SANDBOX_CREDENTIAL_OPTIONAL": ""}
+    assert SandboxConfig.from_env(blank).credential_optional == frozenset()
+
+
+@pytest.mark.parametrize("network", [None, "tth"])
+async def test_an_endpoint_recorded_under_another_gateway_network_is_not_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network: str | None
+) -> None:
+    """A proxy moved into a container cannot reach the loopback port it recorded."""
+    manager = _scope(tmp_path)
+    manager.config = manager.config.model_copy(update={"gateway_network": network})
+
+    def running(name: str) -> bool:
+        return True
+
+    monkeypatch.setattr(manager, "_container_running", running)
+    loopback = SplitEndpoint(base_url="http://127.0.0.1:19234/split", token="t")
+    by_name = SplitEndpoint(base_url="http://scope-gateway:8080/split", token="t")
+
+    manager._endpoints[HarnessKind.CODEX] = loopback
+    assert (await manager.running_endpoint(HarnessKind.CODEX)) == (
+        loopback if not network else None
+    )
+    manager._endpoints[HarnessKind.CODEX] = by_name
+    assert (await manager.running_endpoint(HarnessKind.CODEX)) == (by_name if network else None)
+
+
+@pytest.mark.parametrize("unbindable", ["project", "dependency"])
+async def test_unbindable_roots_fail_before_any_image_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unbindable: str
+) -> None:
+    """Project and read-only roots are checked with the other prerequisites."""
+    root = tmp_path / "project"
+    root.mkdir()
+    dependency = tmp_path / "dependency"
+    dependency.mkdir()
+    auth = tmp_path / "auth.json"
+    auth.write_text('{"tokens":{"access_token":"real-secret"}}')
+    manager = IsolatedSandbox(
+        SandboxConfig(auth_files={HarnessKind.CODEX: str(auth)}),
+        store=None,
+        revision=SandboxPolicyRevision(
+            ref=SandboxPolicyRef(id=uuid4(), revision=1),
+            policy=SandboxPolicy(project_root=str(root), read_only_roots=(str(dependency),)),
+        ),
+        name="scope",
+        roots=(str(root),),
+        state_root=tmp_path / "private",
+        host_paths=HostPaths(
+            HostPathMap.from_mapping(
+                {str(tmp_path): "/vm/bind"}, volumes=(str(tmp_path / unbindable),)
+            ),
+            client_factory=Mock(),
+        ),
+    )
+    client: Any = Mock()
+    monkeypatch.setattr(manager, "_docker_client", _returning(client))
+
+    def no_build(kind: HarnessKind) -> None:
+        raise AssertionError(f"no image build for {kind} before the prerequisites hold")
+
+    monkeypatch.setattr(manager, "_ensure_image", no_build)
+
+    with pytest.raises(DomainError) as excinfo:
+        await manager._start_container(HarnessKind.CODEX, "control")
+
+    assert excinfo.value.details["reason"] == "path_on_volume"
+    assert excinfo.value.details["path"] == str(tmp_path / unbindable)
+    client.containers.run.assert_not_called()
+
+
+async def test_prerequisites_are_checked_once_per_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _scope(tmp_path)
+    monkeypatch.setattr(manager, "_docker_client", _returning(Mock()))
+    monkeypatch.setattr(manager, "_ensure_image", _image_present)
+    placements: list[HarnessKind] = []
+    containers: list[HarnessKind] = []
+
+    def placement(client: Any, kind: HarnessKind) -> tuple[str, dict[str, tuple[str, None]]]:
+        placements.append(kind)
+        return "bridge", {}
+
+    def ensure_container(kind: HarnessKind, token: str) -> None:
+        checked = manager._checked_prerequisites(kind)
+        assert checked.gateway_network == "bridge"
+        containers.append(kind)
+
+    monkeypatch.setattr(manager, "_gateway_placement", placement)
+    monkeypatch.setattr(manager, "_ensure_container", ensure_container)
+
+    await manager._start_container(HarnessKind.CODEX, "control")
+
+    assert placements == [HarnessKind.CODEX] and containers == [HarnessKind.CODEX]
+    # A login gone during the image build still fails as such.
+    manager._check_prerequisites(HarnessKind.CODEX)
+    Path(manager.config.auth_files[HarnessKind.CODEX]).unlink()
+    with pytest.raises(DomainError) as excinfo:
+        manager._checked_prerequisites(HarnessKind.CODEX)
+    assert excinfo.value.details["reason"] == "auth_file_missing"

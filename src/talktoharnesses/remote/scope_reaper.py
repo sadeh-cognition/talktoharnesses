@@ -9,7 +9,10 @@ Every scope keeps two tiers of state with different lifetimes:
 - The ``-home``/``-data`` volumes, the state directory, and the sandbox row
   hold harness sessions and caches, so going back to a finished run still
   resumes natively. They are purged only when a mounted host path no longer
-  exists (its worktree was deleted) or after a long idle period.
+  exists (its worktree was deleted) or after a long idle period. A path whose
+  operator-approved mount root is itself missing or empty, or no longer
+  configured, does not count: the root is unmounted (a proxy container
+  started without it, a detached drive), not the worktree deleted.
 
 Only scopes whose state directory lives under this process's state root are
 considered (see :meth:`ScopedSandboxManager.owned_scopes`); legacy per-kind
@@ -216,13 +219,14 @@ class ScopeReaper:
             network.name for network in client.networks.list(filters={"label": SCOPE_LABEL})
         }
         facts: list[ScopeFacts] = []
+        roots = tuple(Path(root).resolve() for root in self.sandboxes.config.mount_roots)
         for layout in self.sandboxes.owned_scopes():
             containers = (statuses.get(layout.name), statuses.get(layout.gateway))
             facts.append(
                 ScopeFacts(
                     name=layout.name,
                     last_used=_last_used(layout),
-                    missing_mount=_missing_mount(layout),
+                    missing_mount=_missing_mount(layout, roots),
                     stoppable=layout.network in networks or containers != (None, None),
                     dead=any(status not in _ALIVE for status in containers),
                 )
@@ -239,10 +243,43 @@ def _last_used(layout: ScopeLayout) -> float:
     return max(times, default=0.0)
 
 
-def _missing_mount(layout: ScopeLayout) -> bool:
-    """True when a host path the scope mounts no longer exists."""
+def _missing_mount(layout: ScopeLayout, roots: tuple[Path, ...]) -> bool:
+    """True when a host path the scope mounts no longer exists.
+
+    A missing path counts only while its operator-approved mount root (one of
+    ``roots``) is configured, there and not empty: a root that is unmounted, or
+    dropped from ``TTH_SANDBOX_MOUNT_ROOTS``, never purges the sessions of every
+    scope below it. Every missing path is judged, so their order never matters.
+    """
     try:
         mounts = SandboxMounts.model_validate_json(layout.mounts_file.read_text())
     except (OSError, ValueError):
         return False
-    return any(not Path(path).exists() for path in mounts.sources if path not in CA_MOUNT_PATHS)
+    missing = [
+        Path(raw) for raw in mounts.sources if raw not in CA_MOUNT_PATHS and not Path(raw).exists()
+    ]
+    for path in missing:
+        containing = [root for root in roots if path.is_relative_to(root)]
+        unavailable = next((root for root in containing if _unmounted(root)), None)
+        if containing and unavailable is None:
+            continue
+        logger.warning(
+            "not purging sandbox scope %s: %s is missing, but %s; check "
+            "TTH_SANDBOX_MOUNT_ROOTS and the proxy's mounts",
+            layout.name,
+            path,
+            f"so is its mount root {unavailable} (missing or empty)"
+            if unavailable is not None
+            else "it is under no configured mount root",
+        )
+        return False
+    return bool(missing)
+
+
+def _unmounted(root: Path) -> bool:
+    """True when ``root`` is missing, unreadable, or an empty directory."""
+    try:
+        with os.scandir(root) as entries:
+            return next(entries, None) is None
+    except OSError:
+        return True

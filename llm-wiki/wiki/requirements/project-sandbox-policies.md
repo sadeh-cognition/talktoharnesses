@@ -8,7 +8,7 @@ audiences:
 tags:
   - type/requirement
   - status/implemented
-last_verified: 2026-10-06
+last_verified: 2026-10-11
 verified_against_commit: e8dc81b
 ---
 
@@ -51,6 +51,21 @@ instead of opening another connection. Every denial is logged as
 `port_denied`, `private_address` and others) and host; paths, queries, bodies
 and headers are never logged.
 Native authentication files and environment keys are replaced with scoped handles.
+A kind with neither fails before any image build or container with
+`sandbox_unavailable`, reason `credential_missing`, whose message names the
+expected login file (relative to `$HOME` for API clients; the host log has the
+full path), its `TTH_SANDBOX_<KIND>_AUTH_FILE` variable and the API key
+variables; a configured login file that is gone fails with reason
+`auth_file_missing`, naming the variable (and, in the host log only, the
+path). Default logins are looked up on each preparation, never frozen at
+startup: one created after the proxy started is found, and one deleted
+falls back to an API key. Kinds listed in `TTH_SANDBOX_CREDENTIAL_OPTIONAL`
+(kind values or image slugs such as `prime-agent`; unset, OpenCode, whose
+free models need none) start without any credential, as every kind did
+before this check; a gone configured login still fails them. One model decides it, `HostCredentials` from
+`SandboxConfig.host_credentials`; `credentialed_kinds` lists the kinds that
+would start, and the error's message is its public one, so the host log and
+API clients name the same fixes. A blank API key variable is no credential.
 Only admitted authentication fields receive real credentials. Token refresh is
 serialized against the host file and responses return handles. The provider
 spends the old refresh token before the gateway sees its response, so
@@ -138,7 +153,13 @@ invalid bind-mount sources that a Docker Desktop restart can leave behind.
 `tth-types/src/tth_types/sandbox.py`, `src/talktoharnesses/gateway/`,
 `src/talktoharnesses/remote/scoped_sandboxes.py`,
 `src/talktoharnesses/remote/isolated_sandbox.py`,
-`src/talktoharnesses/remote/mcp_relay.py`, and
+`src/talktoharnesses/remote/mcp_relay.py`,
+`src/talktoharnesses/remote/sandbox_auth.py` (`HostCredentials` and its
+errors), `src/talktoharnesses/remote/sandbox.py` (`credentialed_kinds`),
+`src/talktoharnesses/remote/credential_table.py` (the defaults installers
+read),
+`src/talktoharnesses/remote/host_paths.py` (bind sources for a proxy in a
+container, see [Deployment](../operations/deployment.md)), and
 `src/talktoharnesses/django/sandbox_policies.py`.
 The recorded commit is the inspected baseline; this page describes the associated
 uncommitted worktree changes.
@@ -161,7 +182,12 @@ existing login, token handle reuse after gateway restart and rotation, readiness
 across provider/revision/mount identities, and failed network attachment and
 gateway replacement. The relevant tests are `tests/unit/gateway/test_gateway_http.py`,
 `tests/unit/remote/test_scoped_sandboxes.py`, and
-`tests/unit/remote/test_isolated_sandbox.py`.
+`tests/unit/remote/test_isolated_sandbox.py`. The last also covers
+`HostCredentials` (an API key alone, a blank key, a gone login) and
+`credentialed_kinds` against passthrough overrides, a login created after
+startup, optional credentials, and the prerequisite checks running before any
+image build;
+`tests/unit/remote/test_credential_table.py` covers the installers' table.
 `tests/live/test_sandbox_docker.py` detaches the running gateway from the
 scope network and checks that preparation reattaches that same container with
 its `tth-gateway.invalid` alias. It then stops the gateway and checks that

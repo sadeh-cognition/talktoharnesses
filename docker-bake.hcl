@@ -36,3 +36,12 @@ target "gateway" {
   args = { UID = HOST_UID, GID = HOST_GID }
   labels = { "tth.image" = "gateway" }
 }
+
+// The proxy itself as a container (deploy/proxy.Dockerfile, see deploy/README.md).
+// Not in the default group: a proxy running on the host does not need it.
+//   TAG=v1 docker buildx bake proxy
+target "proxy" {
+  context    = "."
+  dockerfile = "deploy/proxy.Dockerfile"
+  tags       = ["tth-proxy:${TAG}"]
+}
