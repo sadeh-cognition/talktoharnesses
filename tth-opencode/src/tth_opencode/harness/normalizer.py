@@ -49,6 +49,7 @@ class OpenCodeNormalizer:
         self._resync_mode = False
         self._message_id: UUID | None = None
         self._message_text = ""
+        self._message_model: str | None = None
         self._message_seq = 0
         self._has_assistant_message = False
         self._seen_native_ids: set[str] = set()
@@ -71,6 +72,7 @@ class OpenCodeNormalizer:
         self._active_turn_id = turn_id
         self._message_id = None
         self._message_text = ""
+        self._message_model = None
         self._message_seq = 0
         self._has_assistant_message = False
         self._turn_child_sessions.clear()
@@ -124,6 +126,11 @@ class OpenCodeNormalizer:
             return self._part_delta(props)
         if event.type == "message.part.updated":
             return self._part_updated(props)
+        if event.type == "message.updated":
+            self._record_message_model(props)
+            return []
+        if event.type == "session.error":
+            return self._session_error(props)
         if event.type == "session.status":
             return self._session_status(props)
         if event.type == "session.idle":
@@ -145,6 +152,52 @@ class OpenCodeNormalizer:
                 f"unsupported opencode event type: {event.type}",
             )
         return []
+
+    def _session_error(self, props: dict[str, Any]) -> list[HarnessEvent]:
+        """End the turn a root ``session.error`` reports: an abort as interrupted.
+
+        OpenCode follows it with ``session.idle``, which then finds no active
+        turn. A child session's error stays inside that subagent.
+        """
+        session_id = props.get("sessionID")
+        if isinstance(session_id, str) and not self.accepts_terminal_session(session_id):
+            return []
+        error = props.get("error")
+        typed: dict[str, object] = cast(dict[str, object], error) if isinstance(error, dict) else {}
+        name = str(typed.get("name") or "UnknownError")
+        if name == "MessageAbortedError":
+            return self._session_status({"status": "aborted"})
+        data = typed.get("data")
+        detail = cast(dict[str, object], data).get("message") if isinstance(data, dict) else None
+        return self._session_status(
+            {"status": "error"}, failure=f"{name}: {detail}" if detail else name
+        )
+
+    def _record_message_model(self, props: dict[str, Any]) -> None:
+        """Note which model wrote the root session's assistant message.
+
+        OpenCode names it ``providerID/modelID``, the form a harness or turn
+        selects a model with.
+        """
+        if self._active_turn_id is None or self._resync_mode:
+            return
+        info = props.get("info")
+        if not isinstance(info, dict):
+            return
+        typed = cast(dict[str, object], info)
+        session_id = typed.get("sessionID")
+        provider_id = typed.get("providerID")
+        model_id = typed.get("modelID")
+        if (
+            typed.get("role") == "assistant"
+            and isinstance(session_id, str)
+            and self.accepts_terminal_session(session_id)
+            and isinstance(provider_id, str)
+            and provider_id
+            and isinstance(model_id, str)
+            and model_id
+        ):
+            self._message_model = f"{provider_id}/{model_id}"
 
     def accepts_session(self, session_id: str) -> bool:
         return session_id == self._native_session_id or session_id in self._child_sessions
@@ -364,7 +417,9 @@ class OpenCodeNormalizer:
             cached_input_tokens=part.tokens.cache.read,
         )
 
-    def _session_status(self, props: dict[str, Any]) -> list[HarnessEvent]:
+    def _session_status(
+        self, props: dict[str, Any], *, failure: str = "opencode session status failed"
+    ) -> list[HarnessEvent]:
         if self._active_turn_id is None:
             return []
         status_obj = props.get("status")
@@ -380,10 +435,12 @@ class OpenCodeNormalizer:
                     turn_id=self._active_turn_id,
                     message_id=self._message_id,
                     text=self._message_text,
+                    model=self._message_model,
                 )
             )
             self._message_id = None
             self._message_text = ""
+            self._message_model = None
         if status in {"idle", "completed", "done"}:
             if self._usage.reported:
                 events.extend(self._usage.report(self._active_turn_id))
@@ -414,7 +471,7 @@ class OpenCodeNormalizer:
                 TurnFailedPayload(
                     turn_id=self._active_turn_id,
                     error_code="provider_error",
-                    message="opencode session status failed",
+                    message=failure,
                 )
             )
             self._active_turn_id = None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from uuid import uuid4
 
 import pytest
@@ -244,6 +245,79 @@ def test_session_status_idle_completed_aborted_error() -> None:
     n.begin_turn(uuid4())
     failed = n.on_server_event(_status(status="error"))
     assert any(isinstance(e, TurnFailedPayload) for e in failed)
+
+
+def _message_updated(*, session_id: str, role: str = "assistant") -> dict[str, object]:
+    return {
+        "type": "message.updated",
+        "properties": {
+            "info": {
+                "id": "m1",
+                "sessionID": session_id,
+                "role": role,
+                "providerID": "opencode",
+                "modelID": "big-pickle",
+            }
+        },
+    }
+
+
+def test_completed_message_names_the_model_that_wrote_it() -> None:
+    n = OpenCodeNormalizer()
+    n.set_session("sess-1")
+    n.on_server_event(
+        {"type": "session.created", "properties": {"info": {"id": "child-1", "parentID": "sess-1"}}}
+    )
+    n.begin_turn(uuid4())
+    assert n.on_server_event(_message_updated(session_id="sess-1", role="user")) == []
+    assert n.on_server_event(_message_updated(session_id="child-1")) == []
+    n.on_server_event(_delta(delta="done"))
+    unreported = n.on_server_event(_status(status="idle"))
+
+    n.begin_turn(uuid4())
+    assert n.on_server_event(_message_updated(session_id="sess-1")) == []
+    n.on_server_event(_delta(message_id="m2", part_id="p2", delta="done"))
+    reported = n.on_server_event(_status(status="idle"))
+
+    def models(events: Sequence[object]) -> list[str | None]:
+        return [e.model for e in events if isinstance(e, AssistantMessageCompletedPayload)]
+
+    assert models(unreported) == [None]
+    assert models(reported) == ["opencode/big-pickle"]
+
+
+def _session_error(
+    name: str, *, session_id: str = "sess-1", message: str = ""
+) -> dict[str, object]:
+    return {
+        "type": "session.error",
+        "properties": {
+            "sessionID": session_id,
+            "error": {"name": name, "data": {"message": message}},
+        },
+    }
+
+
+def test_session_error_ends_the_turn_an_abort_as_interrupted() -> None:
+    n = OpenCodeNormalizer()
+    n.set_session("sess-1")
+    n.on_server_event(
+        {"type": "session.created", "properties": {"info": {"id": "child-1", "parentID": "sess-1"}}}
+    )
+
+    n.begin_turn(uuid4())
+    assert n.on_server_event(_session_error("MessageAbortedError", session_id="child-1")) == []
+    aborted = n.on_server_event(_session_error("MessageAbortedError"))
+    # The idle that follows finds the turn already ended.
+    assert n.on_server_event(_status(status="idle")) == []
+
+    n.begin_turn(uuid4())
+    failed = n.on_server_event(_session_error("ProviderAuthError", message="bad key"))
+
+    assert [type(e).__name__ for e in aborted] == ["TurnInterruptedPayload"]
+    assert [e.message for e in failed if isinstance(e, TurnFailedPayload)] == [
+        "ProviderAuthError: bad key"
+    ]
 
 
 def test_child_sessions_accepted_via_parent_id() -> None:
