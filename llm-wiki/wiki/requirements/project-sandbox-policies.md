@@ -134,8 +134,10 @@ Existing deployment images must be rebuilt with the shared policy wire types and
 the gateway image. Legacy sessions without a policy cannot enter managed sandboxes.
 Command guards are best effort; scripts and unobserved execution paths can bypass
 them. The MCP relay is covered by unit tests and a real Unix socket crossing into
-a Docker Desktop container; no live provider gate exercises an MCP tool call
-through it yet, and the relay buffers each request body. Network and credential boundaries remain independent of command approvals.
+a Docker Desktop container. Each provider live gate whose kind supports MCP now
+calls a tool on a loopback fake MCP server through the relay; the fake refuses
+requests without the configured bearer header, so a recorded call proves the
+relay restored it. The relay still buffers each request body. Network and credential boundaries remain independent of command approvals.
 The live Docker gate detaches a running gateway with `docker network disconnect`
 and, in a separate step, stops one with `docker stop`. It does not reproduce the
 invalid bind-mount sources that a Docker Desktop restart can leave behind.
@@ -167,6 +169,7 @@ uncommitted worktree changes.
 ## Test evidence
 
 `tests/unit/gateway/`, `tests/unit/remote/test_mcp_relay.py`,
+`tests/unit/test_fake_mcp_server.py` (the live gates' MCP server), `tests/live/helpers.py` (`exercise_mcp_server`),
 `tests/unit/django/test_sandbox_store.py`,
 and `tests/unit/remote/test_sandbox_and_registry.py`. Docker checks additionally
 exercised real package reads, denied direct network access, and command checks. The six real Docker gates cover boundary enforcement,

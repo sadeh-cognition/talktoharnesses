@@ -276,10 +276,10 @@ and applies to both new and resumed sessions.
 Set `mcp_servers` on a harness to attach streamable HTTP MCP servers to every
 new and resumed session. Each entry names a short identifier, an absolute
 `http(s)` URL, and optional request headers; only HTTP transports are accepted
-because splits run in sandboxes. Claude Code, Cursor, Grok, Codex, and Muse
-Code support the field (see `supports_mcp_servers` in
-`SUPPORTED_HARNESSES.md`); OpenCode and Prime Agent fail probe, start, and
-resume with `provider_incompatible` when servers are configured. Muse Code
+because splits run in sandboxes. Claude Code, Cursor, Grok, Codex, OpenCode
+and Muse Code support the field (see `supports_mcp_servers` in each split's
+compatibility data); Prime Agent fails probe, start, and resume with
+`provider_incompatible` when servers are configured. Muse Code
 reads servers from its settings file, so its split renders a private
 `XDG_CONFIG_HOME` per host with the servers merged over the saved settings and
 links to the sandbox's virtual credential and trust files. Managed sandboxes

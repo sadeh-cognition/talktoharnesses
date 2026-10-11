@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/adapters
   - status/implemented
-last_verified: 2026-09-05
-verified_against_commit: 92bdf81138628204f7b58df5f1f80545abdbbde3
+last_verified: 2026-10-11
+verified_against_commit: bc3e7f5f57c92f3e734a8340367f9d17d2e76ea4
 ---
 
 # Steer, Interrupt, and Switch Harness
@@ -23,9 +23,13 @@ An owner can steer a running turn when the adapter supports it, interrupt work, 
 
 `POST .../steer`, `POST .../interrupt`, and `POST .../switch` enqueue durable commands. Steer fails closed when `supports_steer` is false. Interrupt is published for adapters that implement it. Switch validates the target harness, closes the active binding, and opens a new binding on the same conversation.
 
+OpenCode 1.18 reports an abort that lands before any output as `session.error` with `MessageAbortedError`. The OpenCode normalizer ends the root session's turn on it, as `turn_interrupted` for an abort and `turn_failed` (carrying the error name and message) for any other error; a subagent session's error stays in that subagent. Before, the event was rejected as unsupported, the split's event stream reconnected, and the interrupted turn never reached a terminal event.
+
 ## Gap
 
 No gap remains against adapter-owned capability flags. Nested activity is unpublished for adapters that do not emit `activity_started`.
+
+When the OpenCode adapter's event stream drops on an event it cannot normalize, it reconnects and resyncs, but a terminal event that arrived meanwhile is not recovered, so the turn can hang. Handling `session.error` removes the known trigger; the resync itself is unchanged.
 
 ## Acceptance criteria
 
@@ -42,6 +46,7 @@ No gap remains against adapter-owned capability flags. Nested activity is unpubl
 - `src/talktoharnesses/remote/adapter.py`
 - `tth-*/src/tth_*/harness/adapter.py`
 - `tth-*/src/tth_*/harness/compatibility.py`
+- `tth-opencode/src/tth_opencode/harness/normalizer.py` (`_session_error`)
 
 ## Test evidence
 
@@ -52,6 +57,7 @@ No gap remains against adapter-owned capability flags. Nested activity is unpubl
 - `tests/unit/remote/test_remote_adapter.py`
 - `tth-*/tests/test_adapter_conformance.py`
 - `tests/live/test_*_live.py`
+- `tth-opencode/tests/harness/test_normalizer.py` (`test_session_error_ends_the_turn_an_abort_as_interrupted`)
 
 ## Related
 

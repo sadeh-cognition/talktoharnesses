@@ -10,8 +10,8 @@ tags:
   - capability/conversations
   - capability/http
   - status/implemented
-last_verified: 2026-08-20
-verified_against_commit: bb3d2b755500fc663816d6cbd1a7cd7947a8920b
+last_verified: 2026-10-11
+verified_against_commit: bc3e7f5f57c92f3e734a8340367f9d17d2e76ea4
 sources:
   - raw/engineering/adr-0002-event-sequencing.md
 ---
@@ -25,6 +25,8 @@ An owner can submit an idempotent turn and observe committed events in conversat
 ## Current behavior
 
 `POST /conversations/{id}/turns` accepts a prompt, optional model override, and `Idempotency-Key`. The command is persisted and executed by the conversation's runtime. `GET /conversations/{id}/events` is an SSE stream. `Last-Event-ID` replays from the conversation sequence. Deltas buffer at most 50 ms and publish only after commit.
+
+Every split applies a turn's model override to that turn only; the next turn without one returns to the harness's model. Claude Code switches its SDK client's model, Codex names the model on `turn/start` and names the thread's own model again on the next turn, and Grok calls ACP `session/set_model`, failing the turn's submit with `provider_incompatible` when Grok rejects the model. Grok answers a switch with a `config_option_update` session update, which the shared ACP allowlist (Grok and Cursor) now accepts and the normalizers ignore. Cursor, OpenCode, Muse and Prime Agent already applied overrides. `assistant_message_completed` carries an optional `model`: the model the provider reports wrote the message, filled by Claude Code and OpenCode (as `providerID/modelID`) and absent where the provider reports none.
 
 ## Gap
 
@@ -44,6 +46,8 @@ No gap remains against the event-sequencing contract.
 - `src/talktoharnesses/application/delta_batcher.py`
 - `src/talktoharnesses/django/api/sse.py`
 - `src/talktoharnesses/django/api/routes.py`
+- `tth-claude/src/tth_claude/harness/adapter.py`, `tth-codex/src/tth_codex/harness/adapter.py`, `tth-grok/src/tth_grok/harness/adapter.py` (per-turn model)
+- `tth-types/src/tth_types/events.py` (`AssistantMessageCompletedPayload.model`), `tth-claude/src/tth_claude/harness/normalizer.py`, `tth-opencode/src/tth_opencode/harness/normalizer.py`
 
 ## Test evidence
 
@@ -52,6 +56,9 @@ No gap remains against the event-sequencing contract.
 - `tests/e2e/test_phase5_api_gate.py`
 - `tests/e2e/test_phase10_definition_of_done.py`
 - `tests/unit/django/test_sse.py`
+- `test_turn_model_override_*` in `tth-claude/tests/harness/test_adapter.py`, `tth-codex/tests/harness/test_adapter.py` and `tth-grok/tests/harness/test_adapter.py`
+- `test_completed_message_names_the_model_that_wrote_it` in `tth-claude/tests/harness/test_normalizer.py` and `tth-opencode/tests/harness/test_normalizer.py`
+- `tests/live/helpers.py` (`exercise_model_override`)
 
 ## Related
 

@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/interactions
   - status/partially-implemented
-last_verified: 2026-09-18
-verified_against_commit: d337f342d5fe7bb427ad5235880c1a1aca09f677
+last_verified: 2026-10-11
+verified_against_commit: bc3e7f5f57c92f3e734a8340367f9d17d2e76ea4
 ---
 
 # Resolve Approvals and Structured Questions
@@ -31,12 +31,31 @@ consumers can apply their existing MCP policies. `allow_once`, `deny`, and
 returns empty content. Interrupting or closing the session cancels the request.
 No session or permanent grant is offered.
 
+Claude Code's `AskUserQuestion` is published as a structured question whether
+or not the harness is yolo; before, a non-yolo harness turned it into an
+approval that could not carry the answers. A Codex command or file change whose
+approval was declined completes with a `failure` tool outcome, not `success`.
+Codex 0.159 adds `isBlocking` to `item/tool/requestUserInput`; the strict
+schema rejected it, so every Codex structured question failed its turn with
+`unsupported_native_event` until the field was accepted.
+
+Every provider live gate that drives a shell command denies one turn's
+approvals: the turn must settle cleanly, the command must not run, and no tool
+for it may report success. Claude Code and Codex carry on and complete the
+turn; Grok ends it with ACP stop reason `cancelled`, which TTH reports as
+`turn_interrupted` although no interrupt was requested. Each gate also asks one structured question through the
+kind's native question tool and checks that the chosen option reaches the model.
+
 Muse approval receipt requests and approval notifications remain distinct.
 Decision delivery is deduplicated before IO; repeated answers share the original
 outcome. SDK-style retries retain the command identity and apply only to explicit
 overload/backpressure errors. Internal errors remain visible.
 
 ## Gap
+
+A turn Grok ends because its tool was denied is reported as `turn_interrupted`,
+the same as an owner's interrupt. Whether a denial-ended turn needs its own
+outcome is an open product question.
 
 General MCP data forms and URL elicitations remain unsupported. They must not
 be mistaken for tool approvals. Codex 0.159 puts the tool name only in its
@@ -60,7 +79,10 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 ## Implementation evidence
 
 - `tth-codex/src/tth_codex/harness/schemas.py`, `normalizer.py`, and `adapter.py`
-  (MCP tool confirmation parsing, canonical approval, and native response).
+  (MCP tool confirmation parsing, canonical approval, and native response;
+  declined items complete as failures).
+- `tth-claude/src/tth_claude/harness/adapter.py` (`_ask_user_question`, used by
+  both permission callbacks).
 
 - `tth-muse/src/tth_muse/harness/` (Muse Code MSP integration)
 
@@ -73,6 +95,11 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 
 - `tth-codex/tests/harness/test_mcp_approvals.py` covers brokered decisions,
   interruption, and rejection of data forms or mismatched server identities.
+- `tth-codex/tests/harness/test_adapter.py` (`test_declined_item_completes_as_a_failure`,
+  and the `requestUserInput` test, which sends `isBlocking`).
+- `tth-claude/tests/harness/test_adapter.py`
+  (`test_default_publishes_ask_user_question_as_a_structured_question`).
+- `tests/live/helpers.py` (`exercise_structured_question`, `exercise_denied_approval`).
 
 - `tth-muse/tests/test_muse.py`
 - `tests/live/test_muse_sandbox_live.py`

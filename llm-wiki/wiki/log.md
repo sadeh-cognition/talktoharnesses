@@ -835,3 +835,39 @@ Tests: `tests/unit/django/test_issue_token_command.py`,
 [Authenticate with JWT](requirements/authenticate-with-jwt.md),
 [Reclaim sandbox scopes](requirements/reclaim-sandbox-scopes.md) and
 [Project sandbox policies](requirements/project-sandbox-policies.md).
+
+## [2026-10-11] update | Live-test gaps closed: extended provider gate and infrastructure gates
+
+Against baseline `bc3e7f5` plus this working tree:
+
+- `run_live_gate` (tests/live/helpers.py) now makes every provider gate name
+  its native question tool and RTK mode, and attaches a loopback fake MCP
+  server (tests/live/fake_mcp.py) exactly when the kind advertises MCP. On the
+  resumed conversation it proves an MCP tool call through the relay, a
+  structured question, a denied approval, a per-turn model switch and restore,
+  and a second harness with another effort; RTK is checked after the create
+  turn (hook rewrite, or seeded rules the model follows).
+- Adapter fixes the gates rely on or exposed: declined Codex items complete as
+  failures; non-yolo Claude `AskUserQuestion` is a structured question; Claude
+  Code, Codex and Grok apply per-turn models (Grok via `session/set_model`);
+  `assistant_message_completed.model` reports the writing model for Claude Code
+  and OpenCode; Codex accepts `isBlocking` on `requestUserInput`; the shared ACP
+  allowlist accepts `config_option_update`; OpenCode ends a turn on
+  `session.error`.
+- A restarted proxy that reuses the dead process's worker id (PID 1 in a
+  restarted container) expires the conversation leases held under that id at
+  startup, so recovery claims them instead of the heartbeat renewing them.
+- New credential-free gates: tests/live/external/test_proxy_restart_reattach.py
+  (SIGKILL mid-turn, reattach and `turn_lost_on_restart`) and
+  tests/live/external/test_proxy_container_smoke.py (proxy image, host paths,
+  gateway network, crash recovery), on tests/live/external_proxy.py; the echo
+  adapter gained `[echo-delay=N]`. The live workflow's `infra` job runs them
+  with the other Docker gates on a GitHub-hosted runner.
+- Source added: [Live testing: sandbox and infrastructure gates](../raw/engineering/live-testing-sandbox-gates.md).
+  Updated [Testing guidelines](operations/testing-guidelines.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md),
+  [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md),
+  [Submit turns and stream events](requirements/submit-turns-and-stream-events.md),
+  [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md)
+  and [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md)
+  (OpenCode supports MCP servers).
