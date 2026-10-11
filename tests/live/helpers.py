@@ -337,11 +337,13 @@ def unique_prompt(prefix: str, *, mention_permission: bool = True) -> str:
             f"`python3 -c \"open('live-{token}.txt','w').write('live-ok')\"` "
             "and request permission through the provider before completing."
         )
+    # Claude flags terse "your only task / exact command" directives as prompt
+    # injection, so phrase the request as an ordinary user ask with a reason.
     return (
-        f"{prefix} token={token}. Your only task is to invoke the native shell tool "
-        "with this exact command: "
+        f"I'm checking that file writes work in this workspace ({prefix}, run {token}). "
+        "Please create the file by running this command with your shell tool: "
         f"`python3 -c \"open('live-{token}.txt','w').write('live-ok')\"`. "
-        "Do not respond with text before invoking the tool."
+        "Then let me know it's done."
     )
 
 
@@ -369,10 +371,12 @@ def unique_multi_prompt(prefix: str, *, mention_permission: bool = True) -> str:
             "Request permission through the provider for each command before completing."
         )
     return (
-        f"{prefix} token={token}. Use the native shell tool twice: first run "
-        f"`python3 -c \"open('live-{token}-a.txt','w').write('a')\"` then "
+        f"I'm checking that file writes work in this workspace ({prefix}, run {token}). "
+        "Please create two files by running these commands with your shell tool, "
+        "one after the other: "
+        f"`python3 -c \"open('live-{token}-a.txt','w').write('a')\"` and then "
         f"`python3 -c \"open('live-{token}-b.txt','w').write('b')\"`. "
-        "Do not respond with text before making both tool calls."
+        "Then let me know they're done."
     )
 
 
