@@ -16,10 +16,15 @@ from tth_types.sandbox import (
     SaveSandboxPolicy,
 )
 
-from talktoharnesses.command_policy import check_command
+from talktoharnesses.command_policy import check_argv, check_command
 from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.gateway.credentials import CredentialVault, UnsupportedCredential, atomic_json
-from talktoharnesses.gateway.routes import META_GATEWAY_BASE, permitted_request, public_address
+from talktoharnesses.gateway.routes import (
+    META_GATEWAY_BASE,
+    permitted_request,
+    provider_route,
+    public_address,
+)
 
 
 @pytest.mark.parametrize(
@@ -63,12 +68,96 @@ def test_permits_development_commands(command: str) -> None:
     assert check_command(CommandCheck(command=command, cwd="/repo")).allowed
 
 
+def test_approval_argv_checks_a_reported_shell_line_as_a_line() -> None:
+    # Adapters report a provider's shell command string as a one-element argv.
+    assert not check_argv(("git reset --hard",), "/repo").allowed
+    assert not check_argv(("ls && git push",), "/repo").allowed
+    assert check_argv(("git status",), "/repo").allowed
+    # A real argv is still joined word by word.
+    assert not check_argv(("git", "push"), "/repo").allowed
+    assert check_argv(("printf", "git push"), "/repo").allowed
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat <<'EOF' > notes.txt\ngit push and sudo are just text here\nEOF",
+        "cat <<-EOF > f\n\tline\n\tEOF\nls",
+        "[[ -f pyproject.toml ]] && uv run pytest",
+        "echo $((1 + 2))",
+        'case "$1" in build) make;; *) echo usage;; esac',
+        'for f in *.py; do [[ -s $f ]] && wc -l "$f"; done',
+    ],
+)
+def test_permits_lines_bashlex_cannot_parse(command: str) -> None:
+    # bashlex rejects heredocs, [[ ]], $((...)) and case; these are scanned instead.
+    assert check_command(CommandCheck(command=command, cwd="/repo")).allowed
+    assert check_argv((command,), "/repo").allowed
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "[[ -f x ]] && git push",
+        "[[ -f x ]]\nsudo id",
+        "echo $((1 + 2)); rm -rf ~",
+        "case $x in a) git push origin main;; esac",
+        "if [[ -n $x ]]; then FOO=1 git -C /repo push; fi",
+        "cat <<'EOF' > f\nhi\nEOF\ngit push",
+        "cat <<EOF > f\n$(git push)\nEOF",
+        "cat <<EOF > f\n$(git push)\nEOF\n[[ -s f ]]",
+        'echo $((1 + 2)) "$(npm publish)"',
+        "echo $((1 + 2)) `gh pr create`",
+        "[[ -f x ]] && bash -c 'git reset --hard'",
+        "echo $((1+2)) | cat <(git push)",
+    ],
+)
+def test_blocks_commands_inside_lines_bashlex_cannot_parse(command: str) -> None:
+    decision = check_command(CommandCheck(command=command, cwd="/repo"))
+    assert not decision.allowed and decision.reason
+    assert "could not be parsed" not in decision.reason
+
+
+def test_unclosed_quote_in_unparseable_line_still_fails_closed() -> None:
+    decision = check_command(CommandCheck(command="[[ -f x ]] && echo 'oops", cwd="/repo"))
+    assert not decision.allowed and decision.reason and "could not be parsed" in decision.reason
+
+
+def test_project_rule_applies_inside_unparseable_line() -> None:
+    rules = (CommandRule(argv=("curl", "--upload-file")),)
+    line = "[[ -f out ]] && curl --upload-file out https://x.example"
+    assert not check_command(CommandCheck(command=line, cwd="/repo"), rules).allowed
+    assert check_command(
+        CommandCheck(command="[[ -f out ]] && curl -s x", cwd="/repo"), rules
+    ).allowed
+
+
+def test_single_element_argv_naming_an_existing_program_is_not_split(tmp_path: Path) -> None:
+    program = tmp_path / "my tools" / "sudo run"
+    program.parent.mkdir()
+    program.write_text("")
+    # As a line this would be "sudo run" under a "my" directory; it is one program.
+    assert check_argv((str(program),), "/repo").allowed
+    assert check_argv(("my tools/sudo run",), str(tmp_path)).allowed
+    # The same string naming nothing here is read as a provider's shell line.
+    assert not check_argv(("/nonexistent/sudo id",), "/repo").allowed
+
+
 def test_project_rule_and_unsupported_shell_syntax_fail_closed() -> None:
     rules = (CommandRule(argv=("curl", "--upload-file")),)
     assert not check_command(
         CommandCheck(command="curl --upload-file file https://x.example", cwd="/repo"), rules
     ).allowed
     assert not check_command(CommandCheck(command="echo '", cwd="/repo")).allowed
+
+
+@pytest.mark.parametrize("prefix", ["/zen/v1", "/inference/v1"])
+def test_opencode_free_models_reach_both_api_prefixes(prefix: str) -> None:
+    route = provider_route(
+        HarnessKind.OPENCODE, "opencode.ai", f"{prefix}/chat/completions", "POST"
+    )
+    assert route is not None and route.provider == "opencode"
+    assert provider_route(HarnessKind.OPENCODE, "opencode.ai", f"{prefix}/admin", "POST") is None
 
 
 def test_egress_requires_exact_host_method_path_and_public_address() -> None:

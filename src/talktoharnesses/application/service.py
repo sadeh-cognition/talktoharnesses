@@ -10,12 +10,13 @@ from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any, cast
 from urllib.parse import urlsplit
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from pydantic import ValidationError
 from tth_types.sandbox import SandboxPolicyRevision, SaveSandboxPolicy
 
 from talktoharnesses.application.command_processor import CommandProcessor
+from talktoharnesses.application.conflict_retry import retry_on_conflict
 from talktoharnesses.application.faults import FaultCallback
 from talktoharnesses.application.handoff import render_handoff
 from talktoharnesses.application.interaction_broker import InteractionBroker
@@ -109,6 +110,9 @@ logger = logging.getLogger(__name__)
 # False while another runtime still uses them.
 SandboxStopper = Callable[[HarnessConfiguration], Awaitable[bool]]
 
+# Keyed transcript imports derive their conversation id from owner and key.
+_IMPORT_KEY_NAMESPACE = UUID("6f0b1d3e-3c1a-5b8e-9a57-6e2f4c1d8a90")
+
 
 async def _no_sandbox(configuration: HarnessConfiguration) -> bool:
     """Without a sandbox layer there is nothing to stop."""
@@ -169,6 +173,8 @@ class TalkToHarnessesService:
         self._runtime = runtime_manager
         # Split-computed version advisories from the most recent in-process probe.
         self._probe_advisories: dict[UUID, VersionAdvisory] = {}
+        # Keyed transcript imports in flight on this worker, with their waiter count.
+        self._import_locks: dict[UUID, tuple[asyncio.Lock, int]] = {}
         # Propagate into a pre-built runtime (production ASGI constructs it first).
         runtime_manager._fault_callback = fault_callback
         self._broker = InteractionBroker(persistence, publisher, clock=clock)
@@ -367,6 +373,9 @@ class TalkToHarnessesService:
         configuration: HarnessConfiguration,
         harness_id: UUID | None = None,
     ) -> HarnessProjection:
+        # An empty mode means the kind's default, which is stored as no mode.
+        if configuration.mode == "":
+            configuration = configuration.model_copy(update={"mode": None})
         configuration = await self._sandbox_configuration(owner_id, configuration)
         now = self._clock()
         instance = HarnessInstance(
@@ -582,16 +591,19 @@ class TalkToHarnessesService:
         # The close is reserved under OCC, so a turn or switch committed after
         # the validation keeps its runtime and the delete is refused as busy.
         await self._runtime.close_idle(conversation_id, reason="deleted")
-        state = await self._persistence.get_snapshot(conversation_id, owner_id)
-        result = soft_delete_conversation(state, now=self._clock())
-        events = await self._persistence.commit_facade_mutation(
-            conversation_id,
-            owner_id,
-            state.conversation.version,
-            result.state,
-            result.events,
-        )
-        await self._publish(events)
+
+        async def _commit() -> Sequence[ConversationEvent]:
+            state = await self._persistence.get_snapshot(conversation_id, owner_id)
+            result = soft_delete_conversation(state, now=self._clock())
+            return await self._persistence.commit_facade_mutation(
+                conversation_id,
+                owner_id,
+                state.conversation.version,
+                result.state,
+                result.events,
+            )
+
+        await self._publish(await retry_on_conflict(_commit))
 
     async def get_retention_policy(self, owner_id: str) -> RetentionPolicyProjection:
         return await self._persistence.get_retention_policy(owner_id)
@@ -633,6 +645,73 @@ class TalkToHarnessesService:
         owner_id: str,
         harness_id: UUID,
         document: TranscriptDocument | dict[str, Any] | str | bytes,
+        *,
+        idempotency_key: str | None = None,
+    ) -> ConversationSnapshot:
+        """Import a transcript as a new conversation seeded into a fresh session.
+
+        Seeding is a full model turn and can outlast a client's request timeout.
+        With an ``idempotency_key`` the conversation id is derived from the
+        owner and key, so a retry of the same import returns the conversation
+        the first attempt created (waiting for it while it still seeds on this
+        worker) instead of seeding a second one; a retry naming another harness
+        is an idempotency conflict.
+        """
+        if idempotency_key is None:
+            return await self._import_transcript(owner_id, harness_id, document, uuid4())
+        if not idempotency_key.strip():
+            raise DomainError(ErrorCode.INVALID_STATE, "Idempotency-Key must not be blank")
+        conversation_id = uuid5(_IMPORT_KEY_NAMESPACE, f"{owner_id}\0{idempotency_key}")
+        lock, waiters = self._import_locks.get(conversation_id, (asyncio.Lock(), 0))
+        self._import_locks[conversation_id] = (lock, waiters + 1)
+        try:
+            async with lock:
+                replay = await self._imported_conversation(owner_id, harness_id, conversation_id)
+                if replay is not None:
+                    return replay
+                try:
+                    return await self._import_transcript(
+                        owner_id, harness_id, document, conversation_id
+                    )
+                except DomainError:
+                    # Another worker committed the same import first.
+                    replay = await self._imported_conversation(
+                        owner_id, harness_id, conversation_id
+                    )
+                    if replay is None:
+                        raise
+                    return replay
+        finally:
+            lock, waiters = self._import_locks[conversation_id]
+            if waiters == 1:
+                del self._import_locks[conversation_id]
+            else:
+                self._import_locks[conversation_id] = (lock, waiters - 1)
+
+    async def _imported_conversation(
+        self, owner_id: str, harness_id: UUID, conversation_id: UUID
+    ) -> ConversationSnapshot | None:
+        """The conversation an earlier import with the same key created, if any."""
+        try:
+            snapshot = await self._persistence.get_conversation_snapshot(conversation_id, owner_id)
+        except DomainError as exc:
+            if exc.code is ErrorCode.NOT_FOUND:
+                return None
+            raise
+        if snapshot.detail.harness_id not in {None, harness_id}:
+            raise DomainError(
+                ErrorCode.IDEMPOTENCY_CONFLICT,
+                "idempotency key reused with a different payload",
+                details={"conversation_id": str(conversation_id)},
+            )
+        return snapshot
+
+    async def _import_transcript(
+        self,
+        owner_id: str,
+        harness_id: UUID,
+        document: TranscriptDocument | dict[str, Any] | str | bytes,
+        conversation_id: UUID,
     ) -> ConversationSnapshot:
         try:
             if isinstance(document, TranscriptDocument):
@@ -649,7 +728,6 @@ class TalkToHarnessesService:
             owner_id, harness.configuration, latest=True
         )
         now = self._clock()
-        conversation_id = uuid4()
         binding_id = uuid4()
         binding = ConversationHarnessBinding(
             id=binding_id,
@@ -812,6 +890,27 @@ class TalkToHarnessesService:
     ) -> SubmitTurnResult:
         if not idempotency_key or not idempotency_key.strip():
             raise DomainError(ErrorCode.INVALID_STATE, "Idempotency-Key is required")
+        events, submitted = await retry_on_conflict(
+            lambda: self._submit_turn_once(
+                owner_id,
+                conversation_id,
+                prompt=prompt,
+                idempotency_key=idempotency_key,
+                model=model,
+            )
+        )
+        await self._publish(events)
+        return submitted
+
+    async def _submit_turn_once(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        *,
+        prompt: str,
+        idempotency_key: str,
+        model: str | None,
+    ) -> tuple[Sequence[ConversationEvent], SubmitTurnResult]:
         state = await self._persistence.get_snapshot(conversation_id, owner_id)
         result = submit_turn(
             state,
@@ -845,7 +944,7 @@ class TalkToHarnessesService:
                     owner_id,
                     existing,
                 )
-            return SubmitTurnResult(
+            return (), SubmitTurnResult(
                 command=CommandProjection.from_command(existing),
                 turn=turn_projection,
             )
@@ -859,9 +958,8 @@ class TalkToHarnessesService:
             result.events,
             commands=(result.command,),
         )
-        await self._publish(events)
         turn = self._target_turn(result.state, result.command)
-        return SubmitTurnResult(
+        return events, SubmitTurnResult(
             command=CommandProjection.from_command(result.command),
             turn=_turn_projection(turn),
         )
@@ -873,21 +971,32 @@ class TalkToHarnessesService:
         *,
         prompt: str,
     ) -> ConversationSnapshot:
-        state = await self._persistence.get_snapshot(conversation_id, owner_id)
-        result = edit_queued_prompt(state, prompt=prompt, now=self._clock())
-        events = await self._persistence.commit_facade_mutation(
-            conversation_id,
-            owner_id,
-            state.conversation.version,
-            result.state,
-            result.events,
-        )
-        await self._publish(events)
+        async def _commit() -> Sequence[ConversationEvent]:
+            state = await self._persistence.get_snapshot(conversation_id, owner_id)
+            result = edit_queued_prompt(state, prompt=prompt, now=self._clock())
+            return await self._persistence.commit_facade_mutation(
+                conversation_id,
+                owner_id,
+                state.conversation.version,
+                result.state,
+                result.events,
+            )
+
+        await self._publish(await retry_on_conflict(_commit))
         return await self._persistence.get_conversation_snapshot(conversation_id, owner_id)
 
     async def cancel_queued_prompt(
         self, owner_id: str, conversation_id: UUID
     ) -> CommandProjection | None:
+        events, projection = await retry_on_conflict(
+            lambda: self._cancel_queued_prompt_once(owner_id, conversation_id)
+        )
+        await self._publish(events)
+        return projection
+
+    async def _cancel_queued_prompt_once(
+        self, owner_id: str, conversation_id: UUID
+    ) -> tuple[Sequence[ConversationEvent], CommandProjection | None]:
         state = await self._persistence.get_snapshot(conversation_id, owner_id)
         queued_cmd_id = state.queued_turn.command_id if state.queued_turn else None
         result = cancel_queued_prompt(state, now=self._clock())
@@ -905,8 +1014,7 @@ class TalkToHarnessesService:
             result.events,
             commands=commands,
         )
-        await self._publish(events)
-        return projection
+        return events, projection
 
     async def steer(
         self,
@@ -918,6 +1026,22 @@ class TalkToHarnessesService:
     ) -> CommandProjection:
         if not idempotency_key or not idempotency_key.strip():
             raise DomainError(ErrorCode.INVALID_STATE, "Idempotency-Key is required")
+        events, command = await retry_on_conflict(
+            lambda: self._steer_once(
+                owner_id, conversation_id, prompt=prompt, idempotency_key=idempotency_key
+            )
+        )
+        await self._publish(events)
+        return CommandProjection.from_command(command)
+
+    async def _steer_once(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        *,
+        prompt: str,
+        idempotency_key: str,
+    ) -> tuple[Sequence[ConversationEvent], Command]:
         state = await self._persistence.get_snapshot(conversation_id, owner_id)
         result = apply_steer(
             state,
@@ -928,7 +1052,7 @@ class TalkToHarnessesService:
         if result.command is None:
             raise DomainError(ErrorCode.INVALID_STATE, "steer produced no command")
         if not result.events:
-            return CommandProjection.from_command(result.command)
+            return (), result.command
         self._require_worker_ready()
         events = await self._persistence.commit_facade_mutation(
             conversation_id,
@@ -938,8 +1062,7 @@ class TalkToHarnessesService:
             result.events,
             commands=(result.command,),
         )
-        await self._publish(events)
-        return CommandProjection.from_command(result.command)
+        return events, result.command
 
     async def close_runtime(
         self, owner_id: str, conversation_id: UUID, *, release_sandbox: bool = False
@@ -1019,6 +1142,20 @@ class TalkToHarnessesService:
         idempotency_key: str | None = None,
     ) -> CommandProjection:
         """Persist an interrupt command for the worker; does not complete the turn here."""
+        # Interrupts land mid-stream, while the worker commits event batches.
+        events, command = await retry_on_conflict(
+            lambda: self._interrupt_once(owner_id, conversation_id, idempotency_key=idempotency_key)
+        )
+        await self._publish(events)
+        return CommandProjection.from_command(command)
+
+    async def _interrupt_once(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        *,
+        idempotency_key: str | None,
+    ) -> tuple[Sequence[ConversationEvent], Command]:
         state = await self._persistence.get_snapshot(conversation_id, owner_id)
         if state.active_turn is None:
             raise DomainError(ErrorCode.NO_ACTIVE_TURN, "no active turn to interrupt")
@@ -1026,7 +1163,7 @@ class TalkToHarnessesService:
         key = idempotency_key or f"interrupt:{state.active_turn.id}:{uuid4()}"
         for existing in state.commands.values():
             if existing.idempotency_key == key:
-                return CommandProjection.from_command(existing)
+                return (), existing
         self._require_worker_ready()
         command = Command(
             conversation_id=conversation_id,
@@ -1055,8 +1192,7 @@ class TalkToHarnessesService:
             (),
             commands=(command,),
         )
-        await self._publish(events)
-        return CommandProjection.from_command(command)
+        return events, command
 
     # ------------------------------------------------------------------
     # Harness switching
@@ -1073,6 +1209,22 @@ class TalkToHarnessesService:
         """Accept a durable switch to another owned harness on an idle conversation."""
         if not idempotency_key or not idempotency_key.strip():
             raise DomainError(ErrorCode.INVALID_STATE, "Idempotency-Key is required")
+        events, command = await retry_on_conflict(
+            lambda: self._switch_harness_once(
+                owner_id, conversation_id, harness_id=harness_id, idempotency_key=idempotency_key
+            )
+        )
+        await self._publish(events)
+        return CommandProjection.from_command(command)
+
+    async def _switch_harness_once(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        *,
+        harness_id: UUID,
+        idempotency_key: str,
+    ) -> tuple[Sequence[ConversationEvent], Command]:
         state = await self._persistence.get_snapshot(conversation_id, owner_id)
 
         for existing in state.commands.values():
@@ -1087,7 +1239,7 @@ class TalkToHarnessesService:
                     "idempotency key reused with a different payload",
                     details={"idempotency_key": idempotency_key},
                 )
-            return CommandProjection.from_command(existing)
+            return (), existing
 
         self._require_worker_ready()
         harness = await self._persistence.get_harness(harness_id, owner_id)
@@ -1136,8 +1288,7 @@ class TalkToHarnessesService:
             (),
             commands=(command,),
         )
-        await self._publish(events)
-        return CommandProjection.from_command(command)
+        return events, command
 
     async def _validate_switch_target(self, owner_id: str, harness: HarnessProjection) -> None:
         """Require a successful probe and a supported finite model/mode."""
@@ -1161,8 +1312,9 @@ class TalkToHarnessesService:
                 "target harness does not support the requested model",
                 details={"model": configuration.model},
             )
+        # "default" is every kind's own mode, accepted though never advertised.
         if (
-            configuration.mode
+            configuration.mode not in {None, "", "default"}
             and capabilities.modes
             and all(m.id != configuration.mode for m in capabilities.modes)
         ):
@@ -1197,8 +1349,12 @@ class TalkToHarnessesService:
         *,
         draft: dict[str, Any],
     ) -> InteractionProjection:
-        return await self._broker.update_draft(
-            owner_id, conversation_id, interaction_id, draft=draft
+        # The broker re-reads its snapshot each attempt and publishes only after
+        # its own commit; drafts are last-writer-wins, so a rerun is safe.
+        return await retry_on_conflict(
+            lambda: self._broker.update_draft(
+                owner_id, conversation_id, interaction_id, draft=draft
+            )
         )
 
     async def resolve_interaction(
@@ -1212,14 +1368,18 @@ class TalkToHarnessesService:
         create_rule: Any = None,
         idempotency_key: str | None = None,
     ) -> CommandProjection:
-        return await self._broker.resolve_manual(
-            owner_id,
-            conversation_id,
-            interaction_id,
-            decision=decision,
-            answers=answers,
-            create_rule=create_rule,
-            idempotency_key=idempotency_key,
+        # The answer and any create-and-allow rule commit atomically, and a
+        # rerun after a conflict sees an answer that did land as already given.
+        return await retry_on_conflict(
+            lambda: self._broker.resolve_manual(
+                owner_id,
+                conversation_id,
+                interaction_id,
+                decision=decision,
+                answers=answers,
+                create_rule=create_rule,
+                idempotency_key=idempotency_key,
+            )
         )
 
     # ------------------------------------------------------------------
@@ -1353,15 +1513,19 @@ class TalkToHarnessesService:
         conversation_id: UUID,
         transition: Callable[..., TransitionResult],
     ) -> ConversationSnapshot:
-        state = await self._persistence.get_snapshot(conversation_id, owner_id)
-        result = transition(state, now=self._clock())
-        events = await self._persistence.commit_facade_mutation(
-            conversation_id,
-            owner_id,
-            state.conversation.version,
-            result.state,
-            result.events,
-        )
+        async def _commit() -> tuple[Sequence[ConversationEvent], TransitionResult]:
+            state = await self._persistence.get_snapshot(conversation_id, owner_id)
+            result = transition(state, now=self._clock())
+            events = await self._persistence.commit_facade_mutation(
+                conversation_id,
+                owner_id,
+                state.conversation.version,
+                result.state,
+                result.events,
+            )
+            return events, result
+
+        events, result = await retry_on_conflict(_commit)
         await self._publish(events)
         # Soft-deleted conversations are not readable after commit.
         if result.state.conversation.deleted_at is not None:

@@ -366,3 +366,80 @@ async def test_start_passes_configured_mcp_servers_over_acp() -> None:
         }
     ]
     await adapter.close(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", (None, "", "default"))
+async def test_probe_accepts_only_the_default_mode(
+    monkeypatch: pytest.MonkeyPatch, mode: str | None
+) -> None:
+    release = match_release("grok 1.0.5 (5115b46bc9) [stable]", platform="linux")
+
+    async def probe_grok(_config: HarnessConfiguration):
+        return release.to_harness_capabilities(), release
+
+    monkeypatch.setattr("tth_grok.harness.adapter.probe_grok", probe_grok)
+
+    caps = await GrokAdapter().probe(
+        HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp", mode=mode)
+    )
+
+    assert caps.modes == ()
+
+
+@pytest.mark.asyncio
+async def test_probe_rejects_a_mode_grok_cannot_apply(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def probe_grok(_config: HarnessConfiguration):
+        raise AssertionError("mode must be rejected before the CLI probe")
+
+    monkeypatch.setattr("tth_grok.harness.adapter.probe_grok", probe_grok)
+
+    with pytest.raises(DomainError) as exc:
+        await GrokAdapter().probe(
+            HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp", mode="plan")
+        )
+
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert exc.value.details == {"mode": "plan"}
+
+
+@pytest.mark.asyncio
+async def test_start_and_resume_reject_a_mode_grok_cannot_apply() -> None:
+    proc = _FakeAcpProcess(agent_version="1.0.5")
+    release = match_release("grok 1.0.5 (5115b46bc9) [stable]", platform="linux")
+    adapter = GrokAdapter()
+    adapter._release = release
+    adapter._capabilities = release.to_harness_capabilities()
+    adapter.bind_process(proc)  # type: ignore[arg-type]
+    config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp", mode="plan")
+    launch = LaunchSnapshot(
+        harness_version="1.0.5",
+        working_directory="/tmp",
+        adapter_version="test",
+        capabilities=release.to_harness_capabilities(),
+    )
+
+    with pytest.raises(DomainError) as start_exc:
+        await adapter.start(
+            StartSessionRequest(
+                conversation_id=uuid4(),
+                binding_id=uuid4(),
+                configuration=config,
+                launch=launch,
+            )
+        )
+    with pytest.raises(DomainError) as resume_exc:
+        await adapter.resume(
+            ResumeSessionRequest(
+                conversation_id=uuid4(),
+                binding_id=uuid4(),
+                native_session_id="acp-existing",
+                configuration=config,
+                launch=launch,
+            )
+        )
+
+    for exc in (start_exc, resume_exc):
+        assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+        assert exc.value.details == {"mode": "plan"}
+    assert proc.requests == []

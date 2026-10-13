@@ -418,13 +418,15 @@ async def test_resume_applies_authoritative_configuration() -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_configured_values_capture_baseline_without_setters() -> None:
+@pytest.mark.parametrize("mode", (None, "", "default"))
+async def test_no_configured_values_capture_baseline_without_setters(mode: str | None) -> None:
+    # "" and "default" mean the kind's own mode, so Cursor's session mode is left alone.
     adapter, proc = await _probed_adapter()
     session = await adapter.start(
         StartSessionRequest(
             conversation_id=uuid4(),
             binding_id=uuid4(),
-            configuration=_config(model=None, mode=None),
+            configuration=_config(model=None, mode=mode),
             launch=_launch(),
         )
     )

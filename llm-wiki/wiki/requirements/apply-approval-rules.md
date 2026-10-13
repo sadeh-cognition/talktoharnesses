@@ -21,11 +21,27 @@ An owner can create persistent allow or deny rules that automatically resolve ma
 
 ## Current behavior
 
-CRUD endpoints manage `ApprovalRule` records. Matching uses canonical matcher fields. Matching rules auto-resolve without a second human action and emit the same event shape as manual resolve except for the automatic path. Interaction audits record outcomes. Yolo harnesses do not participate in package rules.
+CRUD endpoints manage `ApprovalRule` records. Matching uses canonical matcher fields. Matching rules auto-resolve without a second human action and emit the same event shape as manual resolve except for the automatic path. Interaction audits record outcomes. Yolo harnesses do not participate in package rules. Resolve creates a rule only as create-and-allow (an allow rule with an `allow_once` answer); a deny rule is created through the rules endpoint.
+
+A rule can match only an approval whose adapter fills the normalized
+`action`, taken from structured request fields and never from summaries or
+shell parsing. Codex fills it from the command argv and file-change paths;
+Grok and Cursor from ACP `rawInput`; Claude Code from the tool input (`Bash`
+`command`, `Write` as create, `Edit`/`MultiEdit`/`NotebookEdit` as modify);
+OpenCode from the permission's `metadata` (`bash` command, `edit` file path
+as modify, a single-file `apply_patch` by its add/update/delete type); Muse
+from the approval `subject` (`shell` command, `fileAccess` read or write, the
+latter as modify). A shell command string becomes a one-element argv, so an
+`exact_argv` rule matches the whole command line. Before, Claude Code, OpenCode
+and Muse filled no action and rules never fired for them. Prime Agent raises no
+approvals.
 
 ## Gap
 
-No product gap remains against the Phase 6 approval-rule contract. Deterministic closed-loop test evidence (adapter request through rule auto-resolve through `answer_interaction` under a running command worker) is proposed in [Orchestration Interaction Test Harness](../analyses/orchestration-interaction-test-harness.md) and is not present yet.
+Approvals a provider reports without structured fields stay manual. A write
+that creates a file on OpenCode or Muse is reported as modify, and the path
+check drops a modify action whose file does not exist, so such writes stay
+manual too. Muse offers no `deny` choice on shell approvals, so a deny rule cannot resolve them (allow rules can). Deterministic closed-loop test evidence (adapter request through rule auto-resolve through `answer_interaction` under a running command worker) is proposed in [Orchestration Interaction Test Harness](../analyses/orchestration-interaction-test-harness.md) and is not present yet.
 
 ## Acceptance criteria
 
@@ -43,6 +59,7 @@ No product gap remains against the Phase 6 approval-rule contract. Deterministic
 ## Test evidence
 
 - `tests/e2e/test_phase6_approvals_gate.py`
+- `tests/live/gate.py` (`exercise_rule`: an allow and a deny rule resolve a real provider's second request automatically, and the audit names the rule)
 - `tests/unit/django/test_approval_api.py`
 - `tests/unit/domain/test_approval_matching.py`
 

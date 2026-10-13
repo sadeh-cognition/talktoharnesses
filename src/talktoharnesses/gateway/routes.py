@@ -138,11 +138,12 @@ PROVIDER_ROUTES = (
     *_routes(
         "opencode",
         "opencode.ai",
-        (
-            "/zen/v1/chat/completions",
-            "/zen/v1/responses",
-            "/zen/v1/messages",
-            "/zen/v1/models",
+        tuple(
+            # The live models.opencode.ai catalog names the base URL; since
+            # 2026-10-12 it points free models at /inference/v1 instead of /zen/v1.
+            prefix + path
+            for prefix in ("/zen/v1", "/inference/v1")
+            for path in ("/chat/completions", "/responses", "/messages", "/models")
         ),
     ),
     ProviderRoute("opencode", EgressRule(host="models.opencode.ai", path="/api.json")),

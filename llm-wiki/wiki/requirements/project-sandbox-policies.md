@@ -132,8 +132,11 @@ covered by deterministic gateway tests; forced live refresh was not exercised
 for every provider.
 Existing deployment images must be rebuilt with the shared policy wire types and
 the gateway image. Legacy sessions without a policy cannot enter managed sandboxes.
-Command guards are best effort; scripts and unobserved execution paths can bypass
-them. The MCP relay is covered by unit tests and a real Unix socket crossing into
+OpenCode's free models reach `opencode.ai` under `/inference/v1` as well as `/zen/v1`: the live `models.opencode.ai` catalog moved them on 2026-10-12, without a CLI change, and the gateway denied every OpenCode turn until both prefixes were admitted. Command guards are best effort; scripts and unobserved execution paths can bypass
+them. An approval's command is checked as the shell line itself when the
+adapter reports it as a one-element argv (Grok, Cursor, Claude Code, OpenCode,
+Muse); before, joining it quoted the whole line into one word that no rule
+matched, so the approval-time check allowed it. The MCP relay is covered by unit tests and a real Unix socket crossing into
 a Docker Desktop container. Each provider live gate whose kind supports MCP now
 calls a tool on a loopback fake MCP server through the relay; the fake refuses
 requests without the configured bearer header, so a recorded call proves the

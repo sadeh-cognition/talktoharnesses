@@ -202,6 +202,41 @@ async def test_submit_turn_idempotency() -> None:
 
 
 @pytest.mark.asyncio
+async def test_prompt_mutations_rerun_after_a_racing_worker_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, p, _pub = _service()
+    config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
+    h = await service.create_harness("owner", name="h", configuration=config)
+    cid = (await service.create_conversation("owner", h.id)).detail.conversation.id
+    commit = p.commit_facade_mutation
+    conflicts = 0
+
+    async def racing_commit(*args: Any, **kwargs: Any) -> Any:
+        nonlocal conflicts
+        if conflicts % 2 == 0:
+            conflicts += 1
+            raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "optimistic conflict")
+        conflicts += 1
+        return await commit(*args, **kwargs)
+
+    monkeypatch.setattr(p, "commit_facade_mutation", racing_commit)
+    submitted = await service.submit_turn("owner", cid, prompt="hello", idempotency_key="k1")
+    assert submitted.turn.status is TurnStatus.QUEUED
+    await service.edit_queued_prompt("owner", cid, prompt="edited")
+    assert await service.cancel_queued_prompt("owner", cid) is not None
+    assert conflicts == 6
+
+    async def always_conflicts(*args: Any, **kwargs: Any) -> Any:
+        raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "optimistic conflict")
+
+    monkeypatch.setattr(p, "commit_facade_mutation", always_conflicts)
+    with pytest.raises(DomainError) as exc:
+        await service.submit_turn("owner", cid, prompt="again", idempotency_key="k2")
+    assert exc.value.code is ErrorCode.OPTIMISTIC_CONFLICT
+
+
+@pytest.mark.asyncio
 async def test_new_commands_are_refused_while_worker_lease_is_lost() -> None:
     service, p, _pub = _service()
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
@@ -1019,3 +1054,34 @@ async def test_close_runtime_ignores_expired_lease_of_other_worker(tmp_path: Pat
     persistence.ownership[cid] = ("worker-a", 1, _now() - timedelta(seconds=1))
 
     await service.close_runtime("owner", cid)
+
+
+@pytest.mark.asyncio
+async def test_switch_validation_accepts_the_default_mode_but_not_an_unadvertised_one() -> None:
+    from talktoharnesses.domain import HarnessCapabilities
+    from talktoharnesses.domain.models import HarnessModeInfo
+
+    service, p, _pub = _service()
+    capabilities = HarnessCapabilities(
+        kind=HarnessKind.CODEX, version="1", modes=(HarnessModeInfo(id="read_only"),)
+    )
+    for mode, accepted in (("default", True), ("read_only", True), ("plan", False)):
+        config = HarnessConfiguration(kind=HarnessKind.CODEX, working_directory="/ws", mode=mode)
+        harness = await service.create_harness("owner", name=mode, configuration=config)
+        await p.save_harness_probe(harness.id, "owner", capabilities, probed_at=datetime.now(UTC))
+        if accepted:
+            await service._validate_switch_target("owner", harness)
+        else:
+            with pytest.raises(DomainError) as exc:
+                await service._validate_switch_target("owner", harness)
+            assert exc.value.details == {"mode": "plan"}
+
+
+@pytest.mark.asyncio
+async def test_create_harness_stores_an_empty_mode_as_no_mode() -> None:
+    service, p, _pub = _service()
+    for mode, stored in (("", None), ("default", "default"), (None, None)):
+        config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/ws", mode=mode)
+        harness = await service.create_harness("owner", name=str(mode), configuration=config)
+        assert harness.configuration.mode == stored
+        assert (await p.get_harness(harness.id, "owner")).configuration.mode == stored

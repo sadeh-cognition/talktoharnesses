@@ -78,6 +78,11 @@ class AcpSessionNormalizer:
         self._active_turn_id: UUID | None = None
         self._resync_mode = False
         self._stream_offset = 0
+        # Offsets count this process's update stream. A resumed session runs
+        # in a new process whose ``session/load`` replay need not match the old
+        # stream's length, so its offsets get their own epoch rather than
+        # colliding with (and being dropped as) the old process's seen offsets.
+        self._offset_epoch = uuid4().hex[:12]
         self._message_id: UUID | None = None
         self._message_native_key: str | None = None
         self._message_text = ""
@@ -174,7 +179,7 @@ class AcpSessionNormalizer:
         kind = kind_obj
 
         self._stream_offset += 1
-        offset_key = f"{self._native_session_id}:{self._stream_offset}"
+        offset_key = f"{self._native_session_id}:{self._offset_epoch}:{self._stream_offset}"
         if self.note_seen_offset(offset_key):
             return []
 
@@ -279,7 +284,12 @@ class AcpSessionNormalizer:
                     AssistantMessageStartedPayload(turn_id=turn_id, message_id=self._message_id)
                 )
         elif self._message_id is None:
-            offset_id = f"msg-offset:{self._native_session_id}:{self._stream_offset}"
+            # Epoch-scoped like the dedup key: a resumed process restarts its
+            # offsets, and reusing the old process's id would move an earlier
+            # turn's assistant message onto this turn.
+            offset_id = (
+                f"msg-offset:{self._native_session_id}:{self._offset_epoch}:{self._stream_offset}"
+            )
             self._message_id = _stable_uuid(offset_id)
             events.append(
                 AssistantMessageStartedPayload(turn_id=turn_id, message_id=self._message_id)

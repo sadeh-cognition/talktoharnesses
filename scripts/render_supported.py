@@ -93,6 +93,20 @@ def _floor_label(kind: str, floor: dict[str, Any]) -> str:
     return f"CLI `>= {floor['version']}`"
 
 
+# How each adapter applies ``HarnessConfiguration.mode``; the probe advertises
+# the modes a kind applies.
+MODES = {
+    "claude": "`default`, `acceptEdits` and `plan`, applied as the CLI's permission mode "
+    "(`bypassPermissions` is `yolo`).",
+    "codex": "`read_only`, `workspace_write` and `full_access`, applied as the sandbox level.",
+    "cursor": "the values of the session's ACP `mode` config option, read at probe.",
+    "opencode": "the selectable primary agents `opencode agent list` reports, read at probe.",
+    "grok": "none; any mode other than `default` is rejected.",
+    "muse": "none; any mode other than `default` is rejected (MSP takes only the approval policy).",
+    "prime_agent": "none; any mode is rejected (effort replaced it).",
+}
+
+
 def render(documents: list[tuple[str, str, dict[str, Any]]]) -> str:
     lines = [
         "# Supported Harnesses",
@@ -102,9 +116,10 @@ def render(documents: list[tuple[str, str, dict[str, Any]]]) -> str:
         "`uv run python scripts/render_supported.py`.",
         "",
         "Each harness publishes a **floor** (minimum identity and platforms) and",
-        "adapter-owned capability flags. Models, modes, and efforts are discovered",
-        "at probe from the installed CLI. Newer identities above the floor are",
-        "accepted; `latest_verified` is advisory only.",
+        "adapter-owned capability flags. Models and efforts are discovered at probe",
+        "from the installed CLI; each kind states which modes it applies, and a",
+        "mode a kind does not apply is rejected. Newer identities above the floor",
+        "are accepted; `latest_verified` is advisory only.",
         "",
     ]
     for kind, title, document in documents:
@@ -124,7 +139,8 @@ def render(documents: list[tuple[str, str, dict[str, Any]]]) -> str:
         else:
             identity = latest.get("identity") or latest["version"]
             lines.append(f"- Latest verified: `{identity}` on {latest['platform']}")
-        lines.append("- Models, modes, and efforts are discovered at probe from the installed CLI.")
+        lines.append("- Models and efforts are discovered at probe from the installed CLI.")
+        lines.append(f"- Modes: {MODES[kind]}")
         if kind in {"grok", "cursor"}:
             lines.append(f"- ACP: v{floor['acp_protocol_version']}")
         elif kind == "prime_agent":

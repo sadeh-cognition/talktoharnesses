@@ -60,6 +60,16 @@ def _map_dict(value: object) -> dict[str, Any]:
     return {str(k): v for k, v in value.items()}
 
 
+def _require_default_mode(mode: str | None) -> None:
+    """Grok's argv has no mode, so only the default one is honest."""
+    if mode not in {None, "", "default"}:
+        raise DomainError(
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            "Grok does not apply a mode; recreate the harness without one",
+            details={"mode": mode},
+        )
+
+
 class GrokAdapter:
     """Process-bound Grok adapter. One instance per conversation runtime."""
 
@@ -105,6 +115,7 @@ class GrokAdapter:
         return build_grok_argv(model=config.model, effort=config.effort, yolo=config.yolo)
 
     async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
+        _require_default_mode(config.mode)
         caps, release = await probe_grok(config)
         self._capabilities = caps
         self._release = release
@@ -116,6 +127,7 @@ class GrokAdapter:
         enforce_published_operation(self._release, mode=mode)
 
     async def start(self, request: StartSessionRequest) -> HarnessSession:
+        _require_default_mode(request.configuration.mode)
         self.preflight_operation("create")
         await self._ensure_connection()
         assert self._connection is not None
@@ -143,6 +155,7 @@ class GrokAdapter:
         return session
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
+        _require_default_mode(request.configuration.mode)
         self.preflight_operation("resume")
         await self._ensure_connection()
         assert self._connection is not None

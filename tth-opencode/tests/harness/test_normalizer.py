@@ -6,7 +6,13 @@ from collections.abc import Sequence
 from uuid import uuid4
 
 import pytest
-from tth_types.enums import ApprovalDecision, ErrorCode, InteractionKind, ToolOutcome
+from tth_types.enums import (
+    ApprovalDecision,
+    ErrorCode,
+    FileOperation,
+    InteractionKind,
+    ToolOutcome,
+)
 from tth_types.errors import DomainError
 from tth_types.events import (
     AssistantMessageCompletedPayload,
@@ -24,7 +30,13 @@ from tth_types.events import (
     TurnOutcomeUnknownPayload,
     UsageUpdatedPayload,
 )
-from tth_types.harness import CANONICAL_TOOL_TAIL_BYTES, ApprovalRequestPayload
+from tth_types.harness import (
+    CANONICAL_TOOL_TAIL_BYTES,
+    ApprovalAction,
+    ApprovalRequestPayload,
+    CommandApprovalAction,
+    FileApprovalAction,
+)
 
 from tth_opencode.harness.normalizer import OpenCodeNormalizer
 
@@ -521,6 +533,108 @@ def test_on_permission_and_outcome_unknown() -> None:
     assert isinstance(unknown[-1], TurnOutcomeUnknownPayload)
     assert unknown[-1].message == "stream lost"
     assert n.on_outcome_unknown("no turn") == []
+
+
+def _approval(permission: str | None, metadata: dict[str, object]) -> ApprovalRequestPayload:
+    n = OpenCodeNormalizer()
+    n.set_session("sess-1")
+    n.begin_turn(uuid4())
+    events = n.on_permission(
+        permission_id="per_1",
+        tool="tool",
+        title=None,
+        interaction_id=uuid4(),
+        permission=permission,
+        metadata=metadata,
+    )
+    assert isinstance(events[0], InteractionRequestedPayload)
+    request = events[0].request
+    assert isinstance(request, ApprovalRequestPayload)
+    return request
+
+
+def test_bash_permission_maps_command_from_metadata() -> None:
+    request = _approval("bash", {"command": "git status --short"})
+    assert request.action == CommandApprovalAction(argv=("git status --short",))
+    assert request.command_args == ("git status --short",)
+    assert request.path is None
+    assert request.operation is None
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        # edit and write tools: one absolute filepath plus a diff.
+        (
+            {"filepath": "/w/src/a.py", "diff": "..."},
+            FileApprovalAction(path="/w/src/a.py", operation=FileOperation.MODIFY),
+        ),
+        # apply_patch: per-file changes in ``files``.
+        (
+            {"filepath": "new.py", "files": [{"filePath": "/w/new.py", "type": "add"}]},
+            FileApprovalAction(path="/w/new.py", operation=FileOperation.CREATE),
+        ),
+        (
+            {"filepath": "a.py", "files": [{"filePath": "/w/a.py", "type": "update"}]},
+            FileApprovalAction(path="/w/a.py", operation=FileOperation.MODIFY),
+        ),
+        (
+            {"filepath": "old.py", "files": [{"filePath": "/w/old.py", "type": "delete"}]},
+            FileApprovalAction(path="/w/old.py", operation=FileOperation.DELETE),
+        ),
+    ],
+)
+def test_edit_permission_maps_file_action(
+    metadata: dict[str, object], expected: FileApprovalAction
+) -> None:
+    request = _approval("edit", metadata)
+    assert request.action == expected
+    assert request.path == expected.path
+    assert request.operation is expected.operation
+    assert request.command_args is None
+
+
+@pytest.mark.parametrize(
+    ("permission", "metadata"),
+    [
+        (None, {"command": "ls"}),
+        ("bash", {}),
+        ("bash", {"command": ["ls"]}),
+        # external_directory carries the command too, but approves a directory.
+        ("external_directory", {"command": "ls /etc", "directories": ["/etc"]}),
+        ("webfetch", {"url": "https://example.com"}),
+        ("read", {}),
+        ("edit", {"diff": "..."}),
+        ("edit", {"filepath": ""}),
+        # A multi-file patch joins its paths into ``filepath``; never split it.
+        (
+            "edit",
+            {
+                "filepath": "a.py, b.py",
+                "files": [
+                    {"filePath": "/w/a.py", "type": "update"},
+                    {"filePath": "/w/b.py", "type": "update"},
+                ],
+            },
+        ),
+        ("edit", {"filepath": "a.py", "files": "a.py"}),
+        ("edit", {"files": [{"filePath": "/w/a.py", "type": "rename"}]}),
+        ("edit", {"files": [{"type": "add"}]}),
+        (
+            "edit",
+            {"files": [{"filePath": "/w/a.py", "type": "update", "movePath": "/w/b.py"}]},
+        ),
+    ],
+)
+def test_unmappable_permission_has_no_action(
+    permission: str | None, metadata: dict[str, object]
+) -> None:
+    request = _approval(permission, metadata)
+    action: ApprovalAction | None = request.action
+    assert action is None
+    assert request.command_args is None
+    assert request.path is None
+    assert request.operation is None
 
 
 def test_part_delta_skips_non_text_and_empty() -> None:

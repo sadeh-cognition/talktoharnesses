@@ -1,0 +1,218 @@
+"""Facade mutations rerun from a fresh snapshot when a worker commit races them."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID
+
+import pytest
+from tests.runtime.memory_persistence import MemoryPersistence
+
+from talktoharnesses.application import conflict_retry
+from talktoharnesses.application.conflict_retry import (
+    CONFLICT_ATTEMPTS,
+    conflict_backoff,
+    retry_on_conflict,
+)
+from talktoharnesses.application.service import TalkToHarnessesService
+from talktoharnesses.domain import (
+    DomainError,
+    ErrorCode,
+    HarnessCapabilities,
+    HarnessConfiguration,
+    HarnessKind,
+)
+from talktoharnesses.domain.enums import CommandKind
+from talktoharnesses.domain.events import ConversationEvent
+from talktoharnesses.domain.transitions import start_turn, submit_turn
+from talktoharnesses.providers.registry import AdapterRegistry
+from talktoharnesses.runtime.manager import RuntimeManager
+
+
+def _now() -> datetime:
+    return datetime(2026, 8, 8, 15, 0, 0, tzinfo=UTC)
+
+
+class _Publisher:
+    def __init__(self) -> None:
+        self.events: list[ConversationEvent] = []
+
+    async def publish(self, events: Sequence[ConversationEvent]) -> None:
+        self.events.extend(events)
+
+
+class _ProbeAdapter:
+    kind = HarnessKind.GROK
+
+    async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
+        return HarnessCapabilities(kind=HarnessKind.GROK, version="1.0.0", supports_steer=True)
+
+
+def _service() -> tuple[TalkToHarnessesService, MemoryPersistence, _Publisher]:
+    persistence = MemoryPersistence()
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.GROK, lambda: _ProbeAdapter())  # type: ignore[arg-type, return-value]
+    publisher = _Publisher()
+    runtime = RuntimeManager(persistence, registry, clock=_now)
+    return (
+        TalkToHarnessesService(persistence, registry, publisher, _now, runtime),
+        persistence,
+        publisher,
+    )
+
+
+async def _conversation(
+    service: TalkToHarnessesService, persistence: MemoryPersistence, *, running: bool
+) -> UUID:
+    config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
+    harness = await service.create_harness("owner", name="h", configuration=config)
+    await service.probe_harness("owner", harness.id)
+    cid = (await service.create_conversation("owner", harness.id)).detail.conversation.id
+    if running:
+        state = await persistence.get_snapshot(cid, "owner")
+        result = submit_turn(state, prompt="go", idempotency_key="s1", now=_now())
+        result = start_turn(result.state, now=_now())
+        await persistence.commit_facade_mutation(
+            cid, "owner", state.conversation.version, result.state, result.events
+        )
+    return cid
+
+
+def _race_worker_commits(
+    monkeypatch: pytest.MonkeyPatch, persistence: MemoryPersistence, *, races: int = 1
+) -> list[int]:
+    """Land a worker commit between each of the next ``races`` facade reads and commits."""
+    commit = persistence.commit_facade_mutation
+    expected_versions: list[int] = []
+
+    async def racing_commit(
+        conversation_id: UUID, owner_id: str, expected_version: int, *args: Any, **kwargs: Any
+    ) -> Sequence[ConversationEvent]:
+        expected_versions.append(expected_version)
+        if len(expected_versions) <= races:
+            latest = await persistence.get_snapshot(conversation_id, owner_id)
+            version = latest.conversation.version
+            bumped = latest.model_copy(
+                update={
+                    "conversation": latest.conversation.model_copy(update={"version": version + 1})
+                }
+            )
+            await commit(conversation_id, owner_id, version, bumped, ())
+        return await commit(conversation_id, owner_id, expected_version, *args, **kwargs)
+
+    monkeypatch.setattr(persistence, "commit_facade_mutation", racing_commit)
+    return expected_versions
+
+
+@pytest.mark.asyncio
+async def test_interrupt_reruns_after_a_racing_worker_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, persistence, _publisher = _service()
+    cid = await _conversation(service, persistence, running=True)
+    expected_versions = _race_worker_commits(monkeypatch, persistence)
+
+    command = await service.interrupt("owner", cid)
+
+    # The rerun read the version the worker commit produced.
+    assert expected_versions == [expected_versions[0], expected_versions[0] + 1]
+    assert command.kind is CommandKind.INTERRUPT
+    stored = await persistence.get_snapshot(cid, "owner")
+    interrupts = [c for c in stored.commands.values() if c.kind is CommandKind.INTERRUPT]
+    assert [c.id for c in interrupts] == [command.id]
+
+
+@pytest.mark.asyncio
+async def test_steer_reruns_after_a_racing_worker_commit_and_publishes_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, persistence, publisher = _service()
+    cid = await _conversation(service, persistence, running=True)
+    published_before = len(publisher.events)
+    expected_versions = _race_worker_commits(monkeypatch, persistence, races=2)
+
+    command = await service.steer("owner", cid, prompt="nudge", idempotency_key="steer-1")
+
+    assert len(expected_versions) == 3
+    assert command.kind is CommandKind.STEER
+    stored = await persistence.get_snapshot(cid, "owner")
+    steers = [c for c in stored.commands.values() if c.kind is CommandKind.STEER]
+    assert [c.id for c in steers] == [command.id]
+    # Only the committed attempt's events are published, exactly once.
+    published = publisher.events[published_before:]
+    assert published == persistence.events[cid][-len(published) :]
+    assert len({event.sequence for event in published}) == len(published)
+
+    # A replay with the same key returns the committed steer without a commit.
+    replay = await service.steer("owner", cid, prompt="nudge", idempotency_key="steer-1")
+    assert replay.id == command.id
+    assert len(expected_versions) == 3
+
+
+@pytest.mark.asyncio
+async def test_switch_harness_and_metadata_mutations_rerun_after_a_racing_worker_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, persistence, _publisher = _service()
+    cid = await _conversation(service, persistence, running=False)
+    target = await service.create_harness(
+        "owner",
+        name="target",
+        configuration=HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/other"),
+    )
+    await service.probe_harness("owner", target.id)
+    expected_versions = _race_worker_commits(monkeypatch, persistence, races=2)
+
+    command = await service.switch_harness(
+        "owner", cid, harness_id=target.id, idempotency_key="switch-1"
+    )
+    assert command.kind is CommandKind.SWITCH_HARNESS
+    pinned = await service.pin_conversation("owner", cid)
+
+    assert pinned.detail.conversation.pinned_at is not None
+    assert len(expected_versions) == 4
+
+
+@pytest.mark.asyncio
+async def test_interrupt_gives_up_after_the_retry_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    service, persistence, _publisher = _service()
+    cid = await _conversation(service, persistence, running=True)
+    expected_versions = _race_worker_commits(monkeypatch, persistence, races=CONFLICT_ATTEMPTS)
+
+    with pytest.raises(DomainError) as exc:
+        await service.interrupt("owner", cid)
+
+    assert exc.value.code is ErrorCode.OPTIMISTIC_CONFLICT
+    assert len(expected_versions) == CONFLICT_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_retry_backs_off_like_the_command_processor(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(conflict_retry.asyncio, "sleep", fake_sleep)
+    calls = 0
+
+    async def conflicting() -> str:
+        nonlocal calls
+        calls += 1
+        if calls < CONFLICT_ATTEMPTS:
+            raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "conflict")
+        return "ok"
+
+    assert await retry_on_conflict(conflicting) == "ok"
+    assert sleeps == [0.05, 0.1] == [conflict_backoff(1), conflict_backoff(2)]
+
+    async def other_error() -> str:
+        raise DomainError(ErrorCode.CONVERSATION_BUSY, "busy")
+
+    sleeps.clear()
+    with pytest.raises(DomainError) as exc:
+        await retry_on_conflict(other_error)
+    assert exc.value.code is ErrorCode.CONVERSATION_BUSY
+    assert sleeps == []

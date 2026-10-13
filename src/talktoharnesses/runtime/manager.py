@@ -1285,7 +1285,7 @@ class RuntimeManager:
         """
         if not handoff_text:
             return
-        budget = self._policy.start_resume_timeout if timeout is None else timeout
+        budget = self._policy.handoff_seed_timeout if timeout is None else timeout
         turn_id = uuid4()
         try:
             await asyncio.wait_for(

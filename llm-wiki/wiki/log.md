@@ -871,3 +871,40 @@ Against baseline `bc3e7f5` plus this working tree:
   [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md)
   and [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md)
   (OpenCode supports MCP servers).
+
+## [2026-10-13] update | Live-gate gaps closed: step reports, resumes, approvals, rules, modes, queue, switch
+
+- The shared provider gate moved to tests/live/gate.py. Each gate states the
+  exact capabilities its probe advertises, whether the provider reports the
+  model per message, whether approvals carry normalized actions, and a
+  restrictive mode where the kind advertises modes. Every step is reported as
+  verified, unverified or skipped, printed at the end of every live run.
+- Usage is checked on every turn and raised as `MissingUsage` after all other
+  steps; the Cursor gate is a strict expected failure on it.
+- New steps: warm and cold (`release_sandbox`) resumes that recall the create
+  turn's token, `allow_session` (with a leak check), `cancel`, allow and deny
+  rules, a queue step, transcript import, a same-kind switch and a restrictive
+  mode; a credential-free gate switches a conversation from the Claude Code
+  split to OpenCode's (`TTH_SPLIT_ADAPTER_FACTORY_<KIND>`).
+- Fixes the steps required or exposed: `allow_session` (Claude Code, per exact
+  call) and `cancel` (Claude Code, OpenCode, Muse) semantics; normalized
+  approval actions on Claude Code, OpenCode and Muse; modes advertised or
+  rejected on every kind, Claude Code `plan` enforced; the command guard checks
+  a one-element argv as a shell line; OpenCode's `/inference/v1` route; version
+  conflicts on submit, edit, cancel, resolve and answer settlement retried; the
+  handoff seed framed as context with its own 300 s budget; ACP offsets per
+  process epoch so resumed Cursor turns are not dropped.
+- Open: the default Grok gate's `allow_session` conversation runs the command
+  without an approval; Cursor's RTK hook does not run over ACP and its cold
+  resume timed out; Muse shell approvals offer no `deny`, so deny rules cannot
+  resolve them.
+- Source added: [Live testing: step reports and extended provider gates](../raw/engineering/live-testing-step-report-gates.md).
+  Updated [Testing guidelines](operations/testing-guidelines.md),
+  [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md),
+  [Apply approval rules](requirements/apply-approval-rules.md),
+  [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Submit turns and stream events](requirements/submit-turns-and-stream-events.md),
+  [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md),
+  [Unified harness adapters](capabilities/unified-harness-adapters.md) and
+  [Compatibility and adapters](maps/compatibility-and-adapters.md).

@@ -18,10 +18,13 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ApprovalDecision, HarnessKind
+from tth_types.enums import ApprovalDecision, ErrorCode, FileOperation, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.events import AssistantMessageCompletedPayload, HarnessEvent, UsageUpdatedPayload
 from tth_types.harness import (
+    ApprovalRequestPayload,
+    CommandApprovalAction,
+    FileApprovalAction,
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessMcpHeader,
@@ -42,7 +45,7 @@ from tth_muse.harness.config_dir import (
 )
 from tth_muse.harness.connection import MuseConnection
 from tth_muse.harness.normalizer import MuseNormalizer
-from tth_muse.harness.probe import build_argv
+from tth_muse.harness.probe import build_argv, probe_muse, require_default_mode
 from tth_muse.runtime.handle import ProcessHandle
 
 
@@ -437,6 +440,14 @@ async def test_official_interactions_round_trip(
         assert isinstance(interaction, HarnessInteractionRequest)
         assert {"jsonrpc": "2.0", "id": 18, "result": {}} in host.commands
         if method == "approval/requested":
+            request = interaction.payload.request
+            assert isinstance(request, ApprovalRequestPayload)
+            assert request.action == FileApprovalAction(
+                path="/home/me/src/proj/Cargo.toml", operation=FileOperation.MODIFY
+            )
+            assert request.path == "/home/me/src/proj/Cargo.toml"
+            assert request.operation is FileOperation.MODIFY
+            assert request.command_args is None
             answer = InteractionAnswer(
                 interaction_id=interaction.payload.interaction_id,
                 decision=ApprovalDecision.ALLOW_ONCE,
@@ -488,6 +499,177 @@ async def test_official_interactions_round_trip(
         assert getattr(event, "type", None) == "turn_completed"
     finally:
         await adapter.close(session)
+
+
+@pytest.mark.parametrize(
+    "subject,expected",
+    [
+        ({"kind": "shell", "command": "cargo test"}, CommandApprovalAction(argv=("cargo test",))),
+        (
+            {"kind": "shell", "command": ["cargo", "test"]},
+            CommandApprovalAction(argv=("cargo", "test")),
+        ),
+        (
+            {"kind": "fileAccess", "path": "/tmp/a.txt", "access": "read"},
+            FileApprovalAction(path="/tmp/a.txt", operation=FileOperation.READ),
+        ),
+        (
+            {"kind": "fileAccess", "path": "/tmp/a.txt", "access": "write"},
+            FileApprovalAction(path="/tmp/a.txt", operation=FileOperation.MODIFY),
+        ),
+        ({"kind": "fileAccess", "path": "/tmp/a.txt", "access": "append"}, None),
+        ({"kind": "fileAccess", "access": "write"}, None),
+        ({"kind": "shell", "command": ""}, None),
+        ({"kind": "shell", "command": ["cargo", 1]}, None),
+        ({"kind": "network", "host": "example.com", "port": 443}, None),
+        ({"kind": "tool", "toolName": "web_fetch"}, None),
+        ({}, None),
+    ],
+)
+def test_approval_action_reads_only_the_structured_subject(
+    subject: dict[str, Any], expected: object
+) -> None:
+    assert adapter_module._approval_action(subject) == expected
+
+
+async def test_approval_without_a_structured_subject_stays_manual(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, host = await start(monkeypatch)
+    try:
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="ask"))
+        native_turn_id = next(
+            frame["params"]["commandId"]
+            for frame in host.commands
+            if frame.get("method") == "turn/start"
+        )
+        await host.emit(
+            "approval/requested",
+            sessionId=host.session_id,
+            turnId=native_turn_id,
+            approvalId="approval-1",
+            toolName="bash",
+            rawArgs='{"command":"rm -rf /"}',
+            subject={"kind": "process"},
+            currentRequirementId={"approvalId": "approval-1", "sourceIndex": 0},
+            availableChoices=[{"choiceId": "allow_once", "decision": "approved"}],
+        )
+        interaction = await asyncio.wait_for(anext(adapter.events(session)), 1)
+        assert isinstance(interaction, HarnessInteractionRequest)
+        request = interaction.payload.request
+        assert isinstance(request, ApprovalRequestPayload)
+        assert request.summary == '{"command":"rm -rf /"}'
+        assert request.action is None
+        assert request.command_args is None and request.path is None
+    finally:
+        await adapter.close(session)
+
+
+@pytest.mark.parametrize("interrupt_fails", [False, True])
+async def test_cancelled_approval_aborts_it_and_interrupts_the_turn(
+    monkeypatch: pytest.MonkeyPatch, interrupt_fails: bool
+) -> None:
+    adapter, session, host = await start(monkeypatch)
+    if interrupt_fails:
+        # Muse got the decision; an interrupt failure (e.g. the turn already
+        # ended) must not fail the answer or its cached replay.
+        host.fail_method = "turn/interrupt"
+    try:
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="ask"))
+        native_turn_id = next(
+            frame["params"]["commandId"]
+            for frame in host.commands
+            if frame.get("method") == "turn/start"
+        )
+        await host.emit(
+            "approval/requested",
+            sessionId=host.session_id,
+            turnId=native_turn_id,
+            approvalId="approval-1",
+            toolName="bash",
+            subject={"kind": "shell", "command": "ls"},
+            currentRequirementId={"approvalId": "approval-1", "sourceIndex": 0},
+            availableChoices=[
+                {"choiceId": "allow_once", "decision": "approved"},
+                {"choiceId": "abort", "decision": "abort"},
+            ],
+        )
+        interaction = await asyncio.wait_for(anext(adapter.events(session)), 1)
+        assert isinstance(interaction, HarnessInteractionRequest)
+        await adapter.answer_interaction(
+            session,
+            InteractionAnswer(
+                interaction_id=interaction.payload.interaction_id,
+                decision=ApprovalDecision.CANCEL,
+            ),
+        )
+        methods = [frame.get("method") for frame in host.commands]
+        assert methods[-2:] == ["approval/decide", "turn/interrupt"]
+        decide = host.commands[-2]["params"]
+        assert decide["choiceId"] == "abort"
+        # A replay shares the original, successful outcome without resending.
+        await adapter.answer_interaction(
+            session,
+            InteractionAnswer(
+                interaction_id=interaction.payload.interaction_id,
+                decision=ApprovalDecision.CANCEL,
+            ),
+        )
+        assert [frame.get("method") for frame in host.commands] == methods
+    finally:
+        await adapter.close(session)
+
+
+@pytest.mark.parametrize("mode", [None, "", "default"])
+def test_default_mode_is_accepted(mode: str | None) -> None:
+    require_default_mode(mode)
+
+
+async def test_probe_rejects_a_mode_muse_cannot_apply() -> None:
+    with pytest.raises(DomainError) as exc:
+        await probe_muse(
+            HarnessConfiguration(kind=HarnessKind.MUSE, working_directory="/tmp", mode="plan")
+        )
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert exc.value.details == {"mode": "plan"}
+
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_start_and_resume_reject_a_mode_muse_cannot_apply(
+    monkeypatch: pytest.MonkeyPatch, resume: bool
+) -> None:
+    caps = HarnessCapabilities(kind=HarnessKind.MUSE, version="1.0.3-R2198.1")
+
+    async def probe(_config: HarnessConfiguration) -> HarnessCapabilities:
+        return caps
+
+    monkeypatch.setattr(adapter_module, "probe_muse", probe)
+    adapter, host = MuseAdapter(), Host()
+    await adapter.probe(HarnessConfiguration(kind=HarnessKind.MUSE, working_directory="/tmp"))
+    adapter.bind_process(cast(ProcessHandle, cast(object, host)))
+    request = StartSessionRequest(
+        conversation_id=uuid4(),
+        binding_id=uuid4(),
+        configuration=HarnessConfiguration(
+            kind=HarnessKind.MUSE, working_directory="/tmp", mode="plan"
+        ),
+        launch=LaunchSnapshot(
+            harness_version=caps.version,
+            working_directory="/tmp",
+            capabilities=caps,
+            adapter_version="test",
+        ),
+    )
+    with pytest.raises(DomainError) as exc:
+        if resume:
+            await adapter.resume(
+                ResumeSessionRequest(**request.model_dump(), native_session_id=host.session_id)
+            )
+        else:
+            await adapter.start(request)
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert exc.value.details == {"mode": "plan"}
+    assert host.commands == []
 
 
 async def test_protocol_mismatch_fails_closed() -> None:

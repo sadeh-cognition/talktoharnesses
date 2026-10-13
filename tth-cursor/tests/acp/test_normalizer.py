@@ -316,7 +316,7 @@ def test_prompt_terminals_and_protocol_edges() -> None:
     assert unsupported.value.code is ErrorCode.UNSUPPORTED_NATIVE_EVENT
 
     # Duplicate offset short-circuits.
-    n.import_seen([], [f"sess-1:{n._stream_offset + 1}"])
+    n.import_seen([], [f"sess-1:{n._offset_epoch}:{n._stream_offset + 1}"])
     assert (
         n.on_session_update(
             {
@@ -409,3 +409,62 @@ def test_permission_action_normalization_and_optional_int_edges() -> None:
     assert _optional_int("9") == 9
     assert _optional_int("x") is None
     assert _optional_int(object()) is None
+
+
+def test_resumed_process_offsets_do_not_collide_with_the_old_process() -> None:
+    """A session resumed in a new process restarts its offsets; the old process's
+    seen offsets (imported by the proxy) must not swallow the new turn's updates."""
+    old = _n()
+    old.begin_turn(uuid4())
+    for _ in range(5):
+        old.on_session_update(
+            {
+                "sessionId": "sess-1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": "x"},
+            }
+        )
+    _native, offsets = old.export_seen()
+
+    resumed = _n()
+    resumed.import_seen([], offsets)
+    resumed.begin_turn(uuid4())
+    events = resumed.on_session_update(
+        {"sessionId": "sess-1", "update": {"sessionUpdate": "agent_message_chunk", "content": "y"}}
+    )
+    assert events, "the resumed turn's first update was dropped as already seen"
+
+
+def test_resumed_process_does_not_reuse_offset_derived_message_ids() -> None:
+    """A messageId-less chunk at the same offset in a resumed process must get a
+    fresh message id; reusing the old one would move the earlier turn's message."""
+    chunk = {
+        "sessionId": "sess-1",
+        "update": {"sessionUpdate": "agent_message_chunk", "content": "x"},
+    }
+
+    def first_message_id(n: AcpSessionNormalizer) -> object:
+        n.begin_turn(uuid4())
+        started = [
+            e for e in n.on_session_update(chunk) if isinstance(e, AssistantMessageStartedPayload)
+        ]
+        assert len(started) == 1
+        return started[0].message_id
+
+    old = _n()
+    old_id = first_message_id(old)
+    _native, offsets = old.export_seen()
+
+    resumed = _n()
+    resumed.import_seen([], offsets)
+    resumed_id = first_message_id(resumed)
+    assert resumed._stream_offset == old._stream_offset == 1  # same offset, both processes
+    assert resumed_id != old_id
+
+    # Within one process the id stays stable across chunks of the same message.
+    later = old.on_session_update(chunk)
+    assert all(
+        getattr(e, "message_id", old_id) == old_id
+        for e in later
+        if not isinstance(e, AssistantMessageStartedPayload)
+    )
+    assert not any(isinstance(e, AssistantMessageStartedPayload) for e in later)

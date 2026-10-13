@@ -41,7 +41,11 @@ For local split development, install Muse on PATH or set
   attempts for explicit overload/backpressure errors. Internal errors are surfaced.
   Concurrent or repeated answers share the first decision's outcome.
 - Models come from MSP `model/list`. MSP exposes no mode or effort discovery;
-  this adapter returns empty lists and rejects those configuration fields.
+  this adapter returns empty lists, rejects any effort, and rejects any mode
+  other than `default` at probe, start, and resume.
+- Approval requests carry a typed action from the MSP `subject` only: a
+  `shell` subject's `command`, or a `fileAccess` subject's `path` with `access`
+  `read` or `write` (reported as `modify`). Other subjects stay manual-only.
 - `yolo: true` selects Muse's `allowAll` approval mode and disables its inner
   sandbox. The surrounding TTH Docker sandbox still applies.
 - Token updates accumulate only the active turn's model calls. Provider-supplied

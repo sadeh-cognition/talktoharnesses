@@ -6,6 +6,7 @@ Rule evaluation never mutates a rule.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from uuid import UUID
@@ -73,7 +74,9 @@ def normalize_approval_path(
     """Resolve a path for rule/request matching.
 
     Existing path components are symlink-resolved. When ``allow_missing_final``
-    is true (create targets), the final component may not exist.
+    is true (create targets), the final component may not exist; when it does
+    exist it is resolved too, a dangling symlink included, so a create through
+    a link (or over an existing file) matches the file it would really write.
     """
     raw = Path(path)
     if not raw.is_absolute():
@@ -83,13 +86,19 @@ def normalize_approval_path(
         raw = Path(working_directory) / raw
 
     if allow_missing_final:
-        parent = raw.parent
         try:
-            resolved_parent = parent.resolve(strict=True)
-        except (FileNotFoundError, OSError) as exc:
+            candidate = raw.parent.resolve(strict=True) / raw.name
+        except OSError as exc:
             msg = f"path parent not found: {path}"
             raise ValueError(msg) from exc
-        return str(resolved_parent / raw.name)
+        if not os.path.lexists(candidate):
+            return str(candidate)
+        try:
+            # Non-strict: a dangling link resolves to the target it would create.
+            return str(candidate.resolve())
+        except (OSError, RuntimeError) as exc:  # RuntimeError: symlink loop before 3.13
+            msg = f"path cannot be resolved: {path}"
+            raise ValueError(msg) from exc
 
     try:
         return str(raw.resolve(strict=True))

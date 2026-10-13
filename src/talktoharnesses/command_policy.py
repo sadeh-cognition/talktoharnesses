@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from pathlib import PurePosixPath
 from typing import Any, cast
@@ -27,6 +28,36 @@ _PUBLISH = (
     ("npm", "publish"),
     ("uv", "publish"),
     ("twine", "upload"),
+)
+_UNANALYSABLE = "The command could not be parsed for the project command guard."
+# Characters that make a lone string mean something different as a shell line
+# than as a single program path.
+_SHELL_SYNTAX = frozenset(" \t\n|&;()<>$`\\\"'")
+_PUNCTUATION = "();<>|&\n"
+# Reserved words that may precede a command word without being one.
+_KEYWORDS = frozenset(
+    (
+        "if",
+        "then",
+        "else",
+        "elif",
+        "fi",
+        "do",
+        "done",
+        "while",
+        "until",
+        "!",
+        "{",
+        "}",
+        "time",
+        "esac",
+    )
+)
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+# Group 1 is "-" for <<-; then a '…' or "…" delimiter, or an optional backslash
+# and a bare one. "<<<" is a here-string, not a heredoc.
+_HEREDOC = re.compile(
+    r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|(\\?)([^\s'\"<>|&;()]+))"
 )
 
 
@@ -92,12 +123,104 @@ def _reason(words: list[str], cwd: str, rules: tuple[CommandRule, ...]) -> str |
     return None
 
 
+def _without_heredoc_bodies(command: str) -> tuple[str, list[str]]:
+    """Drop heredoc bodies, which are data, returning those that still expand.
+
+    A body is only dropped when its terminator line is found; otherwise the
+    remaining lines stay in the line and are scanned as commands.
+    """
+    lines = command.split("\n")
+    kept: list[str] = []
+    expanding: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        kept.append(line)
+        for match in _HEREDOC.finditer(line):
+            single, double, backslash, bare = match.group(2, 3, 4, 5)
+            delimiter = next(word for word in (single, double, bare) if word is not None)
+            end = index
+            while (
+                end < len(lines)
+                and (lines[end].lstrip("\t") if match.group(1) else lines[end]) != delimiter
+            ):
+                end += 1
+            if end == len(lines):
+                break
+            if bare is not None and not backslash:
+                expanding.append("\n".join(lines[index:end]))
+            index = end + 1
+    return "\n".join(kept), expanding
+
+
+def _substitutions(text: str) -> list[str]:
+    """The outermost $(…) and `…` bodies, quoted or not. Unclosed runs to the end."""
+    found: list[str] = []
+    start = text.find("$(")
+    while start != -1:
+        depth, end = 0, start + 1
+        while end < len(text):
+            depth += {"(": 1, ")": -1}.get(text[end], 0)
+            if depth == 0:
+                break
+            end += 1
+        found.append(text[start + 2 : end])
+        start = text.find("$(", end + 1)
+    found.extend(text.split("`")[1::2])
+    return found
+
+
+def _scan_unparsed(command: str, cwd: str, rules: tuple[CommandRule, ...]) -> str | None:
+    """Check a line bashlex cannot parse by the words that can start a command.
+
+    bashlex rejects heredocs, ``[[ ]]``, ``$((…))`` and ``case``. Splitting the
+    tokens at every control operator, paren and newline and checking each run
+    like a parsed simple command keeps every rule in force; it errs towards
+    treating more words as commands, never fewer. Only a line that cannot be
+    tokenized at all (an unclosed quote) is refused outright.
+    """
+    text, expanding = _without_heredoc_bodies(command.replace("\\\n", " "))
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=_PUNCTUATION)
+    lexer.whitespace = " \t\r"
+    # "#" inside a word is not a comment; scanning real comments only errs safe.
+    lexer.commenters = ""
+    lexer.whitespace_split = True
+    segments: list[list[str]] = [[]]
+    redirect_target = False
+    for token in lexer:
+        if token and all(char in _PUNCTUATION for char in token):
+            if any(char in ";|()\n" for char in token) or not token.strip("&"):
+                segments.append([])
+            redirect_target = ("<" in token or ">" in token) and not ("(" in token or ")" in token)
+        elif redirect_target:
+            redirect_target = False
+        else:
+            segments[-1].append(token)
+    for words in segments:
+        while words and (words[0] in _KEYWORDS or _ASSIGNMENT.match(words[0])):
+            words = words[1:]
+        if reason := _reason(words, cwd, rules):
+            return reason
+    for inner in [*_substitutions(text), *(s for body in expanding for s in _substitutions(body))]:
+        if reason := check_command(CommandCheck(command=inner, cwd=cwd), rules).reason:
+            return reason
+    return None
+
+
 def check_command(request: CommandCheck, rules: tuple[CommandRule, ...] = ()) -> CommandDecision:
     def walk(node: Any) -> str | None:
         if node.kind == "command":
             words = [str(part.word) for part in node.parts if part.kind == "word"]
             if reason := _reason(words, request.cwd, rules):
                 return reason
+        if node.kind == "heredoc":
+            # bashlex keeps a body as text; an unquoted one still runs $(…).
+            for inner in _substitutions(str(node.value)):
+                if reason := check_command(
+                    CommandCheck(command=inner, cwd=request.cwd), rules
+                ).reason:
+                    return reason
         # Includes command substitutions, pipelines, lists, and subshells.
         for value in cast(dict[str, Any], vars(node)).values():
             children: list[Any] = cast(list[Any], value) if isinstance(value, list) else [value]
@@ -110,11 +233,35 @@ def check_command(request: CommandCheck, rules: tuple[CommandRule, ...] = ()) ->
         nodes = cast(list[Any], _parser.parse(request.command))
         reason = next((reason for node in nodes if (reason := walk(node))), None)
     except (ValueError, NotImplementedError, ParsingError):
-        reason = "The command could not be parsed for the project command guard."
+        try:
+            reason = _scan_unparsed(request.command, request.cwd, rules)
+        except (ValueError, RecursionError):
+            reason = _UNANALYSABLE
     return CommandDecision(allowed=reason is None, reason=reason)
+
+
+def _is_shell_line(argv: tuple[str, ...], cwd: str) -> bool:
+    """Whether an approval's argv is a provider's whole shell line, ``(line,)``.
+
+    Approval actions carry no marker for this. A lone word without shell
+    syntax means the same either way; a lone string that names an existing
+    file (``/opt/my tools/run``) is a program. The file check sees only this
+    process's filesystem, so a sandbox-only path is read as a line, which still
+    checks its first word as the program.
+    """
+    if len(argv) != 1 or not any(char in _SHELL_SYNTAX for char in argv[0]):
+        return False
+    return not os.path.exists(os.path.join(cwd, argv[0]))
 
 
 def check_argv(
     argv: tuple[str, ...], cwd: str, rules: tuple[CommandRule, ...] = ()
 ) -> CommandDecision:
-    return check_command(CommandCheck(command=shlex.join(argv), cwd=cwd), rules)
+    """Check an approval's argv, or the shell line an adapter reported as one.
+
+    Claude, OpenCode, Muse, Cursor and Grok report a shell command string as
+    ``(line,)``. Joining that would quote the whole line into one word that no
+    rule matches.
+    """
+    command = argv[0] if _is_shell_line(argv, cwd) else shlex.join(argv)
+    return check_command(CommandCheck(command=command, cwd=cwd), rules)

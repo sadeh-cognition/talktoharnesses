@@ -42,10 +42,21 @@ def _cache_key(executable: os.PathLike[str] | str) -> tuple[str, int, int]:
     return (str(executable), stat.st_mtime_ns, stat.st_size)
 
 
-async def probe_muse(config: HarnessConfiguration) -> HarnessCapabilities:
-    if config.mode is not None or config.effort is not None:
+def require_default_mode(mode: str | None) -> None:
+    """Muse's approval policy comes from ``yolo``, so only the default mode is honest."""
+    if mode not in {None, "", "default"}:
         raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE, "Muse MSP does not advertise mode or effort discovery"
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            "Muse does not apply a mode; recreate the harness without one",
+            details={"mode": mode},
+        )
+
+
+async def probe_muse(config: HarnessConfiguration) -> HarnessCapabilities:
+    require_default_mode(config.mode)
+    if config.effort is not None:
+        raise DomainError(
+            ErrorCode.PROVIDER_INCOMPATIBLE, "Muse MSP does not advertise effort discovery"
         )
     executable = resolve_kind_executable(HarnessKind.MUSE)
     key = _cache_key(executable)

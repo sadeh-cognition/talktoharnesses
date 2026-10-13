@@ -11,6 +11,7 @@ from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessEffortInfo,
+    HarnessModeInfo,
     HarnessModelInfo,
 )
 
@@ -22,6 +23,14 @@ from tth_claude.shared.effort import validate_effort
 
 _EFFORTS = tuple(
     HarnessEffortInfo(id=value, label=value.title()) for value in ("low", "medium", "high", "max")
+)
+
+# The SDK permission modes a configuration may name. ``bypassPermissions`` is
+# not offered: it belongs to yolo, which also drops the broker callback.
+CLAUDE_MODES = (
+    HarnessModeInfo(id="default", label="Default"),
+    HarnessModeInfo(id="acceptEdits", label="Accept edits"),
+    HarnessModeInfo(id="plan", label="Plan"),
 )
 
 
@@ -70,7 +79,7 @@ async def probe_claude(
     )
     models = await _discover_models(sdk, config.working_directory, None)
     capabilities = release.to_harness_capabilities().model_copy(
-        update={"models": models, "efforts": _EFFORTS}
+        update={"models": models, "modes": CLAUDE_MODES, "efforts": _EFFORTS}
     )
     validate_effort(config, capabilities)
     return capabilities, release

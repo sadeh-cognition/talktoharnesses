@@ -425,8 +425,25 @@ async def test_ended_event_stream_marks_active_turn_outcome_unknown(
 
 
 @pytest.mark.asyncio
-async def test_answer_command_settles_after_native_flush_at_most_once() -> None:
+@pytest.mark.parametrize("racing", [False, True], ids=["alone", "racing-event-commit"])
+async def test_answer_command_settles_after_native_flush_at_most_once(
+    racing: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     p = MemoryPersistence()
+    raced = False
+    if racing:
+        # The turn's next events commit between the settle's read and commit.
+        commit = p.commit_turn_batch
+
+        async def racing_commit(*args: Any, **kwargs: Any) -> Any:
+            nonlocal raced
+            commands = args[4] if len(args) > 4 else kwargs.get("commands", ())
+            if not raced and any(c.kind is CommandKind.ANSWER_INTERACTION for c in commands):
+                raced = True
+                raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "optimistic conflict")
+            return await commit(*args, **kwargs)
+
+        monkeypatch.setattr(p, "commit_turn_batch", racing_commit)
     publisher = _Publisher()
     broker = InteractionBroker(p, publisher, clock=_now)
     adapter = _InteractionAdapter()
@@ -488,6 +505,8 @@ async def test_answer_command_settles_after_native_flush_at_most_once() -> None:
     assert aggregate.commands[command.id].status is CommandStatus.SETTLED
     assert len(adapter.answers) == 1
     assert adapter.answers[0].decision is ApprovalDecision.ALLOW_ONCE
+    if racing:
+        assert raced, "the racing commit was never injected"
     await processor.stop()
 
     # Second claim of a settled command must not redeliver.

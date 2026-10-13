@@ -13,6 +13,7 @@ from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessEffortInfo,
+    HarnessModeInfo,
     HarnessModelInfo,
 )
 
@@ -23,6 +24,44 @@ from tth_codex.harness.compatibility import (
 from tth_codex.shared.effort import validate_effort
 
 logger = logging.getLogger(__name__)
+
+# The canonical modes ``_codex_settings`` maps to Codex sandboxes.
+CODEX_MODES = (
+    HarnessModeInfo(id="read_only", label="Read only"),
+    HarnessModeInfo(id="workspace_write", label="Workspace write"),
+    HarnessModeInfo(id="full_access", label="Full access"),
+)
+# Hyphenated spellings a harness may be configured with, to their canonical id.
+CODEX_MODE_ALIASES = {
+    "read-only": "read_only",
+    "workspace-write": "workspace_write",
+    "full-access": "full_access",
+}
+# Modes that mean Codex's own default mode, workspace write.
+_DEFAULT_MODES = frozenset({"", "default"})
+
+
+def canonical_codex_mode(mode: str | None) -> str | None:
+    """The ``CODEX_MODES`` id a configured mode selects; None if it names none."""
+    if mode is None or mode in _DEFAULT_MODES:
+        return "workspace_write"
+    canonical = CODEX_MODE_ALIASES.get(mode, mode)
+    return canonical if any(info.id == canonical for info in CODEX_MODES) else None
+
+
+def advertised_codex_modes(mode: str | None) -> tuple[HarnessModeInfo, ...]:
+    """``CODEX_MODES``, listing a configured alias in place of its canonical id.
+
+    The proxy checks a switch target's configured mode against the advertised
+    ids, so a harness configured with ``read-only`` must advertise that id.
+    """
+    canonical = CODEX_MODE_ALIASES.get(mode) if mode is not None else None
+    if canonical is None:
+        return CODEX_MODES
+    return tuple(
+        info.model_copy(update={"id": mode}) if info.id == canonical else info
+        for info in CODEX_MODES
+    )
 
 
 def _import_openai_codex() -> Any:
@@ -64,7 +103,11 @@ async def probe_codex(
     )
     models, default_efforts = await _discover_models(openai_codex, config.working_directory)
     capabilities = release.to_harness_capabilities().model_copy(
-        update={"models": models, "efforts": default_efforts}
+        update={
+            "models": models,
+            "modes": advertised_codex_modes(config.mode),
+            "efforts": default_efforts,
+        }
     )
     validate_effort(config, capabilities)
     return capabilities, release

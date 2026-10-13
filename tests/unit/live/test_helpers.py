@@ -4,13 +4,21 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
-from tests.live.helpers import LiveStream
+from tests.live.gate import advertised_features
+from tests.live.helpers import InteractionResolver, LiveStream, rule_matcher
+from tests.live.report import GateReport, MissingUsage, format_reports
 
-from talktoharnesses.domain.enums import ApprovalDecision, InteractionKind
+from talktoharnesses.domain.enums import (
+    ApprovalDecision,
+    ApprovalRuleDecision,
+    FileOperation,
+    HarnessKind,
+    InteractionKind,
+)
 from talktoharnesses.domain.events import (
     ConversationEvent,
     InteractionRequestedPayload,
@@ -20,7 +28,18 @@ from talktoharnesses.domain.events import (
     TurnStartedPayload,
     UsageUpdatedPayload,
 )
-from talktoharnesses.domain.models import ApprovalRequestPayload
+from talktoharnesses.domain.models import (
+    ApprovalRequestPayload,
+    CommandApprovalAction,
+    ConversationRuleScope,
+    ExactArgvMatcher,
+    ExactPathMatcher,
+    FileApprovalAction,
+    HarnessCapabilities,
+    HarnessConfiguration,
+    HarnessEffortInfo,
+    HarnessModeInfo,
+)
 
 
 def _event(conversation_id: UUID, sequence: int, payload: Any) -> ConversationEvent:
@@ -222,3 +241,200 @@ async def test_collect_turn_rejects_invalid_usage(case: str) -> None:
     )
     with pytest.raises(AssertionError):
         await stream.collect_turn(turn_id, timeout=1.0, require_usage=True)
+
+
+@pytest.mark.asyncio
+async def test_collect_turn_raises_missing_usage_without_a_report() -> None:
+    conversation_id = uuid4()
+    turn_id = uuid4()
+
+    async def on_event(_event: ConversationEvent) -> None:
+        return None
+
+    stream = LiveStream(
+        _stream(
+            [_event(conversation_id, 1, TurnCompletedPayload(turn_id=turn_id, terminal_reason="x"))]
+        ),
+        on_event,
+    )
+    with pytest.raises(MissingUsage):
+        await stream.collect_turn(turn_id, timeout=1.0, require_usage=True)
+
+
+@pytest.mark.asyncio
+async def test_collect_turn_records_missing_usage_in_the_report() -> None:
+    conversation_id = uuid4()
+    turn_id = uuid4()
+    report = GateReport(gate="unit")
+
+    async def on_event(_event: ConversationEvent) -> None:
+        return None
+
+    stream = LiveStream(
+        _stream(
+            [_event(conversation_id, 1, TurnCompletedPayload(turn_id=turn_id, terminal_reason="x"))]
+        ),
+        on_event,
+        report,
+    )
+    events = await stream.collect_turn(turn_id, timeout=1.0, require_usage=True)
+    assert [event.type for event in events] == ["turn_completed"]
+    assert len(report.usage_failures) == 1
+    with pytest.raises(MissingUsage):
+        report.raise_missing_usage()
+
+
+@pytest.mark.asyncio
+async def test_collect_turn_still_fails_other_checks_with_a_report() -> None:
+    conversation_id = uuid4()
+    turn_id = uuid4()
+    payload = TurnFailedPayload(turn_id=turn_id, error_code="provider_error", message="failed")
+
+    async def on_event(_event: ConversationEvent) -> None:
+        return None
+
+    stream = LiveStream(
+        _stream([_event(conversation_id, 1, payload)]), on_event, GateReport(gate="unit")
+    )
+    with pytest.raises(AssertionError) as raised:
+        await stream.collect_turn(turn_id, timeout=1.0, require_usage=True)
+    assert not isinstance(raised.value, MissingUsage)
+
+
+class _FakeClient:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.rules: list[Any] = []
+
+    async def create_approval_rule(self, rule: Any) -> None:
+        self.rules.append(rule)
+
+    async def resolve_interaction(
+        self, conversation_id: UUID, interaction_id: UUID, **kwargs: Any
+    ) -> None:
+        self.calls.append({"interaction_id": interaction_id, **kwargs})
+
+
+def _approval(
+    conversation_id: UUID,
+    decisions: tuple[ApprovalDecision, ...],
+    action: CommandApprovalAction | None = None,
+) -> ConversationEvent:
+    return _event(
+        conversation_id,
+        1,
+        InteractionRequestedPayload(
+            turn_id=uuid4(),
+            interaction_id=uuid4(),
+            kind=InteractionKind.APPROVAL,
+            request=ApprovalRequestPayload(action=action, available_decisions=decisions),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolver_prefers_an_offered_decision_and_falls_back() -> None:
+    conversation_id = uuid4()
+    client = _FakeClient()
+    resolver = InteractionResolver(
+        cast(Any, client), conversation_id, prefer=ApprovalDecision.ALLOW_SESSION
+    )
+    await resolver(
+        _approval(conversation_id, (ApprovalDecision.ALLOW_ONCE, ApprovalDecision.ALLOW_SESSION))
+    )
+    await resolver(_approval(conversation_id, (ApprovalDecision.ALLOW_ONCE,)))
+    assert [call["decision"] for call in client.calls] == [
+        ApprovalDecision.ALLOW_SESSION,
+        ApprovalDecision.ALLOW_ONCE,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resolver_holds_approvals_for_a_rule() -> None:
+    conversation_id = uuid4()
+    client = _FakeClient()
+    resolver = InteractionResolver(cast(Any, client), conversation_id, hold=True)
+    await resolver(_approval(conversation_id, (ApprovalDecision.ALLOW_ONCE,)))
+    assert client.calls == []
+    assert len(resolver.approvals) == 1
+
+
+@pytest.mark.asyncio
+async def test_resolver_creates_a_conversation_rule_from_the_action() -> None:
+    conversation_id = uuid4()
+    client = _FakeClient()
+    resolver = InteractionResolver(
+        cast(Any, client), conversation_id, rule=ApprovalRuleDecision.ALLOW
+    )
+    action = CommandApprovalAction(argv=("python3 -c 'x'",))
+    await resolver(_approval(conversation_id, (ApprovalDecision.ALLOW_ONCE,), action))
+    rule = client.calls[0]["create_rule"]
+    assert rule.decision is ApprovalRuleDecision.ALLOW
+    assert rule.scope == ConversationRuleScope(conversation_id=conversation_id)
+    assert rule.matcher == ExactArgvMatcher(argv=action.argv)
+    assert rule_matcher(FileApprovalAction(path="a.txt", operation=FileOperation.CREATE)) == (
+        ExactPathMatcher(path="a.txt", operation=FileOperation.CREATE)
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolver_rejects_a_rule_for_an_approval_without_action() -> None:
+    conversation_id = uuid4()
+    resolver = InteractionResolver(
+        cast(Any, _FakeClient()), conversation_id, rule=ApprovalRuleDecision.DENY
+    )
+    with pytest.raises(AssertionError, match="no normalized action"):
+        await resolver(_approval(conversation_id, (ApprovalDecision.DENY,)))
+
+
+@pytest.mark.asyncio
+async def test_resolver_creates_a_deny_rule_through_the_rules_endpoint() -> None:
+    conversation_id = uuid4()
+    client = _FakeClient()
+    resolver = InteractionResolver(
+        cast(Any, client),
+        conversation_id,
+        decision=ApprovalDecision.DENY,
+        rule=ApprovalRuleDecision.DENY,
+    )
+    action = CommandApprovalAction(argv=("rm -rf build",))
+    await resolver(_approval(conversation_id, (ApprovalDecision.DENY,), action))
+    assert [rule.decision for rule in client.rules] == [ApprovalRuleDecision.DENY]
+    assert client.calls[0]["decision"] is ApprovalDecision.DENY
+    assert client.calls[0]["create_rule"] is None
+
+
+def test_advertised_features_follow_the_probe() -> None:
+    caps = HarnessCapabilities(
+        kind=HarnessKind.CLAUDE,
+        version="1",
+        supports_steer=True,
+        supports_mcp_servers=True,
+        efforts=(HarnessEffortInfo(id="low"),),
+        modes=(HarnessModeInfo(id="plan"),),
+    )
+    configuration = HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/w")
+    assert advertised_features(caps, configuration) == {
+        "steer",
+        "interrupt",
+        "mcp",
+        "effort",
+        "modes",
+    }
+    bare = caps.model_copy(update={"supports_interrupt": False, "efforts": (), "modes": ()})
+    assert advertised_features(bare, configuration) == {"steer", "mcp"}
+
+
+def test_format_reports_lists_every_step_and_usage_gap() -> None:
+    report = GateReport(gate="tests/live/test_x.py::test_gate")
+    report.verified("create")
+    report.unverified("per-turn model", "no message model")
+    report.skipped("queue", "prompts sent mid-turn steer")
+    report.usage_failures.append("turn 1: no usage")
+    assert format_reports([report]) == [
+        "tests/live/test_x.py::test_gate",
+        "  verified   create",
+        "  unverified per-turn model: no message model",
+        "  skipped    queue: prompts sent mid-turn steer",
+        "  no usage   turn 1: no usage",
+    ]

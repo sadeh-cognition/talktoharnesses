@@ -1009,6 +1009,64 @@ def test_codex_settings_modes_and_sandbox_wire_value() -> None:
     assert _sandbox_wire_value("full-access") is SandboxMode.danger_full_access
 
 
+def test_advertised_codex_modes_map_to_sandboxes() -> None:
+    from openai_codex import Sandbox
+
+    from tth_codex.harness.adapter import _codex_settings
+    from tth_codex.harness.probe import CODEX_MODES
+
+    assert [_codex_settings(mode.id)[1] for mode in CODEX_MODES] == [
+        Sandbox.read_only,
+        Sandbox.workspace_write,
+        Sandbox.full_access,
+    ]
+
+
+@pytest.mark.parametrize("alias", ("read-only", "workspace-write", "full-access"))
+def test_advertised_alias_selects_the_same_sandbox_as_its_canonical_mode(alias: str) -> None:
+    from tth_codex.harness.adapter import _codex_settings
+    from tth_codex.harness.probe import CODEX_MODE_ALIASES, advertised_codex_modes
+
+    ids = [mode.id for mode in advertised_codex_modes(alias)]
+    assert alias in ids and CODEX_MODE_ALIASES[alias] not in ids
+    assert _codex_settings(alias)[1] is _codex_settings(CODEX_MODE_ALIASES[alias])[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", (None, "", "default", "read-only", "full_access"))
+async def test_probe_accepts_supported_codex_modes(
+    monkeypatch: pytest.MonkeyPatch, mode: str | None
+) -> None:
+    async def fake_probe(config: HarnessConfiguration):
+        from tth_codex.harness.compatibility import match_release
+
+        release = match_release(sdk_version="0.159.2", runtime_version="0.159.2", platform="linux")
+        return release.to_harness_capabilities(), release
+
+    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
+    adapter = CodexAdapter(client_factory=FakeCodex)
+
+    await adapter.probe(harness_config().model_copy(update={"mode": mode}))
+
+
+@pytest.mark.asyncio
+async def test_probe_rejects_unsupported_codex_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_probe(config: HarnessConfiguration):
+        from tth_codex.harness.compatibility import match_release
+
+        release = match_release(sdk_version="0.159.2", runtime_version="0.159.2", platform="linux")
+        return release.to_harness_capabilities(), release
+
+    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
+    adapter = CodexAdapter(client_factory=FakeCodex)
+
+    with pytest.raises(DomainError) as exc:
+        await adapter.probe(harness_config().model_copy(update={"mode": "plan"}))
+
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert exc.value.details == {"mode": "plan"}
+
+
 @pytest.mark.asyncio
 async def test_build_broker_async_codex_thread_start_and_resume(
     monkeypatch: pytest.MonkeyPatch,

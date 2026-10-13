@@ -13,10 +13,10 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from tests.live.gate import run_live_gate
 from tests.live.helpers import (
     LiveHttp,
     isolated_sandbox_environment,
-    run_live_gate,
     unique_text_prompt,
 )
 
@@ -56,6 +56,8 @@ async def test_live_muse_through_tth_docker_sandbox(live_http: LiveHttp) -> None
         ),
         question_tool="request_user_input",
         rtk="rules",
+        features=frozenset({"steer", "interrupt", "multi_interaction", "mcp"}),
+        model_evidence=None,
         min_create_interactions=0,
         min_resume_interactions=0,
         use_shell=False,

@@ -244,10 +244,15 @@ class SandboxConfig(BaseModel):
         return [path for kind in HarnessKind if (path := self.auth_file(kind, environ))]
 
     def split_adapter_factory(self, kind: HarnessKind, environ: Mapping[str, str]) -> str | None:
-        """The :data:`SPLIT_ADAPTER_FACTORY_ENV` hook, when the kind passes it through."""
+        """The :data:`SPLIT_ADAPTER_FACTORY_ENV` hook, when the kind passes it through.
+
+        ``TTH_SPLIT_ADAPTER_FACTORY_<KIND>`` overrides it for one kind, so kinds
+        whose splits name different factories can run side by side.
+        """
         if SPLIT_ADAPTER_FACTORY_ENV not in self.env_passthrough.get(kind, ()):
             return None
-        return environ.get(SPLIT_ADAPTER_FACTORY_ENV, "").strip() or None
+        specific = environ.get(f"{SPLIT_ADAPTER_FACTORY_ENV}_{kind.value.upper()}", "").strip()
+        return specific or environ.get(SPLIT_ADAPTER_FACTORY_ENV, "").strip() or None
 
     def host_paths(self, client_factory: Callable[[], Any] | None = None) -> HostPaths:
         """A resolver for :attr:`host_path_map`; share one per proxy process.

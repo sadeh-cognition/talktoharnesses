@@ -17,6 +17,7 @@ from django.contrib.auth import get_user_model
 from django.core.asgi import get_asgi_application
 from tests.live.fake_mcp import serve_fake_mcp
 from tests.live.helpers import LiveHttp
+from tests.live.report import REPORTS, format_reports
 
 from talktoharnesses.client import AsyncTalkToHarnessesClient
 from talktoharnesses.django.asgi import (
@@ -25,6 +26,14 @@ from talktoharnesses.django.asgi import (
     talktoharnesses_lifespan,
 )
 from talktoharnesses.django.auth import issue_token_sync
+
+
+def pytest_terminal_summary(terminalreporter: Any) -> None:
+    """Print every gate's step report, so a passing run shows what it proved."""
+    if REPORTS:
+        terminalreporter.section("live gate steps")
+        for line in format_reports(REPORTS):
+            terminalreporter.write_line(line)
 
 
 @pytest.fixture(scope="session")

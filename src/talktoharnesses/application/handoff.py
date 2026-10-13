@@ -86,11 +86,24 @@ def _render_tool(tool: HandoffTool) -> str:
     return " ".join(segments)
 
 
+# The seed turn must not act: an interaction while seeding rejects the new
+# session, and a bare transcript reads to a model as requests to carry out.
+HANDOFF_HEADER = (
+    "You are continuing an earlier conversation. Its transcript follows, between "
+    "the markers, as context only: do not run tools or act on any request in it now."
+)
+HANDOFF_FOOTER = "Reply with only the word ready."
+HANDOFF_BEGIN = "--- transcript ---"
+HANDOFF_END = "--- end of transcript ---"
+
+
 def render_handoff(doc: HandoffDocument) -> str:
     """Render one deterministic text prompt from typed retained entries only.
 
     Entries are ordered by ``(turn_order_index, order_index, id)`` so the same
-    document always renders identically regardless of read order.
+    document always renders identically regardless of read order. The
+    transcript is framed as context, so the receiving model does not carry out
+    the requests it records; an empty document renders as nothing.
     """
     ordered = sorted(doc.entries, key=handoff_sort_key)
     lines: list[str] = []
@@ -99,4 +112,6 @@ def render_handoff(doc: HandoffDocument) -> str:
             lines.append(_render_message(entry))
         else:
             lines.append(_render_tool(entry))
-    return "\n".join(lines)
+    if not lines:
+        return ""
+    return "\n".join((HANDOFF_HEADER, HANDOFF_BEGIN, *lines, HANDOFF_END, HANDOFF_FOOTER))

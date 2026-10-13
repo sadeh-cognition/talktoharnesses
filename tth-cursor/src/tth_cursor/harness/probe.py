@@ -17,6 +17,7 @@ from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessEffortInfo,
+    HarnessModeInfo,
     HarnessModelInfo,
     LaunchSnapshot,
 )
@@ -45,10 +46,22 @@ from tth_cursor.shared.model_discovery import run_model_command
 from tth_cursor.shared.paths import resolve_kind_executable
 
 _EFFORT_WORKER_COUNT = 4
+# The proxy treats these as "the kind's own mode": leave Cursor's session mode alone.
+_DEFAULT_MODES = frozenset({"", "default"})
+
+
+def requested_cursor_mode(mode: str | None) -> str | None:
+    """Return the Cursor mode to set, or None to keep the session's default."""
+    if mode is None or mode in _DEFAULT_MODES:
+        return None
+    return mode
+
+
 _EffortDiscovery = tuple[
     tuple[HarnessEffortInfo, ...],
     tuple[HarnessModelInfo, ...],
     bool,
+    tuple[HarnessModeInfo, ...],
 ]
 _EffortCacheKey = tuple[str, str, str, str]
 _EFFORT_CACHE: dict[
@@ -117,15 +130,23 @@ async def probe_cursor(
         capabilities,
         models,
     )
-    default_efforts, models, load_session = cached
+    default_efforts, models, load_session, modes = cached
     capabilities = capabilities.model_copy(
         update={
             "models": models,
+            "modes": modes,
             "efforts": default_efforts,
             "supports_resume": load_session,
         }
     )
     validate_effort(config, capabilities)
+    requested_mode = requested_cursor_mode(config.mode)
+    if requested_mode is not None and all(mode.id != requested_mode for mode in modes):
+        raise DomainError(
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            "Cursor mode is not advertised",
+            details={"mode": config.mode},
+        )
     return capabilities, release
 
 
@@ -217,6 +238,7 @@ async def _discover_model_efforts(
             )
 
         default_efforts = _efforts_from_options(workers[0].options)
+        modes = _modes_from_options(workers[0].options)
         listed_models = {model.id: model for model in models}
         selectable_models = tuple(
             listed_models.get(
@@ -251,6 +273,7 @@ async def _discover_model_efforts(
             default_efforts,
             tuple(model for _index, model in discovered),
             workers[0].load_session,
+            modes,
         )
     finally:
         for task in open_tasks:
@@ -341,6 +364,19 @@ def _require_model_option(
             "Cursor effort probe did not advertise a model option",
         )
     return model_option
+
+
+def _modes_from_options(
+    options: tuple[CursorSelectConfigOption, ...],
+) -> tuple[HarnessModeInfo, ...]:
+    # The session "mode" option the adapter sets through session/set_config_option.
+    mode_option = find_cursor_config_option(options, "mode")
+    if mode_option is None:
+        raise DomainError(
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            "Cursor effort probe did not advertise a mode option",
+        )
+    return tuple(HarnessModeInfo(id=item.value, label=item.name) for item in mode_option.options)
 
 
 def _model_option_catalog(

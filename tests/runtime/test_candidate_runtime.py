@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -279,3 +280,27 @@ async def test_stale_binding_closes_the_live_runtime(
     assert mgr.get_runtime(cid) is None
 
     await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_seed_waits_for_its_own_budget_not_the_start_timeout(
+    workdir: Path, now: datetime
+) -> None:
+    store = MemoryPersistence()
+    state = make_state(now=now, workdir=workdir)
+    store.seed(state)
+    # A seed is a model turn over the transcript: the start budget does not bound it.
+    policy = RuntimePolicy(start_resume_timeout=0.05, handoff_seed_timeout=0.3)
+    mgr = RuntimeManager(store, _registry(lambda: FakeSdkAdapter(seed_reply="hang")), policy=policy)
+    candidate = await mgr.start_candidate(
+        conversation_id=state.conversation.id,
+        owner_id=state.conversation.owner_id,
+        binding_id=uuid4(),
+        configuration=state.binding.configuration,  # type: ignore[union-attr]
+    )
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(DomainError) as exc:
+        await mgr.seed_candidate(candidate, "[user]: hello")
+    assert exc.value.code is ErrorCode.RUNTIME_TIMEOUT
+    assert asyncio.get_running_loop().time() - started >= 0.25
+    await mgr.close_candidate(candidate.session.binding_id)

@@ -33,6 +33,9 @@ class RuntimePolicy(BaseModel):
 
     creation_timeout: float = Field(default=10.0, gt=0)
     start_resume_timeout: float = Field(default=60.0, gt=0)
+    # A handoff seed is a full model turn over the retained transcript, so a
+    # long conversation needs far longer than a process start.
+    handoff_seed_timeout: float = Field(default=300.0, gt=0)
     # Idle runtimes are closed after this long; the next turn resumes natively.
     idle_reap: float = Field(default=5 * 60, gt=0)
     silence_warning: float = Field(default=2 * 60, gt=0)

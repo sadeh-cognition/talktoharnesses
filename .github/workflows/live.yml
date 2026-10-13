@@ -51,6 +51,7 @@ jobs:
         run: |
           uv run pytest tests/live/test_split_claude_sandbox_echo.py -q --tb=short
           uv run pytest tests/live/test_split_opencode_sandbox_echo.py -q --tb=short
+          uv run pytest tests/live/test_split_switch_sandbox_echo.py -q --tb=short
       - name: Proxy restart and container gates
         env:
           TALKTOHARNESSES_PROXY_RESTART: "1"

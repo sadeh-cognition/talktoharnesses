@@ -13,10 +13,10 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from tests.live.gate import run_live_gate
 from tests.live.helpers import (
     LiveHttp,
     isolated_sandbox_environment,
-    run_live_gate,
 )
 
 from talktoharnesses.domain.enums import HarnessKind
@@ -59,5 +59,8 @@ async def test_live_opencode_through_tth_docker_sandbox(live_http: LiveHttp) -> 
         ),
         question_tool="question",
         rtk="hook",
+        features=frozenset({"interrupt", "multi_interaction", "mcp", "modes"}),
+        model_evidence="message",
+        restricted_mode=("plan", "edit"),
         min_resume_interactions=0,
     )

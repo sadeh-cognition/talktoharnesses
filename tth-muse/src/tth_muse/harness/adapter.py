@@ -17,11 +17,20 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind, InteractionKind
+from tth_types.enums import (
+    ApprovalDecision,
+    ErrorCode,
+    FileOperation,
+    HarnessKind,
+    InteractionKind,
+)
 from tth_types.errors import DomainError
 from tth_types.events import HarnessEvent, InteractionRequestedPayload
 from tth_types.harness import (
+    ApprovalAction,
     ApprovalRequestPayload,
+    CommandApprovalAction,
+    FileApprovalAction,
     HarnessCapabilities,
     HarnessConfiguration,
     InteractionAnswer,
@@ -31,7 +40,7 @@ from tth_types.harness import (
 from tth_muse.harness.config_dir import remove_config_dir, render_config_dir
 from tth_muse.harness.connection import MuseConnection
 from tth_muse.harness.normalizer import MuseNormalizer
-from tth_muse.harness.probe import build_argv, probe_muse
+from tth_muse.harness.probe import build_argv, probe_muse, require_default_mode
 from tth_muse.runtime.handle import ProcessHandle
 from tth_muse.shared.questions import canonical_answer_values, canonical_questions
 
@@ -52,6 +61,31 @@ def _dict(value: object) -> dict[str, Any]:
 
 def _list(value: object) -> list[Any]:
     return cast(list[Any], value) if isinstance(value, list) else []
+
+
+# MSP ``fileAccess`` subjects carry ``access`` read/write. A write to an
+# existing path modifies it; the proxy drops a modify action whose path does
+# not exist, so a write that creates a file stays manual.
+_FILE_ACCESS = {"read": FileOperation.READ, "write": FileOperation.MODIFY}
+
+
+def _approval_action(subject: dict[str, Any]) -> ApprovalAction | None:
+    """Typed action from the MSP approval ``subject`` only — never ``rawArgs``."""
+    kind = subject.get("kind")
+    if kind == "shell":
+        command = subject.get("command")
+        if isinstance(command, str) and command:
+            return CommandApprovalAction(argv=(command,))
+        if isinstance(command, list):
+            raw_command = cast(list[object], command)
+            if raw_command and all(isinstance(item, str) for item in raw_command):
+                return CommandApprovalAction(argv=tuple(cast(list[str], raw_command)))
+    elif kind == "fileAccess":
+        path = subject.get("path")
+        operation = _FILE_ACCESS.get(str(subject.get("access")))
+        if isinstance(path, str) and path and operation is not None:
+            return FileApprovalAction(path=path, operation=operation)
+    return None
 
 
 def _interaction_key(method: str, params: dict[str, Any]) -> str:
@@ -148,6 +182,7 @@ class MuseAdapter:
         return self._connection
 
     async def start(self, request: StartSessionRequest) -> HarnessSession:
+        require_default_mode(request.configuration.mode)
         connection = await self._connect()
         params: dict[str, Any] = {
             "workspaceRoot": request.launch.working_directory,
@@ -159,6 +194,7 @@ class MuseAdapter:
         return self._record_session(request, result)
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
+        require_default_mode(request.configuration.mode)
         connection = await self._connect()
         result = await connection.command(
             "session/resume", sessionId=request.native_session_id, excludeItems=True
@@ -374,9 +410,14 @@ class MuseAdapter:
                     if row.get("decision") in _DECISIONS
                 )
             )
+            action = _approval_action(_dict(params.get("subject")))
             payload = ApprovalRequestPayload(
                 tool_name=self._normalizer.redact(str(params.get("toolName") or "tool")),
+                command_args=action.argv if isinstance(action, CommandApprovalAction) else None,
+                path=action.path if isinstance(action, FileApprovalAction) else None,
+                operation=action.operation if isinstance(action, FileApprovalAction) else None,
                 summary=self._normalizer.redact(str(params.get("rawArgs") or "")),
+                action=action,
                 available_decisions=decisions,
             )
         else:
@@ -671,6 +712,25 @@ class MuseAdapter:
                 answers=answers,
             )
         del self._pending[answer.interaction_id]
+        if answer.decision is ApprovalDecision.CANCEL:
+            # MSP's ``abort`` choice refuses only this request and the turn
+            # carries on; cancel means deny and end the turn.
+            await self._interrupt_after_cancel(session)
+
+    async def _interrupt_after_cancel(self, session: HarnessSession) -> None:
+        """Best effort: Muse already has the decision, so the answer succeeded.
+
+        A failure here (the turn may have ended on its own) must not fail the
+        cached answer outcome, which every replay of this answer shares.
+        """
+        try:
+            await self.interrupt(session)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "muse interrupt after a cancelled interaction failed turn_id=%s",
+                self._normalizer.turn_id,
+                exc_info=True,
+            )
 
     async def _disconnected(self, message: str) -> None:
         if not self._closed:

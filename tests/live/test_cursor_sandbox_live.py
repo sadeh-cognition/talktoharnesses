@@ -13,11 +13,12 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from tests.live.gate import run_live_gate
 from tests.live.helpers import (
     LiveHttp,
     isolated_sandbox_environment,
-    run_live_gate,
 )
+from tests.live.report import MissingUsage
 
 from talktoharnesses.domain.enums import HarnessKind
 from talktoharnesses.domain.models import HarnessConfiguration
@@ -47,10 +48,16 @@ def cursor_sandbox_environment(
         yield
 
 
-# Expected to fail at the shared create-turn usage assertion until Cursor Agent
-# reports token usage over ACP (https://forum.cursor.com/t/160395). The gate
-# stays strict on purpose so the upstream gap remains visible; see the Cursor
-# notes in SUPPORTED_HARNESSES.md.
+# Cursor Agent does not report token usage over ACP
+# (https://forum.cursor.com/t/160395; see the Cursor notes in
+# SUPPORTED_HARNESSES.md). The gate still runs every step and raises
+# MissingUsage only at the end, so any other failure is a real one; strict
+# xfail turns into a failure once Cursor sends usage, to remove this marker.
+@pytest.mark.xfail(
+    strict=True,
+    raises=MissingUsage,
+    reason="Cursor Agent omits token usage over ACP (forum.cursor.com/t/160395)",
+)
 async def test_live_cursor_through_tth_docker_sandbox(live_http: LiveHttp) -> None:
     await run_live_gate(
         live_http,
@@ -62,5 +69,8 @@ async def test_live_cursor_through_tth_docker_sandbox(live_http: LiveHttp) -> No
         ),
         question_tool="AskQuestion",
         rtk="hook",
+        features=frozenset({"interrupt", "multi_interaction", "mcp", "modes"}),
+        model_evidence=None,
+        restricted_mode=("ask", "edit"),
         override_model="composer-2.5[fast=true]",
     )

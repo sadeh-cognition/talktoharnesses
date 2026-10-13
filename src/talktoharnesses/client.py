@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, TypeAlias, TypeVar
 from urllib.parse import urlparse
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, TypeAdapter
 from tth_types.sandbox import SandboxPolicyRevision, SaveSandboxPolicy
@@ -96,6 +96,11 @@ _BACKOFF_INITIAL_S = 1.0
 # floor keeps a ``0`` hint from turning the wait into a busy loop.
 _COMMAND_RETRY_DEFAULT_S = 1.0
 _COMMAND_RETRY_MIN_S = 0.1
+# A transcript import answers only after the server started a session and
+# seeded the transcript as a full model turn. This covers the server's
+# default ``RuntimePolicy`` start and seed limits (370s) with room for the
+# sandbox to prepare; the client cannot import that policy without the runtime.
+IMPORT_TIMEOUT_SECONDS = 600.0
 
 logger = logging.getLogger(__name__)
 
@@ -525,8 +530,19 @@ class AsyncTalkToHarnessesClient:
         harness_id: UUID,
         document: TranscriptDocument,
         *,
+        idempotency_key: str | None = None,
         timeout: _Timeout = _UNSET,
     ) -> ConversationSnapshot:
+        """Import a transcript as a new conversation seeded into a fresh session.
+
+        The server seeds the transcript as a full model turn before it answers,
+        so an unset ``timeout`` waits at least ``IMPORT_TIMEOUT_SECONDS``.
+        Retrying with the same ``idempotency_key`` (one is generated when none
+        is given) returns the conversation the first attempt created instead
+        of importing it twice; pass a stable key to make re-submissions safe.
+        """
+        if isinstance(timeout, _UnsetType):
+            timeout = None if self._timeout is None else max(self._timeout, IMPORT_TIMEOUT_SECONDS)
         response = await self._request(
             "POST",
             "conversations/import",
@@ -535,6 +551,7 @@ class AsyncTalkToHarnessesClient:
                 "harness_id": str(harness_id),
                 "document": document.model_dump(mode="json"),
             },
+            headers={"Idempotency-Key": idempotency_key or str(uuid4())},
             timeout=timeout,
         )
         return self._parse_model(ConversationSnapshot, response)

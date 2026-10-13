@@ -247,6 +247,66 @@ def test_file_action_and_rule_match_after_canonicalization(tmp_path: Path) -> No
     assert rule.matcher.path == str(target)  # type: ignore[union-attr]
 
 
+@pytest.mark.parametrize("dangling", [False, True])
+def test_create_through_a_symlink_leaving_the_workspace_is_not_under_it(
+    tmp_path: Path, dangling: bool
+) -> None:
+    workdir = tmp_path / "ws"
+    outside = tmp_path / "outside"
+    workdir.mkdir()
+    outside.mkdir()
+    target = outside / "secret.txt"
+    if not dangling:
+        target.write_text("x")
+    (workdir / "link").symlink_to(target)
+    ctx = _ctx()
+    create_under_ws = normalize_approval_rule(
+        _rule(
+            decision=ApprovalRuleDecision.ALLOW,
+            scope=PrincipalGlobalRuleScope(),
+            matcher=RecursiveDirectoryMatcher(
+                directory=str(workdir), operation=FileOperation.CREATE
+            ),
+        )
+    )
+
+    action = normalize_approval_action(
+        FileApprovalAction(path=str(workdir / "link"), operation=FileOperation.CREATE),
+        working_directory=str(workdir),
+    )
+
+    assert isinstance(action, FileApprovalAction)
+    assert action.path == str(target.resolve())
+    assert select_matching_rule([create_under_ws], action=action, ctx=ctx).decision is None
+
+
+def test_create_over_an_existing_file_resolves_it(tmp_path: Path) -> None:
+    from talktoharnesses.domain.approval_matching import normalize_approval_path
+
+    workdir = tmp_path / "ws"
+    (workdir / "sub").mkdir(parents=True)
+    existing = workdir / "out.txt"
+    existing.write_text("x")
+    alias = tmp_path / "alias"
+    alias.symlink_to(workdir)
+
+    # Every component of a target that exists is resolved, the last one too.
+    assert normalize_approval_path(str(alias / "out.txt"), allow_missing_final=True) == str(
+        existing.resolve()
+    )
+    assert normalize_approval_path(str(workdir / "sub" / ".."), allow_missing_final=True) == str(
+        workdir.resolve()
+    )
+    # Only a name that is truly absent stays unresolved.
+    assert normalize_approval_path(str(alias / "new.txt"), allow_missing_final=True) == str(
+        workdir.resolve() / "new.txt"
+    )
+    loop = workdir / "loop"
+    loop.symlink_to(loop)
+    with pytest.raises(ValueError):
+        normalize_approval_path(str(loop), allow_missing_final=True)
+
+
 def test_standalone_relative_path_rule_is_rejected() -> None:
     rule = _rule(
         decision=ApprovalRuleDecision.ALLOW,

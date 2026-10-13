@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from math import isfinite
 from pathlib import PurePosixPath
@@ -37,6 +38,8 @@ from tth_types.harness import (
     ApprovalRequestPayload,
     CanonicalQuestion,
     CanonicalToolResult,
+    CommandApprovalAction,
+    FileApprovalAction,
     StructuredQuestionPayload,
 )
 from tth_types.usage import TurnUsage, UsageFields
@@ -55,6 +58,15 @@ from tth_claude.harness.schemas import (
 )
 
 _NS = UUID("c9e5a1b3-4d6f-508b-ac2e-3f4a5b6c7d8e")
+
+# Claude's file-writing tools: the input field naming the target and the
+# operation requested. Write's is decided per call (see ``_write_operation``).
+_FILE_TOOL_TARGETS: dict[str, tuple[str, FileOperation]] = {
+    "Write": ("file_path", FileOperation.CREATE),
+    "Edit": ("file_path", FileOperation.MODIFY),
+    "MultiEdit": ("file_path", FileOperation.MODIFY),
+    "NotebookEdit": ("notebook_path", FileOperation.MODIFY),
+}
 
 
 def _stable_uuid(native_key: str) -> UUID:
@@ -162,11 +174,14 @@ class ClaudeNormalizer:
                     or ".." in PurePosixPath(pattern).parts
                 ):
                     operation = None
-        elif tool_name in {"Edit", "Write"}:
-            operation = FileOperation.MODIFY
-        # Claude hands over a shell line, not an argv, so it is shown to
-        # approvers in the summary (after PreToolUse rewrites such as rtk)
-        # rather than modelled as a command action.
+        action = _approval_action(tool_name, tool_input)
+        command_args: tuple[str, ...] | None = None
+        if isinstance(action, CommandApprovalAction):
+            command_args = action.argv
+        elif isinstance(action, FileApprovalAction):
+            path = action.path
+            operation = action.operation
+        # The command is the line after PreToolUse rewrites such as rtk.
         summary = f"Claude tool permission: {tool_name}"
         command = tool_input.get("command") if tool_name == "Bash" else None
         if isinstance(command, str) and command.strip():
@@ -178,9 +193,11 @@ class ClaudeNormalizer:
                 kind=InteractionKind.APPROVAL,
                 request=ApprovalRequestPayload(
                     tool_name=tool_name,
+                    command_args=command_args,
                     path=path if isinstance(path, str) and path.strip() else None,
                     operation=operation,
                     summary=summary,
+                    action=action,
                     available_decisions=(
                         ApprovalDecision.ALLOW_ONCE,
                         ApprovalDecision.ALLOW_SESSION,
@@ -443,6 +460,45 @@ class ClaudeNormalizer:
             if pattern:
                 out = out.replace(pattern, "***")
         return out
+
+
+def _approval_action(
+    tool_name: str, tool_input: dict[str, Any]
+) -> CommandApprovalAction | FileApprovalAction | None:
+    """The action approval rules match, taken from structured input fields only.
+
+    Claude hands Bash a shell line, not an argv; it is kept whole as the one
+    argv element rather than split. Other tools stay manual-only.
+    """
+    if tool_name == "Bash":
+        command = tool_input.get("command")
+        if isinstance(command, str) and command.strip():
+            return CommandApprovalAction(argv=(command,))
+        return None
+    target = _FILE_TOOL_TARGETS.get(tool_name)
+    if target is None:
+        return None
+    field, operation = target
+    file_path = tool_input.get(field)
+    if not isinstance(file_path, str) or not file_path.strip():
+        return None
+    if tool_name == "Write":
+        operation = _write_operation(file_path)
+    return FileApprovalAction(path=file_path, operation=operation)
+
+
+def _write_operation(file_path: str) -> FileOperation:
+    """CREATE only when nothing is at the target yet; otherwise Write replaces it.
+
+    The split sees the workspace at the paths the proxy does, so the check is
+    the proxy's view too. Anything already there, a symlink included (dangling
+    or not), is a MODIFY: approval rules then match the fully resolved file it
+    would write through, not a create rule on the unresolved name. A relative
+    path cannot be checked here and stays CREATE; the proxy resolves it.
+    """
+    if os.path.isabs(file_path) and os.path.lexists(file_path):
+        return FileOperation.MODIFY
+    return FileOperation.CREATE
 
 
 def _as_int(value: object) -> int | None:

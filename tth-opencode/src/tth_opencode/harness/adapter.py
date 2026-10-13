@@ -36,7 +36,7 @@ from tth_opencode.harness.compatibility import (
     enforce_published_operation,
 )
 from tth_opencode.harness.normalizer import OpenCodeNormalizer
-from tth_opencode.harness.probe import probe_opencode
+from tth_opencode.harness.probe import opencode_agent, probe_opencode, require_advertised_mode
 from tth_opencode.harness.schemas import OpenCodeHealth, OpenCodeSession
 from tth_opencode.runtime.handle import ProcessHandle
 from tth_opencode.shared.questions import canonical_answer_values, canonical_questions
@@ -157,6 +157,7 @@ class OpenCodeAdapter:
 
     async def start(self, request: StartSessionRequest) -> HarnessSession:
         self.preflight_operation("create")
+        self._require_advertised_mode(request.configuration)
         await self._ensure_http()
         await self._wait_healthy()
         await self._attach_mcp_servers(request.configuration)
@@ -184,6 +185,7 @@ class OpenCodeAdapter:
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
         self.preflight_operation("resume")
+        self._require_advertised_mode(request.configuration)
         await self._ensure_http()
         await self._wait_healthy()
         await self._attach_mcp_servers(request.configuration)
@@ -232,8 +234,9 @@ class OpenCodeAdapter:
         model = request.model or session.model
         if model:
             payload["model"] = _opencode_model_ref(model)
-        if session.mode:
-            payload["agent"] = session.mode
+        agent = opencode_agent(session.mode)
+        if agent:
+            payload["agent"] = agent
         if session.effort:
             payload["variant"] = session.effort
         response = await self._client.post(
@@ -255,6 +258,11 @@ class OpenCodeAdapter:
         if self._release is not None and self._release.capabilities.supports_interrupt:
             enforce_published_operation(self._release, mode="interrupt")
         assert self._client is not None
+        # Abort before rejecting what is pending: a rejected permission lets the
+        # model carry on, and it can finish the turn before a later abort lands.
+        if session.native_session_id:
+            with contextlib.suppress(Exception):
+                await self._client.post(f"/session/{session.native_session_id}/abort")
         for interaction_id in list(self._pending_interactions):
             pending = self._pending_interactions.pop(interaction_id)
             with contextlib.suppress(Exception):
@@ -265,9 +273,6 @@ class OpenCodeAdapter:
                         f"/session/{session.native_session_id}/permissions/{pending.request_id}",
                         json={"response": "reject"},
                     )
-        if session.native_session_id:
-            with contextlib.suppress(Exception):
-                await self._client.post(f"/session/{session.native_session_id}/abort")
 
     async def answer_interaction(
         self,
@@ -294,6 +299,19 @@ class OpenCodeAdapter:
             self._raise_http(response, "POST question reply")
             return
         decision = answer.decision
+        if decision is ApprovalDecision.CANCEL:
+            # CANCEL denies and ends the turn: abort it like an interrupt, so
+            # OpenCode reports MessageAbortedError and the turn is interrupted.
+            # Abort first: after a plain reject the model can finish the turn
+            # before the abort lands. The reject only tidies up: the abort may
+            # already have settled this permission.
+            await self.interrupt(session)
+            with contextlib.suppress(Exception):
+                await self._client.post(
+                    f"/session/{session.native_session_id}/permissions/{pending.request_id}",
+                    json={"response": "reject"},
+                )
+            return
         if decision in {ApprovalDecision.ALLOW_ONCE, ApprovalDecision.ALLOW_SESSION}:
             response_value = "once"
         else:
@@ -600,11 +618,14 @@ class OpenCodeAdapter:
         tool_name = tool if isinstance(tool, str) else None
         if tool_name is None and isinstance(tool, dict):
             tool_name = "tool"
+        permission = props.get("permission")
         events = self._normalizer.on_permission(
             permission_id=permission_id,
             tool=tool_name,
             title=props.get("title") if isinstance(props.get("title"), str) else None,
             interaction_id=interaction_id,
+            permission=permission if isinstance(permission, str) else None,
+            metadata=_mapping(props.get("metadata")),
         )
         for event in events:
             if isinstance(event, InteractionRequestedPayload):
@@ -689,3 +710,8 @@ class OpenCodeAdapter:
             raise DomainError(ErrorCode.INVALID_STATE, "adapter is closed")
         if session.conversation_id != self._session.conversation_id:
             raise DomainError(ErrorCode.INVALID_STATE, "session conversation mismatch")
+
+    def _require_advertised_mode(self, config: HarnessConfiguration) -> None:
+        """Reject a mode the probe did not list as a primary agent."""
+        modes = self._capabilities.modes if self._capabilities is not None else ()
+        require_advertised_mode(config.mode, modes)

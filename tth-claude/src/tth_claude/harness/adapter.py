@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from uuid import UUID, uuid4
 
-from claude_agent_sdk import SystemMessage
+from claude_agent_sdk import PermissionUpdate, SystemMessage
+from claude_agent_sdk.types import PermissionRuleValue
 from tth_types.adapter import (
     HarnessInteractionRequest,
     HarnessSession,
@@ -33,7 +35,7 @@ from tth_claude.harness.compatibility import (
     enforce_published_operation,
 )
 from tth_claude.harness.normalizer import ClaudeNormalizer
-from tth_claude.harness.probe import probe_claude
+from tth_claude.harness.probe import CLAUDE_MODES, probe_claude
 from tth_claude.harness.rtk_hook import build_pre_tool_use_hook
 from tth_claude.harness.schemas import parse_claude_message
 from tth_claude.shared.questions import canonical_answer_values, canonical_questions
@@ -45,10 +47,84 @@ logger = logging.getLogger(__name__)
 
 ClientFactory = Callable[[Any], Any]
 _ClaudeEffort = Literal["low", "medium", "high", "max"]
+_PermissionMode = Literal["default", "acceptEdits", "plan", "bypassPermissions"]
+_MODE_IDS = frozenset(mode.id for mode in CLAUDE_MODES)
 
 
 def _claude_effort(value: str | None) -> _ClaudeEffort | None:
     return cast(_ClaudeEffort | None, value)
+
+
+def _permission_mode(config: HarnessConfiguration) -> _PermissionMode:
+    """The SDK permission mode a configuration names; yolo alone bypasses.
+
+    No mode and an empty one both mean the default, as they do to the proxy.
+    """
+    mode = config.mode or "default"
+    if config.yolo:
+        if mode != "default":
+            raise DomainError(
+                ErrorCode.PROVIDER_INCOMPATIBLE,
+                "Claude yolo already bypasses permissions; it takes no other mode",
+                details={"mode": config.mode},
+            )
+        return "bypassPermissions"
+    if mode not in _MODE_IDS:
+        raise DomainError(
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            "unsupported Claude mode",
+            details={"mode": config.mode},
+        )
+    return cast(_PermissionMode, mode)
+
+
+def _grant_key(tool_name: str, tool_input: dict[str, Any]) -> str:
+    """A session grant's identity: the tool with this input.
+
+    Narrower than a CLI prefix rule on purpose: like Codex's
+    ``acceptForSession``, allowing a command for the session allows that
+    command, not every command the tool can run. The model's free-text
+    ``description`` of a call is not part of what was approved.
+    """
+    return json.dumps([tool_name, _grant_material(tool_input)], sort_keys=True, default=str)
+
+
+def _grant_material(tool_input: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in tool_input.items() if key != "description"}
+
+
+def _session_permission_update(
+    tool_name: str, tool_input: dict[str, Any]
+) -> PermissionUpdate | None:
+    """The CLI rule mirroring an ALLOW_SESSION grant, or None when none is exact.
+
+    The CLI's own suggestions are never forwarded: a prefix rule, a bare tool
+    rule or an extra directory would let the CLI approve, unasked and
+    unaudited, calls the user never saw. That matters in ``acceptEdits``,
+    where the PreToolUse hook leaves file edits to the CLI's own check. A CLI
+    rule may only be as narrow as ``_grant_key``: the same tool with this
+    input. File-tool rules pin a path, not the edit, so they are never exact;
+    a Bash rule is exact only for a call that is nothing but its command, and
+    a command with ``*`` would read as a wildcard. Without a rule the
+    adapter's own grant still covers repeats (the hook's forced ask routes
+    them to ``can_use_tool``).
+    """
+    if tool_name != "Bash":
+        return None
+    command = tool_input.get("command")
+    if (
+        not isinstance(command, str)
+        or not command.strip()
+        or "*" in command
+        or _grant_material(tool_input) != {"command": command}
+    ):
+        return None
+    return PermissionUpdate(
+        type="addRules",
+        rules=[PermissionRuleValue(tool_name="Bash", rule_content=command)],
+        behavior="allow",
+        destination="session",
+    )
 
 
 def _sdk_mcp_servers(config: HarnessConfiguration) -> dict[str, McpServerConfig]:
@@ -76,6 +152,9 @@ class ClaudeAdapter:
             asyncio.Queue()
         )
         self._pending_interactions: dict[UUID, asyncio.Future[InteractionAnswer]] = {}
+        # Calls allowed for the session (``_grant_key``). The PreToolUse hook's
+        # forced ask skips the CLI's rule check, so the adapter keeps them.
+        self._session_grants: set[str] = set()
         self._closed = False
         self._native_session_id: str | None = None
         # The model the SDK client is currently set to; a per-turn override
@@ -333,18 +412,21 @@ class ClaudeAdapter:
                 "effort": config.effort,
                 "resume": resume,
                 "session_id": session_id,
-                "permission_mode": "bypassPermissions" if config.yolo else "default",
+                "permission_mode": _permission_mode(config),
                 "cli_path": None,
                 "mcp_servers": claude_mcp_servers(config),
             }
             options["can_use_tool"] = self._can_use_tool_yolo if config.yolo else self._can_use_tool
             return options
+        permission_mode = _permission_mode(config)
         # Non-yolo matches every tool so the hook can force the broker ask;
         # yolo only needs the Bash rewrite.
         hook = build_pre_tool_use_hook(
             yolo=config.yolo,
             sandbox_policy=config.sandbox_policy is not None,
             cwd=config.working_directory,
+            accept_edits=permission_mode == "acceptEdits",
+            plan=permission_mode == "plan",
         )
         return ClaudeAgentOptions(
             cwd=cwd,
@@ -352,7 +434,7 @@ class ClaudeAdapter:
             effort=_claude_effort(config.effort),
             resume=resume,
             session_id=session_id,
-            permission_mode="bypassPermissions" if config.yolo else "default",
+            permission_mode=permission_mode,
             can_use_tool=self._can_use_tool_yolo if config.yolo else self._can_use_tool,
             cli_path=None,
             # Avoid project/local auto-allow settings; user auth still applies via SDK login.
@@ -421,6 +503,8 @@ class ClaudeAdapter:
             # Asking is not a side effect: publish the questions themselves,
             # not an approval that cannot carry the answers.
             return await self._ask_user_question(tool_name, tool_input)
+        if _grant_key(tool_name, tool_input) in self._session_grants:
+            return self._to_permission_result(ApprovalDecision.ALLOW_ONCE)
         interaction_id = uuid4()
         loop = asyncio.get_running_loop()
         future: asyncio.Future[InteractionAnswer] = loop.create_future()
@@ -434,7 +518,17 @@ class ClaudeAdapter:
         )
         await self._publish_interaction(events, tool_name=tool_name)
         answer = await future
-        return self._to_permission_result(answer.decision)
+        if answer.decision is ApprovalDecision.CANCEL:
+            # The deny's ``interrupt`` stops the CLI's turn; without the mark
+            # its error result would end the turn as failed, not interrupted.
+            self._normalizer.request_interrupt()
+        if answer.decision is not ApprovalDecision.ALLOW_SESSION:
+            return self._to_permission_result(answer.decision)
+        self._session_grants.add(_grant_key(tool_name, tool_input))
+        update = _session_permission_update(tool_name, tool_input)
+        return self._to_permission_result(
+            answer.decision, updated_permissions=None if update is None else [update]
+        )
 
     async def _can_use_tool_yolo(
         self,
@@ -510,7 +604,11 @@ class ClaudeAdapter:
         decision: ApprovalDecision | None,
         *,
         updated_input: dict[str, Any] | None = None,
+        updated_permissions: list[PermissionUpdate] | None = None,
     ) -> Any:
+        """The SDK answer for a decision; only ALLOW_SESSION carries updates."""
+        if decision is not ApprovalDecision.ALLOW_SESSION:
+            updated_permissions = None
         try:
             from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
         except ImportError:
@@ -518,6 +616,8 @@ class ClaudeAdapter:
                 result: dict[str, Any] = {"behavior": "allow"}
                 if updated_input is not None:
                     result["updatedInput"] = updated_input
+                if updated_permissions is not None:
+                    result["updatedPermissions"] = [u.to_dict() for u in updated_permissions]
                 return result
             return {
                 "behavior": "deny",
@@ -525,7 +625,9 @@ class ClaudeAdapter:
                 "interrupt": decision is ApprovalDecision.CANCEL,
             }
         if decision in {ApprovalDecision.ALLOW_ONCE, ApprovalDecision.ALLOW_SESSION}:
-            return PermissionResultAllow(updated_input=updated_input)
+            return PermissionResultAllow(
+                updated_input=updated_input, updated_permissions=updated_permissions
+            )
         return PermissionResultDeny(
             message="denied by talktoharnesses",
             interrupt=decision is ApprovalDecision.CANCEL,

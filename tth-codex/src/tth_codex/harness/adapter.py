@@ -35,7 +35,7 @@ from tth_codex.harness.compatibility import (
 )
 from tth_codex.harness.normalizer import CodexNormalizer
 from tth_codex.harness.permissions import git_workspace_config
-from tth_codex.harness.probe import probe_codex
+from tth_codex.harness.probe import canonical_codex_mode, probe_codex
 from tth_codex.harness.schemas import (
     mcp_tool_name,
     parse_codex_notification,
@@ -75,18 +75,19 @@ def _codex_settings(mode: str | None) -> tuple[Any, Any]:
             "openai-codex extra is not installed",
             details={"extra": "codex"},
         ) from exc
-    if mode in {None, "", "default", "workspace_write", "workspace-write"}:
-        sandbox = Sandbox.workspace_write
-    elif mode in {"read_only", "read-only"}:
-        sandbox = Sandbox.read_only
-    elif mode in {"full_access", "full-access"}:
-        sandbox = Sandbox.full_access
-    else:
+    sandboxes = {
+        "read_only": Sandbox.read_only,
+        "workspace_write": Sandbox.workspace_write,
+        "full_access": Sandbox.full_access,
+    }
+    canonical = canonical_codex_mode(mode)
+    if canonical is None:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "unsupported codex mode",
             details={"mode": mode},
         )
+    sandbox = sandboxes[canonical]
     # ApprovalMode.auto_review pairs on-request with ApprovalsReviewer.auto_review,
     # which hides brokered approvals. BrokerAsyncCodex forces ApprovalsReviewer.user.
     return ApprovalMode.auto_review, sandbox
@@ -250,6 +251,8 @@ class CodexAdapter:
     async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
         async with self._home_gate.start():
             caps, release = await probe_codex(config)
+        # Reject an unsupported mode at probe, not only at start/resume.
+        _codex_settings(config.mode)
         self._capabilities = caps
         self._release = release
         return caps

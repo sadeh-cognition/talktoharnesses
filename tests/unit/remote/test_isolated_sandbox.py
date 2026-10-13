@@ -559,6 +559,24 @@ def test_api_key_alone_is_enough() -> None:
     assert problem is not None and problem.details["api_key_variables"] == ["ANTHROPIC_API_KEY"]
 
 
+def test_a_kind_specific_adapter_factory_overrides_the_shared_one() -> None:
+    config = SandboxConfig(
+        env_passthrough={
+            HarnessKind.CLAUDE: ("TTH_SPLIT_ADAPTER_FACTORY",),
+            HarnessKind.OPENCODE: ("TTH_SPLIT_ADAPTER_FACTORY",),
+        }
+    )
+    environ = {
+        "TTH_SPLIT_ADAPTER_FACTORY": "tests.fake:factory",
+        "TTH_SPLIT_ADAPTER_FACTORY_OPENCODE": "tests.fake:opencode",
+    }
+
+    assert config.split_adapter_factory(HarnessKind.CLAUDE, environ) == "tests.fake:factory"
+    assert config.split_adapter_factory(HarnessKind.OPENCODE, environ) == "tests.fake:opencode"
+    # Without the passthrough the override is ignored like the shared variable.
+    assert config.split_adapter_factory(HarnessKind.CODEX, environ) is None
+
+
 def test_an_empty_api_key_is_no_credential(tmp_path: Path) -> None:
     auth_file = tmp_path / ".claude" / ".credentials.json"
     auth_file.parent.mkdir()

@@ -13,6 +13,7 @@ from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessEffortInfo,
+    HarnessModeInfo,
     HarnessModelInfo,
     LaunchSnapshot,
 )
@@ -20,6 +21,18 @@ from tth_types.harness import (
 from tests.fakes import _FakeAcpProcess
 from tth_cursor.harness import probe as probe_mod
 from tth_cursor.harness.compatibility import match_release
+
+_CURSOR_MODES = (
+    HarnessModeInfo(id="agent", label="Agent"),
+    HarnessModeInfo(id="plan", label="Plan"),
+    HarnessModeInfo(id="ask", label="Ask"),
+)
+_Discovery = tuple[
+    tuple[HarnessEffortInfo, ...],
+    tuple[HarnessModelInfo, ...],
+    bool,
+    tuple[HarnessModeInfo, ...],
+]
 
 
 class _Proc:
@@ -78,14 +91,14 @@ async def test_probe_cursor_success_and_error_paths(monkeypatch: pytest.MonkeyPa
         _release: object,
         _capabilities: HarnessCapabilities,
         catalog: tuple[HarnessModelInfo, ...],
-    ) -> tuple[tuple[HarnessEffortInfo, ...], tuple[HarnessModelInfo, ...], bool]:
+    ) -> _Discovery:
         values = (
             HarnessEffortInfo(id="low", label="Low"),
             HarnessEffortInfo(id="medium", label="Medium"),
             HarnessEffortInfo(id="high", label="High"),
         )
         discovered = tuple(model.model_copy(update={"efforts": values}) for model in catalog)
-        return values, discovered, True
+        return values, discovered, True, _CURSOR_MODES
 
     monkeypatch.setattr(probe_mod, "_discover_model_efforts", efforts)
     caps, release = await probe_mod.probe_cursor(
@@ -101,6 +114,27 @@ async def test_probe_cursor_success_and_error_paths(monkeypatch: pytest.MonkeyPa
         ("composer-2.5", "Composer 2.5"),
     ]
     assert [effort.id for effort in caps.efforts] == ["low", "medium", "high"]
+    assert caps.modes == _CURSOR_MODES
+    plan_caps, _release = await probe_mod.probe_cursor(
+        HarnessConfiguration(kind=HarnessKind.CURSOR, working_directory="/tmp", mode="plan")
+    )
+    assert plan_caps.modes == _CURSOR_MODES
+    # "" and "default" are the kind's own mode, accepted though never advertised.
+    for default_mode in ("", "default"):
+        default_caps, _release = await probe_mod.probe_cursor(
+            HarnessConfiguration(
+                kind=HarnessKind.CURSOR, working_directory="/tmp", mode=default_mode
+            )
+        )
+        assert default_caps.modes == _CURSOR_MODES
+    with pytest.raises(DomainError) as mode_exc:
+        await probe_mod.probe_cursor(
+            HarnessConfiguration(
+                kind=HarnessKind.CURSOR, working_directory="/tmp", mode="telepathy"
+            )
+        )
+    assert mode_exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert mode_exc.value.details == {"mode": "telepathy"}
 
     async def boom(*_a: object, **_k: object) -> _Proc:
         raise OSError("cannot exec")
@@ -165,7 +199,7 @@ async def test_cursor_effort_discovery_is_prompt_free_and_closes_process(
         HarnessModelInfo(id="gpt-5.6-sol", label="GPT-5.6 Sol"),
     )
 
-    default_efforts, discovered, load_session = await probe_mod._discover_model_efforts(
+    default_efforts, discovered, load_session, modes = await probe_mod._discover_model_efforts(
         Path("/tmp/cursor-agent"),
         HarnessConfiguration(
             kind=HarnessKind.CURSOR,
@@ -178,6 +212,7 @@ async def test_cursor_effort_discovery_is_prompt_free_and_closes_process(
 
     assert default_efforts == ()
     assert load_session is True
+    assert modes == _CURSOR_MODES
     assert discovered[0].efforts == ()
     assert discovered[1].efforts == ()
     assert [effort.id for effort in discovered[2].efforts or ()] == [
@@ -195,6 +230,17 @@ async def test_cursor_effort_discovery_is_prompt_free_and_closes_process(
     )
     assert selected == ["composer-2.5", "gpt-5.6-sol"]
     assert all(process.returncode == 0 for process in processes)
+
+
+def test_cursor_mode_discovery_requires_mode_option() -> None:
+    options = probe_mod.parse_cursor_config_options(
+        {"configOptions": _FakeAcpProcess(agent_name="cursor")._cursor_config_options()[:1]}
+    )
+
+    with pytest.raises(DomainError, match="did not advertise a mode option") as exc:
+        probe_mod._modes_from_options(options)
+
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
 
 
 @pytest.mark.asyncio
@@ -348,6 +394,7 @@ async def test_cursor_effort_discovery_is_single_flight_and_survives_waiter_canc
         (),
         (HarnessModelInfo(id="auto", label="Auto", efforts=()),),
         True,
+        _CURSOR_MODES,
     )
 
     async def discover(
@@ -356,7 +403,7 @@ async def test_cursor_effort_discovery_is_single_flight_and_survives_waiter_canc
         _release: object,
         _capabilities: HarnessCapabilities,
         _models: tuple[HarnessModelInfo, ...],
-    ) -> tuple[tuple[HarnessEffortInfo, ...], tuple[HarnessModelInfo, ...], bool]:
+    ) -> _Discovery:
         calls.append(config.working_directory)
         started.set()
         await release_discovery.wait()
@@ -416,12 +463,12 @@ async def test_failed_cursor_effort_discovery_is_not_cached(
         _release: object,
         _capabilities: HarnessCapabilities,
         models: tuple[HarnessModelInfo, ...],
-    ) -> tuple[tuple[HarnessEffortInfo, ...], tuple[HarnessModelInfo, ...], bool]:
+    ) -> _Discovery:
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "temporary failure")
-        return (), models, True
+        return (), models, True, _CURSOR_MODES
 
     monkeypatch.setattr(probe_mod, "_discover_model_efforts", discover)
     config = HarnessConfiguration(kind=HarnessKind.CURSOR, working_directory="/tmp")

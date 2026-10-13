@@ -20,10 +20,11 @@ Compatibility is a packaged floor plus live probe. Adapters must not claim opera
 Grok, Cursor, Codex, Claude Code, OpenCode, Prime Agent, and Muse Code each have a
 split-owned adapter, packaged floor JSON, and live gate. Every live gate reaches
 the split through its on-demand Docker sandbox and requires meaningful
-token usage on successful create and resume turns. The Cursor gate currently
-fails that requirement because verified Cursor Agent releases omit usage from
-ACP. Models, modes, and efforts come from the CLI or SDK installed in that
-split.
+token usage on every successful turn it checks. The Cursor gate is a strict
+expected failure on that requirement, because verified Cursor Agent releases
+omit usage from ACP, and runs every other step. Models and efforts come from
+the CLI or SDK installed in that split; each kind advertises the modes it
+applies.
 
 Muse Code owns its MSP v1 floor in `tth-muse/src/tth_muse/data/compatibility/muse.json`.
 Its adapter uses the same HTTP/SSE contract as the existing splits.

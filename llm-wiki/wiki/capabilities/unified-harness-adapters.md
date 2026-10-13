@@ -19,7 +19,7 @@ TalkToHarnesses drives Grok, Cursor, Codex, Claude Code, OpenCode, Prime Agent, 
 
 ## Product value
 
-[Target users](../concepts/target-users.md) select a harness kind, working directory, and optional model, mode, and effort. The package accepts identities at or above the packaged floor for the current platform. Models, modes, and efforts come from the live CLI.
+[Target users](../concepts/target-users.md) select a harness kind, working directory, and optional model, mode, and effort. The package accepts identities at or above the packaged floor for the current platform. Models and efforts come from the live CLI; each kind advertises the modes it applies and rejects the rest (see [Probe and configure harnesses](../requirements/probe-and-configure-harnesses.md)).
 
 Each kind runs in a separate split service. Process-bound splits locate their external CLI on the split's PATH or from its `TALKTOHARNESSES_*_EXECUTABLE` override; Codex and Claude splits pin their SDK dependencies. The proxy never installs, upgrades, or constructs provider command lines.
 
@@ -36,7 +36,7 @@ data, so Cursor turns do not emit `usage_updated`.
 Muse Code (`kind: "muse"`) discovers models with MSP `model/list`, persists
 native sessions, and maps streamed items, usage, approvals, questions, steering,
 and interruption into the existing adapter contract. Mode and effort discovery
-are unavailable in MSP; those configuration fields are rejected. Nested activity
+are unavailable in MSP; an effort, or a mode other than `default`, is rejected. Nested activity
 is not advertised. Evidence: `tth-muse/src/tth_muse/harness/adapter.py`,
 `tth-muse/tests/test_muse.py`, and `tests/live/test_muse_sandbox_live.py`.
 

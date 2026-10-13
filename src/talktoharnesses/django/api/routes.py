@@ -234,6 +234,7 @@ async def import_transcript(
         _owner(request),
         body.harness_id,
         body.document,
+        idempotency_key=request.headers.get("Idempotency-Key"),
     )
     return 201, snap
 

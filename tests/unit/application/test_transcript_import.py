@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -12,6 +14,10 @@ from tests.runtime.conftest import FakeAdapter, SeedReply
 from tests.runtime.memory_persistence import MemoryPersistence
 
 from talktoharnesses.application.handoff import (
+    HANDOFF_BEGIN,
+    HANDOFF_END,
+    HANDOFF_FOOTER,
+    HANDOFF_HEADER,
     HandoffDocument,
     HandoffMessage,
     HandoffTool,
@@ -35,7 +41,7 @@ from talktoharnesses.domain import (
     load_transcript_document,
 )
 from talktoharnesses.domain.events import ConversationEvent
-from talktoharnesses.domain.models import Message, Turn
+from talktoharnesses.domain.models import ConversationSnapshot, Message, Turn
 from talktoharnesses.domain.transcripts import (
     TranscriptDocument,
     TranscriptMessage,
@@ -256,9 +262,14 @@ async def test_import_seeds_candidate_then_commits(tmp_path: Path) -> None:
     assert snapshot.detail.conversation.id not in {UUID(int=0)}
     imported_id = snapshot.detail.conversation.id
     handoff = await persistence.read_retained_handoff(imported_id, owner_id="owner")
-    assert [render_handoff(handoff)] == [
-        "[user]: build the thing\n[assistant]: done\n"
-        '[tool:shell] outcome=success arguments={"cmd": "make"} output=ok'
+    assert render_handoff(handoff).splitlines() == [
+        HANDOFF_HEADER,
+        HANDOFF_BEGIN,
+        "[user]: build the thing",
+        "[assistant]: done",
+        '[tool:shell] outcome=success arguments={"cmd": "make"} output=ok',
+        HANDOFF_END,
+        HANDOFF_FOOTER,
     ]
     assert any(event.type == "transcript_imported" for event in publisher.events)
     (adapter,) = adapters[created:]
@@ -321,4 +332,127 @@ async def test_import_export_equivalence(tmp_path: Path) -> None:
     snapshot = await service.import_transcript("owner", harness.id, original)
     exported = await service.export_transcript("owner", snapshot.detail.conversation.id)
     assert dump_transcript_document(exported) == dump_transcript_document(original)
+    await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_keyed_import_retry_returns_the_first_conversation(tmp_path: Path) -> None:
+    service, persistence, _publisher, adapters = _service(tmp_path)
+    harness = await service.create_harness(
+        "owner", name="a", configuration=_config(HarnessKind.GROK, tmp_path)
+    )
+    created = len(adapters)
+
+    first = await service.import_transcript(
+        "owner", harness.id, _sample_document(), idempotency_key="import-1"
+    )
+    retry = await service.import_transcript(
+        "owner", harness.id, _sample_document(), idempotency_key="import-1"
+    )
+
+    assert retry.detail.conversation.id == first.detail.conversation.id
+    assert list(persistence.states) == [first.detail.conversation.id]
+    # Only the first attempt started and seeded a session.
+    assert len(adapters[created:]) == 1
+    other = await service.import_transcript(
+        "owner", harness.id, _sample_document(), idempotency_key="import-2"
+    )
+    assert other.detail.conversation.id != first.detail.conversation.id
+    await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_keyed_imports_seed_once(tmp_path: Path) -> None:
+    service, persistence, _publisher, adapters = _service(tmp_path)
+    harness = await service.create_harness(
+        "owner", name="a", configuration=_config(HarnessKind.GROK, tmp_path)
+    )
+    created = len(adapters)
+
+    snapshots = await asyncio.gather(
+        *(
+            service.import_transcript(
+                "owner", harness.id, _sample_document(), idempotency_key="import-1"
+            )
+            for _ in range(3)
+        )
+    )
+
+    assert len({snapshot.detail.conversation.id for snapshot in snapshots}) == 1
+    assert len(persistence.states) == 1
+    assert len(adapters[created:]) == 1
+    assert service._import_locks == {}
+    await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_keyed_import_rejects_a_key_reused_for_another_harness(tmp_path: Path) -> None:
+    service, _persistence, _publisher, _adapters = _service(tmp_path)
+    config = _config(HarnessKind.GROK, tmp_path)
+    harness = await service.create_harness("owner", name="a", configuration=config)
+    other = await service.create_harness("owner", name="b", configuration=config)
+    await service.import_transcript(
+        "owner", harness.id, _sample_document(), idempotency_key="import-1"
+    )
+
+    with pytest.raises(DomainError) as exc:
+        await service.import_transcript(
+            "owner", other.id, _sample_document(), idempotency_key="import-1"
+        )
+    assert exc.value.code is ErrorCode.IDEMPOTENCY_CONFLICT
+
+    with pytest.raises(DomainError) as blank:
+        await service.import_transcript(
+            "owner", harness.id, _sample_document(), idempotency_key=" "
+        )
+    assert blank.value.code is ErrorCode.INVALID_STATE
+    await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_keyed_import_keys_are_scoped_per_owner(tmp_path: Path) -> None:
+    service, persistence, _publisher, _adapters = _service(tmp_path)
+    config = _config(HarnessKind.GROK, tmp_path)
+    mine = await service.create_harness("owner", name="a", configuration=config)
+    theirs = await service.create_harness("other", name="a", configuration=config)
+
+    a = await service.import_transcript("owner", mine.id, _sample_document(), idempotency_key="k")
+    b = await service.import_transcript("other", theirs.id, _sample_document(), idempotency_key="k")
+
+    assert a.detail.conversation.id != b.detail.conversation.id
+    assert len(persistence.states) == 2
+    await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_keyed_import_losing_a_cross_worker_race_returns_the_winner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, persistence, _publisher, adapters = _service(tmp_path)
+    harness = await service.create_harness(
+        "owner", name="a", configuration=_config(HarnessKind.GROK, tmp_path)
+    )
+    first = await service.import_transcript(
+        "owner", harness.id, _sample_document(), idempotency_key="import-1"
+    )
+    lookup = service._imported_conversation
+    lookups = 0
+
+    async def not_yet_committed(*args: Any) -> ConversationSnapshot | None:
+        # Another worker commits only after this one checked for a replay.
+        nonlocal lookups
+        lookups += 1
+        return None if lookups == 1 else await lookup(*args)
+
+    monkeypatch.setattr(service, "_imported_conversation", not_yet_committed)
+    created = len(adapters)
+
+    retry = await service.import_transcript(
+        "owner", harness.id, _sample_document(), idempotency_key="import-1"
+    )
+
+    assert retry.detail.conversation.id == first.detail.conversation.id
+    assert len(persistence.states) == 1
+    (loser,) = adapters[created:]
+    assert loser.closed is True
     await service.stop()

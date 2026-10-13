@@ -75,11 +75,61 @@ async def test_probe_matches_pinned_release(monkeypatch: pytest.MonkeyPatch) -> 
     assert caps.supports_resume is True
     assert [(model.id, model.label) for model in caps.models] == [("gpt-5.6-sol", "GPT-5.6-Sol")]
     assert [effort.id for effort in caps.efforts] == ["low", "medium", "high"]
+    assert [(mode.id, mode.label) for mode in caps.modes] == [
+        ("read_only", "Read only"),
+        ("workspace_write", "Workspace write"),
+        ("full_access", "Full access"),
+    ]
     assert [effort.id for effort in caps.models[0].efforts or ()] == [
         "low",
         "medium",
         "high",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    (
+        (None, ["read_only", "workspace_write", "full_access"]),
+        ("", ["read_only", "workspace_write", "full_access"]),
+        ("default", ["read_only", "workspace_write", "full_access"]),
+        ("read_only", ["read_only", "workspace_write", "full_access"]),
+        ("read-only", ["read-only", "workspace_write", "full_access"]),
+        ("workspace-write", ["read_only", "workspace-write", "full_access"]),
+        ("full-access", ["read_only", "workspace_write", "full-access"]),
+    ),
+)
+async def test_probe_advertises_the_configured_mode_alias(
+    monkeypatch: pytest.MonkeyPatch, mode: str | None, expected: list[str]
+) -> None:
+    """The proxy validates a switch target's mode against the advertised ids."""
+    monkeypatch.setattr(
+        probe_mod,
+        "_import_openai_codex",
+        lambda: _sdk_with_response([_model("gpt-5.6-sol", is_default=True)]),
+    )
+    monkeypatch.setattr(probe_mod, "_runtime_version", lambda: "0.159.2")
+    caps, _release = await probe_mod.probe_codex(
+        HarnessConfiguration(kind=HarnessKind.CODEX, working_directory="/tmp", mode=mode)
+    )
+    assert [info.id for info in caps.modes] == expected
+    assert [info.label for info in caps.modes] == ["Read only", "Workspace write", "Full access"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "canonical"),
+    (
+        (None, "workspace_write"),
+        ("", "workspace_write"),
+        ("default", "workspace_write"),
+        ("read-only", "read_only"),
+        ("full_access", "full_access"),
+        ("plan", None),
+    ),
+)
+def test_canonical_codex_mode(mode: str | None, canonical: str | None) -> None:
+    assert probe_mod.canonical_codex_mode(mode) == canonical
 
 
 @pytest.mark.asyncio

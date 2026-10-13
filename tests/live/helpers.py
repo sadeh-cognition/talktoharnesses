@@ -9,33 +9,40 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Seque
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
-from tests.live.fake_mcp import SERVER_NAME, TOOL_NAME, FakeMcpServer
+from tests.live.fake_mcp import FakeMcpServer
+from tests.live.report import GateReport, MissingUsage
 from tth_types.sandbox import SandboxPolicy, SaveSandboxPolicy
 
 from talktoharnesses.client import APIError, AsyncTalkToHarnessesClient, ConversationStreamItem
-from talktoharnesses.domain.enums import ApprovalDecision, HarnessKind, ToolOutcome
+from talktoharnesses.domain.enums import (
+    ApprovalDecision,
+    ApprovalRuleDecision,
+    HarnessKind,
+)
 from talktoharnesses.domain.events import (
-    AssistantMessageCompletedPayload,
     ConversationEvent,
     InteractionRequestedPayload,
-    SessionResumedPayload,
-    SessionStartedPayload,
-    ToolCompletedPayload,
     ToolRequestedPayload,
     UsageUpdatedPayload,
     event_turn_id,
 )
 from talktoharnesses.domain.models import (
-    HarnessCapabilities,
+    ApprovalAction,
+    ApprovalMatcher,
+    ApprovalRequestPayload,
+    ApprovalRuleInput,
+    BlanketNetworkMatcher,
+    CommandApprovalAction,
+    ConversationRuleScope,
+    ExactArgvMatcher,
+    ExactPathMatcher,
+    FileApprovalAction,
     HarnessConfiguration,
     HarnessProbeProjection,
-    HarnessProjection,
 )
-from talktoharnesses.providers.effort import effective_efforts
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.sandbox_rtk import RTK_INIT_SPECS
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
@@ -120,9 +127,13 @@ class LiveStream:
         self,
         items: AsyncIterator[ConversationStreamItem],
         on_event: Callable[[ConversationEvent], Awaitable[None]],
+        report: GateReport | None = None,
     ) -> None:
         self._items = items
         self._on_event = on_event
+        # With a report, a turn without usage is recorded there and the gate
+        # fails at its end; without one it fails at once.
+        self.report = report
 
     async def wait_until(
         self,
@@ -164,6 +175,7 @@ class LiveStream:
             expected_terminal=expected_terminal,
             min_interactions=min_interactions,
             require_usage=require_usage,
+            report=self.report,
         )
 
     async def collect_busy_turn(
@@ -424,6 +436,7 @@ def _assert_turn(
     expected_terminal: str,
     min_interactions: int,
     require_usage: bool = False,
+    report: GateReport | None = None,
 ) -> list[ConversationEvent]:
     matching = [event for event in window if event_turn_id(event) == turn_id]
     terminals = [event for event in matching if event.type in TERMINAL_TYPES]
@@ -439,7 +452,12 @@ def _assert_turn(
             f"assistant text: {assistant_text(matching)!r}"
         )
     if require_usage:
-        _assert_token_usage(matching, terminals[0])
+        try:
+            _assert_token_usage(matching, terminals[0])
+        except MissingUsage as exc:
+            if report is None:
+                raise
+            report.usage_failures.append(f"turn {turn_id}: {str(exc)[:300]}")
     return matching
 
 
@@ -461,12 +479,14 @@ def _assert_token_usage(
     for index, event in enumerate(matching):
         if isinstance(event.payload, UsageUpdatedPayload):
             usage_events.append((index, event.payload))
-    assert usage_events, (
-        "live turn did not produce usage_updated before terminal; "
-        f"events: {[event.type for event in matching]}"
-    )
+    if not usage_events:
+        raise MissingUsage(
+            "live turn did not produce usage_updated before terminal; "
+            f"events: {[event.type for event in matching]}"
+        )
     usage_index, usage = usage_events[-1]
-    assert usage_index < matching.index(terminal), "live turn produced usage_updated after terminal"
+    if usage_index > matching.index(terminal):
+        raise MissingUsage("live turn produced usage_updated after terminal")
     values: tuple[int | None, ...] = (
         usage.input_tokens,
         usage.output_tokens,
@@ -474,9 +494,12 @@ def _assert_token_usage(
         usage.cached_input_tokens,
     )
     reported = [value for value in values if value is not None]
-    assert reported, "live usage_updated did not report any token values"
-    assert all(value >= 0 for value in reported), "live usage_updated reported negative tokens"
-    assert any(value > 0 for value in reported), "live usage_updated reported only zero tokens"
+    if not reported:
+        raise MissingUsage("live usage_updated did not report any token values")
+    if not all(value >= 0 for value in reported):
+        raise MissingUsage("live usage_updated reported negative tokens")
+    if not any(value > 0 for value in reported):
+        raise MissingUsage("live usage_updated reported only zero tokens")
 
 
 async def resolve_interaction(
@@ -485,6 +508,7 @@ async def resolve_interaction(
     event: ConversationEvent,
     *,
     decision: ApprovalDecision = ApprovalDecision.ALLOW_ONCE,
+    create_rule: ApprovalRuleInput | None = None,
 ) -> None:
     """Answer a question with each first option, or an approval with ``decision``."""
     payload = event.payload
@@ -510,504 +534,82 @@ async def resolve_interaction(
         conversation_id,
         payload.interaction_id,
         decision=decision,
+        create_rule=create_rule,
     )
 
 
 @dataclass
 class InteractionResolver:
-    """Resolve a conversation's interactions as they stream; the decision can change."""
+    """Resolve a conversation's interactions as they stream; the policy can change."""
 
     client: AsyncTalkToHarnessesClient
     conversation_id: UUID
     decision: ApprovalDecision = ApprovalDecision.ALLOW_ONCE
+    # With ``rule`` set, each approval is answered together with a
+    # conversation-scoped rule matching the request's normalized action.
+    rule: ApprovalRuleDecision | None = None
+    # ``prefer`` answers an approval whenever the request offers it; otherwise
+    # ``decision`` does.
+    prefer: ApprovalDecision | None = None
+    # With ``hold`` set, approvals are recorded but left for a rule to resolve:
+    # a manual answer could win the race against the automatic one.
+    hold: bool = False
     # (interaction kind, approval decision or None for a question), in order.
     resolved: list[tuple[str, ApprovalDecision | None]] = field(
         default_factory=list[tuple[str, ApprovalDecision | None]]
     )
+    # Every approval request seen, answered or held.
+    approvals: list[ApprovalRequestPayload] = field(default_factory=list[ApprovalRequestPayload])
 
     async def __call__(self, event: ConversationEvent) -> None:
         payload = event.payload
         if not isinstance(payload, InteractionRequestedPayload):
             return
-        kind = payload.request.kind
-        decision = None if kind == "structured_question" else self.decision
+        request = payload.request
+        if not isinstance(request, ApprovalRequestPayload):
+            await resolve_interaction(self.client, self.conversation_id, event)
+            self.resolved.append((request.kind, None))
+            return
+        self.approvals.append(request)
+        if self.hold:
+            return
+        create_rule = None
+        if self.rule is not None:
+            assert request.action is not None, (
+                f"the approval for {request.tool_name!r} carried no normalized action, "
+                "so no rule can match it"
+            )
+            rule = ApprovalRuleInput(
+                decision=self.rule,
+                scope=ConversationRuleScope(conversation_id=self.conversation_id),
+                matcher=rule_matcher(request.action),
+            )
+            # Resolve creates only an allow rule with its allow_once answer
+            # (create-and-allow); a deny rule goes through the rules endpoint.
+            if self.rule is ApprovalRuleDecision.ALLOW:
+                create_rule = rule
+            else:
+                await self.client.create_approval_rule(rule)
+        decision = self.decision
+        if self.prefer is not None and self.prefer in request.available_decisions:
+            decision = self.prefer
         await resolve_interaction(
             self.client,
             self.conversation_id,
             event,
-            decision=decision or ApprovalDecision.ALLOW_ONCE,
+            decision=decision,
+            create_rule=create_rule,
         )
-        self.resolved.append((kind, decision))
+        self.resolved.append((request.kind, decision))
 
 
-def _session_native_id(
-    events: Sequence[ConversationEvent],
-    payload_type: type[SessionStartedPayload] | type[SessionResumedPayload],
-) -> str:
-    for event in events:
-        if isinstance(event.payload, payload_type) and event.payload.native_session_id:
-            return event.payload.native_session_id
-    raise AssertionError(f"missing {payload_type.__name__} native_session_id")
-
-
-async def exercise_advertised_features(
-    stream: LiveStream,
-    client: AsyncTalkToHarnessesClient,
-    conversation_id: UUID,
-    caps: HarnessCapabilities,
-    *,
-    use_shell: bool = True,
-    mention_permission: bool = True,
-) -> None:
-    """Prove each advertised capability that has a published live gate."""
-    if caps.supports_multi_interaction:
-        submitted = await client.submit_turn(
-            conversation_id,
-            prompt=unique_multi_prompt(
-                "multi-turn",
-                mention_permission=mention_permission,
-            ),
-            idempotency_key=_idempotency_key("multi"),
-        )
-        await stream.collect_turn(submitted.turn.id, min_interactions=2)
-
-    if caps.supports_nested_activity:
-        submitted = await client.submit_turn(
-            conversation_id,
-            prompt=unique_nested_prompt("nested-turn"),
-            idempotency_key=_idempotency_key("nested"),
-        )
-        nested_events = await stream.collect_turn(submitted.turn.id)
-        assert any(event.type == "activity_started" for event in nested_events), (
-            "nested-activity gate did not observe activity_started"
-        )
-
-    if caps.supports_steer:
-        submitted = await client.submit_turn(
-            conversation_id,
-            prompt=unique_busy_prompt("steer-turn", use_shell=use_shell),
-            idempotency_key=_idempotency_key("steer-submit"),
-        )
-
-        async def _steer() -> None:
-            await client.steer(
-                conversation_id,
-                prompt="Stop waiting and reply with the single word done.",
-                idempotency_key=_idempotency_key("steer"),
-            )
-
-        await stream.collect_busy_turn(
-            submitted.turn.id,
-            on_progress=_steer,
-            expected_terminal="turn_completed",
-        )
-
-    if caps.supports_interrupt:
-        submitted = await client.submit_turn(
-            conversation_id,
-            prompt=unique_busy_prompt("interrupt-turn", use_shell=use_shell),
-            idempotency_key=_idempotency_key("interrupt-submit"),
-        )
-
-        async def _interrupt() -> None:
-            await client.interrupt(conversation_id)
-
-        await stream.collect_busy_turn(
-            submitted.turn.id,
-            on_progress=_interrupt,
-            expected_terminal="turn_interrupted",
-            timeout=60.0,
-        )
-
-
-MCP_PROMPT = (
-    "Call the `{tool}` tool of the `{server}` MCP server exactly once with token "
-    "`{token}`. Do not use any other tool and do not reply before calling it."
-)
-
-QUESTION_PROMPT = (
-    "Call your `{tool}` tool exactly once to ask me one question, 'Pick a color', "
-    "with exactly two options: Red and Blue. Do not reply in text before calling it. "
-    "After I answer, reply with only the label I picked."
-)
-
-
-async def exercise_mcp_server(
-    stream: LiveStream,
-    client: AsyncTalkToHarnessesClient,
-    conversation_id: UUID,
-    server: FakeMcpServer,
-) -> None:
-    """Prove the harness calls an attached MCP server through the sandbox relay."""
-    token = uuid4().hex[:12]
-    submitted = await client.submit_turn(
-        conversation_id,
-        prompt=MCP_PROMPT.format(tool=TOOL_NAME, server=SERVER_NAME, token=token),
-        idempotency_key=_idempotency_key("mcp"),
-    )
-    events = await stream.collect_turn(submitted.turn.id)
-    tool_names = [
-        event.payload.tool_name
-        for event in events
-        if isinstance(event.payload, ToolRequestedPayload)
-    ]
-    # The fake refuses requests without the configured header, so a recorded
-    # call also proves the relay restored it.
-    assert token in server.app.tokens(), (
-        f"the MCP tool was not called with the token; recorded {server.app.tokens()}, "
-        f"refused {server.app.rejected}, tools {tool_names}, "
-        f"assistant text {assistant_text(events)!r}"
-    )
-    assert any(TOOL_NAME in name for name in tool_names), (
-        f"no tool event names the MCP tool: {tool_names}"
-    )
-
-
-async def exercise_structured_question(
-    stream: LiveStream,
-    client: AsyncTalkToHarnessesClient,
-    conversation_id: UUID,
-    question_tool: str,
-) -> None:
-    """Prove the harness's native question tool surfaces as a structured question."""
-    submitted = await client.submit_turn(
-        conversation_id,
-        prompt=QUESTION_PROMPT.format(tool=question_tool),
-        idempotency_key=_idempotency_key("question"),
-    )
-    events = await stream.collect_turn(submitted.turn.id)
-    questions = [
-        event.payload.request
-        for event in events
-        if isinstance(event.payload, InteractionRequestedPayload)
-        and event.payload.request.kind == "structured_question"
-    ]
-    assert questions, (
-        f"{question_tool} raised no structured question; events {[e.type for e in events]}; "
-        f"assistant text {assistant_text(events)!r}"
-    )
-    first = questions[0].questions[0]
-    assert first.options, f"the question carried no options: {first}"
-    # The resolver answers each question with its first option.
-    picked = first.options[0].label
-    assert picked.lower() in assistant_text(events).lower(), (
-        f"the answer {picked!r} did not reach the model; assistant text {assistant_text(events)!r}"
-    )
-
-
-async def exercise_denied_approval(
-    stream: LiveStream,
-    client: AsyncTalkToHarnessesClient,
-    conversation_id: UUID,
-    resolver: InteractionResolver,
-    workspace: Path,
-    *,
-    mention_permission: bool,
-) -> None:
-    """Prove a denied approval stops the command and the turn still settles.
-
-    Claude Code and Codex carry on after a denial and complete the turn; Grok
-    ends it with ACP stop reason ``cancelled``, which surfaces as
-    ``turn_interrupted``. Either is a clean outcome; a failed or unknown one is
-    not.
-    """
-    token = uuid4().hex[:12]
-    marker = workspace / f"live-{token}.txt"
-    # As in the create turn: some harnesses (Codex) only ask when the model
-    # requests the permission.
-    ask = " and request permission through the provider before running it" * mention_permission
-    submitted = await client.submit_turn(
-        conversation_id,
-        prompt=(
-            f"deny-turn token={token}. Use the native shell tool to run "
-            f"`python3 -c \"open('live-{token}.txt','w').write('live-ok')\"`{ask}. "
-            "If the command is denied, do not retry it or try another way; reply with "
-            "the single word denied."
-        ),
-        idempotency_key=_idempotency_key("deny"),
-    )
-    before = len(resolver.resolved)
-    resolver.decision = ApprovalDecision.DENY
-    try:
-        window = await stream.wait_until(
-            lambda event: (
-                event.type in TERMINAL_TYPES and event_turn_id(event) == submitted.turn.id
-            ),
-        )
-    finally:
-        resolver.decision = ApprovalDecision.ALLOW_ONCE
-    events = [event for event in window if event_turn_id(event) == submitted.turn.id]
-    terminal = events[-1]
-    assert terminal.type in {"turn_completed", "turn_interrupted"}, (
-        f"the denied turn ended with {terminal.type}: {terminal.model_dump_json()[:1500]}"
-    )
-    denied = [item for item in resolver.resolved[before:] if item[1] is ApprovalDecision.DENY]
-    assert denied, f"no approval was asked for, so none was denied: {[e.type for e in events]}"
-    assert not marker.exists(), "the denied command ran anyway"
-    # The command names the file; other tools may still be handed the token.
-    command_tools = {
-        event.payload.tool_id
-        for event in events
-        if isinstance(event.payload, ToolRequestedPayload)
-        and marker.name in str(event.payload.arguments)
-    }
-    succeeded = [
-        event.payload.tool_name
-        for event in events
-        if isinstance(event.payload, ToolCompletedPayload)
-        and event.payload.tool_id in command_tools
-        and event.payload.outcome is ToolOutcome.SUCCESS
-    ]
-    assert not succeeded, f"a denied tool reported success: {succeeded}"
-
-
-def _reported_models(events: Sequence[ConversationEvent]) -> list[str]:
-    return [
-        event.payload.model
-        for event in events
-        if isinstance(event.payload, AssistantMessageCompletedPayload) and event.payload.model
-    ]
-
-
-def _distinct_model(caps: HarnessCapabilities, avoid: Sequence[str]) -> str | None:
-    """An advertised model id unlike every id or reported name in ``avoid``.
-
-    With nothing to avoid the current model is unknown; providers list their
-    default first, so the first model is skipped.
-    """
-    lowered = [name.lower() for name in avoid if name]
-    for model in caps.models if lowered else caps.models[1:]:
-        # Selector suffixes such as ``opus[1m]`` name the same model.
-        candidate = model.id.lower().partition("[")[0]
-        if candidate in {"", "default"}:
-            continue
-        if any(candidate in name or name in candidate for name in lowered):
-            continue
-        return model.id
-    return None
-
-
-async def exercise_model_override(
-    stream: LiveStream,
-    client: AsyncTalkToHarnessesClient,
-    conversation_id: UUID,
-    caps: HarnessCapabilities,
-    configuration: HarnessConfiguration,
-    override_model: str | None,
-) -> None:
-    """Prove a per-turn model applies to its turn and the next turn restores the baseline.
-
-    Where the provider reports which model wrote a message, the reports must
-    show the switch and the restore; otherwise both turns must complete.
-    """
-
-    async def turn(prefix: str, model: str | None) -> list[str]:
-        submitted = await client.submit_turn(
-            conversation_id,
-            prompt=unique_text_prompt(prefix),
-            idempotency_key=_idempotency_key(prefix),
-            model=model,
-        )
-        return _reported_models(await stream.collect_turn(submitted.turn.id))
-
-    baseline = await turn("model-baseline", None)
-    override = override_model or _distinct_model(caps, [*baseline, configuration.model or ""])
-    if override is None:
-        assert len(caps.models) < 2, f"no model distinct from {baseline} in {caps.models}"
-        return
-    overridden = await turn("model-override", override)
-    restored = await turn("model-restore", None)
-    print(f"model_override={override} reported={baseline}/{overridden}/{restored}")
-    if baseline and overridden and restored:
-        assert overridden != baseline, f"turn model {override} was ignored: {overridden}"
-        assert restored == baseline, f"the baseline model was not restored: {restored}"
-
-
-async def exercise_effort(
-    live: LiveHttp,
-    caps: HarnessCapabilities,
-    configuration: HarnessConfiguration,
-) -> None:
-    """Prove a harness configured with a non-default effort starts and completes a turn."""
-    advertised = [item.id for item in effective_efforts(caps, configuration.model)]
-    if not advertised:
-        return
-    others = [effort for effort in advertised if effort != configuration.effort]
-    effort = "low" if "low" in others else others[0]
-    client = live.client
-    # The same sandbox policy keeps the turn in the gate's sandbox.
-    harness = await client.create_harness(
-        name=f"live-{configuration.kind.value}-effort",
-        configuration=configuration.model_copy(update={"effort": effort}),
-    )
-    await client.probe_harness(harness.id, timeout=120.0)
-    snapshot = await client.create_conversation(harness.id, title="live-effort")
-    conversation_id = snapshot.detail.conversation.id
-    items = client.stream_conversation_events(conversation_id)
-    stream = LiveStream(items, InteractionResolver(client, conversation_id))
-    try:
-        submitted = await client.submit_turn(
-            conversation_id,
-            prompt=unique_text_prompt("effort-turn"),
-            idempotency_key=_idempotency_key("effort"),
-        )
-        window = await stream.wait_until(
-            lambda event: (
-                event.type in TERMINAL_TYPES and event_turn_id(event) == submitted.turn.id
-            ),
-        )
-        _assert_turn(
-            window,
-            submitted.turn.id,
-            expected_terminal="turn_completed",
-            min_interactions=0,
-            require_usage=True,
-        )
-        started = [e.payload for e in window if isinstance(e.payload, SessionStartedPayload)]
-        assert [payload.effort for payload in started] == [effort], started
-    finally:
-        closer = getattr(items, "aclose", None)
-        if closer is not None:
-            await closer()
-    print(f"effort={effort}")
-
-
-async def run_live_gate(
-    live: LiveHttp,
-    *,
-    configuration: HarnessConfiguration,
-    question_tool: str | None,
-    rtk: Literal["hook", "rules"] | None,
-    mcp: bool = True,
-    override_model: str | None = None,
-    min_create_interactions: int = 1,
-    min_resume_interactions: int = 1,
-    use_shell: bool = True,
-    mention_permission: bool = True,
-    prompt_fn: Callable[[str], str] = unique_prompt,
-) -> HarnessProjection:
-    """Create, probe, turn, close runtime, resume, and exercise every advertised feature.
-
-    ``question_tool`` names the kind's native question tool and ``rtk`` how
-    the kind applies RTK; each gate states both, and None only where the kind
-    has no such thing. ``mcp`` attaches the fake MCP server, and must match
-    what the kind advertises.
-    """
-    client = live.client
-    if mcp:
-        configuration = configuration.model_copy(
-            update={"mcp_servers": (live.mcp.harness_server(),)}
-        )
-    configuration = await scoped_configuration(client, configuration)
-    harness = await client.create_harness(
-        name=f"live-{configuration.kind.value}",
-        configuration=configuration,
-    )
-    probe = await client.probe_harness(harness.id, timeout=120.0)
-    caps = probe.capabilities
-    assert caps.supports_resume is True
-    assert caps.supports_mcp_servers is mcp, (
-        f"{configuration.kind.value} advertises supports_mcp_servers="
-        f"{caps.supports_mcp_servers} but the gate set mcp={mcp}"
-    )
-    print(f"probed_version={caps.version}")
-    if probe.version_advisory is not None:
-        print(f"version_advisory={probe.version_advisory.status}")
-
-    snapshot = await client.create_conversation(harness.id, title="live-gate")
-    conversation_id = snapshot.detail.conversation.id
-    items = client.stream_conversation_events(conversation_id)
-    resolver = InteractionResolver(client, conversation_id)
-    stream = LiveStream(items, resolver)
-    try:
-        created = await client.submit_turn(
-            conversation_id,
-            prompt=prompt_fn("create-turn"),
-            idempotency_key=_idempotency_key("create"),
-        )
-        first_window = await stream.wait_until(
-            lambda event: event.type in TERMINAL_TYPES and event_turn_id(event) == created.turn.id,
-        )
-        _assert_turn(
-            first_window,
-            created.turn.id,
-            expected_terminal="turn_completed",
-            min_interactions=min_create_interactions,
-            require_usage=True,
-        )
-        first_native = _session_native_id(first_window, SessionStartedPayload)
-        if rtk == "hook":
-            await assert_rtk_rewrite(stream, client, conversation_id)
-        elif rtk == "rules":
-            await assert_rtk_rules(
-                stream, client, conversation_id, configuration.kind, live.workspace
-            )
-
-        await live.close_runtime(conversation_id)
-        resumed_turn = await client.submit_turn(
-            conversation_id,
-            prompt=prompt_fn("resume-turn"),
-            idempotency_key=_idempotency_key("resume"),
-        )
-        resume_window = await stream.wait_until(
-            lambda event: (
-                event.type in TERMINAL_TYPES and event_turn_id(event) == resumed_turn.turn.id
-            ),
-        )
-        assert any(event.type == "session_closed" for event in resume_window), (
-            "runtime close did not produce session_closed before resume"
-        )
-        _assert_turn(
-            resume_window,
-            resumed_turn.turn.id,
-            expected_terminal="turn_completed",
-            min_interactions=min_resume_interactions,
-            require_usage=True,
-        )
-        resumed_native = _session_native_id(resume_window, SessionResumedPayload)
-        assert resumed_native == first_native
-        assert not any(event.type == "session_started" for event in resume_window), (
-            "resume spawned a new session instead of session_resumed"
-        )
-        replayed = [
-            event
-            for event in resume_window
-            if event.type in TERMINAL_TYPES and event_turn_id(event) == created.turn.id
-        ]
-        assert not replayed, "first turn terminal was replayed after resume"
-
-        if mcp:
-            await exercise_mcp_server(stream, client, conversation_id, live.mcp)
-        if question_tool is not None:
-            await exercise_structured_question(stream, client, conversation_id, question_tool)
-        if use_shell and not configuration.yolo:
-            await exercise_denied_approval(
-                stream,
-                client,
-                conversation_id,
-                resolver,
-                live.workspace,
-                mention_permission=mention_permission,
-            )
-        await exercise_model_override(
-            stream, client, conversation_id, caps, configuration, override_model
-        )
-        await exercise_advertised_features(
-            stream,
-            client,
-            conversation_id,
-            caps,
-            use_shell=use_shell,
-            mention_permission=mention_permission,
-        )
-    finally:
-        closer = getattr(items, "aclose", None)
-        if closer is not None:
-            await closer()
-
-    await exercise_effort(live, caps, configuration)
-    print(f"live_gate_passed probed_version={caps.version}")
-    return harness
+def rule_matcher(action: ApprovalAction) -> ApprovalMatcher:
+    """The exact matcher for a normalized approval action."""
+    if isinstance(action, CommandApprovalAction):
+        return ExactArgvMatcher(argv=action.argv)
+    if isinstance(action, FileApprovalAction):
+        return ExactPathMatcher(path=action.path, operation=action.operation)
+    return BlanketNetworkMatcher()
 
 
 async def probe_until_ready(

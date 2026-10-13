@@ -50,7 +50,8 @@ table.
 
 These gates need Docker but no provider login. The split ones boot a kind's
 split with its echo adapter (`TTH_SPLIT_ADAPTER_FACTORY`, forwarded into the
-container); a prompt carrying `[echo-delay=N]` keeps an echo turn in flight for
+container; `TTH_SPLIT_ADAPTER_FACTORY_<KIND>` overrides it for one kind, so two
+kinds' echo splits can run side by side); a prompt carrying `[echo-delay=N]` keeps an echo turn in flight for
 N seconds.
 
 | Gate | Flag | Prerequisites | Proves |
@@ -59,6 +60,7 @@ N seconds.
 | `tests/live/test_custom_sandbox_image_live.py` | `TALKTOHARNESSES_SANDBOX_DOCKER=1` | `tth-codex` image | a policy-derived image follows its base and superseded images are removed |
 | `tests/live/test_sandbox_workspace_live.py` | `TALKTOHARNESSES_SANDBOX_WORKSPACE=1` (`TALKTOHARNESSES_SANDBOX_WORKSPACE_KIND`, default `claude`) | the kind's image, network | repo-declared workspace setup provisions, skips, fails with its exit status, and is a no-op without a setup file |
 | `tests/live/test_split_claude_sandbox_echo.py`, `tests/live/test_split_opencode_sandbox_echo.py` | `TALKTOHARNESSES_SPLIT_INTEGRATION=1` | none (images build on demand) | the proxy journey through a sandboxed split, on-demand provisioning including the local image build, and process adoption |
+| `tests/live/test_split_switch_sandbox_echo.py` | `TALKTOHARNESSES_SPLIT_INTEGRATION=1` | none (images build on demand) | a conversation switched from the Claude Code split to OpenCode's keeps its id and sequence across sandbox scopes and images |
 | `tests/live/external/test_proxy_restart_reattach.py` | `TALKTOHARNESSES_PROXY_RESTART=1` | none (rebuilds `tth-claude`) | a proxy SIGKILLed mid-turn reattaches to the split session on restart and finishes the turn from the committed cursor; a turn whose split lost its session settles as `turn_lost_on_restart` and the next turn resumes natively |
 | `tests/live/external/test_proxy_container_smoke.py` | `TALKTOHARNESSES_PROXY_CONTAINER=1` | a local Docker socket; `TALKTOHARNESSES_PROXY_IMAGE` or a build of the proxy image | the proxy image's token setup, host-path translation for the sandboxes it creates, reaching gateways over `TTH_GATEWAY_NETWORK`, and recovering an in-flight turn after a crash restarts it under the same worker id |
 | `tests/live/test_policy_provider_sessions.py` | `TALKTOHARNESSES_POLICY_PROVIDERS=1` | every kind's host login | a start and a resume per kind with credentials proxied through the gateway, API keys removed |
@@ -89,68 +91,84 @@ belongs in the split image's environment, not the proxy test process.
 Each gate drives `AsyncTalkToHarnessesClient` against the production worker
 composition (Django persistence, remote adapter registry, runtime manager) over
 ASGI. Provider adapters and harness processes live in the configured split.
-Every gate calls `run_live_gate` in `tests/live/helpers.py`, and states what its
+Every gate calls `run_live_gate` in `tests/live/gate.py`, and states what its
 kind supports:
 
 | Argument | Meaning |
 | --- | --- |
 | `question_tool` | the kind's native question tool (`AskUserQuestion`, `request_user_input`, `question`, ...), or None |
 | `rtk` | `"hook"` where an RTK hook or plugin rewrites commands, `"rules"` where only RTK's rules file is seeded, or None |
-| `mcp` | attach the fake MCP server; must equal the probed `supports_mcp_servers` |
+| `features` | the capabilities the probe must advertise, exactly: `steer`, `interrupt`, `multi_interaction`, `nested_activity`, `mcp`, `effort`, `modes` |
+| `model_evidence` | `"message"` where the provider reports the model per message (Claude Code, OpenCode), else None |
+| `approvals`, `rules` | whether the kind raises approvals, and whether they carry a normalized action rules can match |
+| `restricted_mode` | for kinds that advertise modes: a restrictive mode and the tool (`"shell"` or `"edit"`) it must block |
 | `override_model` | the per-turn model to switch to; by default one the probe advertises |
 
-1. Create a harness and probe it. Assert `supports_resume`. The probed identity
-   must meet the packaged floor; it need not match a specific patch. Print the
-   probed version and `version_advisory` status.
-2. Create a conversation and submit a unique deterministic prompt.
-3. Consume canonical SSE `ConversationEvent`s through the authoritative
-   terminal event. Answer `interaction_requested` events with
+Every step is recorded in a step report as `verified`, `unverified` (it ran
+but the provider gives no evidence), or `skipped` with the reason. The live
+conftest prints every gate's report at the end of the run, `-q` included, so a
+passing run says what it proved.
+
+1. Create a harness and probe it. Assert `supports_resume`, and that the probe
+   advertises exactly `features`: a capability change must update the gate.
+2. Create a conversation and submit a unique deterministic prompt carrying a
+   12-hex run token. Answer `interaction_requested` events with
    `resolve_interaction`.
-4. For the successful create and resume turns, observe `usage_updated` before
-   the terminal event. Every reported token value must be a nonnegative integer,
-   and at least one reported value must be positive. Providers may omit token
-   categories they do not report.
-5. RTK: with a hook, `git status` must show up as `rtk git status` in the
+3. Usage: every successful turn the gate checks must report `usage_updated`
+   before its terminal event, with nonnegative values and at least one positive
+   one. A turn without it is recorded, and the gate raises `MissingUsage` after
+   every other step ran. Cursor's gate is `xfail(strict=True,
+   raises=MissingUsage)` because Cursor Agent omits usage over ACP: any other
+   failure is still a failure, and the marker fails once Cursor reports usage.
+4. RTK: with a hook, `git status` must show up as `rtk git status` in the
    sandbox's `rtk gain --history`. With rules only, the rules file must hold
    RTK's rules, and a turn asked to check the git status (the gate makes the
    workspace a repository first) must have run it through `rtk`: rtk's history
    shows it, or the requested command names it. Codex runs unapproved commands
    in its own sandbox with `$HOME` read-only, so rtk cannot record them there.
-6. Close the proxy-managed runtime (native session id is retained), submit a
-   second unique prompt, observe `session_resumed` with that same id, and
-   assert the first turn is not replayed.
+5. Warm resume: close the runtime, submit a second prompt, observe
+   `session_resumed` with the same native id and no replay of the first turn;
+   the session must then name the create turn's token.
+6. Cold resume: close the runtime with `release_sandbox=true`, check the
+   sandbox container is gone (its volumes stay), and ask for the token again:
+   the new container must resume the same native session from the volumes.
 7. On the resumed conversation:
-   - **MCP servers** — the harness is configured with a loopback fake MCP
-     server (`tests/live/fake_mcp.py`) that refuses requests without its
-     bearer header. A turn must call its tool with a fresh token, the fake must
-     record it (so the proxy's relay restored the header the sandbox gateway
-     stripped), and a tool event must name the tool.
-   - **Structured questions** — a turn asks for one question with two options
-     through `question_tool`; it must surface as a `structured_question`, and
-     the first option, which the gate answers, must reach the model.
-   - **Denied approval** (shell kinds, not yolo) — the gate denies the turn's
-     approvals: the turn must settle cleanly (Claude Code and Codex complete
-     it; Grok ends it with stop reason `cancelled`, reported as
-     `turn_interrupted`), the command's file must not exist, and no tool for the
-     command may complete successfully.
+   - **MCP servers** — a turn must call the loopback fake MCP server's tool
+     (`tests/live/fake_mcp.py`) with a fresh token through the relay; the fake
+     refuses requests without its bearer header.
+   - **Structured questions** — one question with two options through
+     `question_tool`; the first option, which the gate answers, must reach the
+     model.
+   - **Denied approval** (shell kinds, not yolo) — the command's file must not
+     exist, no tool for it may succeed, and the turn must settle.
+   - **`allow_session`**, in a conversation of its own — the second run of the
+     same command must not ask, and a new conversation in the same scope must
+     ask again. Skipped where the approval does not offer it.
+   - **`cancel`** — the command must not run and the turn must end
+     `turn_interrupted`. Skipped where the approval does not offer it.
+   - **Rules** — an approval answered with a conversation-scoped allow rule,
+     then with a deny rule (created through the rules endpoint): the second run
+     of each command must be resolved automatically, and its audit must name the
+     rule. A kind whose approvals carry no normalized action states
+     `rules=False`, and its approvals must then carry none.
    - **Per-turn model** — a baseline turn, a turn with `override_model`, and a
-     turn without one. Where the provider reports which model wrote a message
-     (`assistant_message_completed.model`), the override must change it and the
-     next turn must restore it; otherwise all three turns must complete.
-8. Exercise broker-compatible approval/question handling when the live stream
-   surfaces interactions for advertised capabilities.
-9. For each advertised capability, run the matching feature gate on the resumed
-   conversation:
-   - **multi-interaction** — one turn that defers at least two interactions
-   - **nested activity** — observe `activity_started` (unpublished until a
-     normalizer emits it)
-   - **steer** — steer an in-flight turn and reach `turn_completed`
-   - **interrupt** — interrupt an in-flight turn and reach `turn_interrupted`
-10. Effort: when the probe advertises efforts for the configured model, a
-    second harness with another effort (preferring `low`) and the same sandbox
-    policy must start a session reporting that effort and complete a turn with
-    usage.
-11. Shut the worker down so no owned task, client, responder, process, or
+     turn without one. With `model_evidence="message"` the reported model must
+     change and be restored; otherwise the step is `unverified`.
+   - **multi-interaction**, **nested activity**, **steer**, **interrupt** —
+     where advertised.
+   - **Queue** (kinds without steer, where a prompt sent mid-turn queues) — a
+     prompt queued behind a running turn is cancelled, another is queued and
+     edited; it must start only after the running turn ends, with the edited
+     text, and no turn's output may land on another.
+   - **Transcript import** — the conversation's export imported into a new
+     conversation, which must name the token after the handoff seed.
+   - **Switch** — to a second harness of the kind; after the handoff seed the
+     new session must name the token.
+8. Restricted mode: a harness in `restricted_mode` must block a write without
+   asking for it (approvals are denied, and none may name the file).
+9. Effort: a second harness with another advertised effort (preferring `low`)
+   must start a session reporting it and complete a turn.
+10. Shut the worker down so no owned task, client, responder, process, or
     descendant remains.
 
 Live tests may print probed versions, advisory status, and pass/fail state. They

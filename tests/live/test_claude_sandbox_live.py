@@ -12,10 +12,10 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from tests.live.gate import run_live_gate
 from tests.live.helpers import (
     LiveHttp,
     isolated_sandbox_environment,
-    run_live_gate,
     unique_prompt,
 )
 
@@ -57,6 +57,9 @@ async def test_live_claude_through_tth_docker_sandbox(live_http: LiveHttp) -> No
         ),
         question_tool="AskUserQuestion",
         rtk="hook",
+        features=frozenset({"interrupt", "multi_interaction", "mcp", "effort", "modes"}),
+        model_evidence="message",
+        restricted_mode=("plan", "edit"),
         mention_permission=False,
         prompt_fn=_claude_prompt,
     )

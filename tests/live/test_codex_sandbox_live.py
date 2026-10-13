@@ -12,7 +12,8 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from tests.live.helpers import LiveHttp, isolated_sandbox_environment, run_live_gate
+from tests.live.gate import run_live_gate
+from tests.live.helpers import LiveHttp, isolated_sandbox_environment
 
 from talktoharnesses.domain.enums import HarnessKind
 from talktoharnesses.domain.models import HarnessConfiguration
@@ -50,4 +51,7 @@ async def test_live_codex_through_tth_docker_sandbox(live_http: LiveHttp) -> Non
         ),
         question_tool="request_user_input",
         rtk="rules",
+        features=frozenset({"steer", "interrupt", "mcp", "effort", "modes"}),
+        model_evidence=None,
+        restricted_mode=("read_only", "shell"),
     )

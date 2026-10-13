@@ -1104,3 +1104,205 @@ async def test_create_and_resume_ignore_unknown_session_fields(
     )
     assert resumed.native_session_id == "sess-1"
     await resume_adapter.close(resumed)
+
+
+async def _started_with_permission(
+    client: FakeHttpClient, port: int
+) -> tuple[OpenCodeAdapter, Any, HarnessInteractionRequest]:
+    adapter = OpenCodeAdapter(http_client_factory=lambda base_url: client)
+    adapter.prepare_port(port)
+    await adapter.probe(_config())
+    session = await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=_config(),
+            launch=_launch(),
+        )
+    )
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
+    # The PermissionRequest shape OpenCode's v2 SDK types for permission.asked.
+    await adapter._dispatch_sse(
+        None,
+        json.dumps(
+            {
+                "type": "permission.asked",
+                "properties": {
+                    "id": "per_1",
+                    "sessionID": "sess-1",
+                    "permission": "bash",
+                    "patterns": ["git status"],
+                    "metadata": {"command": "git status --short"},
+                    "always": ["git status *"],
+                    "tool": {"messageID": "msg_1", "callID": "call_1"},
+                },
+            }
+        ),
+    )
+    event = await asyncio.wait_for(anext(adapter.events(session)), timeout=1.0)
+    assert isinstance(event, HarnessInteractionRequest)
+    return adapter, session, event
+
+
+@pytest.mark.asyncio
+async def test_permission_request_carries_structured_command_action(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tth_types.harness import ApprovalRequestPayload, CommandApprovalAction
+
+    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", _probe_opencode)
+    client = FakeHttpClient("http://127.0.0.1")
+    adapter, session, event = await _started_with_permission(client, 19520)
+    request = event.payload.request
+    assert isinstance(request, ApprovalRequestPayload)
+    assert request.action == CommandApprovalAction(argv=("git status --short",))
+    assert request.command_args == ("git status --short",)
+    assert event.provider_correlation == {"permission_id": "per_1"}
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_cancel_aborts_turn_and_rejects_permission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tth_types.enums import ApprovalDecision
+    from tth_types.events import TurnInterruptedPayload
+    from tth_types.harness import InteractionAnswer
+
+    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", _probe_opencode)
+    client = FakeHttpClient("http://127.0.0.1")
+    adapter, session, event = await _started_with_permission(client, 19521)
+    await adapter.answer_interaction(
+        session,
+        InteractionAnswer(
+            interaction_id=event.payload.interaction_id, decision=ApprovalDecision.CANCEL
+        ),
+    )
+    tail = [(path, body) for path, body in client.posts if not path.endswith("/prompt_async")]
+    # Abort first, so the model cannot finish the turn after the reject.
+    assert tail[-2:] == [
+        ("/session/sess-1/abort", None),
+        ("/session/sess-1/permissions/per_1", {"response": "reject"}),
+    ]
+    await adapter._dispatch_sse(
+        None,
+        json.dumps(
+            {
+                "type": "session.error",
+                "properties": {
+                    "sessionID": "sess-1",
+                    "error": {"name": "MessageAbortedError", "data": {"message": "aborted"}},
+                },
+            }
+        ),
+    )
+    interrupted = await asyncio.wait_for(anext(adapter.events(session)), timeout=1.0)
+    assert isinstance(interrupted, TurnInterruptedPayload)
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_deny_rejects_permission_without_ending_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tth_types.enums import ApprovalDecision
+    from tth_types.harness import InteractionAnswer
+
+    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", _probe_opencode)
+    client = FakeHttpClient("http://127.0.0.1")
+    adapter, session, event = await _started_with_permission(client, 19522)
+    await adapter.answer_interaction(
+        session,
+        InteractionAnswer(
+            interaction_id=event.payload.interaction_id, decision=ApprovalDecision.DENY
+        ),
+    )
+    assert client.posts[-1] == ("/session/sess-1/permissions/per_1", {"response": "reject"})
+    assert not any(path.endswith("/abort") for path, _ in client.posts)
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True])
+async def test_configured_mode_must_be_an_advertised_primary_agent(
+    monkeypatch: pytest.MonkeyPatch, resume: bool
+) -> None:
+    from tth_types.harness import HarnessModeInfo
+
+    async def probe_with_modes(config: HarnessConfiguration):
+        caps, release = await _probe_opencode(config)
+        modes = (HarnessModeInfo(id="build"), HarnessModeInfo(id="plan"))
+        return caps.model_copy(update={"modes": modes}), release
+
+    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", probe_with_modes)
+
+    async def open_session(mode: str, port: int) -> tuple[OpenCodeAdapter, FakeHttpClient]:
+        client = FakeHttpClient("http://127.0.0.1")
+        adapter = OpenCodeAdapter(http_client_factory=lambda base_url: client)
+        adapter.prepare_port(port)
+        config = _config().model_copy(update={"mode": mode})
+        await adapter.probe(config)
+        if resume:
+            await adapter.resume(
+                ResumeSessionRequest(
+                    conversation_id=uuid4(),
+                    binding_id=uuid4(),
+                    configuration=config,
+                    native_session_id="sess-1",
+                    launch=_launch(),
+                )
+            )
+        else:
+            await adapter.start(
+                StartSessionRequest(
+                    conversation_id=uuid4(),
+                    binding_id=uuid4(),
+                    configuration=config,
+                    launch=_launch(),
+                )
+            )
+        return adapter, client
+
+    with pytest.raises(DomainError) as exc:
+        await open_session("explore", 19523)
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert exc.value.details == {"mode": "explore"}
+
+    adapter, client = await open_session("plan", 19524)
+    assert adapter._session is not None
+    assert adapter._session.mode == "plan"
+    await adapter.close(adapter._session)
+    assert client.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [None, "", "default"])
+async def test_default_mode_uses_opencodes_default_primary_agent(
+    monkeypatch: pytest.MonkeyPatch, mode: str | None
+) -> None:
+    from tth_types.harness import HarnessModeInfo
+
+    async def probe_with_modes(config: HarnessConfiguration):
+        caps, release = await _probe_opencode(config)
+        modes = (HarnessModeInfo(id="build"), HarnessModeInfo(id="plan"))
+        return caps.model_copy(update={"modes": modes}), release
+
+    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", probe_with_modes)
+    client = FakeHttpClient("http://127.0.0.1")
+    adapter = OpenCodeAdapter(http_client_factory=lambda base_url: client)
+    adapter.prepare_port(19525)
+    config = _config().model_copy(update={"mode": mode})
+    await adapter.probe(config)
+    session = await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=config,
+            launch=_launch(),
+        )
+    )
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
+    prompt = next(body for path, body in client.posts if path.endswith("/prompt_async"))
+    assert prompt is not None
+    assert "agent" not in prompt
+    await adapter.close(session)

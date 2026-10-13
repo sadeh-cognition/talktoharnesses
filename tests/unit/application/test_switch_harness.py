@@ -262,7 +262,9 @@ async def test_worker_switch_commits_new_binding_and_promotes_candidate(tmp_path
     # The candidate received exactly the rendered retained handoff.
     (candidate_adapter,) = adapters[created:]
     assert candidate_adapter.kind is HarnessKind.CODEX
-    assert [r.prompt for r in candidate_adapter.submissions] == ["[user]: build the thing"]
+    assert [r.prompt.splitlines()[2:-2] for r in candidate_adapter.submissions] == [
+        ["[user]: build the thing"]
+    ]
 
     await service.stop()
 

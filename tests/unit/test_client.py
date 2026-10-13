@@ -1737,3 +1737,39 @@ async def test_sse_cancellation_during_backoff() -> None:
             with pytest.raises(asyncio.CancelledError):
                 await task
             await agen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_import_transcript_is_keyed_and_outlasts_the_seed(handler: RecordingHandler) -> None:
+    from talktoharnesses.client import IMPORT_TIMEOUT_SECONDS
+    from talktoharnesses.runtime.policy import RuntimePolicy
+
+    policy = RuntimePolicy()
+    assert (
+        policy.creation_timeout + policy.start_resume_timeout + policy.handoff_seed_timeout
+    ) < IMPORT_TIMEOUT_SECONDS
+    transport = httpx.MockTransport(handler)
+    real_cls = httpx.AsyncClient
+
+    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = transport
+        return real_cls(*args, **kwargs)
+
+    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
+        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a") as client:
+            handler.respond(201, _snapshot())
+            await client.import_transcript(_HARNESS_ID, _transcript(), idempotency_key="imp-1")
+            request = handler.requests[-1]
+            assert request.headers["Idempotency-Key"] == "imp-1"
+            assert request.extensions["timeout"]["read"] == IMPORT_TIMEOUT_SECONDS
+
+            handler.respond(201, _snapshot())
+            await client.import_transcript(_HARNESS_ID, _transcript(), timeout=5.0)
+            request = handler.requests[-1]
+            assert UUID(request.headers["Idempotency-Key"])
+            assert request.extensions["timeout"]["read"] == 5.0
+
+        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a", timeout=None) as client:
+            handler.respond(201, _snapshot())
+            await client.import_transcript(_HARNESS_ID, _transcript())
+            assert handler.requests[-1].extensions["timeout"]["read"] is None

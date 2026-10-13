@@ -52,7 +52,7 @@ from tth_cursor.harness.control import (
     set_cursor_config_option,
 )
 from tth_cursor.harness.normalizer import CursorNormalizer
-from tth_cursor.harness.probe import probe_cursor
+from tth_cursor.harness.probe import probe_cursor, requested_cursor_mode
 from tth_cursor.runtime.handle import ProcessHandle
 from tth_cursor.shared.questions import canonical_answer_values, canonical_questions
 
@@ -435,11 +435,12 @@ class CursorAdapter:
                 options=options,
             )
 
-        if configured_mode is not None:
+        requested_mode = requested_cursor_mode(configured_mode)
+        if requested_mode is not None:
             options = await self._set_config_option(
                 session_id=session_id,
                 config_id="mode",
-                value=configured_mode,
+                value=requested_mode,
                 options=options,
             )
 

@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from typing import TypedDict
 from uuid import UUID, uuid4
 
+from talktoharnesses.application.conflict_retry import retry_on_conflict
 from talktoharnesses.application.delta_batcher import DeltaBatcher
 from talktoharnesses.application.event_dispatcher import (
     NO_ORIGIN,
@@ -621,33 +622,40 @@ class CommandProcessor:
             if self._draining:
                 return
 
-            now = self._clock()
-            latest = await self._persistence.get_worker_snapshot(command.conversation_id)
-            if command.id in latest.commands:
-                _, delivered = mark_command_delivered(latest, command.id, now=now)
-            else:
-                delivered = command.model_copy(
-                    update={"status": CommandStatus.DELIVERED, "delivered_at": now}
+            # The provider has the answer now. The turn's next events (the
+            # approved tool starting) commit concurrently, so settling rebases
+            # on a fresh snapshot instead of reporting a delivered answer's
+            # outcome as unknown.
+            async def _settle() -> None:
+                now = self._clock()
+                latest = await self._persistence.get_worker_snapshot(command.conversation_id)
+                if command.id in latest.commands:
+                    _, delivered = mark_command_delivered(latest, command.id, now=now)
+                else:
+                    delivered = command.model_copy(
+                        update={"status": CommandStatus.DELIVERED, "delivered_at": now}
+                    )
+                settled = delivered.model_copy(
+                    update={
+                        "status": CommandStatus.SETTLED,
+                        "settled_at": now,
+                        "worker_id": None,
+                        "lease_expires_at": None,
+                    }
                 )
-            settled = delivered.model_copy(
-                update={
-                    "status": CommandStatus.SETTLED,
-                    "settled_at": now,
-                    "worker_id": None,
-                    "lease_expires_at": None,
-                }
-            )
-            commands = dict(latest.commands)
-            commands[settled.id] = settled
-            settled_state = latest.model_copy(update={"commands": commands})
-            await self._persistence.commit_turn_batch(
-                command.conversation_id,
-                latest.conversation.version,
-                settled_state,
-                (),
-                (settled,),
-                **self._fence_kwargs(command.conversation_id),
-            )
+                commands = dict(latest.commands)
+                commands[settled.id] = settled
+                settled_state = latest.model_copy(update={"commands": commands})
+                await self._persistence.commit_turn_batch(
+                    command.conversation_id,
+                    latest.conversation.version,
+                    settled_state,
+                    (),
+                    (settled,),
+                    **self._fence_kwargs(command.conversation_id),
+                )
+
+            await retry_on_conflict(_settle)
             await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERED)
         except BaseException as exc:
             await asyncio.shield(self._mark_answer_outcome_unknown(command, exc))
@@ -1236,24 +1244,21 @@ class CommandProcessor:
                     request=payload.request,
                     created_at=self._clock(),
                 )
-                for attempt in range(3):
-                    try:
-                        await self._broker.accept_request(  # type: ignore[attr-defined]
-                            conversation_id,
-                            pending,
-                            provider_correlation=(
-                                event.provider_correlation
-                                if isinstance(event, HarnessInteractionRequest)
-                                else None
-                            ),
-                            **self._fence_kwargs(conversation_id),
-                        )
-                        break
-                    except DomainError as exc:
-                        if exc.code is not ErrorCode.OPTIMISTIC_CONFLICT or attempt == 2:
-                            raise
-                        # accept_request reloads and rebases the same request.
-                        await asyncio.sleep(0.05 * (attempt + 1))
+                provider_correlation = (
+                    event.provider_correlation
+                    if isinstance(event, HarnessInteractionRequest)
+                    else None
+                )
+                broker = self._broker
+                # accept_request reloads and rebases the same request.
+                await retry_on_conflict(
+                    lambda: broker.accept_request(  # type: ignore[attr-defined]
+                        conversation_id,
+                        pending,
+                        provider_correlation=provider_correlation,
+                        **self._fence_kwargs(conversation_id),
+                    )
+                )
                 return True
 
             now = self._clock()

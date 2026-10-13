@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -22,7 +23,11 @@ from tth_types.events import (
     TurnInterruptedPayload,
     UsageUpdatedPayload,
 )
-from tth_types.harness import ApprovalRequestPayload
+from tth_types.harness import (
+    ApprovalRequestPayload,
+    CommandApprovalAction,
+    FileApprovalAction,
+)
 
 from tth_claude.harness.normalizer import (
     ClaudeNormalizer,
@@ -172,7 +177,7 @@ def test_permission_request_mapping() -> None:
     )
     assert events
     assert ApprovalDecision.ALLOW_ONCE in events[0].request.available_decisions  # type: ignore[attr-defined]
-    assert events[0].request.command_args is None  # type: ignore[attr-defined]
+    assert events[0].request.command_args == ("ls",)  # type: ignore[attr-defined]
     assert events[0].request.summary == "Claude tool permission: Bash: ls"  # type: ignore[attr-defined]
     read = n.on_permission_request(
         tool_name="Read", tool_input={"file_path": "/repo/a"}, interaction_id=uuid4()
@@ -195,7 +200,9 @@ def test_permission_request_mapping() -> None:
         ("Grep", {"pattern": "foo"}, ".", FileOperation.READ),
         ("Grep", {"pattern": "foo", "path": "/repo"}, "/repo", FileOperation.READ),
         ("Edit", {"file_path": "/repo/a.py"}, "/repo/a.py", FileOperation.MODIFY),
-        ("Write", {"file_path": "/repo/a.py"}, "/repo/a.py", FileOperation.MODIFY),
+        ("Write", {"file_path": "/repo/a.py"}, "/repo/a.py", FileOperation.CREATE),
+        ("MultiEdit", {"file_path": "/repo/a.py"}, "/repo/a.py", FileOperation.MODIFY),
+        ("NotebookEdit", {"notebook_path": "/repo/a.ipynb"}, "/repo/a.ipynb", FileOperation.MODIFY),
         ("Bash", {"command": "cat AGENTS.md"}, None, None),
     ],
 )
@@ -211,6 +218,108 @@ def test_file_permission_scope(
     assert isinstance(event.request, ApprovalRequestPayload)
     assert event.request.path == path
     assert event.request.operation == operation
+
+
+@pytest.mark.parametrize(
+    "tool_name,tool_input,action",
+    [
+        # The shell line is one argv element, never split.
+        (
+            "Bash",
+            {"command": "git status && ls"},
+            CommandApprovalAction(argv=("git status && ls",)),
+        ),
+        ("Bash", {"command": "   "}, None),
+        ("Bash", {"command": ["ls", "-la"]}, None),
+        (
+            "Write",
+            {"file_path": "/repo/new.py", "content": "x"},
+            FileApprovalAction(path="/repo/new.py", operation=FileOperation.CREATE),
+        ),
+        (
+            "Edit",
+            {"file_path": "/repo/a.py", "old_string": "a", "new_string": "b"},
+            FileApprovalAction(path="/repo/a.py", operation=FileOperation.MODIFY),
+        ),
+        (
+            "MultiEdit",
+            {"file_path": "/repo/a.py", "edits": []},
+            FileApprovalAction(path="/repo/a.py", operation=FileOperation.MODIFY),
+        ),
+        (
+            "NotebookEdit",
+            {"notebook_path": "/repo/a.ipynb", "new_source": ""},
+            FileApprovalAction(path="/repo/a.ipynb", operation=FileOperation.MODIFY),
+        ),
+        ("Edit", {"file_path": ""}, None),
+        ("NotebookEdit", {"file_path": "/repo/a.ipynb"}, None),
+        # Reads, searches, and anything else stay manual-only.
+        ("Read", {"file_path": "/repo/a.py"}, None),
+        ("Grep", {"pattern": "x", "path": "/repo"}, None),
+        ("WebFetch", {"url": "https://example.com", "command": "ls"}, None),
+    ],
+)
+def test_permission_request_action_comes_from_structured_input_only(
+    tool_name: str, tool_input: dict[str, Any], action: object
+) -> None:
+    normalizer = ClaudeNormalizer()
+    normalizer.begin_turn(uuid4())
+    event = normalizer.on_permission_request(
+        tool_name=tool_name, tool_input=tool_input, interaction_id=uuid4()
+    )[0]
+    assert isinstance(event, InteractionRequestedPayload)
+    request = event.request
+    assert isinstance(request, ApprovalRequestPayload)
+    assert request.action == action
+    if isinstance(action, CommandApprovalAction):
+        assert request.command_args == action.argv
+    else:
+        assert request.command_args is None
+    if isinstance(action, FileApprovalAction):
+        assert (request.path, request.operation) == (action.path, action.operation)
+
+
+def _write_request(file_path: str) -> ApprovalRequestPayload:
+    normalizer = ClaudeNormalizer()
+    normalizer.begin_turn(uuid4())
+    event = normalizer.on_permission_request(
+        tool_name="Write",
+        tool_input={"file_path": file_path, "content": "x"},
+        interaction_id=uuid4(),
+    )[0]
+    assert isinstance(event, InteractionRequestedPayload)
+    assert isinstance(event.request, ApprovalRequestPayload)
+    return event.request
+
+
+def test_write_over_an_existing_file_asks_to_modify(tmp_path: Path) -> None:
+    target = tmp_path / "out.txt"
+    assert _write_request(str(target)).action == FileApprovalAction(
+        path=str(target), operation=FileOperation.CREATE
+    )
+    target.write_text("old")
+    # A create rule on out.txt no longer covers overwriting it.
+    request = _write_request(str(target))
+    assert request.action == FileApprovalAction(path=str(target), operation=FileOperation.MODIFY)
+    assert request.operation is FileOperation.MODIFY
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_write_through_a_symlink_asks_to_modify(tmp_path: Path, dangling: bool) -> None:
+    workspace = tmp_path / "ws"
+    outside = tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    if not dangling:
+        (outside / "secret.txt").write_text("x")
+    link = workspace / "link"
+    link.symlink_to(outside / "secret.txt")
+    # Not a create under the workspace: the proxy resolves a MODIFY to its target.
+    assert _write_request(str(link)).operation is FileOperation.MODIFY
+
+
+def test_relative_write_target_stays_create() -> None:
+    assert _write_request("rel/new.py").operation is FileOperation.CREATE
 
 
 def test_assistant_message_usage_accumulates_and_the_result_replaces_it() -> None:

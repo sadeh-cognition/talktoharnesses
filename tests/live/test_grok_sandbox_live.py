@@ -12,10 +12,10 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from tests.live.gate import run_live_gate
 from tests.live.helpers import (
     LiveHttp,
     isolated_sandbox_environment,
-    run_live_gate,
     unique_edit_prompt,
 )
 
@@ -53,6 +53,8 @@ async def test_live_grok_through_tth_docker_sandbox(live_http: LiveHttp) -> None
         ),
         question_tool="AskUserQuestion",
         rtk="rules",
+        features=frozenset({"interrupt", "multi_interaction", "mcp", "effort"}),
+        model_evidence=None,
     )
 
 
@@ -73,5 +75,7 @@ async def test_live_grok_yolo_edit_tool_through_tth_docker_sandbox(live_http: Li
         # The default-mode gate above covers questions and RTK.
         question_tool=None,
         rtk=None,
+        features=frozenset({"interrupt", "multi_interaction", "mcp", "effort"}),
+        model_evidence=None,
         prompt_fn=unique_edit_prompt,
     )

@@ -23,6 +23,24 @@ When a harness requests an approval or structured question, the owner can list t
 
 Pending interactions are listed per conversation. Approval resolution accepts `allow_once`, `allow_session`, `deny`, or `cancel`. Structured questions accept a canonical `answers` object. Resolution is a durable command. The first accepted answer wins. Yolo harnesses do not publish approval interactions.
 
+`allow_session` allows the approved call for the rest of that native session
+and is never written to provider settings. Codex answers `acceptForSession`,
+Muse `approvedForSession`, and Grok and Cursor select the ACP `allow_always`
+option. Claude Code's PreToolUse hook forces every call through `can_use_tool`,
+which skips the CLI's own session rules, so the adapter holds the grant itself:
+the same tool with exactly the same input is allowed unasked, and any other
+command still asks. CLI permission suggestions are re-scoped to `session`.
+Before, Claude Code answered `allow_session` like `allow_once`. OpenCode and
+Prime Agent do not offer it.
+
+`cancel` denies the request and ends the turn as `turn_interrupted`. Claude
+Code marks the turn interrupted when its deny interrupts the CLI (before, the
+CLI's error result ended it as `turn_failed`); OpenCode rejects the permission
+and aborts the session; Muse sends its `abort` choice, which refuses only that
+request, and then `turn/interrupt`; Codex answers `cancel`; Grok and Cursor
+answer ACP `cancelled`. Before, OpenCode and Muse treated `cancel` like `deny`
+and the turn carried on.
+
 The Codex MCP approval fix adds support for `mcpServer/elicitation/request`
 when Codex marks a confirmation as `codex_approval_kind: mcp_tool_call` and
 requests an empty form. It emits an approval named `mcp__<server>__<tool>` so
@@ -73,6 +91,8 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 - Pending approvals and structured questions are owner-visible on the conversation.
 - Resolve submits a decision or answers and resumes the turn.
 - Duplicate resolves do not apply a second answer.
+- `allow_session` covers the approved request for the rest of the native session only; a new conversation asks again.
+- `cancel` denies the request and ends the turn as interrupted.
 - Draft updates persist without resolving.
 - Unsupported interaction kinds fail harness execution rather than silently succeeding.
 

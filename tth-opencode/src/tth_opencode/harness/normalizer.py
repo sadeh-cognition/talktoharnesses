@@ -7,7 +7,13 @@ from decimal import Decimal
 from typing import Any, cast
 from uuid import UUID, uuid5
 
-from tth_types.enums import ApprovalDecision, ErrorCode, InteractionKind, ToolOutcome
+from tth_types.enums import (
+    ApprovalDecision,
+    ErrorCode,
+    FileOperation,
+    InteractionKind,
+    ToolOutcome,
+)
 from tth_types.errors import DomainError
 from tth_types.events import (
     AssistantMessageCompletedPayload,
@@ -26,8 +32,11 @@ from tth_types.events import (
     TurnOutcomeUnknownPayload,
 )
 from tth_types.harness import (
+    ApprovalAction,
     ApprovalRequestPayload,
     CanonicalQuestion,
+    CommandApprovalAction,
+    FileApprovalAction,
     StructuredQuestionPayload,
     limit_tool_output_tail,
 )
@@ -36,6 +45,12 @@ from tth_types.usage import TurnUsage
 from tth_opencode.harness.schemas import OpenCodeStepFinishPart, parse_server_event
 
 _NS = UUID("d0f6b2c4-5e7a-619c-bd3f-4a5b6c7d8e9f")
+# apply_patch reports each file's change in ``metadata.files[].type``.
+_PATCH_OPERATIONS = {
+    "add": FileOperation.CREATE,
+    "update": FileOperation.MODIFY,
+    "delete": FileOperation.DELETE,
+}
 
 
 def _stable_uuid(native_key: str) -> UUID:
@@ -241,10 +256,21 @@ class OpenCodeNormalizer:
         tool: str | None,
         title: str | None,
         interaction_id: UUID,
+        permission: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> list[HarnessEvent]:
         if self._active_turn_id is None:
             raise DomainError(ErrorCode.INVALID_STATE, "permission without active turn")
         del permission_id
+        action = _approval_action(permission, metadata or {})
+        command_args: tuple[str, ...] | None = None
+        path: str | None = None
+        operation: FileOperation | None = None
+        if isinstance(action, CommandApprovalAction):
+            command_args = action.argv
+        elif isinstance(action, FileApprovalAction):
+            path = action.path
+            operation = action.operation
         return [
             InteractionRequestedPayload(
                 turn_id=self._active_turn_id,
@@ -252,7 +278,11 @@ class OpenCodeNormalizer:
                 kind=InteractionKind.APPROVAL,
                 request=ApprovalRequestPayload(
                     tool_name=tool,
+                    command_args=command_args,
+                    path=path,
+                    operation=operation,
                     summary=title or tool,
+                    action=action,
                     available_decisions=(
                         ApprovalDecision.ALLOW_ONCE,
                         ApprovalDecision.DENY,
@@ -490,6 +520,42 @@ class OpenCodeNormalizer:
         elif isinstance(value, list):
             return [self._redact(item) for item in cast(list[Any], value)]
         return value
+
+
+def _approval_action(permission: str | None, metadata: dict[str, Any]) -> ApprovalAction | None:
+    """Extract a typed action only from structured permission fields — never titles.
+
+    The shell tool asks ``bash`` with the whole command in ``metadata.command``.
+    The edit and write tools both ask ``edit`` with ``metadata.filepath``, so
+    the event cannot tell a new file from an existing one; MODIFY is reported
+    and the proxy's strict path resolution drops the action (manual approval)
+    when the file does not exist yet. apply_patch also asks ``edit``, joins its
+    relative paths into ``filepath`` and lists each change in ``files``; only
+    a single-file patch maps.
+    """
+    if permission == "bash":
+        command = metadata.get("command")
+        if isinstance(command, str) and command:
+            return CommandApprovalAction(argv=(command,))
+        return None
+    if permission != "edit":
+        return None
+    files = metadata.get("files")
+    if files is not None:
+        if not isinstance(files, list) or len(cast(list[object], files)) != 1:
+            return None
+        entry = _mapping(cast(list[object], files)[0])
+        file_path = entry.get("filePath")
+        operation = _PATCH_OPERATIONS.get(str(entry.get("type")))
+        if not isinstance(file_path, str) or not file_path or operation is None:
+            return None
+        if entry.get("movePath") is not None:
+            return None
+        return FileApprovalAction(path=file_path, operation=operation)
+    file_path = metadata.get("filepath")
+    if isinstance(file_path, str) and file_path:
+        return FileApprovalAction(path=file_path, operation=FileOperation.MODIFY)
+    return None
 
 
 def _mapping(value: object) -> dict[str, Any]:
