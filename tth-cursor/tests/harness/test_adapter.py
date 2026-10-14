@@ -910,7 +910,7 @@ async def test_close_cancels_pending_and_watch_prompt_branches() -> None:
             session,
             InteractionAnswer(
                 interaction_id=event.payload.interaction_id,
-                decision=ApprovalDecision.ALLOW_SESSION,
+                decision=ApprovalDecision.DENY,
             ),
         )
     assert unmapped.value.code is ErrorCode.INVALID_STATE

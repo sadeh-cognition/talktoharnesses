@@ -924,3 +924,19 @@ Against baseline `bc3e7f5` plus this working tree:
   gate at its RTK step, so neither had run its later steps live.
 - Source added: [Live testing: gates that run past failed steps](../raw/engineering/live-testing-step-failures.md).
   Updated [Testing guidelines](operations/testing-guidelines.md).
+
+## [2026-10-14] fix | Grok and Cursor session grants stay in the session
+
+- `allow_session` on Grok and Cursor selected the ACP `allow_always` option.
+  Cursor saves that as a command-prefix allowlist entry (`Shell(python3)`) in
+  `~/.cursor/cli-config.json`, shared by every conversation in the sandbox, so
+  the live gate's leak check ran the command unasked in a new conversation, and
+  every later `python3` step raised no approval. Grok's option covers every
+  bash command.
+- The adapters now hold the grant (`acp/grants.py`, vendored and drift-checked):
+  the ACP request is answered once, and the same tool call is allowed unasked
+  for the rest of the native session. `deny` no longer selects a
+  `reject_always` option.
+- Also admitted Cursor's read-only `DashboardService` team lookups in the
+  gateway: while denied, Cursor's shell tool stalled and no approval was asked.
+- Updated [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md).

@@ -18,7 +18,7 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.events import HarnessEvent, InteractionRequestedPayload
 from tth_types.harness import (
@@ -29,6 +29,7 @@ from tth_types.harness import (
 from tth_types.mcp import acp_mcp_servers
 
 from tth_cursor.acp.connection import AcpConnection
+from tth_cursor.acp.grants import SessionGrants
 from tth_cursor.acp.jsonrpc import JsonRpcRemoteError, ProtocolCloseError
 from tth_cursor.acp.pending import (
     PendingAcpApproval,
@@ -90,6 +91,8 @@ class CursorAdapter:
         )
         self._prompt_task: asyncio.Task[None] | None = None
         self._pending_interactions: dict[UUID, PendingAcpInteraction] = {}
+        # ``allow_session`` grants, held here rather than in provider settings.
+        self._grants = SessionGrants()
         self._closed = False
         self._active_turn_id: UUID | None = None
         self._config_options: tuple[CursorSelectConfigOption, ...] = ()
@@ -264,6 +267,7 @@ class CursorAdapter:
                     {"outcome": {"outcome": "cancelled"}},
                 )
             del self._pending_interactions[interaction_id]
+            self._grants.answered(interaction_id, None)
         if session.native_session_id:
             await self._connection.notify(
                 "session/cancel",
@@ -318,6 +322,7 @@ class CursorAdapter:
                 details={"interaction_id": str(answer.interaction_id)},
             )
         del self._pending_interactions[answer.interaction_id]
+        self._grants.answered(answer.interaction_id, answer.decision)
         await self._connection.respond(pending.rpc_id, result)
 
     def events(
@@ -636,10 +641,16 @@ class CursorAdapter:
                 mapped = _map_dict(item)
                 if mapped:
                     options.append(mapped)
+        if self._grants.covers(params):
+            allowed = self._normalizer.map_approval_decision(ApprovalDecision.ALLOW_ONCE, options)
+            if _map_dict(allowed.get("outcome")).get("outcome") == "selected":
+                # Allowed for the session already: answered here, nothing to ask.
+                return allowed
         self._pending_interactions[interaction_id] = PendingAcpApproval(
             rpc_id=request.id,
             options=tuple(options),
         )
+        self._grants.asked(interaction_id, params)
         events = self._normalizer.on_permission_request(
             params,
             interaction_id=interaction_id,

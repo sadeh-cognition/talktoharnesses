@@ -61,6 +61,7 @@ assert {split.kind for split in SPLITS} == set(KINDS)
 VENDORED_SOURCE: dict[str, bool] = {
     "acp/connection.py": False,
     "acp/framing.py": False,
+    "acp/grants.py": False,
     "acp/jsonrpc.py": False,
     "acp/pending.py": False,
     "acp/schemas/__init__.py": False,

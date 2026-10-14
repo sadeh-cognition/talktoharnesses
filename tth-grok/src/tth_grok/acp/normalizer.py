@@ -714,22 +714,13 @@ class AcpSessionNormalizer:
         options: Sequence[dict[str, Any]],
     ) -> dict[str, Any]:
         """Map canonical approval decision to ACP permission outcome."""
+        # Only one-time options: an "always" option reaches the provider's own
+        # settings (see acp/grants.py). ``allow_session`` is answered once and
+        # the adapter holds the grant for the rest of the session.
         by_decision: dict[ApprovalDecision, set[str]] = {
             ApprovalDecision.ALLOW_ONCE: {"allow_once", "allow-once"},
-            ApprovalDecision.ALLOW_SESSION: {
-                "allow_always",
-                "allow-always",
-                "allow_session",
-                "allow-session",
-            },
-            ApprovalDecision.DENY: {
-                "reject_once",
-                "reject-once",
-                "deny_once",
-                "deny-once",
-                "reject_always",
-                "reject-always",
-            },
+            ApprovalDecision.ALLOW_SESSION: {"allow_once", "allow-once"},
+            ApprovalDecision.DENY: {"reject_once", "reject-once", "deny_once", "deny-once"},
         }
         kinds: set[str] = by_decision.get(decision, set()) if decision is not None else set()
         for option in options:

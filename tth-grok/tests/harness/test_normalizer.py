@@ -353,7 +353,11 @@ def test_permission_decision_selects_an_advertised_option_id() -> None:
     assert n.map_approval_decision(ApprovalDecision.ALLOW_ONCE, options) == {
         "outcome": {"outcome": "selected", "optionId": "native-yes"}
     }
+    # The session grant is held by the adapter, so the native answer is once.
     assert n.map_approval_decision(ApprovalDecision.ALLOW_SESSION, options) == {
+        "outcome": {"outcome": "selected", "optionId": "native-yes"}
+    }
+    assert n.map_approval_decision(ApprovalDecision.DENY, options) == {
         "outcome": {"outcome": "cancelled"}
     }
 

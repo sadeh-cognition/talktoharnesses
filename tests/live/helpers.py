@@ -521,9 +521,16 @@ def _assert_turn(
     )
     interactions = [event for event in matching if event.type == "interaction_requested"]
     if min_interactions:
+        # Tools first: they say why nothing asked, and the step table keeps the start.
+        tools = [
+            (event.payload.tool_name, event.payload.arguments)
+            for event in matching
+            if isinstance(event.payload, ToolRequestedPayload)
+        ]
+        events = [event.type for event in matching if not event.type.endswith("_delta")]
         assert len(interactions) >= min_interactions, (
             f"live turn completed with {len(interactions)} interactions; "
-            f"expected >= {min_interactions}; events: {[event.type for event in matching]}; "
+            f"expected >= {min_interactions}; tools: {tools}; events: {events}; "
             f"assistant text: {assistant_text(matching)!r}"
         )
     if require_usage:

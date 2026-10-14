@@ -24,14 +24,21 @@ When a harness requests an approval or structured question, the owner can list t
 Pending interactions are listed per conversation. Approval resolution accepts `allow_once`, `allow_session`, `deny`, or `cancel`. Structured questions accept a canonical `answers` object. Resolution is a durable command. The first accepted answer wins. Yolo harnesses do not publish approval interactions.
 
 `allow_session` allows the approved call for the rest of that native session
-and is never written to provider settings. Codex answers `acceptForSession`,
-Muse `approvedForSession`, and Grok and Cursor select the ACP `allow_always`
-option. Claude Code's PreToolUse hook forces every call through `can_use_tool`,
-which skips the CLI's own session rules, so the adapter holds the grant itself:
-the same tool with exactly the same input is allowed unasked, and any other
-command still asks. CLI permission suggestions are re-scoped to `session`.
-Before, Claude Code answered `allow_session` like `allow_once`. OpenCode and
-Prime Agent do not offer it.
+and is never written to provider settings. Codex answers `acceptForSession` and
+Muse `approvedForSession`. Claude Code's PreToolUse hook forces every call
+through `can_use_tool`, which skips the CLI's own session rules, so the adapter
+holds the grant itself: the same tool with exactly the same input is allowed
+unasked, and any other command still asks. CLI permission suggestions are
+re-scoped to `session`. Before, Claude Code answered `allow_session` like
+`allow_once`. Grok and Cursor hold the grant the same way (`acp/grants.py` in
+each split): they answer the ACP request with its `allow_once` option and allow
+the same tool call (kind, title and input, without the model's description)
+unasked for the rest of the native session. They never select an ACP "always"
+option, for `deny` either: Cursor saves an `allow_always` answer as a
+command-prefix entry (`Shell(python3)`) in `~/.cursor/cli-config.json`, which
+every conversation in the sandbox shares, and Grok's covers every bash command.
+Before 2026-10-14 both selected `allow_always`, so a session grant reached later
+conversations. OpenCode and Prime Agent do not offer it.
 
 `cancel` denies the request and ends the turn as `turn_interrupted`. Claude
 Code marks the turn interrupted when its deny interrupts the CLI (before, the
@@ -105,6 +112,9 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
   both permission callbacks).
 
 - `tth-muse/src/tth_muse/harness/` (Muse Code MSP integration)
+- `tth-cursor/src/tth_cursor/acp/grants.py` and `tth-grok/src/tth_grok/acp/grants.py`
+  (the session grants), used by each split's `harness/adapter.py`; `acp/normalizer.py`
+  (`map_approval_decision` selects only one-time ACP options).
 
 - `src/talktoharnesses/application/service.py` (`list_pending_interactions`, `update_interaction_draft`, `resolve_interaction`)
 - `src/talktoharnesses/application/interaction_broker.py`
@@ -121,6 +131,8 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
   (`test_default_publishes_ask_user_question_as_a_structured_question`).
 - `tests/live/helpers.py` (`exercise_structured_question`, `exercise_denied_approval`).
 
+- `tth-cursor/tests/harness/test_session_grants.py` and
+  `tth-grok/tests/harness/test_session_grants.py`.
 - `tth-muse/tests/test_muse.py`
 - `tests/live/test_muse_sandbox_live.py`
 

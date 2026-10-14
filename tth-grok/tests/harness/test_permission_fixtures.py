@@ -277,7 +277,7 @@ async def test_adapter_answer_rejects_unmapped_decision() -> None:
             session,
             InteractionAnswer(
                 interaction_id=interaction_id,
-                decision=ApprovalDecision.ALLOW_SESSION,
+                decision=ApprovalDecision.DENY,
             ),
         )
     # Waiter not popped on rejection.
