@@ -109,6 +109,10 @@ PROVIDER_ROUTES = (
                 "/aiserver.v1.DashboardService/GetMe",
                 "/aiserver.v1.DashboardService/GetManagedSkills",
                 "/aiserver.v1.DashboardService/GetGlobalCommands",
+                # Read-only team lookups; while they are denied the shell tool
+                # stalls and the agent never asks for a command's approval.
+                "/aiserver.v1.DashboardService/GetTeamAdminSettingsOrEmptyIfNotInTeam",
+                "/aiserver.v1.DashboardService/GetTeamReposOrEmptyIfNotInTeam",
                 "/aiserver.v1.AnalyticsService/BootstrapStatsig",
                 "/agent.v1.AgentService/Run",
                 "/agent.v1.AgentService/RunSSE",
