@@ -124,8 +124,8 @@ what it proved and a failing one names every failed step.
 
 Only a failure while creating and probing the harness stops the gate. After a
 failed step the gate settles its conversation (cancels queued prompts,
-interrupts the running turn, waits until it is idle), reopens its event stream
-after the settled sequence, and runs the remaining steps; steps that need a
+interrupts the running turn, waits until it is idle), reads its event stream
+on from the settled sequence, and runs the remaining steps; steps that need a
 failed step's result, such as the resumes without a create session, are
 reported `skipped` as not run. Settling retries transient API and connection
 errors, and waits out background activity a turn left running, since a prompt
@@ -134,7 +134,9 @@ later steps that run turns in the gate's sandbox or read its conversation are
 not run, and the settle error is raised with the failures; checks of what
 earlier steps recorded still run. Two steps in a row that time out stop the
 steps that run turns the same way, so a stalled provider fails the gate in
-minutes instead of waiting out every step. At the end the gate raises
+minutes instead of waiting out every step. A read that times out reopens the
+event stream after the last event it read, so a timeout cuts no stream for
+the steps after it. At the end the gate raises
 `GateFailures`, an exception group with each failure noted with its step.
 
 1. Create a harness and probe it. Assert `supports_resume`, and that the probe

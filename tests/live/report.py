@@ -46,6 +46,14 @@ class Step:
     detail: str = ""
 
 
+@dataclass(frozen=True)
+class Outcome:
+    """What a gate step that returned showed; ``GateSteps`` records it as the step's row."""
+
+    status: Literal["verified", "unverified", "skipped"]
+    detail: str = ""
+
+
 @dataclass
 class GateReport:
     gate: str
@@ -61,6 +69,9 @@ class GateReport:
 
     def skipped(self, name: str, reason: str) -> None:
         self.steps.append(Step(name, "skipped", reason))
+
+    def record(self, name: str, outcome: Outcome) -> None:
+        self.steps.append(Step(name, outcome.status, outcome.detail))
 
     def failed(self, name: str, error: Exception) -> None:
         error.add_note(f"live gate step: {name}")

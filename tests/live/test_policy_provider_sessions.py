@@ -77,9 +77,9 @@ async def test_provider_start_and_resume_with_proxied_credentials(
             await resolve_interaction(client, conversation_id, event)
 
         for attempt in range(2):
-            items = client.stream_conversation_events(conversation_id, after_sequence=sequence)
-            stream = LiveStream(items, resolve)
-            try:
+            async with LiveStream.for_conversation(
+                client, conversation_id, resolve, after_sequence=sequence
+            ) as stream:
                 reply = "SANDBOX_FIRST" if attempt == 0 else "SANDBOX_RESUMED"
                 submitted = await client.submit_turn(
                     conversation_id,
@@ -91,10 +91,6 @@ async def test_provider_start_and_resume_with_proxied_credentials(
                     f"attempt {attempt}: {assistant_text(events)!r}"
                 )
                 sequence = events[-1].sequence
-            finally:
-                closer = getattr(items, "aclose", None)
-                if closer is not None:
-                    await closer()
             if attempt == 0:
                 await live_http.close_runtime(conversation_id)
         detail = await client.get_conversation(conversation_id)

@@ -21,7 +21,6 @@ from tests.live.helpers import (
     LiveHttp,
     LiveStream,
     assistant_text,
-    close_stream,
     isolated_sandbox_environment,
     probe_until_ready,
     scoped_configuration,
@@ -98,9 +97,8 @@ async def test_switch_moves_a_conversation_between_sandboxed_kinds(live_http: Li
 
     snapshot = await client.create_conversation(harnesses[HarnessKind.CLAUDE].id, title="switch")
     conversation_id = snapshot.detail.conversation.id
-    items = client.stream_conversation_events(conversation_id)
-    stream = LiveStream(items, InteractionResolver(client, conversation_id))
-    try:
+    resolver = InteractionResolver(client, conversation_id)
+    async with LiveStream.for_conversation(client, conversation_id, resolver) as stream:
         before = await client.submit_turn(
             conversation_id, prompt="before switch", idempotency_key=f"switch-{uuid4().hex}"
         )
@@ -129,8 +127,6 @@ async def test_switch_moves_a_conversation_between_sandboxed_kinds(live_http: Li
             lambda event: event.type in TERMINAL_TYPES and event_turn_id(event) == after.turn.id,
             timeout=120.0,
         )
-    finally:
-        await close_stream(items)
     assert second[-1].type == "turn_completed", second[-1].model_dump_json()[:1500]
     assert "echo: after switch" in assistant_text(second)
     sequences = [event.sequence for event in [*first, *window, *second]]

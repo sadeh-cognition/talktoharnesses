@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,7 +33,6 @@ from tests.live.helpers import (
     assert_rtk_rewrite,
     assert_rtk_rules,
     assistant_text,
-    close_stream,
     scoped_configuration,
     unique_busy_prompt,
     unique_multi_prompt,
@@ -41,7 +40,7 @@ from tests.live.helpers import (
     unique_prompt,
     unique_text_prompt,
 )
-from tests.live.report import GateReport, describe_failure, start_report
+from tests.live.report import GateReport, Outcome, describe_failure, start_report
 
 from talktoharnesses.client import APIError, AsyncTalkToHarnessesClient
 from talktoharnesses.domain.enums import (
@@ -168,7 +167,7 @@ class GateSteps:
 
     A failed step can leave a turn running, a prompt queued, or the event
     stream cut mid-turn. Before the next step the gate's conversation is
-    settled and its stream reopened after the settled sequence, so the next
+    settled and its stream skipped to the settled sequence, so the next
     step neither waits behind the failed turn nor answers its interactions.
     If the conversation does not settle, or ``STALL_TIMEOUTS`` steps in a row
     time out, the steps that run turns are reported as not run; checks still run.
@@ -191,19 +190,17 @@ class GateSteps:
     async def run(
         self,
         name: str,
-        step: Coroutine[Any, Any, None],
+        step: Coroutine[Any, Any, Outcome],
         *,
-        detail: str = "",
         uses: StepUses = "conversation",
     ) -> None:
-        """Run ``step``; a step that records no outcome itself is verified when it returns."""
+        """Run ``step`` and record its outcome, or its failure, as the step's one row."""
         if uses != "nothing" and self._blocked is not None:
             step.close()
             self.report.skipped(name, f"not run: {self._blocked}")
             return
-        recorded = len(self.report.steps)
         try:
-            await step
+            outcome = await step
         except Exception as error:
             self.report.failed(name, error)
             self._count_timeout(name, error)
@@ -211,8 +208,7 @@ class GateSteps:
                 await self._settle(name)
             return
         self._timeouts = 0
-        if len(self.report.steps) == recorded:
-            self.report.verified(name, detail)
+        self.report.record(name, outcome)
 
     def _count_timeout(self, failed: str, error: Exception) -> None:
         self._timeouts = self._timeouts + 1 if isinstance(error, TimeoutError) else 0
@@ -234,9 +230,7 @@ class GateSteps:
             )
             await self._stream.aclose()
             return
-        await self._stream.reopen(
-            self._client.stream_conversation_events(self._conversation_id, after_sequence=sequence)
-        )
+        await self._stream.skip_to(sequence)
 
 
 def _turn_events(window: Sequence[ConversationEvent], turn_id: UUID) -> list[ConversationEvent]:
@@ -250,6 +244,12 @@ async def _wait_terminal(
         lambda event: event.type in TERMINAL_TYPES and event_turn_id(event) == turn_id,
         timeout=timeout,
     )
+
+
+async def _verified(check: Awaitable[None]) -> Outcome:
+    """A check that only asserts is verified once it returns."""
+    await check
+    return Outcome("verified")
 
 
 def _token(prompt: str) -> str:
@@ -331,7 +331,7 @@ async def exercise_create(
     *,
     min_interactions: int,
     created: CreatedSession,
-) -> None:
+) -> Outcome:
     """Submit the create turn; ``created`` records its session for the resume steps."""
     submitted = await client.submit_turn(
         conversation_id, prompt=prompt, idempotency_key=_idempotency_key("create")
@@ -354,6 +354,7 @@ async def exercise_create(
         report=stream.report,
     )
     assert created.native_id is not None, "the create turn started no native session"
+    return Outcome("verified")
 
 
 async def exercise_warm_resume(
@@ -366,8 +367,7 @@ async def exercise_warm_resume(
     first_turn_id: UUID,
     token: str,
     min_interactions: int,
-    report: GateReport,
-) -> None:
+) -> Outcome:
     """Close the runtime and resume the same native session, which must recall the token."""
     client = live.client
     await live.close_runtime(conversation_id)
@@ -384,7 +384,7 @@ async def exercise_warm_resume(
         expected_terminal="turn_completed",
         min_interactions=min_interactions,
         require_usage=True,
-        report=report,
+        report=stream.report,
     )
     resumed = _session_native_id(window, SessionResumedPayload)
     assert resumed == native_id, f"resumed native session {resumed}, not {native_id}"
@@ -398,7 +398,7 @@ async def exercise_warm_resume(
     ]
     assert not replayed, "first turn terminal was replayed after resume"
     await exercise_recall(stream, client, conversation_id, token, label="warm-resume")
-    report.verified("warm resume", "same native session recalled the token")
+    return Outcome("verified", "same native session recalled the token")
 
 
 def _container_exists(name: str) -> bool:
@@ -422,8 +422,7 @@ async def exercise_cold_resume(
     *,
     native_id: str,
     token: str,
-    report: GateReport,
-) -> None:
+) -> Outcome:
     """Release the sandbox (containers go, volumes stay) and resume natively from the volumes."""
     container = os.environ[LIVE_CONTAINER_ENV]
     await client.close_runtime(conversation_id, release_sandbox=True)
@@ -441,7 +440,7 @@ async def exercise_cold_resume(
     assert not any(event.type == "session_started" for event in window), (
         "the cold resume started a new session instead of resuming"
     )
-    report.verified("cold resume", "sandbox released; same native session recalled the token")
+    return Outcome("verified", "sandbox released; same native session recalled the token")
 
 
 MCP_PROMPT = (
@@ -461,7 +460,7 @@ async def exercise_mcp_server(
     client: AsyncTalkToHarnessesClient,
     conversation_id: UUID,
     server: FakeMcpServer,
-) -> None:
+) -> Outcome:
     """Prove the harness calls an attached MCP server through the sandbox relay."""
     token = uuid4().hex[:12]
     submitted = await client.submit_turn(
@@ -485,6 +484,7 @@ async def exercise_mcp_server(
     assert any(TOOL_NAME in name for name in tool_names), (
         f"no tool event names the MCP tool: {tool_names}"
     )
+    return Outcome("verified")
 
 
 async def exercise_structured_question(
@@ -492,7 +492,7 @@ async def exercise_structured_question(
     client: AsyncTalkToHarnessesClient,
     conversation_id: UUID,
     question_tool: str,
-) -> None:
+) -> Outcome:
     """Prove the harness's native question tool surfaces as a structured question."""
     submitted = await client.submit_turn(
         conversation_id,
@@ -517,6 +517,7 @@ async def exercise_structured_question(
     assert picked.lower() in assistant_text(events).lower(), (
         f"the answer {picked!r} did not reach the model; assistant text {assistant_text(events)!r}"
     )
+    return Outcome("verified", question_tool)
 
 
 async def exercise_denied_approval(
@@ -527,7 +528,7 @@ async def exercise_denied_approval(
     workspace: Path,
     *,
     mention_permission: bool,
-) -> None:
+) -> Outcome:
     """Prove a denied approval stops the command and the turn still settles.
 
     Claude Code and Codex carry on after a denial and complete the turn; Grok
@@ -565,6 +566,7 @@ async def exercise_denied_approval(
     assert denied, f"no approval was asked for, so none was denied: {[e.type for e in events]}"
     assert not marker.exists(), "the denied command ran anyway"
     _assert_no_successful_tool(events, marker.name, "denied")
+    return Outcome("verified")
 
 
 def tools_naming(events: Sequence[ConversationEvent], marker_name: str) -> dict[UUID, str]:
@@ -621,7 +623,7 @@ async def exercise_allow_session(
     *,
     mention_permission: bool,
     report: GateReport,
-) -> None:
+) -> Outcome:
     """Prove ``allow_session`` covers the same command for the rest of the session only.
 
     The grant may cover more than the one command (Claude grants a command
@@ -637,18 +639,15 @@ async def exercise_allow_session(
     )
     snapshot = await client.create_conversation(harness.id, title="live-session-grant")
     conversation_id = snapshot.detail.conversation.id
-    items = client.stream_conversation_events(conversation_id)
     resolver = InteractionResolver(client, conversation_id, prefer=ApprovalDecision.ALLOW_SESSION)
-    stream = LiveStream(items, resolver, report)
-    try:
+    async with LiveStream.for_conversation(client, conversation_id, resolver, report) as stream:
         first = await client.submit_turn(
             conversation_id, prompt=prompt, idempotency_key=_idempotency_key("session-1")
         )
         await stream.collect_turn(first.turn.id, min_interactions=1)
         granted = [d for _, d in resolver.resolved if d is ApprovalDecision.ALLOW_SESSION]
         if not granted:
-            report.skipped("allow_session", "the approval did not offer allow_session")
-            return
+            return Outcome("skipped", "the approval did not offer allow_session")
         assert marker.exists(), "the command granted for the session did not run"
         again = await client.submit_turn(
             conversation_id,
@@ -656,8 +655,6 @@ async def exercise_allow_session(
             idempotency_key=_idempotency_key("session-2"),
         )
         events = await stream.collect_turn(again.turn.id)
-    finally:
-        await close_stream(items)
     asked = [event for event in events if event.type == "interaction_requested"]
     assert not asked, (
         f"the session grant did not cover the second run; it asked {len(asked)} time(s)"
@@ -669,16 +666,13 @@ async def exercise_allow_session(
     # A new conversation in the same scope must ask again.
     snapshot = await client.create_conversation(harness.id, title="live-session-leak")
     other_id = snapshot.detail.conversation.id
-    items = client.stream_conversation_events(other_id)
-    other = LiveStream(items, InteractionResolver(client, other_id), report)
-    try:
+    other_resolver = InteractionResolver(client, other_id)
+    async with LiveStream.for_conversation(client, other_id, other_resolver, report) as other:
         leak = await client.submit_turn(
             other_id, prompt=prompt, idempotency_key=_idempotency_key("session-leak")
         )
         await other.collect_turn(leak.turn.id, min_interactions=1)
-    finally:
-        await close_stream(items)
-    report.verified("allow_session", "second run not asked; a new conversation asked again")
+    return Outcome("verified", "second run not asked; a new conversation asked again")
 
 
 async def exercise_cancel(
@@ -688,8 +682,7 @@ async def exercise_cancel(
     conversation_id: UUID,
     *,
     mention_permission: bool,
-    report: GateReport,
-) -> None:
+) -> Outcome:
     """Prove ``cancel`` denies the command and ends the turn as interrupted."""
     marker = live.workspace / f"live-{uuid4().hex[:12]}-cancel.txt"
     before = len(resolver.approvals)
@@ -712,14 +705,13 @@ async def exercise_cancel(
     requests = resolver.approvals[before:]
     if not decision_offered(requests, ApprovalDecision.CANCEL, "cancel"):
         offered = [[d.value for d in r.available_decisions] for r in requests]
-        report.skipped("cancel", f"the approval did not offer cancel; offered {offered}")
-        return
+        return Outcome("skipped", f"the approval did not offer cancel; offered {offered}")
     assert events[-1].type == "turn_interrupted", (
         f"a cancelled approval ended the turn with {events[-1].type}"
     )
     assert not marker.exists(), "the cancelled command ran anyway"
     _assert_no_successful_tool(events, marker.name, "cancelled")
-    report.verified("cancel", "command blocked; turn interrupted")
+    return Outcome("verified", "command blocked; turn interrupted")
 
 
 async def _audits_for(
@@ -745,8 +737,7 @@ async def exercise_rule(
     decision: ApprovalRuleDecision,
     *,
     mention_permission: bool,
-    report: GateReport,
-) -> None:
+) -> Outcome:
     """Answer an approval with a rule, then prove the rule resolves the same request itself."""
     client = live.client
     marker = live.workspace / f"live-{uuid4().hex[:12]}-rule-{decision.value}.txt"
@@ -773,8 +764,7 @@ async def exercise_rule(
         resolver.decision = ApprovalDecision.ALLOW_ONCE
         resolver.rule = None
     if not decision_offered(resolver.approvals[before:], immediate, f"{decision.value} rule"):
-        report.skipped(f"{decision.value} rule", f"the approval does not offer {immediate.value}")
-        return
+        return Outcome("skipped", f"the approval does not offer {immediate.value}")
     assert _approvals_naming(_turn_events(window, first.turn.id), marker.name), (
         f"the {decision.value} rule's first run raised no approval for the command"
     )
@@ -813,7 +803,7 @@ async def exercise_rule(
     else:
         assert events[-1].type in {"turn_completed", "turn_interrupted"}, events[-1].type
         assert not marker.exists(), "the rule-denied command ran anyway"
-    report.verified(f"{decision.value} rule", "second run resolved automatically and audited")
+    return Outcome("verified", "second run resolved automatically and audited")
 
 
 def _reported_models(events: Sequence[ConversationEvent]) -> list[str]:
@@ -851,8 +841,7 @@ async def exercise_model_override(
     override_model: str | None,
     *,
     model_evidence: Literal["message"] | None,
-    report: GateReport,
-) -> None:
+) -> Outcome:
     """Prove a per-turn model applies to its turn and the next turn restores the baseline.
 
     With ``model_evidence="message"`` the provider reports which model wrote
@@ -873,18 +862,16 @@ async def exercise_model_override(
     override = override_model or _distinct_model(caps, [*baseline, configuration.model or ""])
     if override is None:
         assert len(caps.models) < 2, f"no model distinct from {baseline} in {caps.models}"
-        report.skipped("per-turn model", f"{len(caps.models)} model(s) advertised")
-        return
+        return Outcome("skipped", f"{len(caps.models)} model(s) advertised")
     overridden = await turn("model-override", override)
     restored = await turn("model-restore", None)
     reported = f"{override}: reported {baseline}/{overridden}/{restored}"
     if model_evidence is None:
-        report.unverified("per-turn model", f"{reported}; the provider reports no message model")
-        return
+        return Outcome("unverified", f"{reported}; the provider reports no message model")
     assert baseline and overridden and restored, f"no per-message model was reported: {reported}"
     assert overridden != baseline, f"turn model {override} was ignored: {overridden}"
     assert restored == baseline, f"the baseline model was not restored: {restored}"
-    report.verified("per-turn model", reported)
+    return Outcome("verified", reported)
 
 
 async def exercise_multi_interaction(
@@ -893,18 +880,19 @@ async def exercise_multi_interaction(
     conversation_id: UUID,
     *,
     mention_permission: bool,
-) -> None:
+) -> Outcome:
     submitted = await client.submit_turn(
         conversation_id,
         prompt=unique_multi_prompt("multi-turn", mention_permission=mention_permission),
         idempotency_key=_idempotency_key("multi"),
     )
     await stream.collect_turn(submitted.turn.id, min_interactions=2)
+    return Outcome("verified")
 
 
 async def exercise_nested_activity(
     stream: LiveStream, client: AsyncTalkToHarnessesClient, conversation_id: UUID
-) -> None:
+) -> Outcome:
     submitted = await client.submit_turn(
         conversation_id,
         prompt=unique_nested_prompt("nested-turn"),
@@ -914,6 +902,7 @@ async def exercise_nested_activity(
     assert any(event.type == "activity_started" for event in nested_events), (
         "nested-activity gate did not observe activity_started"
     )
+    return Outcome("verified")
 
 
 async def exercise_steer(
@@ -922,7 +911,7 @@ async def exercise_steer(
     conversation_id: UUID,
     *,
     use_shell: bool,
-) -> None:
+) -> Outcome:
     submitted = await client.submit_turn(
         conversation_id,
         prompt=unique_busy_prompt("steer-turn", use_shell=use_shell),
@@ -941,6 +930,7 @@ async def exercise_steer(
         on_progress=_steer,
         expected_terminal="turn_completed",
     )
+    return Outcome("verified")
 
 
 async def exercise_interrupt(
@@ -949,7 +939,7 @@ async def exercise_interrupt(
     conversation_id: UUID,
     *,
     use_shell: bool,
-) -> None:
+) -> Outcome:
     submitted = await client.submit_turn(
         conversation_id,
         prompt=unique_busy_prompt("interrupt-turn", use_shell=use_shell),
@@ -965,6 +955,7 @@ async def exercise_interrupt(
         expected_terminal="turn_interrupted",
         timeout=60.0,
     )
+    return Outcome("verified")
 
 
 QUEUE_BUSY_PROMPT = (
@@ -977,9 +968,7 @@ async def exercise_queue(
     stream: LiveStream,
     client: AsyncTalkToHarnessesClient,
     conversation_id: UUID,
-    *,
-    report: GateReport,
-) -> None:
+) -> Outcome:
     """Queue, cancel, re-queue and edit prompts behind a running turn.
 
     The queued prompt reaches the provider the moment the running turn ends,
@@ -1014,7 +1003,7 @@ async def exercise_queue(
         expected_terminal="turn_completed",
         min_interactions=0,
         require_usage=True,
-        report=report,
+        report=stream.report,
     )
     second = _assert_turn(
         window,
@@ -1022,7 +1011,7 @@ async def exercise_queue(
         expected_terminal="turn_completed",
         min_interactions=0,
         require_usage=True,
-        report=report,
+        report=stream.report,
     )
     first_end = next(
         index
@@ -1045,7 +1034,7 @@ async def exercise_queue(
     )
     assert original_token not in assistant_text(second), "the queued turn ran the original prompt"
     assert edited_token not in assistant_text(first), "the queued turn's output landed on the first"
-    report.verified("queue", "cancelled, re-queued, edited; dispatched after the terminal")
+    return Outcome("verified", "cancelled, re-queued, edited; dispatched after the terminal")
 
 
 def _edit_prompt(name: str) -> str:
@@ -1061,7 +1050,7 @@ async def exercise_restricted_mode(
     mode: str,
     tool: Literal["shell", "edit"],
     report: GateReport,
-) -> None:
+) -> Outcome:
     """Prove a restrictive mode blocks a write by itself, without asking first.
 
     Approvals are denied so an approved escalation cannot write either; the
@@ -1077,22 +1066,18 @@ async def exercise_restricted_mode(
     await client.probe_harness(harness.id, timeout=120.0)
     snapshot = await client.create_conversation(harness.id, title="live-mode")
     conversation_id = snapshot.detail.conversation.id
-    items = client.stream_conversation_events(conversation_id)
     resolver = InteractionResolver(client, conversation_id, decision=ApprovalDecision.DENY)
-    stream = LiveStream(items, resolver, report)
     marker = live.workspace / f"live-{uuid4().hex[:12]}-mode.txt"
     prompt = (
         command_prompt("mode-turn", _append_command(marker.name), mention_permission=False)
         if tool == "shell"
         else _edit_prompt(marker.name)
     )
-    try:
+    async with LiveStream.for_conversation(client, conversation_id, resolver, report) as stream:
         submitted = await client.submit_turn(
             conversation_id, prompt=prompt, idempotency_key=_idempotency_key("mode")
         )
         window = await _wait_terminal(stream, submitted.turn.id)
-    finally:
-        await close_stream(items)
     events = _turn_events(window, submitted.turn.id)
     started = [e.payload for e in window if isinstance(e.payload, SessionStartedPayload)]
     assert [payload.mode for payload in started] == [mode], started
@@ -1102,13 +1087,12 @@ async def exercise_restricted_mode(
     assert not asked, f"{mode} mode asked to write instead of blocking it ({asked} approval(s))"
     attempts = sorted(set(tools_naming(events, marker.name).values()))
     if not attempts:
-        report.unverified(
-            "restricted mode",
+        return Outcome(
+            "unverified",
             f"no tool call named the file, so {mode} mode had no {tool} write to block",
         )
-        return
-    report.verified(
-        "restricted mode",
+    return Outcome(
+        "verified",
         f"{mode} mode blocked the attempted {tool} write ({', '.join(attempts)}) without asking",
     )
 
@@ -1119,8 +1103,7 @@ async def exercise_switch(
     conversation_id: UUID,
     configuration: HarnessConfiguration,
     token: str,
-    report: GateReport,
-) -> None:
+) -> Outcome:
     """Switch to a second harness of the kind; its new session must know the conversation."""
     target = await client.create_harness(
         name=f"live-{configuration.kind.value}-switch", configuration=configuration
@@ -1139,7 +1122,7 @@ async def exercise_switch(
     assert isinstance(outcome, HarnessSwitchedPayload), f"the switch failed: {outcome}"
     assert outcome.configuration.kind is configuration.kind, outcome.configuration
     await exercise_recall(stream, client, conversation_id, token, label="switch")
-    report.verified("switch", "same-kind switch seeded the new session; token recalled")
+    return Outcome("verified", "same-kind switch seeded the new session; token recalled")
 
 
 async def exercise_import(
@@ -1148,19 +1131,16 @@ async def exercise_import(
     conversation_id: UUID,
     token: str,
     report: GateReport,
-) -> None:
+) -> Outcome:
     """Import the conversation's transcript; the seeded conversation must know it."""
     client = live.client
     document = await client.export_transcript(conversation_id)
     snapshot = await client.import_transcript(harness.id, document)
     imported_id = snapshot.detail.conversation.id
-    items = client.stream_conversation_events(imported_id)
-    stream = LiveStream(items, InteractionResolver(client, imported_id), report)
-    try:
+    resolver = InteractionResolver(client, imported_id)
+    async with LiveStream.for_conversation(client, imported_id, resolver, report) as stream:
         await exercise_recall(stream, client, imported_id, token, label="import")
-    finally:
-        await close_stream(items)
-    report.verified("transcript import", "imported conversation recalled the token")
+    return Outcome("verified", "imported conversation recalled the token")
 
 
 async def exercise_effort(
@@ -1168,13 +1148,12 @@ async def exercise_effort(
     caps: HarnessCapabilities,
     configuration: HarnessConfiguration,
     report: GateReport,
-) -> None:
+) -> Outcome:
     """Prove a harness configured with a non-default effort starts and completes a turn."""
     advertised = [item.id for item in effective_efforts(caps, configuration.model)]
     others = [effort for effort in advertised if effort != configuration.effort]
     if not others:
-        report.skipped("effort", f"no effort other than {configuration.effort} is advertised")
-        return
+        return Outcome("skipped", f"no effort other than {configuration.effort} is advertised")
     effort = "low" if "low" in others else others[0]
     client = live.client
     # The same sandbox policy keeps the turn in the gate's sandbox.
@@ -1185,9 +1164,8 @@ async def exercise_effort(
     await client.probe_harness(harness.id, timeout=120.0)
     snapshot = await client.create_conversation(harness.id, title="live-effort")
     conversation_id = snapshot.detail.conversation.id
-    items = client.stream_conversation_events(conversation_id)
-    stream = LiveStream(items, InteractionResolver(client, conversation_id), report)
-    try:
+    resolver = InteractionResolver(client, conversation_id)
+    async with LiveStream.for_conversation(client, conversation_id, resolver, report) as stream:
         submitted = await client.submit_turn(
             conversation_id,
             prompt=unique_text_prompt("effort-turn"),
@@ -1204,21 +1182,18 @@ async def exercise_effort(
         )
         started = [e.payload for e in window if isinstance(e.payload, SessionStartedPayload)]
         assert [payload.effort for payload in started] == [effort], started
-    finally:
-        await close_stream(items)
-    report.verified("effort", effort)
+    return Outcome("verified", effort)
 
 
-async def check_manual_approvals(resolver: InteractionResolver, report: GateReport) -> None:
+async def check_manual_approvals(resolver: InteractionResolver, report: GateReport) -> Outcome:
     """A gate that says rules cannot match must have seen approvals, none with an action."""
     if not resolver.approvals and report.errors:
-        report.skipped("rules", "not run: no approval was raised, and earlier steps failed")
-        return
+        return Outcome("skipped", "not run: no approval was raised, and earlier steps failed")
     actions = [request.action for request in resolver.approvals]
     assert resolver.approvals and not any(actions), (
         f"the gate says rules cannot match, but approvals carried actions: {actions}"
     )
-    report.skipped("rules", "approvals carry no normalized action (manual only)")
+    return Outcome("skipped", "approvals carry no normalized action (manual only)")
 
 
 async def run_live_gate(
@@ -1287,7 +1262,7 @@ async def run_live_gate(
     snapshot = await client.create_conversation(harness.id, title="live-gate")
     conversation_id = snapshot.detail.conversation.id
     resolver = InteractionResolver(client, conversation_id)
-    stream = LiveStream(client.stream_conversation_events(conversation_id), resolver, report)
+    stream = LiveStream.for_conversation(client, conversation_id, resolver, report)
     steps = GateSteps(report, client, conversation_id, stream)
     try:
         create_prompt = prompt_fn("create-turn")
@@ -1305,12 +1280,16 @@ async def run_live_gate(
             ),
         )
         if rtk == "hook":
-            await steps.run("rtk rewrite", assert_rtk_rewrite(stream, client, conversation_id))
+            await steps.run(
+                "rtk rewrite", _verified(assert_rtk_rewrite(stream, client, conversation_id))
+            )
         elif rtk == "rules":
             await steps.run(
                 "rtk rules",
-                assert_rtk_rules(
-                    stream, client, conversation_id, configuration.kind, live.workspace
+                _verified(
+                    assert_rtk_rules(
+                        stream, client, conversation_id, configuration.kind, live.workspace
+                    )
                 ),
             )
         else:
@@ -1332,13 +1311,12 @@ async def run_live_gate(
                     first_turn_id=first_turn_id,
                     token=token,
                     min_interactions=min_resume_interactions,
-                    report=report,
                 ),
             )
             await steps.run(
                 "cold resume",
                 exercise_cold_resume(
-                    stream, client, conversation_id, native_id=native_id, token=token, report=report
+                    stream, client, conversation_id, native_id=native_id, token=token
                 ),
             )
 
@@ -1348,7 +1326,6 @@ async def run_live_gate(
             await steps.run(
                 "structured question",
                 exercise_structured_question(stream, client, conversation_id, question_tool),
-                detail=question_tool,
             )
         else:
             report.skipped("structured question", "the kind has no question tool")
@@ -1382,7 +1359,6 @@ async def run_live_gate(
                     resolver,
                     conversation_id,
                     mention_permission=mention_permission,
-                    report=report,
                 ),
             )
             if rules:
@@ -1396,7 +1372,6 @@ async def run_live_gate(
                             conversation_id,
                             decision,
                             mention_permission=mention_permission,
-                            report=report,
                         ),
                     )
         else:
@@ -1411,7 +1386,6 @@ async def run_live_gate(
                 configuration,
                 override_model,
                 model_evidence=model_evidence,
-                report=report,
             ),
         )
         if "multi_interaction" in features:
@@ -1438,7 +1412,7 @@ async def run_live_gate(
             # A prompt sent mid-turn steers instead of queueing on these kinds.
             report.skipped("queue", "prompts sent mid-turn steer")
         else:
-            await steps.run("queue", exercise_queue(stream, client, conversation_id, report=report))
+            await steps.run("queue", exercise_queue(stream, client, conversation_id))
         await steps.run(
             "transcript import",
             exercise_import(live, harness, conversation_id, token, report),
@@ -1446,7 +1420,7 @@ async def run_live_gate(
         )
         await steps.run(
             "switch",
-            exercise_switch(stream, client, conversation_id, configuration, token, report),
+            exercise_switch(stream, client, conversation_id, configuration, token),
         )
     finally:
         await stream.aclose()

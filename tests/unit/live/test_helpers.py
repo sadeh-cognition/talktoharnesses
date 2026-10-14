@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -61,6 +61,15 @@ def _stream(items: list[ConversationEvent]) -> AsyncIterator[ConversationEvent]:
     return _events()
 
 
+def _live(
+    items: AsyncIterator[ConversationEvent],
+    on_event: Callable[[ConversationEvent], Awaitable[None]],
+    report: GateReport | None = None,
+) -> LiveStream:
+    """A stream over ``items``; a reopen reads on from where they stopped."""
+    return LiveStream(lambda _sequence: items, on_event, report)
+
+
 @pytest.mark.asyncio
 async def test_collect_turn_answers_interaction_before_waiting_for_terminal() -> None:
     conversation_id = uuid4()
@@ -75,7 +84,7 @@ async def test_collect_turn_answers_interaction_before_waiting_for_terminal() ->
             resolved.append(payload.interaction_id)
             decisions.append(ApprovalDecision.ALLOW_ONCE)
 
-    stream = LiveStream(
+    stream = _live(
         _stream(
             [
                 _event(
@@ -120,7 +129,7 @@ async def test_collect_turn_rejects_invalid_live_evidence(terminal: str) -> None
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
-    stream = LiveStream(_stream([_event(conversation_id, 1, payload)]), on_event)
+    stream = _live(_stream([_event(conversation_id, 1, payload)]), on_event)
     with pytest.raises(AssertionError):
         await stream.collect_turn(turn_id, timeout=1.0, min_interactions=1)
 
@@ -139,7 +148,7 @@ async def test_collect_busy_turn_waits_for_target_turn_to_start() -> None:
     async def on_progress() -> None:
         progress_after.append(seen[-1])
 
-    stream = LiveStream(
+    stream = _live(
         _stream(
             [
                 _event(
@@ -188,10 +197,44 @@ async def test_wait_until_keeps_the_events_it_read_when_it_times_out() -> None:
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
-    stream = LiveStream(_hangs(), on_event)
+    stream = _live(_hangs(), on_event)
     with pytest.raises(StreamTimeout, match=r"within 0.05s; read \['turn_started'\]") as raised:
         await stream.wait_until(lambda _event: False, timeout=0.05)
     assert raised.value.events == [started]
+
+
+@pytest.mark.asyncio
+async def test_a_read_that_timed_out_reopens_the_stream_after_its_last_event() -> None:
+    conversation_id, turn_id = uuid4(), uuid4()
+    opened: list[int] = []
+
+    def open_items(sequence: int) -> AsyncIterator[ConversationEvent]:
+        opened.append(sequence)
+
+        async def _events() -> AsyncIterator[ConversationEvent]:
+            if sequence == 0:
+                yield _event(conversation_id, 1, TurnStartedPayload(turn_id=turn_id))
+                await asyncio.Event().wait()
+            yield _event(conversation_id, 2, TurnCompletedPayload(turn_id=turn_id))
+
+        return _events()
+
+    handled: list[int] = []
+
+    async def on_event(event: ConversationEvent) -> None:
+        handled.append(event.sequence)
+
+    stream = LiveStream(open_items, on_event)
+    with pytest.raises(StreamTimeout):
+        await stream.wait_until(lambda _event: False, timeout=0.05)
+    window = await stream.wait_until(lambda event: event.type == "turn_completed")
+    assert [event.sequence for event in window] == [2]
+    assert opened == [0, 1] and handled == [1, 2]
+    # After a skip the next read starts past the skipped events.
+    await stream.skip_to(5)
+    await stream.wait_until(lambda event: event.type == "turn_completed")
+    assert opened == [0, 1, 5]
+    await stream.aclose()
 
 
 @pytest.mark.asyncio
@@ -202,7 +245,7 @@ async def test_collect_turn_requires_meaningful_usage_before_terminal() -> None:
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
-    stream = LiveStream(
+    stream = _live(
         _stream(
             [
                 _event(
@@ -249,7 +292,7 @@ async def test_collect_turn_rejects_invalid_usage(case: str) -> None:
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
-    stream = LiveStream(
+    stream = _live(
         _stream(
             [
                 _event(conversation_id, sequence, payload)
@@ -270,7 +313,7 @@ async def test_collect_turn_raises_missing_usage_without_a_report() -> None:
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
-    stream = LiveStream(
+    stream = _live(
         _stream(
             [_event(conversation_id, 1, TurnCompletedPayload(turn_id=turn_id, terminal_reason="x"))]
         ),
@@ -289,7 +332,7 @@ async def test_collect_turn_records_missing_usage_in_the_report() -> None:
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
-    stream = LiveStream(
+    stream = _live(
         _stream(
             [_event(conversation_id, 1, TurnCompletedPayload(turn_id=turn_id, terminal_reason="x"))]
         ),
@@ -312,7 +355,7 @@ async def test_collect_turn_still_fails_other_checks_with_a_report() -> None:
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
-    stream = LiveStream(
+    stream = _live(
         _stream([_event(conversation_id, 1, payload)]), on_event, GateReport(gate="unit")
     )
     with pytest.raises(AssertionError) as raised:

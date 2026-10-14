@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Sequence
+from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -131,27 +131,95 @@ class StreamTimeout(TimeoutError):
 
 
 class LiveStream:
-    """Pull one SSE iterator sequentially and resolve interactions as they arrive."""
+    """Read a conversation's events in order and resolve interactions as they arrive.
+
+    The stream remembers the last event it read. A read that times out
+    cancels the underlying iterator, so the next read reopens it after that
+    event: a step that timed out does not cut the stream for the steps after
+    it. Use it as an async context manager, or ``aclose`` it, to close it.
+    """
 
     def __init__(
         self,
-        items: AsyncIterator[ConversationStreamItem],
+        open_items: Callable[[int], AsyncIterator[ConversationStreamItem]],
         on_event: Callable[[ConversationEvent], Awaitable[None]],
         report: GateReport | None = None,
+        *,
+        after_sequence: int = 0,
     ) -> None:
-        self._items = items
+        # ``open_items(sequence)`` streams the events after ``sequence``.
+        self._open_items = open_items
+        self._items: AsyncIterator[ConversationStreamItem] | None = None
         self._on_event = on_event
+        self.sequence = after_sequence
         # With a report, a turn without usage is recorded there and the gate
         # fails at its end; without one it fails at once.
         self.report = report
 
-    async def reopen(self, items: AsyncIterator[ConversationStreamItem]) -> None:
-        """Read from ``items`` instead; a failed step may have cut the old stream mid-turn."""
-        await close_stream(self._items)
-        self._items = items
+    @classmethod
+    def for_conversation(
+        cls,
+        client: AsyncTalkToHarnessesClient,
+        conversation_id: UUID,
+        on_event: Callable[[ConversationEvent], Awaitable[None]],
+        report: GateReport | None = None,
+        *,
+        after_sequence: int = 0,
+    ) -> LiveStream:
+        return cls(
+            lambda sequence: client.stream_conversation_events(
+                conversation_id, after_sequence=sequence
+            ),
+            on_event,
+            report,
+            after_sequence=after_sequence,
+        )
+
+    async def __aenter__(self) -> LiveStream:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
+
+    async def skip_to(self, sequence: int) -> None:
+        """Read only the events after ``sequence``; earlier ones are neither read nor answered."""
+        await self.aclose()
+        self.sequence = sequence
 
     async def aclose(self) -> None:
-        await close_stream(self._items)
+        items, self._items = self._items, None
+        await close_stream(items)
+
+    async def _events(self) -> AsyncGenerator[ConversationEvent]:
+        if self._items is None:
+            self._items = self._open_items(self.sequence)
+        async for item in self._items:
+            if not isinstance(item, ConversationEvent):
+                continue
+            # Advanced before the event is handled: a read cancelled while it
+            # answers an interaction must not answer it again after reopening.
+            self.sequence = item.sequence
+            await self._on_event(item)
+            yield item
+        raise AssertionError("live event stream ended before expected event")
+
+    async def _read(
+        self, handle: Callable[[ConversationEvent], Awaitable[bool]], timeout: float
+    ) -> None:
+        """Handle events until ``handle`` returns true; reopen next time if it times out."""
+
+        async def _run() -> None:
+            async with aclosing(self._events()) as events:
+                async for event in events:
+                    if await handle(event):
+                        return
+
+        try:
+            await asyncio.wait_for(_run(), timeout=timeout)
+        except TimeoutError:
+            # The cancelled read ended the iterator.
+            await self.aclose()
+            raise
 
     async def wait_until(
         self,
@@ -161,18 +229,12 @@ class LiveStream:
     ) -> list[ConversationEvent]:
         collected: list[ConversationEvent] = []
 
-        async def _run() -> None:
-            async for item in self._items:
-                if not isinstance(item, ConversationEvent):
-                    continue
-                collected.append(item)
-                await self._on_event(item)
-                if predicate(item):
-                    return
-            raise AssertionError("live event stream ended before expected event")
+        async def handle(event: ConversationEvent) -> bool:
+            collected.append(event)
+            return predicate(event)
 
         try:
-            await asyncio.wait_for(_run(), timeout=timeout)
+            await self._read(handle, timeout)
         except TimeoutError:
             raise StreamTimeout(timeout, collected) from None
         return collected
@@ -210,27 +272,19 @@ class LiveStream:
         collected: list[ConversationEvent] = []
         progressed = False
 
-        async def _run() -> None:
+        async def handle(event: ConversationEvent) -> bool:
             nonlocal progressed
-            async for item in self._items:
-                if not isinstance(item, ConversationEvent):
-                    continue
-                collected.append(item)
-                await self._on_event(item)
-                if (
-                    not progressed
-                    and item.type == "turn_started"
-                    and event_turn_id(item) == turn_id
-                ):
-                    progressed = True
-                    await on_progress()
-                if item.type in TERMINAL_TYPES and event_turn_id(item) == turn_id:
-                    assert item.type == expected_terminal, f"live turn ended with {item.type}"
-                    return
-            raise AssertionError("live event stream ended before expected event")
+            collected.append(event)
+            if not progressed and event.type == "turn_started" and event_turn_id(event) == turn_id:
+                progressed = True
+                await on_progress()
+            if event.type in TERMINAL_TYPES and event_turn_id(event) == turn_id:
+                assert event.type == expected_terminal, f"live turn ended with {event.type}"
+                return True
+            return False
 
         try:
-            await asyncio.wait_for(_run(), timeout=timeout)
+            await self._read(handle, timeout)
         except TimeoutError:
             raise AssertionError(
                 f"busy turn did not end {expected_terminal} within {timeout}s; "
