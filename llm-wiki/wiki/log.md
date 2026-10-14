@@ -908,3 +908,19 @@ Against baseline `bc3e7f5` plus this working tree:
   [Project sandbox policies](requirements/project-sandbox-policies.md),
   [Unified harness adapters](capabilities/unified-harness-adapters.md) and
   [Compatibility and adapters](maps/compatibility-and-adapters.md).
+
+## [2026-10-14] update | Live gates run past failed steps
+
+- A failed live-gate step no longer ends the gate. `GateSteps` in
+  tests/live/gate.py records it as `failed` with the live-test line that
+  raised it, settles the gate's conversation (queued prompts cancelled, the
+  running turn interrupted, the event stream reopened after the settled
+  sequence) and runs the remaining steps; steps that need a failed step's
+  result are reported as not run, and so are the steps that run turns once
+  the conversation does not settle or two steps in a row time out. `GateFailures` raises every failure at the
+  end, and `MissingUsage` is raised only when no step failed, so Cursor's
+  strict expected failure still fails on any other fault.
+- Motivation: the default Grok gate stopped at `allow_session` and the Cursor
+  gate at its RTK step, so neither had run its later steps live.
+- Source added: [Live testing: gates that run past failed steps](../raw/engineering/live-testing-step-failures.md).
+  Updated [Testing guidelines](operations/testing-guidelines.md).

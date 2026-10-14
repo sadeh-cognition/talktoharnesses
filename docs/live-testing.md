@@ -105,9 +105,25 @@ kind supports:
 | `override_model` | the per-turn model to switch to; by default one the probe advertises |
 
 Every step is recorded in a step report as `verified`, `unverified` (it ran
-but the provider gives no evidence), or `skipped` with the reason. The live
-conftest prints every gate's report at the end of the run, `-q` included, so a
-passing run says what it proved.
+but the provider gives no evidence), `skipped` with the reason, or `failed`
+with the error and the live-test line that raised it. The live conftest prints
+every gate's report at the end of the run, `-q` included, so a passing run says
+what it proved and a failing one names every failed step.
+
+Only a failure while creating and probing the harness stops the gate. After a
+failed step the gate settles its conversation (cancels queued prompts,
+interrupts the running turn, waits until it is idle), reopens its event stream
+after the settled sequence, and runs the remaining steps; steps that need a
+failed step's result, such as the resumes without a create session, are
+reported `skipped` as not run. Settling retries transient API and connection
+errors, and waits out background activity a turn left running, since a prompt
+sent meanwhile only queues behind it. If the conversation does not settle, the
+later steps that run turns in the gate's sandbox or read its conversation are
+not run, and the settle error is raised with the failures; checks of what
+earlier steps recorded still run. Two steps in a row that time out stop the
+steps that run turns the same way, so a stalled provider fails the gate in
+minutes instead of waiting out every step. At the end the gate raises
+`GateFailures`, an exception group with each failure noted with its step.
 
 1. Create a harness and probe it. Assert `supports_resume`, and that the probe
    advertises exactly `features`: a capability change must update the gate.
@@ -116,10 +132,11 @@ passing run says what it proved.
    `resolve_interaction`.
 3. Usage: every successful turn the gate checks must report `usage_updated`
    before its terminal event, with nonnegative values and at least one positive
-   one. A turn without it is recorded, and the gate raises `MissingUsage` after
-   every other step ran. Cursor's gate is `xfail(strict=True,
-   raises=MissingUsage)` because Cursor Agent omits usage over ACP: any other
-   failure is still a failure, and the marker fails once Cursor reports usage.
+   one. A turn without it is recorded, and the gate raises `MissingUsage` at
+   the end when no step failed (otherwise it joins `GateFailures`). Cursor's
+   gate is `xfail(strict=True, raises=MissingUsage)` because Cursor Agent omits
+   usage over ACP: any other failure is still a failure, and the marker fails
+   once Cursor reports usage.
 4. RTK: with a hook, `git status` must show up as `rtk git status` in the
    sandbox's `rtk gain --history`. With rules only, the rules file must hold
    RTK's rules, and a turn asked to check the git status (the gate makes the

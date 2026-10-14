@@ -51,8 +51,9 @@ def cursor_sandbox_environment(
 # Cursor Agent does not report token usage over ACP
 # (https://forum.cursor.com/t/160395; see the Cursor notes in
 # SUPPORTED_HARNESSES.md). The gate still runs every step and raises
-# MissingUsage only at the end, so any other failure is a real one; strict
-# xfail turns into a failure once Cursor sends usage, to remove this marker.
+# MissingUsage only when no step failed, so any other failure is a real one;
+# strict xfail turns into a failure once Cursor sends usage, to remove this
+# marker.
 @pytest.mark.xfail(
     strict=True,
     raises=MissingUsage,

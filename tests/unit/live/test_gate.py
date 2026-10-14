@@ -9,17 +9,30 @@ from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 from tests.live.gate import (
+    CreatedSession,
+    GateSteps,
+    check_manual_approvals,
     decision_offered,
     exercise_cancel,
+    exercise_create,
     exercise_restricted_mode,
+    settle,
     tools_naming,
 )
-from tests.live.helpers import InteractionResolver, LiveStream
-from tests.live.report import GateReport
+from tests.live.helpers import InteractionResolver, LiveStream, StreamTimeout
+from tests.live.report import GateFailures, GateReport
 
-from talktoharnesses.domain.enums import ApprovalDecision, HarnessKind, InteractionKind
+from talktoharnesses.client import APIError
+from talktoharnesses.domain.enums import (
+    ApprovalDecision,
+    ConversationStatus,
+    HarnessKind,
+    InteractionKind,
+    TurnStatus,
+)
 from talktoharnesses.domain.events import (
     ConversationEvent,
     InteractionRequestedPayload,
@@ -207,3 +220,269 @@ async def test_restricted_mode_verifies_a_blocked_write_attempt(tmp_path: Path) 
     [step] = report.steps
     assert step.status == "verified"
     assert step.detail == "plan mode blocked the attempted edit write (Write) without asking"
+
+
+def _snapshot(
+    sequence: int,
+    *,
+    active: UUID | None = None,
+    queued: bool = False,
+    status: ConversationStatus = ConversationStatus.IDLE,
+) -> Any:
+    turns = (SimpleNamespace(status=TurnStatus.QUEUED),) if queued else ()
+    conversation = SimpleNamespace(active_turn_id=active, status=status)
+    return SimpleNamespace(
+        sequence=sequence, detail=SimpleNamespace(conversation=conversation, turns=turns)
+    )
+
+
+class _ConversationClient:
+    """Serves conversation snapshots in order (the last repeats) and records settle calls."""
+
+    def __init__(self, *snapshots: Any) -> None:
+        self.snapshots = list(snapshots)
+        self.calls: list[str] = []
+        self.reopened_after: list[int] = []
+
+    async def get_conversation(self, conversation_id: UUID) -> Any:
+        self.calls.append("get")
+        item = self.snapshots.pop(0) if len(self.snapshots) > 1 else self.snapshots[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def interrupt(self, conversation_id: UUID) -> None:
+        self.calls.append("interrupt")
+
+    async def cancel_queued_prompt(self, conversation_id: UUID) -> None:
+        self.calls.append("cancel_queued")
+
+    def stream_conversation_events(
+        self, conversation_id: UUID, *, after_sequence: int = 0
+    ) -> AsyncIterator[ConversationEvent]:
+        self.reopened_after.append(after_sequence)
+        return _stream([])
+
+
+def _steps(client: _ConversationClient) -> tuple[GateSteps, GateReport]:
+    report = GateReport("unit")
+
+    async def on_event(_event: ConversationEvent) -> None:
+        return None
+
+    stream = LiveStream(_stream([]), on_event, report)
+    return GateSteps(report, cast(Any, client), uuid4(), stream), report
+
+
+async def _fails() -> None:
+    decision_offered([], ApprovalDecision.CANCEL, "cancel")
+
+
+async def _passes() -> None:
+    return None
+
+
+@pytest.mark.asyncio
+async def test_a_failed_step_is_recorded_and_the_next_steps_still_run() -> None:
+    client = _ConversationClient(_snapshot(7))
+    steps, report = _steps(client)
+
+    async def records_its_own_outcome() -> None:
+        report.skipped("queue", "prompts sent mid-turn steer")
+
+    await steps.run("cancel", _fails())
+    await steps.run("mcp", _passes())
+    await steps.run("queue", records_its_own_outcome())
+    await steps.run("structured question", _passes(), detail="AskUserQuestion")
+
+    statuses = [(step.name, step.status, step.detail) for step in report.steps]
+    assert statuses[1:] == [
+        ("mcp", "verified", ""),
+        ("queue", "skipped", "prompts sent mid-turn steer"),
+        ("structured question", "verified", "AskUserQuestion"),
+    ]
+    name, status, detail = statuses[0]
+    assert (name, status) == ("cancel", "failed")
+    # The detail names the live-test line that raised.
+    assert detail.startswith("gate.py:") and "AssertionError: the cancel turn raised no" in detail
+    # The idle conversation needed no interrupt; the stream reopened after its sequence.
+    assert client.calls == ["get"]
+    assert client.reopened_after == [7]
+    with pytest.raises(GateFailures, match="live gate steps failed: cancel"):
+        report.raise_for_failures()
+
+
+@pytest.mark.asyncio
+async def test_a_failure_outside_the_gate_conversation_settles_nothing() -> None:
+    client = _ConversationClient(_snapshot(7))
+    steps, report = _steps(client)
+    await steps.run("allow_session", _fails(), uses="sandbox")
+    assert [step.status for step in report.steps] == ["failed"]
+    assert client.calls == [] and client.reopened_after == []
+
+
+@pytest.mark.asyncio
+async def test_steps_that_run_turns_are_not_run_on_an_unsettled_conversation() -> None:
+    client = _ConversationClient(RuntimeError("proxy unreachable"))
+    steps, report = _steps(client)
+    ran: list[str] = []
+
+    async def step(name: str) -> None:
+        ran.append(name)
+
+    await steps.run("cold resume", _fails())
+    await steps.run("mcp", step("mcp"))
+    await steps.run("effort", step("effort"), uses="sandbox")
+    await steps.run("rules", step("rules"), uses="nothing")
+
+    assert ran == ["rules"]
+    assert [(step.name, step.status) for step in report.steps] == [
+        ("cold resume", "failed"),
+        ("mcp", "skipped"),
+        ("effort", "skipped"),
+        ("rules", "verified"),
+    ]
+    skipped = report.steps[1].detail
+    assert skipped.startswith("not run: the conversation did not settle after cold resume failed")
+    assert skipped.endswith("RuntimeError: proxy unreachable)")
+    assert client.reopened_after == []
+    # The settle failure is raised with the step failures, traceback and all.
+    with pytest.raises(GateFailures) as raised:
+        report.raise_for_failures()
+    unsettled = raised.value.exceptions[1]
+    assert isinstance(unsettled, RuntimeError)
+    assert unsettled.__notes__ == ["live gate: settling after cold resume failed"]
+
+
+@pytest.mark.asyncio
+async def test_steps_that_time_out_in_a_row_stop_the_turns_after_them() -> None:
+    client = _ConversationClient(_snapshot(7))
+    steps, report = _steps(client)
+    ran: list[str] = []
+
+    async def times_out() -> None:
+        raise TimeoutError
+
+    async def step(name: str) -> None:
+        ran.append(name)
+
+    await steps.run("cancel", times_out())
+    await steps.run("mcp", step("mcp"))
+    await steps.run("deny", times_out())
+    await steps.run("steer", times_out())
+    await steps.run("effort", step("effort"), uses="sandbox")
+    await steps.run("rules", step("rules"), uses="nothing")
+
+    # A step that passes between timeouts resets the count.
+    assert ran == ["mcp", "rules"]
+    statuses = [(step.name, step.status) for step in report.steps]
+    assert statuses == [
+        ("cancel", "failed"),
+        ("mcp", "verified"),
+        ("deny", "failed"),
+        ("steer", "failed"),
+        ("effort", "skipped"),
+        ("rules", "verified"),
+    ]
+    assert report.steps[4].detail == (
+        "not run: 2 steps in a row timed out, up to steer; the provider looks stalled"
+    )
+    # The stalled step's conversation is not settled: nothing runs in it again.
+    assert client.reopened_after == [7, 7]
+
+
+@pytest.mark.asyncio
+async def test_settle_retries_transient_failures() -> None:
+    client = _ConversationClient(
+        APIError(503, "database_busy", "database is locked"),
+        httpx.ReadTimeout("read timed out"),
+        _snapshot(6),
+    )
+    assert await settle(cast(Any, client), uuid4(), poll=0) == 6
+    assert client.calls == ["get", "get", "get"]
+
+
+@pytest.mark.asyncio
+async def test_settle_cancels_queued_prompts_and_interrupts_the_turn_once() -> None:
+    turn_id = uuid4()
+    client = _ConversationClient(
+        _snapshot(3, active=turn_id, queued=True, status=ConversationStatus.RUNNING),
+        _snapshot(4, active=turn_id, status=ConversationStatus.RUNNING),
+        _snapshot(5, status=ConversationStatus.RUNNING),
+        _snapshot(6),
+    )
+    assert await settle(cast(Any, client), uuid4(), poll=0) == 6
+    assert client.calls == ["get", "cancel_queued", "interrupt", "get", "get", "get"]
+
+
+@pytest.mark.asyncio
+async def test_settle_gives_up_on_a_turn_that_never_ends() -> None:
+    client = _ConversationClient(_snapshot(3, active=uuid4(), status=ConversationStatus.RUNNING))
+    with pytest.raises(TimeoutError):
+        await settle(cast(Any, client), uuid4(), timeout=0.05, poll=0.01)
+    assert client.calls.count("interrupt") == 1
+
+
+@pytest.mark.asyncio
+async def test_create_keeps_its_session_when_its_checks_fail() -> None:
+    conversation_id, turn_id = uuid4(), uuid4()
+    client = _FakeClient(turn_id, conversation_id)
+    started = SessionStartedPayload(
+        binding_id=uuid4(), native_session_id="native-1", harness_kind=HarnessKind.CURSOR
+    )
+    events = [
+        _event(conversation_id, 1, started),
+        _event(conversation_id, 2, TurnCompletedPayload(turn_id=turn_id)),
+    ]
+    resolver = InteractionResolver(cast(Any, client), conversation_id)
+    created = CreatedSession()
+    with pytest.raises(AssertionError, match="0 interactions"):
+        await exercise_create(
+            LiveStream(_stream(events), resolver, GateReport("unit")),
+            cast(Any, client),
+            conversation_id,
+            "create-turn token=0123456789ab",
+            min_interactions=1,
+            created=created,
+        )
+    assert (created.turn_id, created.native_id) == (turn_id, "native-1")
+
+
+@pytest.mark.asyncio
+async def test_create_keeps_its_session_when_its_turn_times_out() -> None:
+    conversation_id, turn_id = uuid4(), uuid4()
+    client = _FakeClient(turn_id, conversation_id)
+    started = SessionStartedPayload(
+        binding_id=uuid4(), native_session_id="native-1", harness_kind=HarnessKind.CURSOR
+    )
+    read = [_event(conversation_id, 1, started)]
+
+    class _TimesOut(LiveStream):
+        async def wait_until(self, predicate: Any, *, timeout: float = 180.0) -> Any:
+            raise StreamTimeout(timeout, read)
+
+    resolver = InteractionResolver(cast(Any, client), conversation_id)
+    created = CreatedSession()
+    with pytest.raises(StreamTimeout, match=r"read \['session_started'\]"):
+        await exercise_create(
+            _TimesOut(_stream([]), resolver, GateReport("unit")),
+            cast(Any, client),
+            conversation_id,
+            "create-turn token=0123456789ab",
+            min_interactions=1,
+            created=created,
+        )
+    assert (created.turn_id, created.native_id) == (turn_id, "native-1")
+
+
+@pytest.mark.asyncio
+async def test_manual_approvals_are_not_checked_when_no_step_raised_one() -> None:
+    resolver = InteractionResolver(cast(Any, None), uuid4())
+    report = GateReport("unit")
+    report.failed("deny", AssertionError("the deny turn raised no approval"))
+    await check_manual_approvals(resolver, report)
+    assert report.steps[-1].status == "skipped"
+    assert report.steps[-1].detail.startswith("not run: no approval was raised")
+    # Without an earlier failure, no approvals at all fails the check.
+    with pytest.raises(AssertionError, match="approvals carried actions"):
+        await check_manual_approvals(resolver, GateReport("unit"))

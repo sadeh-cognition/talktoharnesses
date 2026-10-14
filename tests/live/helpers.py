@@ -120,6 +120,16 @@ def isolated_sandbox_environment(
             client.close()
 
 
+class StreamTimeout(TimeoutError):
+    """``LiveStream.wait_until`` timed out; ``events`` holds what it read until then."""
+
+    def __init__(self, timeout: float, events: list[ConversationEvent]) -> None:
+        super().__init__(
+            f"no expected event within {timeout}s; read {[event.type for event in events]}"
+        )
+        self.events = events
+
+
 class LiveStream:
     """Pull one SSE iterator sequentially and resolve interactions as they arrive."""
 
@@ -134,6 +144,14 @@ class LiveStream:
         # With a report, a turn without usage is recorded there and the gate
         # fails at its end; without one it fails at once.
         self.report = report
+
+    async def reopen(self, items: AsyncIterator[ConversationStreamItem]) -> None:
+        """Read from ``items`` instead; a failed step may have cut the old stream mid-turn."""
+        await close_stream(self._items)
+        self._items = items
+
+    async def aclose(self) -> None:
+        await close_stream(self._items)
 
     async def wait_until(
         self,
@@ -153,7 +171,10 @@ class LiveStream:
                     return
             raise AssertionError("live event stream ended before expected event")
 
-        await asyncio.wait_for(_run(), timeout=timeout)
+        try:
+            await asyncio.wait_for(_run(), timeout=timeout)
+        except TimeoutError:
+            raise StreamTimeout(timeout, collected) from None
         return collected
 
     async def collect_turn(

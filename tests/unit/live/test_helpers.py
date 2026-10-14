@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -9,8 +10,8 @@ from uuid import UUID, uuid4
 
 import pytest
 from tests.live.gate import advertised_features
-from tests.live.helpers import InteractionResolver, LiveStream, rule_matcher
-from tests.live.report import GateReport, MissingUsage, format_reports
+from tests.live.helpers import InteractionResolver, LiveStream, StreamTimeout, rule_matcher
+from tests.live.report import GateFailures, GateReport, MissingUsage, format_reports
 
 from talktoharnesses.domain.enums import (
     ApprovalDecision,
@@ -176,6 +177,24 @@ async def test_collect_busy_turn_waits_for_target_turn_to_start() -> None:
 
 
 @pytest.mark.asyncio
+async def test_wait_until_keeps_the_events_it_read_when_it_times_out() -> None:
+    conversation_id = uuid4()
+    started = _event(conversation_id, 1, TurnStartedPayload(turn_id=uuid4()))
+
+    async def _hangs() -> AsyncIterator[ConversationEvent]:
+        yield started
+        await asyncio.Event().wait()
+
+    async def on_event(_event: ConversationEvent) -> None:
+        return None
+
+    stream = LiveStream(_hangs(), on_event)
+    with pytest.raises(StreamTimeout, match=r"within 0.05s; read \['turn_started'\]") as raised:
+        await stream.wait_until(lambda _event: False, timeout=0.05)
+    assert raised.value.events == [started]
+
+
+@pytest.mark.asyncio
 async def test_collect_turn_requires_meaningful_usage_before_terminal() -> None:
     conversation_id = uuid4()
     turn_id = uuid4()
@@ -281,7 +300,7 @@ async def test_collect_turn_records_missing_usage_in_the_report() -> None:
     assert [event.type for event in events] == ["turn_completed"]
     assert len(report.usage_failures) == 1
     with pytest.raises(MissingUsage):
-        report.raise_missing_usage()
+        report.raise_for_failures()
 
 
 @pytest.mark.asyncio
@@ -430,11 +449,40 @@ def test_format_reports_lists_every_step_and_usage_gap() -> None:
     report.verified("create")
     report.unverified("per-turn model", "no message model")
     report.skipped("queue", "prompts sent mid-turn steer")
+    report.failed("cancel", AssertionError("the turn ended\n  with turn_completed"))
+    report.failed("switch", AssertionError("x" * 400))
     report.usage_failures.append("turn 1: no usage")
     assert format_reports([report]) == [
         "tests/live/test_x.py::test_gate",
         "  verified   create",
         "  unverified per-turn model: no message model",
         "  skipped    queue: prompts sent mid-turn steer",
+        "  failed     cancel: AssertionError: the turn ended with turn_completed",
+        f"  failed     switch: AssertionError: {'x' * 281}...",
         "  no usage   turn 1: no usage",
     ]
+
+
+def test_failed_steps_raise_together_with_missing_usage() -> None:
+    report = GateReport(gate="unit")
+    report.failed("rtk rewrite", AssertionError("rtk did not rewrite"))
+    report.verified("warm resume")
+    report.failed("cold resume", TimeoutError())
+    report.usage_failures.append("turn 1: no usage")
+    with pytest.raises(GateFailures) as raised:
+        report.raise_for_failures()
+    group = raised.value
+    # An xfail(raises=MissingUsage) gate must still fail when a step failed.
+    assert not isinstance(group, MissingUsage)
+    assert str(group).startswith("live gate steps failed: rtk rewrite, cold resume")
+    rtk, cold, usage = group.exceptions
+    assert rtk.__notes__ == ["live gate step: rtk rewrite"]
+    assert isinstance(cold, TimeoutError) and cold.__notes__ == ["live gate step: cold resume"]
+    assert isinstance(usage, MissingUsage) and str(usage) == "turn 1: no usage"
+
+
+def test_a_report_without_failures_raises_nothing() -> None:
+    report = GateReport(gate="unit")
+    report.verified("create")
+    report.skipped("queue", "prompts sent mid-turn steer")
+    report.raise_for_failures()
