@@ -738,9 +738,39 @@ async def exercise_rule(
     *,
     mention_permission: bool,
 ) -> Outcome:
-    """Answer an approval with a rule, then prove the rule resolves the same request itself."""
-    client = live.client
+    """Answer an approval with a rule, then prove the rule resolves the same request itself.
+
+    The rule is made only for the approval naming this step's command: the
+    model may also call an earlier turn's tool (the MCP tool, say), whose
+    approval is allowed once and plays no part in the step.
+    """
     marker = live.workspace / f"live-{uuid4().hex[:12]}-rule-{decision.value}.txt"
+    resolver.target = marker.name
+    try:
+        return await _exercise_rule(
+            live,
+            stream,
+            resolver,
+            conversation_id,
+            decision,
+            marker,
+            mention_permission=mention_permission,
+        )
+    finally:
+        resolver.target = None
+
+
+async def _exercise_rule(
+    live: LiveHttp,
+    stream: LiveStream,
+    resolver: InteractionResolver,
+    conversation_id: UUID,
+    decision: ApprovalRuleDecision,
+    marker: Path,
+    *,
+    mention_permission: bool,
+) -> Outcome:
+    client = live.client
     prompt = command_prompt(
         f"rule-{decision.value}",
         _append_command(marker.name),
@@ -763,7 +793,8 @@ async def exercise_rule(
         resolver.prefer = None
         resolver.decision = ApprovalDecision.ALLOW_ONCE
         resolver.rule = None
-    if not decision_offered(resolver.approvals[before:], immediate, f"{decision.value} rule"):
+    requests = [request for request in resolver.approvals[before:] if resolver.targets(request)]
+    if not decision_offered(requests, immediate, f"{decision.value} rule"):
         return Outcome("skipped", f"the approval does not offer {immediate.value}")
     assert _approvals_naming(_turn_events(window, first.turn.id), marker.name), (
         f"the {decision.value} rule's first run raised no approval for the command"
@@ -780,15 +811,27 @@ async def exercise_rule(
         try:
             window = await _wait_terminal(stream, again.turn.id, timeout=150.0)
         except TimeoutError:
-            actions = [request.action for request in resolver.approvals[held:]]
+            actions = [
+                request.action for request in resolver.approvals[held:] if resolver.targets(request)
+            ]
             raise AssertionError(
                 f"the {decision.value} rule resolved nothing; held approvals' actions {actions}"
             ) from None
     finally:
         resolver.hold = False
     events = _turn_events(window, again.turn.id)
+    targeted = {
+        event.payload.interaction_id
+        for event in events
+        if isinstance(event.payload, InteractionRequestedPayload)
+        and isinstance(event.payload.request, ApprovalRequestPayload)
+        and resolver.targets(event.payload.request)
+    }
     resolutions = [
-        event.payload for event in events if isinstance(event.payload, InteractionResolvedPayload)
+        event.payload
+        for event in events
+        if isinstance(event.payload, InteractionResolvedPayload)
+        and event.payload.interaction_id in targeted
     ]
     assert resolutions, f"the rule's second run raised no approval: {[e.type for e in events]}"
     assert all(item.automatic and item.decision is immediate for item in resolutions), (

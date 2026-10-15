@@ -168,8 +168,11 @@ the steps after it. At the end the gate raises
    - **Rules** — an approval answered with a conversation-scoped allow rule,
      then with a deny rule (created through the rules endpoint): the second run
      of each command must be resolved automatically, and its audit must name the
-     rule. A kind whose approvals carry no normalized action states
-     `rules=False`, and its approvals must then carry none.
+     rule. Only the approval naming the step's command gets the rule; any
+     other approval in those turns (the model calling the MCP tool again, say)
+     is allowed once and plays no part in the step. A kind whose approvals
+     carry no normalized action states `rules=False`, and its approvals must
+     then carry none.
    - **Per-turn model** — a baseline turn, a turn with `override_model`, and a
      turn without one. With `model_evidence="message"` the reported model must
      change and be restored; otherwise the step is `unverified`.

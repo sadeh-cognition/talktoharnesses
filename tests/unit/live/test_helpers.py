@@ -440,6 +440,29 @@ async def test_resolver_creates_a_conversation_rule_from_the_action() -> None:
 
 
 @pytest.mark.asyncio
+async def test_resolver_applies_its_policy_only_to_the_target() -> None:
+    conversation_id = uuid4()
+    client = _FakeClient()
+    resolver = InteractionResolver(
+        cast(Any, client),
+        conversation_id,
+        rule=ApprovalRuleDecision.ALLOW,
+        hold=True,
+        target="live-abc-rule-allow.txt",
+    )
+    # Another tool's approval, with no action, is allowed once and makes no rule.
+    await resolver(_approval(conversation_id, (ApprovalDecision.ALLOW_ONCE,)))
+    assert len(client.calls) == 1
+    assert client.calls[0]["decision"] is ApprovalDecision.ALLOW_ONCE
+    assert client.calls[0]["create_rule"] is None
+    # The step's own command is held for its rule.
+    action = CommandApprovalAction(argv=("python3", "live-abc-rule-allow.txt"))
+    await resolver(_approval(conversation_id, (ApprovalDecision.ALLOW_ONCE,), action))
+    assert len(client.calls) == 1
+    assert [resolver.targets(request) for request in resolver.approvals] == [False, True]
+
+
+@pytest.mark.asyncio
 async def test_resolver_rejects_a_rule_for_an_approval_without_action() -> None:
     conversation_id = uuid4()
     resolver = InteractionResolver(

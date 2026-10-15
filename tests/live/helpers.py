@@ -636,6 +636,10 @@ class InteractionResolver:
     # With ``hold`` set, approvals are recorded but left for a rule to resolve:
     # a manual answer could win the race against the automatic one.
     hold: bool = False
+    # With ``target`` set, ``rule``, ``prefer``, ``decision`` and ``hold`` apply
+    # only to approvals that name it; any other approval (the model calling an
+    # earlier turn's MCP tool again, say) is allowed once.
+    target: str | None = None
     # (interaction kind, approval decision or None for a question), in order.
     resolved: list[tuple[str, ApprovalDecision | None]] = field(
         default_factory=list[tuple[str, ApprovalDecision | None]]
@@ -653,6 +657,10 @@ class InteractionResolver:
             self.resolved.append((request.kind, None))
             return
         self.approvals.append(request)
+        if not self.targets(request):
+            await resolve_interaction(self.client, self.conversation_id, event)
+            self.resolved.append((request.kind, ApprovalDecision.ALLOW_ONCE))
+            return
         if self.hold:
             return
         create_rule = None
@@ -683,6 +691,10 @@ class InteractionResolver:
             create_rule=create_rule,
         )
         self.resolved.append((request.kind, decision))
+
+    def targets(self, request: ApprovalRequestPayload) -> bool:
+        """Whether the step's policy applies to ``request``."""
+        return self.target is None or self.target in request.model_dump_json()
 
 
 def rule_matcher(action: ApprovalAction) -> ApprovalMatcher:
