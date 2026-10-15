@@ -468,3 +468,44 @@ def test_resumed_process_does_not_reuse_offset_derived_message_ids() -> None:
         if not isinstance(e, AssistantMessageStartedPayload)
     )
     assert not any(isinstance(e, AssistantMessageStartedPayload) for e in later)
+
+
+def test_permission_action_comes_from_the_tool_calls_own_input() -> None:
+    # Cursor's permission request names the tool call by id and title only;
+    # the command is in the tool call it reported first.
+    n = _n()
+    command = "python3 -c \"open('m.txt','a').write('x')\""
+    n.on_session_update(
+        {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "t1",
+                "title": f"`{command}`",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": {"command": command},
+            },
+        }
+    )
+    options = [
+        {"optionId": "allow-once", "kind": "allow_once"},
+        {"optionId": "reject-once", "kind": "reject_once"},
+    ]
+    asked = n.on_permission_request(
+        {"options": options, "toolCall": {"toolCallId": "t1", "title": f"`{command}`"}},
+        interaction_id=uuid4(),
+    )[0]
+    assert isinstance(asked, InteractionRequestedPayload)
+    assert isinstance(asked.request, ApprovalRequestPayload)
+    assert asked.request.action == CommandApprovalAction(argv=(command,))
+    assert asked.request.command_args == (command,)
+
+    # A tool call it never reported still carries no action.
+    unknown = n.on_permission_request(
+        {"options": options, "toolCall": {"toolCallId": "t2", "title": "`ls`"}},
+        interaction_id=uuid4(),
+    )[0]
+    assert isinstance(unknown, InteractionRequestedPayload)
+    assert isinstance(unknown.request, ApprovalRequestPayload)
+    assert unknown.request.action is None

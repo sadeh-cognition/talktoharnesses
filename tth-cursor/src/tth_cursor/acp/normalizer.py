@@ -92,6 +92,9 @@ class AcpSessionNormalizer:
         self._plan_id: UUID | None = None
         self._tools: dict[str, UUID] = {}
         self._tool_names: dict[str, str] = {}
+        # Each tool call's raw input, unredacted: Cursor's permission request
+        # names the tool call but carries no input of its own.
+        self._tool_inputs: dict[str, dict[str, Any]] = {}
         self._tool_outputs: dict[str, str] = {}
         self._tool_seqs: dict[str, int] = {}
         self._seen_native_ids: set[str] = set()
@@ -369,6 +372,8 @@ class AcpSessionNormalizer:
         self._tool_names[tool_call_id] = name
         raw_input = update.get("rawInput") or update.get("arguments")
         arguments: dict[str, Any] | None = _as_dict(raw_input) if raw_input is not None else {}
+        if arguments:
+            self._tool_inputs[tool_call_id] = arguments
         if arguments is None:
             arguments = {"value": raw_input}
         arguments = self._redact(arguments)
@@ -407,6 +412,9 @@ class AcpSessionNormalizer:
             tool_id = _stable_uuid(f"tool:{self._native_session_id}:{tool_call_id}")
             self._tools[tool_call_id] = tool_id
         name = self._tool_names.get(tool_call_id, str(update.get("title") or "tool"))
+        raw_input = _as_dict(update.get("rawInput"))
+        if raw_input:
+            self._tool_inputs[tool_call_id] = raw_input
         events: list[HarnessEvent] = []
         status = update.get("status")
         content = update.get("content")
@@ -598,6 +606,10 @@ class AcpSessionNormalizer:
         if tool_call is not None:
             raw_input = tool_call.get("rawInput")
             input_map = _as_dict(raw_input) if raw_input is not None else None
+            tool_call_id = tool_call.get("toolCallId")
+            if input_map is None and isinstance(tool_call_id, str):
+                # The input the tool call itself reported: still structured.
+                input_map = self._tool_inputs.get(tool_call_id)
             if input_map is not None:
                 if input_map.get("network") is True:
                     return NetworkApprovalAction()

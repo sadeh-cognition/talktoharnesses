@@ -26,7 +26,10 @@ CRUD endpoints manage `ApprovalRule` records. Matching uses canonical matcher fi
 A rule can match only an approval whose adapter fills the normalized
 `action`, taken from structured request fields and never from summaries or
 shell parsing. Codex fills it from the command argv and file-change paths;
-Grok and Cursor from ACP `rawInput`; Claude Code from the tool input (`Bash`
+Grok and Cursor from ACP `rawInput` (Cursor's permission request carries
+none, so Cursor takes the `rawInput` its earlier `tool_call` update reported
+for the same `toolCallId`; before 2026-10-15 its command approvals carried no
+action); Claude Code from the tool input (`Bash`
 `command`, `Write` as create, `Edit`/`MultiEdit`/`NotebookEdit` as modify);
 OpenCode from the permission's `metadata` (`bash` command, `edit` file path
 as modify, a single-file `apply_patch` by its add/update/delete type); Muse
@@ -55,6 +58,7 @@ manual too. Muse offers no `deny` choice on shell approvals, so a deny rule cann
 - `src/talktoharnesses/application/service.py` (approval rule methods)
 - `src/talktoharnesses/domain/approval_matching.py`
 - `src/talktoharnesses/django/api/routes.py`
+- `tth-cursor/src/tth_cursor/acp/normalizer.py` (`_normalize_approval_action`, falling back to the tool call's recorded input)
 
 ## Test evidence
 
@@ -62,6 +66,7 @@ manual too. Muse offers no `deny` choice on shell approvals, so a deny rule cann
 - `tests/live/gate.py` (`exercise_rule`: an allow and a deny rule resolve a real provider's second request automatically, and the audit names the rule)
 - `tests/unit/django/test_approval_api.py`
 - `tests/unit/domain/test_approval_matching.py`
+- `tth-cursor/tests/acp/test_normalizer.py` (`test_permission_action_comes_from_the_tool_calls_own_input`)
 
 `tests/orchestration/` is proposed by [Orchestration Interaction Test Harness](../analyses/orchestration-interaction-test-harness.md) and is not in the tree at the inspected commit.
 
