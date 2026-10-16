@@ -132,9 +132,10 @@ class ScopedSandboxManager:
                 raise DomainError(
                     ErrorCode.SANDBOX_POLICY_DENIED, "Host credentials cannot be mounted."
                 )
-        identity = json.dumps(
-            [ref.model_dump(mode="json"), configuration.kind.value, roots], sort_keys=True
-        )
+        parts: list[object] = [ref.model_dump(mode="json"), configuration.kind.value, roots]
+        if self.config.scope_namespace:
+            parts.append(self.config.scope_namespace)
+        identity = json.dumps(parts, sort_keys=True)
         name = SCOPE_PREFIX + hashlib.sha256(identity.encode()).hexdigest()[:24]
         # A scope being reclaimed comes back as a fresh instance afterwards.
         while (retiring := self._retiring.get(name)) is not None:

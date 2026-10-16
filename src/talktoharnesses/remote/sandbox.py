@@ -153,6 +153,10 @@ class SandboxConfig(BaseModel):
     # the scope gateways, which it then reaches by container name instead of
     # a published loopback port (a proxy in a container has no host loopback).
     gateway_network: str | None = None
+    # TTH_SCOPE_NAMESPACE: mixed into scope names, so proxies that share a
+    # Docker daemon never pick the same container, network or volume names
+    # for one project. Unset, scopes keep the names they always had.
+    scope_namespace: str | None = None
 
     @classmethod
     def from_env(cls, environ: dict[str, str] | None = None) -> SandboxConfig:
@@ -205,6 +209,7 @@ class SandboxConfig(BaseModel):
             ),
             host_path_map=host_path_map,
             gateway_network=env.get("TTH_GATEWAY_NETWORK", "").strip() or None,
+            scope_namespace=env.get("TTH_SCOPE_NAMESPACE", "").strip() or None,
         )
 
     def host_credentials(self, kind: HarnessKind, environ: Mapping[str, str]) -> HostCredentials:

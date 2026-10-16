@@ -13,6 +13,7 @@ from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.django.sandbox_store import DjangoSandboxStore
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.sandbox import SandboxConfig, SandboxRecordData
+from talktoharnesses.remote.scope_layout import SCOPE_NAME
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
 
 
@@ -236,3 +237,32 @@ async def test_run_directory_beside_the_project_is_a_writable_workspace(tmp_path
                 configuration.model_copy(update={"working_directory": str(cwd)})
             )
         assert failure.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_a_scope_namespace_keeps_proxies_on_one_daemon_apart(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    policies = DjangoSandboxPolicyStore()
+    revision = await policies.save(
+        "owner",
+        uuid4(),
+        SaveSandboxPolicy(policy=SandboxPolicy(project_root=str(root)), expected_revision=0),
+    )
+    configuration = HarnessConfiguration(
+        kind=HarnessKind.CODEX, working_directory=str(root), sandbox_policy=revision.ref
+    )
+
+    async def scope_name(environ: dict[str, str], state: str) -> str:
+        config = SandboxConfig.from_env({**environ, "TTH_SANDBOX_MOUNT_ROOTS": str(tmp_path)})
+        manager = ScopedSandboxManager(
+            config, store=DjangoSandboxStore(), policies=policies, state_root=tmp_path / state
+        )
+        return (await manager.for_configuration(configuration)).name
+
+    default = await scope_name({}, "first")
+    # A blank namespace is none: the names scopes always had.
+    assert await scope_name({"TTH_SCOPE_NAMESPACE": " "}, "second") == default
+    namespaced = await scope_name({"TTH_SCOPE_NAMESPACE": "scbench"}, "third")
+    assert namespaced != default
+    assert SCOPE_NAME.fullmatch(namespaced)

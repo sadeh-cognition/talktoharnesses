@@ -106,6 +106,15 @@ record whose gateway address belongs to another `TTH_GATEWAY_NETWORK` setting
 (the proxy moved into or out of a container) counts as not running, and the
 next preparation moves the gateway.
 
+Several proxies can share one Docker daemon, each with its own database and
+`TTH_SANDBOX_STATE_DIR`. A scope's name hashes its policy, kind and roots, so
+two proxies working on the same project would pick the same container, network
+and volume names, and each one's reaper would treat the other's scope as its
+own idle one. `TTH_SCOPE_NAMESPACE`, when set, joins that hash and keeps the
+names apart; unset or blank, scopes keep the names they always had. The second
+proxy sets it; Agentbahn's SCBench installation, which runs its own copy of
+Agentbahn's development stack, uses `scbench`.
+
 Evidence: `deploy/proxy.Dockerfile`, `deploy/proxy-entrypoint.sh`,
 `docker-bake.hcl`, `src/talktoharnesses/remote/host_paths.py`,
 `src/talktoharnesses/remote/isolated_sandbox.py`,
@@ -115,7 +124,8 @@ and the operator
 contract in the repository's `deploy/README.md` (Running the proxy in a
 container). Tests: `tests/unit/remote/test_host_paths.py`,
 `tests/unit/remote/test_isolated_sandbox.py`, `tests/unit/test_host_settings.py`
-`tests/unit/django/test_issue_token_command.py` and
+`tests/unit/django/test_issue_token_command.py`,
+`tests/unit/remote/test_scoped_sandboxes.py` (the scope namespace) and
 `tests/test_render_dockerfiles.py`. On 2026-10-09 a spike on WSL2 with
 Docker Desktop (daemon 29.8.2) ran the container on a user-defined network
 with the socket, a scratch Git project and `~/.claude` mounted at their host

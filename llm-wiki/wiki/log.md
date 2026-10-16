@@ -971,3 +971,12 @@ Against baseline `bc3e7f5` plus this working tree:
   [Apply approval rules](requirements/apply-approval-rules.md),
   [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md)
   and [Export and import transcripts](requirements/export-and-import-transcripts.md).
+
+## [2026-10-17] implement | Scope namespace for proxies sharing a Docker daemon
+
+- Added `TTH_SCOPE_NAMESPACE`: when set, it joins the hash that names a policy
+  scope, so two proxies on one daemon (Agentbahn's development stack and its
+  SCBench installation's own copy) never share a scope's containers, network
+  or volumes, and neither reaper reclaims the other's. Unset, names do not
+  change.
+- Updated [Deployment](operations/deployment.md).
