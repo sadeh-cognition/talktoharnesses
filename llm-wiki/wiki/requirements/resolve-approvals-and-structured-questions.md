@@ -44,9 +44,12 @@ conversations. OpenCode and Prime Agent do not offer it.
 Code marks the turn interrupted when its deny interrupts the CLI (before, the
 CLI's error result ended it as `turn_failed`); OpenCode rejects the permission
 and aborts the session; Muse sends its `abort` choice, which refuses only that
-request, and then `turn/interrupt`; Codex answers `cancel`; Grok and Cursor
-answer ACP `cancelled`. Before, OpenCode and Muse treated `cancel` like `deny`
-and the turn carried on.
+request, and then `turn/interrupt`; Codex answers `cancel`; Grok answers ACP
+`cancelled`; Cursor sends `session/cancel` and then answers every pending
+request `cancelled`, ACP's cancellation order, because Cursor reads a
+`cancelled` answer alone as a rejection and finishes the turn. Before,
+OpenCode and Muse treated `cancel` like `deny` and the turn carried on, and
+so did Cursor until 2026-10-17.
 
 The Codex MCP approval fix adds support for `mcpServer/elicitation/request`
 when Codex marks a confirmation as `codex_approval_kind: mcp_tool_call` and
@@ -59,7 +62,11 @@ No session or permanent grant is offered.
 Claude Code's `AskUserQuestion` is published as a structured question whether
 or not the harness is yolo; before, a non-yolo harness turned it into an
 approval that could not carry the answers. A Codex command or file change whose
-approval was declined completes with a `failure` tool outcome, not `success`.
+approval was declined completes with a `failure` tool outcome, not `success`;
+so does a Cursor tool call whose approval was denied (Cursor reports a rejected
+shell call `completed` with no output, and a rejected MCP call with
+`rawOutput.rejected`). Before 2026-10-17 Cursor's denied calls completed as
+`success`.
 Codex 0.159 adds `isBlocking` to `item/tool/requestUserInput`; the strict
 schema rejected it, so every Codex structured question failed its turn with
 `unsupported_native_event` until the field was accepted.
@@ -70,6 +77,11 @@ for it may report success. Claude Code and Codex carry on and complete the
 turn; Grok ends it with ACP stop reason `cancelled`, which TTH reports as
 `turn_interrupted` although no interrupt was requested. Each gate also asks one structured question through the
 kind's native question tool and checks that the chosen option reaches the model.
+Cursor Agent offers its model no `AskQuestion` tool over ACP (2026.08.11 in the
+sandbox and 2026.09.23 on a host, with Composer, Claude, GPT and Gemini models
+and in every mode; the model reports the tool unavailable), so the Cursor gate
+states no question tool. The Cursor adapter still answers
+`cursor/ask_question`, which the CLI's ACP layer would send.
 
 Muse approval receipt requests and approval notifications remain distinct.
 Decision delivery is deduplicated before IO; repeated answers share the original
@@ -115,6 +127,9 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 - `tth-cursor/src/tth_cursor/acp/grants.py` and `tth-grok/src/tth_grok/acp/grants.py`
   (the session grants), used by each split's `harness/adapter.py`; `acp/normalizer.py`
   (`map_approval_decision` selects only one-time ACP options).
+- `tth-cursor/src/tth_cursor/harness/adapter.py` (`answer_interaction` turns `cancel`
+  into `interrupt`) and `acp/normalizer.py` (`on_approval_answered`: a denied tool
+  call completes as a failure).
 
 - `src/talktoharnesses/application/service.py` (`list_pending_interactions`, `update_interaction_draft`, `resolve_interaction`)
 - `src/talktoharnesses/application/interaction_broker.py`
@@ -131,8 +146,11 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
   (`test_default_publishes_ask_user_question_as_a_structured_question`).
 - `tests/live/helpers.py` (`exercise_structured_question`, `exercise_denied_approval`).
 
-- `tth-cursor/tests/harness/test_session_grants.py` and
+- `tth-cursor/tests/harness/test_session_grants.py` (also
+  `test_cancel_cancels_the_prompt_and_every_pending_request`) and
   `tth-grok/tests/harness/test_session_grants.py`.
+- `tth-cursor/tests/acp/test_normalizer.py`
+  (`test_a_rejected_shell_call_completes_as_a_failure`).
 - `tth-muse/tests/test_muse.py`
 - `tests/live/test_muse_sandbox_live.py`
 

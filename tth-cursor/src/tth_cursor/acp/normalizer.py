@@ -95,6 +95,11 @@ class AcpSessionNormalizer:
         # Each tool call's raw input, unredacted: Cursor's permission request
         # names the tool call but carries no input of its own.
         self._tool_inputs: dict[str, dict[str, Any]] = {}
+        # The tool call each open permission request asks about, and the tool
+        # calls an answer rejected: Cursor still reports a rejected shell call
+        # ``completed``, with no output.
+        self._asked_tool_calls: dict[UUID, str] = {}
+        self._rejected_tool_calls: set[str] = set()
         self._tool_outputs: dict[str, str] = {}
         self._tool_seqs: dict[str, int] = {}
         self._seen_native_ids: set[str] = set()
@@ -439,12 +444,17 @@ class AcpSessionNormalizer:
                 full_output=full,
                 output_tail=full,
             ).output_tail
+            raw_output = _as_dict(update.get("rawOutput")) or {}
+            # A rejected call never ran, like a declined Codex command.
+            rejected = (
+                tool_call_id in self._rejected_tool_calls or raw_output.get("rejected") is True
+            )
             events.append(
                 ToolCompletedPayload(
                     turn_id=turn_id,
                     tool_id=tool_id,
                     tool_name=name,
-                    outcome=ToolOutcome.SUCCESS,
+                    outcome=ToolOutcome.FAILURE if rejected else ToolOutcome.SUCCESS,
                     output_tail=tail,
                 )
             )
@@ -532,6 +542,14 @@ class AcpSessionNormalizer:
         tool_call = _as_dict(params.get("toolCall"))
         if tool_call is not None:
             tool_name = _as_str(tool_call.get("title") or tool_call.get("kind"), "tool")
+            tool_call_id = tool_call.get("toolCallId")
+            if isinstance(tool_call_id, str):
+                self._asked_tool_calls[interaction_id] = tool_call_id
+                title = tool_call.get("title")
+                if isinstance(title, str) and title and tool_call_id in self._tool_names:
+                    # Cursor's tool_call names an MCP call only "MCP: tool";
+                    # its permission request names the server and tool.
+                    self._tool_names[tool_call_id] = title
         summary_raw = params.get("description") or params.get("summary") or ""
         options_obj = params.get("options")
         options: list[dict[str, Any]] = []
@@ -573,6 +591,12 @@ class AcpSessionNormalizer:
                 request=request,
             )
         ]
+
+    def on_approval_answered(self, interaction_id: UUID, decision: ApprovalDecision | None) -> None:
+        """Note how a permission request was answered; ``None`` if it never was."""
+        tool_call_id = self._asked_tool_calls.pop(interaction_id, None)
+        if tool_call_id is not None and decision is ApprovalDecision.DENY:
+            self._rejected_tool_calls.add(tool_call_id)
 
     def _available_decisions(
         self, options: Sequence[dict[str, Any]]

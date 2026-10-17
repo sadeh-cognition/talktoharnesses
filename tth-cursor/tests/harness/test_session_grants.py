@@ -130,3 +130,31 @@ async def test_a_new_adapter_holds_no_grants() -> None:
 
 def test_a_request_without_a_tool_call_grants_nothing() -> None:
     assert grant_key({"options": OPTIONS}) is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_cancels_the_prompt_and_every_pending_request() -> None:
+    adapter, session, responded = _adapter()
+    calls: list[tuple[str, object]] = []
+
+    async def respond(rpc_id: object, result: object) -> None:
+        calls.append(("respond", rpc_id))
+        responded.append((rpc_id, result))
+
+    async def notify(method: str, params: object) -> None:
+        calls.append((method, params))
+
+    adapter._connection = SimpleNamespace(respond=respond, notify=notify)  # type: ignore[assignment]
+    first = await _ask(adapter, _request("rpc-1", "ls"))
+    await _ask(adapter, _request("rpc-2", "pwd"))
+    await adapter.answer_interaction(
+        session,
+        InteractionAnswer(
+            interaction_id=first.payload.interaction_id, decision=ApprovalDecision.CANCEL
+        ),
+    )
+    # Cursor reads a cancelled permission alone as a rejection and goes on.
+    cancelled = {"outcome": {"outcome": "cancelled"}}
+    assert calls[0] == ("session/cancel", {"sessionId": "native"})
+    assert sorted(responded) == [("rpc-1", cancelled), ("rpc-2", cancelled)]
+    assert not adapter._pending_interactions

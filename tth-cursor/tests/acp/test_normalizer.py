@@ -509,3 +509,85 @@ def test_permission_action_comes_from_the_tool_calls_own_input() -> None:
     assert isinstance(unknown, InteractionRequestedPayload)
     assert isinstance(unknown.request, ApprovalRequestPayload)
     assert unknown.request.action is None
+
+
+def _update(n: AcpSessionNormalizer, update: dict[str, object]) -> list[object]:
+    return list(n.on_session_update({"sessionId": "sess-1", "update": update}))
+
+
+# Frames Cursor Agent 2026.08.11 sent over ACP on 2026-10-17, shortened.
+_OPTIONS = [
+    {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+    {"optionId": "allow-always", "name": "Allow always", "kind": "allow_always"},
+    {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
+]
+
+
+def _completed(n: AcpSessionNormalizer, tool_call_id: str, **fields: object) -> list[object]:
+    update = {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": tool_call_id,
+        "status": "completed",
+    }
+    return [
+        (event.tool_name, event.outcome)
+        for event in _update(n, {**update, **fields})
+        if isinstance(event, ToolCompletedPayload)
+    ]
+
+
+def _shell(n: AcpSessionNormalizer, tool_call_id: str, command: str) -> None:
+    _update(
+        n,
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": tool_call_id,
+            "title": f"`{command}`",
+            "kind": "execute",
+            "status": "pending",
+            "rawInput": {"command": command},
+        },
+    )
+
+
+def _answer(
+    n: AcpSessionNormalizer, tool_call_id: str, title: str, decision: ApprovalDecision
+) -> None:
+    interaction_id = uuid4()
+    n.on_permission_request(
+        {"toolCall": {"toolCallId": tool_call_id, "title": title}, "options": _OPTIONS},
+        interaction_id=interaction_id,
+    )
+    n.on_approval_answered(interaction_id, decision)
+
+
+def test_a_rejected_shell_call_completes_as_a_failure() -> None:
+    n = _n()
+    _shell(n, "shell-1", "rm x")
+    _answer(n, "shell-1", "`rm x`", ApprovalDecision.DENY)
+    # Cursor reports the rejected call completed, with no output.
+    assert _completed(n, "shell-1") == [("`rm x`", ToolOutcome.FAILURE)]
+
+    _shell(n, "shell-2", "ls")
+    _answer(n, "shell-2", "`ls`", ApprovalDecision.ALLOW_ONCE)
+    assert _completed(n, "shell-2") == [("`ls`", ToolOutcome.SUCCESS)]
+
+
+def test_an_mcp_call_takes_its_name_from_the_permission_request() -> None:
+    n = _n()
+    requested = _update(
+        n,
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "mcp-1",
+            "title": "MCP: tool",
+            "kind": "other",
+            "status": "pending",
+            "rawInput": {},
+        },
+    )
+    assert [e.tool_name for e in requested if isinstance(e, ToolRequestedPayload)] == ["MCP: tool"]
+    title = "tthlive-tth_live_record: tth_live_record"
+    _answer(n, "mcp-1", title, ApprovalDecision.ALLOW_ONCE)
+    # Cursor reports a rejected MCP call by its output.
+    assert _completed(n, "mcp-1", rawOutput={"rejected": True}) == [(title, ToolOutcome.FAILURE)]

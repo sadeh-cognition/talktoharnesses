@@ -60,7 +60,9 @@ from talktoharnesses.domain.events import (
     SessionResumedPayload,
     SessionStartedPayload,
     ToolCompletedPayload,
+    ToolFailedPayload,
     ToolRequestedPayload,
+    ToolStartedPayload,
     event_turn_id,
 )
 from talktoharnesses.domain.models import (
@@ -469,10 +471,15 @@ async def exercise_mcp_server(
         idempotency_key=_idempotency_key("mcp"),
     )
     events = await stream.collect_turn(submitted.turn.id)
+    # Cursor names an MCP call only once its permission request has named it,
+    # so the tool's later events carry the name.
     tool_names = [
         event.payload.tool_name
         for event in events
-        if isinstance(event.payload, ToolRequestedPayload)
+        if isinstance(
+            event.payload,
+            ToolRequestedPayload | ToolStartedPayload | ToolCompletedPayload | ToolFailedPayload,
+        )
     ]
     # The fake refuses requests without the configured header, so a recorded
     # call also proves the relay restored it.

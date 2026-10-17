@@ -259,7 +259,13 @@ class CursorAdapter:
         if self._release is not None and self._release.capabilities.supports_interrupt:
             enforce_published_operation(self._release, mode="interrupt")
         assert self._connection is not None
-        # Cancel pending permission waiters as cancelled outcomes.
+        # ACP's order: session/cancel, then every pending permission request
+        # answered as cancelled.
+        if session.native_session_id:
+            await self._connection.notify(
+                "session/cancel",
+                {"sessionId": session.native_session_id},
+            )
         for interaction_id, pending in list(self._pending_interactions.items()):
             with contextlib.suppress(Exception):
                 await self._connection.respond(
@@ -268,11 +274,7 @@ class CursorAdapter:
                 )
             del self._pending_interactions[interaction_id]
             self._grants.answered(interaction_id, None)
-        if session.native_session_id:
-            await self._connection.notify(
-                "session/cancel",
-                {"sessionId": session.native_session_id},
-            )
+            self._normalizer.on_approval_answered(interaction_id, None)
 
     async def answer_interaction(
         self,
@@ -321,8 +323,14 @@ class CursorAdapter:
                 f"decision {answer.decision.value} not available on native request",
                 details={"interaction_id": str(answer.interaction_id)},
             )
+        if answer.decision is ApprovalDecision.CANCEL:
+            # A cancelled permission alone reads to Cursor as a rejection and
+            # the turn goes on; cancel is the turn's, so cancel the prompt.
+            await self.interrupt(session)
+            return
         del self._pending_interactions[answer.interaction_id]
         self._grants.answered(answer.interaction_id, answer.decision)
+        self._normalizer.on_approval_answered(answer.interaction_id, answer.decision)
         await self._connection.respond(pending.rpc_id, result)
 
     def events(

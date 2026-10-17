@@ -68,7 +68,10 @@ async def test_live_cursor_through_tth_docker_sandbox(live_http: LiveHttp) -> No
             model=_MODEL,
             mode=_MODE,
         ),
-        question_tool="AskQuestion",
+        # Cursor Agent offers its model no AskQuestion tool over ACP (2026.08.11
+        # in the sandbox, 2026.09.23 on a host, any model or mode); the adapter
+        # still answers cursor/ask_question should Cursor start sending it.
+        question_tool=None,
         rtk="hook",
         features=frozenset({"interrupt", "multi_interaction", "mcp", "modes"}),
         model_evidence=None,
