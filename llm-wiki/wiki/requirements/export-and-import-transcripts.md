@@ -25,6 +25,14 @@ An owner can export a canonical transcript document and import one onto a harnes
 
 `GET /conversations/{id}/transcript` returns `TranscriptDocument`. `POST /conversations/import` creates a conversation from a document and harness id, emitting a transcript-imported event. Import does not resume a provider-native session.
 
+A document's tool names are at most 255 characters, the length of the stored
+tool name. Tool events now shorten a longer name to that length, ending it
+with `…` (`limit_tool_name` in tth-types), and export shortens one retained
+before that change; the tool's arguments keep the full text. Cursor titles a
+shell call with its whole command, so before 2026-10-17 a Cursor conversation
+that ran a command longer than 255 characters could not be exported
+(`500 internal_error`).
+
 ## Gap
 
 No gap remains against the documented portability contract.
@@ -44,7 +52,8 @@ No gap remains against the documented portability contract.
 
 ## Test evidence
 
-- `tests/unit/application/test_transcript_import.py`
+- `tests/unit/application/test_transcript_import.py` (`test_export_shortens_a_tool_name_over_the_transcript_limit`)
+- `tth-types/tests/test_events.py`
 - `tests/unit/domain/test_transcripts.py`
 - `tests/unit/django/test_api.py`
 

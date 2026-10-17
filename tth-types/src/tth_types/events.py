@@ -22,6 +22,7 @@ from tth_types.harness import (
     HarnessConfiguration,
     InteractionRequestPayload,
     PlanItem,
+    ToolName,
 )
 
 # ---------------------------------------------------------------------------
@@ -332,7 +333,7 @@ class ToolRequestedPayload(BaseModel):
     type: Literal["tool_requested"] = "tool_requested"
     turn_id: UUID
     tool_id: UUID
-    tool_name: str
+    tool_name: ToolName
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -342,7 +343,7 @@ class ToolStartedPayload(BaseModel):
     type: Literal["tool_started"] = "tool_started"
     turn_id: UUID
     tool_id: UUID
-    tool_name: str
+    tool_name: ToolName
 
 
 class ToolOutputDeltaPayload(BaseModel):
@@ -361,7 +362,7 @@ class ToolCompletedPayload(BaseModel):
     type: Literal["tool_completed"] = "tool_completed"
     turn_id: UUID
     tool_id: UUID
-    tool_name: str
+    tool_name: ToolName
     outcome: ToolOutcome
     exit_status: int | None = None
     output_tail: str = ""
@@ -373,7 +374,7 @@ class ToolFailedPayload(BaseModel):
     type: Literal["tool_failed"] = "tool_failed"
     turn_id: UUID
     tool_id: UUID
-    tool_name: str
+    tool_name: ToolName
     message: str
 
 

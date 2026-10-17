@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_validator
 from tth_types.harness import CANONICAL_TOOL_TAIL_BYTES as CANONICAL_TOOL_TAIL_BYTES
+from tth_types.harness import MAX_TOOL_NAME_CHARS as MAX_TOOL_NAME_CHARS
 from tth_types.harness import ApprovalAction as ApprovalAction
 from tth_types.harness import ApprovalRequestPayload as ApprovalRequestPayload
 from tth_types.harness import CanonicalQuestion as CanonicalQuestion
@@ -30,6 +31,7 @@ from tth_types.harness import NetworkApprovalAction as NetworkApprovalAction
 from tth_types.harness import PlanItem as PlanItem
 from tth_types.harness import StructuredQuestionPayload as StructuredQuestionPayload
 from tth_types.harness import VersionAdvisory as VersionAdvisory
+from tth_types.harness import limit_tool_name as limit_tool_name
 from tth_types.harness import limit_tool_output_tail as limit_tool_output_tail
 from tth_types.sandbox import CommandGuardCoverage, SandboxPolicyRef, command_guard_coverage
 

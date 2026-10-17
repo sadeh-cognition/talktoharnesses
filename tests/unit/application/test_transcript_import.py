@@ -41,7 +41,7 @@ from talktoharnesses.domain import (
     load_transcript_document,
 )
 from talktoharnesses.domain.events import ConversationEvent
-from talktoharnesses.domain.models import ConversationSnapshot, Message, Turn
+from talktoharnesses.domain.models import MAX_TOOL_NAME_CHARS, ConversationSnapshot, Message, Turn
 from talktoharnesses.domain.transcripts import (
     TranscriptDocument,
     TranscriptMessage,
@@ -177,6 +177,39 @@ def test_handoff_grouping_preserves_turn_order() -> None:
     document = handoff_to_transcript(handoff, "T")
     assert [turn.entries[0].text for turn in document.turns] == ["one", "two"]  # type: ignore[union-attr]
     assert document.turns[0].entries[1].type == "tool"
+
+
+def test_export_shortens_a_tool_name_over_the_transcript_limit() -> None:
+    # Retained before tool names were limited; Cursor titles a shell call with
+    # its whole command.
+    turn_id = uuid4()
+    command = "python3 -c " + "x" * 300
+    handoff = HandoffDocument(
+        entries=(
+            HandoffMessage(
+                id=uuid4(),
+                turn_id=turn_id,
+                role=MessageRole.USER,
+                text="run it",
+                turn_order_index=1,
+                order_index=1,
+            ),
+            HandoffTool(
+                id=uuid4(),
+                turn_id=turn_id,
+                tool_name=f"`{command}`",
+                arguments={"command": command},
+                outcome=ToolOutcome.SUCCESS,
+                turn_order_index=1,
+                order_index=2,
+            ),
+        )
+    )
+    tool = handoff_to_transcript(handoff, "T").turns[0].entries[1]
+    assert isinstance(tool, TranscriptTool)
+    assert len(tool.tool_name) == MAX_TOOL_NAME_CHARS
+    assert tool.tool_name.startswith("`python3 -c xxx") and tool.tool_name.endswith("…")
+    assert tool.arguments == {"command": command}
 
 
 def test_redaction_covers_all_nested_tool_strings() -> None:

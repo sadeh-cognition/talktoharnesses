@@ -14,6 +14,7 @@ from talktoharnesses.application.handoff import (
 )
 from talktoharnesses.application.redaction import StreamingTextRedactor
 from talktoharnesses.domain.enums import MessageRole
+from talktoharnesses.domain.models import limit_tool_name
 from talktoharnesses.domain.transcripts import (
     TranscriptDocument,
     TranscriptMessage,
@@ -54,7 +55,8 @@ def handoff_to_transcript(handoff: HandoffDocument, title: str) -> TranscriptDoc
         else:
             current_entries.append(
                 TranscriptTool(
-                    tool_name=entry.tool_name,
+                    # Tools retained before names were limited can be longer.
+                    tool_name=limit_tool_name(entry.tool_name),
                     arguments=dict(entry.arguments),
                     outcome=entry.outcome,
                     exit_status=entry.exit_status,

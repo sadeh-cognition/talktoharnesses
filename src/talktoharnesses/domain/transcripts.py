@@ -15,11 +15,10 @@ from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_valid
 from talktoharnesses.domain._base import FROZEN
 from talktoharnesses.domain.enums import ErrorCode, ToolOutcome
 from talktoharnesses.domain.errors import DomainError
-from talktoharnesses.domain.models import limit_tool_output_tail
+from talktoharnesses.domain.models import MAX_TOOL_NAME_CHARS, limit_tool_output_tail
 
 # Match CanonicalToolResult / Django CharField limits.
 _MAX_TITLE_CHARS = 512
-_MAX_TOOL_NAME_CHARS = 255
 _MAX_ENTRIES = 5000
 _MAX_JSON_BYTES = 5 * 1024 * 1024
 
@@ -42,7 +41,7 @@ class TranscriptTool(BaseModel):
     model_config = FROZEN
 
     type: Literal["tool"] = "tool"
-    tool_name: str = Field(max_length=_MAX_TOOL_NAME_CHARS)
+    tool_name: str = Field(max_length=MAX_TOOL_NAME_CHARS)
     arguments: dict[str, JsonValue] = Field(default_factory=dict)
     outcome: ToolOutcome
     exit_status: int | None = None

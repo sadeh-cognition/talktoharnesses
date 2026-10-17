@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
 from tth_types.base import FROZEN, UtcDateTime
 from tth_types.enums import ApprovalDecision, FileOperation, HarnessKind, ToolOutcome
@@ -171,12 +171,30 @@ def limit_tool_output_tail(value: str) -> str:
     return ""
 
 
+# Tool names are stored in 255-character columns.
+MAX_TOOL_NAME_CHARS = 255
+
+
+def limit_tool_name(value: str) -> str:
+    """Shorten a tool name to ``MAX_TOOL_NAME_CHARS``, marking the cut.
+
+    Cursor titles a shell call with its whole command; the command itself
+    stays in the tool's arguments.
+    """
+    if len(value) <= MAX_TOOL_NAME_CHARS:
+        return value
+    return value[: MAX_TOOL_NAME_CHARS - 1] + "…"
+
+
+ToolName = Annotated[str, AfterValidator(limit_tool_name)]
+
+
 class CanonicalToolResult(BaseModel):
     model_config = FROZEN
 
     id: UUID = Field(default_factory=uuid4)
     turn_id: UUID
-    tool_name: str
+    tool_name: ToolName
     arguments: dict[str, Any] = Field(default_factory=dict)
     outcome: ToolOutcome = ToolOutcome.UNKNOWN
     exit_status: int | None = None
