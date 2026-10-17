@@ -78,6 +78,16 @@ tokens are stored in the gateway's private state with mode 0600, survive gateway
 restart, and reach the agent only as handles. Initial login does not require a
 pre-existing host login file and does not overwrite an existing login.
 
+A session's working directory and workspace roots are mounted writable when
+they lie in the policy's project root, in a linked worktree of its repository,
+or in a run directory: a directory beside the project root, named after it
+with a `-` suffix (as `project-agentbahn-run-118` is beside `project`), that no
+Git repository contains. Agentbahn runs workflows that require an isolated
+directory in such a directory; before it was admitted (2026-10-15), every
+harness turn in one failed with `sandbox_path_not_mounted`. Any other path,
+including a read-only dependency root used as the working directory, is
+rejected with `sandbox_path_not_mounted`.
+
 Each immutable policy revision, provider, and mount set gets separate home/data
 volumes and an internal Docker network. A gateway joins that network and a public
 network. It has no forwarding capability. Only the public interception certificate
@@ -186,7 +196,10 @@ Dockerfile rendering and wiki checks pass.
 Review regression tests cover Cursor API-key exchanges with and without an
 existing login, token handle reuse after gateway restart and rotation, readiness
 across provider/revision/mount identities, and failed network attachment and
-gateway replacement. The relevant tests are `tests/unit/gateway/test_gateway_http.py`,
+gateway replacement. `test_run_directory_beside_the_project_is_a_writable_workspace`
+admits a Git-free run directory beside the project and rejects one inside a Git
+repository, one not named after the project, and one elsewhere; it fails
+without the run-directory admission. The relevant tests are `tests/unit/gateway/test_gateway_http.py`,
 `tests/unit/remote/test_scoped_sandboxes.py`, and
 `tests/unit/remote/test_isolated_sandbox.py`. The last also covers
 `HostCredentials` (an API key alone, a blank key, a gone login) and

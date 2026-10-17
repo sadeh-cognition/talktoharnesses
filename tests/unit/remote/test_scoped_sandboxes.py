@@ -199,3 +199,40 @@ async def test_dependency_roots_remain_read_only_and_cannot_be_session_cwd(tmp_p
                 configuration.model_copy(update={"working_directory": str(cwd)})
             )
         assert failure.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_run_directory_beside_the_project_is_a_writable_workspace(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    subprocess.run(["git", "init", str(root)], check=True, capture_output=True)
+    run = tmp_path / "project-run-7"
+    in_git = tmp_path / "project-run-8"
+    unnamed = tmp_path / "run-9"
+    nested = tmp_path / "elsewhere" / "project-run-10"
+    for directory in (run, in_git, unnamed, nested):
+        directory.mkdir(parents=True)
+    subprocess.run(["git", "init", str(in_git)], check=True, capture_output=True)
+    policies = DjangoSandboxPolicyStore()
+    revision = await policies.save(
+        "owner",
+        uuid4(),
+        SaveSandboxPolicy(policy=SandboxPolicy(project_root=str(root)), expected_revision=0),
+    )
+    manager = ScopedSandboxManager(
+        SandboxConfig(mount_roots=(str(tmp_path),)),
+        store=DjangoSandboxStore(),
+        policies=policies,
+        state_root=tmp_path / "private",
+    )
+    configuration = HarnessConfiguration(
+        kind=HarnessKind.CODEX, working_directory=str(run), sandbox_policy=revision.ref
+    )
+    sandbox = await manager.for_configuration(configuration)
+    assert set(sandbox.roots) >= {str(root), str(run)}
+    for cwd in (in_git, unnamed, nested):
+        with pytest.raises(DomainError) as failure:
+            await manager.for_configuration(
+                configuration.model_copy(update={"working_directory": str(cwd)})
+            )
+        assert failure.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED

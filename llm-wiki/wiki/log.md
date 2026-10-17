@@ -15,6 +15,14 @@ verified_against_commit: 78003994d9fe93108ce5a6bc3591ab2e2ef904d9
 
 Entries are appended using `## [YYYY-MM-DD] operation | Title`.
 
+## [2026-10-15] maintain | Admit run directories beside the project as workspaces
+
+- Policy scopes now mount a Git-free directory beside the project root, named
+  after it, as a writable workspace, so Agentbahn runs in isolated directories
+  can start harness sessions.
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md)
+  (current behavior, test evidence).
+
 ## [2026-09-30] maintain | Typecheck Python with Pyrefly
 
 - Python typechecking now uses Pyrefly's `strict` preset instead of strict

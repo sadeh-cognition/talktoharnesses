@@ -22,6 +22,16 @@ from talktoharnesses.remote.scope_layout import SCOPE_NAME, SCOPE_PREFIX, ScopeL
 from talktoharnesses.sandbox_policies import SandboxPolicyStore
 
 
+def _run_directory(path: Path, root: Path) -> bool:
+    """Whether ``path`` can be a run's own directory beside the project.
+
+    A client that runs a job apart from the project's repository gives it a
+    fresh directory where a linked worktree would go: beside the project and
+    named after it. It is admitted only when no Git repository contains it.
+    """
+    return path.parent == root.parent and path.name.startswith(f"{root.name}-")
+
+
 class ScopedSandboxManager:
     def __init__(
         self,
@@ -83,10 +93,14 @@ class ScopedSandboxManager:
             ):
                 continue
             common = await asyncio.to_thread(repository_directory, path)
+            if common is None and _run_directory(path, root):
+                writable.add(str(path))
+                continue
             if repository is None or common != repository:
                 raise DomainError(
                     ErrorCode.SANDBOX_PATH_NOT_MOUNTED,
-                    "Workspace is not in this project or a linked worktree.",
+                    "Workspace is not in this project, a linked worktree, "
+                    "or a run directory beside the project.",
                 )
             writable.add(str(path))
         if repository and not Path(repository).is_relative_to(root):
