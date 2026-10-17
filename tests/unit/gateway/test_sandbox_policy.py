@@ -161,16 +161,15 @@ def test_opencode_free_models_reach_both_api_prefixes(prefix: str) -> None:
 
 
 @pytest.mark.parametrize("host", ["api2.cursor.sh", "api2direct.cursor.sh"])
-def test_cursor_reaches_its_team_lookups_but_not_telemetry(host: str) -> None:
-    service = "/aiserver.v1.DashboardService"
-    for rpc in ("GetTeamAdminSettingsOrEmptyIfNotInTeam", "GetTeamReposOrEmptyIfNotInTeam"):
-        route = provider_route(HarnessKind.CURSOR, host, f"{service}/{rpc}", "POST")
-        assert route is not None and route.provider == "cursor"
+def test_cursor_reaches_its_team_lookups_and_naming_but_not_telemetry(host: str) -> None:
     for path in (
-        "/v1/traces",
-        "/aiserver.v1.AnalyticsService/TrackEvents",
+        "/aiserver.v1.DashboardService/GetTeamAdminSettingsOrEmptyIfNotInTeam",
+        "/aiserver.v1.DashboardService/GetTeamReposOrEmptyIfNotInTeam",
         "/aiserver.v1.AiService/NameAgent",
     ):
+        route = provider_route(HarnessKind.CURSOR, host, path, "POST")
+        assert route is not None and route.provider == "cursor"
+    for path in ("/v1/traces", "/aiserver.v1.AnalyticsService/TrackEvents"):
         assert provider_route(HarnessKind.CURSOR, host, path, "POST") is None
 
 

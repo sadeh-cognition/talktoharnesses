@@ -113,6 +113,10 @@ PROVIDER_ROUTES = (
                 # stalls and the agent never asks for a command's approval.
                 "/aiserver.v1.DashboardService/GetTeamAdminSettingsOrEmptyIfNotInTeam",
                 "/aiserver.v1.DashboardService/GetTeamReposOrEmptyIfNotInTeam",
+                # Names the chat from its first prompt. While it was denied every
+                # reply in the sandbox ended "Connection stalled"; on a host, with
+                # it answered, none did.
+                "/aiserver.v1.AiService/NameAgent",
                 "/aiserver.v1.AnalyticsService/BootstrapStatsig",
                 "/agent.v1.AgentService/Run",
                 "/agent.v1.AgentService/RunSSE",
