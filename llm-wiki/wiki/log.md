@@ -948,3 +948,26 @@ Against baseline `bc3e7f5` plus this working tree:
 - Also admitted Cursor's read-only `DashboardService` team lookups in the
   gateway: while denied, Cursor's shell tool stalled and no approval was asked.
 - Updated [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md).
+
+## [2026-10-17] fix | Cursor live gate passes every step
+
+- Rule steps make rules only for their own command (`InteractionResolver.target`);
+  other approvals in the turn are allowed once.
+- Cursor approvals take their action from the tool call's recorded input, since
+  `session/request_permission` carries no `rawInput`.
+- A denied Cursor call completes as a `failure`; `cancel` sends
+  `session/cancel` and then answers every pending request `cancelled`; MCP calls
+  take their name from the permission request instead of "MCP: tool".
+- Switch matches a Cursor model selector (`composer-2.5[fast=false]`) by its
+  model id; before, it answered 409.
+- Tool names are limited to 255 characters. A long Cursor shell title made
+  transcript export answer 500.
+- Cursor offers its model no `AskQuestion` tool over ACP in any model or mode,
+  so the Cursor gate states no question tool.
+- The gateway admits Cursor's `AiService/NameAgent`. While it was denied, every
+  sandbox reply ended "Connection stalled"; on a host, with it answered, none
+  did.
+- Updated [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md),
+  [Apply approval rules](requirements/apply-approval-rules.md),
+  [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md)
+  and [Export and import transcripts](requirements/export-and-import-transcripts.md).
