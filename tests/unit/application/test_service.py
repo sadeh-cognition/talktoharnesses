@@ -1078,6 +1078,32 @@ async def test_switch_validation_accepts_the_default_mode_but_not_an_unadvertise
 
 
 @pytest.mark.asyncio
+async def test_switch_validation_matches_a_cursor_selector_by_its_model_id() -> None:
+    from talktoharnesses.domain import HarnessCapabilities
+    from talktoharnesses.domain.models import HarnessModelInfo
+
+    service, p, _pub = _service()
+    for kind, model, accepted in (
+        (HarnessKind.CURSOR, "composer-2.5[fast=false]", True),
+        (HarnessKind.CURSOR, "composer-3[fast=false]", False),
+        # Only Cursor's model ids take parameters.
+        (HarnessKind.CODEX, "composer-2.5[fast=false]", False),
+    ):
+        capabilities = HarnessCapabilities(
+            kind=kind, version="1", models=(HarnessModelInfo(id="composer-2.5"),)
+        )
+        config = HarnessConfiguration(kind=kind, working_directory="/ws", model=model)
+        harness = await service.create_harness("owner", name=model, configuration=config)
+        await p.save_harness_probe(harness.id, "owner", capabilities, probed_at=datetime.now(UTC))
+        if accepted:
+            await service._validate_switch_target("owner", harness)
+        else:
+            with pytest.raises(DomainError) as exc:
+                await service._validate_switch_target("owner", harness)
+            assert exc.value.details == {"model": model}
+
+
+@pytest.mark.asyncio
 async def test_create_harness_stores_an_empty_mode_as_no_mode() -> None:
     service, p, _pub = _service()
     for mode, stored in (("", None), ("default", "default"), (None, None)):

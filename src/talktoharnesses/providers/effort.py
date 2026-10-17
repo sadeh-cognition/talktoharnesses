@@ -11,14 +11,23 @@ from talktoharnesses.domain.models import (
 )
 
 
+def advertised_model_id(capabilities: HarnessCapabilities, model: str) -> str:
+    """The advertised model id a configured model names.
+
+    A Cursor model may carry parameters (``composer-2.5[fast=false]``) that
+    Cursor's model list does not repeat.
+    """
+    if capabilities.kind is HarnessKind.CURSOR:
+        return model.partition("[")[0].strip()
+    return model
+
+
 def effective_efforts(
     capabilities: HarnessCapabilities,
     model: str | None,
 ) -> tuple[HarnessEffortInfo, ...]:
     if model is not None:
-        model_id = model
-        if capabilities.kind is HarnessKind.CURSOR:
-            model_id = model.partition("[")[0].strip()
+        model_id = advertised_model_id(capabilities, model)
         selected = next((item for item in capabilities.models if item.id == model_id), None)
         if selected is not None and selected.efforts is not None:
             return selected.efforts

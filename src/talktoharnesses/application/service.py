@@ -99,7 +99,7 @@ from talktoharnesses.domain.transitions import (
     unpin_conversation,
     unsnooze_conversation,
 )
-from talktoharnesses.providers.effort import validate_effort
+from talktoharnesses.providers.effort import advertised_model_id, validate_effort
 from talktoharnesses.providers.registry import AdapterRegistry, release_probe_adapter
 from talktoharnesses.runtime.manager import RuntimeManager
 from talktoharnesses.sandbox_policies import SandboxPolicyStore
@@ -1305,7 +1305,10 @@ class TalkToHarnessesService:
         if (
             configuration.model
             and capabilities.models
-            and all(m.id != configuration.model for m in capabilities.models)
+            and all(
+                m.id != advertised_model_id(capabilities, configuration.model)
+                for m in capabilities.models
+            )
         ):
             raise DomainError(
                 ErrorCode.PROVIDER_INCOMPATIBLE,
