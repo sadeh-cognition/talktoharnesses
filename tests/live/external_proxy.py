@@ -1,11 +1,12 @@
-"""A proxy run out of process, for gates that crash, restart or containerize it.
+"""The proxy image (deploy/proxy.Dockerfile) as the live gates run it.
 
-The in-process ``live_http`` fixture cannot test what survives a proxy crash:
-its service tasks keep running in the test's loop and a graceful stop settles
-every turn. :class:`SubprocessProxy` runs the production ``host`` settings as
-a child process that can be SIGKILLed; :class:`ContainerProxy` runs the proxy
-image as a container. Both drive the credential-free echo split, so the gates
-need Docker but no provider login.
+The proxy always runs in its container, so every gate exercises what ships:
+the entrypoint and its token setup, host-path translation for the sandboxes
+the proxy creates beside itself, and reaching scope gateways over
+``TTH_GATEWAY_NETWORK``. :class:`ContainerProxy` runs one per test under a
+temporary root, drives the host daemon through its socket, and can SIGKILL it,
+restart it (same container, same worker id) or replace it (a new container, a
+new worker id), reading its SQLite database from the host meanwhile.
 """
 
 from __future__ import annotations
@@ -15,25 +16,30 @@ import contextlib
 import json
 import os
 import secrets
-import signal
 import socket
 import sqlite3
 import subprocess
-import sys
 import time
-from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+import pytest
+
 from talktoharnesses.client import AsyncTalkToHarnessesClient
 from talktoharnesses.domain.enums import HarnessKind
+from talktoharnesses.remote.sandbox_auth import AUTH_FILE_DEFAULTS
 from talktoharnesses.remote.scope_layout import SCOPE_NAME, ScopeLayout
+from talktoharnesses.remote.scope_reaper import last_used
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOKEN_USERNAME = "live"
-_SECRET_NAMES = ("TTH_SECRET_KEY", "TALKTOHARNESSES_JWT_SIGNING_KEY")
+PROXY_IMAGE_ENV = "TALKTOHARNESSES_PROXY_IMAGE"
+_BUILT_PROXY_IMAGE = "tth-proxy:live-test"
+# How the proxy container reaches a server the test runs on the host.
+HOST_GATEWAY = "host.docker.internal"
 
 
 @dataclass(frozen=True)
@@ -63,10 +69,6 @@ class ProxyLayout:
         return self.data / "log" / "backend.log"
 
     @property
-    def secrets(self) -> Path:
-        return self.data / "secrets"
-
-    @property
     def state(self) -> Path:
         return self.data / "sandboxes"
 
@@ -75,38 +77,148 @@ class ProxyLayout:
         return self.data / "token" / TOKEN_USERNAME
 
     @property
-    def auth_file(self) -> Path:
-        return self.root / "auth" / ".credentials.json"
+    def auth(self) -> Path:
+        """Synthetic logins for the echo adapters."""
+        return self.root / "auth"
 
     def create(self) -> None:
-        for directory in (
-            self.workspace,
-            self.db.parent,
-            self.log.parent,
-            self.secrets,
-            self.state,
-            self.token_file.parent,
-            self.auth_file.parent,
-        ):
+        for directory in (self.workspace, self.state, self.token_file.parent, self.auth):
             directory.mkdir(parents=True, exist_ok=True)
-        # The echo adapter needs no credential, but sandbox creation seeds the
-        # kind's auth file.
-        self.auth_file.write_text('{"access_token":"test-only"}', encoding="utf-8")
-        # Fixed keys keep the issued token valid across restarts.
-        for name in _SECRET_NAMES:
-            (self.secrets / name).write_text(secrets.token_urlsafe(48), encoding="utf-8")
 
 
-def echo_environment(layout: ProxyLayout, kind: HarnessKind = HarnessKind.CLAUDE) -> dict[str, str]:
-    """Boot ``kind``'s sandboxed split with its echo adapter instead of the SDK."""
-    upper = kind.value.upper()
-    package = f"tth_{kind.value}"
-    return {
-        f"TTH_SANDBOX_{upper}_AUTH_FILE": str(layout.auth_file),
-        # Forward the factory override into the container instead of a credential.
-        f"TTH_SANDBOX_ENV_{upper}": "TTH_SPLIT_ADAPTER_FACTORY",
-        "TTH_SPLIT_ADAPTER_FACTORY": f"{package}.testing:echo_adapter_factory",
-    }
+@dataclass(frozen=True)
+class ProxyEnvironment:
+    """What the proxy container gets beyond the gate's defaults.
+
+    ``mounts`` are host directories bound at their own paths, such as the
+    login directories whose files ``variables`` name.
+    """
+
+    variables: dict[str, str] = field(default_factory=dict[str, str])
+    mounts: tuple[Path, ...] = ()
+
+
+def provider_environment(kind: HarnessKind) -> ProxyEnvironment:
+    """The host's own login for ``kind``, mounted the way an operator mounts it.
+
+    The container gets no API key, so the session proves the login file.
+    """
+    spec = AUTH_FILE_DEFAULTS[kind]
+    configured = os.environ.get(spec.environment_variable)
+    if configured:
+        auth_file = Path(configured)
+    else:
+        home = os.environ.get("HOME")
+        if home is None:
+            pytest.fail(f"{kind.value} live gate requires HOME or {spec.environment_variable}")
+        auth_file = Path(home) / spec.default_relative_path
+    if not auth_file.is_file():
+        pytest.fail(f"{kind.value} login was not found: {auth_file}")
+    return ProxyEnvironment(
+        variables={spec.environment_variable: str(auth_file)}, mounts=(auth_file.parent,)
+    )
+
+
+# File name, synthetic content and echo adapter factory per kind.
+_ECHO = {
+    HarnessKind.CLAUDE: (
+        ".credentials.json",
+        '{"access_token":"test-only"}',
+        "tth_claude.testing:echo_adapter_factory",
+    ),
+    HarnessKind.OPENCODE: (
+        "auth.json",
+        '{"opencode":{"type":"api","key":"test-only"}}',
+        "tth_opencode.testing:spawn_echo_adapter_factory",
+    ),
+}
+
+
+def echo_environment(layout: ProxyLayout, *kinds: HarnessKind) -> ProxyEnvironment:
+    """Boot each kind's sandboxed split with its echo adapter instead of the SDK.
+
+    The echo adapters need no credential, but sandbox creation seeds the kind's
+    auth file, so each kind gets a synthetic one.
+    """
+    variables: dict[str, str] = {}
+    for kind in kinds:
+        name, content, factory = _ECHO[kind]
+        upper = kind.value.upper()
+        auth_file = layout.auth / kind.value / name
+        auth_file.parent.mkdir(parents=True, exist_ok=True)
+        auth_file.write_text(content, encoding="utf-8")
+        variables |= {
+            f"TTH_SANDBOX_{upper}_AUTH_FILE": str(auth_file),
+            # Forward the factory override into the container instead of a credential.
+            f"TTH_SANDBOX_ENV_{upper}": "TTH_SPLIT_ADAPTER_FACTORY",
+            f"TTH_SPLIT_ADAPTER_FACTORY_{upper}": factory,
+        }
+    return ProxyEnvironment(variables=variables, mounts=(layout.auth,))
+
+
+def build_proxy_image() -> str:
+    """The proxy image: ``TALKTOHARNESSES_PROXY_IMAGE``, else built from this tree."""
+    image = os.environ.get(PROXY_IMAGE_ENV)
+    if image:
+        return image
+    subprocess.run(
+        ["docker", "buildx", "bake", "--load", "proxy"],
+        cwd=REPO_ROOT,
+        env={**os.environ, "TAG": _BUILT_PROXY_IMAGE.partition(":")[2]},
+        check=True,
+    )
+    return _BUILT_PROXY_IMAGE
+
+
+def scope_names(state: Path) -> list[str]:
+    """The sandbox scopes under a proxy's state directory, least recently used first.
+
+    Listed and ordered as the proxy's reaper lists and judges them.
+    """
+    if not state.is_dir():
+        return []
+    layouts = [
+        ScopeLayout(path.name, state)
+        for path in sorted(state.iterdir())
+        if SCOPE_NAME.fullmatch(path.name) and path.is_dir() and not path.is_symlink()
+    ]
+    return [layout.name for layout in sorted(layouts, key=last_used)]
+
+
+def conversation_scopes(db: Path, state: Path, conversation_id: UUID) -> list[str]:
+    """The scopes that can host ``conversation_id``, least recently used first.
+
+    A scope is not recorded per conversation, so these are the scopes of its
+    active binding's kind; a gate's conversation is the last to use its own.
+    """
+    connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)
+    try:
+        kinds = connection.execute(
+            "SELECT kind FROM talktoharnesses_binding WHERE conversation_id = ? AND is_active",
+            (conversation_id.hex,),
+        ).fetchall()
+        scopes = {
+            str(scope)
+            for (scope,) in connection.execute(
+                "SELECT scope FROM talktoharnesses_sandbox WHERE kind IN "
+                f"({', '.join('?' for _ in kinds)})",
+                [kind for (kind,) in kinds],
+            )
+        }
+    finally:
+        connection.close()
+    return [name for name in scope_names(state) if name in scopes]
+
+
+def daemon_socket() -> Path:
+    """The host daemon's socket, which the proxy container drives as its own."""
+    host = os.environ.get("DOCKER_HOST") or "unix:///var/run/docker.sock"
+    if not host.startswith("unix://"):
+        pytest.fail(f"the containerized proxy needs a local Docker socket to mount, not {host}")
+    socket_path = Path(host.removeprefix("unix://"))
+    if not socket_path.is_socket():
+        pytest.fail(f"no Docker socket at {socket_path}")
+    return socket_path
 
 
 def _free_port() -> int:
@@ -115,13 +227,18 @@ def _free_port() -> int:
         return probe.getsockname()[1]
 
 
-class ExternalProxy(ABC):
-    """A proxy process the test can start, SIGKILL and restart."""
+class ContainerProxy:
+    """The proxy image driving the host daemon, on its own network and port."""
 
-    def __init__(self, layout: ProxyLayout, environment: dict[str, str]) -> None:
+    def __init__(self, layout: ProxyLayout, environment: ProxyEnvironment, *, image: str) -> None:
         self.layout = layout
         self.environment = environment
+        self.image = image
         self.port = _free_port()
+        suffix = secrets.token_hex(4)
+        self.name = f"tth-live-proxy-{suffix}"
+        self.network = f"tth-live-{suffix}"
+        self._container: Any | None = None
 
     @property
     def base_url(self) -> str:
@@ -134,32 +251,159 @@ class ExternalProxy(ABC):
     def client(self) -> AsyncTalkToHarnessesClient:
         return AsyncTalkToHarnessesClient(self.base_url, token=self.token, timeout=None)
 
-    @abstractmethod
-    async def start(self, *, timeout: float = 180.0) -> None: ...
-
-    @abstractmethod
-    async def kill(self) -> None:
-        """Stop the proxy the way a crash does: no shutdown, no lease release."""
+    async def start(self, *, timeout: float = 180.0) -> None:
+        await asyncio.to_thread(self._start_container)
+        await self._wait_up(timeout)
 
     async def restart(self, *, timeout: float = 180.0) -> None:
+        """Start the stopped container again: same hostname, same PID 1, same worker id."""
         await self.start(timeout=timeout)
 
+    async def replace(self, *, timeout: float = 180.0) -> None:
+        """Start a new container in place of a killed one, the way a recreate does.
+
+        The new container has a new worker id; on SQLite it may only take the
+        single supervisor lease once the dead container's lease expired.
+        """
+        await asyncio.to_thread(self._remove_container)
+        await asyncio.sleep(self._worker_lease_expires_in() + 1.0)
+        self.name = f"tth-live-proxy-{secrets.token_hex(4)}"
+        await self.start(timeout=timeout)
+
+    async def kill(self) -> None:
+        """Stop the proxy the way a crash does: no shutdown, no lease release."""
+        if self._container is not None and self._running():
+            await asyncio.to_thread(self._container.kill)
+
+    async def stop(self) -> None:
+        """A graceful stop: the lifespan shutdown runs."""
+        if self._container is not None:
+            await asyncio.to_thread(self._container.stop, timeout=30)
+
+    def _start_container(self) -> None:
+        import docker
+        from docker.errors import NotFound
+
+        client = docker.from_env()
+        try:
+            if self._container is not None:
+                self._container.start()
+                return
+            try:
+                client.networks.get(self.network)
+            except NotFound:
+                client.networks.create(self.network, driver="bridge")
+            self._run(client)
+        finally:
+            client.close()
+
+    def _run(self, client: Any) -> None:
+        workspace = str(self.layout.workspace)
+        binds = {
+            str(path): {"bind": str(path), "mode": "rw"}
+            for path in (self.layout.workspace, *self.environment.mounts)
+        }
+        passed = {
+            name: value for name in ("TTH_SANDBOX_IMAGE_TAG",) if (value := os.environ.get(name))
+        }
+        self._container = client.containers.run(
+            self.image,
+            name=self.name,
+            detach=True,
+            network=self.network,
+            ports={"8010/tcp": ("127.0.0.1", self.port)},
+            extra_hosts={HOST_GATEWAY: "host-gateway"},
+            volumes={
+                str(daemon_socket()): {"bind": "/var/run/docker.sock", "mode": "rw"},
+                **binds,
+                str(self.layout.data): {"bind": "/var/lib/tth", "mode": "rw"},
+            },
+            environment={
+                "HOST_UID": str(os.getuid()),
+                "HOST_GID": str(os.getgid()),
+                "TTH_SANDBOX_MOUNT_ROOTS": workspace,
+                "TTH_GATEWAY_NETWORK": self.network,
+                "TTH_TOKEN_USERNAME": TOKEN_USERNAME,
+                "TTH_TOKEN_OUTPUT_FILE": f"/var/lib/tth/token/{TOKEN_USERNAME}",
+                # The reaper also collects images on the shared daemon.
+                "TTH_SANDBOX_REAPER": "0",
+                **passed,
+                **self.environment.variables,
+            },
+        )
+
+    def _remove_container(self) -> None:
+        import docker
+        from docker.errors import NotFound
+
+        client = docker.from_env()
+        try:
+            with contextlib.suppress(NotFound):
+                client.containers.get(self.name).remove(force=True)
+        finally:
+            client.close()
+        self._container = None
+
+    def _running(self) -> bool:
+        if self._container is None:
+            return False
+        with contextlib.suppress(Exception):
+            self._container.reload()
+            return self._container.status in {"created", "running"}
+        return False
+
+    async def _wait_up(self, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        async with AsyncTalkToHarnessesClient(self.base_url, timeout=2.0) as probe:
+            while time.monotonic() < deadline:
+                if not self._running():
+                    raise AssertionError(
+                        f"proxy exited during startup; log tail:\n{self.logs()[-4000:]}"
+                    )
+                # Not /ready, which also wants a fresh harness probe: a fresh
+                # proxy has none. Commands sent before startup recovery ends
+                # are refused as worker_unavailable, which the client retries.
+                with contextlib.suppress(Exception):
+                    if (await probe.health()).get("status") == "ok":
+                        return
+                await asyncio.sleep(0.5)
+        raise AssertionError(f"proxy not up after {timeout}s; log tail:\n{self.logs()[-4000:]}")
+
+    def _worker_lease_expires_in(self) -> float:
+        """Seconds until the SQLite supervisor lease a killed proxy left expires."""
+        if not self.layout.db.exists():
+            return 0.0
+        rows = self.query("SELECT expires_at FROM talktoharnesses_worker_lease")
+        if not rows:
+            return 0.0
+        expires = datetime.fromisoformat(str(rows[0][0]))
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=UTC)
+        return max(0.0, (expires - datetime.now(UTC)).total_seconds())
+
+    def container_logs(self) -> str:
+        if self._container is None:
+            return ""
+        with contextlib.suppress(Exception):
+            raw = self._container.logs()
+            return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+        return ""
+
     def logs(self) -> str:
+        """The proxy's log file; the container's output while there is none yet.
+
+        The server writes every record to both, so reading both doubles them.
+        Before the file exists, only the container's output (the entrypoint,
+        migrations) explains a failed start.
+        """
         try:
             return self.layout.log.read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
-            return ""
+            return self.container_logs()
 
     def scopes(self) -> list[str]:
-        """The sandbox scopes this proxy created, oldest first."""
-        if not self.layout.state.is_dir():
-            return []
-        found = [
-            path
-            for path in self.layout.state.iterdir()
-            if path.is_dir() and SCOPE_NAME.fullmatch(path.name)
-        ]
-        return [path.name for path in sorted(found, key=lambda path: path.stat().st_mtime)]
+        """The sandbox scopes this proxy created, least recently used first."""
+        return scope_names(self.layout.state)
 
     def query(self, sql: str, *params: object) -> list[tuple[Any, ...]]:
         """A read-only query against the proxy's SQLite database (UUIDs are bare hex)."""
@@ -204,228 +448,7 @@ class ExternalProxy(ABC):
         ]
 
     def cleanup(self) -> None:
-        """Remove every scope this proxy's state directory names, then the proxy."""
-        import docker
-
-        client = docker.from_env()
-        try:
-            for name in self.scopes():
-                with contextlib.suppress(Exception):
-                    ScopeLayout(name, self.layout.state).remove(client, purge=True)
-        finally:
-            client.close()
-
-    async def _wait_up(self, timeout: float, alive: Any) -> None:
-        deadline = time.monotonic() + timeout
-        async with AsyncTalkToHarnessesClient(self.base_url, timeout=2.0) as probe:
-            while time.monotonic() < deadline:
-                if not alive():
-                    raise AssertionError(
-                        f"proxy exited during startup; log tail:\n{self.logs()[-4000:]}"
-                    )
-                # Not /ready, which also wants a fresh harness probe: a fresh
-                # proxy has none. Commands sent before startup recovery ends
-                # are refused as worker_unavailable, which the client retries.
-                with contextlib.suppress(Exception):
-                    if (await probe.health()).get("status") == "ok":
-                        return
-                await asyncio.sleep(0.5)
-        raise AssertionError(f"proxy not up after {timeout}s; log tail:\n{self.logs()[-4000:]}")
-
-
-class SubprocessProxy(ExternalProxy):
-    """The ``host`` settings served by uvicorn in a child process."""
-
-    def __init__(self, layout: ProxyLayout, environment: dict[str, str]) -> None:
-        super().__init__(layout, environment)
-        self._process: subprocess.Popen[bytes] | None = None
-        self._output = layout.root / "uvicorn.out"
-
-    def _env(self) -> dict[str, str]:
-        empty_env_file = self.layout.root / "empty.env"
-        empty_env_file.touch()
-        inherited = {
-            name: value
-            for name, value in os.environ.items()
-            if name in {"PATH", "HOME", "LANG", "LC_ALL", "DOCKER_HOST", "TMPDIR", "USER"}
-        }
-        return {
-            **inherited,
-            "DJANGO_SETTINGS_MODULE": "host.settings",
-            # Never the developer's ~/.config/agentbahn/env.
-            "TTH_ENV_FILE": str(empty_env_file),
-            "TTH_DEBUG": "0",
-            "TTH_SECRETS_DIR": str(self.layout.secrets),
-            "TTH_DB_PATH": str(self.layout.db),
-            "TTH_LOG_FILE": str(self.layout.log),
-            "TTH_SANDBOX_MOUNT_ROOTS": str(self.layout.workspace),
-            "TTH_SANDBOX_STATE_DIR": str(self.layout.state),
-            # The reaper also collects images on the shared daemon.
-            "TTH_SANDBOX_REAPER": "0",
-            "OTEL_EXPORTER_OTLP_ENDPOINT": "false",
-            "PYTHONUNBUFFERED": "1",
-            **self.environment,
-        }
-
-    def _manage(self, *args: str) -> None:
-        subprocess.run(
-            [sys.executable, "host/manage.py", *args],
-            cwd=REPO_ROOT,
-            env=self._env(),
-            check=True,
-            capture_output=True,
-        )
-
-    def _worker_lease_expires_in(self) -> float:
-        """Seconds until the SQLite supervisor lease a killed process left expires."""
-        if not self.layout.db.exists():
-            return 0.0
-        rows = self.query("SELECT expires_at FROM talktoharnesses_worker_lease")
-        if not rows:
-            return 0.0
-        from datetime import UTC, datetime
-
-        expires = datetime.fromisoformat(str(rows[0][0]))
-        if expires.tzinfo is None:
-            expires = expires.replace(tzinfo=UTC)
-        return max(0.0, (expires - datetime.now(UTC)).total_seconds())
-
-    async def start(self, *, timeout: float = 180.0) -> None:
-        assert self._process is None or self._process.poll() is not None, "already running"
-        await asyncio.to_thread(self._manage, "migrate", "--noinput")
-        if not self.layout.token_file.exists():
-            await asyncio.to_thread(
-                self._manage,
-                "talktoharnesses_issue_token",
-                "--username",
-                TOKEN_USERNAME,
-                "--output-file",
-                str(self.layout.token_file),
-            )
-        # A new process has a new worker id; on SQLite it may only take the
-        # single supervisor lease once the dead process's lease expired.
-        await asyncio.sleep(self._worker_lease_expires_in() + 1.0)
-        with self._output.open("ab") as output:
-            self._process = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "uvicorn",
-                    "host.asgi:application",
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(self.port),
-                ],
-                cwd=REPO_ROOT,
-                env=self._env(),
-                stdout=output,
-                stderr=subprocess.STDOUT,
-            )
-        process = self._process
-        await self._wait_up(timeout, lambda: process.poll() is None)
-
-    async def kill(self) -> None:
-        if self._process is None or self._process.poll() is not None:
-            return
-        self._process.send_signal(signal.SIGKILL)
-        await asyncio.to_thread(self._process.wait)
-
-    def logs(self) -> str:
-        output = (
-            self._output.read_text(encoding="utf-8", errors="replace")
-            if self._output.exists()
-            else ""
-        )
-        return super().logs() + output
-
-    def cleanup(self) -> None:
-        if self._process is not None and self._process.poll() is None:
-            self._process.kill()
-            self._process.wait()
-        super().cleanup()
-
-
-class ContainerProxy(ExternalProxy):
-    """The proxy image (deploy/proxy.Dockerfile) driving the host daemon."""
-
-    def __init__(self, layout: ProxyLayout, environment: dict[str, str], *, image: str) -> None:
-        super().__init__(layout, environment)
-        self.image = image
-        suffix = secrets.token_hex(4)
-        self.name = f"tth-live-proxy-{suffix}"
-        self.network = f"tth-live-{suffix}"
-        self._container: Any | None = None
-
-    async def start(self, *, timeout: float = 180.0) -> None:
-        await asyncio.to_thread(self._start_container)
-        await self._wait_up(timeout, self._running)
-
-    def _start_container(self) -> None:
-        import docker
-
-        client = docker.from_env()
-        try:
-            if self._container is not None:
-                # A restart keeps the container: same hostname, same PID 1.
-                self._container.start()
-                return
-            client.networks.create(self.network, driver="bridge")
-            workspace = str(self.layout.workspace)
-            auth_dir = str(self.layout.auth_file.parent)
-            self._container = client.containers.run(
-                self.image,
-                name=self.name,
-                detach=True,
-                network=self.network,
-                ports={"8010/tcp": ("127.0.0.1", self.port)},
-                volumes={
-                    "/var/run/docker.sock": {"bind": "/var/run/docker.sock", "mode": "rw"},
-                    workspace: {"bind": workspace, "mode": "rw"},
-                    auth_dir: {"bind": auth_dir, "mode": "rw"},
-                    str(self.layout.data): {"bind": "/var/lib/tth", "mode": "rw"},
-                },
-                environment={
-                    "HOST_UID": str(os.getuid()),
-                    "HOST_GID": str(os.getgid()),
-                    "TTH_SANDBOX_MOUNT_ROOTS": workspace,
-                    "TTH_GATEWAY_NETWORK": self.network,
-                    "TTH_TOKEN_USERNAME": TOKEN_USERNAME,
-                    "TTH_TOKEN_OUTPUT_FILE": f"/var/lib/tth/token/{TOKEN_USERNAME}",
-                    "TTH_SANDBOX_REAPER": "0",
-                    **self.environment,
-                },
-            )
-        finally:
-            client.close()
-
-    def _running(self) -> bool:
-        if self._container is None:
-            return False
-        with contextlib.suppress(Exception):
-            self._container.reload()
-            return self._container.status in {"created", "running"}
-        return False
-
-    async def kill(self) -> None:
-        if self._container is not None and self._running():
-            await asyncio.to_thread(self._container.kill)
-
-    async def stop(self) -> None:
-        """A graceful stop: the lifespan shutdown runs."""
-        if self._container is not None:
-            await asyncio.to_thread(self._container.stop, timeout=30)
-
-    def container_logs(self) -> str:
-        if self._container is None:
-            return ""
-        raw = self._container.logs()
-        return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
-
-    def logs(self) -> str:
-        return super().logs() + self.container_logs()
-
-    def cleanup(self) -> None:
+        """Remove the proxy, then every scope its state directory names, then its network."""
         import docker
         from docker.errors import NotFound
 
@@ -435,7 +458,9 @@ class ContainerProxy(ExternalProxy):
             # shared network with their scopes, and the network goes last.
             with contextlib.suppress(NotFound):
                 client.containers.get(self.name).remove(force=True)
-            super().cleanup()
+            for name in self.scopes():
+                with contextlib.suppress(Exception):
+                    ScopeLayout(name, self.layout.state).remove(client, purge=True)
             with contextlib.suppress(NotFound):
                 client.networks.get(self.network).remove()
         finally:

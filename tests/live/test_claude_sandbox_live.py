@@ -8,14 +8,12 @@ HTTP client. TTH owns credential seeding, routing, and split authentication.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
+from tests.live.external_proxy import ProxyEnvironment, provider_environment
 from tests.live.gate import run_live_gate
 from tests.live.helpers import (
     LiveHttp,
-    isolated_sandbox_environment,
     unique_prompt,
 )
 
@@ -32,20 +30,9 @@ def _claude_prompt(prefix: str) -> str:
     return unique_prompt(prefix, mention_permission=False)
 
 
-@pytest.fixture(autouse=True)
-def claude_sandbox_environment(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[None]:
-    with isolated_sandbox_environment(
-        monkeypatch,
-        tmp_path_factory,
-        kind=HarnessKind.CLAUDE,
-        auth_environment_variable="TTH_SANDBOX_CLAUDE_AUTH_FILE",
-        default_auth_path=Path(".claude/.credentials.json"),
-        credential_environment_variable="ANTHROPIC_API_KEY",
-    ):
-        yield
+@pytest.fixture
+def proxy_environment() -> ProxyEnvironment:
+    return provider_environment(HarnessKind.CLAUDE)
 
 
 async def test_live_claude_through_tth_docker_sandbox(live_http: LiveHttp) -> None:

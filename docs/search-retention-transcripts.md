@@ -49,8 +49,9 @@ over the sanitized search document.
 
 ## Retention
 
-Retention remains externally scheduled through
-`python manage.py talktoharnesses_cleanup`. There is no in-process scheduler and
+Retention remains externally scheduled through `talktoharnesses_cleanup`, run in
+the proxy container (`docker exec tth /app/deploy/proxy-entrypoint.sh manage
+talktoharnesses_cleanup`). There is no in-process scheduler and
 no HTTP endpoint that executes cleanup.
 
 ### Owner policy

@@ -10,7 +10,6 @@ bug does not hide the rest of the gate.
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import suppress
@@ -22,7 +21,6 @@ from uuid import UUID, uuid4
 import httpx
 from tests.live.fake_mcp import SERVER_NAME, TOOL_NAME, FakeMcpServer
 from tests.live.helpers import (
-    LIVE_CONTAINER_ENV,
     TERMINAL_TYPES,
     InteractionResolver,
     LiveHttp,
@@ -33,6 +31,7 @@ from tests.live.helpers import (
     assert_rtk_rewrite,
     assert_rtk_rules,
     assistant_text,
+    live_sandbox_container,
     scoped_configuration,
     unique_busy_prompt,
     unique_multi_prompt,
@@ -372,7 +371,7 @@ async def exercise_warm_resume(
 ) -> Outcome:
     """Close the runtime and resume the same native session, which must recall the token."""
     client = live.client
-    await live.close_runtime(conversation_id)
+    await live.client.close_runtime(conversation_id)
     submitted = await client.submit_turn(
         conversation_id, prompt=prompt, idempotency_key=_idempotency_key("resume")
     )
@@ -426,7 +425,7 @@ async def exercise_cold_resume(
     token: str,
 ) -> Outcome:
     """Release the sandbox (containers go, volumes stay) and resume natively from the volumes."""
-    container = os.environ[LIVE_CONTAINER_ENV]
+    container = live_sandbox_container(conversation_id)
     await client.close_runtime(conversation_id, release_sandbox=True)
     assert not await asyncio.to_thread(_container_exists, container), (
         f"release_sandbox left the sandbox container {container} running"

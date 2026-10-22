@@ -43,9 +43,21 @@ ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
 COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY tth-types ./tth-types
 RUN uv sync --frozen --no-dev --extra django --no-install-project
-# The whole tree, not just the package: the proxy builds missing images from
-# the build contexts beside its source (docker-bake.hcl, tth-*/, deploy/).
-COPY . .
+# The package, the Django host, and the build contexts the proxy builds missing
+# images from (docker-bake.hcl, tth-*/, deploy/), and nothing else: docs, the
+# wiki and tests never change the image, so editing them leaves a running proxy
+# alone (deploy/run-proxy.sh recreates it only for a new image).
+COPY docker-bake.hcl ./
+COPY src ./src
+COPY host ./host
+COPY deploy ./deploy
+COPY tth-claude ./tth-claude
+COPY tth-codex ./tth-codex
+COPY tth-cursor ./tth-cursor
+COPY tth-grok ./tth-grok
+COPY tth-muse ./tth-muse
+COPY tth-opencode ./tth-opencode
+COPY tth-prime-agent ./tth-prime-agent
 RUN uv sync --frozen --no-dev --extra django \
     && chmod 0755 deploy/proxy-entrypoint.sh deploy/build-splits.sh
 

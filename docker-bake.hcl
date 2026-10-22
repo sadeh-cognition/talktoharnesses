@@ -37,8 +37,9 @@ target "gateway" {
   labels = { "tth.image" = "gateway" }
 }
 
-// The proxy itself as a container (deploy/proxy.Dockerfile, see deploy/README.md).
-// Not in the default group: a proxy running on the host does not need it.
+// The proxy itself as a container (deploy/proxy.Dockerfile, see deploy/README.md),
+// which deploy/run-proxy.sh and the live gates build. Not in the default group,
+// which builds the sandbox images.
 //   TAG=v1 docker buildx bake proxy
 target "proxy" {
   context    = "."

@@ -10,15 +10,17 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Iterator
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from tests.live.external_proxy import (
+    ProxyEnvironment,
+    ProxyLayout,
+    echo_environment,
+)
 from tests.live.helpers import (
     TERMINAL_TYPES,
     LiveHttp,
-    isolated_sandbox_environment,
     probe_until_ready,
     scoped_configuration,
 )
@@ -27,36 +29,16 @@ from talktoharnesses.domain.enums import HarnessKind
 from talktoharnesses.domain.events import ConversationEvent, event_turn_id
 from talktoharnesses.domain.models import HarnessConfiguration
 
-# Opt-in like every live gate: tests/live session fixtures repoint the default
-# database, so this must never run inside the default suite. Requires Docker.
+# Opt-in like every live gate. Requires Docker.
 pytestmark = pytest.mark.skipif(
     os.environ.get("TALKTOHARNESSES_SPLIT_INTEGRATION") != "1",
     reason="set TALKTOHARNESSES_SPLIT_INTEGRATION=1",
 )
 
 
-@pytest.fixture(autouse=True)
-def claude_echo_sandbox(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[None]:
-    # Synthetic credential file: the echo adapter needs none, but sandbox
-    # creation seeds whatever auth file is configured for the kind.
-    auth_file = tmp_path_factory.mktemp("claude-echo-auth") / ".credentials.json"
-    auth_file.write_text('{"access_token":"test-only"}', encoding="utf-8")
-    monkeypatch.setenv("TTH_SANDBOX_CLAUDE_AUTH_FILE", str(auth_file))
-    # Forward the factory override into the container instead of a credential.
-    monkeypatch.setenv("TTH_SANDBOX_ENV_CLAUDE", "TTH_SPLIT_ADAPTER_FACTORY")
-    monkeypatch.setenv("TTH_SPLIT_ADAPTER_FACTORY", "tth_claude.testing:echo_adapter_factory")
-    with isolated_sandbox_environment(
-        monkeypatch,
-        tmp_path_factory,
-        kind=HarnessKind.CLAUDE,
-        auth_environment_variable="TTH_SANDBOX_CLAUDE_AUTH_FILE",
-        default_auth_path=Path(".claude/.credentials.json"),
-        credential_environment_variable="ANTHROPIC_API_KEY",
-    ):
-        yield
+@pytest.fixture
+def proxy_environment(proxy_layout: ProxyLayout) -> ProxyEnvironment:
+    return echo_environment(proxy_layout, HarnessKind.CLAUDE)
 
 
 async def test_proxy_journey_through_sandboxed_split(live_http: LiveHttp) -> None:

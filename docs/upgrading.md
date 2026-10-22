@@ -19,24 +19,26 @@ upgrading. There is no compatibility migration.
 2. Back up the relational database and retain the currently installed artifact and
    host configuration. Create a new empty database for this release; restore only
    configuration that has been independently validated for the new installation.
-3. Stop all old service processes cleanly and verify they are no longer ready
-   (`/api/v1/ready` fails closed or the process is gone).
-4. Install the exact new wheel with the same required extras from a
-   lock/constraints-controlled host environment.
-5. Run migrations against the new database once before starting new workers:
+3. Stop the old proxy container gracefully (`docker stop`, or `make backend-stop`)
+   and verify it is no longer ready (`/api/v1/ready` fails closed or the container
+   is gone).
+4. Build or pull the exact new `tth-proxy` image (`TAG=<tag> docker buildx bake
+   proxy`), and rebuild the split and gateway images (`deploy/build-splits.sh <tag>`).
+5. Start the new container. Its `serve` command runs the migrations against the
+   new database once before it serves; the package itself never runs them
+   automatically. To run them alone first:
 
    ```bash
-   python manage.py migrate
+   docker run --rm <the same mounts and variables> tth-proxy:<tag> manage migrate
    ```
 
-   The package never runs migrations automatically.
-6. Start the lifespan-wrapped ASGI service, wait for `/api/v1/ready`, probe configured
-   harnesses, and run a harmless owner-scoped smoke conversation before restoring traffic.
+6. Wait for `/api/v1/ready`, probe configured harnesses, and run a harmless
+   owner-scoped smoke conversation before restoring traffic.
 7. Run the externally scheduled retention command only after the upgraded service is healthy:
 
    ```bash
-   python manage.py talktoharnesses_cleanup --dry-run
-   python manage.py talktoharnesses_cleanup
+   docker exec tth /app/deploy/proxy-entrypoint.sh manage talktoharnesses_cleanup --dry-run
+   docker exec tth /app/deploy/proxy-entrypoint.sh manage talktoharnesses_cleanup
    ```
 
    Owner policies, exemptions, ranked search, and transcript portability are

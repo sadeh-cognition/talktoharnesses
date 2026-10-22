@@ -1,8 +1,7 @@
-.PHONY: backend lint
+.PHONY: backend backend-stop backend-logs lint
 
-BACKEND_HOST := 127.0.0.1
+# The proxy runs in its image (deploy/run-proxy.sh); BACKEND_PORT is its loopback port.
 BACKEND_PORT := 8010
-BACKEND_URL := http://$(BACKEND_HOST):$(BACKEND_PORT)
 
 lint:
 	uv run pyrefly check
@@ -10,9 +9,10 @@ lint:
 	uv run isort --check-only src
 
 backend:
-	@if curl --fail --silent --max-time 1 $(BACKEND_URL)/api/v1/health >/dev/null; then \
-		echo "Backend is already running at $(BACKEND_URL)"; \
-	else \
-		uv run python host/manage.py migrate && \
-		DJANGO_SETTINGS_MODULE=host.settings uv run uvicorn host.asgi:application --host $(BACKEND_HOST) --port $(BACKEND_PORT); \
-	fi
+	TTH_PORT=$(BACKEND_PORT) deploy/run-proxy.sh
+
+backend-stop:
+	deploy/run-proxy.sh stop
+
+backend-logs:
+	deploy/run-proxy.sh logs

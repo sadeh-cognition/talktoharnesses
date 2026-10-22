@@ -10,18 +10,20 @@ sequence. Provider gates prove a real model takes the seed (same-kind switch).
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from tests.live.external_proxy import (
+    ProxyEnvironment,
+    ProxyLayout,
+    echo_environment,
+)
 from tests.live.helpers import (
     TERMINAL_TYPES,
     InteractionResolver,
     LiveHttp,
     LiveStream,
     assistant_text,
-    isolated_sandbox_environment,
     probe_until_ready,
     scoped_configuration,
 )
@@ -40,44 +42,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(autouse=True)
-def echo_sandboxes(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[None]:
-    # Synthetic credential files: the echo adapters need none, but sandbox
-    # creation seeds whatever auth file is configured for the kind.
-    claude_auth = tmp_path_factory.mktemp("claude-echo-auth") / ".credentials.json"
-    claude_auth.write_text('{"access_token":"test-only"}', encoding="utf-8")
-    opencode_auth = tmp_path_factory.mktemp("opencode-echo-auth") / "auth.json"
-    opencode_auth.write_text('{"opencode":{"type":"api","key":"test-only"}}', encoding="utf-8")
-    monkeypatch.setenv("TTH_SANDBOX_CLAUDE_AUTH_FILE", str(claude_auth))
-    monkeypatch.setenv("TTH_SANDBOX_OPENCODE_AUTH_FILE", str(opencode_auth))
-    for kind, factory in (
-        (HarnessKind.CLAUDE, "tth_claude.testing:echo_adapter_factory"),
-        (HarnessKind.OPENCODE, "tth_opencode.testing:spawn_echo_adapter_factory"),
-    ):
-        upper = kind.value.upper()
-        monkeypatch.setenv(f"TTH_SANDBOX_ENV_{upper}", "TTH_SPLIT_ADAPTER_FACTORY")
-        monkeypatch.setenv(f"TTH_SPLIT_ADAPTER_FACTORY_{upper}", factory)
-    with (
-        isolated_sandbox_environment(
-            monkeypatch,
-            tmp_path_factory,
-            kind=HarnessKind.CLAUDE,
-            auth_environment_variable="TTH_SANDBOX_CLAUDE_AUTH_FILE",
-            default_auth_path=Path(".claude/.credentials.json"),
-            credential_environment_variable="ANTHROPIC_API_KEY",
-        ),
-        isolated_sandbox_environment(
-            monkeypatch,
-            tmp_path_factory,
-            kind=HarnessKind.OPENCODE,
-            auth_environment_variable="TTH_SANDBOX_OPENCODE_AUTH_FILE",
-            default_auth_path=Path(".local/share/opencode/auth.json"),
-        ),
-    ):
-        yield
+@pytest.fixture
+def proxy_environment(proxy_layout: ProxyLayout) -> ProxyEnvironment:
+    # Each split's echo adapter is named by its kind's TTH_SPLIT_ADAPTER_FACTORY_<KIND>.
+    return echo_environment(proxy_layout, HarnessKind.CLAUDE, HarnessKind.OPENCODE)
 
 
 async def test_switch_moves_a_conversation_between_sandboxed_kinds(live_http: LiveHttp) -> None:

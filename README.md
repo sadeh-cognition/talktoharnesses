@@ -70,14 +70,52 @@ choose the OTLP/HTTP collector endpoint (unset means
 `http://localhost:4318`). Managed project sandboxes disable split telemetry
 with `OTEL_SDK_DISABLED=true` and do not receive host collector credentials.
 
-The host process (`host/settings.py`) loads an env file with python-dotenv
+The proxy (`host/settings.py`) loads an env file with python-dotenv
 before reading any setting: `TTH_ENV_FILE` if set, else agentbahn's own
 override `AGENTBAHN_ENV_FILE`, else `~/.config/agentbahn/env` (shared with
 agentbahn so both services point at the same collector), else `.env` in the
 repo root. A missing file is fine, and
 variables already in the process environment take precedence.
+`deploy/run-proxy.sh` picks the file the same way, reads it for its own
+settings, and mounts it into the container for the proxy to load. There the
+image's data paths win over the file, and telemetry stays off: the image has
+no OpenTelemetry SDK.
 
-## Quick start (Django)
+## Quick start
+
+The proxy always runs in its image (`deploy/proxy.Dockerfile`), next to the
+sandboxes it creates on the host's Docker daemon:
+
+```bash
+make backend        # deploy/run-proxy.sh: build tth-proxy:dev, (re)start container tth
+make backend-logs   # follow its output
+make backend-stop   # stop it; shutdown settles in-flight turns
+```
+
+[`deploy/run-proxy.sh`](deploy/run-proxy.sh) serves `http://127.0.0.1:8010/api/v1/`
+and mounts what the image needs at the host's own paths: the Docker socket,
+the project roots (`TTH_SANDBOX_MOUNT_ROOTS`, default `$HOME/dev`) and the
+directory of every harness login it finds under `$HOME`. The database, log,
+keys and sandbox state live in `TTH_DATA_DIR` (default
+`$HOME/.local/state/tth`, outside the project roots), and the API token of
+user `local` is written to `$TTH_DATA_DIR/token/local`. API key variables set
+in your shell or the env file are passed on. Rerunning it rebuilds the image
+and recreates the container when the image or its settings changed: a new
+login, mount root or key is picked up by running it again. The first start
+with an empty `TTH_DATA_DIR` copies the database of the proxy that ran on the
+host before (`host/db.sqlite3`) and removes the scope containers it left (their
+volumes stay); tokens it issued with its development key must be reissued, as
+the script prints. The script's header lists its variables; for Compose
+and other hosts, see
+[Running the proxy in a container](deploy/README.md#running-the-proxy-in-a-container).
+Split images are built on first use; `deploy/build-splits.sh latest <kind>`
+builds them ahead of time.
+
+### The Django application
+
+The image serves the `host/` project, which installs the Django app like this.
+An application that embeds TTH the same way runs it in a container too: the
+proxy needs the Docker socket and the mounts above.
 
 ```python
 # settings.py
@@ -137,20 +175,17 @@ urlpatterns = [
 ]
 ```
 
-```bash
-python manage.py migrate
-uvicorn host.asgi:application --host 127.0.0.1
-```
-
 ### Provision a client token
 
 TTH does not expose a login or initial token-issuance endpoint. An operator must
 issue the initial token inside the trusted TTH Django host and provide it to the
-remote client through its secret configuration. For example, with Django's
-default user model, create a dedicated client user and print its token:
+remote client through its secret configuration; `deploy/run-proxy.sh` already
+writes one for user `local`. Run management commands through the container's
+entrypoint, so they run as `HOST_UID` rather than root. For example, with
+Django's default user model, create a dedicated client user and print its token:
 
 ```bash
-python manage.py shell -c '
+docker exec tth /app/deploy/proxy-entrypoint.sh manage shell -c '
 from django.contrib.auth import get_user_model
 from talktoharnesses.django.auth import issue_token_sync
 
@@ -176,7 +211,8 @@ the bare token to `PATH` (mode 0600, replaced atomically) and leaves `token`
 out of the output:
 
 ```bash
-python manage.py talktoharnesses_issue_token --output-file /run/secrets/tth-token
+docker exec tth /app/deploy/proxy-entrypoint.sh manage \
+  talktoharnesses_issue_token --output-file /var/lib/tth/token/example-client
 ```
 
 Treat the printed value as a secret. Pass it as a bearer token:
@@ -184,7 +220,7 @@ Treat the printed value as a secret. Pass it as a bearer token:
 ```bash
 export TTH_API_TOKEN="replace-with-the-issued-token"
 curl -H "Authorization: Bearer ${TTH_API_TOKEN}" \
-  http://127.0.0.1:8000/api/v1/harnesses
+  http://127.0.0.1:8010/api/v1/harnesses
 ```
 
 Or provide it to the official HTTP client:
@@ -197,7 +233,7 @@ from talktoharnesses.client import AsyncTalkToHarnessesClient
 
 async def list_harnesses():
     async with AsyncTalkToHarnessesClient(
-        "http://127.0.0.1:8000/api/v1/",
+        "http://127.0.0.1:8010/api/v1/",
         token=os.environ["TTH_API_TOKEN"],
     ) as client:
         return await client.list_harnesses(limit=100)
@@ -211,8 +247,8 @@ replacement token itself. The JWT signing key must be at least 32 bytes and
 must not equal `SECRET_KEY`.
 
 When the standard Django admin is installed, TTH also registers an **API
-tokens** admin. Create a host administrator with `python manage.py
-createsuperuser`, then open `/admin/talktoharnesses/apitoken/add/` to select an
+tokens** admin. Create a host administrator with `docker exec -it tth
+/app/deploy/proxy-entrypoint.sh manage createsuperuser`, then open `/admin/talktoharnesses/apitoken/add/` to select an
 active Django user and generate its client token. The raw token appears only on
 the immediate success page; copy it into the client's secret configuration
 before leaving the page.
@@ -286,13 +322,20 @@ links to the sandbox's virtual credential and trust files. Managed sandboxes
 admit only HTTPS destinations allowed by the project policy. MCP servers are
 the exception: the agent sees only an opaque gateway URL, and a relay in the
 proxy process forwards those requests to the configured URL with its headers,
-so header credentials stay on the host and loopback servers remain reachable.
-MCP URLs carrying userinfo or a query string are rejected.
+so header credentials stay out of the sandbox. The relay runs in the proxy's
+container, where `127.0.0.1` is the container itself, so it sends requests for
+a loopback URL (`localhost`, `127.0.0.1`, `::1`) to `host.docker.internal`,
+which `deploy/run-proxy.sh` maps to the proxy's machine, keeping the original
+`Host` header. On native Linux that address is the Docker bridge, so a server
+listening only on `127.0.0.1` stays unreachable: it must also listen on the
+bridge address (or `0.0.0.0`). MCP URLs carrying userinfo or a query string are
+rejected.
 
 ## Development
 
 ```bash
 uv sync --extra host    # django, client and gateway: what host/ runs with
+make backend            # the proxy in its container (see Quick start)
 uv run ruff check .
 uv run ruff format --check .
 uv run pyrefly check

@@ -8,12 +8,11 @@ HTTP client. TTH owns credential seeding, routing, and split authentication.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
+from tests.live.external_proxy import ProxyEnvironment, provider_environment
 from tests.live.gate import run_live_gate
-from tests.live.helpers import LiveHttp, isolated_sandbox_environment
+from tests.live.helpers import LiveHttp
 
 from talktoharnesses.domain.enums import HarnessKind
 from talktoharnesses.domain.models import HarnessConfiguration
@@ -24,20 +23,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(autouse=True)
-def codex_sandbox_environment(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[None]:
-    with isolated_sandbox_environment(
-        monkeypatch,
-        tmp_path_factory,
-        kind=HarnessKind.CODEX,
-        auth_environment_variable="TTH_SANDBOX_CODEX_AUTH_FILE",
-        default_auth_path=Path(".codex/auth.json"),
-        credential_environment_variable="OPENAI_API_KEY",
-    ):
-        yield
+@pytest.fixture
+def proxy_environment() -> ProxyEnvironment:
+    return provider_environment(HarnessKind.CODEX)
 
 
 async def test_live_codex_through_tth_docker_sandbox(live_http: LiveHttp) -> None:

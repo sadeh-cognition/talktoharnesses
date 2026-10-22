@@ -9,15 +9,11 @@ The seeded credential is the file ``opencode auth login`` writes on the host.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
+from tests.live.external_proxy import ProxyEnvironment, provider_environment
 from tests.live.gate import run_live_gate
-from tests.live.helpers import (
-    LiveHttp,
-    isolated_sandbox_environment,
-)
+from tests.live.helpers import LiveHttp
 
 from talktoharnesses.domain.enums import HarnessKind
 from talktoharnesses.domain.models import HarnessConfiguration
@@ -28,20 +24,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(autouse=True)
-def opencode_sandbox_environment(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[None]:
-    with isolated_sandbox_environment(
-        monkeypatch,
-        tmp_path_factory,
-        kind=HarnessKind.OPENCODE,
-        auth_environment_variable="TTH_SANDBOX_OPENCODE_AUTH_FILE",
-        default_auth_path=Path(".local/share/opencode/auth.json"),
-        credential_environment_variable="OPENCODE_API_KEY",
-    ):
-        yield
+@pytest.fixture
+def proxy_environment() -> ProxyEnvironment:
+    return provider_environment(HarnessKind.OPENCODE)
 
 
 async def test_live_opencode_through_tth_docker_sandbox(live_http: LiveHttp) -> None:

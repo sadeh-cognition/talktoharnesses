@@ -2,13 +2,20 @@
 
 Opt-in live gates prove create, resume, and advertised-capability support
 against the packaged compatibility floor through the official HTTP client and
-an in-process Django ASGI proxy worker. They use disposable workspaces, may
-incur provider cost, and must never run against an untrusted repository change
-with production credentials.
+the proxy image, which every gate runs as a container the way it ships
+(`tests/live/external_proxy.py`). They use disposable workspaces, may incur
+provider cost, and must never run against an untrusted repository change with
+production credentials.
 
-The proxy worker always uses `RemoteHarnessAdapter` and spawns each kind's
+Each test gets its own proxy container under a temporary root: its own
+network, loopback port, SQLite database, sandbox state and workspace, which is
+the only mount root. The image is built from the working tree once per session
+(`docker buildx bake proxy`, tag `tth-proxy:live-test`; set
+`TALKTOHARNESSES_PROXY_IMAGE` to use another). The proxy spawns each kind's
 Docker sandbox on demand — no split configuration is needed beyond Docker and
-the kind's credential file. When a live flag is enabled, missing credentials,
+the kind's credential file. A failed test prints the tail of the proxy's log,
+and the whole log stays in the test's temporary directory
+(`live-proxy*/data/log/backend.log`). When a live flag is enabled, missing credentials,
 SDKs, executables, a CLI below the floor, or missing advertised capabilities
 are **failures**, not skips.
 
@@ -37,11 +44,11 @@ container. Enable it with `TALKTOHARNESSES_LIVE_<KIND>_SANDBOX=1` and run
 | Prime Agent | `TALKTOHARNESSES_LIVE_PRIME_AGENT_SANDBOX=1` | `tests/live/test_prime_agent_sandbox_live.py` |
 | Muse Code | `TALKTOHARNESSES_LIVE_MUSE_SANDBOX=1` | `tests/live/test_muse_sandbox_live.py` |
 
-The fixture boots an isolated container from the `tth-<kind>:latest` image,
-seeds the kind's host credential file (override the source with
-`TTH_SANDBOX_<KIND>_AUTH_FILE`), strips the kind's API-key env var so seeded
-host-file authentication is what's proven, and removes the container and its
-volumes afterward. A missing image is built on demand; pre-build with
+Each gate's `proxy_environment` fixture mounts the directory of the kind's
+host login into the proxy container at its own path (override the file with
+`TTH_SANDBOX_<KIND>_AUTH_FILE`). The container gets no API key, so the seeded
+login is what the gate proves. The sandbox comes from the `tth-<kind>:latest`
+image, and the proxy, its sandboxes and their volumes are removed afterward. A missing image is built on demand; pre-build with
 `deploy/build-splits.sh` to keep the gate fast. See
 [`deploy/README.md`](../deploy/README.md) for the per-kind credential file
 table.
@@ -61,18 +68,17 @@ N seconds.
 | `tests/live/test_sandbox_workspace_live.py` | `TALKTOHARNESSES_SANDBOX_WORKSPACE=1` (`TALKTOHARNESSES_SANDBOX_WORKSPACE_KIND`, default `claude`) | the kind's image, network | repo-declared workspace setup provisions, skips, fails with its exit status, and is a no-op without a setup file |
 | `tests/live/test_split_claude_sandbox_echo.py`, `tests/live/test_split_opencode_sandbox_echo.py` | `TALKTOHARNESSES_SPLIT_INTEGRATION=1` | none (images build on demand) | the proxy journey through a sandboxed split, on-demand provisioning including the local image build, and process adoption |
 | `tests/live/test_split_switch_sandbox_echo.py` | `TALKTOHARNESSES_SPLIT_INTEGRATION=1` | none (images build on demand) | a conversation switched from the Claude Code split to OpenCode's keeps its id and sequence across sandbox scopes and images |
-| `tests/live/external/test_proxy_restart_reattach.py` | `TALKTOHARNESSES_PROXY_RESTART=1` | none (rebuilds `tth-claude`) | a proxy SIGKILLed mid-turn reattaches to the split session on restart and finishes the turn from the committed cursor; a turn whose split lost its session settles as `turn_lost_on_restart` and the next turn resumes natively |
+| `tests/live/external/test_proxy_restart_reattach.py` | `TALKTOHARNESSES_PROXY_RESTART=1` | none (rebuilds `tth-claude`) | a proxy container SIGKILLed mid-turn and replaced by a new one reattaches to the split session and finishes the turn from the committed cursor; a turn whose split lost its session settles as `turn_lost_on_restart` and the next turn resumes natively |
 | `tests/live/external/test_proxy_container_smoke.py` | `TALKTOHARNESSES_PROXY_CONTAINER=1` | a local Docker socket; `TALKTOHARNESSES_PROXY_IMAGE` or a build of the proxy image | the proxy image's token setup, host-path translation for the sandboxes it creates, reaching gateways over `TTH_GATEWAY_NETWORK`, and recovering an in-flight turn after a crash restarts it under the same worker id |
 | `tests/live/test_policy_provider_sessions.py` | `TALKTOHARNESSES_POLICY_PROVIDERS=1` | every kind's host login | a start and a resume per kind with credentials proxied through the gateway, API keys removed |
 
-The two `tests/live/external` gates run the proxy out of process
-(`tests/live/external_proxy.py`): as a child process on the production `host`
-settings, or as the proxy image. Neither uses the test database.
+The two `tests/live/external` gates crash the proxy container: the restart
+gate replaces it with a new container (a new worker id, which must wait out the
+dead one's lease), the smoke gate restarts the same one (the same worker id).
+The gates that inspect the proxy read its SQLite database from the host.
 
-Run each gate as an isolated pytest invocation of that file. Do not mix live
-files into a `pytest tests/` unit session: `tests/live/conftest.py` switches the
-session Django database to file-backed SQLite so the in-process worker and ASGI
-requests share one connection.
+Run each gate as an isolated pytest invocation of that file, and never mix live
+files into a `pytest tests/` unit session.
 
 Example:
 
@@ -152,9 +158,10 @@ the steps after it. At the end the gate raises
    sandbox container is gone (its volumes stay), and ask for the token again:
    the new container must resume the same native session from the volumes.
 7. On the resumed conversation:
-   - **MCP servers** — a turn must call the loopback fake MCP server's tool
+   - **MCP servers** — a turn must call the fake MCP server's tool
      (`tests/live/fake_mcp.py`) with a fresh token through the relay; the fake
-     refuses requests without its bearer header.
+     runs on the host, which the proxy container reaches as
+     `host.docker.internal`, and refuses requests without its bearer header.
    - **Structured questions** — one question with two options through
      `question_tool`; the first option, which the gate answers, must reach the
      model.

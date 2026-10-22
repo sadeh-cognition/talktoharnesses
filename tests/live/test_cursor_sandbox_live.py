@@ -9,15 +9,11 @@ credential seeding, routing, and split authentication.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
+from tests.live.external_proxy import ProxyEnvironment, provider_environment
 from tests.live.gate import run_live_gate
-from tests.live.helpers import (
-    LiveHttp,
-    isolated_sandbox_environment,
-)
+from tests.live.helpers import LiveHttp
 from tests.live.report import MissingUsage
 
 from talktoharnesses.domain.enums import HarnessKind
@@ -32,20 +28,9 @@ _MODEL = "composer-2.5[fast=false]"
 _MODE = "agent"
 
 
-@pytest.fixture(autouse=True)
-def cursor_sandbox_environment(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[None]:
-    with isolated_sandbox_environment(
-        monkeypatch,
-        tmp_path_factory,
-        kind=HarnessKind.CURSOR,
-        auth_environment_variable="TTH_SANDBOX_CURSOR_AUTH_FILE",
-        default_auth_path=Path(".config/cursor/auth.json"),
-        credential_environment_variable="CURSOR_API_KEY",
-    ):
-        yield
+@pytest.fixture
+def proxy_environment() -> ProxyEnvironment:
+    return provider_environment(HarnessKind.CURSOR)
 
 
 # Cursor Agent does not report token usage over ACP

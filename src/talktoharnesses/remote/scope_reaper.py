@@ -225,7 +225,7 @@ class ScopeReaper:
             facts.append(
                 ScopeFacts(
                     name=layout.name,
-                    last_used=_last_used(layout),
+                    last_used=last_used(layout),
                     missing_mount=_missing_mount(layout, roots),
                     stoppable=layout.network in networks or containers != (None, None),
                     dead=any(status not in _ALIVE for status in containers),
@@ -234,7 +234,7 @@ class ScopeReaper:
         return facts
 
 
-def _last_used(layout: ScopeLayout) -> float:
+def last_used(layout: ScopeLayout) -> float:
     """Newest use: an adapter binding or leaving, or a preparation (via the directory)."""
     times: list[float] = []
     for path in (layout.last_used_file, layout.state):

@@ -9,14 +9,12 @@ authentication.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
+from tests.live.external_proxy import ProxyEnvironment, provider_environment
 from tests.live.gate import run_live_gate
 from tests.live.helpers import (
     LiveHttp,
-    isolated_sandbox_environment,
     unique_text_prompt,
 )
 
@@ -31,19 +29,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(autouse=True)
-def prime_agent_sandbox_environment(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[None]:
-    with isolated_sandbox_environment(
-        monkeypatch,
-        tmp_path_factory,
-        kind=HarnessKind.PRIME_AGENT,
-        auth_environment_variable="TTH_SANDBOX_PRIME_AGENT_AUTH_FILE",
-        default_auth_path=Path(".prime/config.json"),
-    ):
-        yield
+@pytest.fixture
+def proxy_environment() -> ProxyEnvironment:
+    return provider_environment(HarnessKind.PRIME_AGENT)
 
 
 async def test_live_prime_agent_through_tth_docker_sandbox(live_http: LiveHttp) -> None:

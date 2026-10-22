@@ -15,9 +15,10 @@ env:
   PYTHON_VERSION: "3.11"
 
 # Each provider job runs the kind's Docker sandbox gate: the runner needs Docker
-# and the provider's auth file in the runner user's HOME. The image is pre-built
-# so pytest timeouts are not spent on the build. The infra job needs only
-# Docker: its gates run the splits' echo adapters, never a provider.
+# and the provider's auth file in the runner user's HOME. Every gate drives the
+# proxy image as a container; it and the kind's image are pre-built so pytest
+# timeouts are not spent on the builds. The infra job needs only Docker: its
+# gates run the splits' echo adapters, never a provider.
 jobs:
   live-infra:
     name: Live infrastructure
@@ -48,10 +49,12 @@ jobs:
       - name: Split integration gates
         env:
           TALKTOHARNESSES_SPLIT_INTEGRATION: "1"
+          TALKTOHARNESSES_PROXY_IMAGE: tth-proxy:live
         run: |
-          uv run pytest tests/live/test_split_claude_sandbox_echo.py -q --tb=short
-          uv run pytest tests/live/test_split_opencode_sandbox_echo.py -q --tb=short
-          uv run pytest tests/live/test_split_switch_sandbox_echo.py -q --tb=short
+          for gate in claude_sandbox opencode_sandbox switch_sandbox; do
+            uv run pytest "tests/live/test_split_${gate}_echo.py" -q --tb=short \
+              --basetemp="$RUNNER_TEMP/live-$gate"
+          done
       - name: Proxy restart and container gates
         env:
           TALKTOHARNESSES_PROXY_RESTART: "1"
@@ -64,8 +67,7 @@ jobs:
         with:
           name: live-infra-logs
           path: |
-            ${{ runner.temp }}/live/**/*.log
-            ${{ runner.temp }}/live/**/uvicorn.out
+            ${{ runner.temp }}/live*/**/*.log
           if-no-files-found: ignore
 
   live-grok:
@@ -82,11 +84,14 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: uv sync --locked --extra django --extra client
-      - name: Build sandbox image
-        run: ./deploy/build-splits.sh latest grok
+      - name: Build sandbox and proxy images
+        run: |
+          ./deploy/build-splits.sh latest grok
+          TAG=live docker buildx bake --load proxy
       - name: Create/resume gate
         env:
           TALKTOHARNESSES_LIVE_GROK_SANDBOX: "1"
+          TALKTOHARNESSES_PROXY_IMAGE: tth-proxy:live
         run: uv run pytest tests/live/test_grok_sandbox_live.py -q --tb=short
 
   live-cursor:
@@ -103,11 +108,14 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: uv sync --locked --extra django --extra client
-      - name: Build sandbox image
-        run: ./deploy/build-splits.sh latest cursor
+      - name: Build sandbox and proxy images
+        run: |
+          ./deploy/build-splits.sh latest cursor
+          TAG=live docker buildx bake --load proxy
       - name: Create/resume gate
         env:
           TALKTOHARNESSES_LIVE_CURSOR_SANDBOX: "1"
+          TALKTOHARNESSES_PROXY_IMAGE: tth-proxy:live
         run: uv run pytest tests/live/test_cursor_sandbox_live.py -q --tb=short
 
   live-codex:
@@ -124,11 +132,14 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: uv sync --locked --extra django --extra client
-      - name: Build sandbox image
-        run: ./deploy/build-splits.sh latest codex
+      - name: Build sandbox and proxy images
+        run: |
+          ./deploy/build-splits.sh latest codex
+          TAG=live docker buildx bake --load proxy
       - name: Create/resume gate
         env:
           TALKTOHARNESSES_LIVE_CODEX_SANDBOX: "1"
+          TALKTOHARNESSES_PROXY_IMAGE: tth-proxy:live
         run: uv run pytest tests/live/test_codex_sandbox_live.py -q --tb=short
 
   live-claude:
@@ -145,11 +156,14 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: uv sync --locked --extra django --extra client
-      - name: Build sandbox image
-        run: ./deploy/build-splits.sh latest claude
+      - name: Build sandbox and proxy images
+        run: |
+          ./deploy/build-splits.sh latest claude
+          TAG=live docker buildx bake --load proxy
       - name: Create/resume gate
         env:
           TALKTOHARNESSES_LIVE_CLAUDE_SANDBOX: "1"
+          TALKTOHARNESSES_PROXY_IMAGE: tth-proxy:live
         run: uv run pytest tests/live/test_claude_sandbox_live.py -q --tb=short
 
   live-opencode:
@@ -166,11 +180,14 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: uv sync --locked --extra django --extra client
-      - name: Build sandbox image
-        run: ./deploy/build-splits.sh latest opencode
+      - name: Build sandbox and proxy images
+        run: |
+          ./deploy/build-splits.sh latest opencode
+          TAG=live docker buildx bake --load proxy
       - name: Create/resume gate
         env:
           TALKTOHARNESSES_LIVE_OPENCODE_SANDBOX: "1"
+          TALKTOHARNESSES_PROXY_IMAGE: tth-proxy:live
         run: uv run pytest tests/live/test_opencode_sandbox_live.py -q --tb=short
 
   live-prime-agent:
@@ -187,11 +204,14 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: uv sync --locked --extra django --extra client
-      - name: Build sandbox image
-        run: ./deploy/build-splits.sh latest prime-agent
+      - name: Build sandbox and proxy images
+        run: |
+          ./deploy/build-splits.sh latest prime-agent
+          TAG=live docker buildx bake --load proxy
       - name: Create/resume gate
         env:
           TALKTOHARNESSES_LIVE_PRIME_AGENT_SANDBOX: "1"
+          TALKTOHARNESSES_PROXY_IMAGE: tth-proxy:live
         run: uv run pytest tests/live/test_prime_agent_sandbox_live.py -q --tb=short
 
   live-muse:
@@ -208,9 +228,12 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: uv sync --locked --extra django --extra client
-      - name: Build sandbox image
-        run: ./deploy/build-splits.sh latest muse
+      - name: Build sandbox and proxy images
+        run: |
+          ./deploy/build-splits.sh latest muse
+          TAG=live docker buildx bake --load proxy
       - name: Create/resume gate
         env:
           TALKTOHARNESSES_LIVE_MUSE_SANDBOX: "1"
+          TALKTOHARNESSES_PROXY_IMAGE: tth-proxy:live
         run: uv run pytest tests/live/test_muse_sandbox_live.py -q --tb=short

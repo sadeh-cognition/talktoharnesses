@@ -151,13 +151,19 @@ class FakeMcpServer:
 
 
 @asynccontextmanager
-async def serve_fake_mcp() -> AsyncIterator[FakeMcpServer]:
-    """Serve a fresh :class:`FakeMcpApp` on an ephemeral loopback port."""
+async def serve_fake_mcp(*, advertised_host: str = "127.0.0.1") -> AsyncIterator[FakeMcpServer]:
+    """Serve a fresh :class:`FakeMcpApp` on an ephemeral port.
+
+    It listens on loopback unless clients reach it as another host, such as a
+    proxy container through the host gateway. Then it listens on every
+    interface: on native Linux the gateway is the bridge address, never
+    loopback. Every request still needs the app's bearer token.
+    """
     import uvicorn
 
     app = FakeMcpApp()
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.bind(("127.0.0.1", 0))
+    listener.bind(("127.0.0.1" if advertised_host == "127.0.0.1" else "0.0.0.0", 0))
     port = listener.getsockname()[1]
     server = uvicorn.Server(
         uvicorn.Config(app, lifespan="off", log_level="warning", access_log=False)
@@ -169,7 +175,7 @@ async def serve_fake_mcp() -> AsyncIterator[FakeMcpServer]:
                 await task
                 raise AssertionError("fake MCP server stopped before startup")
             await asyncio.sleep(0.01)
-        yield FakeMcpServer(app=app, url=f"http://127.0.0.1:{port}{MCP_PATH}")
+        yield FakeMcpServer(app=app, url=f"http://{advertised_host}:{port}{MCP_PATH}")
     finally:
         server.should_exit = True
         try:

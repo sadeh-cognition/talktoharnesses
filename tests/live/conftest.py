@@ -1,31 +1,32 @@
-"""In-process Django worker + official HTTP client for opt-in live gates."""
+"""The proxy container and the official HTTP client for opt-in live gates.
+
+Every gate drives the proxy image (tests/live/external_proxy.py), never a proxy
+in the test process. A gate module states what its proxy needs by defining a
+``proxy_environment`` fixture: a provider login (``provider_environment``) or
+the splits' echo adapters (``echo_environment``).
+"""
 
 from __future__ import annotations
 
-import asyncio
 import os
-import socket
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Generator, Iterator
 from pathlib import Path
-from typing import Any, cast
-from uuid import UUID, uuid4
+from typing import Any
 
 import pytest
-import uvicorn
-from asgiref.sync import sync_to_async
-from django.contrib.auth import get_user_model
-from django.core.asgi import get_asgi_application
+from tests.live.external_proxy import (
+    HOST_GATEWAY,
+    ContainerProxy,
+    ProxyEnvironment,
+    ProxyLayout,
+    build_proxy_image,
+)
 from tests.live.fake_mcp import serve_fake_mcp
-from tests.live.helpers import LiveHttp
+from tests.live.helpers import LIVE_DB_ENV, LIVE_STATE_ENV, LiveHttp
 from tests.live.report import REPORTS, format_reports
 
-from talktoharnesses.client import AsyncTalkToHarnessesClient
-from talktoharnesses.django.asgi import (
-    get_service,
-    reset_service_for_tests,
-    talktoharnesses_lifespan,
-)
-from talktoharnesses.django.auth import issue_token_sync
+# How much of the proxy's log a failed gate prints.
+_LOG_TAIL = 8000
 
 
 def pytest_terminal_summary(terminalreporter: Any) -> None:
@@ -36,104 +37,65 @@ def pytest_terminal_summary(terminalreporter: Any) -> None:
             terminalreporter.write_line(line)
 
 
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[None]
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    """Attach the proxy's log tail to a failed gate; the proxy ran in a container."""
+    del call
+    report = yield
+    proxy = getattr(item, "funcargs", {}).get("container_proxy")
+    if report.failed and isinstance(proxy, ContainerProxy):
+        source = proxy.layout.log if proxy.layout.log.exists() else "container output"
+        report.sections.append((f"proxy log ({source}, tail)", proxy.logs()[-_LOG_TAIL:]))
+    return report
+
+
 @pytest.fixture(scope="session")
-def django_db_modify_db_settings(tmp_path_factory: pytest.TempPathFactory) -> None:
-    """File-backed SQLite so the worker and concurrent ASGI requests share one DB."""
-    from django.conf import settings
-
-    db_path = tmp_path_factory.mktemp("live-db") / "live.sqlite3"
-    settings.DATABASES["default"]["NAME"] = str(db_path)
-    settings.DATABASES["default"]["TEST"]["NAME"] = str(db_path)
-    settings.DATABASES["default"]["OPTIONS"] = {
-        "timeout": 30,
-        "transaction_mode": "IMMEDIATE",
-    }
+def proxy_image() -> str:
+    return build_proxy_image()
 
 
-@pytest.fixture(autouse=True)
-def enable_sqlite_wal(django_db_setup: None, django_db_blocker: Any) -> None:
-    from django.db import connection
+@pytest.fixture
+def proxy_layout(tmp_path_factory: pytest.TempPathFactory) -> ProxyLayout:
+    layout = ProxyLayout(Path(tmp_path_factory.mktemp("live-proxy")))
+    layout.create()
+    return layout
 
-    with django_db_blocker.unblock(), connection.cursor() as cursor:
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA busy_timeout=30000")
+
+@pytest.fixture
+def container_proxy(
+    proxy_image: str,
+    proxy_layout: ProxyLayout,
+    proxy_environment: ProxyEnvironment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[ContainerProxy]:
+    """The proxy container, not started yet; removed with its sandboxes afterwards."""
+    # The proxy's port is on loopback: never reach it through a host proxy,
+    # which httpx would use for 127.0.0.1 too.
+    for name in ("NO_PROXY", "no_proxy"):
+        existing = os.environ.get(name)
+        monkeypatch.setenv(name, f"{existing},127.0.0.1" if existing else "127.0.0.1")
+    proxy = ContainerProxy(proxy_layout, proxy_environment, image=proxy_image)
+    try:
+        yield proxy
+    finally:
+        proxy.cleanup()
 
 
 @pytest.fixture
 async def live_http(
-    transactional_db: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    container_proxy: ContainerProxy, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[LiveHttp]:
-    """Start production composition and yield an official client over HTTP."""
-    _ = transactional_db
-    # The MCP relay reaches the loopback fake directly, never via a host proxy.
-    for name in ("NO_PROXY", "no_proxy"):
-        existing = os.environ.get(name)
-        monkeypatch.setenv(name, f"{existing},127.0.0.1" if existing else "127.0.0.1")
-    reset_service_for_tests()
-    User: Any = get_user_model()
-    user = await sync_to_async(User.objects.create_user)(
-        username=f"live-{uuid4().hex[:8]}",
-        password="x",
-    )
-    issued = await sync_to_async(issue_token_sync)(user)
-
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.bind(("127.0.0.1", 0))
-    port = listener.getsockname()[1]
-    application = talktoharnesses_lifespan(cast(Any, get_asgi_application()))
-    server = uvicorn.Server(
-        uvicorn.Config(
-            application,
-            lifespan="on",
-            log_level="warning",
-            access_log=False,
-            timeout_graceful_shutdown=5,
-        )
-    )
-    server_task = asyncio.create_task(server.serve(sockets=[listener]))
-
-    async def wait_until_started() -> None:
-        while not server.started:
-            if server_task.done():
-                await server_task
-                raise AssertionError("live HTTP server stopped before startup")
-            await asyncio.sleep(0.01)
-
-    try:
-        await asyncio.wait_for(wait_until_started(), timeout=10.0)
-        async with (
-            serve_fake_mcp() as mcp,
-            AsyncTalkToHarnessesClient(
-                f"http://127.0.0.1:{port}/api/v1/",
-                token=issued.token,
-                timeout=None,
-            ) as client,
-        ):
-            health = await client.health()
-            assert health["status"] == "ok"
-
-            async def close_runtime(conversation_id: UUID) -> None:
-                # Go through the public endpoint so the gate exercises the
-                # same path clients use to release a runtime.
-                runtime = get_service()._runtime
-                assert runtime.get_runtime(conversation_id) is not None, (
-                    "live runtime was not running"
-                )
-                await client.close_runtime(conversation_id)
-                assert runtime.get_runtime(conversation_id) is None, (
-                    "live runtime remained after close"
-                )
-
-            yield LiveHttp(
-                client=client,
-                workspace=tmp_path,
-                close_runtime=close_runtime,
-                mcp=mcp,
-            )
-    finally:
-        server.should_exit = True
-        try:
-            await server_task
-        finally:
-            listener.close()
-            reset_service_for_tests()
+    """Start the proxy container and yield an official client over HTTP."""
+    await container_proxy.start()
+    # Gates that inspect the sandbox container find it in the proxy's state.
+    monkeypatch.setenv(LIVE_STATE_ENV, str(container_proxy.layout.state))
+    monkeypatch.setenv(LIVE_DB_ENV, str(container_proxy.layout.db))
+    async with (
+        serve_fake_mcp(advertised_host=HOST_GATEWAY) as mcp,
+        container_proxy.client() as client,
+    ):
+        health = await client.health()
+        assert health["status"] == "ok"
+        yield LiveHttp(client=client, workspace=container_proxy.layout.workspace, mcp=mcp)

@@ -80,11 +80,17 @@ pre-existing host login file and does not overwrite an existing login.
 
 A session's working directory and workspace roots are mounted writable when
 they lie in the policy's project root, in a linked worktree of its repository,
-or in a run directory: a directory beside the project root, named after it
-with a `-` suffix (as `project-agentbahn-run-118` is beside `project`), that no
-Git repository contains. Agentbahn runs workflows that require an isolated
-directory in such a directory; before it was admitted (2026-10-15), every
-harness turn in one failed with `sandbox_path_not_mounted`. Any other path,
+or, when the policy sets `run_directories`, in a run directory: a directory
+beside the project root, named after it with a `-` suffix (as
+`project-agentbahn-run-118` is beside `project`), that no Git repository
+contains. Agentbahn runs workflows that require an isolated directory in such a
+directory; before it was admitted (2026-10-15), every harness turn in one
+failed with `sandbox_path_not_mounted`. The admission was by name alone until a
+code review (2026-10-18) showed it made any Git-free `<project>-*` sibling, such
+as an unrelated `api-billing` beside `api`, writable without the policy's
+approval; `run_directories` defaults to off and is left out of the serialized
+policy when off. Each run directory is part of the mount set, so it gets a scope
+of its own. Any other path,
 including a read-only dependency root used as the working directory, is
 rejected with `sandbox_path_not_mounted`.
 
@@ -96,8 +102,16 @@ resume with their original policy revision. MCP servers reach the agent only
 as opaque gateway URLs without headers. The gateway strips agent-supplied
 credentials and forwards those URLs over a Unix socket in its private state
 directory to a relay in the proxy process. The relay restores the stored URL
-and headers, so header secrets never enter the agent container and loopback
-servers on the proxy host stay reachable. Routes persist in gateway state and
+and headers, so header secrets never enter the agent container. In the proxy's
+container, where `127.0.0.1` is the container, the relay sends a loopback URL
+to `host.docker.internal` with the original `Host` header, so servers on the
+proxy's machine stay reachable (on native Linux they must listen on the Docker
+bridge address too); before 2026-10-18 it dialed the container's own loopback
+and every such call was refused. The admission check for the proxy's own state
+(its sandbox state root and any `TTH_DB_PATH`, `TTH_SECRETS_DIR` or
+`TTH_LOG_FILE` directory) compares both the proxy's paths and the Docker
+daemon's view of them, so a data directory mounted from inside a project root
+is refused too. Routes persist in gateway state and
 the relay restarts with foreground preparation after a proxy restart.
 Gateway reconciliation compares the container's recorded image id, so a
 rebuilt gateway image replaces a gateway whose original image was deleted. MCP URLs
@@ -148,7 +162,8 @@ adapter reports it as a one-element argv (Grok, Cursor, Claude Code, OpenCode,
 Muse); before, joining it quoted the whole line into one word that no rule
 matched, so the approval-time check allowed it. The MCP relay is covered by unit tests and a real Unix socket crossing into
 a Docker Desktop container. Each provider live gate whose kind supports MCP now
-calls a tool on a loopback fake MCP server through the relay; the fake refuses
+calls a tool on a fake MCP server on the host through the relay, which runs
+in the proxy container; the fake refuses
 requests without the configured bearer header, so a recorded call proves the
 relay restored it. The relay still buffers each request body. Network and credential boundaries remain independent of command approvals.
 The live Docker gate detaches a running gateway with `docker network disconnect`
@@ -197,9 +212,14 @@ Review regression tests cover Cursor API-key exchanges with and without an
 existing login, token handle reuse after gateway restart and rotation, readiness
 across provider/revision/mount identities, and failed network attachment and
 gateway replacement. `test_run_directory_beside_the_project_is_a_writable_workspace`
-admits a Git-free run directory beside the project and rejects one inside a Git
+admits a Git-free run directory beside the project under a policy with
+`run_directories`, and rejects it under one without, and one inside a Git
 repository, one not named after the project, and one elsewhere; it fails
-without the run-directory admission. The relevant tests are `tests/unit/gateway/test_gateway_http.py`,
+without the run-directory admission or without the policy check.
+`test_relay_in_a_container_sends_loopback_upstreams_to_the_host` covers the
+relay's loopback rewrite, and the `private_on_host` and `private_data` cases of
+`test_scope_admission_rejects_mount_and_policy_violations` a data directory in
+a project root as only the daemon sees it, and a database there. The relevant tests are `tests/unit/gateway/test_gateway_http.py`,
 `tests/unit/remote/test_scoped_sandboxes.py`, and
 `tests/unit/remote/test_isolated_sandbox.py`. The last also covers
 `HostCredentials` (an API key alone, a blank key, a gone login) and

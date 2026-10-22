@@ -64,7 +64,13 @@ kind's container on its next preparation once a new image carries `latest`.
 
 ## Running the proxy
 
-Managed project isolation requires a Linux Docker host.
+The proxy always runs in its image, `tth-proxy` (`deploy/proxy.Dockerfile`), and
+creates the sandboxes beside itself on the host's Docker daemon. On one machine,
+`deploy/run-proxy.sh` (`make backend`) builds the image from this tree and starts
+it with the mounts and variables of
+[Running the proxy in a container](#running-the-proxy-in-a-container); Compose
+bundles such as Agentbahn's run the same image. Managed project isolation
+requires a Linux Docker host.
 
 Before upgrading, apply the proxy migrations and rebuild all split images plus
 the gateway. Agentbahn must use the matching TTH and `tth-types` changes and run
@@ -81,11 +87,11 @@ harness configuration's `sandbox_policy` field. Concurrent stale saves fail.
 Agentbahn's project Sandbox settings handle this lifecycle.
 
 `ScopedSandboxManager` records scope identities in `talktoharnesses_sandbox`
-and reuses compatible containers across proxy restarts. The gateway exposes an
-ephemeral loopback port for host control; the split exposes no host port. With
-`TTH_GATEWAY_NETWORK` set (a proxy in a container, see
-[Running the proxy in a container](#running-the-proxy-in-a-container)) the
-gateway publishes nothing and the proxy reaches it by container name instead.
+and reuses compatible containers across proxy restarts. The split exposes no
+host port. With `TTH_GATEWAY_NETWORK` set, as the proxy container needs, the
+gateway publishes nothing and the proxy reaches it by container name. Unset,
+the gateway publishes an ephemeral loopback port for host control instead; only
+the proxy the unit and end-to-end tests start in their own process uses it.
 Startup/builds can return `sandbox_preparing`; retry shortly.
 
 `TTH_SANDBOX_MOUNT_ROOTS` (default `$HOME/dev`) limits which host paths policies
@@ -103,7 +109,7 @@ Tuning environment:
   `http://<scope>-gateway:8080/split` for the split and its health checks.
   A missing network fails preparation with `sandbox_unavailable`, reason
   `gateway_network_missing`, before any image build or container. Unset keeps
-  the loopback port.
+  the loopback port, for a proxy outside a container (the in-process tests).
 - `TTH_HOST_PATH_MAP`: where the Docker daemon finds the proxy's paths, for
   the bind mounts TTH asks it to create (projects, read-only roots, the
   scope state directory and CA certificate, the credential directory). A JSON
@@ -112,8 +118,8 @@ Tuning environment:
   unchanged (unlike the detected map, which refuses them). `{}` turns
   translation off. Unset, a proxy in a container reads
   its own bind mounts through the Docker API (see
-  [Running the proxy in a container](#running-the-proxy-in-a-container)); a
-  proxy on the host uses its paths as they are.
+  [Running the proxy in a container](#running-the-proxy-in-a-container)); the
+  in-process tests' proxy uses its paths as they are.
 - `TTH_SANDBOX_IMAGE_TAG`: tag shared by split and gateway images.
 - `TTH_SANDBOX_STATE_DIR`: private gateway state, default
   `$HOME/.local/state/talktoharnesses/sandboxes`; keep it outside project mounts.
@@ -255,11 +261,14 @@ BuildKit's build cache is not touched; reclaim it with `docker builder prune`.
 
 ## Running the proxy in a container
 
-`deploy/proxy.Dockerfile` packages the proxy for a single-host bundle, such as
-a Docker Compose file that runs Agentbahn beside it. Build it from the repo
-root with `TAG=<tag> docker buildx bake proxy` (image `tth-proxy:<tag>`). The
-image holds the whole repository, so it can build missing split and gateway
-images from their contexts, plus the docker CLI with buildx and git. The proxy
+`deploy/proxy.Dockerfile` packages the proxy, for `deploy/run-proxy.sh` on one
+machine and for single-host bundles such as a Docker Compose file that runs
+Agentbahn beside it. Build it from the repo root with `TAG=<tag> docker buildx
+bake proxy` (image `tth-proxy:<tag>`). The
+image holds the package, the Django host and the build contexts (`tth-*/`,
+`deploy/`, `docker-bake.hcl`), so it can build missing split and gateway
+images, plus the docker CLI with buildx and git. Docs, the wiki and tests are
+left out, so editing them never changes the image. The proxy
 still drives the host's Docker daemon through its socket: sandboxes, gateways
 and images are created next to the proxy container, not inside it.
 
@@ -267,7 +276,7 @@ Mounts:
 
 | Mount | Why |
 |---|---|
-| `/var/run/docker.sock` | the daemon the proxy drives |
+| `/var/run/docker.sock` | the daemon the proxy drives; mount the socket `DOCKER_HOST` or the Docker context names there (rootless Docker's is under `/run/user/<uid>/`) |
 | every project root at its host path, e.g. `-v "$HOME/dev:$HOME/dev"` | sandboxes mount projects at the paths clients name (harness configurations and Git worktrees embed absolute paths); list them in `TTH_SANDBOX_MOUNT_ROOTS` |
 | each provider login directory at its host path, e.g. `-v "$HOME/.claude:$HOME/.claude"` | the gateway reads the host login and rotates it in place; mount the directory, not the file, and name the file with `TTH_SANDBOX_<KIND>_AUTH_FILE` (the container's `$HOME` is not yours) |
 | a host directory at `/var/lib/tth`, e.g. `-v "$HOME/.local/state/tth:/var/lib/tth"` | database, scope state, log and generated keys; a **host directory**, not a named volume (see below) |

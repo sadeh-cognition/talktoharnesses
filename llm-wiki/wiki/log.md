@@ -15,6 +15,29 @@ verified_against_commit: 78003994d9fe93108ce5a6bc3591ab2e2ef904d9
 
 Entries are appended using `## [YYYY-MM-DD] operation | Title`.
 
+## [2026-10-18] repair | Fix code review findings in the containerized proxy and grants
+
+- Run directories beside the project are admitted only under a policy that
+  sets `run_directories` (off by default), not by name alone. Cursor session
+  grants key on the input the tool call reported, and a call with no known
+  input grants nothing. The MCP relay in the proxy container sends loopback
+  servers to `host.docker.internal`; admission compares the daemon's view of
+  the proxy's state with each mount.
+- `deploy/run-proxy.sh` recreates the container when any run setting changed,
+  checks everything before stopping the running one, mounts the socket
+  `DOCKER_HOST` or the Docker context names, reads and mounts the env file,
+  refuses a data directory inside a mount root, and takes over the host
+  proxy's database and scope containers on its first start. The proxy image
+  copies only what it runs and builds.
+- The live gates find a conversation's sandbox through the proxy database and
+  the reaper's notion of last use, mount the configured socket, bypass host
+  HTTP proxies for loopback, count busy-turn timeouts as stalls, read the log
+  once, and prove the policy gate's resume through its events.
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md),
+  [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md)
+  and [Deployment](operations/deployment.md) against baseline `c332a20` plus
+  this working tree.
+
 ## [2026-10-15] maintain | Admit run directories beside the project as workspaces
 
 - Policy scopes now mount a Git-free directory beside the project root, named
@@ -980,3 +1003,23 @@ Against baseline `bc3e7f5` plus this working tree:
   or volumes, and neither reaper reclaims the other's. Unset, names do not
   change.
 - Updated [Deployment](operations/deployment.md).
+
+## [2026-10-17] update | The proxy always runs in its container
+
+- `make backend` runs `deploy/run-proxy.sh`, which builds `tth-proxy:dev` from
+  the tree and starts it as container `tth` on `127.0.0.1:8010`, mounting the
+  Docker socket, the project roots, the logins it finds and
+  `$HOME/.local/state/tth`; before, it served `host/` with Uvicorn on the host.
+  README, `docs/deployment.md`, `docs/upgrading.md` and `deploy/README.md` run
+  management commands through the container's entrypoint.
+- Every live gate drives the proxy image as a container, one per test
+  (`tests/live/external_proxy.py`); before, the provider and echo gates ran the
+  proxy in the test process and the restart gate as a child process, which is
+  gone. The restart gate replaces the crashed container (a new worker id), the
+  Muse and OpenCode checks read the proxy's SQLite database, and the fake MCP
+  server is reached as `host.docker.internal`.
+- The live workflow builds the proxy image in every job.
+- Sources added: [Live testing: the gates drive the proxy container](../raw/engineering/live-testing-proxy-container.md)
+  and [Deployment: the proxy always runs in its container](../raw/engineering/deployment-proxy-container.md).
+  Updated [Deployment](operations/deployment.md), [Testing guidelines](operations/testing-guidelines.md)
+  and [Project sandbox policies](requirements/project-sandbox-policies.md).

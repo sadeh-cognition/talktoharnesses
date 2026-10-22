@@ -8,14 +8,12 @@ HTTP client. TTH owns credential seeding, routing, and split authentication.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
+from tests.live.external_proxy import ProxyEnvironment, provider_environment
 from tests.live.gate import run_live_gate
 from tests.live.helpers import (
     LiveHttp,
-    isolated_sandbox_environment,
     unique_edit_prompt,
 )
 
@@ -28,20 +26,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(autouse=True)
-def grok_sandbox_environment(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[None]:
-    with isolated_sandbox_environment(
-        monkeypatch,
-        tmp_path_factory,
-        kind=HarnessKind.GROK,
-        auth_environment_variable="TTH_SANDBOX_GROK_AUTH_FILE",
-        default_auth_path=Path(".grok/auth.json"),
-        credential_environment_variable="XAI_API_KEY",
-    ):
-        yield
+@pytest.fixture
+def proxy_environment() -> ProxyEnvironment:
+    return provider_environment(HarnessKind.GROK)
 
 
 async def test_live_grok_through_tth_docker_sandbox(live_http: LiveHttp) -> None:

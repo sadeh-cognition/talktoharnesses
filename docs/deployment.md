@@ -1,9 +1,13 @@
 # Deployment and operations
 
 Operational guide for hosting the `talktoharnesses` proxy behind a Django ASGI
-process. Every enabled harness kind also needs a reachable split service. See
-the canonical [`deploy/README.md`](../deploy/README.md) for URL overrides,
-building the six split images, and proxy-managed Docker sandboxes. The project
+process. The proxy always runs in a container: the `tth-proxy` image
+(`deploy/proxy.Dockerfile`), started on one machine by `deploy/run-proxy.sh`
+(`make backend`) or by a Compose file such as Agentbahn's. It drives the
+host's Docker daemon through the mounted socket, and every harness kind runs
+its split in a sandbox the proxy creates there. See the canonical
+[`deploy/README.md`](../deploy/README.md) for the mounts and variables,
+building the split images, and proxy-managed Docker sandboxes. The project
 does not provide systemd units, Helm charts, or reverse-proxy templates.
 
 ## Host settings
@@ -28,13 +32,14 @@ Optional:
   the multi-worker / recommended production profile. Fencing and failover are
   package-owned; they do not make SQLite multi-worker safe.
 
-Run migrations once before starting workers:
+Run migrations once before starting workers. The image's `serve` command
+does this before it serves; elsewhere run them through the entrypoint:
 
 ```bash
-python manage.py migrate
+docker exec tth /app/deploy/proxy-entrypoint.sh manage migrate
 ```
 
-The package never runs migrations automatically.
+The package itself never runs migrations automatically.
 
 ## ASGI composition
 
@@ -58,11 +63,9 @@ urlpatterns = [
 ]
 ```
 
-Bind Uvicorn to loopback unless the host intentionally terminates TLS elsewhere:
-
-```bash
-uvicorn host.asgi:application --host 127.0.0.1
-```
+The image serves `host.asgi:application` with Uvicorn on `0.0.0.0:$TTH_PORT`
+inside the container. Publish the port on loopback (`-p 127.0.0.1:8010:8010`)
+unless the host intentionally terminates TLS elsewhere.
 
 Lifespan startup failure is reported to the ASGI server so traffic is not served
 without a worker. Use:
@@ -104,8 +107,9 @@ The proxy does not store provider credentials.
 ## Authentication
 
 - Issue tokens with trusted in-process `talktoharnesses.django.auth.issue_token(user)`,
-  or with `python manage.py talktoharnesses_issue_token [--username agentbahn]
-  [--output-file PATH]`, which creates the service user if needed and reuses its
+  or with `docker exec tth /app/deploy/proxy-entrypoint.sh manage
+  talktoharnesses_issue_token [--username agentbahn] [--output-file PATH]`
+  (the image's `serve` runs it when `TTH_TOKEN_OUTPUT_FILE` is set), which creates the service user if needed and reuses its
   current token while it stays valid for `--min-valid-days` (see the README).
 - Hosts with the standard Django admin installed can issue a token from
   `/admin/talktoharnesses/apitoken/add/`. The form selects an active Django user
@@ -122,12 +126,12 @@ The proxy does not store provider credentials.
 
 ## Retention cleanup
 
-Schedule externally:
+Schedule externally, through the container's entrypoint:
 
 ```bash
-python manage.py talktoharnesses_cleanup
+docker exec tth /app/deploy/proxy-entrypoint.sh manage talktoharnesses_cleanup
 # Read-only aggregate preview across owners:
-python manage.py talktoharnesses_cleanup --dry-run
+docker exec tth /app/deploy/proxy-entrypoint.sh manage talktoharnesses_cleanup --dry-run
 ```
 
 Retention uses each owner's configured calendar-month policy (default six months).

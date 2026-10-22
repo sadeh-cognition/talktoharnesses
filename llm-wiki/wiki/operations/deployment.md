@@ -7,15 +7,23 @@ audiences:
 tags:
   - type/operation
   - audience/developer
-last_verified: 2026-10-11
-verified_against_commit: e36de368e3104ceede16c456e14c97ca9daae60b
+last_verified: 2026-10-17
+verified_against_commit: c332a2066656388feba0aa817f3e0a8f72aaff86
 ---
 
 # Deployment
 
-Host `talktoharnesses.django` behind a Django ASGI process. Required: auth/contenttypes, `TALKTOHARNESSES_JWT_SIGNING_KEY` of at least 32 bytes not equal to `SECRET_KEY`, and SQLite FTS5 or PostgreSQL.
+The proxy always runs in a container: the `tth-proxy` image
+(`deploy/proxy.Dockerfile`), which serves the repository's `host/` Django
+project. On one machine `deploy/run-proxy.sh` (`make backend`) builds and starts
+it; Compose bundles such as Agentbahn's run the same image (see
+[Proxy container](#proxy-container)). Before 2026-10-17 `make backend` served
+`host/` with Uvicorn on the host. The Django app hosted there requires
+auth/contenttypes, `TALKTOHARNESSES_JWT_SIGNING_KEY` of at least 32 bytes not
+equal to `SECRET_KEY`, and SQLite FTS5 or PostgreSQL.
 
-Wrap ASGI with `talktoharnesses_lifespan`. Run `python manage.py migrate` once before starting workers. The package never auto-migrates. The repository provides seven split Dockerfiles and a build script, but no systemd units, Helm charts, or reverse-proxy templates.
+Wrap ASGI with `talktoharnesses_lifespan`. The image's `serve` runs the
+migrations once before it serves; the package itself never auto-migrates. The repository provides seven split Dockerfiles and a build script, but no systemd units, Helm charts, or reverse-proxy templates.
 
 Initial client tokens are issued inside the trusted host. A host using the
 standard Django admin can enable `/admin/` and generate a token for an active
@@ -58,8 +66,8 @@ container on its next request. The operator contract is in the repository's
 
 ## Proxy container
 
-`deploy/proxy.Dockerfile` (bake target `proxy`, image `tth-proxy:<tag>`) runs
-the proxy itself in a container for single-host bundles such as a Docker
+`deploy/proxy.Dockerfile` (bake target `proxy`, image `tth-proxy:<tag>`) is how
+the proxy runs, on one machine and in single-host bundles such as a Docker
 Compose file beside Agentbahn. The image holds the repository tree, the docker
 CLI with buildx and git, and drives the host daemon through the mounted socket.
 Its entrypoint, `deploy/proxy-entrypoint.sh`, starts as root, adopts
@@ -80,6 +88,35 @@ token file, or one whose token is merely close to expiry, always gets a new
 token. `host/settings.py` refuses to run as root while the database or log
 directory belongs to another user, so a plain `docker exec` (root) cannot
 leave files the server can no longer write.
+
+`deploy/run-proxy.sh` (`make backend`, `make backend-logs`, `make
+backend-stop`) runs the image on one machine as container `tth`, with the same
+host name, so a recreated container keeps its worker id, on network `tth` and
+`127.0.0.1:8010`. It mounts the Docker socket, each `TTH_SANDBOX_MOUNT_ROOTS`
+entry (default `$HOME/dev`) and the directory of every login the image's
+credential table names that exists under `$HOME` (or at its
+`TTH_SANDBOX_<KIND>_AUTH_FILE`), at their own paths, plus `TTH_DATA_DIR`
+(default `$HOME/.local/state/tth`, refused inside a mount root) at
+`/var/lib/tth`. The socket is the one `DOCKER_HOST` or the current Docker
+context names. It reads the env file `host/settings.py` would (`TTH_ENV_FILE`,
+`AGENTBAHN_ENV_FILE`, `~/.config/agentbahn/env`, `.env`) without overriding the
+shell, mounts it for the proxy to load, passes on the API key variables and
+key files set in either, writes user `local`'s token to
+`$TTH_DATA_DIR/token/local`, and maps `host.docker.internal` to the host: the
+MCP relay sends loopback servers there, since `127.0.0.1` in the container is
+the container. Everything is checked before a running container is touched. A
+rerun rebuilds the image and recreates the container when a fingerprint of the
+image id and every run setting (label `tth.run`) changed, so a new login or
+key applies on the next run; the build skips the default provenance
+attestation, whose timestamps gave every build a new id, and the image copies
+only what the proxy runs and builds, so docs, wiki and test edits leave it
+alone. The first start with an empty `TTH_DATA_DIR` copies the database of the
+proxy that `make backend` used to run on the host (`TTH_DB_PATH`, else
+`host/db.sqlite3`) and removes the containers and networks of the scopes in
+its state directory (volumes stay, so sessions resume); tokens signed with
+that proxy's development key must be reissued. The proxy the unit and end-to-end tests start in
+their own process is the only one outside a container; it alone uses the
+gateway's loopback control port.
 
 Two proxy settings make this work. `TTH_GATEWAY_NETWORK` attaches every scope
 gateway to a network the proxy shares, without a host port, and the proxy
@@ -116,7 +153,7 @@ proxy sets it; Agentbahn's SCBench installation, which runs its own copy of
 Agentbahn's development stack, uses `scbench`.
 
 Evidence: `deploy/proxy.Dockerfile`, `deploy/proxy-entrypoint.sh`,
-`docker-bake.hcl`, `src/talktoharnesses/remote/host_paths.py`,
+`deploy/run-proxy.sh`, `Makefile`, `docker-bake.hcl`, `src/talktoharnesses/remote/host_paths.py`,
 `src/talktoharnesses/remote/isolated_sandbox.py`,
 `src/talktoharnesses/remote/sandbox.py`, `host/settings.py`,
 `src/talktoharnesses/django/management/commands/talktoharnesses_issue_token.py`,
@@ -143,6 +180,7 @@ users never alias root.
 ## Related
 
 - [Engineering deployment source](../../raw/engineering/deployment.md)
+- [Deployment: the proxy always runs in its container](../../raw/engineering/deployment-proxy-container.md)
 - [Reclaim sandbox scopes](../requirements/reclaim-sandbox-scopes.md)
 - [Project sandbox policies](../requirements/project-sandbox-policies.md)
 - [Authenticate with JWT](../requirements/authenticate-with-jwt.md)

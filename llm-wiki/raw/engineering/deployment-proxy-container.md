@@ -1,0 +1,187 @@
+# Deployment: the proxy always runs in its container
+
+Snapshot date: 2026-10-17
+
+This source snapshots `docs/deployment.md` after the proxy stopped running on
+the host: it always runs in the `tth-proxy` image, which `deploy/run-proxy.sh`
+(`make backend`) builds and starts on one machine, and management commands run
+through the container's entrypoint. It supersedes the hosting instructions of
+[the engineering deployment source](deployment.md) without rewriting it.
+
+---
+
+Operational guide for hosting the `talktoharnesses` proxy behind a Django ASGI
+process. The proxy always runs in a container: the `tth-proxy` image
+(`deploy/proxy.Dockerfile`), started on one machine by `deploy/run-proxy.sh`
+(`make backend`) or by a Compose file such as Agentbahn's. It drives the
+host's Docker daemon through the mounted socket, and every harness kind runs
+its split in a sandbox the proxy creates there. See the canonical
+[`deploy/README.md`](../deploy/README.md) for the mounts and variables,
+building the split images, and proxy-managed Docker sandboxes. The project
+does not provide systemd units, Helm charts, or reverse-proxy templates.
+
+## Host settings
+
+Required:
+
+- `INSTALLED_APPS` includes `talktoharnesses.django` (plus Django auth/contenttypes).
+- `TALKTOHARNESSES_JWT_SIGNING_KEY`: at least 32 bytes, must not equal `SECRET_KEY`.
+- Database configured for either SQLite (FTS5 required) or PostgreSQL.
+
+Optional:
+
+- `TALKTOHARNESSES_TOKEN_TTL`: positive `timedelta` for issued JWT lifetime.
+- Swappable Django user model is supported; `owner_id` is derived only from the
+  authenticated user. Globally unique IDs never bypass owner filtering.
+
+## Database profiles
+
+- **SQLite**: no database extra. Requires FTS5. Strict single-live-supervisor
+  deployment profile — do not run multiple workers against one SQLite database.
+- **PostgreSQL**: install `talktoharnesses[django,postgres]` (Psycopg 3). This is
+  the multi-worker / recommended production profile. Fencing and failover are
+  package-owned; they do not make SQLite multi-worker safe.
+
+Run migrations once before starting workers. The image's `serve` command
+does this before it serves; elsewhere run them through the entrypoint:
+
+```bash
+docker exec tth /app/deploy/proxy-entrypoint.sh manage migrate
+```
+
+The package itself never runs migrations automatically.
+
+## ASGI composition
+
+Wrap the Django ASGI application so one service/worker composition owns the
+process lifespan:
+
+```python
+from django.core.asgi import get_asgi_application
+from talktoharnesses.django.asgi import talktoharnesses_lifespan
+
+application = talktoharnesses_lifespan(get_asgi_application())
+```
+
+Include API routes:
+
+```python
+from django.urls import include, path
+
+urlpatterns = [
+    path("api/v1/", include("talktoharnesses.django.api.urls")),
+]
+```
+
+The image serves `host.asgi:application` with Uvicorn on `0.0.0.0:$TTH_PORT`
+inside the container. Publish the port on loopback (`-p 127.0.0.1:8010:8010`)
+unless the host intentionally terminates TLS elsewhere.
+
+Lifespan startup failure is reported to the ASGI server so traffic is not served
+without a worker. Use:
+
+- `GET /api/v1/health` — liveness
+- `GET /api/v1/ready` — generic readiness (fails closed when lifespan/startup is incomplete)
+
+Graceful termination drains owned runtimes within the shared shutdown budget.
+
+## Split services and capacity
+
+Runtime capacity is fixed at 20 concurrent managed runtimes per process. Create
+owner-scoped harness configurations through the public API/facade. Harness
+configuration rejects executable paths. The proxy spawns every kind's Docker
+sandbox on demand the first time its endpoint is resolved: a missing image is
+built locally from the repository's per-kind build context, the container is
+started and health-checked, and the sandbox is recorded in the
+`talktoharnesses_sandbox` table (kind, container, image, port, base URL, split
+token, status). After a proxy restart the persisted token lets the proxy
+reattach to its running containers instead of recreating them. Pre-building
+images with `deploy/build-splits.sh` avoids the first-use build wait; while a
+build or boot is still in progress a request fails with `sandbox_preparing`
+(retry shortly), and unrecoverable sandbox failures surface as
+`sandbox_unavailable` with an actionable message (Docker unreachable, build
+failed, missing credential file, port in use, no free Docker network address
+ranges, or health timeout). Other unexpected startup failures surface as
+`runtime_start_failed`; the server log has the details. Background
+readiness probing never spawns or builds — it only reattaches to sandboxes
+that are already running.
+
+The per-sandbox split token is stored in the clear in the proxy database; it
+guards loopback-only traffic between the proxy and its containers, which share
+the same trust domain.
+
+CLI and SDK discovery belongs to the split service. The sandbox image contains
+the CLI or SDK and the proxy forwards the configured credential environment.
+The proxy does not store provider credentials.
+
+## Authentication
+
+- Issue tokens with trusted in-process `talktoharnesses.django.auth.issue_token(user)`,
+  or with `docker exec tth /app/deploy/proxy-entrypoint.sh manage
+  talktoharnesses_issue_token [--username agentbahn] [--output-file PATH]`
+  (the image's `serve` runs it when `TTH_TOKEN_OUTPUT_FILE` is set), which creates the service user if needed and reuses its
+  current token while it stays valid for `--min-valid-days` (see the README).
+- Hosts with the standard Django admin installed can issue a token from
+  `/admin/talktoharnesses/apitoken/add/`. The form selects an active Django user
+  and shows the raw token only on the immediate success page.
+- Treat the Django `talktoharnesses.add_apitoken` permission as highly
+  privileged: it can replace the API credential of any active Django user and
+  act as that user's TTH API identity.
+- One active token per user; rotation/revocation invalidate prior JTIs.
+- Do not commit signing keys. Do not add login, OAuth, or credential-storage flows
+  in this package.
+- Client authentication is separate from proxy-to-split authentication. URL
+  override isolation is owned by the split operator; managed Docker splits use
+  the restrictions documented in [`deploy/README.md`](../deploy/README.md).
+
+## Retention cleanup
+
+Schedule externally, through the container's entrypoint:
+
+```bash
+docker exec tth /app/deploy/proxy-entrypoint.sh manage talktoharnesses_cleanup
+# Read-only aggregate preview across owners:
+docker exec tth /app/deploy/proxy-entrypoint.sh manage talktoharnesses_cleanup --dry-run
+```
+
+Retention uses each owner's configured calendar-month policy (default six months).
+Workspace files and provider-native sessions are never deleted by this command.
+See [`search-retention-transcripts.md`](search-retention-transcripts.md) for
+policies, exemptions, preview, ranked search, and transcript import/export.
+
+## Observability
+
+`opentelemetry-api` is a core dependency and remains a no-op without host
+configuration. Install and configure your chosen SDK and exporters in the host
+process. Instrumentation stays secret-safe and low-cardinality; there is no
+package-owned SDK, exporter, collector, or `otel` extra.
+
+## Operator checks
+
+- Database connectivity and migrations applied
+- `/health` and `/ready` after lifespan start
+- Configured harness probes succeed for intended platforms
+- Logs/metrics destination owned by the host
+- Backup of the relational database before upgrades
+- Proxy shutdown drains owned tasks; managed split containers intentionally
+  remain running for reuse
+
+## Recovery limits
+
+Document these plainly to operators:
+
+- Ambiguous delivery becomes `outcome_unknown` and is never retried.
+- A failed worker's live process/stdio is not adopted by another worker.
+- Uncommitted provider bytes may be lost.
+- Native resume may fall back to a canonical retained handoff.
+- A turn in flight when the proxy dies continues if the proxy comes back
+  within `TTH_SPLIT_DETACH_GRACE_SECONDS` (default 120, set in the split
+  container environment): the split keeps the detached session and recovery
+  reattaches from the committed frame cursor. Otherwise, or when the sandbox
+  is gone, recovery fails the turn at once as `outcome_unknown` with reason
+  `turn_lost_on_restart`: a native resume opens a fresh split session, which
+  never continues a turn begun before it. The next turn resumes natively.
+  Stop the proxy gracefully (give it more than a few seconds) so shutdown
+  settles in-flight turns itself.
+- SQLite has no multi-worker takeover.
+- Abandoned provider-native sessions are not deleted remotely.

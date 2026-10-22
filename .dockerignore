@@ -19,3 +19,6 @@ node_modules
 # Secrets never belong in an image (the proxy image copies the whole tree).
 .env
 **/.env
+# Never in an image built from the repo root (deploy/proxy.Dockerfile copies
+# what it needs by name): the splits' tests are not part of their build either.
+tth-*/tests

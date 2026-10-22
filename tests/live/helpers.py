@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Sequence
-from contextlib import aclosing, contextmanager, suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID, uuid4
 
-import pytest
+from tests.live.external_proxy import conversation_scopes
 from tests.live.fake_mcp import FakeMcpServer
 from tests.live.report import GateReport, MissingUsage
 from tth_types.sandbox import SandboxPolicy, SaveSandboxPolicy
@@ -43,9 +43,7 @@ from talktoharnesses.domain.models import (
     HarnessConfiguration,
     HarnessProbeProjection,
 )
-from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.sandbox_rtk import RTK_INIT_SPECS
-from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
 
 TERMINAL_TYPES = frozenset(
     {"turn_completed", "turn_failed", "turn_interrupted", "turn_outcome_unknown"}
@@ -56,77 +54,20 @@ TERMINAL_TYPES = frozenset(
 class LiveHttp:
     client: AsyncTalkToHarnessesClient
     workspace: Path
-    close_runtime: Callable[[UUID], Awaitable[None]]
     # A loopback MCP server the gate attaches to kinds that support MCP.
     mcp: FakeMcpServer
 
 
-@contextmanager
-def isolated_sandbox_environment(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path_factory: pytest.TempPathFactory,
-    *,
-    kind: HarnessKind,
-    auth_environment_variable: str,
-    default_auth_path: Path,
-    credential_environment_variable: str | None = None,
-) -> Generator[None]:
-    auth_file = os.environ.get(auth_environment_variable)
-    if auth_file is None:
-        home = os.environ.get("HOME")
-        if home is None:
-            pytest.fail(
-                f"{kind.value} sandbox live test requires HOME or {auth_environment_variable}"
-            )
-        auth_file = str(Path(home) / default_auth_path)
-    if not Path(auth_file).is_file():
-        pytest.fail(f"{kind.value} sandbox auth file was not found: {auth_file}")
-
-    scopes: set[str] = set()
-    resolve = ScopedSandboxManager.for_configuration
-
-    async def track_scope(
-        manager: ScopedSandboxManager, configuration: HarnessConfiguration
-    ) -> IsolatedSandbox:
-        sandbox = await resolve(manager, configuration)
-        scopes.add(sandbox.name)
-        monkeypatch.setenv(LIVE_CONTAINER_ENV, sandbox.name)
-        return sandbox
-
-    if credential_environment_variable is not None:
-        monkeypatch.delenv(credential_environment_variable, raising=False)
-    monkeypatch.setenv(auth_environment_variable, auth_file)
-    monkeypatch.setenv("TTH_SANDBOX_MOUNT_ROOTS", str(tmp_path_factory.getbasetemp()))
-    monkeypatch.setenv("TTH_SANDBOX_STATE_DIR", str(tmp_path_factory.mktemp("gateway-state")))
-    monkeypatch.setattr(ScopedSandboxManager, "for_configuration", track_scope)
-    try:
-        yield
-    finally:
-        import docker
-        from docker.errors import NotFound
-
-        client = docker.from_env()
-        try:
-            for container_name in scopes:
-                for suffix in ("-gateway", ""):
-                    with suppress(NotFound):
-                        client.containers.get(container_name + suffix).remove(force=True)
-                with suppress(NotFound):
-                    client.networks.get(container_name + "-network").remove()
-                for suffix in ("home", "data"):
-                    with suppress(NotFound):
-                        client.volumes.get(f"{container_name}-{suffix}").remove()
-        finally:
-            client.close()
-
-
 class StreamTimeout(TimeoutError):
-    """``LiveStream.wait_until`` timed out; ``events`` holds what it read until then."""
+    """A ``LiveStream`` read timed out; ``events`` holds what it read until then.
 
-    def __init__(self, timeout: float, events: list[ConversationEvent]) -> None:
-        super().__init__(
-            f"no expected event within {timeout}s; read {[event.type for event in events]}"
-        )
+    A ``TimeoutError``, so a gate counts it towards a stalled provider.
+    """
+
+    def __init__(
+        self, timeout: float, events: list[ConversationEvent], awaited: str = "expected event"
+    ) -> None:
+        super().__init__(f"no {awaited} within {timeout}s; read {[event.type for event in events]}")
         self.events = events
 
 
@@ -286,16 +227,26 @@ class LiveStream:
         try:
             await self._read(handle, timeout)
         except TimeoutError:
-            raise AssertionError(
-                f"busy turn did not end {expected_terminal} within {timeout}s; "
-                f"events: {[item.type for item in collected]}"
+            raise StreamTimeout(
+                timeout, collected, f"{expected_terminal} for the busy turn"
             ) from None
         assert progressed, "busy turn made no progress before terminal"
         return collected
 
 
-# The isolated sandbox container's name, for tests that inspect it directly.
-LIVE_CONTAINER_ENV = "TALKTOHARNESSES_LIVE_SANDBOX_CONTAINER"
+# The live proxy's sandbox state directory and database, for tests that inspect
+# a sandbox.
+LIVE_STATE_ENV = "TALKTOHARNESSES_LIVE_PROXY_STATE"
+LIVE_DB_ENV = "TALKTOHARNESSES_LIVE_PROXY_DB"
+
+
+def live_sandbox_container(conversation_id: UUID) -> str:
+    """The sandbox ``conversation_id`` runs in (a scope is named after its container)."""
+    state = Path(os.environ[LIVE_STATE_ENV])
+    scopes = conversation_scopes(Path(os.environ[LIVE_DB_ENV]), state, conversation_id)
+    assert scopes, f"the live proxy has no sandbox for {conversation_id} under {state}"
+    return scopes[-1]
+
 
 RTK_REWRITE_PROMPT = (
     "Your only task is to invoke the native shell tool with this exact command: "
@@ -330,7 +281,7 @@ async def assert_rtk_rewrite(
     assert tool_events, (
         f"the harness ran no tool for the rtk prompt; assistant text: {assistant_text(events)!r}"
     )
-    history = await asyncio.to_thread(_sandbox_rtk_history)
+    history = await asyncio.to_thread(_sandbox_rtk_history, conversation_id)
     assert "rtk git status" in history, (
         "rtk did not rewrite `git status` inside the sandbox; "
         f"rtk history: {history!r}; tool events: {tool_events}"
@@ -367,7 +318,9 @@ async def assert_rtk_rules(
         "rules = (Path.home() / '.codex' / 'RTK.md').read_text().strip()\n"
         f"assert rules and rules in (Path.home() / {spec.rules_file!r}).read_text()\n"
     )
-    exit_code, output = await asyncio.to_thread(_sandbox_exec, ["python3", "-c", check])
+    exit_code, output = await asyncio.to_thread(
+        _sandbox_exec, conversation_id, ["python3", "-c", check]
+    )
     assert exit_code == 0, f"RTK rules are not seeded into ~/{spec.rules_file}: {output}"
     # Without a hook, rtk records a command only once it ran successfully, and
     # ``git status`` needs a repository.
@@ -380,7 +333,7 @@ async def assert_rtk_rules(
         idempotency_key=f"rtk-rules-{conversation_id}",
     )
     events = await stream.collect_turn(submitted.turn.id)
-    history = await asyncio.to_thread(_sandbox_rtk_history)
+    history = await asyncio.to_thread(_sandbox_rtk_history, conversation_id)
     requested = [
         (event.payload.tool_name, event.payload.arguments)
         for event in events
@@ -392,11 +345,11 @@ async def assert_rtk_rules(
     )
 
 
-def _sandbox_exec(argv: list[str]) -> tuple[int | None, str]:
+def _sandbox_exec(conversation_id: UUID, argv: list[str]) -> tuple[int | None, str]:
     """Run ``argv`` as the agent user in the live sandbox container."""
     import docker
 
-    container_name = os.environ[LIVE_CONTAINER_ENV]
+    container_name = live_sandbox_container(conversation_id)
     client = docker.from_env()
     try:
         container = client.containers.get(container_name)
@@ -407,9 +360,9 @@ def _sandbox_exec(argv: list[str]) -> tuple[int | None, str]:
     return exit_code, raw.decode("utf-8", errors="replace")
 
 
-def _sandbox_rtk_history() -> str:
+def _sandbox_rtk_history(conversation_id: UUID) -> str:
     """``rtk gain --history`` output from the live sandbox container's home."""
-    exit_code, text = _sandbox_exec(["rtk", "gain", "--history"])
+    exit_code, text = _sandbox_exec(conversation_id, ["rtk", "gain", "--history"])
     assert exit_code == 0, f"rtk gain --history failed: {text}"
     return text
 

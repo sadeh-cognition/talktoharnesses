@@ -1,12 +1,13 @@
 """A turn in flight survives a proxy crash by reattaching to its split session.
 
 Enable with ``TALKTOHARNESSES_PROXY_RESTART=1`` (Docker required, no provider
-login: the split runs its echo adapter). The proxy runs as a child process and
-is SIGKILLed while two delayed echo turns are in flight, each in its own
-sandbox scope. During the outage the victim's split container is restarted,
-so its session is gone; the survivor's split keeps its detached session.
-After the restart the survivor's turn must finish where the committed events
-left off, and the victim's must settle as lost.
+login: the split runs its echo adapter). The proxy container is SIGKILLed
+while two delayed echo turns are in flight, each in its own sandbox scope, and
+a new container takes its place, the way a recreate does: a new worker id that
+must wait out the dead one's lease. During the outage the victim's split
+container is restarted, so its session is gone; the survivor's split keeps its
+detached session. After the restart the survivor's turn must finish where the
+committed events left off, and the victim's must settle as lost.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from dataclasses import dataclass
 from uuid import UUID, uuid4
 
 import pytest
-from tests.live.external_proxy import SubprocessProxy
+from tests.live.external_proxy import ContainerProxy
 from tests.live.helpers import (
     TERMINAL_TYPES,
     assistant_text,
@@ -83,7 +84,7 @@ async def _until(
 
 
 async def _open_conversation(
-    proxy: SubprocessProxy, client: AsyncTalkToHarnessesClient
+    proxy: ContainerProxy, client: AsyncTalkToHarnessesClient
 ) -> _InFlight:
     """A conversation in a new scope, with one completed turn and a delayed one in flight."""
     before = set(proxy.scopes())
@@ -148,9 +149,10 @@ def _restart_container(name: str) -> None:
 
 
 async def test_crashed_proxy_reattaches_live_split_sessions(
-    subprocess_proxy: SubprocessProxy,
+    container_proxy: ContainerProxy,
 ) -> None:
-    proxy = subprocess_proxy
+    proxy = container_proxy
+    await proxy.start()
     async with proxy.client() as client:
         survivor = await _open_conversation(proxy, client)
         victim = await _open_conversation(proxy, client)
@@ -165,7 +167,7 @@ async def test_crashed_proxy_reattaches_live_split_sessions(
     await proxy.kill()
     # The victim's split loses its detached session with the container.
     await asyncio.to_thread(_restart_container, victim.scope)
-    await proxy.restart()
+    await proxy.replace()
 
     async with proxy.client() as client:
         items = client.stream_conversation_events(
