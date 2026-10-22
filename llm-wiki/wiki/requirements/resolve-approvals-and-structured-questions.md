@@ -33,7 +33,11 @@ re-scoped to `session`. Before, Claude Code answered `allow_session` like
 `allow_once`. Grok and Cursor hold the grant the same way (`acp/grants.py` in
 each split): they answer the ACP request with its `allow_once` option and allow
 the same tool call (kind, title and input, without the model's description)
-unasked for the rest of the native session. They never select an ACP "always"
+unasked for the rest of the native session. Cursor's permission requests carry
+no `rawInput`, so its input is the one the tool call reported before; a call
+whose input is unknown grants nothing. Until a code review (2026-10-18) showed
+it, Cursor's grants were keyed on kind and title alone, so allowing an MCP call
+titled `server: tool` for the session allowed that tool with any arguments. They never select an ACP "always"
 option, for `deny` either: Cursor saves an `allow_always` answer as a
 command-prefix entry (`Shell(python3)`) in `~/.cursor/cli-config.json`, which
 every conversation in the sandbox shares, and Grok's covers every bash command.
@@ -147,7 +151,9 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 - `tests/live/helpers.py` (`exercise_structured_question`, `exercise_denied_approval`).
 
 - `tth-cursor/tests/harness/test_session_grants.py` (also
-  `test_cancel_cancels_the_prompt_and_every_pending_request`) and
+  `test_cancel_cancels_the_prompt_and_every_pending_request`,
+  `test_a_grant_covers_the_input_the_tool_call_reported` and
+  `test_a_call_without_a_known_input_grants_nothing`) and
   `tth-grok/tests/harness/test_session_grants.py`.
 - `tth-cursor/tests/acp/test_normalizer.py`
   (`test_a_rejected_shell_call_completes_as_a_failure`).

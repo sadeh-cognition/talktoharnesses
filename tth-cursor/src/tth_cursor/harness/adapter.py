@@ -649,7 +649,8 @@ class CursorAdapter:
                 mapped = _map_dict(item)
                 if mapped:
                     options.append(mapped)
-        if self._grants.covers(params):
+        reported = self._normalizer.reported_input(params)
+        if self._grants.covers(params, reported):
             allowed = self._normalizer.map_approval_decision(ApprovalDecision.ALLOW_ONCE, options)
             if _map_dict(allowed.get("outcome")).get("outcome") == "selected":
                 # Allowed for the session already: answered here, nothing to ask.
@@ -658,7 +659,7 @@ class CursorAdapter:
             rpc_id=request.id,
             options=tuple(options),
         )
-        self._grants.asked(interaction_id, params)
+        self._grants.asked(interaction_id, params, reported)
         events = self._normalizer.on_permission_request(
             params,
             interaction_id=interaction_id,

@@ -143,3 +143,13 @@ async def test_a_new_adapter_holds_no_grants() -> None:
 
 def test_a_request_without_a_tool_call_grants_nothing() -> None:
     assert grant_key({"options": OPTIONS}) is None
+
+
+def test_a_call_without_a_known_input_grants_nothing() -> None:
+    # Keyed on kind and title alone, a grant would cover the tool with any arguments.
+    call = {"toolCallId": "call-1", "kind": "other", "title": "server: tool"}
+    assert grant_key({"toolCall": call}) is None
+    assert grant_key({"toolCall": {**call, "rawInput": {}}}) is None
+    assert grant_key({"toolCall": call}, {"query": "a"}) != grant_key(
+        {"toolCall": call}, {"query": "b"}
+    )

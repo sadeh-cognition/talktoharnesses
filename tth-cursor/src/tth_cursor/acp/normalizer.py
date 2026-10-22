@@ -611,6 +611,12 @@ class AcpSessionNormalizer:
         found.append(ApprovalDecision.CANCEL)
         return tuple(found)
 
+    def reported_input(self, params: dict[str, Any]) -> dict[str, Any] | None:
+        """The input the permission request's tool call reported before it, if any."""
+        tool_call = _as_dict(params.get("toolCall"))
+        tool_call_id = tool_call.get("toolCallId") if tool_call is not None else None
+        return self._tool_inputs.get(tool_call_id) if isinstance(tool_call_id, str) else None
+
     def _normalize_approval_action(
         self,
         params: dict[str, Any],

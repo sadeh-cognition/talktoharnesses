@@ -16,23 +16,30 @@ from uuid import UUID
 from tth_types.enums import ApprovalDecision
 
 
-def grant_key(params: dict[str, Any]) -> str | None:
+def grant_key(params: dict[str, Any], reported: dict[str, Any] | None = None) -> str | None:
     """The approved call's identity: its tool call's kind, title and input.
 
     Narrower than a provider's prefix rule on purpose, like Claude Code's and
     Codex's session grants: allowing a command for the session allows that
-    command. The model's free-text ``description`` is not part of what was
-    approved. A request without a tool call grants nothing.
+    command. The input is the request's ``rawInput``, else ``reported``, what
+    the tool call itself reported (Cursor's permission requests carry none).
+    The model's free-text ``description`` is not part of what was approved. A
+    request without a tool call or a known input grants nothing: its title
+    alone would cover the same tool with any arguments.
     """
     tool_call = params.get("toolCall")
     if not isinstance(tool_call, dict):
         return None
     call = cast(dict[str, Any], tool_call)
     raw = call.get("rawInput")
+    if raw is None or raw == {}:
+        raw = reported
     if isinstance(raw, dict):
         raw = {
             key: value for key, value in cast(dict[str, Any], raw).items() if key != "description"
         }
+    if not raw:
+        return None
     return json.dumps([call.get("kind"), call.get("title"), raw], sort_keys=True, default=str)
 
 
@@ -43,12 +50,17 @@ class SessionGrants:
         self._granted: set[str] = set()
         self._asked: dict[UUID, str] = {}
 
-    def covers(self, params: dict[str, Any]) -> bool:
-        key = grant_key(params)
+    def covers(self, params: dict[str, Any], reported: dict[str, Any] | None = None) -> bool:
+        key = grant_key(params, reported)
         return key is not None and key in self._granted
 
-    def asked(self, interaction_id: UUID, params: dict[str, Any]) -> None:
-        key = grant_key(params)
+    def asked(
+        self,
+        interaction_id: UUID,
+        params: dict[str, Any],
+        reported: dict[str, Any] | None = None,
+    ) -> None:
+        key = grant_key(params, reported)
         if key is not None:
             self._asked[interaction_id] = key
 

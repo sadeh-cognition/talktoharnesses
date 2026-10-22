@@ -158,3 +158,46 @@ async def test_cancel_cancels_the_prompt_and_every_pending_request() -> None:
     assert calls[0] == ("session/cancel", {"sessionId": "native"})
     assert sorted(responded) == [("rpc-1", cancelled), ("rpc-2", cancelled)]
     assert not adapter._pending_interactions
+
+
+def test_a_call_without_a_known_input_grants_nothing() -> None:
+    # Keyed on kind and title alone, a grant would cover the tool with any arguments.
+    call = {"toolCallId": "call-1", "kind": "other", "title": "server: tool"}
+    assert grant_key({"toolCall": call}) is None
+    assert grant_key({"toolCall": {**call, "rawInput": {}}}) is None
+
+
+@pytest.mark.asyncio
+async def test_a_grant_covers_the_input_the_tool_call_reported() -> None:
+    """Cursor's permission requests carry no rawInput; the tool call reported it."""
+    adapter, session, _responded = _adapter()
+
+    def request(rpc_id: str, call_id: str, query: str) -> Any:
+        adapter._normalizer.on_session_update(
+            {
+                "sessionId": "native",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": call_id,
+                    "kind": "other",
+                    "title": "server: tool",
+                    "rawInput": {"query": query},
+                },
+            }
+        )
+        call = {"toolCallId": call_id, "kind": "other", "title": "server: tool"}
+        return SimpleNamespace(
+            id=rpc_id, params={"sessionId": "native", "toolCall": call, "options": OPTIONS}
+        )
+
+    asked = await _ask(adapter, request("rpc-1", "call-1", "a"))
+    await adapter.answer_interaction(
+        session,
+        InteractionAnswer(
+            interaction_id=asked.payload.interaction_id, decision=ApprovalDecision.ALLOW_SESSION
+        ),
+    )
+    assert await adapter._on_permission_request(request("rpc-2", "call-2", "a")) == _selected(
+        "allow-once"
+    )
+    await _ask(adapter, request("rpc-3", "call-3", "b"))
