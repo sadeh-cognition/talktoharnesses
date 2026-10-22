@@ -106,6 +106,36 @@ async def test_relay_restores_the_upstream_and_its_headers(tmp_path: Path) -> No
     assert str(second.url) == "http://localhost:8001/mcp/projects/1/memory/sub?cursor=1"
 
 
+async def test_relay_in_a_container_sends_loopback_upstreams_to_the_host(tmp_path: Path) -> None:
+    """In a container, 127.0.0.1 is the container; the server listens on the host."""
+    loopback, remote = register_mcp_servers(
+        tmp_path,
+        "seed",
+        (server(), server("https://mcp.example.com/mcp").model_copy(update={"name": "remote"})),
+    )
+    seen: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b"{}"))
+
+    app = McpRelayApp(
+        tmp_path, transport=StreamingTransport(upstream), loopback_alias="host.docker.internal"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://relay"
+    ) as client:
+        for virtual in (loopback, remote):
+            await client.post(httpx.URL(virtual.url).path, content=b"{}")
+    first, second = seen
+    assert str(first.url) == "http://host.docker.internal:8001/mcp/projects/1/memory"
+    # The Host the server expects, which DNS-rebinding guards check.
+    assert first.headers.get_list("Host") == ["localhost:8001"]
+    assert first.headers.get_list("Authorization") == ["Bearer host-secret"]
+    assert str(second.url) == "https://mcp.example.com/mcp"
+    assert second.headers.get_list("Host") == ["mcp.example.com"]
+
+
 async def test_unreachable_upstream_is_a_gateway_error(tmp_path: Path) -> None:
     (virtual,) = register_mcp_servers(tmp_path, "seed", (server(),))
 

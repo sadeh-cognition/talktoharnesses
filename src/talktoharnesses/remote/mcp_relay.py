@@ -5,7 +5,9 @@ host's loopback interface and must never hold MCP credentials in the agent's
 view. Each MCP server a split is given is replaced by an opaque gateway URL.
 The gateway forwards those requests over a Unix socket in its private state
 directory to this relay, which runs on the proxy host, restores the server's
-real URL and headers, and streams the response back.
+real URL and headers, and streams the response back. A proxy that runs in a
+container sends requests for a loopback URL to the host it runs on
+(``host.docker.internal``), since its own loopback is the container's.
 
 Routes are persisted in the sandbox state directory so a relay restarted with
 the proxy serves splits that were configured by an earlier process.
@@ -32,6 +34,8 @@ from tth_types.harness import HarnessMcpHeader, HarnessMcpServer
 
 from talktoharnesses.gateway.credentials import atomic_json
 from talktoharnesses.gateway.routes import GATEWAY_HOST, GATEWAY_PORT, MCP_ROUTE_PREFIX
+from talktoharnesses.remote.docker_ops import HOST_GATEWAY_ALIAS, rewrite_loopback_url
+from talktoharnesses.remote.host_paths import in_container
 
 if TYPE_CHECKING:
     import uvicorn
@@ -124,11 +128,23 @@ def register_mcp_servers(
 
 
 class McpRelayApp:
-    """ASGI app serving one sandbox's registered MCP routes."""
+    """ASGI app serving one sandbox's registered MCP routes.
 
-    def __init__(self, state: Path, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    ``loopback_alias``, when set, replaces a loopback upstream host; the
+    request keeps the original ``Host``, which servers that guard against DNS
+    rebinding check.
+    """
+
+    def __init__(
+        self,
+        state: Path,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        loopback_alias: str | None = None,
+    ) -> None:
         self.state = state
         self._transport = transport
+        self.loopback_alias = loopback_alias
         self._client: httpx.AsyncClient | None = None
 
     def _route(self, handle: str) -> McpRoute | None:
@@ -157,15 +173,21 @@ class McpRelayApp:
         if route is None:
             await _respond(send, 404, {"error": "mcp_route_unknown"})
             return
-        upstream = route.url.rstrip("/") + "/" + rest if rest or path.endswith("/") else route.url
+        url = route.url
+        headers: list[tuple[str, str]] = []
+        if self.loopback_alias is not None:
+            url = rewrite_loopback_url(route.url, self.loopback_alias)
+            if url != route.url:
+                headers.append(("Host", urlsplit(route.url).netloc))
+        upstream = url.rstrip("/") + "/" + rest if rest or path.endswith("/") else url
         query: bytes = scope.get("query_string", b"")
         if query:
             upstream += "?" + query.decode("latin-1")
-        headers = [
+        headers.extend(
             (name.decode("latin-1"), value.decode("latin-1"))
             for name, value in scope["headers"]
             if name.decode("latin-1").lower() not in _DROPPED_REQUEST_HEADERS
-        ]
+        )
         headers.extend((header.name, header.value) for header in route.headers)
         body = bytearray()
         while True:
@@ -250,7 +272,7 @@ def ensure_mcp_relay(state: Path) -> None:
         sock = _bind(state / SOCKET_FILE)
         server = uvicorn.Server(
             uvicorn.Config(
-                McpRelayApp(state),
+                McpRelayApp(state, loopback_alias=HOST_GATEWAY_ALIAS if in_container() else None),
                 lifespan="off",
                 access_log=False,
                 log_level="warning",
