@@ -153,6 +153,9 @@ def test_policy_without_image_text_serializes_without_the_field() -> None:
     assert "image_dockerfile" not in plain.model_dump(mode="json")
     assert "image_dockerfile" not in revision.model_dump(mode="json")["policy"]
     assert '"image_dockerfile"' not in revision.model_dump_json()
+    assert "run_directories" not in plain.model_dump(mode="json")
+    opened = SandboxPolicy(project_root="/project", run_directories=True)
+    assert opened.model_dump(mode="json")["run_directories"] is True
     assert custom.model_dump(mode="json")["image_dockerfile"] == "RUN true"
     assert "image_dockerfile" not in custom.model_dump(mode="json", exclude={"image_dockerfile"})
     assert SandboxPolicy.model_validate(custom.model_dump(mode="json")) == custom

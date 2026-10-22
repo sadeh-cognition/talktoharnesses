@@ -15,6 +15,7 @@ from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration
 
 from talktoharnesses.remote import custom_images, docker_ops
+from talktoharnesses.remote.host_paths import UnbindablePath
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.sandbox import SandboxConfig, SandboxStore, SplitEndpoint
 from talktoharnesses.remote.sandbox_paths import repository_directory
@@ -27,7 +28,8 @@ def _run_directory(path: Path, root: Path) -> bool:
 
     A client that runs a job apart from the project's repository gives it a
     fresh directory where a linked worktree would go: beside the project and
-    named after it. It is admitted only when no Git repository contains it.
+    named after it. It is admitted only when the policy enables run
+    directories and no Git repository contains it.
     """
     return path.parent == root.parent and path.name.startswith(f"{root.name}-")
 
@@ -58,6 +60,34 @@ class ScopedSandboxManager:
         # One resolver for every scope: in a container it inspects it once.
         self.host_paths = config.host_paths(self.client_factory)
         self._retiring: dict[str, asyncio.Future[None]] = {}
+
+    def _private_paths(self) -> list[Path]:
+        """Blocking; the proxy's own state, as this process and the Docker daemon see it.
+
+        In a container the two differ (``/var/lib/tth`` is a host directory
+        mounted there), and only the daemon's view shows that a project root
+        holds it. Besides the sandbox state root, the data paths an operator
+        set: the database, secrets and log directories.
+        """
+        paths = [self.state_root]
+        for name, directory in (
+            ("TTH_DB_PATH", False),
+            ("TTH_SECRETS_DIR", True),
+            ("TTH_LOG_FILE", False),
+        ):
+            raw = os.environ.get(name, "").strip()
+            if raw:
+                path = Path(raw).expanduser().resolve()
+                paths.append(path if directory else path.parent)
+        return list(dict.fromkeys(view for path in paths for view in self._views(path)))
+
+    def _views(self, path: Path) -> list[Path]:
+        """Blocking; ``path`` as this process sees it and, when it can be bound,
+        as the Docker daemon does."""
+        try:
+            return list(dict.fromkeys((path, Path(self.host_paths.translate(path)))))
+        except UnbindablePath:
+            return [path]
 
     def _credential_sources(self) -> list[Path]:
         """Blocking; every kind's current login file, resolved."""
@@ -93,14 +123,14 @@ class ScopedSandboxManager:
             ):
                 continue
             common = await asyncio.to_thread(repository_directory, path)
-            if common is None and _run_directory(path, root):
+            if common is None and revision.policy.run_directories and _run_directory(path, root):
                 writable.add(str(path))
                 continue
             if repository is None or common != repository:
                 raise DomainError(
                     ErrorCode.SANDBOX_PATH_NOT_MOUNTED,
                     "Workspace is not in this project, a linked worktree, "
-                    "or a run directory beside the project.",
+                    "or a run directory the policy admits.",
                 )
             writable.add(str(path))
         if repository and not Path(repository).is_relative_to(root):
@@ -117,6 +147,7 @@ class ScopedSandboxManager:
             )
         allowed = tuple(Path(path).resolve() for path in self.config.mount_roots)
         credentials = await asyncio.to_thread(self._credential_sources)
+        private = await asyncio.to_thread(self._private_paths)
         for raw in (*roots, *revision.policy.read_only_roots):
             path = Path(raw)
             if not any(path.is_relative_to(parent) for parent in allowed):
@@ -124,7 +155,12 @@ class ScopedSandboxManager:
                     ErrorCode.SANDBOX_PATH_NOT_MOUNTED,
                     "Mount is outside operator-approved host roots.",
                 )
-            if self.state_root.is_relative_to(path) or path.is_relative_to(self.state_root):
+            views = await asyncio.to_thread(self._views, path)
+            if any(
+                state.is_relative_to(view) or view.is_relative_to(state)
+                for state in private
+                for view in views
+            ):
                 raise DomainError(
                     ErrorCode.SANDBOX_POLICY_DENIED, "Gateway state cannot be mounted."
                 )

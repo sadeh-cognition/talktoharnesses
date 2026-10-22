@@ -123,10 +123,20 @@ async def test_policy_scope_reuses_only_compatible_revisions_and_mounts(
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize(
     "violation",
-    ["missing", "provider", "workspace", "operator", "private", "credentials", "readonly"],
+    [
+        "missing",
+        "provider",
+        "workspace",
+        "operator",
+        "private",
+        "private_on_host",
+        "private_data",
+        "credentials",
+        "readonly",
+    ],
 )
 async def test_scope_admission_rejects_mount_and_policy_violations(
-    tmp_path: Path, violation: str
+    tmp_path: Path, violation: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "project"
     root.mkdir()
@@ -144,12 +154,20 @@ async def test_scope_admission_rejects_mount_and_policy_violations(
         auth_files={HarnessKind.CODEX: str(root / "auth.json")}
         if violation == "credentials"
         else {},
+        # A proxy in a container: its state is a host directory in the project.
+        host_path_map={"/var/lib/tth-test": str(root / "data")}
+        if violation == "private_on_host"
+        else None,
     )
+    if violation == "private_data":
+        monkeypatch.setenv("TTH_DB_PATH", str(root / "db" / "db.sqlite3"))
+    state_root = tmp_path / "state"
+    if violation == "private":
+        state_root = root / "state"
+    elif violation == "private_on_host":
+        state_root = Path("/var/lib/tth-test/sandboxes")
     manager = ScopedSandboxManager(
-        config,
-        store=DjangoSandboxStore(),
-        policies=policies,
-        state_root=root / "state" if violation == "private" else tmp_path / "state",
+        config, store=DjangoSandboxStore(), policies=policies, state_root=state_root
     )
     configuration = HarnessConfiguration(
         kind=HarnessKind.CLAUDE if violation == "provider" else HarnessKind.CODEX,
@@ -158,6 +176,8 @@ async def test_scope_admission_rejects_mount_and_policy_violations(
     )
     with pytest.raises(DomainError) as failure:
         await manager.for_configuration(configuration)
+    if violation.startswith("private"):
+        assert failure.value.code is ErrorCode.SANDBOX_POLICY_DENIED
     assert failure.value.code in {
         ErrorCode.SANDBOX_POLICY_REQUIRED,
         ErrorCode.SANDBOX_POLICY_DENIED,
@@ -218,6 +238,14 @@ async def test_run_directory_beside_the_project_is_a_writable_workspace(tmp_path
     revision = await policies.save(
         "owner",
         uuid4(),
+        SaveSandboxPolicy(
+            policy=SandboxPolicy(project_root=str(root), run_directories=True),
+            expected_revision=0,
+        ),
+    )
+    closed = await policies.save(
+        "owner",
+        uuid4(),
         SaveSandboxPolicy(policy=SandboxPolicy(project_root=str(root)), expected_revision=0),
     )
     manager = ScopedSandboxManager(
@@ -231,6 +259,12 @@ async def test_run_directory_beside_the_project_is_a_writable_workspace(tmp_path
     )
     sandbox = await manager.for_configuration(configuration)
     assert set(sandbox.roots) >= {str(root), str(run)}
+    # A policy that does not enable run directories mounts none, whatever its name.
+    with pytest.raises(DomainError) as failure:
+        await manager.for_configuration(
+            configuration.model_copy(update={"sandbox_policy": closed.ref})
+        )
+    assert failure.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED
     for cwd in (in_git, unnamed, nested):
         with pytest.raises(DomainError) as failure:
             await manager.for_configuration(

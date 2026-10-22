@@ -107,6 +107,10 @@ class SandboxPolicy(PolicyModel):
     # Dockerfile instructions, without FROM, applied to every harness image
     # this policy's sandboxes run. None runs the harness images unchanged.
     image_dockerfile: str | None = Field(default=None, max_length=IMAGE_DOCKERFILE_MAX_CHARS)
+    # Whether a session may also work in a run directory: a directory beside
+    # project_root, named after it with a "-" suffix, that no Git repository
+    # contains. Off, such a sibling is never mounted, whatever its name.
+    run_directories: bool = False
 
     @field_validator("project_root")
     @classmethod
@@ -139,15 +143,17 @@ class SandboxPolicy(PolicyModel):
         return value
 
     @model_serializer(mode="wrap")
-    def omit_unset_image(self, handler: SerializerFunctionWrapHandler):
-        # Left out rather than null, so readers built before the field existed
-        # (extra="forbid") still accept every policy that does not use it. No
+    def omit_unset_options(self, handler: SerializerFunctionWrapHandler):
+        # Left out at their defaults, so readers built before the fields existed
+        # (extra="forbid") still accept every policy that does not use them. No
         # return annotation: pydantic then documents the serialized policy with
-        # the model's own JSON schema, where the field is optional, instead of
+        # the model's own JSON schema, where the fields are optional, instead of
         # a free-form object.
         data: dict[str, object] = handler(self)
         if self.image_dockerfile is None:
             data.pop("image_dockerfile", None)
+        if not self.run_directories:
+            data.pop("run_directories", None)
         return data
 
 
