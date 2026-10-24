@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,7 +39,13 @@ from tests.live.helpers import (
     unique_prompt,
     unique_text_prompt,
 )
-from tests.live.report import GateReport, Outcome, describe_failure, start_report
+from tests.live.report import (
+    GateReport,
+    Outcome,
+    OutcomeStatus,
+    describe_failure,
+    start_report,
+)
 
 from talktoharnesses.client import APIError, AsyncTalkToHarnessesClient
 from talktoharnesses.domain.enums import (
@@ -62,6 +68,7 @@ from talktoharnesses.domain.events import (
     ToolFailedPayload,
     ToolRequestedPayload,
     ToolStartedPayload,
+    TurnSteeringPayload,
     event_turn_id,
 )
 from talktoharnesses.domain.models import (
@@ -162,6 +169,9 @@ async def settle(
 # "nothing" steps only check what earlier steps recorded.
 StepUses = Literal["conversation", "sandbox", "nothing"]
 
+# How much a step's outcome proves, least first.
+_PROOF: dict[OutcomeStatus, int] = {"skipped": 0, "unverified": 1, "verified": 2}
+
 
 class GateSteps:
     """Run gate steps so a failed one is recorded and the steps after it still run.
@@ -172,6 +182,10 @@ class GateSteps:
     step neither waits behind the failed turn nor answers its interactions.
     If the conversation does not settle, or ``STALL_TIMEOUTS`` steps in a row
     time out, the steps that run turns are reported as not run; checks still run.
+
+    A step must show at least its pinned outcome (``pins``; verified when not
+    pinned), so a step that stops proving what it did fails instead of
+    passing as skipped or unverified.
     """
 
     def __init__(
@@ -180,11 +194,15 @@ class GateSteps:
         client: AsyncTalkToHarnessesClient,
         conversation_id: UUID,
         stream: LiveStream,
+        *,
+        pins: Mapping[str, OutcomeStatus] | None = None,
     ) -> None:
         self.report = report
         self._client = client
         self._conversation_id = conversation_id
         self._stream = stream
+        self._pins = dict(pins or {})
+        self._names: set[str] = set()
         self._blocked: str | None = None
         self._timeouts = 0
 
@@ -196,6 +214,7 @@ class GateSteps:
         uses: StepUses = "conversation",
     ) -> None:
         """Run ``step`` and record its outcome, or its failure, as the step's one row."""
+        self._names.add(name)
         if uses != "nothing" and self._blocked is not None:
             step.close()
             self.report.skipped(name, f"not run: {self._blocked}")
@@ -209,7 +228,24 @@ class GateSteps:
                 await self._settle(name)
             return
         self._timeouts = 0
+        pinned = self._pins.get(name, "verified")
+        if _PROOF[outcome.status] < _PROOF[pinned]:
+            shown = f"{outcome.status} ({outcome.detail})" if outcome.detail else outcome.status
+            self.report.failed(
+                name,
+                AssertionError(
+                    f"{name} was {shown}, but the gate pins it at {pinned}; fix the "
+                    "regression, or lower the pin if the provider stopped offering it"
+                ),
+            )
+            return
         self.report.record(name, outcome)
+
+    def check_pins(self) -> None:
+        """Record a failure for pins naming a step the gate never ran: a typo, or a stale pin."""
+        unused = sorted(set(self._pins) - self._names)
+        if unused:
+            self.report.failed("pins", AssertionError(f"pins name steps that never ran: {unused}"))
 
     def _count_timeout(self, failed: str, error: Exception) -> None:
         self._timeouts = self._timeouts + 1 if isinstance(error, TimeoutError) else 0
@@ -534,6 +570,7 @@ async def exercise_denied_approval(
     workspace: Path,
     *,
     mention_permission: bool,
+    question_tool: str | None = None,
 ) -> Outcome:
     """Prove a denied approval stops the command and the turn still settles.
 
@@ -571,7 +608,7 @@ async def exercise_denied_approval(
     denied = [item for item in resolver.resolved[before:] if item[1] is ApprovalDecision.DENY]
     assert denied, f"no approval was asked for, so none was denied: {[e.type for e in events]}"
     assert not marker.exists(), "the denied command ran anyway"
-    _assert_no_successful_tool(events, marker.name, "denied")
+    _assert_no_successful_tool(events, marker.name, "denied", question_tool)
     return Outcome("verified")
 
 
@@ -587,9 +624,18 @@ def tools_naming(events: Sequence[ConversationEvent], marker_name: str) -> dict[
 
 
 def _assert_no_successful_tool(
-    events: Sequence[ConversationEvent], marker_name: str, outcome: str
+    events: Sequence[ConversationEvent],
+    marker_name: str,
+    outcome: str,
+    question_tool: str | None = None,
 ) -> None:
-    command_tools = tools_naming(events, marker_name)
+    # A model may ask the user first, quoting the command; the question tool
+    # never runs it (OpenCode on deepseek-v4.1-flash).
+    command_tools = {
+        tool_id: name
+        for tool_id, name in tools_naming(events, marker_name).items()
+        if name != question_tool
+    }
     succeeded = [
         event.payload.tool_name
         for event in events
@@ -688,6 +734,7 @@ async def exercise_cancel(
     conversation_id: UUID,
     *,
     mention_permission: bool,
+    question_tool: str | None = None,
 ) -> Outcome:
     """Prove ``cancel`` denies the command and ends the turn as interrupted."""
     marker = live.workspace / f"live-{uuid4().hex[:12]}-cancel.txt"
@@ -716,7 +763,7 @@ async def exercise_cancel(
         f"a cancelled approval ended the turn with {events[-1].type}"
     )
     assert not marker.exists(), "the cancelled command ran anyway"
-    _assert_no_successful_tool(events, marker.name, "cancelled")
+    _assert_no_successful_tool(events, marker.name, "cancelled", question_tool)
     return Outcome("verified", "command blocked; turn interrupted")
 
 
@@ -954,6 +1001,24 @@ async def exercise_nested_activity(
     return Outcome("verified")
 
 
+# Claude Code refuses an abrupt "stop and reply with only this token" as a prompt
+# injection; an ordinary change of plan it follows.
+STEER_PROMPT = (
+    "Change of plan: no need to finish that. Please just reply with this code so I know "
+    "my message reached you: {token}"
+)
+
+# The provider is working on the turn once it streams output: an earlier
+# steer can reach the adapter before the native turn exists, and is queued.
+STEER_PROGRESS = frozenset(
+    {
+        "assistant_message_delta",
+        "reasoning_delta",
+        "tool_started",
+    }
+)
+
+
 async def exercise_steer(
     stream: LiveStream,
     client: AsyncTalkToHarnessesClient,
@@ -961,6 +1026,13 @@ async def exercise_steer(
     *,
     use_shell: bool,
 ) -> Outcome:
+    """Prove a steer reaches the model inside the running turn.
+
+    The busy turn ends on its own, so its completing proves nothing: the
+    turn's reply must carry the steer's token. A steer the adapter refused
+    becomes a queued turn, whose reply would be the next turn's.
+    """
+    token = f"steered-{uuid4().hex[:12]}"
     submitted = await client.submit_turn(
         conversation_id,
         prompt=unique_busy_prompt("steer-turn", use_shell=use_shell),
@@ -970,16 +1042,32 @@ async def exercise_steer(
     async def _steer() -> None:
         await client.steer(
             conversation_id,
-            prompt="Stop waiting and reply with the single word done.",
+            prompt=STEER_PROMPT.format(token=token),
             idempotency_key=_idempotency_key("steer"),
         )
 
-    await stream.collect_busy_turn(
+    window = await stream.collect_busy_turn(
         submitted.turn.id,
         on_progress=_steer,
         expected_terminal="turn_completed",
+        progress_types=STEER_PROGRESS,
     )
-    return Outcome("verified")
+    events = _turn_events(window, submitted.turn.id)
+    queued = [
+        event
+        for event in window
+        if event.type == "turn_queued" and event_turn_id(event) != submitted.turn.id
+    ]
+    assert not queued, "the steer was queued as a new turn instead of steering the running one"
+    assert any(isinstance(event.payload, TurnSteeringPayload) for event in events), (
+        f"the running turn was never steered; events {[event.type for event in events]}"
+    )
+    text = assistant_text(events, limit=None)
+    assert token in text, (
+        f"the steer did not reach the model: its token {token} is not in the turn's reply, "
+        f"which ends {text[-500:]!r}"
+    )
+    return Outcome("verified", "the running turn's reply carried the steer's token")
 
 
 async def exercise_interrupt(
@@ -1256,6 +1344,7 @@ async def run_live_gate(
     approvals: bool = True,
     rules: bool = True,
     restricted_mode: tuple[str, Literal["shell", "edit"]] | None = None,
+    pinned_outcomes: Mapping[str, OutcomeStatus] | None = None,
     override_model: str | None = None,
     min_create_interactions: int = 1,
     min_resume_interactions: int = 1,
@@ -1270,6 +1359,11 @@ async def run_live_gate(
     reports the model per message, whether it raises approvals and normalizes
     them for rules, and the restrictive mode (with the tool it blocks) when
     the kind advertises modes. ``None`` only where the kind has no such thing.
+
+    Every step a gate runs must verify unless ``pinned_outcomes`` pins it
+    lower (``unverified`` or ``skipped``), the way ``features`` pins the
+    capabilities; the per-turn model is pinned at ``unverified`` where the
+    provider reports no message model. A step that falls below its pin fails.
 
     Every step is recorded in the run's step report. A failed step does not
     stop the gate: ``GateSteps`` records it, settles the conversation, and
@@ -1312,7 +1406,13 @@ async def run_live_gate(
     conversation_id = snapshot.detail.conversation.id
     resolver = InteractionResolver(client, conversation_id)
     stream = LiveStream.for_conversation(client, conversation_id, resolver, report)
-    steps = GateSteps(report, client, conversation_id, stream)
+    pins: dict[str, OutcomeStatus] = {
+        "per-turn model": "verified" if model_evidence else "unverified"
+    }
+    if approvals and not rules:
+        pins["rules"] = "skipped"
+    pins.update(pinned_outcomes or {})
+    steps = GateSteps(report, client, conversation_id, stream, pins=pins)
     try:
         create_prompt = prompt_fn("create-turn")
         token = _token(create_prompt)
@@ -1388,6 +1488,7 @@ async def run_live_gate(
                     resolver,
                     live.workspace,
                     mention_permission=mention_permission,
+                    question_tool=question_tool,
                 ),
             )
         else:
@@ -1408,6 +1509,7 @@ async def run_live_gate(
                     resolver,
                     conversation_id,
                     mention_permission=mention_permission,
+                    question_tool=question_tool,
                 ),
             )
             if rules:
@@ -1486,5 +1588,6 @@ async def run_live_gate(
         )
     if approvals and not rules:
         await steps.run("rules", check_manual_approvals(resolver, report), uses="nothing")
+    steps.check_pins()
     report.raise_for_failures()
     return harness

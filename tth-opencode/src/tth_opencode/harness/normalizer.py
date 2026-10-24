@@ -22,6 +22,7 @@ from tth_types.events import (
     CostUpdatedPayload,
     HarnessEvent,
     InteractionRequestedPayload,
+    ProviderWarningPayload,
     ToolCompletedPayload,
     ToolFailedPayload,
     ToolRequestedPayload,
@@ -75,6 +76,31 @@ class OpenCodeNormalizer:
         self._root_message_id: str | None = None
         self._usage = TurnUsage()
         self._cost = Decimal(0)
+        # Steer messages sent for the active turn that no assistant message answers yet.
+        self._steers: set[str] = set()
+        self._held = False
+
+    @property
+    def turn_active(self) -> bool:
+        return self._active_turn_id is not None
+
+    def steer_sent(self, message_id: str) -> None:
+        """Keep the turn open until OpenCode answers the steer message ``message_id``.
+
+        OpenCode answers a message posted while the session is busy in the same
+        busy period, with an assistant message whose parent is the steer; one
+        that lands as the session goes idle starts another busy period.
+        """
+        if self._active_turn_id is not None:
+            self._steers.add(message_id)
+
+    def steer_rejected(self, message_id: str) -> list[HarnessEvent]:
+        """Forget a steer OpenCode refused; end the turn if only it held the turn open."""
+        self._steers.discard(message_id)
+        if self._held and not self._steers:
+            self._held = False
+            return self._session_status({"status": "idle"})
+        return []
 
     def set_redaction_patterns(self, patterns: Sequence[str]) -> None:
         self._redaction_patterns = tuple(sorted((p for p in patterns if p), key=len, reverse=True))
@@ -94,6 +120,8 @@ class OpenCodeNormalizer:
         self._root_message_id = root_message_id
         self._usage.reset()
         self._cost = Decimal(0)
+        self._steers.clear()
+        self._held = False
 
     def import_seen(
         self,
@@ -143,6 +171,7 @@ class OpenCodeNormalizer:
             return self._part_updated(props)
         if event.type == "message.updated":
             self._record_message_model(props)
+            self._steer_answered(props)
             return []
         if event.type == "session.error":
             return self._session_error(props)
@@ -213,6 +242,12 @@ class OpenCodeNormalizer:
             and model_id
         ):
             self._message_model = f"{provider_id}/{model_id}"
+
+    def _steer_answered(self, props: dict[str, Any]) -> None:
+        info = _mapping(props.get("info"))
+        if info.get("role") == "assistant" and info.get("parentID") in self._steers:
+            self._steers.discard(cast(str, info["parentID"]))
+            self._held = False
 
     def accepts_session(self, session_id: str) -> bool:
         return session_id == self._native_session_id or session_id in self._child_sessions
@@ -458,6 +493,15 @@ class OpenCodeNormalizer:
             status = str(typed.get("type") or "").lower()
         else:
             status = str(status_obj or "").lower()
+        if status == "retry":
+            return self._retry(_mapping(status_obj))
+        if status in {"idle", "completed", "done"} and self._steers and not self._held:
+            # A steer posted as the session went idle runs in the next busy
+            # period, whose idle ends the turn.
+            self._held = True
+            return []
+        self._steers.clear()
+        self._held = False
         events: list[HarnessEvent] = []
         if self._message_id is not None:
             events.append(
@@ -506,6 +550,19 @@ class OpenCodeNormalizer:
             )
             self._active_turn_id = None
         return events
+
+    def _retry(self, status: dict[str, Any]) -> list[HarnessEvent]:
+        """Surface a request OpenCode retries itself; the turn goes on.
+
+        OpenCode backs off and retries a failed model request (a rate limit,
+        an upstream error) with no other event, so without the warning a
+        retrying turn looks stalled.
+        """
+        attempt = status.get("attempt")
+        reason = str(status.get("message") or "the model request failed")
+        prefix = f"OpenCode retry {attempt}" if isinstance(attempt, int) else "OpenCode retry"
+        message = str(self._redact(f"{prefix}: {reason}"))
+        return [ProviderWarningPayload(message=message, code="provider_retry")]
 
     def _redact(self, value: Any) -> Any:
         if isinstance(value, str):

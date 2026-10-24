@@ -44,7 +44,7 @@ async def test_live_claude_through_tth_docker_sandbox(live_http: LiveHttp) -> No
         ),
         question_tool="AskUserQuestion",
         rtk="hook",
-        features=frozenset({"interrupt", "multi_interaction", "mcp", "effort", "modes"}),
+        features=frozenset({"steer", "interrupt", "multi_interaction", "mcp", "effort", "modes"}),
         model_evidence="message",
         restricted_mode=("plan", "edit"),
         mention_permission=False,

@@ -181,3 +181,91 @@ def test_auto_retry_keeps_turn_active_until_success() -> None:
         "assistant_message_delta",
     ]
     assert terminal[-1].type == "turn_completed"
+
+
+def _text(delta: str) -> dict[str, object]:
+    return {
+        "type": "message_update",
+        "assistantMessageEvent": {"type": "text_delta", "delta": delta},
+    }
+
+
+def _user(text: str) -> dict[str, object]:
+    return {
+        "type": "message_start",
+        "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+    }
+
+
+def _actions(**actions: object) -> dict[str, object]:
+    return {
+        "type": "session_action_update",
+        "actions": {"steering": [], "queuedCount": 0, **actions},
+    }
+
+
+def test_a_queued_steer_run_belongs_to_the_steered_turn() -> None:
+    # Prime Agent 0.7.1 queues a steer sent while it streams a reply without
+    # tools, ends that run, and runs the steer next.
+    normalizer = PrimeAgentNormalizer()
+    turn_id = uuid4()
+    normalizer.begin_turn(turn_id)
+    normalizer.prompt_accepted()
+    normalizer.on_event({"type": "agent_start"})
+    normalizer.on_event(_text("1\n2\n"))
+    normalizer.steer_sent("reply steered")
+    normalizer.on_event(_actions(steering=["reply steered"], queuedCount=1))
+    held = normalizer.on_event({"type": "agent_end"})
+    normalizer.on_event(_actions(active={"kind": "turn", "phase": "preparing"}))
+    normalizer.on_event({"type": "agent_start"})
+    normalizer.on_event(_user("reply steered"))
+    reply = normalizer.on_event(_text("steered"))
+    terminal = normalizer.on_event({"type": "agent_end"})
+
+    assert [event.type for event in held] == ["assistant_message_completed"]
+    assert normalizer.turn_active is False
+    assert [(event.type, getattr(event, "turn_id", None)) for event in reply] == [
+        ("assistant_message_started", turn_id),
+        ("assistant_message_delta", turn_id),
+    ]
+    assert terminal[-1].type == "turn_completed"
+
+
+def test_a_steer_delivered_within_the_run_does_not_hold_the_turn() -> None:
+    normalizer = PrimeAgentNormalizer()
+    normalizer.begin_turn(uuid4())
+    normalizer.prompt_accepted()
+    normalizer.steer_sent("reply steered")
+    # Delivered after a tool call, inside the same run.
+    normalizer.on_event(_user("reply steered"))
+    assert normalizer.on_event({"type": "agent_end"})[-1].type == "turn_completed"
+
+
+def test_a_held_turn_ends_when_prime_agent_drops_its_steer() -> None:
+    normalizer = PrimeAgentNormalizer()
+    normalizer.begin_turn(uuid4())
+    normalizer.prompt_accepted()
+    normalizer.steer_sent("reply steered")
+    assert normalizer.on_event({"type": "agent_end"}) == []
+    assert normalizer.turn_active is True
+    # Nothing queued and nothing running: the steer will not run.
+    assert normalizer.on_event(_actions())[-1].type == "turn_completed"
+    assert normalizer.turn_active is False
+
+
+def test_a_refused_steer_ends_the_turn_it_held() -> None:
+    normalizer = PrimeAgentNormalizer()
+    normalizer.begin_turn(uuid4())
+    normalizer.prompt_accepted()
+    normalizer.steer_sent("reply steered")
+    assert normalizer.on_event({"type": "agent_end"}) == []
+    assert normalizer.steer_rejected("reply steered")[-1].type == "turn_completed"
+
+
+def test_an_interrupt_is_not_held_for_a_pending_steer() -> None:
+    normalizer = PrimeAgentNormalizer()
+    normalizer.begin_turn(uuid4())
+    normalizer.prompt_accepted()
+    normalizer.steer_sent("reply steered")
+    normalizer.note_interrupt_requested()
+    assert normalizer.on_event({"type": "agent_end"})[-1].type == "turn_interrupted"

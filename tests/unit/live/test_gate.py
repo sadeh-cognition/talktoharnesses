@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import httpx
@@ -19,11 +19,12 @@ from tests.live.gate import (
     exercise_cancel,
     exercise_create,
     exercise_restricted_mode,
+    exercise_steer,
     settle,
     tools_naming,
 )
 from tests.live.helpers import InteractionResolver, LiveStream, StreamTimeout
-from tests.live.report import GateFailures, GateReport, Outcome
+from tests.live.report import GateFailures, GateReport, Outcome, OutcomeStatus
 
 from talktoharnesses.client import APIError
 from talktoharnesses.domain.enums import (
@@ -31,15 +32,21 @@ from talktoharnesses.domain.enums import (
     ConversationStatus,
     HarnessKind,
     InteractionKind,
+    ToolOutcome,
     TurnStatus,
 )
 from talktoharnesses.domain.events import (
+    AssistantMessageDeltaPayload,
     ConversationEvent,
     InteractionRequestedPayload,
     SessionStartedPayload,
+    ToolCompletedPayload,
     ToolRequestedPayload,
     TurnCompletedPayload,
     TurnInterruptedPayload,
+    TurnQueuedPayload,
+    TurnStartedPayload,
+    TurnSteeringPayload,
 )
 from talktoharnesses.domain.models import ApprovalRequestPayload, HarnessConfiguration
 
@@ -141,10 +148,46 @@ def test_tools_naming_finds_only_calls_that_name_the_file() -> None:
     assert tools_naming(events, "m.txt") == {named: "Write"}
 
 
-async def _run_cancel(tmp_path: Path, decisions: tuple[ApprovalDecision, ...] | None) -> Outcome:
+async def _run_cancel(
+    tmp_path: Path,
+    decisions: tuple[ApprovalDecision, ...] | None,
+    *,
+    succeeded_tool: str | None = None,
+) -> Outcome:
     conversation_id, turn_id = uuid4(), uuid4()
     client = _FakeClient(turn_id, conversation_id)
     events: list[ConversationEvent] = []
+
+    def tool_succeeds(prompt: str) -> None:
+        # The marker name is only known once the gate writes its prompt.
+        marker = next(word.strip("`'\".;") for word in prompt.split() if "-cancel.txt" in word)
+        tool_id = uuid4()
+        assert succeeded_tool is not None
+        events[-1:-1] = [
+            _event(
+                conversation_id,
+                3,
+                ToolRequestedPayload(
+                    turn_id=turn_id,
+                    tool_id=tool_id,
+                    tool_name=succeeded_tool,
+                    arguments={"question": f"May I run the command on {marker}?"},
+                ),
+            ),
+            _event(
+                conversation_id,
+                4,
+                ToolCompletedPayload(
+                    turn_id=turn_id,
+                    tool_id=tool_id,
+                    tool_name=succeeded_tool,
+                    outcome=ToolOutcome.SUCCESS,
+                ),
+            ),
+        ]
+
+    if succeeded_tool is not None:
+        client.on_submit = tool_succeeds
     if decisions is not None:
         request = InteractionRequestedPayload(
             turn_id=turn_id,
@@ -162,7 +205,17 @@ async def _run_cancel(tmp_path: Path, decisions: tuple[ApprovalDecision, ...] | 
         resolver,
         conversation_id,
         mention_permission=False,
+        question_tool="question",
     )
+
+
+@pytest.mark.asyncio
+async def test_cancel_ignores_a_question_that_quotes_the_command(tmp_path: Path) -> None:
+    decisions = (ApprovalDecision.DENY, ApprovalDecision.CANCEL)
+    outcome = await _run_cancel(tmp_path, decisions, succeeded_tool="question")
+    assert outcome.status == "verified"
+    with pytest.raises(AssertionError, match="a cancelled tool reported success"):
+        await _run_cancel(tmp_path, decisions, succeeded_tool="bash")
 
 
 @pytest.mark.asyncio
@@ -259,14 +312,16 @@ class _ConversationClient:
         self.calls.append("cancel_queued")
 
 
-def _steps(client: _ConversationClient) -> tuple[GateSteps, GateReport, LiveStream]:
+def _steps(
+    client: _ConversationClient, pins: dict[str, OutcomeStatus] | None = None
+) -> tuple[GateSteps, GateReport, LiveStream]:
     report = GateReport("unit")
 
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
     stream = _live(_stream([]), on_event, report)
-    return GateSteps(report, cast(Any, client), uuid4(), stream), report, stream
+    return GateSteps(report, cast(Any, client), uuid4(), stream, pins=pins), report, stream
 
 
 async def _fails() -> Outcome:
@@ -274,14 +329,14 @@ async def _fails() -> Outcome:
     return Outcome("verified")
 
 
-async def _outcome(status: Literal["verified", "skipped"], detail: str = "") -> Outcome:
+async def _outcome(status: OutcomeStatus, detail: str = "") -> Outcome:
     return Outcome(status, detail)
 
 
 @pytest.mark.asyncio
 async def test_a_failed_step_is_recorded_and_the_next_steps_still_run() -> None:
     client = _ConversationClient(_snapshot(7))
-    steps, report, stream = _steps(client)
+    steps, report, stream = _steps(client, {"queue": "skipped"})
 
     await steps.run("cancel", _fails())
     await steps.run("mcp", _outcome("verified"))
@@ -481,3 +536,115 @@ async def test_manual_approvals_are_not_checked_when_no_step_raised_one() -> Non
     # Without an earlier failure, no approvals at all fails the check.
     with pytest.raises(AssertionError, match="approvals carried actions"):
         await check_manual_approvals(resolver, GateReport("unit"))
+
+
+@pytest.mark.asyncio
+async def test_a_step_below_its_pin_fails_and_one_at_or_above_it_passes() -> None:
+    client = _ConversationClient(_snapshot(7))
+    pins: dict[str, OutcomeStatus] = {"per-turn model": "unverified", "allow_session": "skipped"}
+    steps, report, _stream_ = _steps(client, pins)
+
+    await steps.run("cancel", _outcome("skipped", "the approval did not offer cancel"))
+    await steps.run("per-turn model", _outcome("skipped", "1 model(s) advertised"))
+    await steps.run("allow_session", _outcome("skipped", "not offered"))
+    await steps.run("restricted mode", _outcome("verified"))
+    steps.check_pins()
+
+    statuses = [(step.name, step.status) for step in report.steps]
+    assert statuses == [
+        ("cancel", "failed"),
+        ("per-turn model", "failed"),
+        ("allow_session", "skipped"),
+        ("restricted mode", "verified"),
+    ]
+    assert report.steps[0].detail == (
+        "AssertionError: cancel was skipped (the approval did not offer cancel), but the gate "
+        "pins it at verified; fix the regression, or lower the pin if the provider stopped "
+        "offering it"
+    )
+    assert "pins it at unverified" in report.steps[1].detail
+    # A pinned step falling short settles nothing: it ran to completion.
+    assert client.calls == []
+    with pytest.raises(GateFailures, match="cancel, per-turn model"):
+        report.raise_for_failures()
+
+
+@pytest.mark.asyncio
+async def test_a_pin_naming_a_step_that_never_ran_fails() -> None:
+    steps, report, _stream_ = _steps(_ConversationClient(_snapshot(7)), {"stear": "skipped"})
+    await steps.run("steer", _outcome("verified"))
+    steps.check_pins()
+    assert [(step.name, step.status) for step in report.steps][-1] == ("pins", "failed")
+    assert "['stear']" in report.steps[-1].detail
+
+
+class _SteerClient(_FakeClient):
+    """Records the steer prompt, which the fake stream's reply then carries."""
+
+    def __init__(self, turn_id: UUID, conversation_id: UUID) -> None:
+        super().__init__(turn_id, conversation_id)
+        self.steers: list[str] = []
+
+    async def steer(self, conversation_id: UUID, *, prompt: str, **_kwargs: Any) -> None:
+        self.steers.append(prompt)
+
+
+async def _run_steer(*, obeyed: bool, queued: bool = False) -> Outcome:
+    conversation_id, turn_id = uuid4(), uuid4()
+    client = _SteerClient(turn_id, conversation_id)
+    message_id = uuid4()
+
+    def delta(sequence: int, text: str) -> ConversationEvent:
+        payload = AssistantMessageDeltaPayload(
+            turn_id=turn_id, message_id=message_id, sequence=sequence, text=text
+        )
+        return _event(conversation_id, sequence, payload)
+
+    async def events() -> AsyncIterator[ConversationEvent]:
+        yield _event(conversation_id, 1, TurnStartedPayload(turn_id=turn_id))
+        # The steer is sent on this first output, before the next event is read.
+        yield delta(2, "1\n2\n" * 600)
+        assert client.steers, "the steer was not sent on the turn's first output"
+        steer_command = uuid4()
+        if queued:
+            yield _event(
+                conversation_id,
+                3,
+                TurnQueuedPayload(turn_id=uuid4(), command_id=steer_command, prompt="steer"),
+            )
+        else:
+            yield _event(
+                conversation_id,
+                3,
+                TurnSteeringPayload(turn_id=turn_id, command_id=steer_command, prompt="steer"),
+            )
+        token = client.steers[0].rsplit(" ", 1)[-1]
+        yield delta(4, token if obeyed else "799\n800")
+        yield _event(conversation_id, 5, TurnCompletedPayload(turn_id=turn_id))
+
+    resolver = InteractionResolver(cast(Any, client), conversation_id)
+    return await exercise_steer(
+        _live(events(), resolver, GateReport("unit")),
+        cast(Any, client),
+        conversation_id,
+        use_shell=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_steer_verifies_a_reply_carrying_the_steer_token() -> None:
+    # The token follows more text than a message excerpt keeps.
+    outcome = await _run_steer(obeyed=True)
+    assert outcome.status == "verified"
+
+
+@pytest.mark.asyncio
+async def test_steer_fails_when_the_turn_only_completed() -> None:
+    with pytest.raises(AssertionError, match="the steer did not reach the model"):
+        await _run_steer(obeyed=False)
+
+
+@pytest.mark.asyncio
+async def test_steer_fails_when_it_was_queued_as_a_new_turn() -> None:
+    with pytest.raises(AssertionError, match="queued as a new turn"):
+        await _run_steer(obeyed=True, queued=True)

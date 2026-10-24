@@ -106,10 +106,15 @@ async def probe_opencode(
     # The probe runs before ``opencode serve`` is spawned, so the agent list
     # comes from the CLI. Not concurrently with the model list: on a fresh
     # home both would create OpenCode's database and one fails mid-migration.
+    # Without --refresh, a fresh home (every new sandbox) lists the catalog
+    # bundled in the CLI and fetches the live one only for later calls, so the
+    # probe advertised models (1.18.19: deepseek-v4-flash) its turns no longer
+    # know. A refresh that fails still lists the bundled catalog.
     output = await run_model_command(
         executable,
         "models",
         "--verbose",
+        "--refresh",
         provider="OpenCode",
         working_directory=config.working_directory,
     )

@@ -46,11 +46,15 @@ class Step:
     detail: str = ""
 
 
+# What a gate step that returned can show.
+OutcomeStatus = Literal["verified", "unverified", "skipped"]
+
+
 @dataclass(frozen=True)
 class Outcome:
     """What a gate step that returned showed; ``GateSteps`` records it as the step's row."""
 
-    status: Literal["verified", "unverified", "skipped"]
+    status: OutcomeStatus
     detail: str = ""
 
 

@@ -542,3 +542,41 @@ def test_completed_message_names_the_model_that_wrote_it() -> None:
 
     assert turn("claude-opus-5-5") == ["claude-opus-5-5"]
     assert turn("") == [None]
+
+
+def test_a_steered_turn_adds_up_its_queries_usage_and_ends_once() -> None:
+    """A steer run as the turn's next query keeps the turn; each result counts its own query."""
+    normalizer = ClaudeNormalizer()
+    normalizer.set_session("sess-1")
+    turn_id = uuid4()
+    normalizer.begin_turn(turn_id)
+
+    def result(input_tokens: int, output_tokens: int) -> ClaudeResultMessage:
+        return ClaudeResultMessage(
+            subtype="success",
+            session_id="sess-1",
+            total_cost_usd=0.5,
+            usage={"input_tokens": input_tokens, "output_tokens": output_tokens},
+        )
+
+    first = result(10, 3)
+    assert normalizer.can_continue(first)
+    held = normalizer.continue_after(first)
+    assert normalizer.turn_active
+    assert [e.type for e in held] == ["usage_updated"]
+    terminal = normalizer.on_message(result(12, 2))
+    usage = next(e for e in terminal if isinstance(e, UsageUpdatedPayload))
+    assert (usage.turn_id, usage.input_tokens, usage.output_tokens) == (turn_id, 22, 5)
+    assert [e.type for e in terminal][-1] == "turn_completed"
+    assert not normalizer.turn_active
+
+
+def test_an_interrupted_or_failed_result_cannot_continue_for_a_steer() -> None:
+    normalizer = ClaudeNormalizer()
+    normalizer.set_session("sess-1")
+    normalizer.begin_turn(uuid4())
+    assert not normalizer.can_continue(
+        ClaudeResultMessage(subtype="error_during_execution", session_id="sess-1", is_error=True)
+    )
+    normalizer.request_interrupt()
+    assert not normalizer.can_continue(ClaudeResultMessage(subtype="success", session_id="sess-1"))

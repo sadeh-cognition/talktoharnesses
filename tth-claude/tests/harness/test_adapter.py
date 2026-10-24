@@ -123,7 +123,9 @@ def _launch() -> LaunchSnapshot:
 
 
 @pytest.mark.asyncio
-async def test_start_submit_no_steer(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_steer_runs_as_the_next_query_of_a_turn_without_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def fake_probe(config: HarnessConfiguration):
         from tth_claude.harness.compatibility import match_release
 
@@ -159,7 +161,7 @@ async def test_start_submit_no_steer(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _option_get(clients[0].options, "effort") == "medium"
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
-    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="more")) is False
+    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="more")) is True
 
     async def _drain() -> list[object]:
         out: list[object] = []
@@ -170,7 +172,14 @@ async def test_start_submit_no_steer(monkeypatch: pytest.MonkeyPatch) -> None:
         return out
 
     events = await asyncio.wait_for(_drain(), timeout=2.0)
-    assert any(getattr(e, "type", None) == "turn_completed" for e in events)
+    # No tool result carried the steer, so it ran as the turn's next query and
+    # both replies belong to the one turn.
+    assert clients[0].prompts == ["hi", "more"]
+    types = [getattr(e, "type", None) for e in events]
+    assert types.count("assistant_message_completed") == 2
+    assert types.count("turn_completed") == 1
+    # Once the turn ended, a steer is refused and the orchestrator queues it.
+    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="late")) is False
     await adapter.interrupt(session)
     assert clients[0].interrupted is True
     await adapter.close(session)
@@ -776,3 +785,19 @@ async def test_start_passes_configured_mcp_servers_to_sdk_options(
         }
     }
     await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_a_steer_reaches_the_model_through_the_next_tool_result() -> None:
+    adapter = ClaudeAdapter()
+    adapter._steers.append("change of plan")
+    output = await adapter._post_tool_use({"tool_name": "Bash"}, "tool-1", None)
+    assert output == {
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "additionalContext": "The user sent this message while you were working: "
+            "change of plan",
+        }
+    }
+    # Delivered once: the next tool result carries nothing.
+    assert await adapter._post_tool_use({"tool_name": "Bash"}, "tool-2", None) == {}

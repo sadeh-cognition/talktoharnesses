@@ -171,6 +171,17 @@ async def test_probe_opencode_advertises_agent_modes(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
+async def test_probe_lists_models_from_a_refreshed_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _fake_cli(monkeypatch, Path("/tmp/opencode"))
+    await probe_mod.probe_opencode(
+        HarnessConfiguration(kind=HarnessKind.OPENCODE, working_directory="/tmp")
+    )
+    assert calls[0] == (Path("/tmp/opencode"), ("models", "--verbose", "--refresh"), "/tmp")
+
+
+@pytest.mark.asyncio
 async def test_agent_list_is_cached_per_executable_build_and_directory(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

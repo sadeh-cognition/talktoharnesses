@@ -809,7 +809,14 @@ async def test_question_asked_and_submit_model_ref(monkeypatch: pytest.MonkeyPat
     assert prompt_posts[-1] is not None
     assert prompt_posts[-1]["model"] == {"providerID": "openai", "modelID": "gpt-test"}
     assert prompt_posts[-1]["agent"] == "build"
-    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="more")) is False
+    # A steer is posted into the busy session with the turn's model and agent.
+    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="more")) is True
+    steer_post = [body for path, body in client.posts if path.endswith("/prompt_async")][-1]
+    assert steer_post is not None
+    assert steer_post["parts"] == [{"type": "text", "text": "more"}]
+    assert steer_post["model"] == {"providerID": "openai", "modelID": "gpt-test"}
+    assert steer_post["agent"] == "build"
+    assert steer_post["messageID"] != prompt_posts[-1]["messageID"]
 
     adapter._normalizer.begin_turn(turn_id)
     await adapter._dispatch_sse(

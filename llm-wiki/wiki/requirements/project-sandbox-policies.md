@@ -8,8 +8,8 @@ audiences:
 tags:
   - type/requirement
   - status/implemented
-last_verified: 2026-10-11
-verified_against_commit: e8dc81b
+last_verified: 2026-10-23
+verified_against_commit: b09af56f83643f0ebdc817819874bf03f103e1f9
 ---
 
 # Project sandbox policies
@@ -156,7 +156,7 @@ covered by deterministic gateway tests; forced live refresh was not exercised
 for every provider.
 Existing deployment images must be rebuilt with the shared policy wire types and
 the gateway image. Legacy sessions without a policy cannot enter managed sandboxes.
-OpenCode's free models reach `opencode.ai` under `/inference/v1` as well as `/zen/v1`: the live `models.opencode.ai` catalog moved them on 2026-10-12, without a CLI change, and the gateway denied every OpenCode turn until both prefixes were admitted. Command guards are best effort; scripts and unobserved execution paths can bypass
+OpenCode's free models reach `opencode.ai` under `/inference/v1` as well as `/zen/v1`: the live `models.opencode.ai` catalog moved them on 2026-10-12, without a CLI change, and the gateway denied every OpenCode turn until both prefixes were admitted. On 2026-10-23 the catalog moved them again, to `/inference/openai/v1`, which is admitted too. An OpenCode login may also hold an OpenCode Go key (`opencode-go`), a subscription with its own key: it is its own gateway provider, admitted only under OpenCode Go's own paths on `opencode.ai`: `/inference/go/` (the `openai/v1`, `anthropic/v1` and `google/v1beta` APIs the live catalog names) and `/zen/go/v1` (named by the catalog bundled in CLI 1.18.19, which lists the Go models), so neither key reaches the other's routes. Before, a login holding it was refused as an unsupported credential provider. Command guards are best effort; scripts and unobserved execution paths can bypass
 them. An approval's command is checked as the shell line itself when the
 adapter reports it as a one-element argv (Grok, Cursor, Claude Code, OpenCode,
 Muse); before, joining it quoted the whole line into one word that no rule

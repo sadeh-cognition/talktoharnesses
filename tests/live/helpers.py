@@ -209,14 +209,19 @@ class LiveStream:
         on_progress: Callable[[], Awaitable[None]],
         expected_terminal: str,
         timeout: float = 180.0,
+        progress_types: frozenset[str] = frozenset({"turn_started"}),
     ) -> list[ConversationEvent]:
+        """Read the busy turn to its terminal, calling ``on_progress`` once it progresses.
+
+        The turn's first event of one of ``progress_types`` counts as progress.
+        """
         collected: list[ConversationEvent] = []
         progressed = False
 
         async def handle(event: ConversationEvent) -> bool:
             nonlocal progressed
             collected.append(event)
-            if not progressed and event.type == "turn_started" and event_turn_id(event) == turn_id:
+            if not progressed and event.type in progress_types and event_turn_id(event) == turn_id:
                 progressed = True
                 await on_progress()
             if event.type in TERMINAL_TYPES and event_turn_id(event) == turn_id:
@@ -496,14 +501,15 @@ def _assert_turn(
     return matching
 
 
-def assistant_text(events: Sequence[ConversationEvent]) -> str:
+def assistant_text(events: Sequence[ConversationEvent], *, limit: int | None = 2000) -> str:
+    """The assistant text in ``events``, cut to its first ``limit`` characters."""
     parts: list[str] = []
     for event in events:
         payload = event.payload
         text = getattr(payload, "text", None) or getattr(payload, "delta", None)
         if isinstance(text, str) and event.type.startswith("assistant_message"):
             parts.append(text)
-    return "".join(parts)[:2000]
+    return "".join(parts)[:limit]
 
 
 def _assert_token_usage(

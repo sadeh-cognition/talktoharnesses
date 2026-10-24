@@ -78,11 +78,11 @@ are accepted; `latest_verified` is advisory only.
 
 | Resume | Interrupt | Steer | Multi-interaction | Nested | MCP servers |
 | --- | --- | --- | --- | --- | --- |
-| yes | yes | no | yes | no | yes |
+| yes | yes | yes | yes | no | yes |
 
 ### Notes
 
-- Live create/resume/interaction proven on linux with SDK-bundled Claude Code CLI. Interrupt and multi-interaction are published for the same linux gate. Nested activity is not published: adapters do not emit activity_started. The SDK remains a pinned split dependency; explicit CLI paths at or above the floor are accepted. Modes default, acceptEdits and plan set the SDK permission mode; bypassPermissions is reserved for yolo. Allow-for-session grants are scoped to the CLI session and never written to settings files.
+- Live create/resume/interaction proven on linux with SDK-bundled Claude Code CLI. Interrupt, multi-interaction and steer are published for the same linux gate. A steer reaches the model through the PostToolUse hook after the next tool result, or as the turn's next query when the turn ends first. Nested activity is not published: adapters do not emit activity_started. The SDK remains a pinned split dependency; explicit CLI paths at or above the floor are accepted. Modes default, acceptEdits and plan set the SDK permission mode; bypassPermissions is reserved for yolo. Allow-for-session grants are scoped to the CLI session and never written to settings files.
 
 ## OpenCode
 
@@ -96,11 +96,11 @@ are accepted; `latest_verified` is advisory only.
 
 | Resume | Interrupt | Steer | Multi-interaction | Nested | MCP servers |
 | --- | --- | --- | --- | --- | --- |
-| yes | yes | no | yes | no | yes |
+| yes | yes | yes | yes | no | yes |
 
 ### Notes
 
-- Live create/resume/interaction proven on linux for opencode serve loopback HTTP/SSE. Interrupt and multi-interaction are published for the same linux gate. Child sessions fold into the parent turn; nested activity is not published.
+- Live create/resume/interaction proven on linux for opencode serve loopback HTTP/SSE. Interrupt, multi-interaction and steer are published for the same linux gate. A steer is a message posted to the busy session, which OpenCode answers in the same busy period. Child sessions fold into the parent turn; nested activity is not published.
 
 ## Prime Agent
 

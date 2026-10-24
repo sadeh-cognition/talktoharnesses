@@ -151,13 +151,35 @@ def test_project_rule_and_unsupported_shell_syntax_fail_closed() -> None:
     assert not check_command(CommandCheck(command="echo '", cwd="/repo")).allowed
 
 
-@pytest.mark.parametrize("prefix", ["/zen/v1", "/inference/v1"])
-def test_opencode_free_models_reach_both_api_prefixes(prefix: str) -> None:
+@pytest.mark.parametrize("prefix", ["/zen/v1", "/inference/v1", "/inference/openai/v1"])
+def test_opencode_free_models_reach_every_api_prefix(prefix: str) -> None:
     route = provider_route(
         HarnessKind.OPENCODE, "opencode.ai", f"{prefix}/chat/completions", "POST"
     )
     assert route is not None and route.provider == "opencode"
     assert provider_route(HarnessKind.OPENCODE, "opencode.ai", f"{prefix}/admin", "POST") is None
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/zen/go/v1/chat/completions",
+        "/inference/go/openai/v1/chat/completions",
+        "/inference/go/anthropic/v1/messages",
+        "/inference/go/google/v1beta/models/gemini:streamGenerateContent",
+    ],
+)
+def test_opencode_go_reaches_its_own_api_prefixes_as_its_own_provider(path: str) -> None:
+    route = provider_route(HarnessKind.OPENCODE, "opencode.ai", path, "POST")
+    assert route is not None and route.provider == "opencode-go"
+    # Zen's routes do not admit Go's paths, nor Go's Zen's.
+    zen = provider_route(
+        HarnessKind.OPENCODE, "opencode.ai", "/inference/v1/chat/completions", "POST"
+    )
+    assert zen is not None and zen.provider == "opencode"
+    assert (
+        provider_route(HarnessKind.OPENCODE, "opencode.ai", "/inference/go/admin", "POST") is None
+    )
 
 
 @pytest.mark.parametrize("host", ["api2.cursor.sh", "api2direct.cursor.sh"])
@@ -387,3 +409,24 @@ async def test_policy_owner_revision_and_conflict(tmp_path: Path) -> None:
     with pytest.raises(DomainError) as denied:
         await store.get("other-owner", policy_id)
     assert denied.value.code is ErrorCode.NOT_FOUND
+
+
+def test_opencode_zen_and_go_keys_each_reach_only_their_own_provider(tmp_path: Path) -> None:
+    path = tmp_path / "auth.json"
+    atomic_json(
+        path,
+        {
+            "opencode": {"type": "api", "key": "zen-key"},
+            "opencode-go": {"type": "api", "key": "go-key"},
+        },
+    )
+    vault = CredentialVault(kind=HarnessKind.OPENCODE, seed="scope", auth_file=path)
+    _, virtual = vault.snapshot()
+    assert virtual is not None
+    zen, go = virtual["opencode"]["key"], virtual["opencode-go"]["key"]
+    assert vault.substitute(zen, "opencode") == "zen-key"
+    assert vault.substitute(go, "opencode-go") == "go-key"
+    with pytest.raises(UnsupportedCredential):
+        vault.substitute(go, "opencode")
+    with pytest.raises(UnsupportedCredential):
+        vault.substitute(zen, "opencode-go")

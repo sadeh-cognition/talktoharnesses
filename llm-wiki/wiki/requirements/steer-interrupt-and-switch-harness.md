@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/adapters
   - status/implemented
-last_verified: 2026-10-11
-verified_against_commit: bc3e7f5f57c92f3e734a8340367f9d17d2e76ea4
+last_verified: 2026-10-23
+verified_against_commit: b09af56f83643f0ebdc817819874bf03f103e1f9
 ---
 
 # Steer, Interrupt, and Switch Harness
@@ -22,6 +22,10 @@ An owner can steer a running turn when the adapter supports it, interrupt work, 
 ## Current behavior
 
 `POST .../steer`, `POST .../interrupt`, and `POST .../switch` enqueue durable commands. Steer fails closed when `supports_steer` is false. Interrupt is published for adapters that implement it. Switch validates the target harness (a probe, and a model and mode it advertises; a Cursor model with parameters, such as `composer-2.5[fast=false]`, matches its model id, as effort lookup already did, and before 2026-10-17 every such switch failed `provider_incompatible`), closes the active binding, and opens a new binding on the same conversation. The new session is seeded with the retained transcript in one hidden turn, which a switch, a transcript import and a post-retention rotation share. The seed frames the transcript as context the model must not act on and asks for the reply `ready`; before, it sent the bare transcript, which a real model (Codex) read as requests to carry out, so it asked to run a command and the seed was rejected. The seed has its own budget (`handoff_seed_timeout`, 300 s), since a long conversation's seed is a full model turn; before, it shared the 60 s start budget and a switch of a long OpenCode conversation timed out.
+
+A steer that arrives with no tool call left to deliver it after is run by Prime Agent and Muse Code as a run or native turn of its own, once the steered one ends: Prime Agent 0.7.1 queues it (`session_action_update`), sends `agent_end` and starts another run with the steer as its user message; Muse Code 1.4.12-R6909.1 completes the native turn and starts one whose `turnId` is the steer's command id. Both adapters hold the TTH turn open past that end while a steer they sent is undelivered, and carry the steer's run into the turn; a steer delivered inside the run (after a tool call) does not hold it, an interrupted or failed turn ends at once, and a held turn ends when the host goes idle without running the steer or refuses it (Muse's `turn/steer` must answer `accepted`, else the steer is queued). Before 2026-10-23 both ended the turn at the first end: Prime Agent's steer reply landed on the next turn, and Muse's steer turn was dropped.
+
+Since 2026-10-23 Claude Code and OpenCode publish steer too. Claude Code queues a message sent mid-turn and, after the next tool result, hands it to the model in a form the model ignored in every live probe (CLI 2.1.88), so the adapter holds the steer and gives it to the model through its PostToolUse hook (`additionalContext`) after the next tool result; a turn that ends first runs the steer as its next query, and the turn's usage adds up both queries while its cost is the last result's running total. OpenCode 1.18.19 answers a message posted to the busy session (`prompt_async`) in the same busy period, with an assistant message whose parent is the steer, so the adapter posts the steer with the turn's model, agent and variant; a steer that lands as the session idles holds the turn until the next idle. Grok and Cursor (ACP) do not publish steer.
 
 OpenCode 1.18 reports an abort that lands before any output as `session.error` with `MessageAbortedError`. The OpenCode normalizer ends the root session's turn on it, as `turn_interrupted` for an abort and `turn_failed` (carrying the error name and message) for any other error; a subagent session's error stays in that subagent. Before, the event was rejected as unsupported, the split's event stream reconnected, and the interrupted turn never reached a terminal event.
 
@@ -47,6 +51,10 @@ When the OpenCode adapter's event stream drops on an event it cannot normalize, 
 - `tth-*/src/tth_*/harness/adapter.py`
 - `tth-*/src/tth_*/harness/compatibility.py`
 - `tth-opencode/src/tth_opencode/harness/normalizer.py` (`_session_error`)
+- `tth-prime-agent/src/tth_prime_agent/harness/normalizer.py` (`steer_sent`, held `agent_end`)
+- `tth-muse/src/tth_muse/harness/normalizer.py` (`steer_sent`, held `turn/completed`)
+- `tth-claude/src/tth_claude/harness/adapter.py` (`steer`, `_post_tool_use`, `_consume_response`)
+- `tth-opencode/src/tth_opencode/harness/adapter.py` (`steer`) and `normalizer.py` (`steer_sent`)
 
 ## Test evidence
 
@@ -55,11 +63,16 @@ When the OpenCode adapter's event stream drops on an event it cannot normalize, 
 
 - `tests/e2e/test_phase8_switch_gate.py`
 - `tests/live/test_split_switch_sandbox_echo.py` (Claude Code to OpenCode across sandbox scopes and images, echo adapters)
-- `tests/live/gate.py` (`exercise_switch` and `exercise_import`: a real provider takes the handoff seed and recalls the conversation)
+- `tests/live/gate.py` (`exercise_switch` and `exercise_import`: a real provider takes the handoff seed and recalls the conversation; `exercise_steer`: the steered turn's reply must carry the steer's token)
+- `tests/unit/live/test_gate.py` (`test_steer_fails_when_the_turn_only_completed`, `test_steer_fails_when_it_was_queued_as_a_new_turn`)
 - `tests/unit/remote/test_remote_adapter.py`
 - `tth-*/tests/test_adapter_conformance.py`
 - `tests/live/test_*_live.py`
 - `tth-opencode/tests/harness/test_normalizer.py` (`test_session_error_ends_the_turn_an_abort_as_interrupted`)
+- `tth-prime-agent/tests/harness/test_normalizer.py` (`test_a_queued_steer_run_belongs_to_the_steered_turn`)
+- `tth-muse/tests/test_muse.py` (`test_a_steer_muse_runs_as_its_own_native_turn_belongs_to_the_steered_turn`)
+- `tth-claude/tests/harness/test_adapter.py` (`test_a_steer_runs_as_the_next_query_of_a_turn_without_tools`, `test_a_steer_reaches_the_model_through_the_next_tool_result`)
+- `tth-opencode/tests/harness/test_normalizer.py` (`test_a_steer_posted_as_the_session_idles_runs_in_the_turn`)
 
 ## Related
 

@@ -1023,3 +1023,72 @@ Against baseline `bc3e7f5` plus this working tree:
   and [Deployment: the proxy always runs in its container](../raw/engineering/deployment-proxy-container.md).
   Updated [Deployment](operations/deployment.md), [Testing guidelines](operations/testing-guidelines.md)
   and [Project sandbox policies](requirements/project-sandbox-policies.md).
+
+## [2026-10-23] update | Live gates require steer evidence and pin step outcomes
+
+- The steer step must find the steer prompt's fresh token in the steered
+  turn's own reply, with a `turn_steering` event and no turn queued in its
+  place, and steers once the provider streams output; before, it passed once
+  the busy turn completed, which it does on its own.
+- `run_live_gate` takes `pinned_outcomes`: every step must reach at least its
+  pinned outcome (verified when not pinned; the per-turn model unverified
+  without message models), so a drop to skipped or unverified fails the gate.
+  Pins: OpenCode and Muse `allow_session` skipped, Muse deny rule skipped,
+  Cursor and Codex restricted mode unverified.
+- Live runs: Codex's steer verified; Prime Agent's and Muse's failed (Prime
+  Agent answered the steer in the next turn; Muse never answered it).
+- Source added: [Live testing: steer evidence and pinned step outcomes](../raw/engineering/live-testing-steer-and-pins.md).
+  Updated [Testing guidelines](operations/testing-guidelines.md) and
+  [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md).
+
+## [2026-10-23] fix | Prime Agent and Muse steers stay in the steered turn
+
+- Prime Agent 0.7.1 and Muse Code 1.4.12-R6909.1 run a steer that arrives
+  with no tool call left as a run (Prime Agent) or native turn (Muse, `turnId`
+  = the steer's command id) of its own once the steered one ends. Both
+  adapters now hold the TTH turn open past that end while a steer they sent is
+  undelivered and carry the steer's run into the turn; before, Prime Agent's
+  steer reply landed on the next turn and Muse's steer turn was dropped. Muse's
+  `turn/steer` must answer `accepted`, else the steer is queued.
+- Live: the Codex, Prime Agent and Muse gates pass steer.
+- Updated [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md)
+  and [Testing guidelines](operations/testing-guidelines.md).
+
+## [2026-10-23] implement | Claude Code and OpenCode steer
+
+- Claude Code publishes steer. The CLI's own mid-turn queue hands a message
+  to the model after the next tool result in a form the model ignored in every
+  probe, so the adapter gives the steer to the model through its PostToolUse
+  hook after the next tool result, or runs it as the turn's next query when
+  the turn ends first.
+- OpenCode publishes steer: the adapter posts the steer to the busy session,
+  which OpenCode answers in the same busy period.
+- The gate's steer prompt asks for a change of plan; Claude Code refused the
+  earlier wording as a prompt injection. The Claude Code gate passed end to
+  end with steer.
+- Updated [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md)
+  and [Testing guidelines](operations/testing-guidelines.md).
+
+## [2026-10-23] update | OpenCode inference routes and OpenCode Go
+
+- OpenCode's live catalog moved its free models to `opencode.ai/inference/openai/v1`;
+  the gateway admits that prefix, as it did `/inference/v1` on 2026-10-12.
+- An OpenCode login holding an OpenCode Go key (`opencode-go`) was refused
+  as an unsupported credential provider. OpenCode Go is now its own gateway
+  provider, admitted only under `/inference/go/` and `/zen/go/v1` on
+  `opencode.ai`, so the Go and Zen keys each reach only their own routes.
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md).
+
+## [2026-10-24] repair | OpenCode probe lists the live model catalog
+
+- The OpenCode probe ran `opencode models --verbose` on each new sandbox's
+  fresh home, which lists the catalog bundled in the CLI and fetches the live
+  one only for later calls, so it advertised retired models and missed current
+  ones. It now passes `--refresh`; offline, the bundled catalog is still listed.
+- The OpenCode live gate passed end to end on `opencode/deepseek-v4.1-flash`
+  (OpenCode Console), steer included. Its deny and cancel checks no longer count
+  a question tool that quotes the command as the command succeeding, its paid
+  models override each other per turn, and restricted mode is pinned at
+  unverified: the plan agent tells the model it is read-only, so the model
+  declines the write.
+- Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).

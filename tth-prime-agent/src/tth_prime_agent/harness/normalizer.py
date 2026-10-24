@@ -32,10 +32,8 @@ from tth_types.usage import TurnUsage
 
 _NS = UUID("86eb9dd2-4c63-5c51-8ea4-e02f20cc742c")
 _IGNORED_EVENTS = {
-    "agent_start",
     "turn_start",
     "turn_end",
-    "session_action_update",
     "compaction_start",
     "compaction_end",
     "auto_retry_end",
@@ -86,6 +84,9 @@ class PrimeAgentNormalizer:
         self._pending_terminal: TurnFailedPayload | TurnInterruptedPayload | None = None
         self._interrupt_requested = False
         self._awaiting_prompt_ack = False
+        # Steers sent for the active turn that Prime Agent has not delivered yet.
+        self._steers: list[str] = []
+        self._steer_deferred = False
         self._usage = TurnUsage()
         self._redaction_patterns: tuple[str, ...] = ()
 
@@ -113,6 +114,24 @@ class PrimeAgentNormalizer:
         if self._active_turn_id is not None:
             self._interrupt_requested = True
 
+    def steer_sent(self, prompt: str) -> None:
+        """Hold the active turn open until Prime Agent delivers the steer ``prompt``.
+
+        A steer that arrives with no tool call left to deliver it after is
+        queued: Prime Agent ends the run (``agent_end``) and starts another
+        run for the steer, whose reply belongs to the steered turn.
+        """
+        if self._active_turn_id is not None:
+            self._steers.append(prompt)
+
+    def steer_rejected(self, prompt: str) -> list[HarnessEvent]:
+        """Forget a steer Prime Agent refused; end the turn if only it held the turn open."""
+        if prompt in self._steers:
+            self._steers.remove(prompt)
+        if self._steer_deferred and not self._steers:
+            return self._finish_turn()
+        return []
+
     def set_redaction_patterns(self, patterns: Sequence[str]) -> None:
         self._redaction_patterns = tuple(sorted((p for p in patterns if p), key=len, reverse=True))
 
@@ -132,6 +151,8 @@ class PrimeAgentNormalizer:
         self._pending_terminal = None
         self._interrupt_requested = False
         self._awaiting_prompt_ack = True
+        self._steers.clear()
+        self._steer_deferred = False
         self._usage.reset()
 
     def on_event(self, raw: dict[str, Any]) -> list[HarnessEvent]:
@@ -143,7 +164,17 @@ class PrimeAgentNormalizer:
         if event_type == "message_update":
             return self._message_update(_mapping(raw.get("assistantMessageEvent")))
         if event_type == "message_start":
+            self._user_message(_mapping(raw.get("message")))
             return []
+        if event_type == "agent_start":
+            if self._steer_deferred:
+                # The run after a held agent_end delivers the first queued steer.
+                self._steer_deferred = False
+                if self._steers:
+                    self._steers.pop(0)
+            return []
+        if event_type == "session_action_update":
+            return self._session_actions(_mapping(raw.get("actions")))
         if event_type == "message_end":
             self._record_usage(_mapping(raw.get("message")))
             return self._close_streams()
@@ -174,7 +205,27 @@ class PrimeAgentNormalizer:
         events.append(TurnOutcomeUnknownPayload(turn_id=turn_id, message=message))
         self._active_turn_id = None
         self._pending_terminal = None
+        self._steers.clear()
+        self._steer_deferred = False
         return events
+
+    def _user_message(self, message: dict[str, Any]) -> None:
+        """A steer delivered within the run no longer holds the turn open."""
+        if message.get("role") != "user" or not self._steers:
+            return
+        text = _result_text({"content": message.get("content")})
+        if text in self._steers:
+            self._steers.remove(text)
+
+    def _session_actions(self, actions: dict[str, Any]) -> list[HarnessEvent]:
+        """End a held turn whose queued steers Prime Agent dropped instead of running."""
+        if not self._steer_deferred:
+            return []
+        idle = not actions.get("steering") and not actions.get("queuedCount")
+        if idle and actions.get("active") is None:
+            self._steers.clear()
+            return self._finish_turn()
+        return []
 
     def on_question(
         self,
@@ -354,6 +405,15 @@ class PrimeAgentNormalizer:
             # Residual processing from the previous turn ended; drop its
             # terminal instead of attributing it to the not-yet-started turn.
             return self._close_streams()
+        if self._steers and self._pending_terminal is None and not self._interrupt_requested:
+            # Prime Agent runs the queued steer next; its reply belongs to this turn.
+            self._steer_deferred = True
+            return self._close_streams()
+        return self._finish_turn()
+
+    def _finish_turn(self) -> list[HarnessEvent]:
+        if self._active_turn_id is None:
+            return []
         turn_id = self._active_turn_id
         events = self._close_streams()
         events.extend(self._usage.report(turn_id))
@@ -372,6 +432,8 @@ class PrimeAgentNormalizer:
         self._active_turn_id = None
         self._pending_terminal = None
         self._interrupt_requested = False
+        self._steers.clear()
+        self._steer_deferred = False
         return events
 
     def _record_usage(self, message: dict[str, Any]) -> None:

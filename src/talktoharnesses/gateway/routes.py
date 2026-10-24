@@ -148,13 +148,33 @@ PROVIDER_ROUTES = (
         "opencode.ai",
         tuple(
             # The live models.opencode.ai catalog names the base URL; since
-            # 2026-10-12 it points free models at /inference/v1 instead of /zen/v1.
+            # 2026-10-12 it points free models at /inference/v1 instead of /zen/v1,
+            # and since 2026-10-23 at /inference/openai/v1.
             prefix + path
-            for prefix in ("/zen/v1", "/inference/v1")
+            for prefix in ("/zen/v1", "/inference/v1", "/inference/openai/v1")
             for path in ("/chat/completions", "/responses", "/messages", "/models")
         ),
     ),
     ProviderRoute("opencode", EgressRule(host="models.opencode.ai", path="/api.json")),
+    # OpenCode Go, a subscription with a key of its own, on the same host. The
+    # live catalog names one base URL per API flavour; the catalog bundled in
+    # the CLI (1.18.19), which lists the Go models, names /zen/go/v1.
+    *_routes(
+        "opencode-go",
+        "opencode.ai",
+        (
+            "/zen/go/v1/chat/completions",
+            "/zen/go/v1/responses",
+            "/zen/go/v1/messages",
+            "/zen/go/v1/models",
+            "/inference/go/openai/v1/chat/completions",
+            "/inference/go/openai/v1/responses",
+            "/inference/go/openai/v1/models",
+            "/inference/go/anthropic/v1/messages",
+            "/inference/go/anthropic/v1/models",
+            "/inference/go/google/v1beta/models",
+        ),
+    ),
     *_routes("meta", META_API_HOST, ("/v1/responses", "/v1/chat/completions", "/v1/models")),
     ProviderRoute("meta", EgressRule(host=META_API_HOST, path="/muse-code/models")),
     *_routes("meta", "api.llama.com", ("/v1/chat/completions", "/v1/models")),
@@ -166,7 +186,9 @@ KIND_PROVIDERS: dict[HarnessKind, frozenset[str]] = {
     HarnessKind.CURSOR: frozenset({"cursor"}),
     HarnessKind.GROK: frozenset({"xai"}),
     HarnessKind.MUSE: frozenset({"meta"}),
-    HarnessKind.OPENCODE: frozenset({"opencode", "openai", "anthropic", "xai", "prime", "meta"}),
+    HarnessKind.OPENCODE: frozenset(
+        {"opencode", "opencode-go", "openai", "anthropic", "xai", "prime", "meta"}
+    ),
     HarnessKind.PRIME_AGENT: frozenset({"openai", "anthropic", "xai", "prime"}),
 }
 

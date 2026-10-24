@@ -319,13 +319,28 @@ class MuseAdapter:
             return False
         if self._queued and not self._normalizer.turn_started:
             return False
-        await connection.command(
-            "turn/steer",
-            sessionId=session.native_session_id,
-            expectedTurnId=self._normalizer.native_turn_id,
-            input=[{"type": "text", "text": request.prompt}],
-        )
+        command_id = connection.mint_command_id()
+        # Before sending: the native turn can complete, holding the turn, before the reply.
+        self._normalizer.steer_sent(command_id)
+        try:
+            result = await connection.command(
+                "turn/steer",
+                commandId=command_id,
+                sessionId=session.native_session_id,
+                expectedTurnId=self._normalizer.native_turn_id,
+                input=[{"type": "text", "text": request.prompt}],
+            )
+        except BaseException:
+            await self._forget_steer(command_id)
+            raise
+        if result.get("status") != "accepted":
+            await self._forget_steer(command_id)
+            return False
         return True
+
+    async def _forget_steer(self, command_id: str) -> None:
+        for event in self._normalizer.steer_rejected(command_id):
+            await self._queue.put(event)
 
     async def interrupt(self, session: HarnessSession) -> None:
         connection = self._require(session)

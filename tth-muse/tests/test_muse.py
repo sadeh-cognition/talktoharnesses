@@ -211,6 +211,99 @@ def test_residual_native_turn_cannot_replace_or_complete_the_queued_turn() -> No
     assert [event.type for event in events] == ["turn_interrupted"]
 
 
+def _steered_turn(normalizer: MuseNormalizer) -> UUID:
+    turn_id = uuid4()
+    normalizer.session_id = "session"
+    normalizer.begin_turn(turn_id)
+    normalizer.native_turn_id = "turn-a"
+    normalizer.steer_sent("steer-1")
+    return turn_id
+
+
+def _agent_message(turn: str, text: str) -> dict[str, Any]:
+    item = {"itemId": f"msg-{turn}", "kind": "agentMessage", "turnId": turn, "text": text}
+    return {"sessionId": "session", "item": {**item, "status": "completed"}}
+
+
+def test_a_steer_muse_runs_as_its_own_native_turn_belongs_to_the_steered_turn() -> None:
+    # Muse 1.4.12 accepts a steer sent while it writes a reply without tools,
+    # completes that native turn, then runs the steer as a native turn whose
+    # turnId is the steer's command id.
+    normalizer = MuseNormalizer()
+    turn_id = _steered_turn(normalizer)
+    first = normalizer.on_notification("item/completed", _agent_message("turn-a", "1\n2"))
+    held = normalizer.on_notification(
+        "turn/completed", {"sessionId": "session", "turnId": "turn-a", "terminal": "completed"}
+    )
+    assert (
+        normalizer.on_notification(
+            "turn/started", {"sessionId": "session", "turnId": "steer-1", "commandId": "steer-1"}
+        )
+        == []
+    )
+    reply = normalizer.on_notification("item/completed", _agent_message("steer-1", "steered"))
+    terminal = normalizer.on_notification(
+        "turn/completed", {"sessionId": "session", "turnId": "steer-1", "terminal": "completed"}
+    )
+
+    assert [event.type for event in first][-1] == "assistant_message_completed"
+    assert [event.type for event in held] == []
+    assert [(event.type, getattr(event, "turn_id", None)) for event in reply] == [
+        ("assistant_message_started", turn_id),
+        ("assistant_message_completed", turn_id),
+    ]
+    assert [event.type for event in terminal] == ["turn_completed"]
+    assert normalizer.turn_id is None
+
+
+def test_a_steer_delivered_inside_the_native_turn_does_not_hold_it() -> None:
+    normalizer = MuseNormalizer()
+    _steered_turn(normalizer)
+    steered = {
+        "itemId": "user-2",
+        "kind": "userMessage",
+        "turnId": "turn-a",
+        "commandId": "steer-1",
+    }
+    normalizer.on_notification("item/completed", {"sessionId": "session", "item": steered})
+    events = normalizer.on_notification(
+        "turn/completed", {"sessionId": "session", "turnId": "turn-a", "terminal": "completed"}
+    )
+    assert [event.type for event in events] == ["turn_completed"]
+
+
+def test_a_held_turn_ends_when_muse_goes_idle_without_running_the_steer() -> None:
+    normalizer = MuseNormalizer()
+    _steered_turn(normalizer)
+    normalizer.on_notification(
+        "turn/completed", {"sessionId": "session", "turnId": "turn-a", "terminal": "completed"}
+    )
+    assert normalizer.turn_id is not None
+    events = normalizer.on_notification(
+        "session/statusChanged", {"sessionId": "session", "status": "idle"}
+    )
+    assert [event.type for event in events] == ["turn_completed"]
+    assert normalizer.turn_id is None
+
+
+def test_a_cancelled_turn_is_not_held_for_a_pending_steer() -> None:
+    normalizer = MuseNormalizer()
+    _steered_turn(normalizer)
+    events = normalizer.on_notification(
+        "turn/completed", {"sessionId": "session", "turnId": "turn-a", "terminal": "cancelled"}
+    )
+    assert [event.type for event in events] == ["turn_interrupted"]
+
+
+def test_a_refused_steer_ends_the_turn_it_held() -> None:
+    normalizer = MuseNormalizer()
+    _steered_turn(normalizer)
+    normalizer.on_notification(
+        "turn/completed", {"sessionId": "session", "turnId": "turn-a", "terminal": "completed"}
+    )
+    assert [event.type for event in normalizer.steer_rejected("steer-1")] == ["turn_completed"]
+
+
 @pytest.mark.parametrize(
     "status,outcome",
     [

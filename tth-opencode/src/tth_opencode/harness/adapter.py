@@ -112,6 +112,7 @@ class OpenCodeAdapter:
         )
         self._pending_interactions: dict[UUID, _PendingInteraction] = {}
         self._closed = False
+        self._turn_options: dict[str, Any] = {}
         self._connected_event = asyncio.Event()
         self._yolo = False
 
@@ -227,18 +228,21 @@ class OpenCodeAdapter:
             raise DomainError(ErrorCode.INVALID_STATE, "session has no native_session_id")
         message_id = f"msg_{uuid4().hex}"
         self._normalizer.begin_turn(request.turn_id, root_message_id=message_id)
+        # A steer is answered with the turn's model, agent and variant.
+        self._turn_options = {}
+        model = request.model or session.model
+        if model:
+            self._turn_options["model"] = _opencode_model_ref(model)
+        agent = opencode_agent(session.mode)
+        if agent:
+            self._turn_options["agent"] = agent
+        if session.effort:
+            self._turn_options["variant"] = session.effort
         payload: dict[str, Any] = {
             "parts": [{"type": "text", "text": request.prompt}],
             "messageID": message_id,
+            **self._turn_options,
         }
-        model = request.model or session.model
-        if model:
-            payload["model"] = _opencode_model_ref(model)
-        agent = opencode_agent(session.mode)
-        if agent:
-            payload["agent"] = agent
-        if session.effort:
-            payload["variant"] = session.effort
         response = await self._client.post(
             f"/session/{session.native_session_id}/prompt_async",
             json=payload,
@@ -246,12 +250,29 @@ class OpenCodeAdapter:
         self._raise_http(response, "POST /session/{id}/prompt_async")
 
     async def steer(self, session: HarnessSession, request: SteerRequest) -> bool:
+        """Post the steer into the busy session; OpenCode answers it within the turn."""
         self._require_session(session)
-        del request
         if self._release is None or not self._release.capabilities.supports_steer:
             return False
         enforce_published_operation(self._release, mode="steer")
-        return False
+        if self._client is None or not self._normalizer.turn_active:
+            return False
+        message_id = f"msg_{uuid4().hex}"
+        self._normalizer.steer_sent(message_id)
+        try:
+            response = await self._client.post(
+                f"/session/{session.native_session_id}/prompt_async",
+                json={
+                    "parts": [{"type": "text", "text": request.prompt}],
+                    "messageID": message_id,
+                    **self._turn_options,
+                },
+            )
+            self._raise_http(response, "POST /session/{id}/prompt_async")
+        except BaseException:
+            await self._emit_many(self._normalizer.steer_rejected(message_id))
+            raise
+        return True
 
     async def interrupt(self, session: HarnessSession) -> None:
         self._require_session(session)

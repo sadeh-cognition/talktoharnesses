@@ -61,5 +61,7 @@ async def test_live_cursor_through_tth_docker_sandbox(live_http: LiveHttp) -> No
         features=frozenset({"interrupt", "multi_interaction", "mcp", "modes"}),
         model_evidence=None,
         restricted_mode=("ask", "edit"),
+        # In ask mode the model may not try the write at all, leaving nothing to block.
+        pinned_outcomes={"restricted mode": "unverified"},
         override_model="composer-2.5[fast=true]",
     )

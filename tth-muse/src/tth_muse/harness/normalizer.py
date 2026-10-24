@@ -74,6 +74,42 @@ class MuseNormalizer:
         self._usage = TurnUsage()
         self._usage_sequence = -1
         self._has_message = False
+        # Steer command ids not yet delivered into the active native turn, and
+        # whether a completed native turn is held open for one of them.
+        self._steers: list[str] = []
+        self._held = False
+
+    def steer_sent(self, command_id: str) -> None:
+        """Hold the turn open until Muse delivers the steer ``command_id``.
+
+        A steer that arrives with no tool call left to deliver it after is
+        run by Muse as a native turn of its own, whose ``turnId`` is the
+        steer's command id, once the steered native turn completes. Its reply
+        belongs to the steered TTH turn.
+        """
+        if self.turn_id is not None:
+            self._steers.append(command_id)
+
+    def steer_rejected(self, command_id: str) -> list[ev.HarnessEvent]:
+        """Forget a steer Muse refused; end the turn if only it held the turn open."""
+        if command_id in self._steers:
+            self._steers.remove(command_id)
+        if self._held and not self._steers:
+            return self._release_held()
+        return []
+
+    def _release_held(self) -> list[ev.HarnessEvent]:
+        assert self.turn_id is not None
+        event = ev.TurnCompletedPayload(
+            turn_id=self.turn_id, has_assistant_message=self._has_message
+        )
+        self._clear_turn()
+        return [event]
+
+    def _clear_turn(self) -> None:
+        self.turn_id = None
+        self._steers.clear()
+        self._held = False
 
     def redact(self, text: str) -> str:
         for pattern in self.patterns:
@@ -96,6 +132,8 @@ class MuseNormalizer:
         self._usage.reset()
         self._usage_sequence = -1
         self._has_message = False
+        self._steers.clear()
+        self._held = False
 
     def classify(self, method: str, params: dict[str, Any]) -> str:
         """How a paged view event relates to what push delivery forwarded.
@@ -146,7 +184,7 @@ class MuseNormalizer:
         if self.turn_id is None:
             return []
         event = ev.TurnOutcomeUnknownPayload(turn_id=self.turn_id, message=message)
-        self.turn_id = None
+        self._clear_turn()
         return [event]
 
     def drop_reason(self, params: dict[str, Any]) -> str:
@@ -172,13 +210,22 @@ class MuseNormalizer:
             if key in self._seen:
                 return []
             self._seen.add(key)
+        if method == "turn/started" and self._held and params.get("turnId") in self._steers:
+            # Muse runs the held steer as its own native turn: follow it.
+            self.native_turn_id = cast(str, params["turnId"])
+            self._steers.remove(self.native_turn_id)
+            self._held = False
+            return []
+        if method == "session/statusChanged" and self._held and params.get("status") == "idle":
+            # Idle again after the steered turn completed: the steer will not run.
+            return self._release_held()
         if params.get("turnId") and self.native_turn_id and params["turnId"] != self.native_turn_id:
             return []
         if method == "turn/started":
             self.turn_started = True
         if method == "turn/unqueued":
             event = ev.TurnInterruptedPayload(turn_id=self.turn_id)
-            self.turn_id = None
+            self._clear_turn()
             return [event]
         if method == "session/tokenUsage":
             # Replayed after a push recovery, the same durable fact must not
@@ -215,6 +262,9 @@ class MuseNormalizer:
                     )
                 )
             terminal = params.get("terminal")
+            if terminal == "completed" and self._steers:
+                self._held = True
+                return result
             if terminal == "completed":
                 result.append(
                     ev.TurnCompletedPayload(
@@ -243,7 +293,7 @@ class MuseNormalizer:
                         turn_id=self.turn_id, message="Unknown Muse terminal state"
                     )
                 )
-            self.turn_id = None
+            self._clear_turn()
             return result
         if method in {"item/started", "item/updated", "item/completed"}:
             return self._item(method, _dict(params.get("item")))
@@ -290,6 +340,9 @@ class MuseNormalizer:
         if self.native_turn_id and item.get("turnId") != self.native_turn_id:
             return []
         kind = item.get("kind")
+        if kind == "userMessage" and item.get("commandId") in self._steers:
+            # Delivered inside the native turn: it no longer holds the turn open.
+            self._steers.remove(cast(str, item["commandId"]))
         item_id = item.get("itemId")
         if kind not in {"agentMessage", "reasoning", "toolCall"} or not isinstance(item_id, str):
             return []

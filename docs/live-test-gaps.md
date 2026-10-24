@@ -35,6 +35,15 @@ usage is held until the end (`MissingUsage`).
 
 ## 2. Steps that pass without proving what they claim
 
+**Status (2026-10-23): steer and pinning fixed; effort, per-turn model and MCP
+open.** The steer step now requires the steer's token in the steered turn's
+reply, a `turn_steering` event, and no fallback queued turn, and steers only
+once the provider streams output. Every step must reach its pinned outcome
+(`pinned_outcomes`, `verified` by default), so a drop to skipped or
+unverified fails the gate. Step reports still only print to the terminal.
+The first runs exposed Prime Agent and Muse adapters that ended the turn
+before a queued steer ran; both are fixed and pass steer live.
+
 - **Steer** (`exercise_steer` in `tests/live/gate.py`): the step only checks that the turn
   completed. The test turn (a 30 s sleep, or counting to 800) finishes on its
   own, so a steer the model ignored still passes. It should check the reply
@@ -138,7 +147,8 @@ usage is held until the end (`MissingUsage`).
 
 ## Suggested first steps
 
-1. Require evidence for steer and pin each gate's expected steps (section 2).
+1. ~~Require evidence for steer and pin each gate's expected steps (section 2).~~
+   Done 2026-10-23.
 2. Add a live command-policy step and a gateway-denial check (section 3).
 
 These are the cheapest changes that find the most.

@@ -657,3 +657,82 @@ def test_export_import_seen() -> None:
     other.set_session("sess-1")
     other.begin_turn(uuid4())
     assert other.on_server_event(_delta(delta="a")) == []
+
+
+def _assistant(message_id: str, parent_id: str) -> dict[str, object]:
+    info = {"id": message_id, "role": "assistant", "sessionID": "sess-1", "parentID": parent_id}
+    return {"type": "message.updated", "properties": {"info": info}}
+
+
+def test_a_steer_answered_in_the_busy_period_ends_with_it() -> None:
+    # OpenCode 1.18.19 answers a message posted while it is busy with an
+    # assistant message whose parent is the steer, before the session idles.
+    n = OpenCodeNormalizer()
+    n.set_session("sess-1")
+    turn = uuid4()
+    n.begin_turn(turn, root_message_id="msg-root")
+    n.on_server_event(_delta(message_id="a1", delta="1\n2\n"))
+    n.steer_sent("msg-steer")
+    n.on_server_event(_assistant("a2", "msg-steer"))
+    reply = n.on_server_event(_delta(message_id="a2", part_id="p2", delta="steered"))
+    terminal = n.on_server_event(_status(status="idle"))
+    assert [getattr(event, "turn_id", None) for event in reply] == [turn]
+    assert isinstance(terminal[-1], TurnCompletedPayload)
+
+
+def test_a_steer_posted_as_the_session_idles_runs_in_the_turn() -> None:
+    n = OpenCodeNormalizer()
+    n.set_session("sess-1")
+    turn = uuid4()
+    n.begin_turn(turn, root_message_id="msg-root")
+    n.steer_sent("msg-steer")
+    # Idle before any answer: the steer starts another busy period.
+    assert n.on_server_event(_status(status="idle")) == []
+    assert n.turn_active
+    n.on_server_event(_assistant("a2", "msg-steer"))
+    reply = n.on_server_event(_delta(message_id="a2", delta="steered"))
+    assert [getattr(event, "turn_id", None) for event in reply] == [turn, turn]
+    terminal = n.on_server_event(_status(status="idle"))
+    assert isinstance(terminal[-1], TurnCompletedPayload)
+    assert not n.turn_active
+
+
+def test_a_held_turn_ends_at_the_next_idle_even_unanswered() -> None:
+    n = OpenCodeNormalizer()
+    n.set_session("sess-1")
+    n.begin_turn(uuid4())
+    n.steer_sent("msg-steer")
+    assert n.on_server_event(_status(status="idle")) == []
+    assert isinstance(n.on_server_event(_status(status="idle"))[-1], TurnCompletedPayload)
+
+
+def test_a_refused_steer_ends_the_turn_it_held() -> None:
+    n = OpenCodeNormalizer()
+    n.set_session("sess-1")
+    n.begin_turn(uuid4())
+    n.steer_sent("msg-steer")
+    assert n.on_server_event(_status(status="idle")) == []
+    assert isinstance(n.steer_rejected("msg-steer")[-1], TurnCompletedPayload)
+
+
+def test_a_retrying_request_is_a_warning_and_the_turn_goes_on() -> None:
+    # OpenCode 1.18.19 reports its own backoff as a session status, with no
+    # other event, while it retries a failed model request.
+    n = OpenCodeNormalizer()
+    n.set_redaction_patterns(("SECRET",))
+    n.set_session("sess-1")
+    n.begin_turn(uuid4())
+    n.on_server_event(_delta(delta="partial"))
+    retry = {"type": "retry", "attempt": 2, "message": "Rate limited SECRET", "next": 1}
+    events = n.on_server_event(
+        {"type": "session.status", "properties": {"sessionID": "sess-1", "status": retry}}
+    )
+    assert [(type(e).__name__, getattr(e, "code", None)) for e in events] == [
+        ("ProviderWarningPayload", "provider_retry")
+    ]
+    assert getattr(events[0], "message", None) == "OpenCode retry 2: Rate limited ***"
+    assert n.turn_active
+    # The open message is not closed by the retry: the reply goes on in it.
+    more = n.on_server_event(_delta(delta=" reply"))
+    assert [type(e).__name__ for e in more] == ["AssistantMessageDeltaPayload"]
+    assert isinstance(n.on_server_event(_status(status="idle"))[-1], TurnCompletedPayload)

@@ -37,7 +37,7 @@ from tth_claude.harness.compatibility import (
 from tth_claude.harness.normalizer import ClaudeNormalizer
 from tth_claude.harness.probe import CLAUDE_MODES, probe_claude
 from tth_claude.harness.rtk_hook import build_pre_tool_use_hook
-from tth_claude.harness.schemas import parse_claude_message
+from tth_claude.harness.schemas import ClaudeResultMessage, parse_claude_message
 from tth_claude.shared.questions import canonical_answer_values, canonical_questions
 
 if TYPE_CHECKING:
@@ -160,6 +160,8 @@ class ClaudeAdapter:
         # The model the SDK client is currently set to; a per-turn override
         # switches it and the next turn without one switches back.
         self._active_model: str | None = None
+        # Steers for the running turn the model has not been given yet.
+        self._steers: list[str] = []
 
     def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None:
         self._normalizer.set_redaction_patterns(patterns)
@@ -249,6 +251,7 @@ class ClaudeAdapter:
             await self._client.set_model(target_model)
             self._active_model = target_model
         self._normalizer.begin_turn(request.turn_id)
+        self._steers.clear()
         await self._client.query(request.prompt)
         self._response_task = asyncio.create_task(
             self._consume_response(),
@@ -256,18 +259,48 @@ class ClaudeAdapter:
         )
 
     async def steer(self, session: HarnessSession, request: SteerRequest) -> bool:
+        """Hold the steer for the running turn's next tool result, or its end.
+
+        Claude Code queues a message sent mid-turn and hands it to the model
+        after the next tool result in a form the model ignores, so the steer
+        goes in through the PostToolUse hook instead. A turn that ends first
+        runs the steer as its next query (``_consume_response``).
+        """
         self._require_session(session)
-        del request
         if self._release is None or not self._release.capabilities.supports_steer:
             return False
         enforce_published_operation(self._release, mode="steer")
-        return False
+        if (
+            self._response_task is None
+            or self._response_task.done()
+            or not self._normalizer.turn_active
+        ):
+            return False
+        self._steers.append(request.prompt)
+        return True
+
+    async def _post_tool_use(
+        self, input_data: dict[str, Any], tool_use_id: str | None, context: Any
+    ) -> dict[str, Any]:
+        """Give the model the steers sent while the tool ran."""
+        del input_data, tool_use_id, context
+        if not self._steers:
+            return {}
+        text = "\n\n".join(self._steers)
+        self._steers.clear()
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": f"The user sent this message while you were working: {text}",
+            }
+        }
 
     async def interrupt(self, session: HarnessSession) -> None:
         self._require_session(session)
         if self._release is not None and self._release.capabilities.supports_interrupt:
             enforce_published_operation(self._release, mode="interrupt")
         self._normalizer.request_interrupt()
+        self._steers.clear()
         for interaction_id, future in list(self._pending_interactions.items()):
             if not future.done():
                 future.set_result(
@@ -443,34 +476,54 @@ class ClaudeAdapter:
             hooks={
                 "PreToolUse": [
                     HookMatcher(matcher="Bash" if config.yolo else None, hooks=[cast(Any, hook)]),
-                ]
+                ],
+                "PostToolUse": [
+                    HookMatcher(matcher=None, hooks=[cast(Any, self._post_tool_use)]),
+                ],
             },
         )
 
     async def _consume_response(self) -> None:
         assert self._client is not None
-        saw_result = False
         try:
-            async for message in self._client.receive_response():
-                raw = self._coerce_message(message)
-                if raw is None:
-                    continue
-                try:
-                    parsed = parse_claude_message(raw)
-                except Exception as exc:
+            while True:
+                saw_result = False
+                steered = False
+                async for message in self._client.receive_response():
+                    raw = self._coerce_message(message)
+                    if raw is None:
+                        continue
+                    try:
+                        parsed = parse_claude_message(raw)
+                    except Exception as exc:
+                        raise DomainError(
+                            ErrorCode.UNSUPPORTED_NATIVE_EVENT,
+                            f"unsupported claude message: {exc}",
+                        ) from exc
+                    if raw.get("type") == "result":
+                        saw_result = True
+                        if (
+                            self._steers
+                            and isinstance(parsed, ClaudeResultMessage)
+                            and self._normalizer.can_continue(parsed)
+                        ):
+                            # No tool result came to carry the steer: run it as
+                            # the turn's next query.
+                            await self._emit_many(self._normalizer.continue_after(parsed))
+                            steered = True
+                            continue
+                    events = self._normalizer.on_message(parsed)
+                    await self._emit_many(events)
+                if not saw_result:
                     raise DomainError(
-                        ErrorCode.UNSUPPORTED_NATIVE_EVENT,
-                        f"unsupported claude message: {exc}",
-                    ) from exc
-                if raw.get("type") == "result":
-                    saw_result = True
-                events = self._normalizer.on_message(parsed)
-                await self._emit_many(events)
-            if not saw_result:
-                raise DomainError(
-                    ErrorCode.PROTOCOL_ERROR,
-                    "claude response ended without ResultMessage",
-                )
+                        ErrorCode.PROTOCOL_ERROR,
+                        "claude response ended without ResultMessage",
+                    )
+                if not steered:
+                    return
+                prompt = "\n\n".join(self._steers)
+                self._steers.clear()
+                await self._client.query(prompt)
         except asyncio.CancelledError:
             return
         except DomainError as exc:

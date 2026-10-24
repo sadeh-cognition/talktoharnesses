@@ -22,7 +22,7 @@ def test_load_and_match_release() -> None:
         platform="linux",
     )
     assert release.id == "claude-agent-sdk-0.1.53-bundled-2.1.88"
-    assert release.capabilities.supports_steer is False
+    assert release.capabilities.supports_steer is True
 
 
 def test_newer_cli_above_floor_is_accepted() -> None:

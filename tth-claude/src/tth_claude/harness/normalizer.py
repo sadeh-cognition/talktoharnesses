@@ -92,6 +92,8 @@ class ClaudeNormalizer:
         self._seen_offsets: set[str] = set()
         self._redaction_patterns: tuple[str, ...] = ()
         self._usage = TurnUsage()
+        # Usage of the turn's earlier queries, when a steer continued the turn.
+        self._carried: UsageFields | None = None
 
     def set_redaction_patterns(self, patterns: Sequence[str]) -> None:
         self._redaction_patterns = tuple(sorted((p for p in patterns if p), key=len, reverse=True))
@@ -111,6 +113,32 @@ class ClaudeNormalizer:
         self._reasoning_text = ""
         self._interrupt_requested = False
         self._usage.reset()
+        self._carried = None
+
+    @property
+    def turn_active(self) -> bool:
+        return self._active_turn_id is not None
+
+    def can_continue(self, msg: ClaudeResultMessage) -> bool:
+        """Whether a steer may continue the turn after this result instead of ending it."""
+        return (
+            self._active_turn_id is not None and not self._interrupt_requested and not msg.is_error
+        )
+
+    def continue_after(self, msg: ClaudeResultMessage) -> list[HarnessEvent]:
+        """Close a query's result without ending the turn: a steer runs as the next query.
+
+        Each result reports its own query's usage, so the turn's usage is the
+        sum of its queries'. The cost is the session's running total, so only
+        the last result's is reported.
+        """
+        assert self._active_turn_id is not None
+        self._check_session(msg)
+        events = self._close_open_streams()
+        self._carried = _summed(self._carried, _normalized_usage(msg))
+        if self._carried is not None:
+            events.extend(self._usage.replace(self._active_turn_id, final=False, **self._carried))
+        return events
 
     def request_interrupt(self) -> None:
         if self._active_turn_id is not None:
@@ -378,14 +406,12 @@ class ClaudeNormalizer:
     def _result(self, msg: ClaudeResultMessage) -> list[HarnessEvent]:
         if self._active_turn_id is None:
             raise DomainError(ErrorCode.INVALID_STATE, "result without active turn")
-        if self._native_session_id and msg.session_id != self._native_session_id:
-            raise DomainError(
-                ErrorCode.PROTOCOL_ERROR,
-                "claude result session_id mismatch",
-                details={"expected": self._native_session_id, "got": msg.session_id},
-            )
+        self._check_session(msg)
         events = self._close_open_streams()
         usage = _normalized_usage(msg)
+        if self._carried is not None:
+            usage = _summed(self._carried, usage)
+            self._carried = None
         if usage is not None:
             # The result reports the turn's own figures; they supersede what
             # the assistant messages added up to rather than adding to it.
@@ -426,6 +452,14 @@ class ClaudeNormalizer:
         self._active_turn_id = None
         self._interrupt_requested = False
         return events
+
+    def _check_session(self, msg: ClaudeResultMessage) -> None:
+        if self._native_session_id and msg.session_id != self._native_session_id:
+            raise DomainError(
+                ErrorCode.PROTOCOL_ERROR,
+                "claude result session_id mismatch",
+                details={"expected": self._native_session_id, "got": msg.session_id},
+            )
 
     def _close_open_streams(self) -> list[HarnessEvent]:
         assert self._active_turn_id is not None
@@ -545,6 +579,26 @@ def _normalized_usage(msg: ClaudeResultMessage) -> UsageFields | None:
     if not msg.usage:
         return None
     return _reported_usage(_message_usage(msg.usage))
+
+
+def _summed(left: UsageFields | None, right: UsageFields | None) -> UsageFields | None:
+    """Two queries' usage added up; a field one of them lacks stays absent."""
+    if left is None or right is None:
+        return left if right is None else right
+    return _reported_usage(
+        {
+            "input_tokens": _added(left.get("input_tokens"), right.get("input_tokens")),
+            "output_tokens": _added(left.get("output_tokens"), right.get("output_tokens")),
+            "total_tokens": _added(left.get("total_tokens"), right.get("total_tokens")),
+            "cached_input_tokens": _added(
+                left.get("cached_input_tokens"), right.get("cached_input_tokens")
+            ),
+        }
+    )
+
+
+def _added(first: int | None, second: int | None) -> int | None:
+    return None if first is None or second is None else first + second
 
 
 def _reported_usage(usage: UsageFields) -> UsageFields | None:

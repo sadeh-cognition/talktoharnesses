@@ -53,6 +53,13 @@ image, and the proxy, its sandboxes and their volumes are removed afterward. A m
 [`deploy/README.md`](../deploy/README.md) for the per-kind credential file
 table.
 
+The OpenCode gate runs `TALKTOHARNESSES_OPENCODE_MODEL` (default
+`opencode/big-pickle`, free). Free models are rate-limited per key, and a 429
+mid-run stalls the gate's turns (each retry shows as a `provider_retry`
+warning). With an OpenCode Console balance, `opencode/deepseek-v4.1-flash` or
+`opencode/glm-5.3-flash` avoids that (about $0.15 a run); each is the other's
+per-turn model override and both advertise effort.
+
 ### Infrastructure gates
 
 These gates need Docker but no provider login. The split ones boot a kind's
@@ -108,6 +115,7 @@ kind supports:
 | `model_evidence` | `"message"` where the provider reports the model per message (Claude Code, OpenCode), else None |
 | `approvals`, `rules` | whether the kind raises approvals, and whether they carry a normalized action rules can match |
 | `restricted_mode` | for kinds that advertise modes: a restrictive mode and the tool (`"shell"` or `"edit"`) it must block |
+| `pinned_outcomes` | steps that cannot verify on the kind, pinned at the outcome they reach (`"unverified"` or `"skipped"`), with the reason in a comment |
 | `override_model` | the per-turn model to switch to; by default one the probe advertises |
 
 Every step is recorded in a step report as `verified`, `unverified` (it ran
@@ -115,6 +123,14 @@ but the provider gives no evidence), `skipped` with the reason, or `failed`
 with the error and the live-test line that raised it. The live conftest prints
 every gate's report at the end of the run, `-q` included, so a passing run says
 what it proved and a failing one names every failed step.
+
+Each step must reach at least its pinned outcome, the way `features` pins the
+capabilities: `verified` unless the gate pins it lower in `pinned_outcomes`
+(the per-turn model is pinned at `unverified` where `model_evidence` is None).
+A step that falls below its pin fails, so a step that stops proving what it
+did (an approval that no longer offers `cancel`, say) cannot leave the gate
+green as skipped. A pin is a floor: a step that does better still passes. A
+pin naming a step the gate never ran fails too.
 
 Only a failure while creating and probing the harness stops the gate. After a
 failed step the gate settles its conversation (cancels queued prompts,
@@ -183,8 +199,14 @@ the steps after it. At the end the gate raises
    - **Per-turn model** — a baseline turn, a turn with `override_model`, and a
      turn without one. With `model_evidence="message"` the reported model must
      change and be restored; otherwise the step is `unverified`.
-   - **multi-interaction**, **nested activity**, **steer**, **interrupt** —
-     where advertised.
+   - **multi-interaction**, **nested activity**, **interrupt** — where
+     advertised.
+   - **Steer** (where advertised) — once the provider streams output for a
+     busy turn (reasoning, text, or a started tool), the gate steers it with
+     a prompt asking for a fresh token. The busy turn ends on its own, so the
+     turn completing proves nothing: the turn must record `turn_steering`, no
+     new turn may be queued (a steer the adapter refuses is queued instead),
+     and the turn's reply must carry the token.
    - **Queue** (kinds without steer, where a prompt sent mid-turn queues) — a
      prompt queued behind a running turn is cancelled, another is queued and
      edited; it must start only after the running turn ends, with the edited

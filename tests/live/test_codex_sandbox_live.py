@@ -42,4 +42,6 @@ async def test_live_codex_through_tth_docker_sandbox(live_http: LiveHttp) -> Non
         features=frozenset({"steer", "interrupt", "mcp", "effort", "modes"}),
         model_evidence=None,
         restricted_mode=("read_only", "shell"),
+        # In read_only mode the model may not try the write at all, leaving nothing to block.
+        pinned_outcomes={"restricted mode": "unverified"},
     )

@@ -190,7 +190,14 @@ class PrimeAgentAdapter:
         enforce_published_operation(self._release, mode="steer")
         if not self._normalizer.turn_active:
             return False
-        await self._request("steer", message=request.prompt)
+        # Before sending: the run can end, holding the turn, before the reply.
+        self._normalizer.steer_sent(request.prompt)
+        try:
+            await self._request("steer", message=request.prompt)
+        except BaseException:
+            for event in self._normalizer.steer_rejected(request.prompt):
+                await self._event_q.put(event)
+            raise
         return True
 
     async def interrupt(self, session: HarnessSession) -> None:
