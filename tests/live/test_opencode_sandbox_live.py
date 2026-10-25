@@ -70,6 +70,8 @@ async def test_live_opencode_through_tth_docker_sandbox(live_http: LiveHttp) -> 
         model_evidence="message",
         override_model=_OVERRIDE_MODELS.get(_MODEL),
         restricted_mode=("plan", "edit"),
+        # The provider of every model the gate runs, named from the refreshed catalog.
+        named_providers={"opencode": "OpenCode"},
         # OpenCode's permission requests offer once, reject and cancel. Its plan
         # agent tells the model it is read-only, so a model that obeys (deepseek-
         # v4.1-flash) declines the write rather than attempting it.

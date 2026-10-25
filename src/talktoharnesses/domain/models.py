@@ -24,6 +24,7 @@ from tth_types.harness import HarnessMcpHeader as HarnessMcpHeader
 from tth_types.harness import HarnessMcpServer as HarnessMcpServer
 from tth_types.harness import HarnessModeInfo as HarnessModeInfo
 from tth_types.harness import HarnessModelInfo as HarnessModelInfo
+from tth_types.harness import HarnessProviderInfo as HarnessProviderInfo
 from tth_types.harness import InteractionAnswer as InteractionAnswer
 from tth_types.harness import InteractionRequestPayload as InteractionRequestPayload
 from tth_types.harness import LaunchSnapshot as LaunchSnapshot

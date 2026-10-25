@@ -1092,3 +1092,19 @@ Against baseline `bc3e7f5` plus this working tree:
   unverified: the plan agent tells the model it is read-only, so the model
   declines the write.
 - Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).
+
+## [2026-10-25] implement | Harness capabilities name their providers
+
+- `HarnessCapabilities.providers` lists the providers a harness routes its
+  models to, with a label, and `HarnessModelInfo.provider` names a model's
+  provider. The OpenCode probe fills both from its model list, its resolved
+  config (`opencode debug config`) and its model catalog, so a client can
+  tell OpenCode's GLM-5.3 from OpenCode Go's. The catalog is resolved as
+  OpenCode resolves it, parsed off the event loop only when it changes, and a
+  partial read keeps the last names; labels never fail a probe.
+- `HarnessCapabilities.model_copy` checks the providers too, and
+  `HarnessProviderInfo` is exported from `talktoharnesses.domain`.
+- The wire models forbid unknown fields, so readers built against an earlier
+  `tth-types` (proxy, split and agentbahn images) reject the new fields:
+  rebuild them together.
+- Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).

@@ -107,6 +107,7 @@ APPROVED: dict[str, frozenset[str]] = {
             "HarnessModelInfo",
             "HarnessProbeProjection",
             "HarnessProjection",
+            "HarnessProviderInfo",
             "InteractionAnswer",
             "InteractionAuditProjection",
             "InteractionKind",

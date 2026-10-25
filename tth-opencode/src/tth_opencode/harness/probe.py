@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
 
@@ -19,6 +21,7 @@ from tth_types.harness import (
     HarnessEffortInfo,
     HarnessModeInfo,
     HarnessModelInfo,
+    HarnessProviderInfo,
 )
 
 from tth_opencode.harness.compatibility import (
@@ -27,26 +30,38 @@ from tth_opencode.harness.compatibility import (
 )
 from tth_opencode.shared.effort import validate_effort
 from tth_opencode.shared.model_discovery import run_model_command
-from tth_opencode.shared.paths import resolve_kind_executable
+from tth_opencode.shared.paths import resolve_directory, resolve_kind_executable
+
+logger = logging.getLogger(__name__)
 
 # ``opencode agent list`` prints ``name (mode)`` at column 0, then that agent's
 # permission ruleset as indented JSON.
 _AGENT_HEADER = re.compile(r"(?P<name>\S+) \((?P<mode>primary|subagent|all)\)")
 
 
-# A session start probes twice, and ``opencode agent list`` is a whole CLI
-# process (~1-2s). Remember the agents briefly per executable build and working
-# directory (project config can add agents); the TTL bounds how long an edited
-# agent config goes unseen.
-_AGENT_CACHE_TTL_SECONDS = 60.0
-_agent_cache: dict[tuple[str, int, int, str], tuple[float, tuple[HarnessModeInfo, ...]]] = {}
+# A session start probes twice, and ``opencode agent list`` and ``opencode
+# debug config`` are whole CLI processes (~1s, run together). Remember the
+# agents and configured provider names briefly per executable build and working
+# directory (project config can add both); the TTL bounds how long an edited
+# config goes unseen.
+_PROJECT_CACHE_TTL_SECONDS = 60.0
+_ProjectMetadata = tuple[tuple[HarnessModeInfo, ...], Mapping[str, str]]
+_project_cache: dict[tuple[str, int, int, str], tuple[float, _ProjectMetadata]] = {}
+
+# Provider names parsed from OpenCode's model catalog (~6 MB of JSON), per path
+# with the (mtime_ns, size) they were parsed at, so it is parsed only when it changes.
+_catalog_cache: dict[Path, tuple[tuple[int, int], Mapping[str, str]]] = {}
+# A running ``opencode serve`` rewrites the catalog in place; a read that sees
+# a partial file waits this long and reads once more.
+_CATALOG_RETRY_SECONDS = 0.1
 
 # Modes that select OpenCode's own default primary agent: send no ``agent``.
 _DEFAULT_MODES = frozenset({"", "default"})
 
 
 def reset_probe_cache_for_tests() -> None:
-    _agent_cache.clear()
+    _project_cache.clear()
+    _catalog_cache.clear()
 
 
 def _cache_key(executable: Path, working_directory: str) -> tuple[str, int, int, str] | None:
@@ -119,31 +134,68 @@ async def probe_opencode(
         working_directory=config.working_directory,
     )
     models = _parse_models(output)
-    modes = await _agent_modes(executable, working_directory=config.working_directory)
+    modes, configured_names = await _project_metadata(
+        executable, working_directory=config.working_directory
+    )
     require_advertised_mode(config.mode, modes)
-    capabilities = release.to_harness_capabilities().model_copy(
-        update={"models": models, "modes": modes}
+    # OpenCode names a provider from its config, else from the catalog.
+    names = {**await _catalog_provider_names(config.working_directory), **configured_names}
+    capabilities = release.to_harness_capabilities(
+        models=models, modes=modes, providers=_model_providers(models, names)
     )
     validate_effort(config, capabilities)
     return capabilities, release
 
 
-async def _agent_modes(executable: Path, *, working_directory: str) -> tuple[HarnessModeInfo, ...]:
+async def _project_metadata(executable: Path, *, working_directory: str) -> _ProjectMetadata:
+    """The selectable agents and the provider names the project's config sets."""
     key = _cache_key(executable, working_directory)
-    cached = _agent_cache.get(key) if key is not None else None
-    if cached is not None and time.monotonic() - cached[0] < _AGENT_CACHE_TTL_SECONDS:
+    cached = _project_cache.get(key) if key is not None else None
+    if cached is not None and time.monotonic() - cached[0] < _PROJECT_CACHE_TTL_SECONDS:
         return cached[1]
-    output = await run_model_command(
-        executable,
-        "agent",
-        "list",
-        provider="OpenCode",
-        working_directory=working_directory,
+    # The model list has created OpenCode's database, so these two can run together.
+    agents, configured_names = await asyncio.gather(
+        run_model_command(
+            executable,
+            "agent",
+            "list",
+            provider="OpenCode",
+            working_directory=working_directory,
+        ),
+        _configured_provider_names(executable, working_directory=working_directory),
     )
-    modes = _parse_agent_modes(output)
+    metadata = (_parse_agent_modes(agents), configured_names)
     if key is not None:
-        _agent_cache[key] = (time.monotonic(), modes)
-    return modes
+        _project_cache[key] = (time.monotonic(), metadata)
+    return metadata
+
+
+async def _configured_provider_names(executable: Path, *, working_directory: str) -> dict[str, str]:
+    """Provider names from the config OpenCode resolves for the project.
+
+    ``opencode debug config`` prints the config merged from every source,
+    including ``provider.<id>.name`` for a provider only config defines or
+    one it renames. Names are only labels, so a config it cannot print
+    leaves them to the catalog.
+    """
+    try:
+        output = await run_model_command(
+            executable,
+            "debug",
+            "config",
+            provider="OpenCode",
+            working_directory=working_directory,
+        )
+        config: object = json.loads(output)
+    except (DomainError, ValueError) as exc:
+        logger.warning(
+            "opencode debug config unreadable; naming providers from the catalog: %s", exc
+        )
+        return {}
+    section = (
+        cast(dict[object, object], config).get("provider") if isinstance(config, dict) else None
+    )
+    return _provider_names(section)
 
 
 # OpenCode's own hidden primary agents (1.18.30): it runs them itself for
@@ -185,7 +237,8 @@ def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:
                 "malformed OpenCode verbose model list",
             )
         model_id = output[index:line_end].strip()
-        if any(char.isspace() for char in model_id) or "/" not in model_id:
+        model_provider, _, model_name = model_id.partition("/")
+        if any(char.isspace() for char in model_id) or not model_provider or not model_name:
             raise DomainError(
                 ErrorCode.PROVIDER_INCOMPATIBLE,
                 "malformed OpenCode verbose model list",
@@ -223,11 +276,13 @@ def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:
                 )
             efforts.append(HarnessEffortInfo(id=value, label=value.title()))
         label = values.get("name")
+        provider = values.get("providerID")
         models.append(
             HarnessModelInfo(
                 id=model_id,
                 label=label if isinstance(label, str) and label else None,
                 efforts=tuple(efforts),
+                provider=provider if isinstance(provider, str) and provider else model_provider,
             )
         )
     if not models:
@@ -236,3 +291,87 @@ def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:
             "OpenCode advertised no models",
         )
     return tuple(models)
+
+
+async def _catalog_provider_names(working_directory: str) -> Mapping[str, str]:
+    """Provider display names from the catalog OpenCode lists its models from.
+
+    Without a readable catalog file, as when OpenCode lists the catalog
+    bundled in the CLI, the providers config does not name go unnamed.
+    """
+    path = _catalog_path(working_directory)
+    if path is None:
+        return {}
+    return await asyncio.to_thread(_read_catalog_names, path)
+
+
+def _catalog_path(working_directory: str) -> Path | None:
+    """The catalog file, resolved the way OpenCode 1.18.19 resolves it.
+
+    OpenCode reads ``OPENCODE_MODELS_PATH`` whenever it is set (an empty one
+    reads nothing, so the bundled catalog is listed), else ``models.json`` in
+    its cache directory, which the probe's ``--refresh`` has just written. It
+    runs in the working directory, so a relative path resolves there.
+    """
+    cwd = resolve_directory(working_directory, error_code=ErrorCode.WORKING_DIRECTORY_NOT_FOUND)
+    pinned = os.environ.get("OPENCODE_MODELS_PATH")
+    if pinned is not None:
+        return cwd / pinned if pinned else None
+    cache = os.environ.get("XDG_CACHE_HOME")
+    if not cache:
+        # ``expanduser`` returns ``~`` unchanged, never raises, without a home.
+        home = os.path.expanduser("~")
+        if home == "~":
+            return None
+        cache = os.path.join(home, ".cache")
+    return cwd / cache / "opencode" / "models.json"
+
+
+def _read_catalog_names(path: Path) -> Mapping[str, str]:
+    """Parse the catalog's provider names unless the file is unchanged since the last parse.
+
+    A read that fails twice keeps the names last parsed from the path.
+    """
+    cached = _catalog_cache.get(path)
+    for attempt in range(2):
+        try:
+            stat = path.stat()
+            if cached is not None and cached[0] == (stat.st_mtime_ns, stat.st_size):
+                return cached[1]
+            catalog: object = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            logger.info("no OpenCode model catalog at %s; providers go unnamed", path)
+            return {}
+        except (OSError, ValueError) as exc:
+            if attempt == 0:
+                time.sleep(_CATALOG_RETRY_SECONDS)
+                continue
+            logger.warning("OpenCode model catalog %s unreadable: %s", path, exc)
+            return cached[1] if cached is not None else {}
+        names = _provider_names(catalog)
+        _catalog_cache[path] = ((stat.st_mtime_ns, stat.st_size), names)
+        return names
+    return {}
+
+
+def _provider_names(providers: object) -> dict[str, str]:
+    """The ``name`` of each entry of a provider id -> provider object mapping."""
+    if not isinstance(providers, dict):
+        return {}
+    names: dict[str, str] = {}
+    for provider_id, entry in cast(dict[object, object], providers).items():
+        name = cast(dict[object, object], entry).get("name") if isinstance(entry, dict) else None
+        if isinstance(provider_id, str) and provider_id and isinstance(name, str) and name:
+            names[provider_id] = name
+    return names
+
+
+def _model_providers(
+    models: tuple[HarnessModelInfo, ...], names: Mapping[str, str]
+) -> tuple[HarnessProviderInfo, ...]:
+    """The providers the models name, in the order the model list first names them.
+
+    A provider neither config nor the catalog names keeps its id without a label.
+    """
+    ids = dict.fromkeys(model.provider for model in models if model.provider is not None)
+    return tuple(HarnessProviderInfo(id=item, label=names.get(item)) for item in ids)

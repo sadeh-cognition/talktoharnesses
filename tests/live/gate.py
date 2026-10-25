@@ -1344,6 +1344,7 @@ async def run_live_gate(
     approvals: bool = True,
     rules: bool = True,
     restricted_mode: tuple[str, Literal["shell", "edit"]] | None = None,
+    named_providers: Mapping[str, str] | None = None,
     pinned_outcomes: Mapping[str, OutcomeStatus] | None = None,
     override_model: str | None = None,
     min_create_interactions: int = 1,
@@ -1358,7 +1359,9 @@ async def run_live_gate(
     capabilities the probe must advertise (``features``), whether the provider
     reports the model per message, whether it raises approvals and normalizes
     them for rules, and the restrictive mode (with the tool it blocks) when
-    the kind advertises modes. ``None`` only where the kind has no such thing.
+    the kind advertises modes, and the label the probe must give each
+    provider it names (``named_providers``) where the kind lists providers.
+    ``None`` only where the kind has no such thing.
 
     Every step a gate runs must verify unless ``pinned_outcomes`` pins it
     lower (``unverified`` or ``skipped``), the way ``features`` pins the
@@ -1399,8 +1402,18 @@ async def run_live_gate(
     if restricted_mode is not None:
         modes = [mode.id for mode in caps.modes]
         assert restricted_mode[0] in modes, f"{restricted_mode[0]} is not advertised: {modes}"
+    if named_providers is not None:
+        labels = {item.id: item.label for item in caps.providers}
+        assert {item: labels.get(item) for item in named_providers} == named_providers, (
+            f"providers are labelled {labels}, not {dict(named_providers)}"
+        )
     advisory = probe.version_advisory.status if probe.version_advisory else "none"
-    report.verified("probe", f"version {caps.version}; advisory {advisory}")
+    providers = ", ".join(f"{item.id} ({item.label or 'unnamed'})" for item in caps.providers)
+    report.verified(
+        "probe",
+        f"version {caps.version}; advisory {advisory}"
+        + (f"; providers {providers}" if providers else ""),
+    )
 
     snapshot = await client.create_conversation(harness.id, title="live-gate")
     conversation_id = snapshot.detail.conversation.id

@@ -10,7 +10,12 @@ from importlib import resources
 from pydantic import BaseModel, ConfigDict, Field
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
-from tth_types.harness import HarnessCapabilities
+from tth_types.harness import (
+    HarnessCapabilities,
+    HarnessModeInfo,
+    HarnessModelInfo,
+    HarnessProviderInfo,
+)
 
 from tth_opencode.shared.compatibility import (
     CompatibilityFloor,
@@ -41,10 +46,19 @@ class OpenCodeReleaseRecord(BaseModel):
     capabilities: ReleaseCapabilities = Field(default_factory=ReleaseCapabilities)
     notes: str | None = None
 
-    def to_harness_capabilities(self) -> HarnessCapabilities:
+    def to_harness_capabilities(
+        self,
+        *,
+        models: tuple[HarnessModelInfo, ...] = (),
+        modes: tuple[HarnessModeInfo, ...] = (),
+        providers: tuple[HarnessProviderInfo, ...] = (),
+    ) -> HarnessCapabilities:
         return HarnessCapabilities(
             kind=HarnessKind.OPENCODE,
             version=self.cli_version,
+            models=models,
+            modes=modes,
+            providers=providers,
             **self.capabilities.model_dump(),
         )
 

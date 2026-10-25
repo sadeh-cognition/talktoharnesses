@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from collections.abc import Mapping
+from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from tth_types.base import FROZEN, UtcDateTime
 from tth_types.enums import ApprovalDecision, FileOperation, HarnessKind, ToolOutcome
@@ -24,6 +25,15 @@ class HarnessEffortInfo(BaseModel):
     label: str | None = None
 
 
+class HarnessProviderInfo(BaseModel):
+    """A provider a harness routes its models to, such as OpenCode's ``opencode-go``."""
+
+    model_config = FROZEN
+
+    id: str = Field(min_length=1)
+    label: str | None = None
+
+
 class HarnessModelInfo(BaseModel):
     model_config = FROZEN
 
@@ -31,6 +41,9 @@ class HarnessModelInfo(BaseModel):
     label: str | None = None
     # None inherits provider-wide efforts; an empty tuple means unsupported.
     efforts: tuple[HarnessEffortInfo, ...] | None = None
+    # The id of the provider in ``HarnessCapabilities.providers`` serving the
+    # model; None where the harness offers no choice of provider.
+    provider: str | None = Field(default=None, min_length=1)
 
 
 class HarnessModeInfo(BaseModel):
@@ -112,6 +125,30 @@ class HarnessCapabilities(BaseModel):
     models: tuple[HarnessModelInfo, ...] = ()
     modes: tuple[HarnessModeInfo, ...] = ()
     efforts: tuple[HarnessEffortInfo, ...] = ()
+    # The providers the models name, in the harness's order.
+    providers: tuple[HarnessProviderInfo, ...] = ()
+
+    @model_validator(mode="after")
+    def _require_listed_providers(self) -> HarnessCapabilities:
+        _check_providers(self)
+        return self
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        """Copy like pydantic, which skips validators, then check the providers again."""
+        copied = super().model_copy(update=update, deep=deep)
+        _check_providers(copied)
+        return copied
+
+
+def _check_providers(capabilities: HarnessCapabilities) -> None:
+    ids = [provider.id for provider in capabilities.providers]
+    if len(set(ids)) != len(ids):
+        msg = "provider ids must be unique"
+        raise ValueError(msg)
+    named = {model.provider for model in capabilities.models if model.provider is not None}
+    if not named <= set(ids):
+        msg = "every model's provider must be listed in providers"
+        raise ValueError(msg)
 
 
 class VersionAdvisory(BaseModel):

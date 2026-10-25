@@ -4,10 +4,18 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+import pytest
+from pydantic import ValidationError
+
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError, public_message
 from tth_types.events import UsageUpdatedPayload, event_payload_adapter
-from tth_types.harness import HarnessConfiguration
+from tth_types.harness import (
+    HarnessCapabilities,
+    HarnessConfiguration,
+    HarnessModelInfo,
+    HarnessProviderInfo,
+)
 from tth_types.split_api import (
     CreateSessionRequest,
     HarnessEventFrame,
@@ -50,3 +58,26 @@ def test_error_codes_round_trip() -> None:
     )
     decoded = SplitError.model_validate_json(wire.model_dump_json())
     assert ErrorCode(decoded.code) is ErrorCode.NOT_FOUND
+
+
+def test_capabilities_list_every_provider_their_models_name() -> None:
+    model = HarnessModelInfo(id="opencode-go/glm-5.3", provider="opencode-go")
+    providers = (HarnessProviderInfo(id="opencode-go", label="OpenCode Go"),)
+    caps = HarnessCapabilities(
+        kind=HarnessKind.OPENCODE, version="1", models=(model,), providers=providers
+    )
+    assert HarnessCapabilities.model_validate_json(caps.model_dump_json()) == caps
+    with pytest.raises(ValidationError, match="must be listed in providers"):
+        HarnessCapabilities(kind=HarnessKind.OPENCODE, version="1", models=(model,))
+    with pytest.raises(ValidationError, match="must be unique"):
+        HarnessCapabilities(
+            kind=HarnessKind.OPENCODE,
+            version="1",
+            models=(model,),
+            providers=providers * 2,
+        )
+    # Pydantic's copy skips validators; capabilities check the copy too.
+    with pytest.raises(ValueError, match="must be listed in providers"):
+        caps.model_copy(update={"providers": ()})
+    with pytest.raises(ValidationError):
+        HarnessModelInfo(id="x", provider="")
