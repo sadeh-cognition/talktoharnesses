@@ -143,6 +143,14 @@ record whose gateway address belongs to another `TTH_GATEWAY_NETWORK` setting
 (the proxy moved into or out of a container) counts as not running, and the
 next preparation moves the gateway.
 
+`TTH_GATEWAY_LOG_DENIED_PATHS=1` makes each scope gateway also record every
+denial's method and path (never the query) in `denials.jsonl` in the scope's
+state directory; the log line keeps only the host. It is off by default, since
+paths can carry arbitrary text and the file grows with every denial; the live
+gates turn it on. It needs a gateway image labelled with the `denied-paths`
+feature (preparation fails with `gateway_outdated` otherwise), and a running
+gateway whose configuration disagrees with the setting is recreated.
+
 Several proxies can share one Docker daemon, each with its own database and
 `TTH_SANDBOX_STATE_DIR`. A scope's name hashes its policy, kind and roots, so
 two proxies working on the same project would pick the same container, network

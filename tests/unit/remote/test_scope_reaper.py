@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -178,10 +179,14 @@ def _instance(manager: ScopedSandboxManager, project: Path) -> IsolatedSandbox:
 
 
 @pytest.fixture
-def relays(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+def relays(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Path]]:
     stopped: list[Path] = []
     monkeypatch.setattr(scope_layout, "stop_mcp_relay", stopped.append)
-    return stopped
+    service_relays: list[Path] = []
+    monkeypatch.setattr(scope_layout, "stop_service_relay", service_relays.append)
+    yield stopped
+    # Every relay the scope's removal stops, it stops for both kinds.
+    assert service_relays == stopped
 
 
 @pytest.fixture

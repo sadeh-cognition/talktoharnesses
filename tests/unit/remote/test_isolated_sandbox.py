@@ -12,12 +12,17 @@ import pytest
 from docker.errors import APIError, ImageNotFound, NotFound
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError, public_message
-from tth_types.sandbox import SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
+from tth_types.sandbox import LocalService, SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
 
 from talktoharnesses.gateway.server import GatewayConfig
 from talktoharnesses.remote import custom_images, docker_ops
 from talktoharnesses.remote.host_paths import HostPathMap, HostPaths
-from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
+from talktoharnesses.remote.isolated_sandbox import (
+    DENIED_PATHS_FEATURE,
+    GATEWAY_FEATURES_LABEL,
+    LOCAL_SERVICES_FEATURE,
+    IsolatedSandbox,
+)
 from talktoharnesses.remote.sandbox import (
     SandboxConfig,
     SandboxManager,
@@ -37,6 +42,8 @@ from talktoharnesses.remote.sandbox import (
         "custom_image",
         "gateway_network",
         "host_paths",
+        "denied_paths",
+        "local_services",
     ],
 )
 def test_launch_keeps_secrets_and_public_network_outside_agent(
@@ -54,12 +61,19 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
             project_root=str(root),
             read_only_roots=(str(dependency),),
             image_dockerfile="USER root\nRUN true" if failure == "custom_image" else None,
+            local_services=(
+                LocalService(name="pg", host="localhost", port=5433),
+                LocalService(name="mail", host="127.0.0.1", port=25),
+            )
+            if failure == "local_services"
+            else (),
         ),
     )
     manager = IsolatedSandbox(
         SandboxConfig(
             auth_files={HarnessKind.CODEX: str(auth)},
             gateway_network="tth-proxy" if failure == "gateway_network" else None,
+            log_denied_paths=failure == "denied_paths",
         ),
         store=None,
         revision=revision,
@@ -74,6 +88,11 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
         else None,
     )
     client: Any = Mock()
+    client.images.get.return_value.attrs = {
+        "Config": {
+            "Labels": {GATEWAY_FEATURES_LABEL: f"{LOCAL_SERVICES_FEATURE},{DENIED_PATHS_FEATURE}"}
+        }
+    }
     network: Any = Mock()
     network.attrs = {
         "Internal": True,
@@ -178,6 +197,14 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
     monkeypatch.setattr(custom_images, "ensure_derived_image", derived_image)
     relays: list[Path] = []
     monkeypatch.setattr("talktoharnesses.remote.isolated_sandbox.ensure_mcp_relay", relays.append)
+    service_relays: list[tuple[Path, SandboxPolicyRevision]] = []
+
+    def service_relay(state: Path, revision: SandboxPolicyRevision) -> None:
+        service_relays.append((state, revision))
+
+    monkeypatch.setattr(
+        "talktoharnesses.remote.isolated_sandbox.ensure_service_relay", service_relay
+    )
     if failure == "attachment":
         with pytest.raises(RuntimeError, match="network attachment failed"):
             manager._ensure_container(HarnessKind.CODEX, "host-only-control")
@@ -242,11 +269,51 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
     assert gateways[0]["ports"] == {"8080/tcp": ("127.0.0.1", None)}
     assert manager._base_url(HarnessKind.CODEX) == "http://127.0.0.1:19234/split"
     assert gateways[0]["sysctls"]["net.ipv4.ip_forward"] == "0"
-    assert network.connect.call_args.kwargs["aliases"] == ["tth-gateway.invalid"]
     config = json.loads((manager.state / "config.json").read_text())
+    # Every preparation serves the policy's local services from this process,
+    # after the gateway runs.
+    assert service_relays == [(manager.state, revision)]
+    if failure == "local_services":
+        # The split resolves each service's name to the gateway, which reads
+        # the services from its configuration.
+        assert network.connect.call_args.kwargs["aliases"] == ["tth-gateway.invalid", "pg", "mail"]
+        assert config["revision"]["policy"]["local_services"] == [
+            {"name": "pg", "host": "localhost", "port": 5433},
+            {"name": "mail", "host": "127.0.0.1", "port": 25},
+        ]
+        assert GatewayConfig.model_validate(config).revision == revision
+        # Proxy-honoring clients reach the services directly, not through the gateway.
+        environment = sandbox["environment"]
+        assert (
+            environment["NO_PROXY"] == environment["no_proxy"] == "localhost,127.0.0.1,::1,pg,mail"
+        )
+        manager._ensure_container(HarnessKind.CODEX, "host-only-control")
+        assert len(gateways) == 1 and len(service_relays) == 2
+        # A gateway image built before local services would refuse the configuration.
+        client.images.get.return_value.attrs = {"Config": {"Labels": dict[str, str]()}}
+        with pytest.raises(DomainError) as outdated:
+            manager._ensure_container(HarnessKind.CODEX, "host-only-control")
+        assert outdated.value.details == {"kind": "codex", "reason": "gateway_outdated"}
+        assert "rebuild" in public_message(outdated.value.code, details=outdated.value.details)
+        return
+    assert network.connect.call_args.kwargs["aliases"] == ["tth-gateway.invalid"]
+    assert sandbox["environment"]["NO_PROXY"] == "localhost,127.0.0.1,::1"
+    # No services: the configuration is the one older gateway images read.
+    assert "local_services" not in config["revision"]["policy"]
     # The gateway never sees image text, so older gateway images accept the config.
     assert "image_dockerfile" not in config["revision"]["policy"]
     GatewayConfig.model_validate_json((manager.state / "config.json").read_text())
+    # Only an opted-in proxy logs denied paths; other gateways keep their configuration.
+    assert config.get("log_denied_paths", False) is (failure == "denied_paths")
+    if failure == "denied_paths":
+        # A gateway image built before denied-path records would ignore the setting.
+        client.images.get.return_value.attrs = {
+            "Config": {"Labels": {GATEWAY_FEATURES_LABEL: LOCAL_SERVICES_FEATURE}}
+        }
+        with pytest.raises(DomainError) as outdated:
+            manager._ensure_container(HarnessKind.CODEX, "host-only-control")
+        assert outdated.value.details == {"kind": "codex", "reason": "gateway_outdated"}
+        return
     split_images = {call["image"] for call in runs if call["image"] != manager.gateway_image}
     if failure == "custom_image":
         # The seeders and the split all run the derived image, built on the base.
@@ -878,6 +945,79 @@ async def test_an_endpoint_recorded_under_another_gateway_network_is_not_running
     )
     manager._endpoints[HarnessKind.CODEX] = by_name
     assert (await manager.running_endpoint(HarnessKind.CODEX)) == (by_name if network else None)
+
+
+async def test_reattaching_to_a_running_sandbox_serves_its_local_services(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A restarted proxy reattaches without preparing; the gateway still needs its relay."""
+    manager = _scope(tmp_path)
+    manager.state.mkdir(parents=True)
+    started: list[tuple[Path, SandboxPolicyRevision]] = []
+
+    def service_relay(state: Path, revision: SandboxPolicyRevision) -> None:
+        started.append((state, revision))
+
+    monkeypatch.setattr(
+        "talktoharnesses.remote.isolated_sandbox.ensure_service_relay", service_relay
+    )
+    containers = {"scope": True, "scope-gateway": False}
+    monkeypatch.setattr(manager, "_container_running", containers.__getitem__)
+    manager._endpoints[HarnessKind.CODEX] = SplitEndpoint(
+        base_url="http://127.0.0.1:19234/split", token="t"
+    )
+    assert await manager.running_endpoint(HarnessKind.CODEX) is None
+    assert started == []
+    containers["scope-gateway"] = True
+    assert await manager.running_endpoint(HarnessKind.CODEX) is not None
+    assert started == [(manager.state, manager.revision)]
+
+
+async def test_reattaching_does_not_wait_for_the_scope_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A preparation holding the scope starts the relay itself; a removal ends the gateway."""
+    manager = _scope(tmp_path)
+    manager.state.mkdir(parents=True)
+    started: list[Path] = []
+
+    def service_relay(state: Path, revision: SandboxPolicyRevision) -> None:
+        started.append(state)
+
+    monkeypatch.setattr(
+        "talktoharnesses.remote.isolated_sandbox.ensure_service_relay", service_relay
+    )
+
+    def running(name: str) -> bool:
+        return True
+
+    monkeypatch.setattr(manager, "_container_running", running)
+    manager._endpoints[HarnessKind.CODEX] = SplitEndpoint(
+        base_url="http://127.0.0.1:19234/split", token="t"
+    )
+    with manager.layout.locked():
+        assert await manager.running_endpoint(HarnessKind.CODEX) is not None
+    assert started == []
+    assert await manager.running_endpoint(HarnessKind.CODEX) is not None
+    assert started == [manager.state]
+
+
+async def test_a_gateway_recording_denials_otherwise_than_configured_is_still_reattached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TTH_GATEWAY_LOG_DENIED_PATHS is diagnostics: only the next preparation applies it."""
+    manager = _scope(tmp_path)
+
+    def running(name: str) -> bool:
+        return True
+
+    monkeypatch.setattr(manager, "_container_running", running)
+    endpoint = SplitEndpoint(base_url="http://127.0.0.1:19234/split", token="t")
+    manager._endpoints[HarnessKind.CODEX] = endpoint
+    manager.layout.config_file.parent.mkdir(parents=True)
+    manager.layout.config_file.write_text("{}")
+    manager.config = manager.config.model_copy(update={"log_denied_paths": True})
+    assert await manager.running_endpoint(HarnessKind.CODEX) == endpoint
 
 
 @pytest.mark.parametrize("unbindable", ["project", "dependency"])

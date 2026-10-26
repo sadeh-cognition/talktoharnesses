@@ -12,6 +12,7 @@ import os
 import pytest
 from tests.live.external_proxy import ProxyEnvironment, provider_environment
 from tests.live.gate import run_live_gate
+from tests.live.gateway_denials import ExpectedDenial
 from tests.live.helpers import (
     LiveHttp,
     unique_edit_prompt,
@@ -31,6 +32,21 @@ def proxy_environment() -> ProxyEnvironment:
     return provider_environment(HarnessKind.GROK)
 
 
+# What Grok 1.0.70 fetches besides inference; every step passes with each
+# denied (2026-10-26). Its account settings would turn on session sync and
+# telemetry uploads, and bundles may carry remote content.
+_EXPECTED_DENIALS = tuple(
+    ExpectedDenial("cli-chat-proxy.grok.com", path, why, method="GET")
+    for path, why in (
+        ("/v1/settings", "account settings; they would turn on session sync and telemetry"),
+        ("/", "a reachability check"),
+        ("/v1/bundle/archive", "remote bundles"),
+        ("/v1/subagents/bundle", "remote subagent definitions"),
+        ("/v1/feedback/config", "the feedback prompt's configuration"),
+    )
+)
+
+
 async def test_live_grok_through_tth_docker_sandbox(live_http: LiveHttp) -> None:
     await run_live_gate(
         live_http,
@@ -42,6 +58,7 @@ async def test_live_grok_through_tth_docker_sandbox(live_http: LiveHttp) -> None
         rtk="rules",
         features=frozenset({"interrupt", "multi_interaction", "mcp", "effort"}),
         model_evidence=None,
+        expected_denials=_EXPECTED_DENIALS,
     )
 
 
@@ -64,5 +81,6 @@ async def test_live_grok_yolo_edit_tool_through_tth_docker_sandbox(live_http: Li
         rtk=None,
         features=frozenset({"interrupt", "multi_interaction", "mcp", "effort"}),
         model_evidence=None,
+        expected_denials=_EXPECTED_DENIALS,
         prompt_fn=unique_edit_prompt,
     )

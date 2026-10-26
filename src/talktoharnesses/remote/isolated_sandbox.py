@@ -36,11 +36,19 @@ from talktoharnesses.remote.sandbox import (
 )
 from talktoharnesses.remote.sandbox_workspace import TOOLCHAIN_ENV
 from talktoharnesses.remote.scope_layout import SCOPE_LABEL, ScopeLayout
+from talktoharnesses.remote.service_relay import ensure_service_relay
 
 GATEWAY_IMAGE = "tth-policy-gateway"
 # The gateway's proxy for its sandbox, which reaches it as GATEWAY_HOST.
 _GATEWAY_PROXY = f"http://{GATEWAY_HOST}:{GATEWAY_PORT}"
 CA_MOUNT_PATHS = ("/etc/tth/ca.pem", "/etc/ssl/certs/ca-certificates.crt")
+# What a gateway image can serve beyond the policy fields every gateway reads
+# (deploy/gateway.Dockerfile sets it). Images are only built when missing, so
+# one built before local services would refuse such a policy's configuration,
+# and one built before denied-path records would ignore TTH_GATEWAY_LOG_DENIED_PATHS.
+GATEWAY_FEATURES_LABEL = "io.talktoharnesses.gateway-features"
+LOCAL_SERVICES_FEATURE = "local-services"
+DENIED_PATHS_FEATURE = "denied-paths"
 
 
 class SandboxMounts(BaseModel):
@@ -132,10 +140,27 @@ class IsolatedSandbox(SandboxManager):
         if (
             endpoint is not None
             and urlsplit(endpoint.base_url).hostname == self._gateway_host()
-            and await asyncio.to_thread(self._container_running, self.layout.gateway)
+            and await asyncio.to_thread(self._resume_service_relay)
         ):
             return endpoint
         return None
+
+    def _resume_service_relay(self) -> bool:
+        """Blocking; whether the scope's gateway runs, serving the policy's local
+        services from this process while it does.
+
+        A proxy restarted under a running sandbox reattaches without preparing
+        it, and its gateway still forwards the services here. The relay starts
+        only under the scope lock, so a reaper or stop removing the scope cannot
+        interleave; while another holds it, a preparation (which starts the
+        relay itself) or a removal is underway, and this does not wait for it.
+        """
+        with self.layout.locked(wait=False) as held:
+            if not self._container_running(self.layout.gateway):
+                return False
+            if held and self.state.is_dir():
+                ensure_service_relay(self.state, self.revision)
+        return True
 
     async def split_mcp_servers(
         self, servers: tuple[HarnessMcpServer, ...]
@@ -272,6 +297,28 @@ class IsolatedSandbox(SandboxManager):
                 cwd=Path(__file__).resolve().parents[3],
                 timeout=self.config.build_timeout,
             )
+        required = [
+            feature
+            for feature, wanted in (
+                (LOCAL_SERVICES_FEATURE, bool(self.revision.policy.local_services)),
+                (DENIED_PATHS_FEATURE, self.config.log_denied_paths),
+            )
+            if wanted
+        ]
+        if required:
+            labels: dict[str, str] = (
+                client.images.get(self.gateway_image).attrs["Config"].get("Labels") or {}
+            )
+            offered = labels.get(GATEWAY_FEATURES_LABEL, "").split(",")
+            if missing := [feature for feature in required if feature not in offered]:
+                raise DomainError(
+                    ErrorCode.SANDBOX_UNAVAILABLE,
+                    f"{self.gateway_image} predates {', '.join(missing)}; rebuild it",
+                    details={"kind": kind.value, "reason": "gateway_outdated"},
+                )
+
+    def _service_names(self) -> list[str]:
+        return [service.name for service in self.revision.policy.local_services]
 
     def _credentials(self, kind: HarnessKind) -> HostCredentials:
         """Blocking; the kind's credential sources, or the reason it has none."""
@@ -397,14 +444,17 @@ class IsolatedSandbox(SandboxManager):
                 sandbox_rtk.seed_rtk_config(
                     client, Mount, kind=kind, image=image, home_volume=self.layout.home_volume
                 )
+                # The split reaches local services directly at the gateway's
+                # alias; through the proxy, the gateway would deny them.
+                no_proxy = ",".join(("localhost", "127.0.0.1", "::1", *self._service_names()))
                 environment = {
                     **TOOLCHAIN_ENV,
                     **virtual_env,
                     "TTH_SPLIT_TOKEN": identity["split_token"],
                     "HTTPS_PROXY": _GATEWAY_PROXY,
                     "https_proxy": _GATEWAY_PROXY,
-                    "NO_PROXY": "localhost,127.0.0.1,::1",
-                    "no_proxy": "localhost,127.0.0.1,::1",
+                    "NO_PROXY": no_proxy,
+                    "no_proxy": no_proxy,
                     "NODE_USE_ENV_PROXY": "1",
                     "NODE_EXTRA_CA_CERTS": "/etc/tth/ca.pem",
                     "npm_config_proxy": _GATEWAY_PROXY,
@@ -462,6 +512,9 @@ class IsolatedSandbox(SandboxManager):
                 },
                 "api_keys": keys,
             }
+            if self.config.log_denied_paths:
+                # Only when set, so existing gateways keep their configuration.
+                gateway_config["log_denied_paths"] = True
             config_path = self.layout.config_file
             config_changed = (
                 not config_path.exists() or json.loads(config_path.read_text()) != gateway_config
@@ -498,6 +551,9 @@ class IsolatedSandbox(SandboxManager):
                     ports=gateway_ports,
                     cap_drop=["ALL"],
                     security_opt=["no-new-privileges:true"],
+                    # Docker already sets net.ipv4.ip_unprivileged_port_start=0,
+                    # so the gateway listens on a service's privileged port
+                    # without capabilities.
                     sysctls={"net.ipv4.ip_forward": "0", "net.ipv6.conf.all.forwarding": "0"},
                     mem_limit="512m",
                     pids_limit=128,
@@ -506,7 +562,9 @@ class IsolatedSandbox(SandboxManager):
                 )
             gateway.reload()
             if network_name not in gateway.attrs["NetworkSettings"]["Networks"]:
-                network.connect(gateway, aliases=[GATEWAY_HOST])
+                # The split resolves each local service's name to the gateway
+                # through the network's DNS.
+                network.connect(gateway, aliases=[GATEWAY_HOST, *self._service_names()])
             if gateway.status != "running":
                 gateway.start()
             gateway.reload()
@@ -515,6 +573,7 @@ class IsolatedSandbox(SandboxManager):
             # gateway MCP URLs; serve those routes again.
             if (self.state / ROUTES_FILE).exists():
                 ensure_mcp_relay(self.state)
+            ensure_service_relay(self.state, self.revision)
 
     def _container_matches(
         self,

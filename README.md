@@ -331,6 +331,29 @@ listening only on `127.0.0.1` stays unreachable: it must also listen on the
 bridge address (or `0.0.0.0`). MCP URLs carrying userinfo or a query string are
 rejected.
 
+A project policy can also name local services, TCP endpoints the proxy
+reaches (its loopback included) that its sandboxes may use, such as a
+read-only database login:
+
+```json
+"local_services": [{"name": "pg", "host": "localhost", "port": 5432}]
+```
+
+Inside the policy's sandboxes an agent connects to `pg:5432` with any TCP
+client (`psql "host=pg port=5432 ..."`, psycopg, curl). The gateway answers to
+each service name on the sandbox's internal network, listens on that network
+only and admits only the sandbox's agent container, and pipes each connection
+over a Unix socket in its private state to a relay in the proxy process, which
+connects to `host:port`. Nothing the policy does not list becomes reachable.
+In the proxy's container a loopback host goes to `host.docker.internal`, with
+the same native Linux caveat as MCP servers. The service's own login governs
+what the agent may do there; any credentials it needs are given to the agent.
+Names are single lowercase DNS labels, and names and ports are unique within
+a policy (ports 8080 and 8081 are the gateway's). A policy with local services
+needs a gateway image built with the feature (rebuild `tth-policy-gateway`
+with `deploy/build-splits.sh`); an older one fails preparation with
+`gateway_outdated`.
+
 ## Development
 
 ```bash

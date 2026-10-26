@@ -24,8 +24,13 @@ commands. See the [approved request](../../raw/product/project-sandbox-policies.
 
 The editable project policy contains an exact HTTPS host/path allowlist,
 provider selection, read-only dependency roots, additional command prefixes,
-and optional image instructions (Dockerfile text without `FROM`) that
-[customize the sandbox images](customize-sandbox-images.md) of that policy.
+optional image instructions (Dockerfile text without `FROM`) that
+[customize the sandbox images](customize-sandbox-images.md) of that policy,
+and optional local services: named TCP endpoints the proxy reaches, its
+loopback included, that the gateway forwards into the policy's sandboxes
+(see [Reach local services from sandboxes](reach-local-services-from-sandboxes.md)).
+A policy without local services is serialized without the field, like one
+without image instructions.
 Defaults allow provider operation and Python/npm registry reads and add no
 image instructions. The gateway configuration omits the image instructions,
 so the gateway never receives them. A policy without image instructions is
@@ -56,7 +61,20 @@ connect wins. IP literals (the split, the MCP relay) connect as given,
 unresolved. Every denial is logged as
 `sandbox_policy_denied` with the policy, revision, reason (`egress_denied`,
 `port_denied`, `private_address` and others) and host; paths, queries, bodies
-and headers are never logged.
+and headers are never logged. With the proxy's opt-in
+`TTH_GATEWAY_LOG_DENIED_PATHS=1`, which the live gates set, each gateway also
+records every denial's reason, host, method and path (never the query) as a
+JSON line in `denials.jsonl` in the scope's state directory, so a gate can name
+an endpoint a provider CLI started calling. A gateway sets the 403 before it
+logs or records anything, and a hook that raises denies its flow
+(`gateway_error`, logging only the exception's type) instead of letting
+mitmproxy forward it; before 2026-10-26 a request target `urlsplit` could not
+parse (`//[x/...`) was forwarded, and `//x/v1/messages` was checked as
+`/v1/messages`. A gateway image without the `denied-paths` feature fails
+preparation with `gateway_outdated` when the setting is on, and the next preparation
+recreates a running gateway when the setting changes; reattaching to a
+running sandbox keeps its gateway. A record the gateway cannot write logs
+`denial_record_failed` and leaves the denial and its reason unchanged.
 Native authentication files and environment keys are replaced with scoped handles.
 A kind with neither fails before any image build or container with
 `sandbox_unavailable`, reason `credential_missing`, whose message names the
@@ -286,7 +304,12 @@ the way mitmproxy's transparent layer does inside a tunnel. They cover a
 mismatched Host header, absolute-form target and HTTP/2 `:authority`, duplicate
 Host headers, a non-default port, and a provider route carrying a credential
 handle. They also check that case, trailing-dot and `:443` spellings are still
-admitted and that denial logs omit the path, query and Host value.
+admitted and that denial logs omit the path, query and Host value. With
+`log_denied_paths` the denial records carry the method and path, without the
+query, also for a path that is not UTF-8, and the request is still denied; a
+target `urlsplit` misreads (`//[x/...`, `//x/v1/messages`) and a hook that
+raises are denied (`test_a_target_urlsplit_misreads_is_denied`,
+`test_a_hook_that_raises_denies_instead_of_forwarding`).
 `tests/unit/gateway/test_gateway_http.py` runs the real mitmproxy with the
 gateway addon on the production event loop against a local TLS registry:
 twelve requests through one keep-alive tunnel complete over a single upstream
@@ -310,3 +333,5 @@ the fix it stalled after 75 tarballs. The proxy suite passes 976 tests (21 skipp
 - [Approved sandbox image customization](../../raw/product/sandbox-image-customization-amendment.md)
 - [Customize sandbox images](customize-sandbox-images.md): image instructions in the policy and derived images.
 - [Reclaim sandbox scopes](reclaim-sandbox-scopes.md): idle and dead scope containers are removed; session volumes stay for resume.
+- [Reach local services from sandboxes](reach-local-services-from-sandboxes.md): named host TCP services forwarded through the gateway.
+- [Approved local services amendment](../../raw/product/sandbox-local-services-amendment.md)

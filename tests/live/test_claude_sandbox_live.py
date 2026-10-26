@@ -12,6 +12,7 @@ import os
 import pytest
 from tests.live.external_proxy import ProxyEnvironment, provider_environment
 from tests.live.gate import run_live_gate
+from tests.live.gateway_denials import ExpectedDenial
 from tests.live.helpers import (
     LiveHttp,
     unique_prompt,
@@ -35,6 +36,23 @@ def proxy_environment() -> ProxyEnvironment:
     return provider_environment(HarnessKind.CLAUDE)
 
 
+# What Claude Code CLI 2.1.88 calls besides inference; the gate passes with
+# each denied (2026-10-26).
+_EXPECTED_DENIALS = tuple(
+    ExpectedDenial("api.anthropic.com", path, why)
+    for path, why in (
+        ("/api/event_logging/batch", "telemetry"),
+        ("/api/eval/sdk-*", "feature flags; the CLI falls back to its defaults"),
+        ("/api/claude_cli/bootstrap", "startup configuration; the CLI falls back to defaults"),
+        ("/api/claude_code_grove", "an account notice check"),
+        ("/api/claude_code_penguin_mode", "fast mode eligibility"),
+        ("/api/oauth/organizations/*/referral/eligibility", "referral offers"),
+        ("/mcp-registry/v0/servers", "the MCP registry; the gate configures its servers"),
+        ("/v1/mcp_servers", "claude.ai connectors; sandboxes get only configured servers"),
+    )
+)
+
+
 async def test_live_claude_through_tth_docker_sandbox(live_http: LiveHttp) -> None:
     await run_live_gate(
         live_http,
@@ -50,6 +68,7 @@ async def test_live_claude_through_tth_docker_sandbox(live_http: LiveHttp) -> No
         # Told it is in plan mode, the model may decline the write instead of trying it
         # (CLI 2.1.88 once tried to leave plan mode, was blocked, and declined).
         pinned_outcomes={"restricted mode": "unverified"},
+        expected_denials=_EXPECTED_DENIALS,
         mention_permission=False,
         prompt_fn=_claude_prompt,
     )

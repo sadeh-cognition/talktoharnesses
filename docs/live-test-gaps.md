@@ -143,11 +143,25 @@ before a queued steer ran; both are fixed and pass steer live.
   - The API-key path: every gate strips the keys.
   - The containerized proxy with a real provider: the smoke test uses the
     echo adapter.
-- **Gateway egress drift:** gates never check the gateway's denials. The
-  Cursor "Connection stalled" failure (denied `DashboardService` RPCs) and
-  OpenCode's move to `opencode.ai/inference/v1` both showed up as unclear
-  failures. Checking denials against an allowlist after each gate would name
-  the cause directly.
+- **Gateway egress drift:** **Status (2026-10-26): fixed.** Every live
+  proxy runs with `TTH_GATEWAY_LOG_DENIED_PATHS=1`, so the scope gateways
+  record each denial's method and path in `denials.jsonl`, and every provider
+  gate ends with a `gateway denials` step: a denial missing from the gate's
+  `expected_denials` fails it, naming the endpoint. A failed live test also
+  lists every denial in its report. The first runs found: Codex and OpenCode
+  deny nothing; Claude Code's telemetry, feature flags, bootstrap and
+  connector calls; Cursor's analytics, traces and npm audits; Prime Agent's
+  `uv python install`; Muse 1.4.13's `POST /muse-code/key`, which mints a
+  Meta Model API key from the login (denied: admitted, a real key would
+  reach the sandbox); and Grok 1.0.70's `/v1/settings`, bundles and feedback
+  config. Admitting Grok's `/v1/settings` turned on its session sync and
+  telemetry uploads (about 1,600 denied attempts a gate), so it stays denied.
+  Review of the change also found the gateway failing open: an exception in a
+  hook before the 403 (a non-UTF-8 path with the logging on, a target
+  `urlsplit` cannot parse) let mitmproxy forward the request. The hooks now
+  deny on any error. Before: the Cursor "Connection stalled" failure (denied
+  `DashboardService` RPCs) and OpenCode's move to `opencode.ai/inference/v1`
+  both showed up as unclear failures.
 
 ## 4. CI and process
 
@@ -212,8 +226,8 @@ before the fix.
 
 1. ~~Require evidence for steer and pin each gate's expected steps (section 2).~~
    Done 2026-10-23.
-2. Add a live command-policy step and a gateway-denial check (section 3).
-   Command-policy step done 2026-10-25 (verified on every shell gate); the
-   gateway-denial check is still open.
+2. ~~Add a live command-policy step and a gateway-denial check (section 3).~~
+   Command-policy step done 2026-10-25 (verified on every shell gate);
+   gateway-denial check done 2026-10-26.
 
 These are the cheapest changes that find the most.

@@ -66,20 +66,23 @@ def test_invalid_maps_are_rejected(raw: str, error: str) -> None:
         HostPathMap.parse(raw)
 
 
-def test_config_reads_the_map_and_the_gateway_network() -> None:
+def test_config_reads_the_map_and_the_gateway_settings() -> None:
     config = SandboxConfig.from_env(
         {
             "HOME": "/home/me",
             "TTH_HOST_PATH_MAP": '{"/home/me/dev": "/vm/dev"}',
             "TTH_GATEWAY_NETWORK": " tth-net ",
+            "TTH_GATEWAY_LOG_DENIED_PATHS": "1",
         }
     )
 
     assert config.host_path_map == {"/home/me/dev": "/vm/dev"}
     assert config.gateway_network == "tth-net"
+    assert config.log_denied_paths is True
     assert config.host_paths().translate("/home/me/dev/x") == "/vm/dev/x"
     unset = SandboxConfig.from_env({"HOME": "/home/me", "TTH_HOST_PATH_MAP": " "})
     assert unset.host_path_map is None and unset.gateway_network is None
+    assert unset.log_denied_paths is False
     assert SandboxConfig.from_env({"TTH_HOST_PATH_MAP": "{}"}).host_path_map == {}
     with pytest.raises(ValueError, match="TTH_HOST_PATH_MAP"):
         SandboxConfig.from_env({"TTH_HOST_PATH_MAP": "nope"})

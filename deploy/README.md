@@ -110,6 +110,15 @@ Tuning environment:
   A missing network fails preparation with `sandbox_unavailable`, reason
   `gateway_network_missing`, before any image build or container. Unset keeps
   the loopback port, for a proxy outside a container (the in-process tests).
+- `TTH_GATEWAY_LOG_DENIED_PATHS=1`: each scope gateway also records every
+  denial, with its method and path but never its query, as one JSON object a
+  line (`{"reason", "host", "method", "path"}`) in `denials.jsonl` in the
+  scope's state directory. Its log line still names only the host. Off by
+  default, since a path can carry arbitrary text and the file grows with every
+  denial; the live gates turn it on to name an endpoint a provider CLI started
+  calling. It needs a gateway image with the `denied-paths` feature (preparation
+  fails `gateway_outdated` otherwise), and the next preparation recreates a
+  running gateway when the setting changes; reattaching keeps it.
 - `TTH_HOST_PATH_MAP`: where the Docker daemon finds the proxy's paths, for
   the bind mounts TTH asks it to create (projects, read-only roots, the
   scope state directory and CA certificate, the credential directory). A JSON

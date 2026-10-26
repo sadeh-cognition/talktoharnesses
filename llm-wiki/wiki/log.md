@@ -1268,3 +1268,78 @@ Against baseline `bc3e7f5` plus this working tree:
   (`test_runs_after_a_rebuild_removed_the_containers_image`); the default
   Grok gate passed on rerun.
 - Updated [Provision sandbox workspaces](requirements/provision-sandbox-workspaces.md).
+
+## [2026-10-26] ingest | Local services in sandbox policies
+
+- Added the approved
+  [local services amendment](../raw/product/sandbox-local-services-amendment.md)
+  (product owner, 2026-10-26): coding agents in managed sandboxes reach named
+  TCP services of the host stack through the gateway; joining the stack
+  network and an unsandboxed host harness were rejected.
+- `SandboxPolicy.local_services` (`LocalService` name, host, port) is
+  implemented: the gateway answers to each name on the scope network and
+  listens on its scope address only, admitting only the split, and pipes to a
+  Unix socket per service; a relay in the proxy connects to the service.
+  Unit tests and the Docker gate pass; a policy without services serializes
+  as before.
+- Added [Reach local services from sandboxes](requirements/reach-local-services-from-sandboxes.md);
+  updated [Project sandbox policies](requirements/project-sandbox-policies.md),
+  [Isolated harness runtimes](capabilities/isolated-harness-runtimes.md)
+  and the index.
+
+## [2026-10-26] feature | Live gates check the gateway's denials
+
+- `TTH_GATEWAY_LOG_DENIED_PATHS=1` (off by default) makes each scope gateway
+  record every denial's reason, host, method and path, never the query, in
+  `denials.jsonl` in the scope's state directory; the log line keeps only the
+  host. A gateway image without the `denied-paths` feature fails preparation
+  with `gateway_outdated`, and a running gateway is recreated when the
+  setting changes.
+- Every live proxy sets it, and every provider gate ends with a
+  `gateway denials` step against its `expected_denials`; a failed live test
+  lists every denial in its report.
+- First runs: Muse Code 1.4.13's `POST /muse-code/key` mints a Meta Model API
+  key and stays denied; admitting Grok 1.0.70's `/v1/settings` turned on
+  session sync and telemetry uploads, so it stays denied too.
+- Review found the gateway failing open: a hook that raised before its 403
+  (a non-UTF-8 path with the recording on, a target `urlsplit` cannot parse)
+  let mitmproxy forward the request, and `//x/v1/messages` was checked as
+  `/v1/messages`. Hooks now deny on any error (`gateway_error`), and
+  `normalized_path` no longer uses `urlsplit`.
+- Evidence: `tests/unit/gateway/test_gateway_http.py`,
+  `tests/unit/gateway/test_sandbox_policy.py`,
+  `tests/unit/remote/test_isolated_sandbox.py`,
+  `tests/unit/live/test_gateway_denials.py`.
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md),
+  [Deployment](operations/deployment.md) and
+  [Testing guidelines](operations/testing-guidelines.md); added
+  [Live testing: the gateway-denial check](../raw/engineering/live-testing-gateway-denials.md).
+
+## [2026-10-26] fix | Review of local services and denial records
+
+- The gateway's `response` hook now denies on any error (`gateway_error`), so
+  a token-exchange response the vault cannot rewrite never reaches the
+  sandbox with the real tokens.
+- The split's `NO_PROXY` lists the local service names, so proxy-honoring
+  HTTPS and gRPC clients reach them.
+- `TTH_GATEWAY_LOG_DENIED_PATHS` no longer makes a running sandbox look not
+  running to reattach; the next preparation applies it. A failed denial record
+  keeps the denial's reason, and the gateway keeps one handle on
+  `denials.jsonl`.
+- Reattaching starts the service relay only under the scope lock, without
+  waiting for it. A relay restarts when its socket files were replaced, binds
+  and starts without leaking sockets or a stuck thread, and stops under its
+  own scope's lock only.
+- A gateway that cannot listen for its services keeps serving everything
+  else, and stops without waiting for open service connections. Unspecified
+  and IPv4-mapped loopback hosts reach the proxy host, for MCP URLs too.
+  Docker's `/etc/hosts` names (`ip6-localhost` and others) are reserved
+  service names. The explicit `ip_unprivileged_port_start` sysctl and the
+  gateway alias check were dropped (Docker 29.9.2 already sets the sysctl to
+  0, checked in the gateway image).
+- Evidence: `tests/unit/gateway/test_gateway_http.py`,
+  `tests/unit/remote/test_service_relay.py`,
+  `tests/unit/remote/test_isolated_sandbox.py`, `tth-types/tests/test_sandbox.py`.
+- Updated [Reach local services from sandboxes](requirements/reach-local-services-from-sandboxes.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md) and
+  `deploy/README.md`.

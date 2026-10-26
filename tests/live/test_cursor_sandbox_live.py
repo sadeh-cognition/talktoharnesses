@@ -13,6 +13,7 @@ import os
 import pytest
 from tests.live.external_proxy import ProxyEnvironment, provider_environment
 from tests.live.gate import run_live_gate
+from tests.live.gateway_denials import ExpectedDenial
 from tests.live.helpers import CURSOR_GATE_MODEL, LiveHttp
 from tests.live.report import MissingUsage
 
@@ -63,4 +64,14 @@ async def test_live_cursor_through_tth_docker_sandbox(live_http: LiveHttp) -> No
         # In ask mode the model may not try the write at all, leaving nothing to block.
         pinned_outcomes={"restricted mode": "unverified"},
         override_model="composer-2.5[fast=true]",
+        expected_denials=(
+            ExpectedDenial(
+                "api2.cursor.sh", "/aiserver.v1.AnalyticsService/TrackEvents", "analytics"
+            ),
+            ExpectedDenial("api2.cursor.sh", "/v1/traces", "OpenTelemetry traces"),
+            # Runs where the model calls npm send its audit; package reads stay admitted.
+            ExpectedDenial(
+                "registry.npmjs.org", "/-/npm/v1/security/*", "npm's audit", method="POST"
+            ),
+        ),
     )

@@ -5,7 +5,7 @@ from __future__ import annotations
 import ipaddress
 from dataclasses import dataclass
 from enum import Enum
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 
 from tth_types.enums import HarnessKind
 from tth_types.sandbox import EgressRule, SandboxPolicy
@@ -19,6 +19,14 @@ META_GATEWAY_BASE = f"http://{GATEWAY_HOST}:{GATEWAY_PORT}/v1"
 MCP_ROUTE_PREFIX = "/__tth/mcp/"
 MCP_RELAY_PORT = 8081
 MCP_RELAY_SOCKET = "/state/mcp.sock"
+# A policy's local services: the gateway listens on its scope-network address
+# at each service's port and pipes connections to the host relay's socket
+# for the service, <state>/services/<name>.sock.
+SERVICE_SOCKET_DIR = "services"
+
+
+def service_socket(state: str, name: str) -> str:
+    return f"{state}/{SERVICE_SOCKET_DIR}/{name}.sock"
 
 
 class TokenExchange(Enum):
@@ -84,6 +92,10 @@ PROVIDER_ROUTES = (
             "/v1/responses",
             "/v1/models",
             "/settings",
+            # Not Grok 1.0.70's /v1/settings: the account settings it returns
+            # turn on session sync and telemetry uploads (turn-deltas, storage,
+            # traces, Mixpanel), which the sandbox then denies by the hundred.
+            # Denied, Grok keeps its defaults and every step passes (2026-10-26).
         ),
     ),
     ProviderRoute(
@@ -201,7 +213,9 @@ def public_address(address: str) -> bool:
 
 
 def normalized_path(raw: str) -> str | None:
-    path = urlsplit(raw).path
+    # Not urlsplit: it raises on "//[x/..." and reads "//x/v1/messages" as the
+    # path "/v1/messages", while upstream gets the raw target.
+    path = raw.partition("?")[0]
     decoded = unquote(path)
     if "%" in decoded or "\\" in decoded or ".." in decoded.split("/") or "\0" in decoded:
         return None

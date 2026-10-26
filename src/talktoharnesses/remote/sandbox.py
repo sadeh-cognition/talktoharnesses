@@ -153,6 +153,9 @@ class SandboxConfig(BaseModel):
     # the scope gateways, which it then reaches by container name instead of
     # a published loopback port (a proxy in a container has no host loopback).
     gateway_network: str | None = None
+    # TTH_GATEWAY_LOG_DENIED_PATHS=1: scope gateways also log a denied request's
+    # path, never its query. For live gates; paths can carry arbitrary text.
+    log_denied_paths: bool = False
     # TTH_SCOPE_NAMESPACE: mixed into scope names, so proxies that share a
     # Docker daemon never pick the same container, network or volume names
     # for one project. Unset, scopes keep the names they always had.
@@ -209,6 +212,7 @@ class SandboxConfig(BaseModel):
             ),
             host_path_map=host_path_map,
             gateway_network=env.get("TTH_GATEWAY_NETWORK", "").strip() or None,
+            log_denied_paths=env.get("TTH_GATEWAY_LOG_DENIED_PATHS") == "1",
             scope_namespace=env.get("TTH_SCOPE_NAMESPACE", "").strip() or None,
         )
 

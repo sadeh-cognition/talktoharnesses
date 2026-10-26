@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 from tests.live.external_proxy import conversation_scopes
 from tests.live.fake_mcp import FakeMcpServer
+from tests.live.gateway_denials import GatewayDenials
 from tests.live.report import GateReport, MissingUsage
 from tth_types.sandbox import CommandRule, SandboxPolicy, SaveSandboxPolicy
 
@@ -61,6 +62,8 @@ class LiveHttp:
     workspace: Path
     # A loopback MCP server the gate attaches to kinds that support MCP.
     mcp: FakeMcpServer
+    # What the proxy's scope gateways denied (TTH_GATEWAY_LOG_DENIED_PATHS).
+    denials: GatewayDenials
 
 
 class StreamTimeout(TimeoutError):

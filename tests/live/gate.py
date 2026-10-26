@@ -20,6 +20,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from tests.live.fake_mcp import SERVER_NAME, TOOL_NAME, FakeMcpServer
+from tests.live.gateway_denials import ExpectedDenial, describe, unexpected_denials
 from tests.live.helpers import (
     TERMINAL_TYPES,
     InteractionResolver,
@@ -1492,6 +1493,22 @@ async def check_manual_approvals(resolver: InteractionResolver, report: GateRepo
     return Outcome("skipped", "approvals carry no normalized action (manual only)")
 
 
+async def check_gateway_denials(live: LiveHttp, expected: Sequence[ExpectedDenial]) -> Outcome:
+    """Every request the scope gateways denied must be one the gate expects.
+
+    A provider CLI that starts calling an endpoint the gateway does not admit
+    fails with an unclear error of its own; this names the endpoint.
+    """
+    denials = live.denials.denials()
+    unexpected = unexpected_denials(denials, expected)
+    assert not unexpected, (
+        f"the gateway denied what the gate does not expect: {describe(unexpected)}. Admit "
+        "the route in src/talktoharnesses/gateway/routes.py if the CLI needs it, or add "
+        "it to the gate's expected_denials, saying why denying it is harmless"
+    )
+    return Outcome("verified", f"{len(denials)} denied, all expected")
+
+
 async def run_live_gate(
     live: LiveHttp,
     *,
@@ -1506,6 +1523,7 @@ async def run_live_gate(
     named_providers: Mapping[str, str] | None = None,
     pinned_outcomes: Mapping[str, OutcomeStatus] | None = None,
     override_model: str | None = None,
+    expected_denials: Sequence[ExpectedDenial] = (),
     min_create_interactions: int = 1,
     min_resume_interactions: int = 1,
     use_shell: bool = True,
@@ -1521,6 +1539,9 @@ async def run_live_gate(
     the kind advertises modes, and the label the probe must give each
     provider it names (``named_providers``) where the kind lists providers.
     ``None`` only where the kind has no such thing.
+
+    The gateway may deny only what ``expected_denials`` lists, so a CLI that
+    starts calling a new endpoint fails the gate with that endpoint named.
 
     Every step a gate runs must verify unless ``pinned_outcomes`` pins it
     lower (``unverified`` or ``skipped``), the way ``features`` pins the
@@ -1781,6 +1802,9 @@ async def run_live_gate(
         )
     if approvals and not rules:
         await steps.run("rules", check_manual_approvals(resolver, report), uses="nothing")
+    await steps.run(
+        "gateway denials", check_gateway_denials(live, expected_denials), uses="nothing"
+    )
     steps.check_pins()
     report.raise_for_failures()
     return harness

@@ -78,6 +78,10 @@ _SANDBOX_UNAVAILABLE_REASONS: Final[dict[str, str]] = {
     "image_outdated": (
         "sandbox image predates the project command guard; rebuild it with deploy/build-splits.sh"
     ),
+    "gateway_outdated": (
+        "the sandbox gateway image predates a feature this sandbox needs; "
+        "rebuild it with deploy/build-splits.sh"
+    ),
     "build_context_missing": (
         "sandbox image is missing and no build context is available; "
         "build it with deploy/build-splits.sh"

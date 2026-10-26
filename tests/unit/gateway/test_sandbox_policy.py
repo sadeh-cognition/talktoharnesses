@@ -195,6 +195,20 @@ def test_cursor_reaches_its_team_lookups_and_naming_but_not_telemetry(host: str)
         assert provider_route(HarnessKind.CURSOR, host, path, "POST") is None
 
 
+def test_grok_reaches_inference_but_not_its_account_settings_or_bundles() -> None:
+    host = "cli-chat-proxy.grok.com"
+    assert provider_route(HarnessKind.GROK, host, "/v1/responses", "POST") is not None
+    # Its account settings would turn on session sync and telemetry uploads.
+    for path in (
+        "/v1/settings",
+        "/v1/bundle/archive",
+        "/v1/subagents/bundle",
+        "/v1/feedback/config",
+        "/",
+    ):
+        assert provider_route(HarnessKind.GROK, host, path, "GET") is None
+
+
 def test_egress_requires_exact_host_method_path_and_public_address() -> None:
     policy = SandboxPolicy(
         project_root="/repo", egress=(EgressRule(host="forge.example", path="/repo"),)

@@ -235,7 +235,8 @@ async def _respond(send: Send, status: int, body: dict[str, str]) -> None:
     await send({"type": "http.response.body", "body": json.dumps(body).encode()})
 
 
-def _bind(path: Path) -> socket.socket:
+def bind_unix_socket(path: Path) -> socket.socket:
+    """A listening Unix socket at ``path``, readable by its owner only."""
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     path.unlink(missing_ok=True)
     directory = os.open(path.parent, os.O_RDONLY)
@@ -269,7 +270,7 @@ def ensure_mcp_relay(state: Path) -> None:
         running = _relays.get(state)
         if running is not None and running.thread.is_alive():
             return
-        sock = _bind(state / SOCKET_FILE)
+        sock = bind_unix_socket(state / SOCKET_FILE)
         server = uvicorn.Server(
             uvicorn.Config(
                 McpRelayApp(state, loopback_alias=HOST_GATEWAY_ALIAS if in_container() else None),

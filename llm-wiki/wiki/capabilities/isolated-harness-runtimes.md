@@ -43,6 +43,7 @@ Every image carries `uv`, Node 22, `npm` and `corepack` for agents working in mo
 - [Submit turns and stream events](../requirements/submit-turns-and-stream-events.md)
 - [Provision sandbox workspaces](../requirements/provision-sandbox-workspaces.md)
 - [Customize sandbox images](../requirements/customize-sandbox-images.md)
+- [Reach local services from sandboxes](../requirements/reach-local-services-from-sandboxes.md): TCP services of the host a policy names, forwarded by the gateway; nothing else on the host is reachable.
 
 ## Related
 

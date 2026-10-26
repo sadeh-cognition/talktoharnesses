@@ -53,6 +53,7 @@ Use this catalog to route into the maintained knowledge graph. Obsidian users sh
 - [Provision sandbox workspaces](requirements/provision-sandbox-workspaces.md)
 - [Reclaim sandbox scopes](requirements/reclaim-sandbox-scopes.md)
 - [Customize sandbox images](requirements/customize-sandbox-images.md): Dockerfile instructions in a project's sandbox policy, built on each harness image.
+- [Reach local services from sandboxes](requirements/reach-local-services-from-sandboxes.md): named host TCP services a policy forwards into its sandboxes through the gateway.
 - [Host Django and run a conversation](journeys/host-django-and-run-a-conversation.md)
 - [Resolve a pending approval](journeys/resolve-a-pending-approval.md)
 - [Search conversations and apply retention](journeys/search-conversations-and-apply-retention.md)

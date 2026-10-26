@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from talktoharnesses.remote.mcp_relay import stop_mcp_relay
+from talktoharnesses.remote.service_relay import stop_service_relay
 
 SCOPE_PREFIX = "tth-scope-"
 # Every Docker resource and state directory of a scope is named from this.
@@ -75,13 +76,20 @@ class ScopeLayout:
         return self.state / "last-used"
 
     @contextlib.contextmanager
-    def locked(self) -> Generator[None]:
-        """Hold the scope's cross-process lock; preparing and reclaiming take it."""
+    def locked(self, *, wait: bool = True) -> Generator[bool]:
+        """Hold the scope's cross-process lock; preparing and reclaiming take it.
+
+        Without ``wait``, yields False rather than waiting while another holds it.
+        """
         locks = self.state_root / LOCKS_DIR
         locks.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (locks / (self.name + ".lock")).open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            yield
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            except BlockingIOError:
+                yield False
+                return
+            yield True
 
     def touch(self) -> None:
         """Record a use of the scope; a no-op while it has no state directory."""
@@ -89,13 +97,14 @@ class ScopeLayout:
             self.last_used_file.touch()
 
     def remove(self, client: Any, *, purge: bool) -> None:
-        """Blocking; remove the scope's MCP relay, containers and network.
+        """Blocking; remove the scope's relays, containers and network.
 
         With ``purge``, also remove its session volumes and state directory.
         Resources that are already gone are skipped.
         """
         with self.locked():
             stop_mcp_relay(self.state)
+            stop_service_relay(self.state)
             _remove(client.containers, self.name, force=True)
             _remove(client.containers, self.gateway, force=True)
             _remove(client.networks, self.network)

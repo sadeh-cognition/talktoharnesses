@@ -7,6 +7,7 @@ tokens, sandbox records, or health polling.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import shutil
@@ -63,6 +64,25 @@ def image_environment(config: Mapping[str, Any] | None) -> dict[str, str]:
     return dict(item.split("=", 1) for item in items if "=" in item)
 
 
+def rewrite_loopback_host(host: str, alias: str) -> str:
+    """``alias`` for a host name or address that means the proxy host itself, so a
+    container reaches it; other hosts unchanged.
+
+    That is loopback, the unspecified address (0.0.0.0 and :: connect locally)
+    and either as an IPv4-mapped IPv6 address, which ``is_loopback`` misses
+    before Python 3.13.
+    """
+    if host.lower() in _LOCAL_HOSTNAMES:
+        return alias
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return alias if address.is_loopback or address.is_unspecified else host
+
+
 def rewrite_loopback_url(url: str, alias: str) -> str:
     """Point a loopback URL at ``alias`` so a container reaches the proxy host.
 
@@ -70,10 +90,10 @@ def rewrite_loopback_url(url: str, alias: str) -> str:
     through unchanged.
     """
     parts = urlsplit(url)
-    if parts.hostname and parts.hostname.lower() in _LOCAL_HOSTNAMES:
-        netloc = alias if parts.port is None else f"{alias}:{parts.port}"
-        return urlunsplit(parts._replace(netloc=netloc))
-    return url
+    if not parts.hostname or rewrite_loopback_host(parts.hostname, alias) == parts.hostname:
+        return url
+    netloc = alias if parts.port is None else f"{alias}:{parts.port}"
+    return urlunsplit(parts._replace(netloc=netloc))
 
 
 def container_otlp_endpoint(raw: str | None) -> str:

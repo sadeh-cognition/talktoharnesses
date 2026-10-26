@@ -323,6 +323,8 @@ class ContainerProxy:
                 "HOST_GID": str(os.getgid()),
                 "TTH_SANDBOX_MOUNT_ROOTS": workspace,
                 "TTH_GATEWAY_NETWORK": self.network,
+                # Record the endpoints the gateways deny (tests/live/gateway_denials.py).
+                "TTH_GATEWAY_LOG_DENIED_PATHS": "1",
                 "TTH_TOKEN_USERNAME": TOKEN_USERNAME,
                 "TTH_TOKEN_OUTPUT_FILE": f"/var/lib/tth/token/{TOKEN_USERNAME}",
                 # The reaper also collects images on the shared daemon.

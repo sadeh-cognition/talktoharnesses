@@ -13,6 +13,7 @@ import os
 import pytest
 from tests.live.external_proxy import ProxyEnvironment, provider_environment
 from tests.live.gate import run_live_gate
+from tests.live.gateway_denials import ExpectedDenial
 from tests.live.helpers import (
     LiveHttp,
     unique_text_prompt,
@@ -52,5 +53,11 @@ async def test_live_prime_agent_through_tth_docker_sandbox(live_http: LiveHttp) 
         min_create_interactions=0,
         min_resume_interactions=0,
         use_shell=False,
+        # Its ipython kernel tries `uv python install`, which the sandbox has
+        # no egress for; the gate runs no Python.
+        expected_denials=(
+            ExpectedDenial("github.com", why="uv python install"),
+            ExpectedDenial("releases.astral.sh", why="uv python install"),
+        ),
         prompt_fn=unique_text_prompt,
     )

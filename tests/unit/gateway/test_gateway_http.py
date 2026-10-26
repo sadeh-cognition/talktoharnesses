@@ -540,6 +540,88 @@ async def test_denials_log_the_host_but_not_the_path_or_query(
     assert not any("hidden" in message or "secret" in message for message in messages)
 
 
+async def test_an_opted_in_gateway_records_denied_paths_but_not_queries(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from talktoharnesses.gateway import server
+
+    proxy = gateway(tmp_path)
+    denials = tmp_path / "denials.jsonl"
+    proxy.config = proxy.config.model_copy(
+        update={"log_denied_paths": True, "denials_file": str(denials)}
+    )
+    forged = flow("https://unapproved.example/")
+    forged.request.path = "/forged\nline path\x1b"
+    undecodable = tunnelled("api.openai.com", "/x", "POST")
+    undecodable.request.data.path = b"/v1/organization/\xff"
+    server.logger.addHandler(caplog.handler)
+    try:
+        proxy.http_connect(flow("https://unapproved.example/", "CONNECT"))
+        await proxy.requestheaders(flow("https://pypi.org:8443/hidden/path?token=secret"))
+        await proxy.requestheaders(forged)
+        # A path that is not UTF-8 is recorded too, and still denied.
+        await proxy.requestheaders(undecodable)
+    finally:
+        server.logger.removeHandler(caplog.handler)
+    assert undecodable.response is not None and undecodable.response.status_code == 403
+    records = [json.loads(line) for line in denials.read_text().splitlines()]
+    assert records == [
+        {"reason": "egress_denied", "host": "unapproved.example", "method": "", "path": ""},
+        {"reason": "port_denied", "host": "pypi.org", "method": "GET", "path": "/hidden/path"},
+        {
+            "reason": "egress_denied",
+            "host": "unapproved.example",
+            "method": "GET",
+            "path": "/forged\nline path\x1b",
+        },
+        {
+            "reason": "egress_denied",
+            "host": "api.openai.com",
+            "method": "POST",
+            "path": "/v1/organization/\udcff",
+        },
+    ]
+    # The log keeps only the host, whatever the opt-in records.
+    messages = [record.getMessage() for record in caplog.records]
+    assert not any("hidden" in message or "secret" in message for message in messages)
+    assert "secret" not in denials.read_text()
+
+
+@pytest.mark.parametrize("path", ["//[x/v1/organization", "//x/v1/messages"])
+async def test_a_target_urlsplit_misreads_is_denied(tmp_path: Path, path: str) -> None:
+    proxy = gateway(tmp_path)
+    request = tunnelled("api.openai.com", path, "POST")
+    await proxy.requestheaders(request)
+    assert request.response is not None and request.response.status_code == 403
+
+
+async def test_a_hook_that_raises_denies_instead_of_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from talktoharnesses.gateway import server
+
+    proxy = gateway(tmp_path)
+
+    def broken(*args: object) -> None:
+        raise RuntimeError("secret detail")
+
+    monkeypatch.setattr(server, "provider_route", broken)
+    request = tunnelled("api.openai.com", "/v1/responses", "POST")
+    await proxy.requestheaders(request)
+    assert request.response is not None and request.response.status_code == 403
+    assert json.loads(request.response.content or b"")["error"] == "gateway_error"
+    assert "provider_route" not in request.metadata
+    # A denial whose recording fails stays the same denial.
+    monkeypatch.undo()
+    proxy.config = proxy.config.model_copy(
+        update={"log_denied_paths": True, "denials_file": str(tmp_path / "missing" / "d")}
+    )
+    denied = flow("https://unapproved.example/")
+    await proxy.requestheaders(denied)
+    assert denied.response is not None and denied.response.status_code == 403
+    assert json.loads(denied.response.content or b"")["error"] == "egress_denied"
+
+
 async def test_split_event_stream_is_not_buffered(tmp_path: Path) -> None:
     proxy = gateway(tmp_path)
     request = flow(
@@ -679,6 +761,35 @@ async def test_successful_refresh_returns_handles_and_clears_secret_headers(tmp_
     assert "Set-Cookie" not in request.response.headers
     assert "refresh_lock" not in request.metadata
     assert proxy.vault.substitute(request.response.json()["access_token"], "openai") == "new-secret"
+
+
+async def test_a_refresh_response_the_vault_cannot_rewrite_never_reaches_the_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any error rewriting a token exchange's response denies it, not only the expected ones."""
+    proxy = gateway(tmp_path)
+    _, virtual = proxy.vault.snapshot()
+    assert virtual is not None
+    request = flow(
+        "https://auth.openai.com/oauth/token",
+        "POST",
+        **{"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    request.request.text = "refresh_token=" + virtual["tokens"]["refresh_token"]
+    await proxy.requestheaders(request)
+    proxy.request(request)
+
+    def changed_login(*args: object, **kwargs: object) -> None:
+        raise KeyError("tokens")
+
+    monkeypatch.setattr(proxy.vault, "refreshed", changed_login)
+    request.response = http.Response.make(200, '{"access_token":"new-secret"}')
+    proxy.responseheaders(request)
+    proxy.response(request)
+    assert request.response.status_code == 403
+    assert "new-secret" not in (request.response.text or "")
+    assert request.response.json()["error"] == "gateway_error"
+    assert "refresh_lock" not in request.metadata
 
 
 @pytest.mark.parametrize("existing_login", [False, True])
@@ -841,7 +952,7 @@ async def test_mcp_bridge_pipes_loopback_connections_to_the_relay_socket(
 ) -> None:
     import asyncio
 
-    from talktoharnesses.gateway.server import bridge_mcp_relay
+    from talktoharnesses.gateway.server import bridge_to_unix_socket
 
     socket_path = str(tmp_path / "relay.sock")
 
@@ -852,7 +963,7 @@ async def test_mcp_bridge_pipes_loopback_connections_to_the_relay_socket(
 
     relay = await asyncio.start_unix_server(echo, socket_path)
     bridge = await asyncio.start_server(
-        lambda reader, writer: bridge_mcp_relay(reader, writer, socket_path), "127.0.0.1", 0
+        lambda reader, writer: bridge_to_unix_socket(reader, writer, socket_path), "127.0.0.1", 0
     )
     async with relay, bridge:
         port = bridge.sockets[0].getsockname()[1]
@@ -863,7 +974,7 @@ async def test_mcp_bridge_pipes_loopback_connections_to_the_relay_socket(
         writer.close()
         # A missing relay closes the agent's connection instead of hanging.
         missing = await asyncio.start_server(
-            lambda r, w: bridge_mcp_relay(r, w, str(tmp_path / "absent.sock")), "127.0.0.1", 0
+            lambda r, w: bridge_to_unix_socket(r, w, str(tmp_path / "absent.sock")), "127.0.0.1", 0
         )
         async with missing:
             reader, writer = await asyncio.open_connection(
@@ -871,3 +982,117 @@ async def test_mcp_bridge_pipes_loopback_connections_to_the_relay_socket(
             )
             assert await reader.read() == b""
             writer.close()
+
+
+async def test_bridge_closes_connections_from_anyone_but_the_peer(tmp_path: Path) -> None:
+    import asyncio
+
+    from talktoharnesses.gateway.server import bridge_to_unix_socket
+
+    socket_path = str(tmp_path / "relay.sock")
+    reached: list[bytes] = []
+
+    async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        reached.append(await reader.read())
+        writer.close()
+
+    async with await asyncio.start_unix_server(relay, socket_path):
+        bridge = await asyncio.start_server(
+            lambda r, w: bridge_to_unix_socket(r, w, socket_path, peer="127.0.0.9"),
+            "127.0.0.1",
+            0,
+        )
+        async with bridge:
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", bridge.sockets[0].getsockname()[1]
+            )
+            assert await reader.read() == b""
+            writer.close()
+    assert reached == []
+
+
+def test_interfaces_include_the_loopback_network() -> None:
+    import ipaddress
+
+    from talktoharnesses.gateway.server import interface_networks
+
+    assert ipaddress.IPv4Interface("127.0.0.1/8") in interface_networks()
+
+
+async def test_services_listen_where_the_split_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scope address is the interface on the split's network, and only the split connects."""
+    import asyncio
+    import contextlib
+    import socket
+
+    from tth_types.sandbox import LocalService
+
+    from talktoharnesses.gateway import server
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    config = GatewayConfig(
+        revision=SandboxPolicyRevision(
+            ref=SandboxPolicyRef(id=uuid4(), revision=1),
+            policy=SandboxPolicy(
+                project_root="/repo",
+                local_services=(LocalService(name="pg", host="localhost", port=port),),
+            ),
+        ),
+        kind=HarnessKind.CODEX,
+        seed="scope",
+        control_token="host-only",
+        split_token="split-only",
+        # On the loopback network 127.0.0.0/8, so the gateway's address there is 127.0.0.1.
+        split_address="127.0.0.2",
+    )
+    (tmp_path / "services").mkdir()
+
+    async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writer.write(b"relay:" + await reader.read())
+        writer.close()
+
+    async with (
+        await asyncio.start_unix_server(relay, str(tmp_path / "services" / "pg.sock")),
+        contextlib.AsyncExitStack() as stack,
+    ):
+        [listener] = await server.serve_local_services(config, stack, state=str(tmp_path))
+        assert listener.sockets[0].getsockname() == ("127.0.0.1", port)
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", port, local_addr=("127.0.0.2", 0)
+        )
+        writer.write(b"ping")
+        writer.write_eof()
+        assert await reader.read() == b"relay:ping"
+        writer.close()
+        # Any other source address is not the split.
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        assert await reader.read() == b""
+        writer.close()
+    async with contextlib.AsyncExitStack() as stack:
+        assert await server.serve_local_services(gateway(tmp_path).config, stack) == []
+    monkeypatch.setattr(server, "interface_networks", list)
+    monkeypatch.setattr(server, "SCOPE_ADDRESS_ATTEMPTS", 2)
+    monkeypatch.setattr(server, "SCOPE_ADDRESS_DELAY", 0)
+    with pytest.raises(RuntimeError, match="No interface"):
+        await server.scope_address("172.20.0.2")
+    with pytest.raises(RuntimeError, match="not IPv4"):
+        await server.scope_address("fd00::2")
+
+
+def test_local_services_cannot_take_the_gateway_name_or_ports() -> None:
+    from pydantic import ValidationError
+    from tth_types.sandbox import LocalService
+
+    from talktoharnesses.gateway.routes import GATEWAY_HOST, GATEWAY_PORT, MCP_RELAY_PORT
+
+    for fields in (
+        {"name": GATEWAY_HOST.split(".")[0], "port": 5432},
+        {"name": "pg", "port": GATEWAY_PORT},
+        {"name": "pg", "port": MCP_RELAY_PORT},
+    ):
+        with pytest.raises(ValidationError):
+            LocalService.model_validate({"host": "localhost", **fields})

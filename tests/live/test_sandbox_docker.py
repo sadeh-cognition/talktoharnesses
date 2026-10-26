@@ -1,6 +1,6 @@
-"""Opt-in policy gateway gate using real Docker networking and synthetic credentials.
+"""Opt-in policy gateway gates using real Docker networking and synthetic credentials.
 
-TALKTOHARNESSES_SANDBOX_DOCKER=1 enables the test. Images are selected by
+TALKTOHARNESSES_SANDBOX_DOCKER=1 enables the tests. Images are selected by
 TTH_SANDBOX_IMAGE_TAG. No provider inference request is made.
 """
 
@@ -15,12 +15,13 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from tth_types.sandbox import SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
+from tth_types.sandbox import LocalService, SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
 
 from talktoharnesses.domain.enums import HarnessKind
-from talktoharnesses.gateway.routes import GATEWAY_HOST
+from talktoharnesses.gateway.routes import GATEWAY_HOST, MCP_RELAY_PORT
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.sandbox import SandboxConfig
+from talktoharnesses.remote.service_relay import stop_service_relay
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("TALKTOHARNESSES_SANDBOX_DOCKER") != "1",
@@ -170,6 +171,95 @@ async def test_gateway_boot_reuse_network_denials_and_command_guard(
         assert isinstance(command.output, bytes)
         assert json.loads(command.output)["allowed"] is False
     finally:
+        for suffix in ("-gateway", ""):
+            with suppress(NotFound):
+                client.containers.get(name + suffix).remove(force=True)
+        with suppress(NotFound):
+            client.networks.get(name + "-network").remove()
+        for suffix in ("-home", "-data"):
+            with suppress(NotFound):
+                client.volumes.get(name + suffix).remove()
+        client.close()
+
+
+async def test_local_service_reaches_the_host_loopback_by_name_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A policy's local service on the host's loopback is the split's only way to the host."""
+    import docker
+    from docker.errors import NotFound
+
+    async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        # Echo until the client half-closes, as a database answers its queries.
+        while chunk := await reader.read(65536):
+            writer.write(b"echo:" + chunk)
+            await writer.drain()
+        writer.close()
+
+    service = await asyncio.start_server(answer, "127.0.0.1", 0)
+    port = service.sockets[0].getsockname()[1]
+    other = await asyncio.start_server(answer, "127.0.0.1", 0)
+    unlisted = other.sockets[0].getsockname()[1]
+    root = tmp_path / "workspace"
+    root.mkdir()
+    revision = SandboxPolicyRevision(
+        ref=SandboxPolicyRef(id=uuid4(), revision=1),
+        policy=SandboxPolicy(
+            project_root=str(root),
+            local_services=(LocalService(name="echo-db", host="127.0.0.1", port=port),),
+        ),
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only-provider-key")
+    config = SandboxConfig.from_env({}).model_copy(
+        update={
+            "image_tag": os.environ.get("TTH_SANDBOX_IMAGE_TAG", "latest"),
+            "mount_roots": (str(root),),
+            "workspace_setup_enabled": False,
+        }
+    )
+    name = "tth-policy-test-" + uuid4().hex[:12]
+    manager = IsolatedSandbox(
+        config,
+        store=None,
+        revision=revision,
+        name=name,
+        roots=(str(root),),
+        state_root=tmp_path / "private",
+    )
+    client = docker.from_env()
+
+    def connect(host: str, target: int) -> tuple[int | None, bytes]:
+        script = (
+            "import socket, sys\n"
+            "s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5)\n"
+            "s.sendall(b'SELECT 1')\n"
+            "s.shutdown(socket.SHUT_WR)\n"
+            "sys.stdout.write(s.recv(100).decode())\n"
+        )
+        result = client.containers.get(name).exec_run(
+            ["/opt/tth/venv/bin/python", "-c", script, host, str(target)]
+        )
+        assert isinstance(result.output, bytes)
+        return result.exit_code, result.output
+
+    try:
+        async with service, other:
+            await manager.endpoint(HarnessKind.CODEX, (str(root),))
+            # exec_run blocks; the echo servers answer on this loop meanwhile.
+            exit_code, output = await asyncio.to_thread(connect, "echo-db", port)
+            assert exit_code == 0 and output == b"echo:SELECT 1", output
+            # The gateway answers to the name at no other port, and the host's
+            # other loopback services stay out of reach.
+            exit_code, _ = await asyncio.to_thread(connect, "echo-db", unlisted)
+            assert exit_code != 0
+            exit_code, _ = await asyncio.to_thread(connect, "host.docker.internal", unlisted)
+            assert exit_code != 0
+            # The MCP bridge listens on the gateway's loopback only.
+            exit_code, _ = await asyncio.to_thread(connect, GATEWAY_HOST, MCP_RELAY_PORT)
+            assert exit_code != 0
+    finally:
+        await asyncio.to_thread(stop_service_relay, manager.state)
         for suffix in ("-gateway", ""):
             with suppress(NotFound):
                 client.containers.get(name + suffix).remove(force=True)

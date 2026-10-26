@@ -13,6 +13,7 @@ import os
 import pytest
 from tests.live.external_proxy import ContainerProxy, ProxyEnvironment, provider_environment
 from tests.live.gate import run_live_gate
+from tests.live.gateway_denials import ExpectedDenial
 from tests.live.helpers import (
     LiveHttp,
     unique_text_prompt,
@@ -51,6 +52,13 @@ async def test_live_muse_through_tth_docker_sandbox(
         min_create_interactions=0,
         min_resume_interactions=0,
         use_shell=False,
+        # Muse 1.4.13 trades its login for a Meta Model API key here
+        # (`KeyMintManager`). Admitted, a real key would reach the sandbox: the
+        # gateway virtualizes only its token-exchange routes. Denied, Muse keeps
+        # using its login and every step passes (2026-10-26).
+        expected_denials=(
+            ExpectedDenial("api.meta.ai", "/muse-code/key", "mints an API key", method="POST"),
+        ),
         prompt_fn=unique_text_prompt,
     )
     # A native turn can finish even when its approval decision failed. Counting

@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import hmac
 import ipaddress
 import json
 import logging
 import socket
+import struct
 import sys
 from collections.abc import Callable
 from itertools import cycle, islice
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TextIO, cast
 from urllib.parse import parse_qs, urlencode
 
 from mitmproxy import http, options
@@ -41,7 +43,9 @@ from talktoharnesses.gateway.routes import (
     provider_route,
     public_address,
     same_host,
+    service_socket,
 )
+from talktoharnesses.gateway.streams import splice
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.StreamHandler())
@@ -50,6 +54,8 @@ logger.propagate = False
 
 CONNECTION_DENIED = "Sandbox policy denied this connection."
 PRIVATE_ADDRESS_DENIED = "Sandbox policy denied this address."
+# How much of a denied path log_denied_paths records.
+RECORDED_PATH_LIMIT = 200
 # A normal connect answers in well under a second; a lost SYN is resent at 1 s.
 CONNECT_RETRY_DELAY = 1.0
 CONNECT_ATTEMPTS = 4
@@ -69,6 +75,11 @@ class GatewayConfig(BaseModel):
     mount_sources: dict[str, str] = Field(default_factory=dict)
     api_keys: dict[str, str] = Field(default_factory=dict, repr=False)
     cursor_login_file: str = "/state/cursor-login.json"
+    # Also record each denial's method and path (never its query) in
+    # denials_file, one JSON object a line, to name an endpoint a provider CLI
+    # started calling. The log line keeps only the host.
+    log_denied_paths: bool = False
+    denials_file: str = "/state/denials.jsonl"
 
     @field_validator("split_address")
     @classmethod
@@ -101,9 +112,11 @@ class PolicyGateway:
             if config.kind is HarnessKind.CURSOR
             else None,
         )
+        # denials_file, opened on the first denial it records.
+        self._denials: TextIO | None = None
 
-    def _log_denial(self, reason: str, host: str) -> None:
-        # Record the host so denials can be diagnosed. Do not record paths, query
+    def _log_denial(self, reason: str, host: str, request: http.Request | None = None) -> None:
+        # Log the host so denials can be diagnosed. Do not log paths, query
         # strings, bodies or headers. They can contain credentials or arbitrary
         # text even when a request was denied.
         logger.warning(
@@ -113,9 +126,35 @@ class PolicyGateway:
             reason,
             host,
         )
+        if self.config.log_denied_paths:
+            path = method = ""
+            if request is not None and request.method != "CONNECT":
+                method, path = request.method, request.path.partition("?")[0]
+            # json.dumps escapes control characters and undecodable bytes, so a
+            # path can neither break the record nor make it unwritable.
+            self._record_denial(
+                {
+                    "reason": reason,
+                    "host": host,
+                    "method": method,
+                    "path": path[:RECORDED_PATH_LIMIT],
+                }
+            )
+
+    def _record_denial(self, record: dict[str, str]) -> None:
+        # Diagnostics only: a failed write must not change the denial or its
+        # reason. One line-buffered handle keeps each record to a single write.
+        try:
+            if self._denials is None:
+                self._denials = Path(self.config.denials_file).open(  # noqa: SIM115 -- kept open
+                    "a", encoding="utf-8", buffering=1
+                )
+            self._denials.write(json.dumps(record) + "\n")
+        except OSError as error:
+            logger.warning("denial_record_failed error=%s", type(error).__name__)
 
     def _deny(self, flow: http.HTTPFlow, reason: str = "egress_denied") -> None:
-        self._log_denial(reason, flow.request.host)
+        # The response first: whatever recording the denial raises, it stays denied.
         flow.response = http.Response.make(
             403,
             json.dumps(
@@ -127,8 +166,30 @@ class PolicyGateway:
             ).encode(),
             {"Content-Type": "application/json"},
         )
+        self._log_denial(reason, flow.request.host, flow.request)
+
+    def _fail_closed(self, flow: http.HTTPFlow, hook: str, error: Exception) -> None:
+        """Deny a flow whose hook raised: an unexpected error must never forward it.
+
+        mitmproxy logs a hook's exception and carries on with the flow, so
+        without this a raise anywhere before a denial would allow the request.
+        """
+        self._unlock(flow)
+        for key in ("provider_route", "control"):
+            flow.metadata.pop(key, None)
+        # The error's text can quote request values; its type cannot.
+        logger.warning("gateway_error hook=%s error=%s", hook, type(error).__name__)
+        with contextlib.suppress(Exception):
+            # _deny sets the response before anything in it can raise.
+            self._deny(flow, "gateway_error")
 
     def http_connect(self, flow: http.HTTPFlow) -> None:
+        try:
+            self._http_connect(flow)
+        except Exception as error:
+            self._fail_closed(flow, "http_connect", error)
+
+    def _http_connect(self, flow: http.HTTPFlow) -> None:
         if flow.request.host.lower().rstrip(".") not in self.admitted_hosts:
             self._deny(flow)
         elif flow.request.port != 443:
@@ -155,6 +216,12 @@ class PolicyGateway:
             stream.close()
 
     async def requestheaders(self, flow: http.HTTPFlow) -> None:
+        try:
+            await self._requestheaders(flow)
+        except Exception as error:
+            self._fail_closed(flow, "requestheaders", error)
+
+    async def _requestheaders(self, flow: http.HTTPFlow) -> None:
         request = flow.request
         path = normalized_path(request.path)
         if path is None:
@@ -256,6 +323,12 @@ class PolicyGateway:
             self._deny(flow, "credential_or_gateway_unavailable")
 
     def request(self, flow: http.HTTPFlow) -> None:
+        try:
+            self._request(flow)
+        except Exception as error:
+            self._fail_closed(flow, "request", error)
+
+    def _request(self, flow: http.HTTPFlow) -> None:
         if flow.response is not None or flow.metadata.get("control"):
             return
         request = flow.request
@@ -290,6 +363,13 @@ class PolicyGateway:
             self._deny(flow, "credential_proxy_unsupported")
 
     def server_connect(self, data: server_hooks.ServerConnectionHookData) -> None:
+        try:
+            self._server_connect(data)
+        except Exception as error:
+            data.server.error = CONNECTION_DENIED
+            logger.warning("gateway_error hook=server_connect error=%s", type(error).__name__)
+
+    def _server_connect(self, data: server_hooks.ServerConnectionHookData) -> None:
         address = data.server.address
         if address in ((self.config.split_address, 8010), ("127.0.0.1", MCP_RELAY_PORT)):
             return
@@ -312,8 +392,8 @@ class PolicyGateway:
             # addresses only.
             data.server.sni = address[0]
             return
-        self._log_denial(reason, address[0] if address else "")
         data.server.error = CONNECTION_DENIED
+        self._log_denial(reason, address[0] if address else "")
 
     def server_connect_error(self, data: server_hooks.ServerConnectionHookData) -> None:
         # GatewayEventLoop refused the name's DNS answers; mitmproxy passes on
@@ -337,6 +417,13 @@ class PolicyGateway:
             flow.response.stream = True
 
     def response(self, flow: http.HTTPFlow) -> None:
+        try:
+            self._response(flow)
+        except Exception as error:
+            # A token exchange's buffered response carries the real tokens.
+            self._fail_closed(flow, "response", error)
+
+    def _response(self, flow: http.HTTPFlow) -> None:
         if flow.response is None or flow.metadata.get("control"):
             return
         route: ProviderRoute | None = flow.metadata.get("provider_route")
@@ -368,27 +455,105 @@ class PolicyGateway:
         self._unlock(flow)
 
 
-async def bridge_mcp_relay(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, socket_path: str
+async def bridge_to_unix_socket(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    socket_path: str,
+    *,
+    peer: str | None = None,
 ) -> None:
-    """Pipe one loopback connection to the host MCP relay's Unix socket."""
+    """Pipe one accepted connection to a host relay's Unix socket.
+
+    With ``peer``, a connection from any other address is closed unanswered.
+    """
+    if peer is not None:
+        address = writer.get_extra_info("peername")
+        if not address or address[0] != peer:
+            writer.close()
+            return
     try:
-        upstream_reader, upstream_writer = await asyncio.open_unix_connection(socket_path)
+        upstream = await asyncio.open_unix_connection(socket_path)
     except OSError:
         writer.close()
         return
+    await splice((reader, writer), upstream)
 
-    async def pipe(source: asyncio.StreamReader, target: asyncio.StreamWriter) -> None:
-        try:
-            while chunk := await source.read(65536):
-                target.write(chunk)
-                await target.drain()
-        except OSError:
-            pass
-        finally:
-            target.close()
 
-    await asyncio.gather(pipe(reader, upstream_writer), pipe(upstream_reader, writer))
+_SIOCGIFADDR = 0x8915
+_SIOCGIFNETMASK = 0x891B
+SCOPE_ADDRESS_ATTEMPTS = 50
+SCOPE_ADDRESS_DELAY = 0.1
+
+
+def interface_networks() -> list[ipaddress.IPv4Interface]:
+    """Blocking; each network interface's IPv4 address and prefix (Linux ioctls)."""
+    found: list[ipaddress.IPv4Interface] = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        for _index, name in socket.if_nameindex():
+            request = struct.pack("256s", name.encode()[:15])
+            try:
+                address = fcntl.ioctl(probe.fileno(), _SIOCGIFADDR, request)[20:24]
+                netmask = fcntl.ioctl(probe.fileno(), _SIOCGIFNETMASK, request)[20:24]
+            except OSError:
+                # An interface without an IPv4 address.
+                continue
+            found.append(
+                ipaddress.IPv4Interface(f"{socket.inet_ntoa(address)}/{socket.inet_ntoa(netmask)}")
+            )
+    return found
+
+
+async def scope_address(split_address: str) -> str:
+    """The gateway's own address on the scope network, where only the split is.
+
+    The split's address is in the configuration and lies on the scope network
+    by construction (the proxy reads it from that network's settings), so the
+    gateway's interface whose subnet holds it is the scope network's. That
+    needs neither DNS (a gateway created on the default bridge has no embedded
+    resolver for its own alias) nor a configuration field older gateway images
+    would refuse. Docker connects the scope network before it starts the
+    gateway; the retries only cover an interface that is still coming up.
+    """
+    split = ipaddress.ip_address(split_address)
+    if split.version != 4:
+        # Scope networks are IPv4; interface_networks reads IPv4 only.
+        raise RuntimeError(f"The split address {split_address} is not IPv4.")
+    for _attempt in range(SCOPE_ADDRESS_ATTEMPTS):
+        for interface in interface_networks():
+            if split in interface.network and interface.ip != split:
+                return str(interface.ip)
+        await asyncio.sleep(SCOPE_ADDRESS_DELAY)
+    raise RuntimeError(f"No interface of this gateway is on the network of {split_address}.")
+
+
+async def serve_local_services(
+    config: GatewayConfig, stack: contextlib.AsyncExitStack, *, state: str = "/state"
+) -> list[asyncio.Server]:
+    """Listen for the policy's local services on the scope-network address only.
+
+    Not 0.0.0.0: the gateway is also on its egress network, where nothing may
+    reach the services. Connections from anyone but the split are closed, so a
+    neighbour routing to this address through the egress network gets nothing
+    either. The servers close with ``stack``, without waiting for open
+    connections: a database connection spliced through one never ends on its own.
+    """
+    services = config.revision.policy.local_services
+    if not services:
+        return []
+    address = await scope_address(config.split_address)
+    servers: list[asyncio.Server] = []
+    for service in services:
+        path = service_socket(state, service.name)
+
+        async def bridge(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter, path: str = path
+        ) -> None:
+            await bridge_to_unix_socket(reader, writer, path, peer=config.split_address)
+
+        server = await asyncio.start_server(bridge, address, service.port)
+        stack.callback(server.close)
+        servers.append(server)
+    return servers
 
 
 def _ip_literal(host: str) -> bool:
@@ -553,15 +718,22 @@ def gateway_master(config: GatewayConfig, opts: options.Options) -> DumpMaster:
 
 
 async def _serve(config: GatewayConfig) -> None:
-    # Loopback only: the agent reaches this solely through the MCP route above.
-    bridge = await asyncio.start_server(
-        lambda reader, writer: bridge_mcp_relay(reader, writer, MCP_RELAY_SOCKET),
-        "127.0.0.1",
-        MCP_RELAY_PORT,
-    )
-    opts = options.Options(listen_host="0.0.0.0", listen_port=GATEWAY_PORT, confdir="/state/ca")
-    master = gateway_master(config, opts)
-    async with bridge:
+    async with contextlib.AsyncExitStack() as stack:
+        # Loopback only: the agent reaches this solely through the MCP route above.
+        bridge = await asyncio.start_server(
+            lambda reader, writer: bridge_to_unix_socket(reader, writer, MCP_RELAY_SOCKET),
+            "127.0.0.1",
+            MCP_RELAY_PORT,
+        )
+        # Not the server's context: its exit waits for every open connection.
+        stack.callback(bridge.close)
+        try:
+            await serve_local_services(config, stack)
+        except (OSError, RuntimeError) as error:
+            # Provider egress and the split's control route stay up without them.
+            logger.warning("local_services_unavailable error=%s", error)
+        opts = options.Options(listen_host="0.0.0.0", listen_port=GATEWAY_PORT, confdir="/state/ca")
+        master = gateway_master(config, opts)
         await master.run()
 
 

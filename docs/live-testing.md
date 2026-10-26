@@ -74,7 +74,7 @@ N seconds.
 
 | Gate | Flag | Prerequisites | Proves |
 | --- | --- | --- | --- |
-| `tests/live/test_sandbox_docker.py` | `TALKTOHARNESSES_SANDBOX_DOCKER=1` | `tth-codex` image, network | gateway boot and reuse, alias repair, egress allow/deny, `--noproxy` and `git push` blocked, no API key in the container |
+| `tests/live/test_sandbox_docker.py` | `TALKTOHARNESSES_SANDBOX_DOCKER=1` | `tth-codex` image, network | gateway boot and reuse, alias repair, egress allow/deny, `--noproxy` and `git push` blocked, no API key in the container; a policy local service on the host loopback reached by name, other host ports not |
 | `tests/live/test_custom_sandbox_image_live.py` | `TALKTOHARNESSES_SANDBOX_DOCKER=1` | `tth-codex` image | a policy-derived image follows its base and superseded images are removed |
 | `tests/live/test_sandbox_workspace_live.py` | `TALKTOHARNESSES_SANDBOX_WORKSPACE=1` (`TALKTOHARNESSES_SANDBOX_WORKSPACE_KIND`, default `claude`) | the kind's image, network | repo-declared workspace setup provisions, skips, fails with its exit status, and is a no-op without a setup file |
 | `tests/live/test_split_claude_sandbox_echo.py`, `tests/live/test_split_opencode_sandbox_echo.py` | `TALKTOHARNESSES_SPLIT_INTEGRATION=1` | none (images build on demand) | the proxy journey through a sandboxed split, on-demand provisioning including the local image build, and process adoption |
@@ -121,6 +121,7 @@ kind supports:
 | `restricted_mode` | for kinds that advertise modes: a restrictive mode and the tool (`"shell"` or `"edit"`) it must block |
 | `pinned_outcomes` | steps that cannot verify on the kind, pinned at the outcome they reach (`"unverified"` or `"skipped"`), with the reason in a comment |
 | `override_model` | the per-turn model to switch to; by default one the probe advertises |
+| `expected_denials` | what the scope gateways may deny during the gate: host and path glob patterns (`ExpectedDenial` in `tests/live/gateway_denials.py`), each saying why denying it is harmless |
 
 Every step is recorded in a step report as `verified`, `unverified` (it ran
 but the provider gives no evidence), `skipped` with the reason, or `failed`
@@ -239,7 +240,21 @@ the steps after it. At the end the gate raises
    asking for it (approvals are denied, and none may name the file).
 9. Effort: a second harness with another advertised effort (preferring `low`)
    must start a session reporting it and complete a turn.
-10. Shut the worker down so no owned task, client, responder, process, or
+10. Gateway denials: every request or connection the scope gateways denied
+    during the gate must match `expected_denials`. Every live proxy runs with
+    `TTH_GATEWAY_LOG_DENIED_PATHS=1`, so each gateway records every denial,
+    with its method and path (never the query), in `denials.jsonl` in its
+    scope's state directory before the 403 leaves; the file outlives the
+    container a cold resume removes. `GatewayDenials` in
+    `tests/live/gateway_denials.py` reads every scope's file. An unexpected
+    denial fails the step with the endpoint named: admit the route in
+    `src/talktoharnesses/gateway/routes.py` if the CLI needs it, or add it to
+    the gate's list with the reason denying it is harmless. A failed live test
+    also lists every denial in its report, so a provider error that hides a
+    denied endpoint (Cursor's "Connection stalled", OpenCode's `Forbidden`)
+    names it. A gateway image without the `denied-paths` feature fails the
+    sandbox's preparation (`gateway_outdated`) rather than recording nothing.
+11. Shut the worker down so no owned task, client, responder, process, or
     descendant remains.
 
 Live tests may print probed versions, advisory status, and pass/fail state. They

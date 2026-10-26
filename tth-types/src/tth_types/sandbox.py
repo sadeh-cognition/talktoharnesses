@@ -91,6 +91,75 @@ class CommandRule(PolicyModel):
 
 IMAGE_DOCKERFILE_MAX_CHARS = 16_384
 
+_DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+# Names a sandbox already resolves, or must keep for TalkToHarnesses: its own
+# loopback and the other names Docker writes to its /etc/hosts (read before
+# DNS), the gateway's host label (tth-gateway.invalid) and the scope's
+# container names (tth-scope-<hash>, tth-scope-<hash>-gateway).
+_RESERVED_SERVICE_NAMES = frozenset(
+    {
+        "localhost",
+        "ip6-localhost",
+        "ip6-loopback",
+        "ip6-localnet",
+        "ip6-mcastprefix",
+        "ip6-allnodes",
+        "ip6-allrouters",
+        "tth-gateway",
+    }
+)
+_RESERVED_SERVICE_PREFIX = "tth-scope-"
+# The gateway's own listeners: GATEWAY_PORT and MCP_RELAY_PORT.
+_RESERVED_SERVICE_PORTS = frozenset({8080, 8081})
+# Only the proxy resolves the upstream host, so Compose-style underscores pass.
+_HOST_LABEL = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
+
+
+class LocalService(PolicyModel):
+    """A TCP service the proxy host reaches, forwarded into the policy's sandboxes."""
+
+    # One lowercase DNS label, no dots; the sandbox's hostname for the service.
+    name: str
+    # Hostname or IP literal the TTH proxy connects to; loopback allowed.
+    host: str
+    # The sandbox connects to name:port, the proxy to host:port.
+    port: int = Field(ge=1, le=65535)
+
+    @field_validator("name")
+    @classmethod
+    def service_label(cls, value: str) -> str:
+        if not re.fullmatch(_DNS_LABEL, value):
+            raise ValueError(
+                "Use one lowercase DNS label: letters, digits and inner hyphens, at most 63."
+            )
+        # Resolvers read an all-digit or 0x-prefixed name as an IPv4 number
+        # ("5432" is 0.0.21.56), so such a name would never reach the gateway.
+        if re.fullmatch(r"[0-9]+|0x[0-9a-f]*", value):
+            raise ValueError("A service name must not read as an IP address.")
+        if value in _RESERVED_SERVICE_NAMES or value.startswith(_RESERVED_SERVICE_PREFIX):
+            raise ValueError(f"The service name {value!r} is reserved.")
+        return value
+
+    @field_validator("host")
+    @classmethod
+    def upstream_host(cls, value: str) -> str:
+        value = value.lower()
+        try:
+            return str(ipaddress.ip_address(value))
+        except ValueError:
+            pass
+        value = value.removesuffix(".")
+        if len(value) > 253 or not re.fullmatch(rf"{_HOST_LABEL}(?:\.{_HOST_LABEL})*", value):
+            raise ValueError("Use a hostname or an IP address, without a port, scheme or path.")
+        return value
+
+    @field_validator("port")
+    @classmethod
+    def free_port(cls, value: int) -> int:
+        if value in _RESERVED_SERVICE_PORTS:
+            raise ValueError(f"Port {value} is the sandbox gateway's own.")
+        return value
+
 
 class SandboxPolicy(PolicyModel):
     """The editable rules for one project. Hard isolation cannot be disabled."""
@@ -111,6 +180,9 @@ class SandboxPolicy(PolicyModel):
     # project_root, named after it with a "-" suffix, that no Git repository
     # contains. Off, such a sibling is never mounted, whatever its name.
     run_directories: bool = False
+    # TCP services of the proxy host the policy's sandboxes reach by name,
+    # through their gateway; nothing else on the host or its networks is.
+    local_services: tuple[LocalService, ...] = ()
 
     @field_validator("project_root")
     @classmethod
@@ -142,6 +214,16 @@ class SandboxPolicy(PolicyModel):
             parse_image_instructions(value)
         return value
 
+    @field_validator("local_services")
+    @classmethod
+    def distinct_services(cls, value: tuple[LocalService, ...]) -> tuple[LocalService, ...]:
+        # One gateway address serves every service, so ports must differ too.
+        if len({service.name for service in value}) != len(value):
+            raise ValueError("Local service names must be unique.")
+        if len({service.port for service in value}) != len(value):
+            raise ValueError("Local service ports must be unique.")
+        return value
+
     @model_serializer(mode="wrap")
     def omit_unset_options(self, handler: SerializerFunctionWrapHandler):
         # Left out at their defaults, so readers built before the fields existed
@@ -154,6 +236,8 @@ class SandboxPolicy(PolicyModel):
             data.pop("image_dockerfile", None)
         if not self.run_directories:
             data.pop("run_directories", None)
+        if not self.local_services:
+            data.pop("local_services", None)
         return data
 
 

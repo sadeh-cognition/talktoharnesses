@@ -9,6 +9,7 @@ the splits' echo adapters (``echo_environment``).
 from __future__ import annotations
 
 import os
+from collections import Counter
 from collections.abc import AsyncIterator, Generator, Iterator
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from tests.live.external_proxy import (
     build_proxy_image,
 )
 from tests.live.fake_mcp import serve_fake_mcp
+from tests.live.gateway_denials import GatewayDenials, describe
 from tests.live.helpers import LIVE_DB_ENV, LIVE_STATE_ENV, LiveHttp
 from tests.live.report import REPORTS, format_reports
 
@@ -44,10 +46,16 @@ def pytest_runtest_makereport(
     """Attach the proxy's log tail to a failed gate; the proxy ran in a container."""
     del call
     report = yield
-    proxy = getattr(item, "funcargs", {}).get("container_proxy")
+    funcargs = getattr(item, "funcargs", {})
+    proxy = funcargs.get("container_proxy")
     if report.failed and isinstance(proxy, ContainerProxy):
         source = proxy.layout.log if proxy.layout.log.exists() else "container output"
         report.sections.append((f"proxy log ({source}, tail)", proxy.logs()[-_LOG_TAIL:]))
+    live = funcargs.get("live_http")
+    if report.failed and isinstance(live, LiveHttp):
+        # A denied endpoint often explains a failure the provider reports unclearly.
+        denials = Counter(live.denials.denials())
+        report.sections.append(("gateway denials", describe(denials) or "none"))
     return report
 
 
@@ -98,4 +106,9 @@ async def live_http(
     ):
         health = await client.health()
         assert health["status"] == "ok"
-        yield LiveHttp(client=client, workspace=container_proxy.layout.workspace, mcp=mcp)
+        yield LiveHttp(
+            client=client,
+            workspace=container_proxy.layout.workspace,
+            mcp=mcp,
+            denials=GatewayDenials(container_proxy.layout.state),
+        )
