@@ -13,7 +13,7 @@ import os
 import pytest
 from tests.live.external_proxy import ProxyEnvironment, provider_environment
 from tests.live.gate import run_live_gate
-from tests.live.helpers import LiveHttp
+from tests.live.helpers import CURSOR_GATE_MODEL, LiveHttp
 from tests.live.report import MissingUsage
 
 from talktoharnesses.domain.enums import HarnessKind
@@ -24,7 +24,6 @@ pytestmark = pytest.mark.skipif(
     reason="set TALKTOHARNESSES_LIVE_CURSOR_SANDBOX=1 to run the live Cursor sandbox test",
 )
 
-_MODEL = "composer-2.5[fast=false]"
 _MODE = "agent"
 
 
@@ -50,7 +49,7 @@ async def test_live_cursor_through_tth_docker_sandbox(live_http: LiveHttp) -> No
         configuration=HarnessConfiguration(
             kind=HarnessKind.CURSOR,
             working_directory=str(live_http.workspace),
-            model=_MODEL,
+            model=CURSOR_GATE_MODEL,
             mode=_MODE,
         ),
         # Cursor Agent offers its model no AskQuestion tool over ACP (2026.08.11

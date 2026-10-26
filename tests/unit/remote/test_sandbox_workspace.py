@@ -43,7 +43,7 @@ class FakeDocker:
         )
 
     def _get(self, name: str) -> Any:
-        return SimpleNamespace(id=f"container-{name}", image=SimpleNamespace(id="sha256:img"))
+        return SimpleNamespace(id=f"container-{name}", attrs={"Image": "sha256:img"})
 
     def _exec_create(self, container_id: str, cmd: list[str], **kwargs: Any) -> dict[str, str]:
         self.exec_create_calls.append({"container_id": container_id, "cmd": cmd, **kwargs})
@@ -219,6 +219,27 @@ def test_docker_errors_map_to_runner_error() -> None:
         _run(Broken([]))
 
     assert excinfo.value.details["reason"] == "runner_error"
+
+
+def test_runs_after_a_rebuild_removed_the_containers_image() -> None:
+    from docker.errors import ImageNotFound
+
+    class Rebuilt(FakeDocker):
+        def _get(self, name: str) -> Any:
+            container = super()._get(name)
+
+            class Container(SimpleNamespace):
+                @property
+                def image(self) -> Any:
+                    raise ImageNotFound("No such image: sha256:img")
+
+            return Container(**vars(container))
+
+    client = Rebuilt([(None, _phase(phase="absent"))])
+
+    assert _run(client).status == "absent"
+    cmd = client.exec_create_calls[0]["cmd"]
+    assert cmd[cmd.index("--image-id") + 1] == "sha256:img"
 
 
 def test_non_json_stderr_lines_are_ignored() -> None:

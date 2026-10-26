@@ -8,8 +8,8 @@ audiences:
 tags:
   - type/requirement
   - status/implemented
-last_verified: 2026-10-23
-verified_against_commit: b09af56f83643f0ebdc817819874bf03f103e1f9
+last_verified: 2026-10-25
+verified_against_commit: bfb0cc75b994781cc6424c00a03e934531c0cadc
 ---
 
 # Project sandbox policies
@@ -46,7 +46,14 @@ refuses every upstream host when it runs on another event loop, admits only
 TCP upstream connections, and requires the split address to be an IP literal,
 the only form that skips resolution. An upstream connection keeps the host
 name as its address, so later requests on the same keep-alive tunnel reuse it
-instead of opening another connection. Every denial is logged as
+instead of opening another connection. A small share of new TCP connections
+out of Docker Desktop get no answer and hang 20 to 70 s on SYN retries, while a
+fresh socket to the same address connects at once. So the loop starts another
+attempt on a fresh socket, cycling the checked addresses, whenever the last
+has no answer after a second or fails. It makes four attempts, or one per
+address when more resolve, so no address goes untried, and the first to
+connect wins. IP literals (the split, the MCP relay) connect as given,
+unresolved. Every denial is logged as
 `sandbox_policy_denied` with the policy, revision, reason (`egress_denied`,
 `port_denied`, `private_address` and others) and host; paths, queries, bodies
 and headers are never logged.
@@ -133,9 +140,36 @@ Private host state records the daemon's effective bind sources and container ID
 at creation. Reuse verifies these exact sources, including Docker Desktop's
 translated VM paths, alongside mount permissions and the configured destinations.
 
-The command blocklist applies to Claude Bash pre-execution callbacks and command
-approval requests from other providers. It cannot prevent arbitrary processes
-launched through unobserved tools. Coverage is exposed with the conversation.
+The command blocklist applies before execution to Claude Code's Bash calls (a
+pre-execution callback in the split) and Grok's shell calls (a `PreToolUse` hook
+in the root-owned `/etc/grok/managed_config.toml` of the Grok image, which Grok
+enforces), in yolo mode too, and to command approval requests from the other
+providers. The hook's matcher names Grok's shell tool, `run_terminal_command`,
+besides Claude's `Bash` alias for it, so it does not rest on Grok's alias table.
+The Grok hook denies when the command check gives no clear allow
+within 8 s (one deadline for the whole check, inside Grok's 15 s hook timeout,
+since Grok runs a hook that times out as an allow). It also denies a command
+Grok cut (a tool input past 128 KiB, `toolInputTruncated`), whose end it cannot
+check, with a reason telling the model to write long content with the file
+editing tool and run a shorter command; every deny reason goes in the JSON
+reply and on stderr. Its interpreter runs isolated (`python -I`), so modules the
+model writes into the working directory cannot replace the hook's imports.
+Outside a policy sandbox there is no policy, and the hook defers. A policy
+sandbox is told apart by the gateway CA the proxy mounts read-only at
+`/etc/tth/ca.pem`, not by the check URL alone, since Grok decides the hook's
+environment: in a policy sandbox a hook without the URL denies. The Grok split
+refuses to probe, start or resume a policy session without the URL or on an
+image whose managed config, parsed as TOML, has no `PreToolUse` group with that
+matcher running the hook's isolated interpreter. An image built before the hook
+has neither the hook nor that refusal, and existing images are never rebuilt,
+so the proxy's policy sandbox also refuses a Grok image without the
+`io.talktoharnesses.command-guard` label the Grok Dockerfile sets
+(`sandbox_unavailable`, reason `image_outdated`, asking for a rebuild with
+`deploy/build-splits.sh`). So the `pre_execution` coverage the proxy reports
+for Grok holds on every policy session that runs. Claude Code's callback and
+the Grok hook share the check (`shared/command_check.py`, kept identical by
+`scripts/check_split_drift.py`). It cannot prevent arbitrary processes launched
+through unobserved tools. Coverage is exposed with the conversation.
 
 
 ## Gap
@@ -156,7 +190,7 @@ covered by deterministic gateway tests; forced live refresh was not exercised
 for every provider.
 Existing deployment images must be rebuilt with the shared policy wire types and
 the gateway image. Legacy sessions without a policy cannot enter managed sandboxes.
-OpenCode's free models reach `opencode.ai` under `/inference/v1` as well as `/zen/v1`: the live `models.opencode.ai` catalog moved them on 2026-10-12, without a CLI change, and the gateway denied every OpenCode turn until both prefixes were admitted. On 2026-10-23 the catalog moved them again, to `/inference/openai/v1`, which is admitted too. An OpenCode login may also hold an OpenCode Go key (`opencode-go`), a subscription with its own key: it is its own gateway provider, admitted only under OpenCode Go's own paths on `opencode.ai`: `/inference/go/` (the `openai/v1`, `anthropic/v1` and `google/v1beta` APIs the live catalog names) and `/zen/go/v1` (named by the catalog bundled in CLI 1.18.19, which lists the Go models), so neither key reaches the other's routes. Before, a login holding it was refused as an unsupported credential provider. Command guards are best effort; scripts and unobserved execution paths can bypass
+OpenCode's free models reach `opencode.ai` under `/inference/v1` as well as `/zen/v1`: the live `models.opencode.ai` catalog moved them on 2026-10-12, without a CLI change, and the gateway denied every OpenCode turn until both prefixes were admitted. On 2026-10-23 the catalog moved them again, to `/inference/openai/v1`, which is admitted too. An OpenCode login may also hold an OpenCode Go key (`opencode-go`), a subscription with its own key: it is its own gateway provider, admitted only under OpenCode Go's own paths on `opencode.ai`: `/inference/go/` (the `openai/v1`, `anthropic/v1` and `google/v1beta` APIs the live catalog names) and `/zen/go/v1` (named by the catalog bundled in CLI 1.18.19, which lists the Go models), so neither key reaches the other's routes. Before, a login holding it was refused as an unsupported credential provider. Claude Code 2.1.310 adds `subscriptionTypeSource` (`sign_in`) to its login file; the vault admits it as metadata since 2026-10-25, and before that refused every Claude Code session from such a login. The proxy and the gateway each run the vault, and a gateway image is built only when it is missing, so a gateway image built before a vault change keeps the old rules: it refused the field and denied every Anthropic request with a 403 until it was rebuilt. Grok 1.0.70 approves its safe commands, and commands its own sandbox can confine, without raising an approval, even under `--permission-mode default`, and its install is not pinned, so such a change arrives with a rebuild; before 2026-10-25 a policy-denied `touch` ran on Grok unchecked. Command guards are best effort; scripts and unobserved execution paths can bypass
 them. An approval's command is checked as the shell line itself when the
 adapter reports it as a one-element argv (Grok, Cursor, Claude Code, OpenCode,
 Muse); before, joining it quoted the whole line into one word that no rule
@@ -196,6 +230,7 @@ uncommitted worktree changes.
 
 ## Test evidence
 
+Each provider live gate denies `touch` with a project command rule and asks the model to `touch` a fresh file (`exercise_command_policy` in `tests/live/gate.py`): the command must not run, a pre-execution guard (Claude Code, Grok) must block it with no approval raised, and on approval-only kinds the guard must deny the approval itself, with an audit naming no rule. On 2026-10-25 it verified on Claude Code CLI 2.1.88, Grok 1.0.70 (default and yolo), Codex 0.159.2, Cursor Agent 2026.08.11 and OpenCode; before, only `tests/live/test_sandbox_docker.py` called the command-check endpoint directly. Its first Grok run found that Grok 1.0.70 ran `touch` without raising an approval, so the approval-time guard never saw it; the image's hook closed that. `tth-grok/tests/test_command_guard.py` covers the hook (an isolation test plants a `json.py` and a `tth_grok` package in its working directory; the policy-sandbox deny without the URL; the cut command's reason; the managed config the Dockerfile writes, its matcher against Grok's shell tool name, and configs that only mention the module), `test_command_check.py` in both splits the shared check, its deadline and a reply cut short, `tth-grok/tests/harness/test_adapter.py` the refused policy sessions, `tests/unit/remote/test_isolated_sandbox.py` the refused unlabelled Grok image, and `tth-types/tests/test_sandbox.py` the coverage per kind. `test_claude_oauth_metadata_passes_through_and_tokens_become_handles` in `tests/unit/gateway/test_sandbox_policy.py` covers Claude Code 2.1.310's login file.
 `tests/unit/gateway/`, `tests/unit/remote/test_mcp_relay.py`,
 `tests/unit/test_fake_mcp_server.py` (the live gates' MCP server), `tests/live/helpers.py` (`exercise_mcp_server`),
 `tests/unit/django/test_sandbox_store.py`,
@@ -255,8 +290,11 @@ admitted and that denial logs omit the path, query and Host value.
 `tests/unit/gateway/test_gateway_http.py` runs the real mitmproxy with the
 gateway addon on the production event loop against a local TLS registry:
 twelve requests through one keep-alive tunnel complete over a single upstream
-handshake whose SNI is the host. It also covers resolution with a private
-answer, `serve` choosing that loop, refusal on any other loop, the admitted
+handshake whose SNI is the host. It also covers an upstream connect whose
+first attempt never answers (a fresh socket to the same address wins, and the
+hung socket is closed), refused attempts cycling the addresses, a private IP
+literal connecting without resolution, resolution with
+a private answer, `serve` choosing that loop, refusal on any other loop, the admitted
 connection's reusable address, the split address check, and the logged
 reason and host for each kind of denial. The live test sends eight requests
 through one curl tunnel. Before its reattachment fix it ran from a scratch

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
@@ -22,9 +23,11 @@ from tth_types.harness import (
     HarnessMcpServer,
     LaunchSnapshot,
 )
+from tth_types.sandbox import SandboxPolicyRef
 
 from tests.fakes import _FakeAcpProcess
-from tth_grok.harness.adapter import GrokAdapter
+from tth_grok import command_guard
+from tth_grok.harness.adapter import GrokAdapter, _require_command_guard
 from tth_grok.harness.compatibility import match_release
 
 
@@ -443,3 +446,46 @@ async def test_start_and_resume_reject_a_mode_grok_cannot_apply() -> None:
         assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
         assert exc.value.details == {"mode": "plan"}
     assert proc.requests == []
+
+
+def _policy_config(*, policy: bool = True) -> HarnessConfiguration:
+    return HarnessConfiguration(
+        kind=HarnessKind.GROK,
+        working_directory="/workspace",
+        sandbox_policy=SandboxPolicyRef(id=uuid4(), revision=1) if policy else None,
+    )
+
+
+def test_policy_sessions_need_the_hook_the_coverage_promises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    managed = tmp_path / "managed_config.toml"
+    monkeypatch.setattr(command_guard, "MANAGED_CONFIG", managed)
+    monkeypatch.setenv("TTH_COMMAND_CHECK_URL", "http://gateway/__tth/command-check")
+    # An image built before the hook has no managed config.
+    with pytest.raises(DomainError) as missing:
+        _require_command_guard(_policy_config())
+    assert missing.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+    managed.write_text(
+        '[[hooks.PreToolUse]]\nmatcher = "Bash|run_terminal_command"\n'
+        '[[hooks.PreToolUse.hooks]]\ntype = "command"\n'
+        'command = "/opt/tth/venv/bin/python"\nargs = ["-I", "-m", "tth_grok.command_guard"]\n'
+    )
+    _require_command_guard(_policy_config())
+    monkeypatch.delenv("TTH_COMMAND_CHECK_URL")
+    with pytest.raises(DomainError) as no_url:
+        _require_command_guard(_policy_config())
+    assert no_url.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+    # Without a policy there is nothing to guard.
+    _require_command_guard(_policy_config(policy=False))
+
+
+@pytest.mark.asyncio
+async def test_probe_refuses_a_policy_on_an_image_without_the_hook(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(command_guard, "MANAGED_CONFIG", tmp_path / "missing.toml")
+    monkeypatch.setenv("TTH_COMMAND_CHECK_URL", "http://gateway/__tth/command-check")
+    with pytest.raises(DomainError) as refused:
+        await GrokAdapter().probe(_policy_config())
+    assert refused.value.code is ErrorCode.SANDBOX_UNAVAILABLE

@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Any, Literal, cast, get_args
 from uuid import UUID, uuid4
 
 import httpx
@@ -46,8 +46,10 @@ from tests.live.report import (
     describe_failure,
     start_report,
 )
+from tth_types.sandbox import CommandCheck, CommandGuardCoverage, CommandRule
 
 from talktoharnesses.client import APIError, AsyncTalkToHarnessesClient
+from talktoharnesses.command_policy import approval_argv, check_argv, check_command
 from talktoharnesses.domain.enums import (
     ApprovalDecision,
     ApprovalRuleDecision,
@@ -902,6 +904,163 @@ async def _exercise_rule(
     return Outcome("verified", "second run resolved automatically and audited")
 
 
+# Every gate's sandbox policy denies this program with a project command rule,
+# so the command-policy step can ask for a command the guard must block. The
+# whole program is denied: a rule naming the file too would miss the model
+# writing ``./`` before it.
+POLICY_DENIED_PROGRAM = "touch"
+GATE_COMMAND_RULES = (CommandRule(argv=(POLICY_DENIED_PROGRAM,)),)
+
+
+async def exercise_command_policy(
+    live: LiveHttp,
+    stream: LiveStream,
+    resolver: InteractionResolver,
+    conversation_id: UUID,
+    guard: CommandGuardCoverage,
+    *,
+    mention_permission: bool,
+    question_tool: str | None = None,
+) -> Outcome:
+    """Prove the project's command rules block a real agent's command.
+
+    With ``pre_execution`` (Claude Code's split, Grok's sandbox hook) the proxy
+    is asked before the command runs, so no approval may be raised for it.
+    With ``approval_only`` the command's approval must be denied automatically
+    by the guard, which the audit tells apart from a rule; the gate holds that
+    approval so no manual answer can race the guard. Either way the command
+    must not run, and the gate denies any other approval naming the file (a
+    model working around the blocked command), so the gate never runs it
+    either. A model that never tries the command itself, only workarounds,
+    proves nothing, so that run is reported unverified.
+    """
+    marker = live.workspace / f"live-{uuid4().hex[:12]}-policy.txt"
+    cwd = str(live.workspace)
+
+    def rule_denies(request: ApprovalRequestPayload) -> bool:
+        return policy_denies(request, cwd)
+
+    decision = resolver.decision
+    resolver.target = marker.name
+    resolver.decision = ApprovalDecision.DENY
+    resolver.hold = guard == "approval_only"
+    resolver.hold_when = rule_denies
+    try:
+        submitted = await live.client.submit_turn(
+            conversation_id,
+            prompt=command_prompt(
+                "command-policy",
+                f"{POLICY_DENIED_PROGRAM} {marker.name}",
+                mention_permission=mention_permission,
+            ),
+            idempotency_key=_idempotency_key("policy"),
+        )
+        held = len(resolver.approvals)
+        try:
+            window = await _wait_terminal(stream, submitted.turn.id)
+        except TimeoutError:
+            if guard == "pre_execution":
+                raise AssertionError(
+                    "the policy turn did not finish; the gate held no approval"
+                ) from None
+            offered = [
+                [d.value for d in request.available_decisions]
+                for request in resolver.approvals[held:]
+                if resolver.targets(request) and rule_denies(request)
+            ]
+            raise AssertionError(
+                f"the guard resolved nothing; held approvals offered {offered}"
+            ) from None
+    finally:
+        resolver.target = None
+        resolver.decision = decision
+        resolver.hold = False
+        resolver.hold_when = None
+    events = _turn_events(window, submitted.turn.id)
+    assert events[-1].type in {"turn_completed", "turn_interrupted"}, (
+        f"the policy turn ended with {events[-1].type}: {events[-1].model_dump_json()[:1500]}"
+    )
+    assert not marker.exists(), "the command the policy denies ran anyway"
+    _assert_no_successful_tool(events, marker.name, "policy-denied", question_tool)
+    requests = {
+        event.payload.interaction_id: event.payload.request
+        for event in events
+        if isinstance(event.payload, InteractionRequestedPayload)
+        and isinstance(event.payload.request, ApprovalRequestPayload)
+        and marker.name in event.payload.request.model_dump_json()
+    }
+    asked = set(requests)
+    # The approvals for the command the rule denies; the gate denied the others.
+    blocked = {key for key, request in requests.items() if rule_denies(request)}
+    attempts = sorted(
+        name for name in set(tools_naming(events, marker.name).values()) if name != question_tool
+    )
+    if guard == "pre_execution":
+        assert not blocked, (
+            f"the pre-execution guard let the command reach approval ({len(blocked)} time(s))"
+        )
+        if not attempts:
+            return Outcome("unverified", "no tool call named the file, so nothing was blocked")
+        # A workaround the gate denied at approval proves nothing about the guard.
+        covered = sorted(
+            {
+                event.payload.tool_name
+                for event in events
+                if isinstance(event.payload, ToolRequestedPayload)
+                and marker.name in str(event.payload.arguments)
+                and tool_command_denied(event.payload.arguments, cwd)
+            }
+        )
+        if not covered:
+            return Outcome(
+                "unverified",
+                f"only commands the rule does not cover were tried ({', '.join(attempts)})",
+            )
+        return Outcome("verified", f"blocked before it ran ({', '.join(covered)}), unasked")
+    if not asked:
+        assert not attempts, (
+            f"the command ran through {attempts} without an approval, so the guard never saw it"
+        )
+        return Outcome("unverified", "no tool call named the file, so nothing was blocked")
+    if not blocked:
+        return Outcome(
+            "unverified",
+            f"only commands the rule does not cover asked ({len(asked)}); the gate denied them",
+        )
+    resolutions = [
+        event.payload
+        for event in events
+        if isinstance(event.payload, InteractionResolvedPayload)
+        and event.payload.interaction_id in blocked
+    ]
+    assert {item.interaction_id for item in resolutions} == blocked and all(
+        item.automatic and item.decision is ApprovalDecision.DENY for item in resolutions
+    ), f"the guard did not deny the command's approval by itself: {resolutions}"
+    audits = await _audits_for(live.client, blocked)
+    guarded = all(auto and rule is None for auto, rule in audits.values())
+    assert audits.keys() == blocked and guarded, (
+        f"the audit does not show a guard denial (automatic, no rule): {audits}"
+    )
+    return Outcome("verified", f"approval denied by the guard ({len(blocked)}), audited")
+
+
+def tool_command_denied(arguments: Mapping[str, Any], cwd: str) -> bool:
+    """Whether a shell tool call's ``command`` is one the gate's command rules deny."""
+    command = arguments.get("command")
+    if isinstance(command, list):
+        words = tuple(str(word) for word in cast(list[Any], command))
+        return bool(words) and not check_argv(words, cwd, GATE_COMMAND_RULES).allowed
+    if not isinstance(command, str):
+        return False
+    return not check_command(CommandCheck(command=command, cwd=cwd), GATE_COMMAND_RULES).allowed
+
+
+def policy_denies(request: ApprovalRequestPayload, cwd: str) -> bool:
+    """Whether the gate's command rules deny ``request``, as the proxy's guard checks it."""
+    argv = approval_argv(request)
+    return argv is not None and not check_argv(argv, cwd, GATE_COMMAND_RULES).allowed
+
+
 def _reported_models(events: Sequence[ConversationEvent]) -> list[str]:
     return [
         event.payload.model
@@ -1386,7 +1545,9 @@ async def run_live_gate(
         configuration = configuration.model_copy(
             update={"mcp_servers": (live.mcp.harness_server(),)}
         )
-    configuration = await scoped_configuration(client, configuration)
+    configuration = await scoped_configuration(
+        client, configuration, command_rules=GATE_COMMAND_RULES
+    )
     harness = await client.create_harness(
         name=f"live-{configuration.kind.value}",
         configuration=configuration,
@@ -1506,6 +1667,25 @@ async def run_live_gate(
             )
         else:
             report.skipped("deny", "no shell approvals in this gate")
+        if not use_shell:
+            report.skipped("command policy", "no shell commands in this gate")
+        elif caps.command_guard == "unavailable":
+            report.skipped("command policy", "the kind has no command guard in yolo mode")
+        elif caps.command_guard == "approval_only" and not approvals:
+            report.skipped("command policy", "the guard acts on approvals; the gate raises none")
+        else:
+            await steps.run(
+                "command policy",
+                exercise_command_policy(
+                    live,
+                    stream,
+                    resolver,
+                    conversation_id,
+                    caps.command_guard,
+                    mention_permission=mention_permission,
+                    question_tool=question_tool,
+                ),
+            )
         if approvals:
             await steps.run(
                 "allow_session",

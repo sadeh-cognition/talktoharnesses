@@ -47,6 +47,9 @@ async def test_live_claude_through_tth_docker_sandbox(live_http: LiveHttp) -> No
         features=frozenset({"steer", "interrupt", "multi_interaction", "mcp", "effort", "modes"}),
         model_evidence="message",
         restricted_mode=("plan", "edit"),
+        # Told it is in plan mode, the model may decline the write instead of trying it
+        # (CLI 2.1.88 once tried to leave plan mode, was blocked, and declined).
+        pinned_outcomes={"restricted mode": "unverified"},
         mention_permission=False,
         prompt_fn=_claude_prompt,
     )

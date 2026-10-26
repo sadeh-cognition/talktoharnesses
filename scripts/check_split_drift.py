@@ -79,6 +79,7 @@ VENDORED_SOURCE: dict[str, bool] = {
     "sessions.py": True,
     "settings.py": False,
     "shared/__init__.py": False,
+    "shared/command_check.py": False,
     "shared/compatibility.py": False,
     "shared/effort.py": False,
     "shared/logs.py": False,
@@ -98,6 +99,7 @@ VENDORED_SOURCE: dict[str, bool] = {
 VENDORED_TESTS: dict[str, bool] = {
     "acp/test_framing.py": False,
     "acp/test_jsonrpc.py": False,
+    "test_command_check.py": False,
     "test_effort.py": False,
     "test_logging_config.py": False,
     "test_private_env.py": False,

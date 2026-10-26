@@ -10,6 +10,8 @@ import json
 import logging
 import socket
 import sys
+from collections.abc import Callable
+from itertools import cycle, islice
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qs, urlencode
@@ -48,6 +50,9 @@ logger.propagate = False
 
 CONNECTION_DENIED = "Sandbox policy denied this connection."
 PRIVATE_ADDRESS_DENIED = "Sandbox policy denied this address."
+# A normal connect answers in well under a second; a lost SYN is resent at 1 s.
+CONNECT_RETRY_DELAY = 1.0
+CONNECT_ATTEMPTS = 4
 
 
 class GatewayConfig(BaseModel):
@@ -386,6 +391,14 @@ async def bridge_mcp_relay(
     await asyncio.gather(pipe(reader, upstream_writer), pipe(upstream_reader, writer))
 
 
+def _ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
 class GatewayEventLoop(asyncio.SelectorEventLoop):
     """Event loop whose outbound name resolution only yields public addresses.
 
@@ -395,6 +408,14 @@ class GatewayEventLoop(asyncio.SelectorEventLoop):
     transports. IP literals are not resolved, and ``server_connect`` admits
     none besides the split and MCP relay addresses. Passive lookups only bind
     the gateway's own listening sockets and are left alone.
+
+    A small share of new TCP connections out of Docker Desktop get no SYN-ACK
+    and hang 20 to 70 s on SYN retries, while a fresh socket to the same
+    address connects at once. Clients that open a tunnel per request (Cursor)
+    met that on nearly every cold start, so an upstream connect starts another
+    attempt on a fresh socket, cycling the addresses, whenever the last one
+    has no answer after ``CONNECT_RETRY_DELAY`` or fails; the first to connect
+    wins.
     """
 
     async def getaddrinfo(
@@ -427,6 +448,87 @@ class GatewayEventLoop(asyncio.SelectorEventLoop):
         if not public:
             raise socket.gaierror(socket.EAI_NONAME, PRIVATE_ADDRESS_DENIED)
         return addresses
+
+    async def create_connection(  # pyrefly: ignore[bad-override]
+        self,
+        protocol_factory: Callable[[], asyncio.BaseProtocol],
+        host: str | None = None,
+        port: int | None = None,
+        *,
+        local_addr: tuple[str, int] | None = None,
+        **kwargs: Any,
+    ) -> tuple[asyncio.Transport, asyncio.BaseProtocol]:
+        # mitmproxy passes only a host, a port and an empty local address. IP
+        # literals (the split, the MCP relay) are connected as given, unresolved.
+        if host is None or local_addr is not None or kwargs or _ip_literal(host):
+            return await cast(Any, super()).create_connection(
+                protocol_factory, host, port, local_addr=local_addr, **kwargs
+            )
+        addresses = await self.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        connected = await self._connect_first(addresses)
+        return await super().create_connection(protocol_factory, sock=connected)
+
+    async def _connect_first(
+        self,
+        addresses: list[tuple[socket.AddressFamily, socket.SocketKind, int, str, Any]],
+    ) -> socket.socket:
+        # Not asyncio.staggered: mitmproxy runs eager tasks, and before
+        # Python 3.12.7 (gh-124309) a staggered race never starts under them.
+        running: set[asyncio.Task[socket.socket]] = set()
+        errors: list[BaseException] = []
+
+        async def first_connected(timeout: float | None) -> socket.socket | None:
+            done, _pending = await asyncio.wait(
+                running, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            running.difference_update(done)
+            winner = None
+            for task in done:
+                if task.exception() is not None:
+                    errors.append(cast(BaseException, task.exception()))
+                elif winner is None:
+                    winner = task.result()
+                else:
+                    task.result().close()
+            return winner
+
+        try:
+            # Every address gets an attempt, as the stdlib connect gives it.
+            attempts = max(CONNECT_ATTEMPTS, len(addresses))
+            for address in islice(cycle(addresses), attempts):
+                running.add(self.create_task(self._connect_socket(address)))
+                # A failure starts the next attempt at once, silence after the delay.
+                if winner := await first_connected(CONNECT_RETRY_DELAY):
+                    return winner
+            while running:
+                if winner := await first_connected(None):
+                    return winner
+        finally:
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
+            for task in running:
+                # An attempt can connect after the winner was chosen.
+                if not task.cancelled() and task.exception() is None:
+                    task.result().close()
+        if len({type(error) for error in errors}) == 1:
+            raise errors[0]
+        raise OSError(f"Multiple exceptions: {', '.join(map(str, errors))}")
+
+    async def _connect_socket(
+        self,
+        address: tuple[socket.AddressFamily, socket.SocketKind, int, str, Any],
+    ) -> socket.socket:
+        family, kind, proto, _name, sockaddr = address
+        connection = socket.socket(family, kind, proto)
+        try:
+            connection.setblocking(False)
+            await self.sock_connect(connection, sockaddr)
+        except BaseException:
+            # Losing attempts are cancelled; their sockets must not leak.
+            connection.close()
+            raise
+        return connection
 
 
 def gateway_master(config: GatewayConfig, opts: options.Options) -> DumpMaster:

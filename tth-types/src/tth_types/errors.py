@@ -75,6 +75,9 @@ _SANDBOX_UNAVAILABLE_REASONS: Final[dict[str, str]] = {
     "custom_image_build_failed": (
         "the sandbox policy's image instructions failed to build; check TalkToHarnesses server logs"
     ),
+    "image_outdated": (
+        "sandbox image predates the project command guard; rebuild it with deploy/build-splits.sh"
+    ),
     "build_context_missing": (
         "sandbox image is missing and no build context is available; "
         "build it with deploy/build-splits.sh"

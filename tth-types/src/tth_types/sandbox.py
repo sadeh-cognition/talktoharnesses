@@ -197,6 +197,12 @@ def command_guard_coverage(
 ) -> CommandGuardCoverage:
     if policy is None:
         return "unavailable"
-    if kind is HarnessKind.CLAUDE:
+    # Claude Code's split and Grok's sandbox hook ask the guard before every
+    # shell command runs, in yolo too; other kinds' guards see approvals only.
+    # The kind alone decides because no policy session runs Grok without the
+    # hook: the proxy's policy sandbox refuses a Grok image whose label does not
+    # declare it (an image built before the hook), and the split refuses a
+    # policy session when the hook is not registered or the check URL is unset.
+    if kind in {HarnessKind.CLAUDE, HarnessKind.GROK}:
         return "pre_execution"
     return "unavailable" if yolo else "approval_only"

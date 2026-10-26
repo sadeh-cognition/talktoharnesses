@@ -143,7 +143,7 @@ async def set_cursor_config_option(
                 raise DomainError(
                     ErrorCode.PROVIDER_INCOMPATIBLE,
                     "Cursor rejected configuration option",
-                    details={"config_id": config_id, "remote_code": exc.code},
+                    details={"config_id": config_id, "value": value, "remote_code": exc.code},
                 ) from exc
             await asyncio.sleep(_SET_CONFIG_RETRY_DELAY)
     new_options = parse_cursor_config_options(result)

@@ -49,6 +49,7 @@ Concurrent setups of one directory by different kinds are not serialized (the lo
 - `workspace_setup_started` and `workspace_setup_completed` bracket a run; nothing is emitted for a missing script or a matching stamp.
 - Every split image carries `uv`, Node 22, `npm` and `corepack`; interpreter and package caches persist on `/data`.
 - The harness process environment carries neither `TTH_SPLIT_TOKEN` nor `DJANGO_SETTINGS_MODULE`.
+- Setup still runs in a sandbox whose image a rebuild has since replaced; the stamp uses the image id the container recorded.
 
 ## Implementation evidence
 

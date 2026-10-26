@@ -280,7 +280,9 @@ def run_setup(
 
     try:
         container = client.containers.get(container_name)
-        image_id = str(container.image.id)
+        # The recorded id, not ``container.image``: that resolves it through the
+        # image API, which 404s once a rebuild has replaced the running image.
+        image_id = str(container.attrs["Image"])
         command = runner_command(
             working_directory=working_directory,
             timeout=timeout,

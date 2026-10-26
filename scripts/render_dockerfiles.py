@@ -47,6 +47,24 @@ RUN mkdir -p /etc/codex \\
     && printf 'allow_remote_control = false\\n' > /etc/codex/requirements.toml \\
     && chmod 0644 /etc/codex/config.toml /etc/codex/requirements.toml"""
 
+GROK_SYSTEM_CONFIG = """\
+# Grok runs some shell commands without asking (its safe commands, and those
+# its own sandbox confines), so the project command guard could not see them
+# at approval time. A PreToolUse hook asks the guard before every shell
+# command runs; hooks in this root-owned file are enforced, so a user's or a
+# model's config cannot turn it off. -I keeps the hook's interpreter off the
+# working directory, where the model can write modules it would import.
+RUN mkdir -p /etc/grok \\
+    && printf '%s\\n' '[[hooks.PreToolUse]]' 'matcher = "Bash|run_terminal_command"' \\
+       '[[hooks.PreToolUse.hooks]]' 'type = "command"' \\
+       'command = "/opt/tth/venv/bin/python"' \\
+       'args = ["-I", "-m", "tth_grok.command_guard"]' 'timeout = 15' \\
+       > /etc/grok/managed_config.toml \\
+    && chmod 0644 /etc/grok/managed_config.toml
+# A policy sandbox refuses a Grok image without this label: one built before
+# the hook would run shell commands the guard never sees.
+LABEL io.talktoharnesses.command-guard="pre-tool-use-hook\""""
+
 CURSOR_INSTALL = """\
 # Pinned versioned artifact (the cursor.com/install script always installs
 # latest, which can run ahead of the adapter's verified matrix).
@@ -123,7 +141,7 @@ class Split:
 SPLITS: dict[str, Split] = {
     split.kind: split
     for split in (
-        Split("grok", root_installs=(GROK_INSTALL, RTK_INSTALL)),
+        Split("grok", root_installs=(GROK_INSTALL, RTK_INSTALL), root_config=(GROK_SYSTEM_CONFIG,)),
         Split(
             "cursor",
             # Pyright's nodeenv Node needs libatomic.so.1 (not in slim).

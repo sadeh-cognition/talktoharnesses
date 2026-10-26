@@ -10,6 +10,7 @@ never represented here; callers must exclude them before construction.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
@@ -61,6 +62,31 @@ class HandoffDocument(BaseModel):
     model_config = FROZEN
 
     entries: tuple[HandoffEntry, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class HandoffMark:
+    """What tells two reads of one conversation's retained handoff apart.
+
+    Retained rows are only ever added, by a turn, or deleted, by retention; a
+    finished turn's rows do not change. So the entry counts and the highest
+    indexes move whenever the handoff does, and persistence reads them without
+    loading the rows.
+    """
+
+    messages: int
+    tools: int
+    last_turn: int | None
+    last_item: int | None
+
+
+def handoff_mark(document: HandoffDocument) -> HandoffMark:
+    return HandoffMark(
+        messages=sum(isinstance(entry, HandoffMessage) for entry in document.entries),
+        tools=sum(isinstance(entry, HandoffTool) for entry in document.entries),
+        last_turn=max((entry.turn_order_index for entry in document.entries), default=None),
+        last_item=max((entry.order_index for entry in document.entries), default=None),
+    )
 
 
 def handoff_sort_key(entry: HandoffMessage | HandoffTool) -> tuple[int, int, str]:

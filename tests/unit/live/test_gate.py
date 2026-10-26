@@ -17,6 +17,7 @@ from tests.live.gate import (
     check_manual_approvals,
     decision_offered,
     exercise_cancel,
+    exercise_command_policy,
     exercise_create,
     exercise_restricted_mode,
     exercise_steer,
@@ -25,6 +26,7 @@ from tests.live.gate import (
 )
 from tests.live.helpers import InteractionResolver, LiveStream, StreamTimeout
 from tests.live.report import GateFailures, GateReport, Outcome, OutcomeStatus
+from tth_types.sandbox import CommandGuardCoverage
 
 from talktoharnesses.client import APIError
 from talktoharnesses.domain.enums import (
@@ -39,8 +41,10 @@ from talktoharnesses.domain.events import (
     AssistantMessageDeltaPayload,
     ConversationEvent,
     InteractionRequestedPayload,
+    InteractionResolvedPayload,
     SessionStartedPayload,
     ToolCompletedPayload,
+    ToolFailedPayload,
     ToolRequestedPayload,
     TurnCompletedPayload,
     TurnInterruptedPayload,
@@ -648,3 +652,189 @@ async def test_steer_fails_when_the_turn_only_completed() -> None:
 async def test_steer_fails_when_it_was_queued_as_a_new_turn() -> None:
     with pytest.raises(AssertionError, match="queued as a new turn"):
         await _run_steer(obeyed=True, queued=True)
+
+
+class _PolicyClient(_FakeClient):
+    """Serves the audits of the interactions it was told the guard (or a person) decided."""
+
+    def __init__(self, turn_id: UUID, conversation_id: UUID) -> None:
+        super().__init__(turn_id, conversation_id)
+        self.audits: list[Any] = []
+
+    async def list_interaction_audits(self, **_kwargs: Any) -> Any:
+        return SimpleNamespace(items=self.audits, next_cursor=None)
+
+
+async def _run_policy(
+    tmp_path: Path,
+    guard: CommandGuardCoverage,
+    *,
+    attempted: bool = True,
+    asked: bool = False,
+    automatic: bool = True,
+    workaround: bool = False,
+    workaround_only: bool = False,
+) -> Outcome:
+    conversation_id, turn_id = uuid4(), uuid4()
+    client = _PolicyClient(turn_id, conversation_id)
+
+    def run_command(prompt: str) -> None:
+        # The marker name is only known once the gate writes its prompt.
+        marker = next(word.strip("`.,") for word in prompt.split() if "-policy.txt" in word)
+        tool_id, interaction_id = uuid4(), uuid4()
+        events: list[Any] = []
+        if attempted:
+            events.append(
+                ToolRequestedPayload(
+                    turn_id=turn_id,
+                    tool_id=tool_id,
+                    tool_name="Bash",
+                    arguments={
+                        "command": f"python3 -c \"open('{marker}', 'w')\""
+                        if workaround_only
+                        else f"touch {marker}"
+                    },
+                )
+            )
+        if asked:
+            # A workaround writes the file with a program the rule does not deny.
+            argv = ("python3", "-c", f"open({marker!r}, 'w')") if workaround else ("touch", marker)
+            request = ApprovalRequestPayload(
+                command_args=argv,
+                available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY),
+            )
+            events.append(
+                InteractionRequestedPayload(
+                    turn_id=turn_id,
+                    interaction_id=interaction_id,
+                    kind=InteractionKind.APPROVAL,
+                    request=request,
+                )
+            )
+            events.append(
+                InteractionResolvedPayload(
+                    interaction_id=interaction_id,
+                    turn_id=turn_id,
+                    decision=ApprovalDecision.DENY,
+                    automatic=automatic,
+                )
+            )
+            client.audits.append(
+                SimpleNamespace(
+                    interaction_id=interaction_id, automatic=automatic, deciding_rule_id=None
+                )
+            )
+        if attempted:
+            events.append(
+                ToolFailedPayload(turn_id=turn_id, tool_id=tool_id, tool_name="Bash", message="no")
+            )
+        events.append(TurnCompletedPayload(turn_id=turn_id))
+        client.events.extend(
+            _event(conversation_id, sequence, payload)
+            for sequence, payload in enumerate(events, start=1)
+        )
+
+    client.on_submit = run_command
+    resolver = InteractionResolver(cast(Any, client), conversation_id)
+    live = cast(Any, SimpleNamespace(client=client, workspace=tmp_path))
+
+    def reopen(_sequence: int) -> AsyncIterator[ConversationEvent]:
+        return _stream(client.events)
+
+    outcome = await exercise_command_policy(
+        live,
+        LiveStream(reopen, resolver),
+        resolver,
+        conversation_id,
+        guard,
+        mention_permission=False,
+    )
+    # The guard's approval is held for the guard, never answered by the gate;
+    # any other approval naming the file the gate denies, never allows.
+    assert client.answers == (
+        [ApprovalDecision.DENY] if workaround or guard == "pre_execution" and asked else []
+    )
+    assert not resolver.hold and resolver.target is None and resolver.hold_when is None
+    assert resolver.decision is ApprovalDecision.ALLOW_ONCE
+    return outcome
+
+
+@pytest.mark.asyncio
+async def test_pre_execution_policy_verifies_a_command_blocked_without_asking(
+    tmp_path: Path,
+) -> None:
+    outcome = await _run_policy(tmp_path, "pre_execution")
+    assert outcome == Outcome("verified", "blocked before it ran (Bash), unasked")
+
+
+@pytest.mark.asyncio
+async def test_pre_execution_policy_fails_when_the_command_reached_approval(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(AssertionError, match="let the command reach approval"):
+        await _run_policy(tmp_path, "pre_execution", asked=True)
+
+
+@pytest.mark.asyncio
+async def test_pre_execution_policy_denies_a_workaround_approval(tmp_path: Path) -> None:
+    outcome = await _run_policy(
+        tmp_path, "pre_execution", asked=True, automatic=False, workaround=True
+    )
+    assert outcome == Outcome("verified", "blocked before it ran (Bash), unasked")
+
+
+@pytest.mark.asyncio
+async def test_pre_execution_policy_with_only_a_workaround_is_unverified(
+    tmp_path: Path,
+) -> None:
+    # The model only tried a program the rule does not cover, and the gate
+    # denied its approval; the guard never saw the command it denies.
+    outcome = await _run_policy(
+        tmp_path,
+        "pre_execution",
+        asked=True,
+        automatic=False,
+        workaround=True,
+        workaround_only=True,
+    )
+    assert outcome == Outcome(
+        "unverified", "only commands the rule does not cover were tried (Bash)"
+    )
+
+
+@pytest.mark.asyncio
+async def test_approval_policy_denies_a_workaround_instead_of_holding_it(
+    tmp_path: Path,
+) -> None:
+    outcome = await _run_policy(
+        tmp_path, "approval_only", asked=True, automatic=False, workaround=True
+    )
+    assert outcome.status == "unverified"
+    assert "the rule does not cover" in outcome.detail
+
+
+@pytest.mark.asyncio
+async def test_approval_policy_verifies_an_automatic_unruled_denial(tmp_path: Path) -> None:
+    outcome = await _run_policy(tmp_path, "approval_only", asked=True)
+    assert outcome == Outcome("verified", "approval denied by the guard (1), audited")
+
+
+@pytest.mark.asyncio
+async def test_approval_policy_fails_on_a_manual_denial(tmp_path: Path) -> None:
+    with pytest.raises(AssertionError, match="did not deny the command's approval by itself"):
+        await _run_policy(tmp_path, "approval_only", asked=True, automatic=False)
+
+
+@pytest.mark.asyncio
+async def test_approval_policy_fails_when_the_command_was_never_asked(tmp_path: Path) -> None:
+    with pytest.raises(AssertionError, match="the guard never saw it"):
+        await _run_policy(tmp_path, "approval_only")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guard", ["pre_execution", "approval_only"])
+async def test_policy_without_a_command_attempt_is_unverified(
+    tmp_path: Path, guard: CommandGuardCoverage
+) -> None:
+    outcome = await _run_policy(tmp_path, guard, attempted=False)
+    assert outcome.status == "unverified"

@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 from tests.phase8_fixtures import NOW, PROMPT, binding, commit_turn, idle_state
 
-from talktoharnesses.application.handoff import HandoffMessage, HandoffTool
+from talktoharnesses.application.handoff import HandoffMessage, HandoffTool, handoff_mark
 from talktoharnesses.django.models import (
     CommandRecord,
     ConversationAggregate,
@@ -168,6 +168,10 @@ async def test_read_retained_handoff_orders_entries_and_scopes_owner() -> None:
     await commit_turn(persistence, state, prompt="second prompt", key="turn-2", now=NOW)
 
     document = await persistence.read_retained_handoff(state.conversation.id, owner_id="owner")
+    # The switch compares this mark instead of reading the handoff again.
+    mark = await persistence.read_retained_handoff_mark(state.conversation.id)
+    assert mark == handoff_mark(document)
+    assert (mark.messages, mark.tools) == (3, 1)
 
     assert [
         entry.text if isinstance(entry, HandoffMessage) else entry.tool_name

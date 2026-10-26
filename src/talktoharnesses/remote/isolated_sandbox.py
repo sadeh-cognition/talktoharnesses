@@ -162,6 +162,9 @@ class IsolatedSandbox(SandboxManager):
         lock, :meth:`_split_image` then finds the image built.
         """
         super()._ensure_image(kind)
+        # Existing images are never rebuilt, so one built before the kind's
+        # command guard hook would run here without it.
+        docker_ops.require_command_guard_hook(self._docker_client(kind), kind, self._image(kind))
         if self.revision.policy.image_dockerfile is not None:
             self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
             with self._split_image(self._docker_client(kind), kind):

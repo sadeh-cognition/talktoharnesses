@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 from uuid import uuid4
@@ -44,7 +45,7 @@ from talktoharnesses.providers.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from talktoharnesses.remote.adapter import RemoteHarnessAdapter
+from talktoharnesses.remote.adapter import RemoteHarnessAdapter, _raise_split_error
 from talktoharnesses.remote.handle import RemoteProcessHandle
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.sandbox import SplitEndpoint
@@ -538,6 +539,37 @@ async def test_unknown_split_error_code_keeps_message_and_details() -> None:
         "status": 422,
         "split_code": "validation_error",
     }
+
+
+@pytest.mark.parametrize(
+    ("code", "level", "quoted"),
+    [
+        (ErrorCode.PROVIDER_INCOMPATIBLE.value, logging.WARNING, True),
+        # A request-validation message quotes the request body.
+        ("validation_error", logging.WARNING, False),
+        # Closing a session the split already dropped is expected.
+        (ErrorCode.NOT_FOUND.value, logging.DEBUG, True),
+    ],
+)
+def test_split_errors_are_logged_without_request_text(
+    caplog: pytest.LogCaptureFixture, code: str, level: int, quoted: bool
+) -> None:
+    message = (
+        "1 validation error for TurnRequest\nprompt\n  Input should be a valid string "
+        "[type=string_type, input_value='secret, input_type=prompt', input_type=list]"
+    )
+    error = SplitError(code=code, message=message)
+    caplog.set_level(logging.DEBUG, logger="talktoharnesses.remote.adapter")
+    with pytest.raises(DomainError) as raised:
+        _raise_split_error(httpx.Response(422, content=error.model_dump_json()))
+    [record] = caplog.records
+    assert record.levelno == level
+    assert code in record.getMessage()
+    # Callers log the raised error's message with a traceback, too.
+    for text in (record.getMessage(), str(raised.value)):
+        assert ("secret" in text) is quoted
+        # What diagnoses the drift stays: the field and the error type.
+        assert "prompt" in text and "type=string_type" in text
 
 
 async def test_non_json_split_error_is_generic_protocol_error() -> None:

@@ -7,7 +7,7 @@ import contextlib
 import logging
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from typing import TypedDict
+from typing import Any, TypedDict
 from uuid import UUID, uuid4
 
 from talktoharnesses.application.conflict_retry import retry_on_conflict
@@ -21,14 +21,14 @@ from talktoharnesses.application.event_dispatcher import (
     mark_command_delivery_started,
 )
 from talktoharnesses.application.faults import FaultCallback, FaultPoint, checkpoint
-from talktoharnesses.application.handoff import render_handoff
+from talktoharnesses.application.handoff import HandoffMark, handoff_mark, render_handoff
 from talktoharnesses.application.observability import get_observability
 from talktoharnesses.application.persistence import (
     TERMINAL_COMMAND_STATUSES,
     Persistence,
 )
 from talktoharnesses.application.publisher import CommittedEventPublisher
-from talktoharnesses.domain.enums import ActivityStatus, CommandKind, CommandStatus, ErrorCode
+from talktoharnesses.domain.enums import CommandKind, CommandStatus, ErrorCode
 from talktoharnesses.domain.errors import DomainError, public_message
 from talktoharnesses.domain.events import (
     ConversationEvent,
@@ -49,6 +49,7 @@ from talktoharnesses.domain.transitions import (
     ConversationState,
     apply_steer,
     commit_switch,
+    conversation_busy,
     fail_switch,
     fail_turn,
     start_turn,
@@ -87,6 +88,8 @@ TRANSIENT_STARTUP_ERRORS = frozenset(
     }
 )
 MAX_TRANSIENT_STARTUP_ATTEMPTS = 3
+# Commits of a switch whose version moved for nothing that changes it.
+SWITCH_COMMIT_ATTEMPTS = 3
 
 
 def _startup_error_is_retryable(exc: BaseException, command: Command) -> bool:
@@ -105,6 +108,22 @@ class _FenceCommitKwargs(TypedDict, total=False):
 
 
 _PendingHarnessInput = tuple[HarnessEvent, datetime, EventOrigin]
+
+
+# What committing events moves, which a switch does not decide on: the version
+# and event sequence, and the outgoing session's dedupe state, which the
+# switch resets anyway.
+_SWITCH_INDIFFERENT: Any = {
+    "conversation": {"version", "next_event_sequence", "updated_at"},
+    "seen_native_ids": True,
+    "seen_stream_offsets": True,
+    "split_stream": True,
+}
+
+
+def _switch_basis(state: ConversationState) -> dict[str, Any]:
+    """What a switch decided on in ``state``."""
+    return state.model_dump(exclude=_SWITCH_INDIFFERENT)
 
 
 def _event_origin(managed: ManagedRuntime | None, state: ConversationState) -> EventOrigin:
@@ -738,11 +757,8 @@ class CommandProcessor:
         state = state.model_copy(update={"commands": commands})
         if state.binding is None:
             raise DomainError(ErrorCode.INVALID_STATE, "conversation has no binding")
-        if (
-            state.active_turn is not None
-            or state.queued_turn is not None
-            or any(a.status is ActivityStatus.RUNNING for a in state.activities.values())
-        ):
+        seeded_handoff = handoff_mark(prepared.handoff)
+        if conversation_busy(state):
             logger.info(
                 "deferring switch until conversation is idle conversation=%s command=%s",
                 conversation_id,
@@ -815,41 +831,53 @@ class CommandProcessor:
                     fence=self._fences.get(conversation_id),
                 )
 
-            now = self._clock()
-            result = commit_switch(
-                state,
-                new_binding=ConversationHarnessBinding(
-                    id=binding_id,
-                    conversation_id=conversation_id,
-                    kind=configuration.kind,
-                    configuration=configuration,
-                    harness_instance_id=harness_instance_id,
-                    native_session_id=candidate.session.native_session_id,
-                    launch_snapshot=candidate.launch,
-                    created_at=now,
-                ),
-                now=now,
-            )
-            settled = self._settled(command, now=now)
-            commands = dict(result.state.commands)
-            commands[settled.id] = settled
-            committed = await self._persistence.commit_harness_switch(
-                conversation_id,
-                state.conversation.version,
-                result.state.model_copy(
-                    update={
-                        "commands": commands,
-                        # The new native session starts with an empty dedupe set.
-                        "seen_native_ids": frozenset(),
-                        "seen_stream_offsets": frozenset(),
-                    }
-                ),
-                result.events,
-                command=settled,
-                process=candidate.process_record,
-                launch_history_entry=candidate.launch,
-                **self._fence_kwargs(conversation_id),
-            )
+            attempts = 0
+            while True:
+                attempts += 1
+                now = self._clock()
+                result = commit_switch(
+                    state,
+                    new_binding=ConversationHarnessBinding(
+                        id=binding_id,
+                        conversation_id=conversation_id,
+                        kind=configuration.kind,
+                        configuration=configuration,
+                        harness_instance_id=harness_instance_id,
+                        native_session_id=candidate.session.native_session_id,
+                        launch_snapshot=candidate.launch,
+                        created_at=now,
+                    ),
+                    now=now,
+                )
+                settled = self._settled(command, now=now)
+                commands = dict(result.state.commands)
+                commands[settled.id] = settled
+                try:
+                    committed = await self._persistence.commit_harness_switch(
+                        conversation_id,
+                        state.conversation.version,
+                        result.state.model_copy(
+                            update={
+                                "commands": commands,
+                                # The new native session starts with an empty dedupe set.
+                                "seen_native_ids": frozenset(),
+                                "seen_stream_offsets": frozenset(),
+                            }
+                        ),
+                        result.events,
+                        command=settled,
+                        process=candidate.process_record,
+                        launch_history_entry=candidate.launch,
+                        **self._fence_kwargs(conversation_id),
+                    )
+                    break
+                except DomainError as exc:
+                    if (
+                        exc.code is not ErrorCode.OPTIMISTIC_CONFLICT
+                        or attempts == SWITCH_COMMIT_ATTEMPTS
+                    ):
+                        raise
+                    state = await self._reprepare_switch(state, seeded_handoff, command, exc)
         except asyncio.CancelledError:
             # Closing the candidate is non-negotiable even during shutdown.
             await asyncio.shield(self._runtime.close_candidate(binding_id))
@@ -879,6 +907,31 @@ class CommandProcessor:
                     conversation_id,
                 )
         self._ensure_pump(conversation_id)
+
+    async def _reprepare_switch(
+        self,
+        prepared: ConversationState,
+        seeded_handoff: HandoffMark,
+        command: Command,
+        conflict: DomainError,
+    ) -> ConversationState:
+        """The switch's state at the conversation's current version, or ``conflict``.
+
+        The outgoing runtime can commit while the candidate is seeded (a
+        silence warning, say), which moves the version but not what the
+        switch decided on. The switch goes on only if nothing else changed and
+        the retained handoff it seeded is still the conversation's.
+        """
+        fresh = await self._persistence.get_worker_snapshot(command.conversation_id)
+        commands = dict(fresh.commands)
+        commands[command.id] = command
+        fresh = fresh.model_copy(update={"commands": commands})
+        if _switch_basis(fresh) != _switch_basis(prepared):
+            raise conflict
+        handoff = await self._persistence.read_retained_handoff_mark(command.conversation_id)
+        if handoff != seeded_handoff:
+            raise conflict
+        return fresh
 
     async def _fail_switch(self, command: Command, exc: BaseException) -> None:
         """Settle the switch command and publish only harness_switch_failed."""

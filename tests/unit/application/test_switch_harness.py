@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -28,6 +28,7 @@ from talktoharnesses.domain import (
 from talktoharnesses.domain.enums import TurnStatus
 from talktoharnesses.domain.events import ConversationEvent, ProviderWarningPayload
 from talktoharnesses.domain.models import Command, Message, Turn
+from talktoharnesses.domain.transitions import ConversationState
 from talktoharnesses.providers.registry import AdapterRegistry
 from talktoharnesses.runtime.manager import RuntimeManager
 from talktoharnesses.runtime.policy import RuntimePolicy
@@ -347,6 +348,104 @@ async def test_switch_rejects_candidate_when_prepared_version_changes(
     (candidate_adapter,) = adapters[created:]
     assert candidate_adapter.closed is True
     assert (await persistence.read_retained_handoff(cid)).entries == ()
+    await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_switch_commits_over_a_warning_committed_while_seeding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The outgoing runtime can commit a silence warning while the candidate
+    # is seeded; the handoff the candidate got is still the conversation's.
+    service, persistence, publisher, adapters = _service(tmp_path)
+    cid, target_id = await _conversation_on_grok(service, tmp_path)
+    _seed_retained_turn(persistence, cid)
+
+    original_seed = service._runtime.seed_candidate
+
+    async def seed_then_warn(candidate: object, handoff: str) -> None:
+        await original_seed(candidate, handoff)  # type: ignore[arg-type]
+        current = await persistence.get_worker_snapshot(cid)
+        changed = append_events(
+            current,
+            _now(),
+            [ProviderWarningPayload(message="no stdout activity", code="provider_silence")],
+        )
+        await persistence.commit_turn_batch(
+            cid, current.conversation.version, changed[0], changed[1]
+        )
+
+    monkeypatch.setattr(service._runtime, "seed_candidate", seed_then_warn)
+    await service.switch_harness("owner", cid, harness_id=target_id, idempotency_key="k1")
+    claimed = await _claim(persistence, CommandKind.SWITCH_HARNESS)
+    service.processor._worker_id = "worker-1"
+
+    await service.processor._execute_command(claimed)
+
+    after = await persistence.get_worker_snapshot(cid)
+    assert after.binding is not None
+    assert after.binding.kind is HarnessKind.CODEX
+    assert [e.type for e in publisher.events if e.type.startswith("harness_switch")] == [
+        "harness_switched"
+    ]
+    assert persistence.commands[claimed.id].status is CommandStatus.SETTLED
+    assert any(e.type == "provider_warning" for e in persistence.events[cid])
+    await service.stop()
+
+
+def _archived(state: ConversationState) -> ConversationState:
+    conversation = state.conversation.model_copy(update={"archived_at": _now()})
+    return state.model_copy(update={"conversation": conversation})
+
+
+def _with_second_switch(state: ConversationState) -> ConversationState:
+    [switch] = [c for c in state.commands.values() if c.kind is CommandKind.SWITCH_HARNESS]
+    second = switch.model_copy(update={"id": uuid4(), "status": CommandStatus.ACCEPTED})
+    return state.model_copy(update={"commands": {**state.commands, second.id: second}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [_archived, _with_second_switch])
+async def test_switch_fails_over_any_other_change_committed_while_seeding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: Callable[[ConversationState], ConversationState],
+) -> None:
+    # Only what committing events moves is retried over; an archive or another
+    # accepted switch is a change the switch did not decide on.
+    service, persistence, publisher, _adapters = _service(tmp_path)
+    cid, target_id = await _conversation_on_grok(service, tmp_path)
+    _seed_retained_turn(persistence, cid)
+    before = await persistence.get_worker_snapshot(cid)
+    assert before.binding is not None
+    original_seed = service._runtime.seed_candidate
+
+    async def seed_then_change(candidate: object, handoff: str) -> None:
+        await original_seed(candidate, handoff)  # type: ignore[arg-type]
+        current = await persistence.get_worker_snapshot(cid)
+        changed = append_events(
+            change(current),
+            _now(),
+            [ProviderWarningPayload(message="no stdout activity", code="provider_silence")],
+        )
+        await persistence.commit_turn_batch(
+            cid, current.conversation.version, changed[0], changed[1]
+        )
+
+    monkeypatch.setattr(service._runtime, "seed_candidate", seed_then_change)
+    await service.switch_harness("owner", cid, harness_id=target_id, idempotency_key="k1")
+    claimed = await _claim(persistence, CommandKind.SWITCH_HARNESS)
+    service.processor._worker_id = "worker-1"
+
+    await service.processor._execute_command(claimed)
+
+    after = await persistence.get_worker_snapshot(cid)
+    assert after.binding is not None
+    assert after.binding.id == before.binding.id
+    assert [e.type for e in publisher.events if e.type.startswith("harness_switch")] == [
+        "harness_switch_failed"
+    ]
     await service.stop()
 
 

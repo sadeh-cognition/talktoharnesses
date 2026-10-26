@@ -10,6 +10,7 @@ from typing import Any, cast
 
 import bashlex
 from bashlex.errors import ParsingError
+from tth_types.harness import ApprovalRequestPayload, CommandApprovalAction
 from tth_types.sandbox import CommandCheck, CommandDecision, CommandRule
 
 _parser: Any = bashlex
@@ -252,6 +253,13 @@ def _is_shell_line(argv: tuple[str, ...], cwd: str) -> bool:
     if len(argv) != 1 or not any(char in _SHELL_SYNTAX for char in argv[0]):
         return False
     return not os.path.exists(os.path.join(cwd, argv[0]))
+
+
+def approval_argv(request: ApprovalRequestPayload) -> tuple[str, ...] | None:
+    """The argv the command guard checks for an approval, if it names a command."""
+    if isinstance(request.action, CommandApprovalAction):
+        return request.action.argv
+    return request.command_args
 
 
 def check_argv(

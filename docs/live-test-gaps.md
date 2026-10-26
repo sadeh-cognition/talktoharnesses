@@ -72,13 +72,30 @@ before a queued steer ran; both are fixed and pass steer live.
 - **Nested activity:** no kind advertises it, so
   `exercise_nested_activity` in `tests/live/gate.py` never runs. Subagent handling (Claude's Task tool,
   OpenCode child sessions) has no live coverage.
-- **Command policy against a real agent:** Claude's pre-execution check
-  (`tth-claude/src/tth_claude/harness/rtk_hook.py:78`) and approval-time
+- **Command policy against a real agent:** **Status (2026-10-25): fixed.**
+  Every gate's sandbox policy now denies `touch` with a project command rule,
+  and the `command policy` step (`exercise_command_policy` in
+  `tests/live/gate.py`) asks the model to `touch` a fresh file. It verified
+  live on every shell gate: Claude Code and Grok (default and yolo) block it
+  before it runs; Codex, Cursor and OpenCode deny its approval through the
+  guard, audited with no rule. Its first Grok run found a hole: Grok 1.0.70
+  ran `touch` without asking (it approves its safe commands, and commands its
+  own sandbox confines, by itself), so the approval-time guard never saw it.
+  The Grok image now enforces a `PreToolUse` hook
+  (`tth-grok/src/tth_grok/command_guard.py`) that asks the guard
+  before every shell command, which makes Grok's coverage `pre_execution`.
+  Its matcher later became `Bash|run_terminal_command` and the image gained
+  the `io.talktoharnesses.command-guard` label the policy sandbox requires.
+  Both Grok gates passed on that image on 2026-10-26, the command-policy step
+  blocking `run_terminal_command` before it ran, unasked.
+  Before: Claude's pre-execution check
+  (`tth-claude/src/tth_claude/harness/rtk_hook.py`) and approval-time
   blocking (`approval_is_blocked`,
-  `src/talktoharnesses/django/sandbox_policies.py:105`) are untested live.
+  `src/talktoharnesses/django/sandbox_policies.py:105`) were untested live.
   `tests/live/test_sandbox_docker.py` only calls the check endpoint directly
   with curl, and `e5e3fb6` changed the policy parser.
-- **Yolo** is only tested on Grok. Claude's yolo mode (`bypassPermissions`) is
+- **Yolo** is only tested on Grok, whose guard is proven there since
+  2026-10-25 (its hook runs in yolo too). Claude's yolo mode (`bypassPermissions`) is
   supposed to keep the pre-execution guard (`command_guard_coverage` in
   `tth-types/src/tth_types/sandbox.py`), and that's unproven.
 - **Modes:** only one restrictive mode per kind. Untested: Claude
@@ -145,10 +162,58 @@ before a queued steer ran; both are fixed and pass steer live.
 - `latest_verified` in `SUPPORTED_HARNESSES.md` is stale (Grok 1.0.13,
   OpenCode 1.2.27) even though newer CLIs pass.
 
+## 5. Cursor is flaky in its sandbox (2026-10-25)
+
+About half the cold-container Cursor runs fail: the probe exceeds the split's
+60 s `start_resume_timeout`, a session start exceeds the proxy's, or a turn
+ends with Cursor's own "RetriableError: Connection stalled".
+
+Cause, found 2026-10-25 by timing the probe's workload in fresh containers on
+a live scope's network and instrumenting its gateway:
+
+- Only the first probe in a split process is slow: effort discovery
+  (`_EFFORT_CACHE` in `tth_cursor/harness/probe.py`) opens four ACP sessions
+  and sets each of about 46 models. That takes about 25 s with or without the
+  gateway, which leaves 35 s of the 60 s budget.
+- Through a proxy, Cursor opens a new CONNECT tunnel for nearly every request
+  (`global-agent`'s `HttpsProxyAgent`, and `connect-es` sends
+  `Connection: close`): about 200 to 300 new upstream TCP connections to
+  `api2.cursor.sh` per probe, each living about 0.7 s. Direct, Cursor reuses a
+  few.
+- A small share of new TCP connections from Docker Desktop get no SYN-ACK and
+  hang for one of Linux's SYN retry steps (about 21, 36 or 69 s) before they
+  connect. A fresh socket to the same address 1.5 s later connected in
+  0.12 s in 15 of 17 such cases. So the stall belongs to the one connection
+  (its source port), not to the address or the server. mitmproxy's
+  `asyncio.open_connection` waits on that one attempt, and several of
+  Cursor's workers stall together.
+- Ten alternating runs of the probe workload: through the gateway, 5 stalled
+  (3 past 60 s, longest 71 s); direct, 3 stalled (longest 32 s, none past 60 s).
+  DNS answered in under 0.1 s throughout, and raw bursts of 600 TLS connects
+  saw no long stall. Turns stall the same way, since every request needs a
+  fresh connection.
+
+Fixed 2026-10-25 in the gateway: `GatewayEventLoop.create_connection` starts
+another attempt on a fresh socket, cycling the checked addresses, whenever the
+last one has no answer after `CONNECT_RETRY_DELAY` (1 s) or fails. It makes
+four attempts, or one per address when more resolve, and the first to connect
+wins. Ten runs of the same probe
+workload through the fixed gateway took 25 to 28 s each, and the slowest
+single call took 3.4 s. After the fix, the Cursor gate passed twice end to end
+(about 17.5 min each, xfail on the missing usage), and the Cursor session check
+passed 2 of 3 times.
+
+Still open: the failed session check's resumed turn ended with "RetriableError:
+Connection stalled", which is Cursor's own detection of a quiet stream mid-turn,
+not a connect that never answered. The same failure at the same step occurred
+before the fix.
+
 ## Suggested first steps
 
 1. ~~Require evidence for steer and pin each gate's expected steps (section 2).~~
    Done 2026-10-23.
 2. Add a live command-policy step and a gateway-denial check (section 3).
+   Command-policy step done 2026-10-25 (verified on every shell gate); the
+   gateway-denial check is still open.
 
 These are the cheapest changes that find the most.

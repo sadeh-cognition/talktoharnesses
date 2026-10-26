@@ -81,6 +81,8 @@ _METADATA_KEYS = frozenset(
         "audience",
         "region",
         "subscriptiontype",
+        # Claude Code 2.1.310 records how the subscription was found ("sign_in").
+        "subscriptiontypesource",
         "subscription",
         "ratelimittier",
         "billingtype",

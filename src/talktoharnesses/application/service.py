@@ -32,7 +32,6 @@ from talktoharnesses.application.transcripts import (
 from talktoharnesses.application.worker_coordinator import WorkerCoordinator
 from talktoharnesses.domain.approval_matching import normalize_approval_rule
 from talktoharnesses.domain.enums import (
-    ActivityStatus,
     CommandKind,
     CommandStatus,
     ErrorCode,
@@ -87,6 +86,7 @@ from talktoharnesses.domain.transitions import (
     apply_steer,
     archive_conversation,
     cancel_queued_prompt,
+    conversation_busy,
     edit_queued_prompt,
     new_conversation_state,
     pin_conversation,
@@ -1243,11 +1243,7 @@ class TalkToHarnessesService:
 
         self._require_worker_ready()
         harness = await self._persistence.get_harness(harness_id, owner_id)
-        if (
-            state.active_turn is not None
-            or state.queued_turn is not None
-            or any(a.status is ActivityStatus.RUNNING for a in state.activities.values())
-        ):
+        if conversation_busy(state):
             raise DomainError(
                 ErrorCode.CONVERSATION_BUSY,
                 "conversation must be idle to switch harness",

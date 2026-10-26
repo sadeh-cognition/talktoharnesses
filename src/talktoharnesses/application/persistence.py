@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
-from talktoharnesses.application.handoff import HandoffDocument
+from talktoharnesses.application.handoff import HandoffDocument, HandoffMark
 from talktoharnesses.domain.enums import CommandStatus
 from talktoharnesses.domain.events import ConversationEvent
 from talktoharnesses.domain.models import (
@@ -604,6 +604,10 @@ class Persistence(Protocol):
 
     async def prepare_harness_switch(self, conversation_id: UUID) -> SwitchPreparation:
         """Lock and read the switch aggregate and handoff in one transaction."""
+        ...
+
+    async def read_retained_handoff_mark(self, conversation_id: UUID) -> HandoffMark:
+        """``handoff_mark`` of the worker-scoped retained handoff, without its rows."""
         ...
 
     async def commit_harness_switch(

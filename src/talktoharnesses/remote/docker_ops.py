@@ -35,6 +35,28 @@ def base_image(kind: HarnessKind, tag: str) -> str:
     return f"tth-{kind_slug(kind)}:{tag}"
 
 
+# The label a split image carries when its command guard runs in a hook the
+# image itself installs (Grok's PreToolUse hook). An image built before the
+# hook lacks both, and its shell commands would run without the guard seeing
+# them, so a policy sandbox refuses it (see require_command_guard_hook).
+COMMAND_GUARD_LABEL = "io.talktoharnesses.command-guard"
+COMMAND_GUARD_HOOK = "pre-tool-use-hook"
+HOOKED_GUARD_KINDS = frozenset({HarnessKind.GROK})
+
+
+def require_command_guard_hook(client: Any, kind: HarnessKind, image: str) -> None:
+    """Blocking; refuses a kind's image that predates its command guard hook."""
+    if kind not in HOOKED_GUARD_KINDS:
+        return
+    labels: dict[str, str] = client.images.get(image).attrs["Config"].get("Labels") or {}
+    if labels.get(COMMAND_GUARD_LABEL) != COMMAND_GUARD_HOOK:
+        raise DomainError(
+            ErrorCode.SANDBOX_UNAVAILABLE,
+            f"{image} predates the command guard hook; rebuild it",
+            details={"kind": kind.value, "reason": "image_outdated"},
+        )
+
+
 def image_environment(config: Mapping[str, Any] | None) -> dict[str, str]:
     """The ``Env`` of an image or container configuration, as a mapping."""
     items: list[str] = (config or {}).get("Env") or []

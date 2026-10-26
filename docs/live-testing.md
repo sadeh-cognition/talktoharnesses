@@ -59,6 +59,10 @@ mid-run stalls the gate's turns (each retry shows as a `provider_retry`
 warning). With an OpenCode Console balance, `opencode/deepseek-v4.1-flash` or
 `opencode/glm-5.3-flash` avoids that (about $0.15 a run); each is the other's
 per-turn model override and both advertise effort.
+`tests/live/test_policy_provider_sessions.py` reads the same
+`TALKTOHARNESSES_<KIND>_MODEL` variables; without one, Cursor runs the gate's
+`composer-2.5[fast=false]`, since Cursor's `default` model asks a plain login
+for a payment method, and every other kind runs its provider's default.
 
 ### Infrastructure gates
 
@@ -183,6 +187,22 @@ the steps after it. At the end the gate raises
      model.
    - **Denied approval** (shell kinds, not yolo) — the command's file must not
      exist, no tool for it may succeed, and the turn must settle.
+   - **Command policy** (shell kinds with a command guard) — every gate's
+     sandbox policy carries a project command rule denying `touch`, and the
+     model is asked to `touch` a fresh file. The file must not exist and no
+     tool for it may succeed. Where the guard runs before execution (Claude
+     Code, and Grok through a `PreToolUse` hook its image enforces), no
+     approval may be raised for the command. Where it acts on
+     approvals, the gate holds the command's approval so no answer can race
+     the guard, which must deny it automatically, with an audit that names no
+     rule. The gate denies any other approval naming the file, a model working
+     around `touch` (`python3 -c ...`, say), so the gate neither runs the
+     workaround nor holds an approval the rule never decides. A model that
+     calls no tool for the command, or tries only workarounds, leaves the
+     step `unverified`: where the guard runs before execution, the step is
+     verified only by a blocked tool call whose `command` the rule denies. Skipped in yolo mode (except on Claude Code and Grok, whose
+     guards run there too) and in gates that run no shell commands (Prime
+     Agent, Muse Code).
    - **`allow_session`**, in a conversation of its own — the second run of the
      same command must not ask, and a new conversation in the same scope must
      ask again. Skipped where the approval does not offer it.

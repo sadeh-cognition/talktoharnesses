@@ -16,8 +16,10 @@ from talktoharnesses.application.cursors import (
 )
 from talktoharnesses.application.handoff import (
     HandoffDocument,
+    HandoffMark,
     HandoffMessage,
     HandoffTool,
+    handoff_mark,
     handoff_sort_key,
 )
 from talktoharnesses.application.persistence import (
@@ -1014,6 +1016,9 @@ class MemoryPersistence:
             state=state,
             handoff=await self.read_retained_handoff(conversation_id),
         )
+
+    async def read_retained_handoff_mark(self, conversation_id: UUID) -> HandoffMark:
+        return handoff_mark(await self.read_retained_handoff(conversation_id))
 
     async def commit_harness_switch(
         self,

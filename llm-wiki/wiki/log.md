@@ -1108,3 +1108,163 @@ Against baseline `bc3e7f5` plus this working tree:
   `tth-types` (proxy, split and agentbahn images) reject the new fields:
   rebuild them together.
 - Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).
+
+## [2026-10-25] update | Live gates prove the project command guard
+
+- Every provider gate's sandbox policy denies `touch` with a project command
+  rule, and a `command policy` step asks the model to `touch` a fresh file.
+  The file must not exist and no tool for it may succeed. Claude Code's
+  pre-execution guard must block it with no approval raised; on approval-only
+  kinds the gate holds the approval, which the guard must deny itself, with
+  an audit naming no rule. Skipped in yolo mode (except Claude Code) and in
+  gates that run no shell commands.
+- Live: the Codex 0.159.2 and Claude Code CLI 2.1.88 gates passed end to end
+  with the step verified.
+- The credential vault admits `subscriptionTypeSource`, which Claude Code
+  2.1.310 writes to its login file; before, every Claude Code session from
+  such a login was refused. A gateway image built before the change kept
+  refusing it and denied Anthropic requests with a 403 until rebuilt.
+- Source added: [Live testing: the command-policy step](../raw/engineering/live-testing-command-policy.md).
+  Updated [Testing guidelines](operations/testing-guidelines.md) and
+  [Project sandbox policies](requirements/project-sandbox-policies.md).
+
+## [2026-10-25] fix | Live gates find Grok's unguarded commands and a switch race
+
+- The command-policy step's first Grok run showed Grok 1.0.70 running a
+  policy-denied `touch` without raising an approval: it approves its safe
+  commands, and commands its own sandbox confines, by itself, so the
+  approval-time guard never saw them. The Grok image now enforces a
+  `PreToolUse` hook (root-owned `/etc/grok/managed_config.toml`) that asks the
+  command guard before every shell command and fails closed, and
+  `command_guard_coverage` reports Grok as `pre_execution`, yolo included.
+  The Grok gates verify the step in default and yolo mode.
+- A switch whose version moved while its candidate was seeded (a
+  `provider_silence` warning from the outgoing runtime) failed with
+  `optimistic_conflict`; it now re-prepares and commits again while the
+  conversation is idle on the same binding with the same retained handoff.
+- The provider session checks read `TALKTOHARNESSES_<KIND>_MODEL` and run
+  Cursor on the gate's model: Cursor's `default` model asks a plain login for a
+  payment method. The Claude Code gate pins restricted mode at unverified.
+- The proxy logs each split error's code and message (only the code of a
+  request-validation error, `not_found` at debug), and Cursor's refused
+  configuration names its value.
+- Every live test passed on the final images except Cursor's, which fail about
+  half their cold-container runs on start timeouts or Cursor's "Connection
+  stalled"; the cause is not established.
+- Updated [Testing guidelines](operations/testing-guidelines.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md) and
+  [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md);
+  refreshed [Live testing: the command-policy step](../raw/engineering/live-testing-command-policy.md).
+
+## [2026-10-25] repair | Race a fresh socket past hung gateway upstream connects
+
+- About half of Cursor's cold-container sandbox runs failed a 60 s start or
+  turn. The first probe in a split process discovers each model's efforts in
+  four ACP sessions, about 25 s with or without the gateway. Through a proxy,
+  Cursor opens a new tunnel for nearly every request (it sends
+  `Connection: close`), about 200 to 300 upstream connections per probe. A
+  small share of new TCP connections out of Docker Desktop got no SYN-ACK and
+  hung 20 to 70 s on SYN retries, while a fresh socket to the same address
+  connected in 0.12 s (15 of 17 cases). mitmproxy waited on the one attempt.
+- `GatewayEventLoop.create_connection` now starts another attempt on a fresh
+  socket, cycling the checked addresses, whenever the last has no answer after
+  `CONNECT_RETRY_DELAY` (1 s) or fails. It makes four attempts, or one per
+  address when more resolve, and the first to connect wins. It races with
+  `asyncio.wait`, not `asyncio.staggered`: mitmproxy runs eager tasks, under
+  which a staggered race never starts before Python 3.12.7 (gh-124309). IP literals connect unresolved as before: the
+  first build ran them through the public-address check too, which refused the
+  split's private address, and every sandbox stayed `sandbox_preparing`.
+- The probe workload through the gateway stalled in 5 of 10 runs (3 past
+  60 s) before the fix, and in none of 10 after it (25 to 28 s each). After
+  the fix, the Cursor gate passed twice end to end and the Cursor session check
+  passed 2 of 3 times. The failed check's resumed turn still ended with
+  Cursor's "Connection stalled", a quiet stream mid-turn that also occurred
+  before the fix.
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md).
+
+## [2026-10-25] repair | Close the review findings on the Grok command guard
+
+- A file the model wrote into its working directory could replace the Grok
+  hook's imports (`json.py`, a `tth_grok` package) and make it allow every
+  command: the hook ran as `python -m` without `-I`. It now runs isolated.
+- The check's 10 s timeout bounded each socket operation, so a slow gateway
+  could outlast Grok's 15 s hook timeout, which Grok runs as an allow. The
+  check now has one 8 s deadline. It moved to `shared/command_check.py`,
+  shared with Claude Code's callback and covered by the split drift check.
+- The hook left the adapter package (`tth_grok.command_guard`), so each shell
+  command starts an interpreter in about 50 ms instead of loading the adapter.
+- Without `TTH_COMMAND_CHECK_URL` the hook defers instead of denying every
+  command outside a policy sandbox. The Grok split refuses a policy session
+  without the URL or on an image that does not register the hook, so a stale
+  image fails its probe instead of reporting a `pre_execution` guard it lacks.
+- The gateway's connect tries every resolved address at least once; with more
+  than four, the later ones went untried.
+- The proxy logs only the code of a split's request-validation error, which
+  quotes the request, and an expected `not_found` at debug.
+- The command-policy gate step denies approvals for workarounds the rule does
+  not cover: on pre-execution kinds the gate allowed them, so a workaround
+  could create the file, and on approval-only kinds it held them until the turn
+  timed out. A run that asks only for workarounds is unverified.
+- The switch requirement counts three commits in all, not three retries.
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md),
+  [Testing guidelines](operations/testing-guidelines.md) and
+  [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md);
+  refreshed [Live testing: the command-policy step](../raw/engineering/live-testing-command-policy.md).
+
+## [2026-10-25] repair | Close the second review of the command guard and the switch
+
+- A Grok image built before the hook has neither the hook nor the split's
+  refusal, and existing images are never rebuilt, so the earlier claim that a
+  stale image fails its probe was wrong: it ran policy sessions unguarded while
+  the proxy reported `pre_execution`. The Grok Dockerfile now labels the image
+  `io.talktoharnesses.command-guard`, and the proxy's policy sandbox refuses a
+  Grok image without it (`sandbox_unavailable`, reason `image_outdated`).
+- The hook no longer trusts its environment to tell a policy sandbox: the
+  gateway CA mounted read-only at `/etc/tth/ca.pem` does, and there a hook
+  that lost `TTH_COMMAND_CHECK_URL` denies instead of deferring.
+- The hook's matcher names Grok's shell tool (`Bash|run_terminal_command`)
+  rather than resting on Grok's alias for `Bash`; Grok 1.0.70's `grok inspect`
+  lists it as a managed hook. The split's registration check parses the
+  managed config as TOML and requires that matcher and the isolated
+  interpreter, and an unreadable config refuses the session instead of
+  failing with an internal error.
+- A command Grok cut past 128 KiB is denied with a reason that tells the model
+  to write long content with the file editing tool; every deny reason also
+  goes to stderr. The shared command check treats a reply cut short
+  (`http.client.IncompleteRead`) as a deny without a thread traceback.
+- The proxy redacts the request values a split's request-validation error
+  quotes, in its log line and in the error it raises, which callers log with a
+  traceback; before, only the log line left them out.
+- A switch retried over any version conflict that kept the binding, the idle
+  state and the handoff, so an archive or a second accepted switch let it
+  commit. It now retries only when nothing changed but what committing events
+  moves, compares the handoff by a mark of counts and highest indexes instead
+  of reloading it under the row lock, and accepting a switch, running it, and
+  archiving share one idle check (`conversation_busy`).
+- The command-policy step verified a pre-execution guard whenever a tool call
+  named the file, even a workaround the gate denied. It now needs a blocked
+  call whose `command` the rule denies; a run with only workarounds is
+  unverified. The gate and the proxy share `approval_argv`.
+- Both Grok gates passed live on 2026-10-26 with the new matcher and the
+  image label: the command-policy step blocked `run_terminal_command`
+  before it ran, unasked; per-turn model stays unverified (Grok reports no
+  message model).
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md),
+  [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md)
+  and [Testing guidelines](operations/testing-guidelines.md); refreshed
+  [Live testing: the command-policy step](../raw/engineering/live-testing-command-policy.md).
+
+## [2026-10-26] fix | Workspace setup survives a rebuilt sandbox image
+
+- A split image rebuilt while its sandbox ran (`deploy/build-splits.sh`, or
+  another stack on the same Docker host) left the container on an image the
+  containerd store no longer lists. `run_setup` read the image id through
+  docker-py's `container.image`, which resolves it through the image API and
+  404s, so every later session start in that sandbox failed
+  `workspace_setup_failed` (`runner_error`). Seen in the default Grok live
+  gate, where it failed the switch and effort steps. It now reads the id the
+  container recorded (`attrs["Image"]`), as the gateway check already did.
+- Evidence: `tests/unit/remote/test_sandbox_workspace.py`
+  (`test_runs_after_a_rebuild_removed_the_containers_image`); the default
+  Grok gate passed on rerun.
+- Updated [Provision sandbox workspaces](requirements/provision-sandbox-workspaces.md).

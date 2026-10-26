@@ -272,6 +272,27 @@ def test_unknown_secret_format_fails_closed(tmp_path: Path) -> None:
         CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path).snapshot()
 
 
+def test_claude_oauth_metadata_passes_through_and_tokens_become_handles(tmp_path: Path) -> None:
+    path = tmp_path / ".credentials.json"
+    oauth = {
+        "accessToken": "real-access",
+        "refreshToken": "real-refresh",
+        "expiresAt": 1792948223198,
+        "refreshTokenExpiresAt": 1795540223198,
+        "scopes": ["user:inference"],
+        "subscriptionType": "max",
+        "subscriptionTypeSource": "sign_in",
+        "rateLimitTier": "default_claude_max_20x",
+    }
+    atomic_json(path, {"claudeAiOauth": oauth})
+    _, document = CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path).snapshot()
+    assert document is not None
+    copied = document["claudeAiOauth"]
+    metadata = {k: v for k, v in oauth.items() if k not in {"accessToken", "refreshToken"}}
+    assert {key: copied[key] for key in metadata} == metadata
+    assert "real-" not in json.dumps(document)
+
+
 def test_muse_api_key_uses_fixed_private_gateway_and_rejects_custom_origins(tmp_path: Path) -> None:
     vault = CredentialVault(
         kind=HarnessKind.MUSE, seed="scope", api_keys={"META_API_KEY": "real-key"}

@@ -197,6 +197,142 @@ def test_dns_private_results_fail_closed(monkeypatch: pytest.MonkeyPatch) -> Non
         loop.close()
 
 
+def test_upstream_connect_races_a_fresh_socket_past_a_hung_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Out of Docker Desktop, a few SYNs go unanswered for a minute while a
+    fresh socket to the same address connects at once."""
+    import asyncio
+    import socket
+
+    from talktoharnesses.gateway import server
+
+    upstream_port = 0
+    attempts: list[tuple[socket.socket, Any]] = []
+
+    def resolve(host: str, port: int, *args: Any) -> list[Any]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", upstream_port))]
+
+    async def sock_connect(
+        loop: asyncio.SelectorEventLoop, sock: socket.socket, address: Any
+    ) -> None:
+        attempts.append((sock, address))
+        if len(attempts) == 1:
+            await asyncio.Event().wait()  # no SYN-ACK, until cancelled
+        await asyncio.SelectorEventLoop.sock_connect(loop, sock, address)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+
+    def loopback_is_public(address: str) -> bool:
+        return address == "127.0.0.1"
+
+    monkeypatch.setattr(server, "public_address", loopback_is_public)
+    monkeypatch.setattr(server, "CONNECT_RETRY_DELAY", 0.05)
+    monkeypatch.setattr(server.GatewayEventLoop, "sock_connect", sock_connect)
+
+    async def scenario() -> bytes:
+        nonlocal upstream_port
+
+        async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            writer.write(b"upstream")
+            await writer.drain()
+            writer.close()
+
+        upstream = await asyncio.start_server(answer, "127.0.0.1", 0)
+        upstream_port = upstream.sockets[0].getsockname()[1]
+        async with upstream:
+            # How mitmproxy opens an upstream connection.
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection("api2.cursor.sh", 443, local_addr=None), 5
+            )
+            try:
+                return await reader.read()
+            finally:
+                writer.close()
+
+    with asyncio.Runner(loop_factory=server.GatewayEventLoop) as runner:
+        assert runner.run(scenario()) == b"upstream"
+    assert [address for _sock, address in attempts] == [("127.0.0.1", upstream_port)] * 2
+    # The hung attempt lost the race and its socket was closed.
+    assert attempts[0][0].fileno() == -1
+
+
+def test_upstream_connect_to_an_ip_literal_is_not_resolved() -> None:
+    """The split and the MCP relay are private IP literals that
+    ``server_connect`` admits; the public-address check is for names only."""
+    import asyncio
+
+    from talktoharnesses.gateway import server
+
+    async def scenario() -> bytes:
+        async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            writer.write(b"split")
+            await writer.drain()
+            writer.close()
+
+        split = await asyncio.start_server(answer, "127.0.0.1", 0)
+        async with split:
+            port = split.sockets[0].getsockname()[1]
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection("127.0.0.1", port, local_addr=None), 5
+            )
+            try:
+                return await reader.read()
+            finally:
+                writer.close()
+
+    with asyncio.Runner(loop_factory=server.GatewayEventLoop) as runner:
+        assert runner.run(scenario()) == b"split"
+
+
+@pytest.mark.parametrize("address_count", [2, 6])
+def test_upstream_connect_cycles_the_addresses_and_reports_refusal(
+    monkeypatch: pytest.MonkeyPatch, address_count: int
+) -> None:
+    import asyncio
+    import socket
+
+    from talktoharnesses.gateway import server
+
+    closed_ports = []
+    for _ in range(address_count):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            closed_ports.append(probe.getsockname()[1])
+    tried: list[Any] = []
+
+    def resolve(host: str, port: int, *args: Any) -> list[Any]:
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", closed))
+            for closed in closed_ports
+        ]
+
+    async def sock_connect(
+        loop: asyncio.SelectorEventLoop, sock: socket.socket, address: Any
+    ) -> None:
+        tried.append(address)
+        await asyncio.SelectorEventLoop.sock_connect(loop, sock, address)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+
+    def loopback_is_public(address: str) -> bool:
+        return address == "127.0.0.1"
+
+    monkeypatch.setattr(server, "public_address", loopback_is_public)
+    monkeypatch.setattr(server.GatewayEventLoop, "sock_connect", sock_connect)
+
+    # Refusals start the next attempt at once, without the retry delay.
+    with (
+        asyncio.Runner(loop_factory=server.GatewayEventLoop) as runner,
+        pytest.raises(ConnectionRefusedError),
+    ):
+        runner.run(asyncio.wait_for(asyncio.open_connection("pypi.org", 443), 0.9))
+    addresses = [("127.0.0.1", closed) for closed in closed_ports]
+    # Few addresses are retried in turn; many are each tried once, none skipped.
+    expected = addresses * (server.CONNECT_ATTEMPTS // 2) if address_count == 2 else addresses
+    assert tried == expected
+
+
 def test_serve_runs_the_gateway_on_the_vetting_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

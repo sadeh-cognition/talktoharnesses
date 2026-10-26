@@ -21,6 +21,7 @@ from talktoharnesses.application.cursors import (
 )
 from talktoharnesses.application.handoff import (
     HandoffDocument,
+    HandoffMark,
     HandoffMessage,
     HandoffTool,
     handoff_sort_key,
@@ -1747,6 +1748,31 @@ class DjangoPersistence:
         return SwitchPreparation(
             state=_load(ConversationState, row.state),
             handoff=self._read_retained_handoff(conversation_id, None),
+        )
+
+    @_db_thread
+    async def read_retained_handoff_mark(self, conversation_id: UUID) -> HandoffMark: ...
+
+    def _read_retained_handoff_mark(self, conversation_id: UUID) -> HandoffMark:
+        """Counts and highest indexes of the rows ``_read_retained_handoff`` reads."""
+        messages, tools = (
+            model.objects.filter(conversation_id=conversation_id).aggregate(
+                count=models.Count("pk"),
+                last_turn=models.Max("turn__order_index"),
+                last_item=models.Max("order_index"),
+            )
+            for model in (MessageRecord, ToolRecord)
+        )
+
+        def last(key: str) -> int | None:
+            found = [row[key] for row in (messages, tools) if row[key] is not None]
+            return max(found, default=None)
+
+        return HandoffMark(
+            messages=messages["count"],
+            tools=tools["count"],
+            last_turn=last("last_turn"),
+            last_item=last("last_item"),
         )
 
     @_db_thread

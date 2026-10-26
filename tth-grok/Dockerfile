@@ -78,6 +78,23 @@ ENV DJANGO_SETTINGS_MODULE=tth_grok.settings
 # only apply to the process-bound harness CLIs installed above, never to the
 # venv (the SDK-managed kinds have no checked executable).
 USER root
+# Grok runs some shell commands without asking (its safe commands, and those
+# its own sandbox confines), so the project command guard could not see them
+# at approval time. A PreToolUse hook asks the guard before every shell
+# command runs; hooks in this root-owned file are enforced, so a user's or a
+# model's config cannot turn it off. -I keeps the hook's interpreter off the
+# working directory, where the model can write modules it would import.
+RUN mkdir -p /etc/grok \
+    && printf '%s\n' '[[hooks.PreToolUse]]' 'matcher = "Bash|run_terminal_command"' \
+       '[[hooks.PreToolUse.hooks]]' 'type = "command"' \
+       'command = "/opt/tth/venv/bin/python"' \
+       'args = ["-I", "-m", "tth_grok.command_guard"]' 'timeout = 15' \
+       > /etc/grok/managed_config.toml \
+    && chmod 0644 /etc/grok/managed_config.toml
+# A policy sandbox refuses a Grok image without this label: one built before
+# the hook would run shell commands the guard never sees.
+LABEL io.talktoharnesses.command-guard="pre-tool-use-hook"
+
 # uv.lock pins tth-types as ../tth-types relative to the project directory.
 WORKDIR /app/service
 COPY pyproject.toml README.md uv.lock ./

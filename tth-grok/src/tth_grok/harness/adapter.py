@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import tomllib
 from collections.abc import AsyncIterator
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
@@ -27,6 +28,7 @@ from tth_types.harness import (
 )
 from tth_types.mcp import acp_mcp_servers
 
+from tth_grok import command_guard
 from tth_grok.acp.connection import AcpConnection
 from tth_grok.acp.grants import SessionGrants
 from tth_grok.acp.jsonrpc import JsonRpcRemoteError, ProtocolCloseError
@@ -50,6 +52,7 @@ from tth_grok.harness.control import (
 from tth_grok.harness.normalizer import GrokNormalizer
 from tth_grok.harness.probe import probe_grok
 from tth_grok.runtime.handle import ProcessHandle
+from tth_grok.shared.command_check import command_check_url
 from tth_grok.shared.questions import canonical_answer_values, canonical_questions
 
 logger = logging.getLogger(__name__)
@@ -69,6 +72,49 @@ def _require_default_mode(mode: str | None) -> None:
             "Grok does not apply a mode; recreate the harness without one",
             details={"mode": mode},
         )
+
+
+def _require_command_guard(config: HarnessConfiguration) -> None:
+    """Refuse a policy session this image cannot guard before its commands run.
+
+    The proxy reports Grok's guard as ``pre_execution`` from the kind alone, so
+    that holds only while every policy session runs with the hook: an image
+    built before the hook, or a split started without the check URL, is refused.
+    """
+    if config.sandbox_policy is None:
+        return
+    if command_check_url() is None:
+        raise DomainError(
+            ErrorCode.SANDBOX_UNAVAILABLE,
+            "A sandbox policy needs the command check; this split was started without its URL.",
+        )
+    if not _hook_registered():
+        raise DomainError(
+            ErrorCode.SANDBOX_UNAVAILABLE,
+            "This Grok image does not register the command guard hook; rebuild the image.",
+            details={"managed_config": str(command_guard.MANAGED_CONFIG)},
+        )
+
+
+def _hook_registered() -> bool:
+    """Whether Grok's managed config runs the guard hook on its shell tool."""
+    try:
+        config = tomllib.loads(command_guard.MANAGED_CONFIG.read_text())
+    except (OSError, ValueError):
+        return False
+    hooks = config.get("hooks")
+    groups = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
+    return isinstance(groups, list) and any(
+        isinstance(group, dict)
+        and group.get("matcher") == command_guard.SHELL_MATCHER
+        and any(
+            isinstance(hook, dict)
+            and hook.get("type") == "command"
+            and tuple(hook.get("args") or ()) == command_guard.HOOK_ARGS
+            for hook in group.get("hooks") or ()
+        )
+        for group in groups
+    )
 
 
 class GrokAdapter:
@@ -119,6 +165,7 @@ class GrokAdapter:
 
     async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
         _require_default_mode(config.mode)
+        _require_command_guard(config)
         caps, release = await probe_grok(config)
         self._capabilities = caps
         self._release = release
@@ -131,6 +178,7 @@ class GrokAdapter:
 
     async def start(self, request: StartSessionRequest) -> HarnessSession:
         _require_default_mode(request.configuration.mode)
+        _require_command_guard(request.configuration)
         self.preflight_operation("create")
         await self._ensure_connection()
         assert self._connection is not None
@@ -159,6 +207,7 @@ class GrokAdapter:
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
         _require_default_mode(request.configuration.mode)
+        _require_command_guard(request.configuration)
         self.preflight_operation("resume")
         await self._ensure_connection()
         assert self._connection is not None

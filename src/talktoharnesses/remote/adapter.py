@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 from collections.abc import AsyncIterator, Callable
 from typing import Protocol, runtime_checkable
 from uuid import UUID
@@ -121,6 +122,15 @@ def configuration_for_split(
     return configuration.model_copy(update={"mcp_servers": servers})
 
 
+# Pydantic quotes each rejected value as ``input_value=...`` before its
+# ``input_type``; the field path and the error type are what diagnose drift.
+_INPUT_VALUE = re.compile(r"input_value=.*(?=, input_type=)")
+
+
+def _without_input_values(message: str) -> str:
+    return _INPUT_VALUE.sub("input_value=<redacted>", message)
+
+
 def _raise_split_error(response: httpx.Response) -> None:
     """Re-raise a split's SplitError body as a lossless DomainError.
 
@@ -139,11 +149,27 @@ def _raise_split_error(response: httpx.Response) -> None:
     try:
         code = ErrorCode(error.code)
     except ValueError:
+        # A request-validation message quotes the request (prompt, configuration),
+        # and callers log this error's message, so the quoted values go here.
+        message = _without_input_values(error.message)
+        logger.warning(
+            "split error status=%s code=%s message=%s", response.status_code, error.code, message
+        )
         raise DomainError(
             ErrorCode.PROTOCOL_ERROR,
-            f"split returned HTTP {response.status_code} ({error.code}): {error.message}",
+            f"split returned HTTP {response.status_code} ({error.code}): {message}",
             details={**error.details, "status": response.status_code, "split_code": error.code},
         ) from None
+    # The API answers with a public message only (a probe's "protocol error"),
+    # so the split's own message is logged; details can carry provider values.
+    # Callers expect NOT_FOUND (closing a session the split already dropped).
+    logger.log(
+        logging.DEBUG if code is ErrorCode.NOT_FOUND else logging.WARNING,
+        "split error status=%s code=%s message=%s",
+        response.status_code,
+        error.code,
+        error.message,
+    )
     raise DomainError(code, error.message, details=error.details)
 
 

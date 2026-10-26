@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 from tests.live.external_proxy import conversation_scopes
 from tests.live.fake_mcp import FakeMcpServer
 from tests.live.report import GateReport, MissingUsage
-from tth_types.sandbox import SandboxPolicy, SaveSandboxPolicy
+from tth_types.sandbox import CommandRule, SandboxPolicy, SaveSandboxPolicy
 
 from talktoharnesses.client import APIError, AsyncTalkToHarnessesClient, ConversationStreamItem
 from talktoharnesses.domain.enums import (
@@ -48,6 +48,11 @@ from talktoharnesses.remote.sandbox_rtk import RTK_INIT_SPECS
 TERMINAL_TYPES = frozenset(
     {"turn_completed", "turn_failed", "turn_interrupted", "turn_outcome_unknown"}
 )
+
+
+# The model the Cursor gate runs on: Cursor's ``default`` model asks a plain
+# login for a payment method. Every live test that runs Cursor uses this one.
+CURSOR_GATE_MODEL = "composer-2.5[fast=false]"
 
 
 @dataclass(frozen=True)
@@ -595,6 +600,10 @@ class InteractionResolver:
     # With ``hold`` set, approvals are recorded but left for a rule to resolve:
     # a manual answer could win the race against the automatic one.
     hold: bool = False
+    # With ``hold_when`` set, ``hold`` applies only to approvals it accepts; the
+    # others are answered with ``decision`` (an approval the rule never decides
+    # would otherwise wait out the turn).
+    hold_when: Callable[[ApprovalRequestPayload], bool] | None = None
     # With ``target`` set, ``rule``, ``prefer``, ``decision`` and ``hold`` apply
     # only to approvals that name it; any other approval (the model calling an
     # earlier turn's MCP tool again, say) is allowed once.
@@ -620,7 +629,7 @@ class InteractionResolver:
             await resolve_interaction(self.client, self.conversation_id, event)
             self.resolved.append((request.kind, ApprovalDecision.ALLOW_ONCE))
             return
-        if self.hold:
+        if self.hold and (self.hold_when is None or self.hold_when(request)):
             return
         create_rule = None
         if self.rule is not None:
@@ -685,12 +694,17 @@ async def probe_until_ready(
 
 
 async def scoped_configuration(
-    client: AsyncTalkToHarnessesClient, configuration: HarnessConfiguration
+    client: AsyncTalkToHarnessesClient,
+    configuration: HarnessConfiguration,
+    *,
+    command_rules: tuple[CommandRule, ...] = (),
 ) -> HarnessConfiguration:
     revision = await client.save_sandbox_policy(
         uuid4(),
         SaveSandboxPolicy(
-            policy=SandboxPolicy(project_root=configuration.working_directory),
+            policy=SandboxPolicy(
+                project_root=configuration.working_directory, command_rules=command_rules
+            ),
             expected_revision=0,
         ),
     )

@@ -13,10 +13,10 @@ import asyncio
 import contextlib
 import json
 import logging
-import os
-import urllib.request
 from collections.abc import Awaitable, Callable
 from typing import Any
+
+from tth_claude.shared.command_check import command_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -74,23 +74,6 @@ async def rtk_updated_input(tool_input: dict[str, Any]) -> dict[str, Any] | None
     return updated if isinstance(updated, dict) else None
 
 
-def _command_allowed(command: str, cwd: str) -> bool:
-    url = os.environ.get("TTH_COMMAND_CHECK_URL")
-    if not url:
-        return False
-    try:
-        request = urllib.request.Request(
-            url,
-            data=json.dumps({"command": command, "cwd": cwd}).encode(),
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(request, timeout=10) as response:
-            decision = json.load(response)
-            return isinstance(decision, dict) and decision.get("allowed") is True
-    except (OSError, ValueError):
-        return False
-
-
 def build_pre_tool_use_hook(
     *,
     yolo: bool,
@@ -135,7 +118,7 @@ def build_pre_tool_use_hook(
                 command = effective.get("command")
                 if sandbox_policy and (
                     not isinstance(command, str)
-                    or not await asyncio.to_thread(_command_allowed, command, cwd)
+                    or not await asyncio.to_thread(command_allowed, command, cwd)
                 ):
                     output["permissionDecision"] = "deny"
                     output["permissionDecisionReason"] = (

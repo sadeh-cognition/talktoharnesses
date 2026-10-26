@@ -956,7 +956,12 @@ def cancel_interaction(
     return TransitionResult(state=new_state, events=events)
 
 
-def _metadata_busy(state: ConversationState) -> bool:
+def conversation_busy(state: ConversationState) -> bool:
+    """True while a turn runs, waits or is queued, or background activity runs.
+
+    Archiving, deleting, accepting a harness switch and committing one all wait
+    for an idle conversation; one predicate keeps them agreeing.
+    """
     if state.active_turn is not None and state.active_turn.status in {
         TurnStatus.RUNNING,
         TurnStatus.WAITING,
@@ -998,7 +1003,7 @@ def _apply_metadata(
 def archive_conversation(state: ConversationState, *, now: datetime) -> TransitionResult:
     if state.conversation.deleted_at is not None:
         raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
-    if _metadata_busy(state):
+    if conversation_busy(state):
         raise DomainError(ErrorCode.CONVERSATION_BUSY, "conversation is busy")
     ts = _now(now)
     return _apply_metadata(
@@ -1062,7 +1067,7 @@ def soft_delete_conversation(state: ConversationState, *, now: datetime) -> Tran
         raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
     # Deleting releases the live runtime, so a switch in flight counts as busy
     # here even though other metadata edits leave it alone.
-    if _metadata_busy(state) or switch_in_flight(state):
+    if conversation_busy(state) or switch_in_flight(state):
         raise DomainError(ErrorCode.CONVERSATION_BUSY, "conversation is busy")
     return _apply_metadata(state, now=now, deleted_at=_now(now))
 
@@ -1613,6 +1618,7 @@ __all__ = [
     "commit_switch",
     "complete_activity",
     "complete_turn",
+    "conversation_busy",
     "edit_queued_prompt",
     "fail_running_activities",
     "fail_session",

@@ -473,6 +473,52 @@ def test_derived_image_is_built_before_the_scope_lock_is_taken(
     assert json.loads(manager.layout.image_file.read_text())["base_image"] == "tth-codex:latest"
 
 
+@pytest.mark.parametrize("labels", [None, {}, {docker_ops.COMMAND_GUARD_LABEL: "other"}])
+def test_policy_scope_refuses_a_grok_image_built_before_its_command_guard_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, labels: dict[str, str] | None
+) -> None:
+    """Images are never rebuilt; a stale one would run Grok's commands unguarded."""
+    manager = _scope(tmp_path)
+    client = Mock()
+    client.images.get.return_value.attrs = {"Config": {"Labels": labels}}
+    monkeypatch.setattr(manager, "_docker_client", _returning(client))
+    monkeypatch.setattr(SandboxManager, "_ensure_image", _base_image_present)
+
+    with pytest.raises(DomainError) as refused:
+        manager._ensure_image(HarnessKind.GROK)
+
+    assert refused.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+    assert refused.value.details == {"kind": "grok", "reason": "image_outdated"}
+    assert "rebuild" in public_message(refused.value.code, details=refused.value.details)
+    client.images.get.assert_called_once_with("tth-grok:latest")
+
+
+def test_policy_scope_admits_a_grok_image_that_declares_its_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _scope(tmp_path)
+    client = Mock()
+    labels = {docker_ops.COMMAND_GUARD_LABEL: docker_ops.COMMAND_GUARD_HOOK}
+    client.images.get.return_value.attrs = {"Config": {"Labels": labels}}
+    monkeypatch.setattr(manager, "_docker_client", _returning(client))
+    monkeypatch.setattr(SandboxManager, "_ensure_image", _base_image_present)
+
+    manager._ensure_image(HarnessKind.GROK)
+    # Kinds without an image hook are not inspected.
+    manager._ensure_image(HarnessKind.CODEX)
+
+    client.images.get.assert_called_once_with("tth-grok:latest")
+
+
+def test_the_grok_image_declares_the_hook_it_installs() -> None:
+    dockerfile = (
+        docker_ops.resolve_build_root(HarnessKind.GROK) / "tth-grok" / "Dockerfile"
+    ).read_text()
+    label = f'LABEL {docker_ops.COMMAND_GUARD_LABEL}="{docker_ops.COMMAND_GUARD_HOOK}"'
+    assert label in dockerfile.splitlines()
+    assert "tth_grok.command_guard" in dockerfile
+
+
 def _unreachable_docker(kind: HarnessKind) -> Any:
     raise AssertionError(f"credential checks must fail before Docker is used for {kind}")
 

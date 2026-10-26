@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from tests.live.external_proxy import ProxyEnvironment, provider_environment
 from tests.live.helpers import (
+    CURSOR_GATE_MODEL,
     TERMINAL_TYPES,
     LiveHttp,
     LiveStream,
@@ -30,6 +31,12 @@ pytestmark = pytest.mark.skipif(
     os.environ.get("TALKTOHARNESSES_POLICY_PROVIDERS") != "1",
     reason="set TALKTOHARNESSES_POLICY_PROVIDERS=1 (uses host provider logins through gateway)",
 )
+
+
+# The models the kinds' own gates run on where the provider's default does not
+# work for a plain login. OpenCode's free default is rate limited; set
+# TALKTOHARNESSES_OPENCODE_MODEL.
+_GATE_MODELS = {HarnessKind.CURSOR: CURSOR_GATE_MODEL}
 
 
 @pytest.fixture(params=list(HarnessKind), ids=lambda kind: kind.value)
@@ -55,6 +62,10 @@ async def test_provider_start_and_resume_with_proxied_credentials(
             HarnessConfiguration(
                 kind=provider_scope,
                 working_directory=str(live_http.workspace),
+                model=os.environ.get(
+                    f"TALKTOHARNESSES_{provider_scope.name}_MODEL",
+                    _GATE_MODELS.get(provider_scope),
+                ),
             ),
         )
         harness = await client.create_harness(

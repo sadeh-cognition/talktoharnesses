@@ -103,9 +103,9 @@ class DjangoSandboxPolicyStore:
 
 
 def approval_is_blocked(state: ConversationState, interaction_id: UUID) -> bool:
-    from tth_types.harness import ApprovalRequestPayload, CommandApprovalAction
+    from tth_types.harness import ApprovalRequestPayload
 
-    from talktoharnesses.command_policy import check_argv
+    from talktoharnesses.command_policy import approval_argv, check_argv
 
     binding = state.binding
     interaction = state.interactions.get(interaction_id)
@@ -114,11 +114,7 @@ def approval_is_blocked(state: ConversationState, interaction_id: UUID) -> bool:
     request = interaction.request
     if not isinstance(request, ApprovalRequestPayload):
         return False
-    argv = (
-        request.action.argv
-        if isinstance(request.action, CommandApprovalAction)
-        else request.command_args
-    )
+    argv = approval_argv(request)
     if argv is None:
         return False
     ref = binding.configuration.sandbox_policy
