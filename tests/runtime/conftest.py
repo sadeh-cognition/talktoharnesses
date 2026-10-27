@@ -164,6 +164,7 @@ class FakeAdapter:
         self.closed = False
         self.interrupt_calls = 0
         self.submissions: list[TurnRequest] = []
+        self.resume_requests: list[ResumeSessionRequest] = []
         self.instance_id = uuid4()
         FakeAdapter.instances.append(self)
 
@@ -186,9 +187,11 @@ class FakeAdapter:
             native_session_id=f"native-{self.instance_id.hex[:8]}",
             model=request.configuration.model,
             mode=request.configuration.mode,
+            session_model="session-model",
         )
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
+        self.resume_requests.append(request)
         if self.hang_start:
             import asyncio
 
@@ -198,6 +201,7 @@ class FakeAdapter:
             binding_id=request.binding_id,
             kind=self.kind,
             native_session_id=request.native_session_id,
+            session_model=request.session_model,
         )
 
     async def submit(self, session: HarnessSession, request: TurnRequest) -> None:

@@ -117,6 +117,7 @@ APPROVED: dict[str, frozenset[str]] = {
             "InteractionStatus",
             "LaunchSnapshot",
             "MatchDecision",
+            "McpServerMatcher",
             "Message",
             "MessageChunk",
             "MessageProjection",

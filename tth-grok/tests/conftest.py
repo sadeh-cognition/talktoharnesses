@@ -97,6 +97,7 @@ class FakeAdapter:
             binding_id=request.binding_id,
             kind=HarnessKind.GROK,
             native_session_id=request.native_session_id,
+            session_model=request.session_model,
         )
         return self.session
 

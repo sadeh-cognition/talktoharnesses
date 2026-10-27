@@ -27,6 +27,7 @@ from talktoharnesses.domain import (
     HarnessKind,
     InteractionMatchContext,
     LaunchSnapshot,
+    McpServerMatcher,
     NetworkApprovalAction,
     PrincipalGlobalRuleScope,
     RecursiveDirectoryMatcher,
@@ -332,6 +333,30 @@ def test_blanket_network_only_matches_network() -> None:
     assert (
         select_matching_rule(
             [net], action=CommandApprovalAction(argv=("curl", "https://x")), ctx=ctx
+        ).decision
+        is None
+    )
+
+
+def test_mcp_server_matches_its_tools_by_name() -> None:
+    ctx = _ctx()
+    allow = _rule(
+        decision=ApprovalRuleDecision.ALLOW,
+        scope=PrincipalGlobalRuleScope(),
+        matcher=McpServerMatcher(server="agentbahn"),
+    )
+    assert (
+        select_matching_rule(
+            [allow], action=None, tool_name="mcp__agentbahn__create_task", ctx=ctx
+        ).decision
+        is ApprovalRuleDecision.ALLOW
+    )
+    for other in ("mcp__agentbahnx__create_task", "mcp__other__agentbahn", "agentbahn", None):
+        assert select_matching_rule([allow], action=None, tool_name=other, ctx=ctx).decision is None
+    # A command never matches a server's tools.
+    assert (
+        select_matching_rule(
+            [allow], action=CommandApprovalAction(argv=("ls",)), tool_name="Bash", ctx=ctx
         ).decision
         is None
     )

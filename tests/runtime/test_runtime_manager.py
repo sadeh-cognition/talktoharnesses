@@ -438,6 +438,9 @@ async def test_fresh_adapter_after_reap_resume(
     )
     assert len(created) == 2
     assert created[1] is not first
+    # The model the session started on rides along, so a leftover override is undone.
+    assert [r.session_model for r in created[1].resume_requests] == ["session-model"]
+    assert persistence.states[cid].binding.session_model == "session-model"  # type: ignore[union-attr]
     await mgr.shutdown()
 
 
@@ -868,7 +871,9 @@ async def test_resume_for_recovery_happy_path(
     store = MemoryPersistence()
     state = make_state(now=now, workdir=workdir)
     assert state.binding is not None
-    binding = state.binding.model_copy(update={"native_session_id": "native-resume-1"})
+    binding = state.binding.model_copy(
+        update={"native_session_id": "native-resume-1", "session_model": "model-1"}
+    )
     store.seed(state.model_copy(update={"binding": binding}))
     cid = state.conversation.id
     store.ownership[cid] = ("worker-a", 3, datetime.now(UTC) + timedelta(hours=1))
@@ -898,8 +903,58 @@ async def test_resume_for_recovery_happy_path(
         previous_launch=previous,
     )
     assert managed.session.native_session_id == "native-resume-1"
+    assert managed.adapter.resume_requests[0].session_model == "model-1"  # type: ignore[attr-defined]
+    assert store.states[cid].binding.session_model == "model-1"  # type: ignore[union-attr]
     assert mgr.get_runtime(cid) is managed
     assert reason is RecoveryReasonCode.UNCHANGED_LAUNCH
+    await mgr.close(cid, reason="test")
+
+
+class _RefusingRecordedModelAdapter(ResumingSdkAdapter):
+    """A provider that refused to switch back to the recorded model, so the
+    adapter settled the session on the one it reports."""
+
+    async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
+        session = await super().resume(request)
+        return session.model_copy(update={"session_model": "model-2"})
+
+
+@pytest.mark.asyncio
+async def test_resume_records_the_session_model_the_adapter_settled_on(
+    short_policy: RuntimePolicy,
+    workdir: Path,
+    now: datetime,
+) -> None:
+    from datetime import UTC, timedelta
+
+    store = MemoryPersistence()
+    state = make_state(now=now, workdir=workdir)
+    assert state.binding is not None
+    binding = state.binding.model_copy(
+        update={"native_session_id": "native-resume-1", "session_model": "retired-model"}
+    )
+    store.seed(state.model_copy(update={"binding": binding}))
+    cid = state.conversation.id
+    store.ownership[cid] = ("worker-a", 3, datetime.now(UTC) + timedelta(hours=1))
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.OPENCODE, _RefusingRecordedModelAdapter)
+    mgr = RuntimeManager(store, registry, policy=short_policy)
+
+    managed, _reason = await mgr.resume_for_recovery(
+        cid,
+        "owner-1",
+        binding.configuration,
+        "native-resume-1",
+        worker_id="worker-a",
+        fence=3,
+        expected_binding_kind=HarnessKind.OPENCODE,
+        previous_launch=None,
+    )
+
+    # The adapter, not the probe's model list, decides whether the recorded
+    # model still works, so later resumes stop switching back to it.
+    assert managed.adapter.resume_requests[0].session_model == "retired-model"  # type: ignore[attr-defined]
+    assert store.states[cid].binding.session_model == "model-2"  # type: ignore[union-attr]
     await mgr.close(cid, reason="test")
 
 
@@ -1735,7 +1790,7 @@ def _reattach_setup(
         ),
     )
     binding = state.binding.model_copy(
-        update={"native_session_id": "native-1", "launch_snapshot": launch}
+        update={"native_session_id": "native-1", "launch_snapshot": launch, "session_model": "m1"}
     )
     store.seed(state.model_copy(update={"binding": binding}))
     cid = state.conversation.id
@@ -1768,6 +1823,8 @@ async def test_reattach_for_recovery_installs_a_runtime_on_the_surviving_session
 
     assert mgr.get_runtime(cid) is managed
     assert managed.session.native_session_id == "native-1"
+    # The surviving session still runs on the baseline the binding recorded.
+    assert managed.session.session_model == "m1"
     assert _ReattachingAdapter.reattached == [cursor]
     assert [p.status for p in store.processes.values()] == [ProcessStatus.RUNNING]
     # The harness never stopped, so no session event is committed.

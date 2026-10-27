@@ -16,6 +16,7 @@ from tth_types.harness import (
     HarnessModelInfo,
     HarnessProviderInfo,
 )
+from tth_types.sandbox import SandboxPolicyRef
 from tth_types.split_api import (
     CreateSessionRequest,
     HarnessEventFrame,
@@ -81,3 +82,27 @@ def test_capabilities_list_every_provider_their_models_name() -> None:
         caps.model_copy(update={"providers": ()})
     with pytest.raises(ValidationError):
         HarnessModelInfo(id="x", provider="")
+
+
+def test_an_isolation_key_needs_a_policy_and_round_trips() -> None:
+    assert _config().model_dump(mode="json")["isolation_key"] is None
+    policy = SandboxPolicyRef(id=uuid4(), revision=1)
+    keyed = HarnessConfiguration(
+        kind=HarnessKind.GROK,
+        working_directory="/tmp",
+        sandbox_policy=policy,
+        isolation_key="person:7",
+    )
+    assert keyed.model_dump(mode="json")["isolation_key"] == "person:7"
+    assert HarnessConfiguration.model_validate_json(keyed.model_dump_json()) == keyed
+    for bad in ("", "has space", "x" * 65):
+        with pytest.raises(ValidationError):
+            HarnessConfiguration(
+                kind=HarnessKind.GROK,
+                working_directory="/tmp",
+                sandbox_policy=policy,
+                isolation_key=bad,
+            )
+    # Without a policy every harness of a kind shares one sandbox.
+    with pytest.raises(ValidationError, match="needs a sandbox policy"):
+        HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp", isolation_key="k")

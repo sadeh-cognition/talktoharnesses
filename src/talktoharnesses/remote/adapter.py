@@ -122,6 +122,27 @@ def configuration_for_split(
     return configuration.model_copy(update={"mcp_servers": servers})
 
 
+def _split_wire_json(request: ProbeRequest | CreateSessionRequest) -> str:
+    """``request`` as a split reads it.
+
+    Wire models forbid unknown fields, even a null one, so null fields stay off
+    the wire: a split image built before an optional field was added still
+    reads every request that leaves it unset. Every nullable request field
+    defaults to None, so a split that knows the field reads the same request.
+    The isolation key only chose the sandbox, so it never goes.
+    """
+    return request.model_dump_json(exclude={"configuration": {"isolation_key"}}, exclude_none=True)
+
+
+def _refused_unknown_field(exc: DomainError, field: str) -> bool:
+    """Whether a split refused ``field`` as one its image does not know."""
+    return (
+        exc.details.get("split_code") == "validation_error"
+        and "extra_forbidden" in exc.message
+        and f"\n{field}\n" in exc.message
+    )
+
+
 # Pydantic quotes each rejected value as ``input_value=...`` before its
 # ``input_type``; the field path and the error type are what diagnose drift.
 _INPUT_VALUE = re.compile(r"input_value=.*(?=, input_type=)")
@@ -213,6 +234,12 @@ class RemoteHarnessAdapter:
         self._replay: httpx.Response | None = None
 
     async def _bind_policy(self, configuration: HarnessConfiguration) -> None:
+        if configuration.isolation_key is not None and not isinstance(
+            self._endpoints, ScopedSandboxManager | IsolatedSandbox
+        ):
+            # One shared endpoint serves every harness of the kind, so the key
+            # would isolate nothing.
+            raise DomainError(ErrorCode.INVALID_STATE, "Sandbox isolation is not configured.")
         if isinstance(self._endpoints, ScopedSandboxManager):
             scope = await self._endpoints.for_configuration(configuration)
             # No await between resolving and acquiring: the reaper must never
@@ -370,7 +397,7 @@ class RemoteHarnessAdapter:
             adapter_version=self._adapter_version,
             redaction_patterns=self._redaction_patterns,
         )
-        response = await self._post("/v1/probe", request.model_dump_json())
+        response = await self._post("/v1/probe", _split_wire_json(request))
         probe = ProbeResponse.model_validate_json(response.content)
         self._probe_launch = (
             probe.launch.model_copy(update={"sandbox_policy": config.sandbox_policy})
@@ -395,6 +422,7 @@ class RemoteHarnessAdapter:
             binding_id=request.binding_id,
             configuration=request.configuration,
             native_session_id=None,
+            session_model=None,
         )
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
@@ -404,6 +432,7 @@ class RemoteHarnessAdapter:
             binding_id=request.binding_id,
             configuration=request.configuration,
             native_session_id=request.native_session_id,
+            session_model=request.session_model,
         )
 
     async def _create_session(
@@ -414,6 +443,7 @@ class RemoteHarnessAdapter:
         binding_id: UUID,
         configuration: HarnessConfiguration,
         native_session_id: str | None,
+        session_model: str | None,
     ) -> HarnessSession:
         self._required_paths = (
             configuration.working_directory,
@@ -426,6 +456,7 @@ class RemoteHarnessAdapter:
                 "binding_id": binding_id,
                 "configuration": await self._split_configuration(configuration),
                 "native_session_id": native_session_id,
+                "session_model": session_model,
                 "adapter_version": self._adapter_version,
                 "redaction_patterns": self._redaction_patterns,
                 "seen_native_ids": tuple(sorted(self._seen_native)),
@@ -438,11 +469,24 @@ class RemoteHarnessAdapter:
         self._session_id = body.session_id
         self._binding_id = body.binding_id
         self._last_frame_id = 0
-        response = await self._post(
-            "/v1/sessions",
-            body.model_dump_json(),
-            timeout=_SESSION_CREATE_TIMEOUT,
-        )
+        try:
+            response = await self._post(
+                "/v1/sessions", _split_wire_json(body), timeout=_SESSION_CREATE_TIMEOUT
+            )
+        except DomainError as exc:
+            if body.session_model is None or not _refused_unknown_field(exc, "session_model"):
+                raise
+            # A split image built before session models were recorded resumes
+            # the session on the model it reports, as it did then, rather than
+            # failing the resume over to a handoff.
+            logger.warning(
+                "%s split image predates recorded session models; resuming without one",
+                self.kind.value,
+            )
+            body = body.model_copy(update={"session_model": None})
+            response = await self._post(
+                "/v1/sessions", _split_wire_json(body), timeout=_SESSION_CREATE_TIMEOUT
+            )
         created = SessionCreated.model_validate_json(response.content)
         if created.session_id != body.session_id:
             raise DomainError(

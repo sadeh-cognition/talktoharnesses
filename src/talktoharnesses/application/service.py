@@ -342,6 +342,10 @@ class TalkToHarnessesService:
         # Library embeddings without managed Docker sandboxes retain their own
         # adapter contract. The production composition always supplies a store.
         if self._sandbox_policies is None:
+            if configuration.isolation_key is not None:
+                # Without policy sandboxes every harness of a kind shares one
+                # endpoint, so the key would isolate nothing.
+                raise DomainError(ErrorCode.INVALID_STATE, "Sandbox isolation is not configured.")
             return configuration
         ref = configuration.sandbox_policy
         if ref is None:
@@ -748,6 +752,7 @@ class TalkToHarnessesService:
             active = binding.model_copy(
                 update={
                     "native_session_id": candidate.session.native_session_id,
+                    "session_model": candidate.session.session_model,
                     "launch_snapshot": candidate.launch,
                     "is_active": True,
                 }

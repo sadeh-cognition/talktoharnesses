@@ -358,6 +358,9 @@ class ConversationBindingRecord(models.Model):
     native_session_id: models.CharField[str | None, str | None] = models.CharField(
         max_length=255, null=True, blank=True
     )
+    session_model: models.CharField[str | None, str | None] = models.CharField(
+        max_length=255, null=True, blank=True
+    )
     launch_snapshot: models.JSONField[dict[str, object] | None, dict[str, object] | None] = (
         models.JSONField(null=True, blank=True)
     )

@@ -45,6 +45,9 @@ from talktoharnesses.domain.models import (
 async def test_commit_derives_title_and_writes_active_binding_row() -> None:
     persistence = DjangoPersistence()
     state = idle_state()
+    state = state.model_copy(
+        update={"binding": state.binding.model_copy(update={"session_model": "model-1"})}  # type: ignore[union-attr]
+    )
     await persistence.save_snapshot(state)
 
     binding_row = await ConversationBindingRecord.objects.aget(
@@ -53,6 +56,10 @@ async def test_commit_derives_title_and_writes_active_binding_row() -> None:
     assert binding_row.binding_id == state.binding.id  # type: ignore[union-attr]
     assert binding_row.is_active is True
     assert binding_row.native_session_id == "native-1"
+    assert binding_row.session_model == "model-1"
+    loaded = await persistence.get_snapshot(state.conversation.id, "owner")
+    assert loaded.binding is not None
+    assert loaded.binding.session_model == "model-1"
 
     await commit_turn(persistence, state, prompt=PROMPT, key="turn-1", now=NOW)
 
@@ -242,11 +249,13 @@ async def test_rotation_commits_update_the_active_binding_row() -> None:
         state.conversation.id,
         version,
         native_session_id="native-2",
+        session_model="model-2",
         launch_snapshot=None,
     )
     rotated = await ConversationBindingRecord.objects.aget(binding_id=state.binding.id)
     assert rotated.native_session_id == "native-2"
     assert rotated.requires_session_recreation is False
+    assert rotated.session_model == "model-2"
 
     await persistence.commit_rotation_requires_recreation(state.conversation.id, version)
     marked = await ConversationBindingRecord.objects.aget(binding_id=state.binding.id)

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -327,6 +328,84 @@ def test_create_harness_rejects_non_http_mcp_server(
         HTTP_AUTHORIZATION=auth_header,
     )
     assert response.status_code == 422, response.content
+
+
+@pytest.mark.parametrize("isolation_key", ["person-1", "has space", ""])
+def test_create_harness_rejects_an_isolation_key_it_cannot_honour(
+    service: TalkToHarnessesService, auth_header: str, isolation_key: str
+) -> None:
+    # Without a sandbox policy every harness of a kind shares one sandbox.
+    del service
+    response = _post_json(
+        Client(),
+        "/api/v1/harnesses",
+        {
+            "name": "keyed-claude",
+            "configuration": {
+                "kind": "claude",
+                "working_directory": "/tmp/ws",
+                "isolation_key": isolation_key,
+            },
+        },
+        HTTP_AUTHORIZATION=auth_header,
+    )
+    assert response.status_code == 422, response.content
+    assert response.json()["code"] != "internal_error"
+
+
+def test_create_harness_keeps_an_isolation_key_with_a_sandbox_policy(
+    service: TalkToHarnessesService, auth_header: str, tmp_path: Path
+) -> None:
+    from tth_types.sandbox import SandboxPolicy, SaveSandboxPolicy
+
+    from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
+
+    service._sandbox_policies = DjangoSandboxPolicyStore()  # type: ignore[attr-defined]
+    client = Client()
+    put: Any = client.put
+    saved = put(
+        f"/api/v1/sandbox-policies/{uuid4()}",
+        data=SaveSandboxPolicy(
+            policy=SandboxPolicy(project_root=str(tmp_path)), expected_revision=0
+        ).model_dump_json(),
+        content_type="application/json",
+        HTTP_AUTHORIZATION=auth_header,
+    )
+    assert saved.status_code == 200, saved.content
+    create = _post_json(
+        client,
+        "/api/v1/harnesses",
+        {
+            "name": "keyed-claude",
+            "configuration": {
+                "kind": "claude",
+                "working_directory": str(tmp_path),
+                "sandbox_policy": saved.json()["ref"],
+                "isolation_key": "person-1",
+            },
+        },
+        HTTP_AUTHORIZATION=auth_header,
+    )
+    assert create.status_code == 201, create.content
+    assert create.json()["configuration"]["isolation_key"] == "person-1"
+    fetched = client.get(f"/api/v1/harnesses/{create.json()['id']}", HTTP_AUTHORIZATION=auth_header)
+    assert fetched.json()["configuration"]["isolation_key"] == "person-1"
+
+
+def test_harness_configuration_names_an_unset_isolation_key(
+    service: TalkToHarnessesService, auth_header: str
+) -> None:
+    del service
+    client = Client()
+    create = _post_json(
+        client,
+        "/api/v1/harnesses",
+        {"name": "plain", "configuration": {"kind": "claude", "working_directory": "/tmp/ws"}},
+        HTTP_AUTHORIZATION=auth_header,
+    )
+    assert create.status_code == 201, create.content
+    fetched = client.get(f"/api/v1/harnesses/{create.json()['id']}", HTTP_AUTHORIZATION=auth_header)
+    assert fetched.json()["configuration"]["isolation_key"] is None
 
 
 @pytest.mark.django_db(transaction=True)

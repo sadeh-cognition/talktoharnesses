@@ -844,6 +844,7 @@ class CommandProcessor:
                         configuration=configuration,
                         harness_instance_id=harness_instance_id,
                         native_session_id=candidate.session.native_session_id,
+                        session_model=candidate.session.session_model,
                         launch_snapshot=candidate.launch,
                         created_at=now,
                     ),

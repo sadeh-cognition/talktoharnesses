@@ -188,6 +188,7 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
                     configuration=request.configuration,
                     native_session_id=request.native_session_id,
                     launch=launch,
+                    session_model=request.session_model,
                 )
             ),
             timeout=_policy.start_resume_timeout,

@@ -9,10 +9,10 @@ hook instead, so it needs no seeded file; prime_agent carries no rtk.
 
 Codex, Grok, and Muse have no RTK hook and follow RTK's Codex rules file from
 their system prompt instead: Codex reads ``~/.codex/AGENTS.md``, Grok reads
-``~/.grok/AGENTS.md`` as its global rules, and Muse loads ``~/.codex/AGENTS.md``
-as compatible personal rules by default (verified against grok 1.0.34 and
-muse 1.3.0). Seeding fails open: a broken or missing ``rtk`` must never make a
-sandbox unavailable.
+``~/.grok/AGENTS.md`` as its global rules, and Muse reads
+``~/.config/muse/AGENTS.md`` as its personal rules (verified against grok
+1.0.34 and muse 1.3.0 and 1.4.13). Seeding fails open: a broken or missing
+``rtk`` must never make a sandbox unavailable.
 """
 
 from __future__ import annotations
@@ -39,6 +39,12 @@ def _adopt_codex_rules(rules_file: str) -> str:
     reference is dropped, other content is preserved, and a home that already
     carries the rules is left alone, so re-seeding every preparation neither
     duplicates nor re-references them.
+
+    When ``rules_file`` is not Codex's own, the reference and rules are also
+    taken back out of ``~/.codex/AGENTS.md``: rtk adds the reference on every
+    run, and homes seeded before Muse moved to its own rules file carry the
+    inlined rules there too, which Muse 1.3 still reads as foreign rules. The
+    file is removed when nothing else is left in it.
     """
     return f"""\
 codex_rules = Path.home() / '.codex' / 'RTK.md'
@@ -47,7 +53,15 @@ target = Path.home() / {rules_file!r}
 text = target.read_text().replace(f'@{{codex_rules}}', '').strip() if target.exists() else ''
 if rules.strip() not in text:
     text = f'{{text}}\\n\\n{{rules}}' if text else rules
-target.write_text(text if text.endswith('\\n') else text + '\\n')"""
+target.write_text(text if text.endswith('\\n') else text + '\\n')
+codex_agents = Path.home() / '.codex' / 'AGENTS.md'
+if target != codex_agents and codex_agents.exists():
+    rest = codex_agents.read_text().replace(f'@{{codex_rules}}', '').replace(rules.strip(), '')
+    rest = rest.strip()
+    if rest:
+        codex_agents.write_text(rest + '\\n')
+    else:
+        codex_agents.unlink()"""
 
 
 @dataclass(frozen=True)
@@ -76,9 +90,12 @@ RTK_INIT_SPECS: dict[HarnessKind, RtkInitSpec] = {
     # Grok appends ~/.grok/AGENTS.md to its system prompt; the Codex files
     # rtk init leaves under ~/.grok's sibling ~/.codex are unread there.
     HarnessKind.GROK: RtkInitSpec(("--codex",), (".codex", ".grok"), rules_file=".grok/AGENTS.md"),
-    # Muse reads ~/.codex/AGENTS.md as personal rules unless
-    # ``context.foreign_personal_rules`` is off.
-    HarnessKind.MUSE: _CODEX_RULES,
+    # Muse reads its own ~/.config/muse/AGENTS.md as personal rules. Codex's
+    # ~/.codex/AGENTS.md is foreign to it: muse 1.4 reads that only with
+    # ``context.foreign_personal_rules`` on, which is now off by default.
+    HarnessKind.MUSE: RtkInitSpec(
+        ("--codex",), (".codex", ".config/muse"), rules_file=".config/muse/AGENTS.md"
+    ),
 }
 
 

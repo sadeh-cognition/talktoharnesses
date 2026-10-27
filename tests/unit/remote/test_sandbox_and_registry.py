@@ -835,7 +835,7 @@ def test_seed_provider_auth_rejects_missing_configured_file(
     [
         (HarnessKind.CODEX, [".codex"], ["--codex"], ".codex/AGENTS.md"),
         (HarnessKind.GROK, [".codex", ".grok"], ["--codex"], ".grok/AGENTS.md"),
-        (HarnessKind.MUSE, [".codex"], ["--codex"], ".codex/AGENTS.md"),
+        (HarnessKind.MUSE, [".codex", ".config/muse"], ["--codex"], ".config/muse/AGENTS.md"),
         (HarnessKind.CURSOR, [".claude", ".cursor"], ["--agent", "cursor", "--auto-patch"], None),
         (
             HarnessKind.OPENCODE,
@@ -893,7 +893,7 @@ def test_seed_rtk_config_runs_rtk_init_against_home_volume(
     [
         (HarnessKind.CODEX, ".codex/AGENTS.md"),
         (HarnessKind.GROK, ".grok/AGENTS.md"),
-        (HarnessKind.MUSE, ".codex/AGENTS.md"),
+        (HarnessKind.MUSE, ".config/muse/AGENTS.md"),
     ],
 )
 def test_rtk_init_script_inlines_codex_rules_once(
@@ -909,7 +909,7 @@ def test_rtk_init_script_inlines_codex_rules_once(
 
     home = tmp_path / "home"
     (home / ".codex").mkdir(parents=True)
-    (home / ".grok").mkdir()
+    (home / rules_file).parent.mkdir(parents=True, exist_ok=True)
     (home / rules_file).write_text("# Mine\n\nKeep it.\n")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -930,6 +930,37 @@ def test_rtk_init_script_inlines_codex_rules_once(
     assert (home / rules_file).read_text() == (
         "# Mine\n\nKeep it.\n\n# RTK\n\nAlways prefix shell commands with `rtk`.\n"
     )
+    # Only Codex keeps rtk's reference in its own rules file.
+    assert (home / ".codex" / "AGENTS.md").exists() is (kind is HarnessKind.CODEX)
+
+
+def test_rtk_init_script_takes_earlier_muse_rules_out_of_codex_rules(tmp_path: Path) -> None:
+    """Homes seeded before Muse read its own rules file carry them inlined in
+    ``~/.codex/AGENTS.md``, which Muse 1.3 reads too; only other content stays."""
+    import subprocess
+    import sys
+
+    home = tmp_path / "home"
+    (home / ".codex").mkdir(parents=True)
+    rules = "# RTK\n\nAlways prefix shell commands with `rtk`.\n"
+    (home / ".codex" / "AGENTS.md").write_text(f"# Mine\n\nKeep it.\n\n{rules}")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_rtk = fake_bin / "rtk"
+    fake_rtk.write_text(
+        "#!/bin/sh\nset -e\n"
+        "printf '# RTK\\n\\nAlways prefix shell commands with `rtk`.\\n'"
+        ' > "$HOME/.codex/RTK.md"\n'
+        'printf \'@%s/.codex/RTK.md\\n\' "$HOME" >> "$HOME/.codex/AGENTS.md"\n'
+    )
+    fake_rtk.chmod(0o755)
+    command = rtk_init_command(HarnessKind.MUSE)
+    assert command is not None
+    env = {"HOME": str(home), "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+    subprocess.run([sys.executable, *command[1:]], check=True, env=env)
+
+    assert (home / ".codex" / "AGENTS.md").read_text() == "# Mine\n\nKeep it.\n"
+    assert (home / ".config" / "muse" / "AGENTS.md").read_text() == rules
 
 
 @pytest.mark.parametrize("kind", [kind for kind in HarnessKind if kind not in RTK_INIT_SPECS])

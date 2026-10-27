@@ -202,7 +202,7 @@ class GrokAdapter:
         )
         session_id = _require_session_id(result)
         # What the session reports is what it runs, after resolving the
-        # configured --model; restoring names that id.
+        # configured --model; switching back names that id.
         self._models.opened(
             configured=request.configuration.model, reported=_current_model_id(result)
         )
@@ -215,6 +215,7 @@ class GrokAdapter:
             model=request.configuration.model,
             mode=request.configuration.mode,
             effort=request.configuration.effort,
+            session_model=self._models.session_model,
         )
         self._session = session
         return session
@@ -242,8 +243,11 @@ class GrokAdapter:
         if not session_id:
             raise DomainError(ErrorCode.PROTOCOL_ERROR, "session result missing sessionId")
         self._models.opened(
-            configured=request.configuration.model, reported=_current_model_id(result)
+            configured=request.configuration.model,
+            reported=_current_model_id(result),
+            recorded=request.session_model,
         )
+        await self._models.switch_back(lambda model: self._set_model(session_id, model))
         self._normalizer.set_session(session_id, resync=False)
         session = HarnessSession(
             conversation_id=request.conversation_id,
@@ -253,6 +257,7 @@ class GrokAdapter:
             model=request.configuration.model,
             mode=request.configuration.mode,
             effort=request.configuration.effort,
+            session_model=self._models.session_model,
         )
         self._session = session
         return session
@@ -421,11 +426,12 @@ class GrokAdapter:
             self._event_q.put_nowait(None)
 
     async def _restore_model(self) -> None:
-        """Leave the session on its own model, so a resume finds no override."""
-        model = self._models.restore()
-        if model is None or self._session is None or not self._session.native_session_id:
+        """Switch back to a baseline the proxy did not record, so a resume does not
+        take an override left in place for the session's own model."""
+        if self._session is None or not self._session.native_session_id:
             return
-        if _exited(self._process):
+        model = self._models.restore(self._session.session_model)
+        if model is None or _exited(self._process):
             return
         # Best effort: the process may already be gone.
         with contextlib.suppress(Exception):

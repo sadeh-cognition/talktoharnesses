@@ -412,6 +412,17 @@ def _request_action(interaction: object) -> ApprovalAction | None:
     return None
 
 
+def _request_tool_name(interaction: object) -> str | None:
+    """The tool an approval asks to call, which an MCP server's rule matches."""
+    from talktoharnesses.domain.models import ApprovalRequestPayload, PendingInteraction
+
+    if isinstance(interaction, PendingInteraction) and isinstance(
+        interaction.request, ApprovalRequestPayload
+    ):
+        return interaction.request.tool_name
+    return None
+
+
 class DjangoPersistence:
     """Production repository for SQLite and PostgreSQL.
 
@@ -986,6 +997,7 @@ class DjangoPersistence:
             match = select_matching_rule(
                 rules,
                 action=action,
+                tool_name=_request_tool_name(interaction),
                 ctx=InteractionMatchContext(
                     principal_id=owner_id,
                     conversation_id=conversation_id,
@@ -1079,6 +1091,7 @@ class DjangoPersistence:
                 or not rule_matches_request(
                     create_rule,
                     action=_request_action(locked_interaction),
+                    tool_name=_request_tool_name(locked_interaction),
                     ctx=ctx,
                 )
             ):
@@ -2095,6 +2108,7 @@ class DjangoPersistence:
         expected_version: int,
         *,
         native_session_id: str | None,
+        session_model: str | None,
         launch_snapshot: LaunchSnapshot | None,
         worker_id: str | None = None,
         fence: int | None = None,
@@ -2103,6 +2117,7 @@ class DjangoPersistence:
             conversation_id,
             expected_version,
             native_session_id,
+            session_model,
             launch_snapshot,
             worker_id,
             fence,
@@ -2114,6 +2129,7 @@ class DjangoPersistence:
         conversation_id: UUID,
         expected_version: int,
         native_session_id: str | None,
+        session_model: str | None,
         launch_snapshot: LaunchSnapshot | None,
         worker_id: str | None = None,
         fence: int | None = None,
@@ -2125,6 +2141,7 @@ class DjangoPersistence:
         binding = state.binding.model_copy(
             update={
                 "native_session_id": native_session_id,
+                "session_model": session_model,
                 "launch_snapshot": launch_snapshot or state.binding.launch_snapshot,
                 "requires_session_recreation": False,
             }

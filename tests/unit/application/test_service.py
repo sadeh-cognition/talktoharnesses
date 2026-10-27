@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 from tests.runtime.conftest import FakeAdapter
 from tests.runtime.memory_persistence import MemoryPersistence
+from tth_types.sandbox import SandboxPolicyRef
 
 from talktoharnesses.application.service import TalkToHarnessesService
 from talktoharnesses.domain import (
@@ -131,6 +132,21 @@ async def test_harness_create_probe_and_owner_isolation() -> None:
     with pytest.raises(DomainError) as exc:
         await service.get_harness("owner-b", h.id)
     assert exc.value.code is ErrorCode.NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_harness_create_refuses_an_isolation_key_without_policy_sandboxes() -> None:
+    """Without a policy store every harness of a kind shares one endpoint."""
+    service, _p, _pub = _service()
+    config = HarnessConfiguration(
+        kind=HarnessKind.GROK,
+        working_directory="/tmp/ws",
+        sandbox_policy=SandboxPolicyRef(id=uuid4(), revision=1),
+        isolation_key="person-1",
+    )
+    with pytest.raises(DomainError, match="isolation is not configured") as exc:
+        await service.create_harness("owner-a", name="local", configuration=config)
+    assert exc.value.code is ErrorCode.INVALID_STATE
 
 
 @pytest.mark.asyncio

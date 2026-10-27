@@ -566,6 +566,12 @@ class MemoryPersistence:
             match = select_matching_rule(
                 list(self.approval_rules.values()),
                 action=action,
+                tool_name=(
+                    interaction.request.tool_name
+                    if interaction is not None
+                    and isinstance(interaction.request, ApprovalRequestPayload)
+                    else None
+                ),
                 ctx=InteractionMatchContext(
                     principal_id=owner_id,
                     conversation_id=conversation_id,
@@ -1295,6 +1301,7 @@ class MemoryPersistence:
         expected_version: int,
         *,
         native_session_id: str | None,
+        session_model: str | None,
         launch_snapshot: LaunchSnapshot | None,
         worker_id: str | None = None,
         fence: int | None = None,
@@ -1306,6 +1313,7 @@ class MemoryPersistence:
         binding = state.binding.model_copy(
             update={
                 "native_session_id": native_session_id,
+                "session_model": session_model,
                 "launch_snapshot": launch_snapshot or state.binding.launch_snapshot,
                 "requires_session_recreation": False,
             }

@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from tth_types.sandbox import SandboxPolicyRef
 
 from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.domain import (
@@ -22,6 +23,7 @@ from talktoharnesses.domain import (
     HarnessConfiguration,
     HarnessKind,
     LaunchSnapshot,
+    McpServerMatcher,
     PrincipalGlobalRuleScope,
     ProcessRecord,
     ProcessStatus,
@@ -426,6 +428,62 @@ async def test_automatic_resolution_selects_live_rule_in_transaction() -> None:
         state.conversation.id, interaction.id
     )
     assert event.type == "interaction_resolved"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.asyncio
+async def test_automatic_resolution_allows_an_mcp_servers_tools() -> None:
+    now = datetime(2026, 8, 8, tzinfo=UTC)
+    state = new_conversation_state(owner_id="owner", now=now)
+    persistence = DjangoPersistence()
+    await persistence.save_snapshot(state)
+    rule = ApprovalRule(
+        principal_id="owner",
+        decision=ApprovalRuleDecision.ALLOW,
+        scope=PrincipalGlobalRuleScope(),
+        matcher=McpServerMatcher(server="agentbahn"),
+        created_at=now,
+        updated_at=now,
+    )
+    await persistence.create_approval_rule(rule)
+    queued = submit_turn(state, prompt="x", idempotency_key="turn", now=now)
+    running = start_turn(queued.state, now=now)
+    interaction = PendingInteraction(
+        conversation_id=state.conversation.id,
+        turn_id=running.state.active_turn.id,  # type: ignore[union-attr]
+        kind=InteractionKind.APPROVAL,
+        # MCP tool calls carry no normalized action.
+        request=ApprovalRequestPayload(
+            tool_name="mcp__agentbahn__create_task",
+            available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY),
+        ),
+        created_at=now,
+    )
+    requested = request_interaction(running.state, interaction, now=now)
+    await persistence.commit_interaction_request(
+        state.conversation.id,
+        state.conversation.version,
+        requested.state,
+        (*queued.events, *running.events, *requested.events),
+        interaction_id=interaction.id,
+        request_event_sequence=requested.events[-1].sequence,
+    )
+
+    result = await persistence.commit_interaction_resolution(
+        state.conversation.id,
+        "owner",
+        requested.state.conversation.version,
+        requested.state,
+        (),
+        InteractionAnswer(interaction_id=interaction.id, submitted_at=now),
+        automatic=True,
+        resolution_event_sequence=0,
+        mark_policy_evaluated=True,
+    )
+
+    assert result.answer.decision is ApprovalDecision.ALLOW_ONCE
+    assert result.audit is not None
+    assert result.audit.deciding_rule_id == rule.id
 
 
 @pytest.mark.django_db(transaction=True)
@@ -882,6 +940,7 @@ async def test_fenced_session_rotation_and_stale_owner() -> None:
         state.conversation.id,
         state.conversation.version,
         native_session_id="rotated-native",
+        session_model=None,
         launch_snapshot=launch,
         worker_id="worker-a",
         fence=4,
@@ -1470,6 +1529,23 @@ async def test_interaction_event_lookup_harness_probe_and_search_phrase() -> Non
     assert yolo_harness.configuration.yolo is True
     fetched_yolo = await persistence.get_harness(yolo_harness.id, "owner-evt")
     assert fetched_yolo.configuration.yolo is True
+    keyed_harness = await persistence.create_harness(
+        HarnessInstance(
+            owner_id="owner-evt",
+            name="keyed",
+            kind=HarnessKind.OPENCODE,
+            configuration=HarnessConfiguration(
+                kind=HarnessKind.OPENCODE,
+                working_directory="/tmp",
+                sandbox_policy=SandboxPolicyRef(id=uuid4(), revision=1),
+                isolation_key="person-1",
+            ),
+            created_at=now,
+        )
+    )
+    fetched_keyed = await persistence.get_harness(keyed_harness.id, "owner-evt")
+    # The key chooses the harness's sandbox scope on every start and reattach.
+    assert fetched_keyed.configuration.isolation_key == "person-1"
     assert await persistence.has_fresh_harness_probe(now=now, max_age_seconds=3600) is True
     assert (
         await persistence.has_fresh_harness_probe(now=now + timedelta(hours=2), max_age_seconds=1)

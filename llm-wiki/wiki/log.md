@@ -1397,3 +1397,153 @@ Against baseline `bc3e7f5` plus this working tree:
   `test_a_relay_serves_when_its_bind_descriptor_was_reused` in
   `tests/unit/remote/test_service_relay.py`.
 - Updated [Reach local services from sandboxes](requirements/reach-local-services-from-sandboxes.md).
+
+## [2026-10-27] operation | The proxy records each session's own model and resumes on it
+
+- Adapters return the model a turn naming none runs on as
+  `HarnessSession.session_model` (Codex, Grok, Muse, Prime Agent); the proxy
+  records it on the binding (`session_model`, migration 0006), keeps it when a
+  resume reports none, clears it when retention rotates the session, and
+  passes it back as `ResumeSessionRequest.session_model` through the split's
+  `CreateSessionRequest`. `TurnModels.opened` takes it as the resumed
+  session's baseline, so an override the previous runtime ended on is undone
+  by the next turn that names no model, on Codex too and after a crash or a
+  forced termination. Grok and Muse no longer switch back as they close, and
+  `TurnModels.restore` is gone.
+- Bindings recorded before this change, and Prime Agent sessions that
+  reported no model when they started, have no recorded model; their resumes
+  fall back to the reported model as before.
+- Evidence: `tth-types/src/tth_types/adapter.py`,
+  `tth-types/src/tth_types/split_api.py`, `tth-types/src/tth_types/turn_model.py`,
+  `src/talktoharnesses/domain/models.py`, `src/talktoharnesses/domain/transitions.py`,
+  `src/talktoharnesses/runtime/manager.py`, `src/talktoharnesses/remote/adapter.py`,
+  the adapters, services and tests of the four splits, and the proxy tests named
+  on the requirement page.
+- Updated [Submit turns and stream events](requirements/submit-turns-and-stream-events.md)
+  and [Adapter protocol](interfaces/adapter-protocol.md).
+
+## [2026-10-27] fix | Muse sandboxes get RTK's rules in Muse's own rules file
+
+- The Muse live gate failed its `rtk rules` step on Muse 1.4.13: the model ran
+  plain `git status`. Muse 1.4 no longer reads Codex's `~/.codex/AGENTS.md` by
+  default (`context.foreign_personal_rules` is off), so the seeded rules never
+  reached it. Session records from `muse exec --provider echo` show it reads
+  its own `$XDG_CONFIG_HOME/muse/AGENTS.md` on 1.3.0 and 1.4.13, and Codex's
+  file only with that setting on.
+- The proxy now inlines RTK's Codex rules into `~/.config/muse/AGENTS.md`, and
+  the muse split links that file into the private config directory it gives
+  a harness with MCP servers, as it does the credential and trust files.
+- Still open: Muse 1.4.13 delivers user rules once, as a reminder on the
+  session's first turn, and `muse-spark-1.3` follows them only on that turn.
+  Driving the split directly, the RTK prompt ran `rtk git status` 3 of 3 times
+  as a session's first turn and plain `git` 3 of 3 times after the gate's
+  create turn (and after a neutral one), from either rules file. The live
+  gate's `rtk rules` step therefore still fails, now with the rules loaded.
+- Evidence: `src/talktoharnesses/remote/sandbox_rtk.py`,
+  `tth-muse/src/tth_muse/harness/config_dir.py`,
+  `tests/unit/remote/test_sandbox_and_registry.py`, `tth-muse/tests/test_muse.py`.
+- Updated [Isolated harness runtimes](capabilities/isolated-harness-runtimes.md).
+
+## [2026-10-27] feature | Isolation keys keep harnesses in separate sandboxes
+
+- `HarnessConfiguration.isolation_key` (optional, up to 64 characters of
+  `[A-Za-z0-9_.:-]`, needs a sandbox policy) is part of the sandbox scope
+  identity: harnesses with different keys never share a container, gateway,
+  state directory or MCP routes. Unkeyed scopes keep their names.
+- The proxy leaves the key out of probe and session requests, so split
+  images built before it accept every configuration.
+- Agentbahn's chat actions are the first consumer: an agent can read other
+  sessions' MCP gateway URLs in its container, and the relay adds the stored
+  credentials to any request through them.
+- Evidence: `tth-types/src/tth_types/harness.py`,
+  `src/talktoharnesses/remote/scoped_sandboxes.py`,
+  `src/talktoharnesses/remote/adapter.py`,
+  `src/talktoharnesses/django/api/schemas.py`, their tests and the Docker gate
+  `test_isolation_keys_put_harnesses_in_separate_containers`.
+- Added [the isolation key request](../raw/product/sandbox-isolation-keys-requirements.md);
+  updated [Project sandbox policies](requirements/project-sandbox-policies.md) and
+  [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).
+
+## [2026-10-27] fix | Review fixes for session models, isolation keys and RTK rules
+
+- `TurnModels.session_model` is the baseline only when the provider named it,
+  so a configured alias is never recorded and a resume never switches to it.
+  The runtime manager passes a recorded model back only while the resume's
+  probe lists it (or lists no models), so a retired model no longer fails
+  every turn that names none, and a reattached runtime's session carries the
+  binding's recorded model.
+- Prime Agent switches back before closing to a baseline it settled on after
+  the session opened, which the proxy never recorded; it no longer becomes
+  the baseline of the next resume.
+- The proxy leaves `session_model` out of a create-session request when none
+  is recorded, and `isolation_key` out of every probe and session request, at
+  the split wire (`_split_wire_json`) instead of in the configuration's
+  serializer, so API responses and stored snapshots carry an unset key as null.
+- The API checks that an isolation key comes with a sandbox policy and shares
+  the key's pattern with the domain model (`IsolationKey`,
+  `require_isolation_policy`); a key without a policy returned 500 before.
+- RTK seeding for grok and muse takes rtk's reference and earlier inlined
+  rules back out of `~/.codex/AGENTS.md`.
+- Still open: a split image newer than the proxy reports `session_model`, which
+  a proxy built before the field rejects; the proxy and split images are
+  upgraded together.
+- Evidence: `tth-types/src/tth_types/turn_model.py`,
+  `tth-types/src/tth_types/harness.py`, `src/talktoharnesses/runtime/manager.py`,
+  `src/talktoharnesses/remote/adapter.py`, `src/talktoharnesses/django/api/schemas.py`,
+  `src/talktoharnesses/remote/sandbox_rtk.py`,
+  `tth-prime-agent/src/tth_prime_agent/harness/adapter.py`,
+  `tth-muse/src/tth_muse/harness/adapter.py`, and their tests.
+- Updated [Submit turns and stream events](requirements/submit-turns-and-stream-events.md),
+  [Adapter protocol](interfaces/adapter-protocol.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md),
+  [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md) and
+  [Isolated harness runtimes](capabilities/isolated-harness-runtimes.md).
+
+## [2026-10-27] fix | Second review: resumes settle the session model themselves
+
+- Resumes switch the session back to the recorded model at once
+  (`TurnModels.switch_back` in Grok, Muse and Prime Agent; Codex resumes the
+  thread on it) and fall back to the reported model when the provider refuses
+  it; the resume returns, and the proxy records, the model it settled on
+  (`resume_session` no longer keeps the old value when none is returned). The
+  runtime manager's probe-list check (`_resumable_session_model`) is gone: it
+  dropped baselines the probe names differently and kept models a provider
+  lists but refuses.
+- Grok and Muse switch back as they close again, but only to a baseline the
+  proxy did not record (`TurnModels.restore`): a session that reported no model
+  when it opened kept a per-turn override across a clean close and resume.
+  Muse no longer records the configured alias it switches a resumed session to.
+- Muse and Prime Agent report a refused model switch as
+  `provider_incompatible` (Grok already did), so only a refusal gives up the
+  recorded model.
+- The proxy drops every null field from split requests (`exclude_none`; a unit
+  test checks every nullable request field defaults to None) instead of
+  excluding new fields one by one, and resumes without `session_model` when a
+  stale split image refuses it rather than failing over to a handoff. A split
+  image newer than the proxy still sends `session_model`, which an older proxy
+  rejects: upgrade the proxy before the split images.
+- `session_model` is a required keyword of `start_session`, `resume_session`
+  and `commit_session_rotation`.
+- An isolation key is refused with `invalid_state` where it cannot isolate (no
+  policy store, or a remote adapter on a shared endpoint). The key's
+  description lives once in `tth-types` (`ISOLATION_KEY_DESCRIPTION`).
+- The Docker isolation gate checks disjoint home/data volumes and state
+  directories and writes under `$HOME`; it has not run yet.
+- Evidence: `tth-types/src/tth_types/turn_model.py`,
+  `tth-grok/src/tth_grok/harness/adapter.py`, `tth-muse/src/tth_muse/harness/adapter.py`,
+  `tth-prime-agent/src/tth_prime_agent/harness/adapter.py`,
+  `tth-codex/src/tth_codex/harness/adapter.py`, `src/talktoharnesses/runtime/manager.py`,
+  `src/talktoharnesses/domain/transitions.py`, `src/talktoharnesses/remote/adapter.py`,
+  `src/talktoharnesses/application/service.py`, and their tests.
+- Updated [Submit turns and stream events](requirements/submit-turns-and-stream-events.md),
+  [Adapter protocol](interfaces/adapter-protocol.md) and
+  [Project sandbox policies](requirements/project-sandbox-policies.md).
+
+## [2026-10-27] implement | Approval rules match an MCP server's tools
+
+- A new `mcp_server` matcher (`McpServerMatcher`) matches approvals by the
+  tool name harnesses give an MCP server's tools, `mcp__<server>__<tool>`;
+  automatic resolution and create-and-allow pass the request's tool name to
+  `matcher_matches`. Agentbahn gives the harness of a chat with its actions
+  such a rule, so their calls never wait for an answer.
+- Updated [Apply approval rules](requirements/apply-approval-rules.md).

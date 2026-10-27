@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from tth_types.harness import (
+    ISOLATION_KEY_DESCRIPTION,
+    IsolationKey,
+    require_isolation_policy,
+)
 from tth_types.sandbox import SandboxPolicyRef
 
 from talktoharnesses.domain.enums import ApprovalDecision, HarnessKind
@@ -93,6 +98,14 @@ class HarnessConfigurationBody(BaseModel):
             "host gateway for proxy-managed splits."
         ),
     )
+    isolation_key: IsolationKey | None = Field(default=None, description=ISOLATION_KEY_DESCRIPTION)
+
+    @model_validator(mode="after")
+    def _isolate_only_policy_sandboxes(self) -> Self:
+        # The domain rule, applied to the body so a key without a policy is a
+        # validation error, not a failure building the domain configuration.
+        require_isolation_policy(self.isolation_key, self.sandbox_policy)
+        return self
 
     def to_domain(self) -> HarnessConfiguration:
         return HarnessConfiguration(
@@ -105,6 +118,7 @@ class HarnessConfigurationBody(BaseModel):
             working_directory=self.working_directory,
             workspace_roots=self.workspace_roots,
             mcp_servers=self.mcp_servers,
+            isolation_key=self.isolation_key,
         )
 
 

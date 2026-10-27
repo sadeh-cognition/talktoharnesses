@@ -1,3 +1,5 @@
+import hashlib
+import json
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,7 +15,7 @@ from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.django.sandbox_store import DjangoSandboxStore
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.sandbox import SandboxConfig, SandboxRecordData
-from talktoharnesses.remote.scope_layout import SCOPE_NAME
+from talktoharnesses.remote.scope_layout import SCOPE_NAME, SCOPE_PREFIX
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
 
 
@@ -300,3 +302,96 @@ async def test_a_scope_namespace_keeps_proxies_on_one_daemon_apart(tmp_path: Pat
     namespaced = await scope_name({"TTH_SCOPE_NAMESPACE": "scbench"}, "third")
     assert namespaced != default
     assert SCOPE_NAME.fullmatch(namespaced)
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_isolation_keys_keep_harnesses_in_separate_scopes(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    policies = DjangoSandboxPolicyStore()
+    revision = await policies.save(
+        "owner",
+        uuid4(),
+        SaveSandboxPolicy(policy=SandboxPolicy(project_root=str(root)), expected_revision=0),
+    )
+    manager = ScopedSandboxManager(
+        SandboxConfig(mount_roots=(str(tmp_path),)),
+        store=DjangoSandboxStore(),
+        policies=policies,
+        state_root=tmp_path / "private",
+    )
+    configuration = HarnessConfiguration(
+        kind=HarnessKind.CODEX, working_directory=str(root), sandbox_policy=revision.ref
+    )
+
+    def keyed(key: str) -> HarnessConfiguration:
+        return HarnessConfiguration.model_validate(
+            {**configuration.model_dump(), "isolation_key": key}
+        )
+
+    shared = await manager.for_configuration(configuration)
+    first = await manager.for_configuration(keyed("person-1"))
+    second = await manager.for_configuration(keyed("person-2"))
+
+    # Without a key, the name harnesses always had.
+    identity = [revision.ref.model_dump(mode="json"), "codex", [str(root.resolve())]]
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    assert shared.name == SCOPE_PREFIX + digest[:24]
+    assert len({shared.name, first.name, second.name}) == 3
+    assert len({shared.state, first.state, second.state}) == 3
+    assert all(SCOPE_NAME.fullmatch(scope.name) for scope in (first, second))
+    # The same key, in another harness with the same scope, shares it.
+    assert await manager.for_configuration(keyed("person-1")) is first
+    assert (
+        await manager.for_configuration(
+            keyed("person-1").model_copy(update={"model": "gpt-5", "mcp_servers": ()})
+        )
+        is first
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_a_keyed_harness_reattaches_to_its_own_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reattach after a proxy restart and rotation resolve the scope the same way."""
+    root = tmp_path / "project"
+    root.mkdir()
+    policies = DjangoSandboxPolicyStore()
+    revision = await policies.save(
+        "owner",
+        uuid4(),
+        SaveSandboxPolicy(policy=SandboxPolicy(project_root=str(root)), expected_revision=0),
+    )
+    configuration = HarnessConfiguration(
+        kind=HarnessKind.CODEX,
+        working_directory=str(root),
+        sandbox_policy=revision.ref,
+        isolation_key="person-1",
+    )
+    asked: list[str] = []
+
+    async def running_endpoint(self: IsolatedSandbox, kind: HarnessKind) -> None:
+        asked.append(self.name)
+
+    monkeypatch.setattr(IsolatedSandbox, "running_endpoint", running_endpoint)
+
+    def manager() -> ScopedSandboxManager:
+        # A fresh manager, as after a proxy restart.
+        return ScopedSandboxManager(
+            SandboxConfig(mount_roots=(str(tmp_path),)),
+            store=DjangoSandboxStore(),
+            policies=policies,
+            state_root=tmp_path / "private",
+        )
+
+    prepared = await manager().for_configuration(configuration)
+    unkeyed = await manager().for_configuration(
+        configuration.model_copy(update={"isolation_key": None})
+    )
+    # The binding carries its configuration through persistence as JSON.
+    persisted = HarnessConfiguration.model_validate_json(configuration.model_dump_json())
+    await manager().running_endpoint(persisted)
+
+    assert asked == [prepared.name]
+    assert prepared.name != unkeyed.name

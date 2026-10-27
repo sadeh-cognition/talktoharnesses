@@ -66,11 +66,6 @@ def _switchable(model: str | None) -> str | None:
     return model if provider and model_id else None
 
 
-_HOST_QUESTION = "talktoharnesses/structured-question"
-_HOST_ANSWER = "talktoharnesses/structured-answer"
-
-_PROMPT_BUSY_TIMEOUT = 30.0
-_PROMPT_BUSY_POLL_INTERVAL = 1.0
 # How long closing waits to switch the session back to its own model: well
 # inside the split's graceful close timeout (5 s), so close still finishes.
 _RESTORE_TIMEOUT = 2.0
@@ -80,6 +75,13 @@ def _exited(process: object) -> bool:
     """Whether the bound process has exited: a terminated session is not switched
     back, since nothing would answer before the restore timed out."""
     return getattr(process, "returncode", None) is not None
+
+
+_HOST_QUESTION = "talktoharnesses/structured-question"
+_HOST_ANSWER = "talktoharnesses/structured-answer"
+
+_PROMPT_BUSY_TIMEOUT = 30.0
+_PROMPT_BUSY_POLL_INTERVAL = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +147,9 @@ class PrimeAgentAdapter:
         self.preflight_operation("create")
         state = await self._request("get_state")
         native_session_id = self._session_file(state)
+        self._models.opened(
+            configured=_switchable(request.configuration.model), reported=_state_model(state)
+        )
         session = HarnessSession(
             conversation_id=request.conversation_id,
             binding_id=request.binding_id,
@@ -153,12 +158,10 @@ class PrimeAgentAdapter:
             model=request.configuration.model,
             mode=request.configuration.mode,
             effort=request.configuration.effort,
+            session_model=self._models.session_model,
             metadata={"session_id": str(state.get("sessionId") or "")},
         )
         self._session = session
-        self._models.opened(
-            configured=_switchable(request.configuration.model), reported=_state_model(state)
-        )
         return session
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
@@ -172,6 +175,14 @@ class PrimeAgentAdapter:
                 "prime agent resumed a different session",
                 details={"expected": request.native_session_id, "got": native_session_id},
             )
+        # The session file restores the model the session last ran on, which may
+        # be an override the previous runtime left in place.
+        self._models.opened(
+            configured=_switchable(request.configuration.model),
+            reported=_state_model(state),
+            recorded=request.session_model,
+        )
+        await self._models.switch_back(self._set_model)
         session = HarnessSession(
             conversation_id=request.conversation_id,
             binding_id=request.binding_id,
@@ -180,13 +191,10 @@ class PrimeAgentAdapter:
             model=request.configuration.model,
             mode=request.configuration.mode,
             effort=request.configuration.effort,
+            session_model=self._models.session_model,
             metadata={"session_id": str(state.get("sessionId") or "")},
         )
         self._session = session
-        # The session file restores the model the session last ran on.
-        self._models.opened(
-            configured=_switchable(request.configuration.model), reported=_state_model(state)
-        )
         return session
 
     async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
@@ -209,17 +217,31 @@ class PrimeAgentAdapter:
 
     async def _set_model(self, model: str) -> None:
         provider, model_id = self._split_model(model)
-        await self._request("set_model", provider=provider, modelId=model_id)
+        try:
+            await self._request("set_model", provider=provider, modelId=model_id)
+        except DomainError as exc:
+            # Only a response Prime Agent answered with is a refusal; a lost
+            # process is not.
+            if exc.details.get("command") != "set_model":
+                raise
+            raise DomainError(
+                ErrorCode.PROVIDER_INCOMPATIBLE,
+                f"prime agent rejected model {model}: {exc.message}",
+                details={"model": model},
+            ) from exc
         self._models.applied(model)
 
-    async def _restore_model(self) -> None:
-        """Leave the session on its own model, so a resume finds no override."""
-        model = self._models.restore()
-        if model is None or self._normalizer.turn_active or _exited(self._process):
+    async def _restore_unrecorded_model(self) -> None:
+        """Switch back to a baseline the proxy did not record, so a resume does not
+        take an override left in place for the session's own model. Best effort:
+        the process may already be gone."""
+        if self._session is None or self._normalizer.turn_active:
             return
-        if self._router_task is None or self._router_task.done():
+        model = self._models.restore(self._session.session_model)
+        if model is None:
             return
-        # Best effort: the process may already be gone.
+        if _exited(self._process) or self._router_task is None or self._router_task.done():
+            return
         with contextlib.suppress(Exception):
             await asyncio.wait_for(self._set_model(model), _RESTORE_TIMEOUT)
 
@@ -321,7 +343,7 @@ class PrimeAgentAdapter:
         if self._closed:
             return
         self._closed = True
-        await self._restore_model()
+        await self._restore_unrecorded_model()
         if self._process is not None:
             close_stdin = getattr(self._process, "close_stdin", None)
             if callable(close_stdin):
@@ -352,6 +374,7 @@ class PrimeAgentAdapter:
             raise DomainError(
                 ErrorCode.PROTOCOL_ERROR,
                 f"prime agent {command} failed: {response.get('error') or 'unknown error'}",
+                details={"command": command},
             )
         return _mapping(response.get("data"))
 

@@ -82,6 +82,8 @@ class _FakeAcpProcess:
         # Grok reports its session model and switches it with session/set_model.
         self.grok_models: tuple[str, ...] = ("grok-default", "grok-other")
         self.grok_model = "grok-default"
+        # Cleared to open sessions without naming their model.
+        self.report_model = True
         # Set to leave session/prompt unanswered, as Grok does mid-turn.
         self.hold_prompt = False
         self._cursor_params: dict[str, str] = {}
@@ -216,7 +218,7 @@ class _FakeAcpProcess:
             payload: dict[str, Any] = {"sessionId": self._session_id}
             if self._is_cursor:
                 payload["configOptions"] = self._cursor_config_options()
-            else:
+            elif self.report_model:
                 payload["models"] = self._grok_model_state()
             await self._reply(req_id, payload)
         elif method == "session/load":
@@ -225,7 +227,7 @@ class _FakeAcpProcess:
             payload = {"sessionId": sid}
             if self._is_cursor:
                 payload["configOptions"] = self._cursor_config_options()
-            else:
+            elif self.report_model:
                 payload["models"] = self._grok_model_state()
             await self._reply(req_id, payload)
         elif method == "session/set_model" and not self._is_cursor:

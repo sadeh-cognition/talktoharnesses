@@ -3,7 +3,8 @@
 Muse Code declares MCP servers in ``$XDG_CONFIG_HOME/muse/settings.json`` and
 offers no per-session path over MSP, so a harness whose configuration names
 servers gets a private config directory: the host's saved settings with the
-servers merged in, plus links to the host's credential and trust files. The
+servers merged in, plus links to the host's credential and trust files and its
+personal rules (``AGENTS.md``, where the sandbox seeds RTK's rules). The
 directory lives for one ``muse serve`` process and is removed on close.
 """
 
@@ -19,7 +20,7 @@ from typing import Any, cast
 from tth_types.harness import HarnessConfiguration, HarnessMcpServer
 
 SETTINGS_FILE = "settings.json"
-_LINKED_FILES = ("auth.json", "trust.json")
+_LINKED_FILES = ("auth.json", "trust.json", "AGENTS.md")
 _PREFIX = "tth-muse-config-"
 
 

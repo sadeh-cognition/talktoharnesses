@@ -424,6 +424,7 @@ async def start(
     adapter_factory: Callable[[], MuseAdapter] = MuseAdapter,
     host: Host | None = None,
     model: str | None = "default",
+    session_model: str | None = None,
 ) -> tuple[MuseAdapter, Any, Host]:
     caps = HarnessCapabilities(
         kind=HarnessKind.MUSE,
@@ -454,7 +455,11 @@ async def start(
     )
     if resume:
         session = await adapter.resume(
-            ResumeSessionRequest(**request.model_dump(), native_session_id=host.session_id)
+            ResumeSessionRequest(
+                **request.model_dump(),
+                native_session_id=host.session_id,
+                session_model=session_model,
+            )
         )
     else:
         session = await adapter.start(request)
@@ -532,30 +537,127 @@ async def test_resume_keeps_the_configured_model_over_a_leftover_override(
         await adapter.close(session)
 
 
-async def test_close_does_not_switch_back_a_terminated_session(
+async def test_resume_switches_back_from_a_leftover_override_to_the_recorded_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # No configured model: the recorded one is what the session started on.
+    host = Host()
+    host.model = "leftover"
+    adapter, session, host = await start(
+        monkeypatch, resume=True, host=host, model=None, session_model="default"
+    )
+    try:
+        assert session.session_model == "default"
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hello"))
+        changes = [
+            frame["params"]["model"]["modelId"]
+            for frame in host.commands
+            if frame["method"] == "session/setModel"
+        ]
+        assert changes == ["default"]
+    finally:
+        await adapter.close(session)
+
+
+def _model_changes(host: Host) -> list[str]:
+    return [
+        frame["params"]["model"]["modelId"]
+        for frame in host.commands
+        if frame["method"] == "session/setModel"
+    ]
+
+
+async def test_resume_switches_back_to_the_recorded_model_over_the_configured_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The start recorded the model the alias resolved to; the alias is never recorded.
+    host = Host()
+    host.model = "leftover"
+    adapter, session, host = await start(
+        monkeypatch, resume=True, host=host, model="spark", session_model="muse-spark-1.3"
+    )
+    try:
+        assert session.session_model == "muse-spark-1.3"
+        assert _model_changes(host) == ["muse-spark-1.3"]
+    finally:
+        await adapter.close(session)
+
+
+async def test_resume_takes_the_configured_model_without_recording_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = Host()
+    host.model = "leftover"
+    adapter, session, host = await start(monkeypatch, resume=True, host=host, model="spark")
+    try:
+        assert session.session_model is None
+        assert _model_changes(host) == ["spark"]
+    finally:
+        await adapter.close(session)
+
+
+async def test_resume_keeps_the_reported_model_when_muse_refuses_the_recorded_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A recorded model Muse retired would fail every turn that names none.
+    host = Host()
+    host.model = "leftover"
+    host.fail_method = "session/setModel"
+    adapter, session, host = await start(
+        monkeypatch, resume=True, host=host, model=None, session_model="retired"
+    )
+    try:
+        assert session.session_model == "leftover"
+        host.fail_method = None
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hello"))
+        assert _model_changes(host) == ["retired"]
+    finally:
+        await adapter.close(session)
+
+
+async def test_close_switches_back_to_a_configured_model_the_proxy_did_not_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Muse named no model, so the proxy recorded none for a resume to switch back to.
+    host = Host()
+    host.model = None
+    adapter, session, host = await start(monkeypatch, model="default", host=host)
+    try:
+        assert session.session_model is None
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hello", model="other"))
+        await host.emit("turn/completed", sessionId=host.session_id, terminal="completed")
+        event = await asyncio.wait_for(anext(adapter.events(session)), 1)
+        assert getattr(event, "type", None) == "turn_completed"
+    finally:
+        await adapter.close(session)
+    assert _model_changes(host) == ["other", "default"]
+
+
+async def test_close_leaves_an_override_a_resume_switches_back_from(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     adapter, session, host = await start(monkeypatch, model=None)
-    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hello", model="other"))
-    await host.emit("turn/completed", sessionId=host.session_id, terminal="completed")
-    event = await asyncio.wait_for(anext(adapter.events(session)), 1)
-    assert getattr(event, "type", None) == "turn_completed"
-    host.returncode = -9  # type: ignore[attr-defined]
-    await adapter.close(session)
-    assert host.model == "other"
+    try:
+        assert session.session_model == "default"
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hello", model="other"))
+        await host.emit("turn/completed", sessionId=host.session_id, terminal="completed")
+        event = await asyncio.wait_for(anext(adapter.events(session)), 1)
+        assert getattr(event, "type", None) == "turn_completed"
+    finally:
+        await adapter.close(session)
+    assert _model_changes(host) == ["other"]
 
 
-async def test_close_switches_an_overridden_session_back(
+async def test_start_reports_the_model_the_session_runs_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, host = await start(monkeypatch, model=None)
-    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hello", model="other"))
-    await host.emit("turn/completed", sessionId=host.session_id, terminal="completed")
-    event = await asyncio.wait_for(anext(adapter.events(session)), 1)
-    assert getattr(event, "type", None) == "turn_completed"
-    await adapter.close(session)
-    # A resume after the runtime ends finds the session on its own model.
-    assert host.model == "default"
+    host = Host()
+    host.model = "muse-spark-1.3"
+    adapter, session, host = await start(monkeypatch, model="spark", host=host)
+    try:
+        assert session.session_model == "muse-spark-1.3"
+    finally:
+        await adapter.close(session)
 
 
 async def test_an_override_with_no_known_model_is_refused(
@@ -1046,6 +1148,7 @@ def test_render_config_dir_links_credentials_and_writes_private_settings(
         json.dumps({"schema_version": 1, "tui": {"theme": "dark"}}), encoding="utf-8"
     )
     (base / "auth.json").write_text('{"token": "secret"}', encoding="utf-8")
+    (base / "AGENTS.md").write_text("Use rtk.\n", encoding="utf-8")
 
     xdg_root = render_config_dir(_mcp_config(), base=base, root=tmp_path)
 
@@ -1055,6 +1158,8 @@ def test_render_config_dir_links_credentials_and_writes_private_settings(
     assert "agentbahn_memory" in settings["mcp_servers"]
     assert (muse_dir / "auth.json").is_symlink()
     assert (muse_dir / "auth.json").resolve() == (base / "auth.json").resolve()
+    # The personal rules carry RTK's rules into hosts with MCP servers.
+    assert (muse_dir / "AGENTS.md").read_text(encoding="utf-8") == "Use rtk.\n"
     assert not (muse_dir / "trust.json").exists()
     assert oct((muse_dir / "settings.json").stat().st_mode & 0o777) == "0o600"
     # Base settings are never touched.

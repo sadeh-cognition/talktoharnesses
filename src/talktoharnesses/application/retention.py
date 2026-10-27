@@ -247,6 +247,7 @@ async def _rotate_native_session(
             result.conversation_id,
             result.version,
             native_session_id=candidate.session.native_session_id,
+            session_model=candidate.session.session_model,
             launch_snapshot=candidate.launch,
         )
     except Exception:

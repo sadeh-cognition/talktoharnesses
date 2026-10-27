@@ -11,6 +11,7 @@ import pytest
 from tth_types.adapter import (
     HarnessInteractionRequest,
     HarnessSession,
+    ResumeSessionRequest,
     StartSessionRequest,
     SteerRequest,
     TurnRequest,
@@ -144,6 +145,86 @@ async def test_turn_model_override_is_undone_on_the_next_turn(
         baseline,
         None,
     ]
+    assert session.session_model == baseline
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_resume_switches_back_from_a_leftover_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A thread whose last turn named an override resumes on the model the proxy
+    recorded for the session, so plain turns name none."""
+    FakeCodex.instances.clear()
+
+    async def fake_probe(config: HarnessConfiguration):
+        from tth_codex.harness.compatibility import match_release
+
+        release = match_release(sdk_version="0.159.2", runtime_version="0.159.2", platform="linux")
+        return release.to_harness_capabilities(), release
+
+    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
+    adapter = CodexAdapter(client_factory=FakeCodex)
+    await adapter.probe(harness_config())
+    session = await adapter.resume(
+        ResumeSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=harness_config(),
+            native_session_id="thread-1",
+            launch=launch_snapshot(),
+            session_model="gpt-recorded",
+        )
+    )
+    assert session.session_model == "gpt-recorded"
+    for _ in range(2):
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
+        async for item in adapter.events(session):
+            if isinstance(item, TurnCompletedPayload):
+                break
+    assert FakeCodex.instances[0].resume_models == ["gpt-recorded"]
+    handles = FakeCodex.instances[0].threads[0].handles
+    assert [handle.options.get("model") for handle in handles] == [None, None]
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_resume_keeps_the_reported_model_when_codex_refuses_the_recorded_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recorded model Codex retired would fail every plain turn, so the thread
+    resumes on the configured model and the resume records what it reports."""
+    FakeCodex.instances.clear()
+    monkeypatch.setattr(FakeCodex, "refused_models", frozenset({"gpt-retired"}))
+
+    async def fake_probe(config: HarnessConfiguration):
+        from tth_codex.harness.compatibility import match_release
+
+        release = match_release(sdk_version="0.159.2", runtime_version="0.159.2", platform="linux")
+        return release.to_harness_capabilities(), release
+
+    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
+    adapter = CodexAdapter(client_factory=FakeCodex)
+    await adapter.probe(harness_config())
+    session = await adapter.resume(
+        ResumeSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=harness_config(),
+            native_session_id="thread-1",
+            launch=launch_snapshot(),
+            session_model="gpt-retired",
+        )
+    )
+    # The fake thread reports "gpt-default" when resumed without a model.
+    assert FakeCodex.instances[0].resume_models == ["gpt-retired", None]
+    assert session.session_model == "gpt-default"
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
+    async for item in adapter.events(session):
+        if isinstance(item, TurnCompletedPayload):
+            break
+    handles = FakeCodex.instances[0].threads[-1].handles
+    assert [handle.options.get("model") for handle in handles] == [None]
     await adapter.close(session)
 
 

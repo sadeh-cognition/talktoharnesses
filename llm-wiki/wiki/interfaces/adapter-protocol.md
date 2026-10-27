@@ -21,7 +21,7 @@ Remote adapters also implement `SplitStreamAdapter` (`providers/adapter.py`):
 for the frame cursor committed with each event batch, and `reattach` for
 taking over a split session that outlived the proxy from that cursor.
 
-`HarnessSession` is an opaque handle (`conversation_id`, `binding_id`, `kind`, `native_session_id`, model/mode/effort, metadata). Interaction requests carry a canonical payload plus provider correlation.
+`HarnessSession` is an opaque handle (`conversation_id`, `binding_id`, `kind`, `native_session_id`, model/mode/effort, `session_model`, metadata). `session_model` is the model a turn naming none runs on, as the provider reports it (None when it named none), for adapters that track per-turn overrides (Codex, Grok, Muse, Prime Agent); the proxy records it on the binding and hands it back as `ResumeSessionRequest.session_model`, so a resumed session undoes an override the previous runtime ended on. A resume returns the model it settled on: the recorded one, or the reported one when the provider refuses to switch back to it, which the proxy records in its place. The proxy leaves null fields out of probe and session requests, and resumes without `session_model` when a split image built before it refuses the field. Interaction requests carry a canonical payload plus provider correlation.
 
 Provider-specific types must not leak through this protocol.
 

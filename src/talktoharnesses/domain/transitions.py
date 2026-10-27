@@ -1292,6 +1292,7 @@ def start_session(
     now: datetime,
     native_session_id: str | None,
     launch: LaunchSnapshot,
+    session_model: str | None,
 ) -> TransitionResult:
     """Record a successful session start; update binding native ID and snapshot."""
     if state.binding is None:
@@ -1300,6 +1301,7 @@ def start_session(
     binding = state.binding.model_copy(
         update={
             "native_session_id": native_session_id,
+            "session_model": session_model,
             "launch_snapshot": launch,
             "requires_session_recreation": False,
         }
@@ -1328,14 +1330,20 @@ def resume_session(
     now: datetime,
     native_session_id: str,
     launch: LaunchSnapshot,
+    session_model: str | None,
 ) -> TransitionResult:
-    """Record a successful session resume; update binding snapshot."""
+    """Record a successful session resume; update binding snapshot.
+
+    ``session_model`` replaces the recorded one, even with None: the adapter
+    reports the model it settled the resumed session on, which is not the
+    recorded one when the provider refused to switch back to it."""
     if state.binding is None:
         raise DomainError(ErrorCode.INVALID_STATE, "no binding for session resume")
     ts = _now(now)
     binding = state.binding.model_copy(
         update={
             "native_session_id": native_session_id,
+            "session_model": session_model,
             "launch_snapshot": launch,
             "requires_session_recreation": False,
         }
@@ -1440,6 +1448,7 @@ def rotate_session(
     binding = state.binding.model_copy(
         update={
             "native_session_id": None,
+            "session_model": None,
             "requires_session_recreation": True,
         }
     )

@@ -279,6 +279,10 @@ class CodexAdapter:
             raise DomainError(ErrorCode.PROTOCOL_ERROR, "codex thread_start missing id")
         self._thread = thread
         self._normalizer.set_session(thread_id, resync=False)
+        self._models.opened(
+            configured=request.configuration.model,
+            reported=self._reported_model(thread_id),
+        )
         session = HarnessSession(
             conversation_id=request.conversation_id,
             binding_id=request.binding_id,
@@ -287,11 +291,9 @@ class CodexAdapter:
             model=request.configuration.model,
             mode=request.configuration.mode,
             effort=request.configuration.effort,
+            session_model=self._models.session_model,
         )
         self._session = session
-        self._models.opened(
-            configured=request.configuration.model, reported=self._reported_model(thread_id)
-        )
         return session
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
@@ -303,13 +305,33 @@ class CodexAdapter:
         cwd = request.launch.working_directory or request.configuration.working_directory
         approval_mode, sandbox = _codex_settings(request.configuration.mode)
         self._normalizer.set_session(request.native_session_id, resync=True)
-        thread = await self._client.thread_resume(
-            request.native_session_id,
-            cwd=cwd,
-            model=request.configuration.model,
-            sandbox=sandbox,
-            approval_mode=approval_mode,
-        )
+        # The thread resumes on the model the proxy recorded, switching back
+        # from an override the previous runtime left in place. One Codex refuses
+        # (retired since, say) would fail every turn, so the thread resumes on
+        # the configured model instead and the resume records what it reports.
+        from openai_codex.errors import JsonRpcError
+
+        recorded = request.session_model
+        try:
+            thread = await self._client.thread_resume(
+                request.native_session_id,
+                cwd=cwd,
+                model=recorded or request.configuration.model,
+                sandbox=sandbox,
+                approval_mode=approval_mode,
+            )
+        except JsonRpcError:
+            if not recorded:
+                raise
+            logger.warning("codex refused the recorded session model %s", recorded)
+            recorded = None
+            thread = await self._client.thread_resume(
+                request.native_session_id,
+                cwd=cwd,
+                model=request.configuration.model,
+                sandbox=sandbox,
+                approval_mode=approval_mode,
+            )
         thread_id = str(getattr(thread, "id", "") or request.native_session_id)
         if thread_id != request.native_session_id:
             raise DomainError(
@@ -319,6 +341,11 @@ class CodexAdapter:
             )
         self._thread = thread
         self._normalizer.set_session(thread_id, resync=False)
+        self._models.opened(
+            configured=request.configuration.model,
+            reported=self._reported_model(thread_id),
+            recorded=recorded,
+        )
         session = HarnessSession(
             conversation_id=request.conversation_id,
             binding_id=request.binding_id,
@@ -327,11 +354,9 @@ class CodexAdapter:
             model=request.configuration.model,
             mode=request.configuration.mode,
             effort=request.configuration.effort,
+            session_model=self._models.session_model,
         )
         self._session = session
-        self._models.opened(
-            configured=request.configuration.model, reported=self._reported_model(thread_id)
-        )
         return session
 
     async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
@@ -359,7 +384,7 @@ class CodexAdapter:
         )
 
     def _reported_model(self, thread_id: str) -> str | None:
-        # What the thread reports is what it runs; restoring names that id.
+        # What the thread reports is what it runs; switching back names that id.
         reported = getattr(self._client, "thread_models", {}).get(thread_id)
         return reported if isinstance(reported, str) and reported else None
 

@@ -980,6 +980,7 @@ class WorkerCoordinator:
             state.conversation.id,
             state.conversation.version,
             native_session_id=managed.session.native_session_id,
+            session_model=managed.session.session_model,
             launch_snapshot=managed.launch,
             worker_id=self._worker_id,
             fence=fence,

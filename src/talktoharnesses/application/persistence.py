@@ -705,14 +705,16 @@ class Persistence(Protocol):
         expected_version: int,
         *,
         native_session_id: str | None,
+        session_model: str | None,
         launch_snapshot: LaunchSnapshot | None,
         worker_id: str | None = None,
         fence: int | None = None,
     ) -> None:
         """Commit successful post-prune rotation.
 
-        Records the new native session ID and launch snapshot on the active
-        binding and clears ``requires_session_recreation``.
+        Records the new native session ID, its session model and launch
+        snapshot on the active binding and clears
+        ``requires_session_recreation``.
         """
         ...
 

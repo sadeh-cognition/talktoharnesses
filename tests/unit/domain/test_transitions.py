@@ -522,13 +522,15 @@ def _launch() -> LaunchSnapshot:
 def test_start_resume_close_session() -> None:
     state = _idle()
     launch = _launch()
-    r = start_session(state, now=_now(), native_session_id="n1", launch=launch)
+    r = start_session(state, now=_now(), native_session_id="n1", launch=launch, session_model=None)
     assert r.events[0].type == "session_started"
     assert r.state.binding is not None
     assert r.state.binding.native_session_id == "n1"
     assert r.state.binding.launch_snapshot == launch
 
-    r = resume_session(r.state, now=_now(), native_session_id="n1", launch=launch)
+    r = resume_session(
+        r.state, now=_now(), native_session_id="n1", launch=launch, session_model=None
+    )
     assert r.events[0].type == "session_resumed"
 
     r = close_session(r.state, now=_now(), reason="test")
@@ -536,6 +538,38 @@ def test_start_resume_close_session() -> None:
     # Native ID retained after close.
     assert r.state.binding is not None
     assert r.state.binding.native_session_id == "n1"
+
+
+def test_the_binding_records_the_session_model_until_the_session_rotates() -> None:
+    launch = _launch()
+    r = start_session(
+        _idle(), now=_now(), native_session_id="n1", launch=launch, session_model="model-1"
+    )
+    assert r.state.binding is not None
+    assert r.state.binding.session_model == "model-1"
+
+    # A resume records the model the adapter settled on, such as the reported
+    # one when the provider refused the recorded model.
+    r = resume_session(
+        r.state, now=_now(), native_session_id="n1", launch=launch, session_model="model-2"
+    )
+    assert r.state.binding is not None
+    assert r.state.binding.session_model == "model-2"
+
+    # A refused model with none reported in its place is not kept either.
+    r = resume_session(
+        r.state, now=_now(), native_session_id="n1", launch=launch, session_model=None
+    )
+    assert r.state.binding is not None
+    assert r.state.binding.session_model is None
+
+    r = resume_session(
+        r.state, now=_now(), native_session_id="n1", launch=launch, session_model="model-2"
+    )
+
+    r = rotate_session(r.state, now=_now())
+    assert r.state.binding is not None
+    assert r.state.binding.session_model is None
 
 
 def test_fail_session() -> None:

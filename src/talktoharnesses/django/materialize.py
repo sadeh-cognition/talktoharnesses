@@ -513,6 +513,7 @@ def sync_active_binding(state: ConversationState) -> None:
             "configuration": binding.configuration.model_dump(mode="json"),
             "harness_instance_id": binding.harness_instance_id,
             "native_session_id": binding.native_session_id,
+            "session_model": binding.session_model,
             "launch_snapshot": (
                 binding.launch_snapshot.model_dump(mode="json")
                 if binding.launch_snapshot is not None

@@ -118,6 +118,12 @@ class ConversationHarnessBinding(BaseModel):
     # bindings that cannot match harness-instance rules.
     harness_instance_id: UUID | None = None
     native_session_id: str | None = None
+    # The model the native session runs on when a turn names none, as its
+    # adapter reported it on the last start or resume (``HarnessSession.
+    # session_model``); passed back on resume so a per-turn override the
+    # previous runtime left in place is undone. None where the adapter does not
+    # track it, and on bindings recorded before it was kept.
+    session_model: str | None = None
     launch_snapshot: LaunchSnapshot | None = None
     requires_session_recreation: bool = False
     is_active: bool = True
@@ -394,8 +400,22 @@ class BlanketNetworkMatcher(BaseModel):
     kind: Literal["blanket_network"] = "blanket_network"
 
 
+class McpServerMatcher(BaseModel):
+    """Every tool of one MCP server, by the name harnesses give its tools:
+    ``mcp__<server>__<tool>``."""
+
+    model_config = FROZEN
+
+    kind: Literal["mcp_server"] = "mcp_server"
+    server: str = Field(min_length=1)
+
+
 ApprovalMatcher = Annotated[
-    ExactArgvMatcher | ExactPathMatcher | RecursiveDirectoryMatcher | BlanketNetworkMatcher,
+    ExactArgvMatcher
+    | ExactPathMatcher
+    | RecursiveDirectoryMatcher
+    | BlanketNetworkMatcher
+    | McpServerMatcher,
     Field(discriminator="kind"),
 ]
 

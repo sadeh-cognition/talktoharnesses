@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import typing
 from collections.abc import AsyncIterator
 from typing import Any
 from uuid import uuid4
 
 import httpx
 import pytest
+from pydantic import BaseModel, ValidationError, create_model
 from tth_types.adapter import HarnessSession as WireSession
 from tth_types.enums import ErrorCode, HarnessKind, InteractionKind
 from tth_types.errors import DomainError
@@ -25,6 +27,7 @@ from tth_types.harness import (
     VersionAdvisory,
 )
 from tth_types.process import ProcessEvent, ProcessExitedEvent
+from tth_types.sandbox import SandboxPolicyRef
 from tth_types.split_api import (
     CreateSessionRequest,
     HarnessEventFrame,
@@ -45,7 +48,11 @@ from talktoharnesses.providers.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from talktoharnesses.remote.adapter import RemoteHarnessAdapter, _raise_split_error
+from talktoharnesses.remote.adapter import (
+    RemoteHarnessAdapter,
+    _raise_split_error,
+    _split_wire_json,
+)
 from talktoharnesses.remote.handle import RemoteProcessHandle
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.sandbox import SplitEndpoint
@@ -67,6 +74,8 @@ class FakeSplit:
         self.events_error: tuple[int, str] | None = None
         # Query parameters of each event stream request.
         self.event_params: list[dict[str, str]] = []
+        # Session request fields this split's image predates and so refuses.
+        self.stale_fields: frozenset[str] = frozenset()
 
     def capabilities(self) -> HarnessCapabilities:
         return HarnessCapabilities(kind=self.kind, version="1.2.3", supports_resume=True)
@@ -99,6 +108,21 @@ class FakeSplit:
             )
             return httpx.Response(200, content=probe.model_dump_json())
         if path == "/v1/sessions" and request.method == "POST":
+            if self.stale_fields:
+                stale = create_model(  # type: ignore[call-overload]
+                    "CreateSessionRequest",
+                    __config__=CreateSessionRequest.model_config,
+                    **{
+                        name: (field.annotation, field)
+                        for name, field in CreateSessionRequest.model_fields.items()
+                        if name not in self.stale_fields
+                    },
+                )
+                try:
+                    stale.model_validate_json(body)
+                except ValidationError as exc:
+                    error = SplitError(code="validation_error", message=str(exc))
+                    return httpx.Response(422, content=error.model_dump_json())
             create = CreateSessionRequest.model_validate_json(body)
             self.session_id = create.session_id
             created = SessionCreated(
@@ -251,6 +275,8 @@ async def test_start_sends_seen_sets_and_creates_handle() -> None:
     assert body["mode"] == "start"
     assert body["seen_native_ids"] == ["n1"]
     assert body["seen_stream_offsets"] == ["o1"]
+    # Split images built before the session model refuse it, even a null one.
+    assert "session_model" not in body
 
 
 async def test_sdk_managed_split_has_no_handle() -> None:
@@ -260,7 +286,7 @@ async def test_sdk_managed_split_has_no_handle() -> None:
     assert adapter.process_handle is None
 
 
-async def test_resume_requires_native_session_id_in_body() -> None:
+async def test_resume_sends_the_native_session_and_its_model_in_body() -> None:
     split = FakeSplit()
     adapter = _adapter(split)
     request = _start_request()
@@ -271,11 +297,78 @@ async def test_resume_requires_native_session_id_in_body() -> None:
             configuration=request.configuration,
             native_session_id="native-9",
             launch=request.launch,
+            session_model="model-1",
         )
     )
     _, _, body = split.requests[0]
     assert body["mode"] == "resume"
     assert body["native_session_id"] == "native-9"
+    assert body["session_model"] == "model-1"
+
+
+async def test_resume_on_a_split_image_that_predates_session_models_sends_none() -> None:
+    """A stale split image refuses the field; the resume goes ahead without it
+    instead of failing over to a handoff."""
+    split = FakeSplit()
+    split.stale_fields = frozenset({"session_model"})
+    adapter = _adapter(split)
+    request = _start_request()
+    session = await adapter.resume(
+        ResumeSessionRequest(
+            conversation_id=request.conversation_id,
+            binding_id=request.binding_id,
+            configuration=request.configuration,
+            native_session_id="native-9",
+            launch=request.launch,
+            session_model="model-1",
+        )
+    )
+    assert session.native_session_id == "native-1"
+    sent = [body for _method, path, body in split.requests if path == "/v1/sessions"]
+    assert [body.get("session_model") for body in sent] == ["model-1", None]
+    assert "session_model" not in sent[1]
+
+
+async def test_a_split_refusing_another_field_is_not_retried() -> None:
+    split = FakeSplit()
+    split.stale_fields = frozenset({"seen_native_ids"})
+    adapter = _adapter(split)
+    adapter.import_seen(frozenset({"n1"}), frozenset())
+    request = _start_request()
+    with pytest.raises(DomainError, match="extra_forbidden"):
+        await adapter.resume(
+            ResumeSessionRequest(
+                conversation_id=request.conversation_id,
+                binding_id=request.binding_id,
+                configuration=request.configuration,
+                native_session_id="native-9",
+                launch=request.launch,
+                session_model="model-1",
+            )
+        )
+    assert len([path for _method, path, _body in split.requests if path == "/v1/sessions"]) == 1
+
+
+def _nullable_fields_without_none_default(model: type[BaseModel]) -> list[str]:
+    found: list[str] = []
+    for name, field in model.model_fields.items():
+        if type(None) in typing.get_args(field.annotation) and (
+            field.is_required() or field.default is not None
+        ):
+            found.append(f"{model.__name__}.{name}")
+        for arg in (field.annotation, *typing.get_args(field.annotation)):
+            for nested in (arg, *typing.get_args(arg)):
+                if isinstance(nested, type) and issubclass(nested, BaseModel):
+                    found.extend(_nullable_fields_without_none_default(nested))
+    return found
+
+
+def test_split_requests_leave_out_only_fields_that_default_to_none() -> None:
+    """Null fields stay off the wire so stale split images read requests that
+    leave a newer field unset; a split that knows the field must read the
+    same request, so every nullable field has to default to None."""
+    assert _nullable_fields_without_none_default(ProbeRequest) == []
+    assert _nullable_fields_without_none_default(CreateSessionRequest) == []
 
 
 async def test_events_stream_updates_seen_mirror_and_routes_process_frames() -> None:
@@ -798,6 +891,43 @@ async def test_split_without_loopback_alias_receives_urls_verbatim() -> None:
     await adapter.probe(_mcp_config(url))
 
     assert _sent_mcp_urls(split, "/v1/probe") == [url]
+
+
+def _keyed_config() -> HarnessConfiguration:
+    return HarnessConfiguration.model_validate(
+        {
+            **_mcp_config("http://127.0.0.1:8001/mcp").model_dump(),
+            "sandbox_policy": SandboxPolicyRef(id=uuid4(), revision=1),
+            "isolation_key": "person-7",
+        }
+    )
+
+
+def test_split_never_receives_the_isolation_key() -> None:
+    """The key only chose the sandbox; split images built before it refuse it."""
+    config = _keyed_config()
+    request = _start_request()
+    probe = ProbeRequest(configuration=config, adapter_version="proxy-1")
+    create = CreateSessionRequest(
+        mode="start",
+        conversation_id=request.conversation_id,
+        binding_id=request.binding_id,
+        configuration=config,
+        adapter_version="proxy-1",
+    )
+    for wire in (probe, create):
+        assert "isolation_key" not in json.loads(_split_wire_json(wire))["configuration"]
+    assert config.isolation_key == "person-7"
+
+
+async def test_a_shared_split_endpoint_refuses_an_isolation_key() -> None:
+    """Every harness of a kind shares the endpoint, so the key would isolate nothing."""
+    split = FakeSplit()
+    adapter = _adapter_with_alias(split, "host.docker.internal")
+    with pytest.raises(DomainError, match="isolation is not configured") as raised:
+        await adapter.probe(_keyed_config())
+    assert raised.value.code is ErrorCode.INVALID_STATE
+    assert split.requests == []
 
 
 async def test_policy_sandbox_split_receives_only_credential_free_relay_urls(

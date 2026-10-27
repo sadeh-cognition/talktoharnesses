@@ -19,6 +19,9 @@ verified_against_commit: bfb0cc75b994781cc6424c00a03e934531c0cadc
 Limit harness network access, keep provider credentials outside the agent's
 filesystem and environment, constrain host publication, and reject blocked tool
 commands. See the [approved request](../../raw/product/project-sandbox-policies.md).
+The [isolation key request](../../raw/product/sandbox-isolation-keys-requirements.md)
+(2026-10-27) lets an integrating application keep harnesses that act for
+different people out of each other's sandboxes.
 
 ## Current behavior
 
@@ -120,7 +123,21 @@ including a read-only dependency root used as the working directory, is
 rejected with `sandbox_path_not_mounted`.
 
 Each immutable policy revision, provider, and mount set gets separate home/data
-volumes and an internal Docker network. A gateway joins that network and a public
+volumes and an internal Docker network. A harness's optional `isolation_key` is part of that identity too, so
+harnesses with different keys never share a sandbox container, gateway, state
+directory or MCP routes, and harnesses with the same key, or none, share one
+as before (an unkeyed scope keeps the name it always had). Agentbahn keys a
+chat's harness to its person, because an agent can read the other sessions'
+process arguments in its container, including their MCP gateway URLs, and
+the relay adds the stored credentials to any request through them. A key
+needs a sandbox policy, since without one every harness of a kind shares one
+sandbox; the API answers a key without a policy, or a malformed one, with a
+validation error. A composition that cannot isolate (no policy store, or a
+remote adapter on a shared endpoint rather than scoped sandboxes) refuses a
+key with `invalid_state` instead of accepting it and sharing the sandbox;
+before 2026-10-27 such a library embedding accepted it silently. The proxy leaves the key out of the probe and session
+requests splits receive, so split images built before it still accept every
+configuration; elsewhere, such as API responses, an unset key reads as null. A gateway joins that network and a public
 network. It has no forwarding capability. Only the public interception certificate
 enters the sandbox. Split control uses a separate host token. Existing sessions
 resume with their original policy revision. MCP servers reach the agent only
@@ -229,11 +246,14 @@ invalid bind-mount sources that a Docker Desktop restart can leave behind.
 - Preserve session policy revisions across resume and reject stale settings writes.
 - Publish only the assigned branch and recorded commit to the saved repository.
 - Report command interception coverage accurately and enforce denials before approvals.
+- Keep harnesses with different isolation keys in separate sandboxes.
 
 ## Implementation evidence
 
 `tth-types/src/tth_types/sandbox.py`, `src/talktoharnesses/gateway/`,
-`src/talktoharnesses/remote/scoped_sandboxes.py`,
+`src/talktoharnesses/remote/scoped_sandboxes.py` (scope identity, with the
+isolation key), `tth-types/src/tth_types/harness.py` (`isolation_key`),
+`src/talktoharnesses/remote/adapter.py` (`configuration_for_split`),
 `src/talktoharnesses/remote/isolated_sandbox.py`,
 `src/talktoharnesses/remote/mcp_relay.py`,
 `src/talktoharnesses/remote/sandbox_auth.py` (`HostCredentials` and its
@@ -280,6 +300,30 @@ a project root as only the daemon sees it, and a database there. The relevant te
 startup, optional credentials, and the prerequisite checks running before any
 image build;
 `tests/unit/remote/test_credential_table.py` covers the installers' table.
+`test_isolation_keys_keep_harnesses_in_separate_scopes` in
+`tests/unit/remote/test_scoped_sandboxes.py` pins an unkeyed scope's name and
+separates keyed ones, `test_split_never_receives_the_isolation_key` in
+`tests/unit/remote/test_remote_adapter.py` the split's configuration, and
+`test_an_isolation_key_needs_a_policy_and_round_trips` in
+`tth-types/tests/test_wire_contract.py` validation and the round trip,
+`test_create_harness_rejects_an_isolation_key_it_cannot_honour` and
+`test_create_harness_keeps_an_isolation_key_with_a_sandbox_policy` in
+`tests/unit/django/test_api.py` the API's validation errors and accepted key,
+`test_harness_create_refuses_an_isolation_key_without_policy_sandboxes` in
+`tests/unit/application/test_service.py` and
+`test_a_shared_split_endpoint_refuses_an_isolation_key` in
+`tests/unit/remote/test_remote_adapter.py` the compositions that cannot
+isolate, and
+`test_a_keyed_harness_reattaches_to_its_own_scope` in
+`tests/unit/remote/test_scoped_sandboxes.py` reattachment after a restart. On
+2026-10-27 the Docker gate
+`test_isolation_keys_put_harnesses_in_separate_containers` started two keys'
+scopes as separate containers and gateways and a third harness with the
+first key in its container; it fails without the key in the identity. Since
+the review fixes it also checks that the two scopes mount disjoint home and
+data volumes, keep separate state directories, and that a file written under
+`$HOME` in one is absent from the other; this stronger gate has not run
+against Docker yet.
 `tests/live/test_sandbox_docker.py` detaches the running gateway from the
 scope network and checks that preparation reattaches that same container with
 its `tth-gateway.invalid` alias. It then stops the gateway and checks that

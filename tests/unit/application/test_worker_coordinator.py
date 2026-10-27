@@ -465,7 +465,7 @@ async def test_native_resume_failure_falls_through_to_handoff() -> None:
         side_effect=DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "resume rejected")
     )
     candidate = SimpleNamespace(
-        session=SimpleNamespace(native_session_id="rotated-native"),
+        session=SimpleNamespace(native_session_id="rotated-native", session_model="model-2"),
         launch=_launch(),
     )
     runtime.recovery_handoff_fallback = AsyncMock(return_value=candidate)  # type: ignore[method-assign]
@@ -483,6 +483,8 @@ async def test_native_resume_failure_falls_through_to_handoff() -> None:
     binding = persistence.states[cid].binding
     assert binding is not None
     assert binding.native_session_id == "rotated-native"
+    # The rotated session's own model replaces the old session's.
+    assert binding.session_model == "model-2"
 
 
 @pytest.mark.asyncio
@@ -570,7 +572,7 @@ async def test_handoff_fallback_with_binding_rotates_session() -> None:
         )
     )
     candidate = SimpleNamespace(
-        session=SimpleNamespace(native_session_id="handoff-native"),
+        session=SimpleNamespace(native_session_id="handoff-native", session_model=None),
         launch=_launch(),
     )
     runtime.recovery_handoff_fallback = AsyncMock(return_value=candidate)  # type: ignore[method-assign]
@@ -741,7 +743,7 @@ async def test_probe_failure_and_resume_generic_exception_fall_to_handoff() -> N
     fence = _own(coordinator, persistence, cid)
     runtime.prepare_launch_snapshot = AsyncMock(side_effect=RuntimeError("probe boom"))  # type: ignore[method-assign]
     candidate = SimpleNamespace(
-        session=SimpleNamespace(native_session_id="after-probe-fail"),
+        session=SimpleNamespace(native_session_id="after-probe-fail", session_model=None),
         launch=_launch(),
     )
     runtime.recovery_handoff_fallback = AsyncMock(return_value=candidate)  # type: ignore[method-assign]
@@ -817,7 +819,7 @@ async def test_native_resume_without_native_session_returns_false_path() -> None
     fence = _own(coordinator, persistence, cid)
     runtime.prepare_launch_snapshot = AsyncMock(return_value=_launch())  # type: ignore[method-assign]
     candidate = SimpleNamespace(
-        session=SimpleNamespace(native_session_id="handoff-after-empty-native"),
+        session=SimpleNamespace(native_session_id="handoff-after-empty-native", session_model=None),
         launch=_launch(),
     )
     runtime.recovery_handoff_fallback = AsyncMock(return_value=candidate)  # type: ignore[method-assign]

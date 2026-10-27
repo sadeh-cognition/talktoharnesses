@@ -252,6 +252,7 @@ async def _start_or_resume(
                 configuration=request.configuration,
                 native_session_id=request.native_session_id,
                 launch=launch,
+                session_model=request.session_model,
             )
         ),
         timeout=_policy.start_resume_timeout,

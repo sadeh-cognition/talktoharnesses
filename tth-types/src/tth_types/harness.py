@@ -85,6 +85,26 @@ class HarnessMcpServer(BaseModel):
         return value
 
 
+# Harnesses with different keys never share a sandbox scope.
+IsolationKey = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$")]
+ISOLATION_KEY_DESCRIPTION = (
+    "Harnesses with different keys never share a sandbox: their sessions "
+    "run in separate containers, gateways and MCP routes. Harnesses with "
+    "the same key, or none, share one when their policy revision, kind "
+    "and roots match. Needs a sandbox policy. Fixed at harness creation."
+)
+
+
+def require_isolation_policy(
+    isolation_key: str | None, sandbox_policy: SandboxPolicyRef | None
+) -> None:
+    """Refuse an isolation key without a sandbox policy: without one every
+    harness of a kind shares one sandbox, so the key could not isolate it."""
+    if isolation_key is not None and sandbox_policy is None:
+        msg = "an isolation key needs a sandbox policy"
+        raise ValueError(msg)
+
+
 class HarnessConfiguration(BaseModel):
     model_config = FROZEN
 
@@ -97,6 +117,7 @@ class HarnessConfiguration(BaseModel):
     working_directory: str
     workspace_roots: tuple[str, ...] = ()
     mcp_servers: tuple[HarnessMcpServer, ...] = ()
+    isolation_key: IsolationKey | None = Field(default=None, description=ISOLATION_KEY_DESCRIPTION)
 
     @field_validator("mcp_servers")
     @classmethod
@@ -108,6 +129,11 @@ class HarnessConfiguration(BaseModel):
             msg = "mcp server names must be unique"
             raise ValueError(msg)
         return value
+
+    @model_validator(mode="after")
+    def _isolate_only_policy_sandboxes(self) -> Self:
+        require_isolation_policy(self.isolation_key, self.sandbox_policy)
+        return self
 
 
 class HarnessCapabilities(BaseModel):

@@ -59,11 +59,14 @@ class FakeThread:
 
 class FakeCodex:
     instances: list[FakeCodex] = []
+    # Models thread_resume refuses, as Codex refuses one it retired.
+    refused_models: frozenset[str] = frozenset()
 
     def __init__(self) -> None:
         self.closed = False
         self.threads: list[FakeThread] = []
         self.start_kwargs: dict[str, object] = {}
+        self.resume_models: list[object] = []
         # Mirrors BrokerAsyncCodex: the model each thread reported.
         self.thread_models: dict[str, str] = {}
         self._id = str(uuid4())
@@ -86,6 +89,11 @@ class FakeCodex:
         return thread
 
     async def thread_resume(self, thread_id: str, **kwargs: object) -> FakeThread:
+        self.resume_models.append(kwargs.get("model"))
+        if kwargs.get("model") in self.refused_models:
+            from openai_codex.errors import InvalidParamsError
+
+            raise InvalidParamsError(-32602, f"unknown model {kwargs['model']}")
         thread = FakeThread(id=thread_id)
         self.threads.append(thread)
         self.thread_models[thread.id] = str(kwargs.get("model") or "gpt-default")

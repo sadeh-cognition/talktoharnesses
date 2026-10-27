@@ -171,6 +171,8 @@ class ScopedSandboxManager:
         parts: list[object] = [ref.model_dump(mode="json"), configuration.kind.value, roots]
         if self.config.scope_namespace:
             parts.append(self.config.scope_namespace)
+        if configuration.isolation_key is not None:
+            parts.append({"isolation_key": configuration.isolation_key})
         identity = json.dumps(parts, sort_keys=True)
         name = SCOPE_PREFIX + hashlib.sha256(identity.encode()).hexdigest()[:24]
         # A scope being reclaimed comes back as a fresh instance afterwards.

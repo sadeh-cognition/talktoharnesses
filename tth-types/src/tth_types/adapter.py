@@ -36,6 +36,10 @@ class ResumeSessionRequest(BaseModel):
     configuration: HarnessConfiguration
     native_session_id: str
     launch: LaunchSnapshot
+    # The session's own model, as the adapter reported it when the session last
+    # started or resumed (``HarnessSession.session_model``). A turn that names
+    # no model switches back to it, whatever override the session was left on.
+    session_model: str | None = None
 
 
 class TurnRequest(BaseModel):
@@ -67,6 +71,10 @@ class HarnessSession(BaseModel):
     model: str | None = None
     mode: str | None = None
     effort: str | None = None
+    # The model a turn that names none runs on, as the provider reports it (the
+    # configured model may be an alias); None where the adapter does not track
+    # it. The proxy records it and passes it back on resume.
+    session_model: str | None = None
     metadata: dict[str, str] = Field(default_factory=dict)
 
 

@@ -137,6 +137,26 @@ async def test_session_lifecycle_and_event_stream(fake_adapter: FakeAdapter, tmp
     assert health["sessions"] == 0
 
 
+async def test_resume_hands_the_recorded_session_model_to_the_adapter(
+    fake_adapter: FakeAdapter, tmp_path: Any
+) -> None:
+    client = AsyncClient()
+    request = CreateSessionRequest(
+        mode="resume",
+        conversation_id=uuid4(),
+        binding_id=uuid4(),
+        configuration=_config(str(tmp_path)),
+        native_session_id="native-1",
+        session_model="grok-default",
+        adapter_version="test",
+    )
+    response = await _post(client, "/v1/sessions", request)
+    assert response.status_code == 201, response.content
+    created = SessionCreated.model_validate_json(response.content)
+    # The fake echoes the model it was handed back as the session's own.
+    assert created.session.session_model == "grok-default"
+
+
 async def test_steer_interrupt_answers(fake_adapter: FakeAdapter, tmp_path: Any) -> None:
     client = AsyncClient()
     created = await _create_session(client, str(tmp_path))

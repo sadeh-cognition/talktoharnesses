@@ -206,7 +206,7 @@ class MuseAdapter:
         if request.configuration.model is not None:
             params["modelId"] = request.configuration.model
         result = await connection.command("session/start", **params)
-        return self._record_session(request, result)
+        return self._bind_session(request, self._open_session(request, result, recorded=None))
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
         require_default_mode(request.configuration.mode)
@@ -214,20 +214,25 @@ class MuseAdapter:
         result = await connection.command(
             "session/resume", sessionId=request.native_session_id, excludeItems=True
         )
-        session = self._record_session(request, result)
-        if session.native_session_id != request.native_session_id:
+        native_session_id = self._open_session(request, result, recorded=request.session_model)
+        if native_session_id != request.native_session_id:
             raise DomainError(ErrorCode.PROTOCOL_ERROR, "Muse resumed a different session")
         await connection.command(
             "session/setApprovalMode",
-            sessionId=session.native_session_id,
+            sessionId=native_session_id,
             mode="allowAll" if request.configuration.yolo else "onRequest",
         )
-        if request.configuration.model:
-            await self._set_model(request.configuration.model)
-            # Muse took the configured model, so a turn that names none switches
-            # back to it rather than to an override the session reported.
-            self._models.settled(request.configuration.model)
-        await self._release_orphaned_requests(connection, request.native_session_id)
+        if request.session_model:
+            await self._models.switch_back(lambda model: self._set_model(native_session_id, model))
+        elif request.configuration.model:
+            # Nothing recorded to switch back to: Muse takes the configured model,
+            # so a turn that names none switches back to it rather than to an
+            # override the session reported. It may be an alias, so it is not
+            # recorded.
+            await self._set_model(native_session_id, request.configuration.model)
+            self._models.settled(request.configuration.model, reported=False)
+        session = self._bind_session(request, native_session_id)
+        await self._release_orphaned_requests(connection, native_session_id)
         return session
 
     async def _release_orphaned_requests(
@@ -253,9 +258,14 @@ class MuseAdapter:
                 "turn/interrupt", sessionId=native_session_id, turnId=native_turn_id
             )
 
-    def _record_session(
-        self, request: StartSessionRequest | ResumeSessionRequest, result: dict[str, Any]
-    ) -> HarnessSession:
+    def _open_session(
+        self,
+        request: StartSessionRequest | ResumeSessionRequest,
+        result: dict[str, Any],
+        *,
+        recorded: str | None,
+    ) -> str:
+        """Check a started or resumed session and take its model; returns its id."""
         native = result["session"]
         if not native.get("sessionId"):
             raise DomainError(ErrorCode.PROTOCOL_ERROR, "Muse session response has no sessionId")
@@ -266,13 +276,8 @@ class MuseAdapter:
             )
         reported = native.get("modelId")
         reported = reported if isinstance(reported, str) and reported else None
-        self._models.opened(configured=request.configuration.model, reported=reported)
-        self._session = HarnessSession(
-            conversation_id=request.conversation_id,
-            binding_id=request.binding_id,
-            kind=self.kind,
-            native_session_id=native["sessionId"],
-            model=request.configuration.model,
+        self._models.opened(
+            configured=request.configuration.model, reported=reported, recorded=recorded
         )
         self._normalizer.session_id = native["sessionId"]
         logger.info(
@@ -282,6 +287,19 @@ class MuseAdapter:
             request.binding_id,
             reported,
         )
+        return native["sessionId"]
+
+    def _bind_session(
+        self, request: StartSessionRequest | ResumeSessionRequest, native_session_id: str
+    ) -> HarnessSession:
+        self._session = HarnessSession(
+            conversation_id=request.conversation_id,
+            binding_id=request.binding_id,
+            kind=self.kind,
+            native_session_id=native_session_id,
+            model=request.configuration.model,
+            session_model=self._models.session_model,
+        )
         return self._session
 
     def _require(self, session: HarnessSession) -> MuseConnection:
@@ -290,26 +308,39 @@ class MuseAdapter:
         assert self._connection is not None
         return self._connection
 
-    async def _set_model(self, model: str) -> None:
-        assert self._connection is not None and self._session is not None
+    async def _set_model(self, native_session_id: str | None, model: str) -> None:
+        assert self._connection is not None
         if self._models.active != model:
-            await self._connection.command(
-                "session/setModel",
-                sessionId=self._session.native_session_id,
-                model={"modelId": model},
-            )
+            try:
+                await self._connection.command(
+                    "session/setModel",
+                    sessionId=native_session_id,
+                    model={"modelId": model},
+                )
+            except DomainError as exc:
+                # Only an error Muse answered with is a refusal; a lost host is not.
+                if "native_error_code" not in exc.details:
+                    raise
+                raise DomainError(
+                    ErrorCode.PROVIDER_INCOMPATIBLE,
+                    f"muse rejected model {model}: {exc.message}",
+                    details={**exc.details, "model": model},
+                ) from exc
             self._models.applied(model)
 
     async def _restore_model(self) -> None:
-        """Leave the session on its own model, so a resume finds no override."""
-        model = self._models.restore()
-        if model is None or self._connection is None or self._session is None:
+        """Switch back to a baseline the proxy did not record, so a resume does not
+        take an override left in place for the session's own model."""
+        if self._connection is None or self._session is None:
             return
-        if self._normalizer.turn_id is not None or _exited(self._process):
+        model = self._models.restore(self._session.session_model)
+        if model is None or self._normalizer.turn_id is not None or _exited(self._process):
             return
         # Best effort: the host may already be gone.
         with contextlib.suppress(Exception):
-            await asyncio.wait_for(self._set_model(model), _RESTORE_TIMEOUT)
+            await asyncio.wait_for(
+                self._set_model(self._session.native_session_id, model), _RESTORE_TIMEOUT
+            )
 
     async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
         connection = self._require(session)
@@ -319,7 +350,7 @@ class MuseAdapter:
             raise DomainError(ErrorCode.CONVERSATION_BUSY, "Muse already has an active turn")
         model = self._models.target(request.model)
         if model is not None:
-            await self._set_model(model)
+            await self._set_model(session.native_session_id, model)
         self._normalizer.begin_turn(request.turn_id)
         self.polling = False
         self._resubscribe_failed = False

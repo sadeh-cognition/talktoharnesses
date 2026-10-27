@@ -467,8 +467,10 @@ class InteractionBroker:
             )
         interaction = state.interactions[interaction_id]
         action = None
+        tool_name = None
         if isinstance(interaction.request, ApprovalRequestPayload):
             action = interaction.request.action
+            tool_name = interaction.request.tool_name
         ctx = InteractionMatchContext(
             principal_id=rule.principal_id,
             conversation_id=state.conversation.id,
@@ -476,7 +478,7 @@ class InteractionBroker:
             binding=state.binding,
             working_directory=InteractionBroker._working_directory(state),
         )
-        if not rule_matches_request(rule, action=action, ctx=ctx):
+        if not rule_matches_request(rule, action=action, tool_name=tool_name, ctx=ctx):
             raise DomainError(
                 ErrorCode.INVALID_STATE,
                 "create-and-allow rule does not match the current request",

@@ -77,6 +77,8 @@ class CreateSessionRequest(BaseModel):
     configuration: HarnessConfiguration
     # Required when mode == "resume".
     native_session_id: str | None = None
+    # ResumeSessionRequest.session_model, for mode == "resume".
+    session_model: str | None = None
     adapter_version: str
     redaction_patterns: tuple[str, ...] = ()
     # Native dedupe state imported into the fresh adapter before streaming.

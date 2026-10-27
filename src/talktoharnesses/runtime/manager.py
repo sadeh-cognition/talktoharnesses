@@ -435,6 +435,7 @@ class RuntimeManager:
             model=configuration.model,
             mode=configuration.mode,
             effort=configuration.effort,
+            session_model=binding.session_model,
         )
         try:
             await plan.adapter.reattach(session, configuration=configuration, cursor=cursor)
@@ -598,6 +599,7 @@ class RuntimeManager:
                             configuration=configuration,
                             native_session_id=native_session_id,
                             launch=launch,
+                            session_model=binding.session_model,
                         )
                     ),
                     timeout=self._policy.start_resume_timeout,
@@ -627,6 +629,7 @@ class RuntimeManager:
                 now=self._clock(),
                 native_session_id=session.native_session_id or native_session_id,
                 launch=launch,
+                session_model=session.session_model,
             )
             await self._persistence.commit_runtime_lifecycle(
                 conversation_id,
@@ -862,6 +865,7 @@ class RuntimeManager:
                         configuration=configuration,
                         native_session_id=resume_native_id,
                         launch=launch,
+                        session_model=binding.session_model,
                     )
                 )
             session = await _await_start_resume(
@@ -884,6 +888,7 @@ class RuntimeManager:
                     now=self._clock(),
                     native_session_id=session.native_session_id,
                     launch=launch,
+                    session_model=session.session_model,
                 )
             else:
                 result = resume_session(
@@ -891,6 +896,7 @@ class RuntimeManager:
                     now=self._clock(),
                     native_session_id=session.native_session_id or resume_native_id,
                     launch=launch,
+                    session_model=session.session_model,
                 )
 
             await self._persistence.commit_runtime_lifecycle(

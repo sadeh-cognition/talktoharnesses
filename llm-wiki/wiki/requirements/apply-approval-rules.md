@@ -39,6 +39,12 @@ latter as modify). A shell command string becomes a one-element argv, so an
 and Muse filled no action and rules never fired for them. Prime Agent raises no
 approvals.
 
+An `mcp_server` matcher needs no action: it matches every approval whose
+tool name is `mcp__<server>__<tool>` for its `server`, the name harnesses give
+an MCP server's tools. A client that attaches its own MCP server to a harness
+uses it with a `harness_instance` scope to allow that server's tools on that
+harness only (Agentbahn's chat actions ask their person themselves).
+
 ## Gap
 
 Approvals a provider reports without structured fields stay manual. A write
@@ -56,7 +62,9 @@ manual too. Muse offers no `deny` choice on shell approvals, so a deny rule cann
 ## Implementation evidence
 
 - `src/talktoharnesses/application/service.py` (approval rule methods)
-- `src/talktoharnesses/domain/approval_matching.py`
+- `src/talktoharnesses/domain/approval_matching.py` (`matcher_matches` takes the request's `tool_name` for `McpServerMatcher`)
+- `src/talktoharnesses/domain/models.py` (`McpServerMatcher`)
+- `src/talktoharnesses/django/persistence.py` and `src/talktoharnesses/application/interaction_broker.py` (pass the tool name)
 - `src/talktoharnesses/django/api/routes.py`
 - `tth-cursor/src/tth_cursor/acp/normalizer.py` (`_normalize_approval_action`, falling back to the tool call's recorded input)
 
@@ -65,7 +73,8 @@ manual too. Muse offers no `deny` choice on shell approvals, so a deny rule cann
 - `tests/e2e/test_phase6_approvals_gate.py`
 - `tests/live/gate.py` (`exercise_rule`: an allow and a deny rule resolve a real provider's second request automatically, and the audit names the rule)
 - `tests/unit/django/test_approval_api.py`
-- `tests/unit/domain/test_approval_matching.py`
+- `tests/unit/domain/test_approval_matching.py` (`test_mcp_server_matches_its_tools_by_name`)
+- `tests/test_django_persistence.py` (`test_automatic_resolution_allows_an_mcp_servers_tools`)
 - `tth-cursor/tests/acp/test_normalizer.py` (`test_permission_action_comes_from_the_tool_calls_own_input`)
 
 `tests/orchestration/` is proposed by [Orchestration Interaction Test Harness](../analyses/orchestration-interaction-test-harness.md) and is not in the tree at the inspected commit.

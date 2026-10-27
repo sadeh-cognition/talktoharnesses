@@ -25,6 +25,7 @@ from talktoharnesses.domain.models import (
     ExecutableRuleScope,
     FileApprovalAction,
     HarnessInstanceRuleScope,
+    McpServerMatcher,
     NetworkApprovalAction,
     RecursiveDirectoryMatcher,
     UserRuleScope,
@@ -43,6 +44,7 @@ _MATCHER_RANK: dict[str, int] = {
     "exact_path": 0,
     "recursive_directory": 1,
     "blanket_network": 0,
+    "mcp_server": 1,
 }
 
 
@@ -211,7 +213,16 @@ def scope_applies(scope: ApprovalRuleScope, ctx: InteractionMatchContext) -> boo
     return True
 
 
-def matcher_matches(matcher: ApprovalMatcher, action: ApprovalAction | None) -> bool:
+def matcher_matches(
+    matcher: ApprovalMatcher,
+    action: ApprovalAction | None,
+    *,
+    tool_name: str | None = None,
+) -> bool:
+    """Whether the request matches: by its normalized action, or for an MCP
+    server's matcher by the tool name harnesses give its tools."""
+    if isinstance(matcher, McpServerMatcher):
+        return tool_name is not None and tool_name.startswith(f"mcp__{matcher.server}__")
     if action is None:
         return False
     if isinstance(matcher, ExactArgvMatcher):
@@ -242,6 +253,7 @@ def select_matching_rule(
     *,
     action: ApprovalAction | None,
     ctx: InteractionMatchContext,
+    tool_name: str | None = None,
 ) -> MatchDecision:
     """Collect all applicable matching rules; deny wins; else most specific allow.
 
@@ -253,7 +265,7 @@ def select_matching_rule(
             continue
         if not scope_applies(rule.scope, ctx):
             continue
-        if not matcher_matches(rule.matcher, action):
+        if not matcher_matches(rule.matcher, action, tool_name=tool_name):
             continue
         matching.append(rule)
 
@@ -278,13 +290,14 @@ def rule_matches_request(
     *,
     action: ApprovalAction | None,
     ctx: InteractionMatchContext,
+    tool_name: str | None = None,
 ) -> bool:
     """Whether a proposed create-and-allow rule matches the current request context."""
     if rule.principal_id != ctx.principal_id:
         return False
     if not scope_applies(rule.scope, ctx):
         return False
-    return matcher_matches(rule.matcher, action)
+    return matcher_matches(rule.matcher, action, tool_name=tool_name)
 
 
 def file_operation_from_action(action: ApprovalAction | None) -> FileOperation | None:

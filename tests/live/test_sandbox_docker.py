@@ -9,19 +9,21 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from contextlib import suppress
 from pathlib import Path
-from uuid import uuid4
+from typing import Any, cast
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from tth_types.harness import HarnessConfiguration
 from tth_types.sandbox import LocalService, SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
 
 from talktoharnesses.domain.enums import HarnessKind
 from talktoharnesses.gateway.routes import GATEWAY_HOST, MCP_RELAY_PORT
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.sandbox import SandboxConfig
-from talktoharnesses.remote.service_relay import stop_service_relay
+from talktoharnesses.remote.scope_layout import ScopeLayout
+from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("TALKTOHARNESSES_SANDBOX_DOCKER") != "1",
@@ -171,14 +173,7 @@ async def test_gateway_boot_reuse_network_denials_and_command_guard(
         assert isinstance(command.output, bytes)
         assert json.loads(command.output)["allowed"] is False
     finally:
-        for suffix in ("-gateway", ""):
-            with suppress(NotFound):
-                client.containers.get(name + suffix).remove(force=True)
-        with suppress(NotFound):
-            client.networks.get(name + "-network").remove()
-        for suffix in ("-home", "-data"):
-            with suppress(NotFound):
-                client.volumes.get(name + suffix).remove()
+        ScopeLayout(name, tmp_path / "private").remove(client, purge=True)
         client.close()
 
 
@@ -188,7 +183,6 @@ async def test_local_service_reaches_the_host_loopback_by_name_only(
 ) -> None:
     """A policy's local service on the host's loopback is the split's only way to the host."""
     import docker
-    from docker.errors import NotFound
 
     async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         # Echo until the client half-closes, as a database answers its queries.
@@ -259,13 +253,105 @@ async def test_local_service_reaches_the_host_loopback_by_name_only(
             exit_code, _ = await asyncio.to_thread(connect, GATEWAY_HOST, MCP_RELAY_PORT)
             assert exit_code != 0
     finally:
-        await asyncio.to_thread(stop_service_relay, manager.state)
-        for suffix in ("-gateway", ""):
-            with suppress(NotFound):
-                client.containers.get(name + suffix).remove(force=True)
-        with suppress(NotFound):
-            client.networks.get(name + "-network").remove()
-        for suffix in ("-home", "-data"):
-            with suppress(NotFound):
-                client.volumes.get(name + suffix).remove()
+        ScopeLayout(name, tmp_path / "private").remove(client, purge=True)
+        client.close()
+
+
+class _OnePolicy:
+    def __init__(self, revision: SandboxPolicyRevision) -> None:
+        self.revision = revision
+
+    async def resolve(self, policy_id: UUID, revision: int) -> SandboxPolicyRevision:
+        assert (policy_id, revision) == (self.revision.ref.id, self.revision.ref.revision)
+        return self.revision
+
+
+async def test_isolation_keys_put_harnesses_in_separate_containers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Harnesses with different isolation keys never share a container; one key shares it."""
+    import docker
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    revision = SandboxPolicyRevision(
+        ref=SandboxPolicyRef(id=uuid4(), revision=1),
+        policy=SandboxPolicy(project_root=str(root)),
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only-provider-key")
+    config = SandboxConfig.from_env({}).model_copy(
+        update={
+            "image_tag": os.environ.get("TTH_SANDBOX_IMAGE_TAG", "latest"),
+            "mount_roots": (str(root),),
+            "workspace_setup_enabled": False,
+            # Keeps the gate's scopes apart from any proxy's on this daemon.
+            "scope_namespace": "gate-" + uuid4().hex[:12],
+        }
+    )
+    manager = ScopedSandboxManager(
+        config,
+        store=cast(Any, None),
+        policies=cast(Any, _OnePolicy(revision)),
+        state_root=tmp_path / "private",
+    )
+
+    def keyed(key: str) -> HarnessConfiguration:
+        return HarnessConfiguration(
+            kind=HarnessKind.CODEX,
+            working_directory=str(root),
+            sandbox_policy=revision.ref,
+            isolation_key=key,
+        )
+
+    client = docker.from_env()
+    names: list[str] = []
+
+    def run(name: str, command: str) -> tuple[int | None, bytes]:
+        result = client.containers.get(name).exec_run(["sh", "-c", command])
+        assert isinstance(result.output, bytes)
+        return result.exit_code, result.output
+
+    try:
+        first = await manager.for_configuration(keyed("person-1"))
+        names.append(first.name)
+        second = await manager.for_configuration(keyed("person-2"))
+        names.append(second.name)
+        for scope in (first, second):
+            await scope.endpoint(HarnessKind.CODEX, (str(root),))
+
+        assert first.name != second.name
+        gateways = {client.containers.get(name + "-gateway").id for name in names}
+        assert len(gateways) == 2
+        # Separate containers alone would not keep sessions apart: each scope
+        # mounts its own home and data volumes and keeps its own state.
+        mounted = [
+            {
+                mount["Name"]
+                for mount in client.containers.get(scope.name).attrs["Mounts"]
+                if mount["Type"] == "volume"
+            }
+            for scope in (first, second)
+        ]
+        for scope, volumes in zip((first, second), mounted, strict=True):
+            assert {scope.layout.home_volume, scope.layout.data_volume} <= volumes
+        assert not mounted[0] & mounted[1]
+        assert first.state != second.state
+        assert first.state.is_dir() and second.state.is_dir()
+        # The home volume is where a harness keeps its sessions and credentials.
+        exit_code, _ = await asyncio.to_thread(run, first.name, 'echo first > "$HOME/isolation"')
+        assert exit_code == 0
+        exit_code, _ = await asyncio.to_thread(run, second.name, 'test -e "$HOME/isolation"')
+        assert exit_code != 0
+        # Another harness with the same key and scope runs in the same container.
+        same = await manager.for_configuration(
+            keyed("person-1").model_copy(update={"model": "gpt-5"})
+        )
+        assert same is first
+        await same.endpoint(HarnessKind.CODEX, (str(root),))
+        exit_code, output = await asyncio.to_thread(run, same.name, 'cat "$HOME/isolation"')
+        assert exit_code == 0 and output == b"first\n", output
+    finally:
+        for name in names:
+            ScopeLayout(name, tmp_path / "private").remove(client, purge=True)
         client.close()
