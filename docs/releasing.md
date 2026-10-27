@@ -14,8 +14,11 @@ publication from this tree is therefore **`2026.8.1`** / tag **`v2026.8.1`**
 
 1. Phase 10 release-readiness machinery is merged; Phase 9 recovery/fencing/
    secret-sink/readiness/shutdown gates remain green.
-2. Links to passing live create/resume/interaction workflow runs exist for the
-   packaged floor (and optional `latest_verified`) on the candidate commit.
+2. Passing local live gate runs (create/resume/interaction) exist for the
+   packaged floor (and optional `latest_verified`) on the candidate commit,
+   each with the step report the gate prints at the end of its run; see
+   [docs/live-testing.md](live-testing.md). No CI workflow runs the provider
+   gates.
 3. Package version is still `2026.8.1.dev1` until the Phase 12 stable cut commit.
 4. Aggregate statement coverage for `talktoharnesses` is at least 91% on the
    non-live suite (migrations omitted only). Raise coverage with meaningful

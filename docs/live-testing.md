@@ -19,14 +19,10 @@ and the whole log stays in the test's temporary directory
 SDKs, executables, a CLI below the floor, or missing advertised capabilities
 are **failures**, not skips.
 
-The manual GitHub workflow (`.github/workflows/live.yml`) targets
-provider-specific self-hosted runner labels: `self-hosted`,
-`talktoharnesses-live`, and the provider name. Each runner needs Docker and the
-provider's credential file in the runner user's `HOME`. The job pre-builds the
-kind's image with `deploy/build-splits.sh` so the pytest run does not spend its
-timeout on the build. It does not install native harnesses or synthesize
-credential files. Its `infra` job runs the credential-free infrastructure gates
-(see below) on a GitHub-hosted `ubuntu-latest` runner, which only needs Docker.
+The provider gates run locally, on a machine with Docker and the providers'
+logins; no CI workflow runs them. The [infrastructure gates](#infrastructure-gates),
+which need only Docker, run in CI's `live-infra` job (`.github/workflows/ci.yml`)
+on every push and pull request.
 
 ## Flags and selectors
 
@@ -116,7 +112,8 @@ kind supports:
 | `question_tool` | the kind's native question tool (`AskUserQuestion`, `request_user_input`, `question`, ...), or None |
 | `rtk` | `"hook"` where an RTK hook or plugin rewrites commands, `"rules"` where only RTK's rules file is seeded, or None |
 | `features` | the capabilities the probe must advertise, exactly: `steer`, `interrupt`, `multi_interaction`, `nested_activity`, `mcp`, `effort`, `modes` |
-| `model_evidence` | `"message"` where the provider reports the model per message (Claude Code, OpenCode), else None |
+| `model_evidence` | `"message"` where the provider reports the model per message (Claude Code, OpenCode), `"native"` where it records each turn's model in its session files (Codex, Grok, Muse Code, Prime Agent; read by `tests/live/native_records.py`), else None |
+| `effort_evidence` | `"native"` where the provider records the effort it applied in its session files (Codex, Grok, Prime Agent), else None |
 | `approvals`, `rules` | whether the kind raises approvals, and whether they carry a normalized action rules can match |
 | `restricted_mode` | for kinds that advertise modes: a restrictive mode and the tool (`"shell"` or `"edit"`) it must block |
 | `pinned_outcomes` | steps that cannot verify on the kind, pinned at the outcome they reach (`"unverified"` or `"skipped"`), with the reason in a comment |
@@ -131,7 +128,8 @@ what it proved and a failing one names every failed step.
 
 Each step must reach at least its pinned outcome, the way `features` pins the
 capabilities: `verified` unless the gate pins it lower in `pinned_outcomes`
-(the per-turn model is pinned at `unverified` where `model_evidence` is None).
+(the per-turn model is pinned at `unverified` where `model_evidence` is None,
+and the effort where `effort_evidence` is None).
 A step that falls below its pin fails, so a step that stops proving what it
 did (an approval that no longer offers `cancel`, say) cannot leave the gate
 green as skipped. A pin is a floor: a step that does better still passes. A
@@ -183,6 +181,8 @@ the steps after it. At the end the gate raises
      (`tests/live/fake_mcp.py`) with a fresh token through the relay; the fake
      runs on the host, which the proxy container reaches as
      `host.docker.internal`, and refuses requests without its bearer header.
+     Each call returns a fresh receipt code only the server knows, and the
+     reply must repeat it, so the tool's result reached the model.
    - **Structured questions** — one question with two options through
      `question_tool`; the first option, which the gate answers, must reach the
      model.
@@ -219,7 +219,11 @@ the steps after it. At the end the gate raises
      then carry none.
    - **Per-turn model** — a baseline turn, a turn with `override_model`, and a
      turn without one. With `model_evidence="message"` the reported model must
-     change and be restored; otherwise the step is `unverified`.
+     change and be restored. With `"native"` the provider's session files,
+     read from the running sandbox, must record the three turns on the
+     baseline, the override and the baseline again; the override avoids the
+     recorded baseline, since providers do not always list their default
+     first. Otherwise the step is `unverified`.
    - **multi-interaction**, **nested activity**, **interrupt** — where
      advertised.
    - **Steer** (where advertised) — once the provider streams output for a
@@ -239,7 +243,10 @@ the steps after it. At the end the gate raises
 8. Restricted mode: a harness in `restricted_mode` must block a write without
    asking for it (approvals are denied, and none may name the file).
 9. Effort: a second harness with another advertised effort (preferring `low`)
-   must start a session reporting it and complete a turn.
+   must start a session reporting it and complete a turn. With
+   `effort_evidence="native"` the provider's session files must record only
+   that effort; otherwise the step is `unverified`, since TTH's own events
+   only show it asked.
 10. Gateway denials: every request or connection the scope gateways denied
     during the gate must match `expected_denials`. Every live proxy runs with
     `TTH_GATEWAY_LOG_DENIED_PATHS=1`, so each gateway records every denial,

@@ -27,6 +27,7 @@ from tth_types.harness import (
     InteractionAnswer,
 )
 from tth_types.mcp import acp_mcp_servers
+from tth_types.turn_model import TurnModels
 
 from tth_grok import command_guard
 from tth_grok.acp.connection import AcpConnection
@@ -56,6 +57,16 @@ from tth_grok.shared.command_check import command_check_url
 from tth_grok.shared.questions import canonical_answer_values, canonical_questions
 
 logger = logging.getLogger(__name__)
+
+# How long closing waits to switch the session back to its own model: well
+# inside the split's graceful close timeout (5 s), so close still finishes.
+_RESTORE_TIMEOUT = 2.0
+
+
+def _exited(process: object) -> bool:
+    """Whether the bound process has exited: a terminated session is not switched
+    back, since nothing would answer before the restore timed out."""
+    return getattr(process, "returncode", None) is not None
 
 
 def _map_dict(value: object) -> dict[str, Any]:
@@ -141,8 +152,7 @@ class GrokAdapter:
         self._active_turn_id: UUID | None = None
         # The session's own model and the one it is set to now; a per-turn
         # override switches it and the next turn without one switches back.
-        self._baseline_model: str | None = None
-        self._active_model: str | None = None
+        self._models = TurnModels("grok")
 
     def bind_process(self, process: ProcessHandle) -> None:
         self._process = process
@@ -191,7 +201,11 @@ class GrokAdapter:
             auth_methods=self._auth_methods,
         )
         session_id = _require_session_id(result)
-        self._track_session_model(result, request.configuration.model)
+        # What the session reports is what it runs, after resolving the
+        # configured --model; restoring names that id.
+        self._models.opened(
+            configured=request.configuration.model, reported=_current_model_id(result)
+        )
         self._normalizer.set_session(session_id, resync=False)
         session = HarnessSession(
             conversation_id=request.conversation_id,
@@ -227,7 +241,9 @@ class GrokAdapter:
         session_id = _session_id_or_none(result) or request.native_session_id
         if not session_id:
             raise DomainError(ErrorCode.PROTOCOL_ERROR, "session result missing sessionId")
-        self._track_session_model(result, request.configuration.model)
+        self._models.opened(
+            configured=request.configuration.model, reported=_current_model_id(result)
+        )
         self._normalizer.set_session(session_id, resync=False)
         session = HarnessSession(
             conversation_id=request.conversation_id,
@@ -260,7 +276,9 @@ class GrokAdapter:
                     "requested_turn_id": str(request.turn_id),
                 },
             )
-        await self._apply_turn_model(session.native_session_id, request.model)
+        model = self._models.target(request.model)
+        if model is not None:
+            await self._set_model(session.native_session_id, model)
         self._normalizer.begin_turn(request.turn_id)
         self._active_turn_id = request.turn_id
         future, _delivered = await self._connection.request(
@@ -276,22 +294,7 @@ class GrokAdapter:
             name=f"grok-prompt-{request.turn_id}",
         )
 
-    def _track_session_model(self, result: object, configured: str | None) -> None:
-        # What the session reports is what it runs, after resolving the
-        # configured --model; restoring names that id.
-        self._baseline_model = _current_model_id(result) or configured
-        self._active_model = self._baseline_model
-
-    async def _apply_turn_model(self, session_id: str, requested: str | None) -> None:
-        target = requested if requested is not None else self._baseline_model
-        if target is None or target == self._active_model:
-            return
-        if self._baseline_model is None:
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "grok did not report the session's model, so a turn model override "
-                "could not be undone",
-            )
+    async def _set_model(self, session_id: str, target: str) -> None:
         assert self._connection is not None
         future, _delivered = await self._connection.request(
             "session/set_model",
@@ -305,7 +308,7 @@ class GrokAdapter:
                 f"grok rejected model {target}: {exc.message}",
                 details={"model": target, "remote_code": exc.code},
             ) from exc
-        self._active_model = target
+        self._models.applied(target)
 
     async def steer(self, session: HarnessSession, request: SteerRequest) -> bool:
         self._require_session(session)
@@ -401,19 +404,34 @@ class GrokAdapter:
         if self._closed:
             return
         self._closed = True
-        if (
-            self._prompt_task is not None
-            and self._prompt_task is not asyncio.current_task()
-            and not self._prompt_task.done()
-        ):
-            self._prompt_task.cancel()
+        # Cancelling the prompt does not stop Grok's turn, so a switch back
+        # would land on top of it; only an idle session is switched back.
+        prompt_task = self._prompt_task
+        turn_active = prompt_task is not None and not prompt_task.done()
+        if prompt_task is not None and turn_active and prompt_task is not asyncio.current_task():
+            prompt_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._prompt_task
+                await prompt_task
         if self._connection is not None:
+            if not turn_active:
+                await self._restore_model()
             await self._connection.close()
             self._connection = None
         with contextlib.suppress(asyncio.QueueFull):
             self._event_q.put_nowait(None)
+
+    async def _restore_model(self) -> None:
+        """Leave the session on its own model, so a resume finds no override."""
+        model = self._models.restore()
+        if model is None or self._session is None or not self._session.native_session_id:
+            return
+        if _exited(self._process):
+            return
+        # Best effort: the process may already be gone.
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(
+                self._set_model(self._session.native_session_id, model), _RESTORE_TIMEOUT
+            )
 
     async def _ensure_connection(self) -> None:
         if self._process is None:

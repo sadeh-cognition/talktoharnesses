@@ -14,8 +14,8 @@
     "notes": "Live create/resume/interaction proven on linux for opencode serve loopback HTTP/SSE. Interrupt, multi-interaction and steer are published for the same linux gate. A steer is a message posted to the busy session, which OpenCode answers in the same busy period. Child sessions fold into the parent turn; nested activity is not published."
   },
   "latest_verified": {
-    "version": "1.2.27",
-    "identity": "opencode-1.2.27",
+    "version": "1.18.19",
+    "identity": "opencode-1.18.19",
     "platform": "linux"
   }
 }

@@ -312,6 +312,39 @@ async def test_turn_model_override_switches_and_restores_the_session_model(
         await adapter.close(session)
 
 
+async def test_close_switches_an_overridden_session_back() -> None:
+    proc = _FakeAcpProcess(agent_version="1.0.5")
+    adapter, session = await _started_adapter(proc)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi", model="grok-other"))
+    await asyncio.sleep(0.05)
+    await adapter.close(session)
+    # A resume after the runtime ends finds the session on its own model.
+    assert proc.grok_model == "grok-default"
+
+
+async def test_close_does_not_switch_back_a_terminated_session() -> None:
+    proc = _FakeAcpProcess(agent_version="1.0.5")
+    adapter, session = await _started_adapter(proc)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi", model="grok-other"))
+    await asyncio.sleep(0.05)
+    await proc.force_terminate(reason="forced")
+    await adapter.close(session)
+    switches = [r["params"]["modelId"] for r in proc.requests if r["method"] == "session/set_model"]
+    assert switches == ["grok-other"]
+
+
+async def test_close_mid_turn_leaves_the_model_alone() -> None:
+    proc = _FakeAcpProcess(agent_version="1.0.5")
+    adapter, session = await _started_adapter(proc)
+    proc.hold_prompt = True
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi", model="grok-other"))
+    await asyncio.sleep(0.05)
+    await adapter.close(session)
+    # Grok is still working on the prompt, so no switch lands on top of it.
+    switches = [r["params"]["modelId"] for r in proc.requests if r["method"] == "session/set_model"]
+    assert switches == ["grok-other"]
+
+
 async def test_rejected_turn_model_fails_the_submit() -> None:
     proc = _FakeAcpProcess(agent_version="1.0.5")
     adapter, session = await _started_adapter(proc)

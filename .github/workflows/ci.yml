@@ -170,6 +170,58 @@ jobs:
           POSTGRES_DB: talktoharnesses
         run: bash scripts/ci/run.sh performance
 
+  # The live gates that need Docker but no provider login: the sandbox egress
+  # and security gates, the splits' echo adapters, and proxy restarts. The
+  # provider gates need the providers' logins and run locally.
+  live-infra:
+    name: Live infrastructure
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --locked --extra django --extra client
+      - name: Build sandbox and proxy images
+        run: |
+          ./deploy/build-splits.sh latest claude codex opencode
+          TAG=live docker buildx bake --load proxy
+      - name: Sandbox, gateway and image gates
+        env:
+          TALKTOHARNESSES_SANDBOX_DOCKER: "1"
+          TALKTOHARNESSES_SANDBOX_WORKSPACE: "1"
+        run: |
+          uv run pytest tests/live/test_sandbox_docker.py -q --tb=short
+          uv run pytest tests/live/test_custom_sandbox_image_live.py -q --tb=short
+          uv run pytest tests/live/test_sandbox_workspace_live.py -q --tb=short
+      - name: Split integration gates
+        env:
+          TALKTOHARNESSES_SPLIT_INTEGRATION: "1"
+          TALKTOHARNESSES_PROXY_IMAGE: tth-proxy:live
+        run: |
+          for gate in claude_sandbox opencode_sandbox switch_sandbox; do
+            uv run pytest "tests/live/test_split_${gate}_echo.py" -q --tb=short \
+              --basetemp="$RUNNER_TEMP/live-$gate"
+          done
+      - name: Proxy restart and container gates
+        env:
+          TALKTOHARNESSES_PROXY_RESTART: "1"
+          TALKTOHARNESSES_PROXY_CONTAINER: "1"
+          TALKTOHARNESSES_PROXY_IMAGE: tth-proxy:live
+        run: uv run pytest tests/live/external -q --tb=short --basetemp="$RUNNER_TEMP/live"
+      - name: Upload proxy logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-infra-logs
+          path: |
+            ${{ runner.temp }}/live*/**/*.log
+          if-no-files-found: ignore
+
   build:
     name: Build and install matrix
     runs-on: ubuntu-latest

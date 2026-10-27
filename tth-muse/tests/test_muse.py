@@ -359,6 +359,8 @@ class Host:
         self.queued = False
         self.errors: list[dict[str, Any]] = []
         self.ack_command_id: str | None = None
+        # The session keeps a set model, as Muse does.
+        self.model: str | None = "default"
 
     async def emit(self, method: str, **params: Any) -> None:
         await self.frames.put(
@@ -383,9 +385,11 @@ class Host:
                 "session": {
                     "sessionId": self.session_id,
                     "workspaceRoot": "/tmp",
-                    "modelId": "default",
+                    **({"modelId": self.model} if self.model else {}),
                 }
             }
+        elif method == "session/setModel":
+            self.model = params["model"]["modelId"]
         elif method == "approval/listPending":
             result = {"approvals": [], "userInputs": []}
         elif method == "turn/start":
@@ -419,6 +423,7 @@ async def start(
     resume: bool = False,
     adapter_factory: Callable[[], MuseAdapter] = MuseAdapter,
     host: Host | None = None,
+    model: str | None = "default",
 ) -> tuple[MuseAdapter, Any, Host]:
     caps = HarnessCapabilities(
         kind=HarnessKind.MUSE,
@@ -433,7 +438,7 @@ async def start(
 
     monkeypatch.setattr(adapter_module, "probe_muse", probe)
     adapter, host = adapter_factory(), host or Host()
-    config = HarnessConfiguration(kind=HarnessKind.MUSE, working_directory="/tmp", model="default")
+    config = HarnessConfiguration(kind=HarnessKind.MUSE, working_directory="/tmp", model=model)
     await adapter.probe(config)
     adapter.bind_process(cast(ProcessHandle, cast(object, host)))
     request = StartSessionRequest(
@@ -482,6 +487,89 @@ async def test_create_resume_model_reset_steer_cancel_and_disconnect(
         await host.close_stdin()
         event = await asyncio.wait_for(anext(adapter.events(session)), 1)
         assert getattr(event, "type", None) == "turn_outcome_unknown"
+    finally:
+        await adapter.close(session)
+
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_turn_model_is_undone_without_a_configured_model(
+    monkeypatch: pytest.MonkeyPatch, resume: bool
+) -> None:
+    # The session's own model, which Muse reports on start and resume, comes back.
+    adapter, session, host = await start(monkeypatch, resume=resume, model=None)
+    try:
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hello", model="other"))
+        await host.emit("turn/completed", sessionId=host.session_id, terminal="completed")
+        event = await asyncio.wait_for(anext(adapter.events(session)), 1)
+        assert getattr(event, "type", None) == "turn_completed"
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="next"))
+        changes = [
+            frame["params"]["model"]["modelId"]
+            for frame in host.commands
+            if frame["method"] == "session/setModel"
+        ]
+        assert changes == ["other", "default"]
+    finally:
+        await adapter.close(session)
+
+
+async def test_resume_keeps_the_configured_model_over_a_leftover_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The previous runtime ended with an override in place.
+    host = Host()
+    host.model = "leftover"
+    adapter, session, host = await start(monkeypatch, resume=True, host=host)
+    try:
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hello"))
+        changes = [
+            frame["params"]["model"]["modelId"]
+            for frame in host.commands
+            if frame["method"] == "session/setModel"
+        ]
+        assert changes == ["default"]
+    finally:
+        await adapter.close(session)
+
+
+async def test_close_does_not_switch_back_a_terminated_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, host = await start(monkeypatch, model=None)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hello", model="other"))
+    await host.emit("turn/completed", sessionId=host.session_id, terminal="completed")
+    event = await asyncio.wait_for(anext(adapter.events(session)), 1)
+    assert getattr(event, "type", None) == "turn_completed"
+    host.returncode = -9  # type: ignore[attr-defined]
+    await adapter.close(session)
+    assert host.model == "other"
+
+
+async def test_close_switches_an_overridden_session_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, host = await start(monkeypatch, model=None)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hello", model="other"))
+    await host.emit("turn/completed", sessionId=host.session_id, terminal="completed")
+    event = await asyncio.wait_for(anext(adapter.events(session)), 1)
+    assert getattr(event, "type", None) == "turn_completed"
+    await adapter.close(session)
+    # A resume after the runtime ends finds the session on its own model.
+    assert host.model == "default"
+
+
+async def test_an_override_with_no_known_model_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = Host()
+    host.model = None
+    adapter, session, host = await start(monkeypatch, model=None, host=host)
+    try:
+        with pytest.raises(DomainError, match="could not be undone"):
+            await adapter.submit(
+                session, TurnRequest(turn_id=uuid4(), prompt="hello", model="other")
+            )
+        assert not [frame for frame in host.commands if frame["method"] == "session/setModel"]
     finally:
         await adapter.close(session)
 

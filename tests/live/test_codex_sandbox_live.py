@@ -40,7 +40,9 @@ async def test_live_codex_through_tth_docker_sandbox(live_http: LiveHttp) -> Non
         question_tool="request_user_input",
         rtk="rules",
         features=frozenset({"steer", "interrupt", "mcp", "effort", "modes"}),
-        model_evidence=None,
+        # Each turn's model and effort are in its rollout file's turn_context.
+        model_evidence="native",
+        effort_evidence="native",
         restricted_mode=("read_only", "shell"),
         # In read_only mode the model may not try the write at all, leaving nothing to block.
         pinned_outcomes={"restricted mode": "unverified"},

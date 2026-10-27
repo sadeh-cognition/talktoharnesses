@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -36,6 +37,7 @@ from tth_types.harness import (
     InteractionAnswer,
     StructuredQuestionPayload,
 )
+from tth_types.turn_model import TurnModels
 
 from tth_muse.harness.config_dir import remove_config_dir, render_config_dir
 from tth_muse.harness.connection import MuseConnection
@@ -45,6 +47,17 @@ from tth_muse.runtime.handle import ProcessHandle
 from tth_muse.shared.questions import canonical_answer_values, canonical_questions
 
 logger = logging.getLogger(__name__)
+
+# How long closing waits to switch the session back to its own model: well
+# inside the split's graceful close timeout (5 s), so close still finishes.
+_RESTORE_TIMEOUT = 2.0
+
+
+def _exited(process: object) -> bool:
+    """Whether the bound process has exited: a terminated session is not switched
+    back, since nothing would answer before the restore timed out."""
+    return getattr(process, "returncode", None) is not None
+
 
 _DECISIONS = {
     "approved": ApprovalDecision.ALLOW_ONCE,
@@ -131,7 +144,9 @@ class MuseAdapter:
         ] = {}
         self._interaction_keys: set[str] = set()
         self._answer_tasks: dict[UUID, asyncio.Task[None]] = {}
-        self._model: str | None = None
+        # Muse keeps a set model for later turns, so a per-turn override is
+        # undone by setting the session's own model on the next turn.
+        self._models = TurnModels("muse")
         self._queued = False
         self._closed = False
         self._config_dir: Path | None = None
@@ -209,6 +224,9 @@ class MuseAdapter:
         )
         if request.configuration.model:
             await self._set_model(request.configuration.model)
+            # Muse took the configured model, so a turn that names none switches
+            # back to it rather than to an override the session reported.
+            self._models.settled(request.configuration.model)
         await self._release_orphaned_requests(connection, request.native_session_id)
         return session
 
@@ -246,7 +264,9 @@ class MuseAdapter:
                 ErrorCode.PROVIDER_INCOMPATIBLE,
                 "Muse session workspace differs from the configured directory",
             )
-        self._model = native.get("modelId")
+        reported = native.get("modelId")
+        reported = reported if isinstance(reported, str) and reported else None
+        self._models.opened(configured=request.configuration.model, reported=reported)
         self._session = HarnessSession(
             conversation_id=request.conversation_id,
             binding_id=request.binding_id,
@@ -260,7 +280,7 @@ class MuseAdapter:
             native["sessionId"],
             request.conversation_id,
             request.binding_id,
-            self._model,
+            reported,
         )
         return self._session
 
@@ -272,13 +292,24 @@ class MuseAdapter:
 
     async def _set_model(self, model: str) -> None:
         assert self._connection is not None and self._session is not None
-        if self._model != model:
+        if self._models.active != model:
             await self._connection.command(
                 "session/setModel",
                 sessionId=self._session.native_session_id,
                 model={"modelId": model},
             )
-            self._model = model
+            self._models.applied(model)
+
+    async def _restore_model(self) -> None:
+        """Leave the session on its own model, so a resume finds no override."""
+        model = self._models.restore()
+        if model is None or self._connection is None or self._session is None:
+            return
+        if self._normalizer.turn_id is not None or _exited(self._process):
+            return
+        # Best effort: the host may already be gone.
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self._set_model(model), _RESTORE_TIMEOUT)
 
     async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
         connection = self._require(session)
@@ -286,8 +317,8 @@ class MuseAdapter:
             return
         if self._normalizer.turn_id is not None:
             raise DomainError(ErrorCode.CONVERSATION_BUSY, "Muse already has an active turn")
-        model = request.model or session.model
-        if model:
+        model = self._models.target(request.model)
+        if model is not None:
             await self._set_model(model)
         self._normalizer.begin_turn(request.turn_id)
         self.polling = False
@@ -768,6 +799,7 @@ class MuseAdapter:
             return
         self._closed = True
         self._stop_watchdog()
+        await self._restore_model()
         if self._connection is not None:
             await self._connection.close()
         await asyncio.gather(*self._answer_tasks.values(), return_exceptions=True)

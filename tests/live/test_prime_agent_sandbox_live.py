@@ -48,7 +48,9 @@ async def test_live_prime_agent_through_tth_docker_sandbox(live_http: LiveHttp) 
         question_tool="request_user_input",
         rtk=None,
         features=frozenset({"steer", "interrupt", "effort"}),
-        model_evidence=None,
+        # Its session file names each reply's model and its thinking level.
+        model_evidence="native",
+        effort_evidence="native",
         approvals=False,
         min_create_interactions=0,
         min_resume_interactions=0,

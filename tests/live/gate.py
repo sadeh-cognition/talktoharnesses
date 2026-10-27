@@ -40,6 +40,7 @@ from tests.live.helpers import (
     unique_prompt,
     unique_text_prompt,
 )
+from tests.live.native_records import NATIVE_READERS, NativeReader, NativeSession
 from tests.live.report import (
     GateReport,
     Outcome,
@@ -485,7 +486,8 @@ async def exercise_cold_resume(
 
 MCP_PROMPT = (
     "Call the `{tool}` tool of the `{server}` MCP server exactly once with token "
-    "`{token}`. Do not use any other tool and do not reply before calling it."
+    "`{token}`. Do not use any other tool and do not reply before calling it. "
+    "The tool answers with a receipt code; then reply with only that receipt code."
 )
 
 QUESTION_PROMPT = (
@@ -501,7 +503,11 @@ async def exercise_mcp_server(
     conversation_id: UUID,
     server: FakeMcpServer,
 ) -> Outcome:
-    """Prove the harness calls an attached MCP server through the sandbox relay."""
+    """Prove the harness calls an attached MCP server through the sandbox relay.
+
+    The model must repeat the receipt the server returned, which nothing but
+    the tool's result tells it, so the result also reached the model.
+    """
     token = uuid4().hex[:12]
     submitted = await client.submit_turn(
         conversation_id,
@@ -529,7 +535,16 @@ async def exercise_mcp_server(
     assert any(TOOL_NAME in name for name in tool_names), (
         f"no tool event names the MCP tool: {tool_names}"
     )
-    return Outcome("verified")
+    receipts = server.app.receipts(token)
+    # The whole reply: commentary around the tool call can push the receipt past
+    # the default cut.
+    reply = assistant_text(events, limit=None)
+    # Models echo a hex code in either case.
+    assert any(receipt in reply.lower() for receipt in receipts), (
+        f"the reply repeats none of the receipts {receipts} the tool returned: "
+        f"{assistant_text(events)!r}"
+    )
+    return Outcome("verified", "the reply repeated the tool's receipt")
 
 
 async def exercise_structured_question(
@@ -559,7 +574,7 @@ async def exercise_structured_question(
     assert first.options, f"the question carried no options: {first}"
     # The resolver answers each question with its first option.
     picked = first.options[0].label
-    assert picked.lower() in assistant_text(events).lower(), (
+    assert picked.lower() in assistant_text(events, limit=None).lower(), (
         f"the answer {picked!r} did not reach the model; assistant text {assistant_text(events)!r}"
     )
     return Outcome("verified", question_tool)
@@ -1070,17 +1085,23 @@ def _reported_models(events: Sequence[ConversationEvent]) -> list[str]:
     ]
 
 
-def _distinct_model(caps: HarnessCapabilities, avoid: Sequence[str]) -> str | None:
-    """An advertised model id unlike every id or reported name in ``avoid``.
+def _distinct_model(
+    caps: HarnessCapabilities, avoid: Sequence[str], *, current: str | None = None
+) -> str | None:
+    """An advertised model id other than ``current``, the exact id the session
+    runs on, and unlike every id or reported name in ``avoid``.
 
-    With nothing to avoid the current model is unknown; providers list their
-    default first, so the first model is skipped.
+    Reported names only resemble ids, so they rule out any id they overlap;
+    ``current`` rules out only itself, so ``grok-4.7`` leaves ``grok-4.7-build``.
+    With neither the current model is unknown; providers list their default
+    first, so the first model is skipped.
     """
     lowered = [name.lower() for name in avoid if name]
-    for model in caps.models if lowered else caps.models[1:]:
+    exact = (current or "").lower().partition("[")[0]
+    for model in caps.models if lowered or exact else caps.models[1:]:
         # Selector suffixes such as ``opus[1m]`` name the same model.
         candidate = model.id.lower().partition("[")[0]
-        if candidate in {"", "default"}:
+        if candidate in {"", "default", exact}:
             continue
         if any(candidate in name or name in candidate for name in lowered):
             continue
@@ -1096,13 +1117,18 @@ async def exercise_model_override(
     configuration: HarnessConfiguration,
     override_model: str | None,
     *,
-    model_evidence: Literal["message"] | None,
+    model_evidence: Literal["message", "native"] | None,
+    native: Callable[[], Awaitable[NativeSession]] | None = None,
 ) -> Outcome:
     """Prove a per-turn model applies to its turn and the next turn restores the baseline.
 
     With ``model_evidence="message"`` the provider reports which model wrote
-    each message and the reports must show the switch and the restore;
-    otherwise the turns only have to complete, and the step says so.
+    each message and the reports must show the switch and the restore. With
+    ``"native"`` the provider's own session records (``native`` reads them)
+    must show the three turns on the baseline, the override and the baseline
+    again; the recorded baseline also keeps the override off the default
+    model, which providers do not always list first. Otherwise the turns only
+    have to complete, and the step says so.
     """
 
     async def turn(prefix: str, model: str | None) -> list[str]:
@@ -1115,13 +1141,36 @@ async def exercise_model_override(
         return _reported_models(await stream.collect_turn(submitted.turn.id))
 
     baseline = await turn("model-baseline", None)
-    override = override_model or _distinct_model(caps, [*baseline, configuration.model or ""])
+    before: tuple[str, ...] = ()
+    if model_evidence == "native":
+        assert native is not None, "native model evidence needs the provider's records"
+        before = (await native()).turn_models
+        assert before, "the provider recorded no model for the baseline turn"
+    current = before[-1] if before else None
+    # The recorded model is exact; a configured one may be an alias of it.
+    avoid = [*baseline] if current else [*baseline, configuration.model or ""]
+    override = override_model or _distinct_model(caps, avoid, current=current)
     if override is None:
-        assert len(caps.models) < 2, f"no model distinct from {baseline} in {caps.models}"
+        assert len(caps.models) < 2, (
+            f"no model distinct from {[*avoid, *before[-1:]]} in {[m.id for m in caps.models]}"
+        )
         return Outcome("skipped", f"{len(caps.models)} model(s) advertised")
     overridden = await turn("model-override", override)
     restored = await turn("model-restore", None)
     reported = f"{override}: reported {baseline}/{overridden}/{restored}"
+    if model_evidence == "native":
+        assert native is not None
+        assert override != current, f"the override {override} is the recorded baseline"
+        after = (await native()).turn_models
+        assert len(after) == len(before) + 2, (
+            f"the provider recorded {after[len(before) :]} for the override and restore turns"
+        )
+        recorded = (before[-1], *after[-2:])
+        expected = (before[-1], override, before[-1])
+        assert recorded == expected, (
+            f"the provider recorded the turns on {recorded}, not {expected}"
+        )
+        return Outcome("verified", f"{override}: the provider recorded {'/'.join(recorded)}")
     if model_evidence is None:
         return Outcome("unverified", f"{reported}; the provider reports no message model")
     assert baseline and overridden and restored, f"no per-message model was reported: {reported}"
@@ -1445,8 +1494,16 @@ async def exercise_effort(
     caps: HarnessCapabilities,
     configuration: HarnessConfiguration,
     report: GateReport,
+    *,
+    records: NativeReader | None,
 ) -> Outcome:
-    """Prove a harness configured with a non-default effort starts and completes a turn."""
+    """Prove a harness configured with a non-default effort applies it to a turn.
+
+    The session must start with the effort, and the provider's own session
+    records (``records`` reads them) must show it applied that effort. Where
+    the provider records none the step only shows TTH asked for it, and says
+    so.
+    """
     advertised = [item.id for item in effective_efforts(caps, configuration.model)]
     others = [effort for effort in advertised if effort != configuration.effort]
     if not others:
@@ -1479,7 +1536,17 @@ async def exercise_effort(
         )
         started = [e.payload for e in window if isinstance(e.payload, SessionStartedPayload)]
         assert [payload.effort for payload in started] == [effort], started
-    return Outcome("verified", effort)
+        if records is None:
+            return Outcome("unverified", f"{effort}; the provider records no applied effort")
+        native_id = started[0].native_session_id
+        assert native_id is not None, "the effort session has no native id"
+        session = await asyncio.to_thread(
+            records, live_sandbox_container(conversation_id), native_id
+        )
+        assert session.efforts and set(session.efforts) == {effort}, (
+            f"the provider recorded the efforts {session.efforts}, not {effort}"
+        )
+    return Outcome("verified", f"{effort}, as the provider recorded")
 
 
 async def check_manual_approvals(resolver: InteractionResolver, report: GateReport) -> Outcome:
@@ -1516,7 +1583,8 @@ async def run_live_gate(
     question_tool: str | None,
     rtk: Literal["hook", "rules"] | None,
     features: frozenset[Feature],
-    model_evidence: Literal["message"] | None,
+    model_evidence: Literal["message", "native"] | None,
+    effort_evidence: Literal["native"] | None = None,
     approvals: bool = True,
     rules: bool = True,
     restricted_mode: tuple[str, Literal["shell", "edit"]] | None = None,
@@ -1534,7 +1602,9 @@ async def run_live_gate(
 
     Each gate states its kind's native question tool, how it applies RTK, the
     capabilities the probe must advertise (``features``), whether the provider
-    reports the model per message, whether it raises approvals and normalizes
+    reports the model per message or records each turn's model in its session
+    files (``model_evidence``), whether it records the effort it applied
+    (``effort_evidence``), whether it raises approvals and normalizes
     them for rules, and the restrictive mode (with the tool it blocks) when
     the kind advertises modes, and the label the probe must give each
     provider it names (``named_providers``) where the kind lists providers.
@@ -1545,8 +1615,9 @@ async def run_live_gate(
 
     Every step a gate runs must verify unless ``pinned_outcomes`` pins it
     lower (``unverified`` or ``skipped``), the way ``features`` pins the
-    capabilities; the per-turn model is pinned at ``unverified`` where the
-    provider reports no message model. A step that falls below its pin fails.
+    capabilities; the per-turn model and the effort are pinned at
+    ``unverified`` where the provider gives no evidence of them. A step that
+    falls below its pin fails.
 
     Every step is recorded in the run's step report. A failed step does not
     stop the gate: ``GateSteps`` records it, settles the conversation, and
@@ -1562,6 +1633,9 @@ async def run_live_gate(
         "a gate states a restrictive mode exactly when its kind advertises modes"
     )
     approvals = approvals and not configuration.yolo
+    records = NATIVE_READERS.get(configuration.kind)
+    if "native" in (model_evidence, effort_evidence):
+        assert records is not None, f"no reader for {configuration.kind.value}'s session records"
     if "mcp" in features:
         configuration = configuration.model_copy(
             update={"mcp_servers": (live.mcp.harness_server(),)}
@@ -1604,6 +1678,8 @@ async def run_live_gate(
     pins: dict[str, OutcomeStatus] = {
         "per-turn model": "verified" if model_evidence else "unverified"
     }
+    if "effort" in features:
+        pins["effort"] = "verified" if effort_evidence else "unverified"
     if approvals and not rules:
         pins["rules"] = "skipped"
     pins.update(pinned_outcomes or {})
@@ -1640,6 +1716,14 @@ async def run_live_gate(
             report.skipped("rtk", "the kind applies no RTK")
 
         native_id, first_turn_id = created.native_id, created.turn_id
+
+        async def native_session() -> NativeSession:
+            assert records is not None
+            assert created.native_id is not None, "the create turn started no native session"
+            return await asyncio.to_thread(
+                records, live_sandbox_container(conversation_id), created.native_id
+            )
+
         if native_id is None or first_turn_id is None:
             for name in ("warm resume", "cold resume"):
                 report.skipped(name, "not run: the create turn started no session")
@@ -1751,6 +1835,7 @@ async def run_live_gate(
                 configuration,
                 override_model,
                 model_evidence=model_evidence,
+                native=native_session if model_evidence == "native" else None,
             ),
         )
         if "multi_interaction" in features:
@@ -1798,7 +1883,15 @@ async def run_live_gate(
         )
     if "effort" in features:
         await steps.run(
-            "effort", exercise_effort(live, caps, configuration, report), uses="sandbox"
+            "effort",
+            exercise_effort(
+                live,
+                caps,
+                configuration,
+                report,
+                records=records if effort_evidence == "native" else None,
+            ),
+            uses="sandbox",
         )
     if approvals and not rules:
         await steps.run("rules", check_manual_approvals(resolver, report), uses="nothing")

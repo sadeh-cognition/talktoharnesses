@@ -57,7 +57,9 @@ async def test_live_grok_through_tth_docker_sandbox(live_http: LiveHttp) -> None
         question_tool="AskUserQuestion",
         rtk="rules",
         features=frozenset({"interrupt", "multi_interaction", "mcp", "effort"}),
-        model_evidence=None,
+        # Grok's session files record each turn's model and each reply's effort.
+        model_evidence="native",
+        effort_evidence="native",
         expected_denials=_EXPECTED_DENIALS,
     )
 
@@ -80,7 +82,9 @@ async def test_live_grok_yolo_edit_tool_through_tth_docker_sandbox(live_http: Li
         question_tool=None,
         rtk=None,
         features=frozenset({"interrupt", "multi_interaction", "mcp", "effort"}),
-        model_evidence=None,
+        # Grok's session files record each turn's model and each reply's effort.
+        model_evidence="native",
+        effort_evidence="native",
         expected_denials=_EXPECTED_DENIALS,
         prompt_fn=unique_edit_prompt,
     )

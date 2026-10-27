@@ -9,6 +9,29 @@ with the HTTP API, event types, and approval types. No live gate was run for
 this scan. Which gates are currently red comes from the 2026-10-13 notes and
 the wiki log, not from a fresh run.
 
+Rechecked 2026-10-26 against master `acd543e`: section 4 was compared with the
+code again; everything else still comes from the notes below, not a fresh run.
+
+## Open gaps (2026-10-26)
+
+Fixed since the scan: gates stopping early (1), steer evidence and pinned step
+outcomes (2), evidence for effort, per-turn model and MCP (2; not yet run
+live), the command-policy step and the gateway-denial check (3), and stale
+`latest_verified` versions (4). The rest of section 4 no longer applies: the
+live workflow was removed, the provider gates run locally, and the
+infrastructure gates run in CI's `live-infra` job. Still open:
+
+- **Weak evidence (2):** the per-turn model is `unverified` on Cursor, and
+  the effort on Claude Code and OpenCode, whose providers record neither;
+  step reports keep no history.
+- **Never exercised (3):** nested activity; Claude yolo; the untested modes;
+  non-shell approvals and rules, the directory and network matchers,
+  executable-scoped rules and a Muse denial; questions beyond one single
+  choice; interrupting while an approval waits; event fidelity and stored
+  history; cross-kind switch and import with real providers; the lifecycle
+  cases; the credential paths.
+- **Cursor (5):** its own mid-turn "Connection stalled".
+
 ## 1. Gates that stop early, so later steps never run
 
 **Status (2026-10-14): fixed.** `GateSteps` in `tests/live/gate.py` records a
@@ -35,8 +58,13 @@ usage is held until the end (`MissingUsage`).
 
 ## 2. Steps that pass without proving what they claim
 
-**Status (2026-10-23): steer and pinning fixed; effort, per-turn model and MCP
-open.** The steer step now requires the steer's token in the steered turn's
+**Status (2026-10-26): steer, pinning, effort, per-turn model and MCP fixed;
+the last three not yet run live.** The provider's own session files, read
+from the running sandbox (`tests/live/native_records.py`), now show the
+model of each turn on Codex, Grok, Muse Code and Prime Agent, and the effort
+applied on Codex, Grok and Prime Agent; where a provider records neither the
+step is pinned `unverified`. The MCP tool returns a fresh receipt code the
+reply must repeat. Before that (2026-10-23): The steer step now requires the steer's token in the steered turn's
 reply, a `turn_steering` event, and no fallback queued turn, and steers only
 once the provider streams output. Every step must reach its pinned outcome
 (`pinned_outcomes`, `verified` by default), so a drop to skipped or
@@ -165,16 +193,24 @@ before a queued steer ran; both are fixed and pass steer live.
 
 ## 4. CI and process
 
+**Status (2026-10-26): no longer applies.** The provider gates run locally
+only, so `.github/workflows/live.yml` was removed, and with it the workflow
+items below. Its credential-free `live-infra` job moved to
+`.github/workflows/ci.yml`, where it runs on every push and pull request. `latest_verified` now names Grok 1.0.70 and OpenCode 1.18.19. Before:
+
 - `.github/workflows/live.yml` only runs when started by hand
   (`workflow_dispatch`), with no schedule, so upstream changes (Cursor
   dropping usage, OpenCode's endpoint move) are found by chance.
 - `tests/live/test_policy_provider_sessions.py` isn't in `live.yml`.
-- Provider jobs have no `timeout-minutes` and upload no logs on failure (only
-  the infra job does).
-- The external proxy gates (`tests/live/external/`) ignore
-  `TTH_SANDBOX_IMAGE_TAG`.
+- The seven provider jobs have no `timeout-minutes` and upload no logs on
+  failure (only `live-infra` does).
+- ~~The external proxy gates (`tests/live/external/`) ignore
+  `TTH_SANDBOX_IMAGE_TAG`.~~ Fixed in `b09af56`: `tests/live/external/conftest.py`
+  builds the echo split with that tag, and `tests/live/external_proxy.py`
+  passes it to the proxy container.
 - `latest_verified` in `SUPPORTED_HARNESSES.md` is stale (Grok 1.0.13,
-  OpenCode 1.2.27) even though newer CLIs pass.
+  OpenCode 1.2.27) even though newer CLIs pass. Both Grok gates passed on
+  1.0.70 on 2026-10-26.
 
 ## 5. Cursor is flaky in its sandbox (2026-10-25)
 
@@ -230,4 +266,10 @@ before the fix.
    Command-policy step done 2026-10-25 (verified on every shell gate);
    gateway-denial check done 2026-10-26.
 
-These are the cheapest changes that find the most.
+These were the cheapest changes that find the most. Next, by the same measure:
+
+3. ~~Fix CI (section 4).~~ Dropped 2026-10-26: the live workflow was removed,
+   and `latest_verified` was brought up to date.
+4. ~~Require evidence for effort, per-turn model and MCP (section 2).~~ Done
+   2026-10-26, not yet run live: a receipt from the fake MCP server, and the
+   provider's own record of model and effort where the sandbox has one.

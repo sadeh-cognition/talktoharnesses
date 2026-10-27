@@ -27,6 +27,7 @@ from tth_types.harness import (
     HarnessConfiguration,
     InteractionAnswer,
 )
+from tth_types.turn_model import TurnModels
 
 from tth_prime_agent.acp.framing import FrameDecodeError, iter_json_frames
 from tth_prime_agent.harness.argv import build_prime_agent_argv
@@ -46,11 +47,39 @@ def _mapping(value: object) -> dict[str, Any]:
     return {str(key): item for key, item in cast(dict[object, object], value).items()}
 
 
+def _state_model(state: dict[str, Any]) -> str | None:
+    """``get_state``'s model as ``provider/model``; ``unknown`` before one is set."""
+    model = _mapping(state.get("model"))
+    provider, model_id = model.get("provider"), model.get("id")
+    if not isinstance(provider, str) or not isinstance(model_id, str):
+        return None
+    if not provider or not model_id or "unknown" in (provider, model_id):
+        return None
+    return f"{provider}/{model_id}"
+
+
+def _switchable(model: str | None) -> str | None:
+    """``model`` when ``set_model`` can switch back to it (``provider/model``)."""
+    if model is None or "/" not in model:
+        return None
+    provider, model_id = model.split("/", 1)
+    return model if provider and model_id else None
+
+
 _HOST_QUESTION = "talktoharnesses/structured-question"
 _HOST_ANSWER = "talktoharnesses/structured-answer"
 
 _PROMPT_BUSY_TIMEOUT = 30.0
 _PROMPT_BUSY_POLL_INTERVAL = 1.0
+# How long closing waits to switch the session back to its own model: well
+# inside the split's graceful close timeout (5 s), so close still finishes.
+_RESTORE_TIMEOUT = 2.0
+
+
+def _exited(process: object) -> bool:
+    """Whether the bound process has exited: a terminated session is not switched
+    back, since nothing would answer before the restore timed out."""
+    return getattr(process, "returncode", None) is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +101,9 @@ class PrimeAgentAdapter:
         self._release: PrimeAgentReleaseRecord | None = None
         self._normalizer = PrimeAgentNormalizer()
         self._session: HarnessSession | None = None
-        self._current_model: str | None = None
+        # Prime Agent keeps a set model for later turns, so a per-turn override
+        # is undone by setting the session's own model on the next turn.
+        self._models = TurnModels("prime agent")
         self._event_q: asyncio.Queue[HarnessEvent | HarnessInteractionRequest | None] = (
             asyncio.Queue()
         )
@@ -125,7 +156,9 @@ class PrimeAgentAdapter:
             metadata={"session_id": str(state.get("sessionId") or "")},
         )
         self._session = session
-        self._current_model = session.model
+        self._models.opened(
+            configured=_switchable(request.configuration.model), reported=_state_model(state)
+        )
         return session
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
@@ -150,16 +183,22 @@ class PrimeAgentAdapter:
             metadata={"session_id": str(state.get("sessionId") or "")},
         )
         self._session = session
-        self._current_model = session.model
+        # The session file restores the model the session last ran on.
+        self._models.opened(
+            configured=_switchable(request.configuration.model), reported=_state_model(state)
+        )
         return session
 
     async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
         self._require_session(session)
-        desired_model = request.model or session.model
-        if desired_model and desired_model != self._current_model:
-            provider, model_id = self._split_model(desired_model)
-            await self._request("set_model", provider=provider, modelId=model_id)
-            self._current_model = desired_model
+        if request.model and self._models.baseline is None:
+            # A session opened before its model was set may have settled on one since.
+            reported = _state_model(await self._request("get_state"))
+            if reported is not None:
+                self._models.settled(reported)
+        model = self._models.target(request.model)
+        if model is not None:
+            await self._set_model(model)
         self._normalizer.begin_turn(request.turn_id)
         try:
             await self._submit_prompt(request.prompt)
@@ -167,6 +206,22 @@ class PrimeAgentAdapter:
             for event in self._normalizer.on_outcome_unknown("prime agent rejected the prompt"):
                 await self._event_q.put(event)
             raise
+
+    async def _set_model(self, model: str) -> None:
+        provider, model_id = self._split_model(model)
+        await self._request("set_model", provider=provider, modelId=model_id)
+        self._models.applied(model)
+
+    async def _restore_model(self) -> None:
+        """Leave the session on its own model, so a resume finds no override."""
+        model = self._models.restore()
+        if model is None or self._normalizer.turn_active or _exited(self._process):
+            return
+        if self._router_task is None or self._router_task.done():
+            return
+        # Best effort: the process may already be gone.
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self._set_model(model), _RESTORE_TIMEOUT)
 
     async def _submit_prompt(self, prompt: str) -> None:
         # A finished turn can leave the agent transiently busy (e.g. residual
@@ -266,6 +321,7 @@ class PrimeAgentAdapter:
         if self._closed:
             return
         self._closed = True
+        await self._restore_model()
         if self._process is not None:
             close_stdin = getattr(self._process, "close_stdin", None)
             if callable(close_stdin):

@@ -1344,6 +1344,46 @@ Against baseline `bc3e7f5` plus this working tree:
   [Project sandbox policies](requirements/project-sandbox-policies.md) and
   `deploy/README.md`.
 
+## [2026-10-26] operation | Live gates run locally only
+
+- `.github/workflows/live.yml` was removed: the live gates run locally, on a
+  machine with Docker and the providers' logins, and no CI workflow runs them.
+- `latest_verified` names Grok 1.0.70 and OpenCode 1.18.19.
+- Evidence: `tth-grok/src/tth_grok/data/compatibility/grok.json`,
+  `tth-opencode/src/tth_opencode/data/compatibility/opencode.json`,
+  `SUPPORTED_HARNESSES.md`.
+- Updated [Testing guidelines](operations/testing-guidelines.md); added
+  [Live testing: gates run locally](../raw/engineering/live-testing-local-only.md).
+
+## [2026-10-26] operation | Live gates check provider records; per-turn models restored on resume and close
+
+- The per-turn model step reads each turn's model from the provider's own
+  session files in the running sandbox on Codex, Grok, Muse Code and Prime
+  Agent (`tests/live/native_records.py`), and the effort step the effort
+  Codex, Grok and Prime Agent recorded applying; elsewhere both are pinned at
+  `unverified`. The fake MCP server returns a fresh receipt the reply must
+  repeat. None of this has run live yet.
+- Codex, Grok, Muse and Prime Agent share `TurnModels`
+  (`tth-types/src/tth_types/turn_model.py`): started and resumed sessions take
+  the model they report as their baseline (a configured alias would otherwise
+  fail every resumed Prime Agent turn), an empty turn model names none, an
+  override on a session whose model is unknown is refused, and Grok, Muse and
+  Prime Agent switch an overridden session back before closing unless a turn
+  is still running. An override still in place when a runtime ends becomes
+  the resumed session's baseline until the proxy carries the baseline across
+  runtimes.
+- The credential-free `live-infra` job moved from the removed
+  `.github/workflows/live.yml` into `.github/workflows/ci.yml`, which runs it
+  on every push and pull request; the provider gates stay local.
+- Evidence: `tests/live/gate.py`, `tests/live/native_records.py`,
+  `tests/unit/live/test_native_records.py`, `tth-types/tests/test_turn_model.py`,
+  the adapters and tests of `tth-codex`, `tth-grok`, `tth-muse` and
+  `tth-prime-agent`, `docs/live-testing.md`, `docs/live-test-gaps.md`,
+  `docs/releasing.md`.
+- Updated [Testing guidelines](operations/testing-guidelines.md) and
+  [Submit turns and stream events](requirements/submit-turns-and-stream-events.md);
+  added [Live testing: native evidence and the CI infrastructure job](../raw/engineering/live-testing-native-evidence.md).
+
 ## [2026-10-27] fix | Local service relays start on Python 3.13 with long state paths
 
 - A relay bound through a directory descriptor (state paths of 100 characters

@@ -9,6 +9,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 from uuid import UUID, uuid4
 
 from tests.live.external_proxy import conversation_scopes
@@ -358,19 +359,31 @@ async def assert_rtk_rules(
     )
 
 
-def _sandbox_exec(conversation_id: UUID, argv: list[str]) -> tuple[int | None, str]:
-    """Run ``argv`` as the agent user in the live sandbox container."""
+def sandbox_exec(container: str, argv: list[str]) -> tuple[int | None, str, str]:
+    """Run ``argv`` as the agent user in a sandbox container; its exit code, stdout
+    and stderr."""
     import docker
 
-    container_name = live_sandbox_container(conversation_id)
     client = docker.from_env()
     try:
-        container = client.containers.get(container_name)
-        exit_code, output = container.exec_run(argv, user="agent")
+        exit_code, output = client.containers.get(container).exec_run(
+            argv, user="agent", demux=True
+        )
     finally:
         client.close()
-    raw = output if isinstance(output, bytes) else b"".join(output)
-    return exit_code, raw.decode("utf-8", errors="replace")
+    # With demux, the output is a (stdout, stderr) pair, either None when empty.
+    stdout, stderr = cast(tuple[bytes | None, bytes | None], output)
+    return (
+        exit_code,
+        (stdout or b"").decode("utf-8", errors="replace"),
+        (stderr or b"").decode("utf-8", errors="replace"),
+    )
+
+
+def _sandbox_exec(conversation_id: UUID, argv: list[str]) -> tuple[int | None, str]:
+    """Run ``argv`` as the agent user in the live sandbox container."""
+    exit_code, stdout, stderr = sandbox_exec(live_sandbox_container(conversation_id), argv)
+    return exit_code, stdout + stderr
 
 
 def _sandbox_rtk_history(conversation_id: UUID) -> str:

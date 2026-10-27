@@ -82,6 +82,8 @@ class _FakeAcpProcess:
         # Grok reports its session model and switches it with session/set_model.
         self.grok_models: tuple[str, ...] = ("grok-default", "grok-other")
         self.grok_model = "grok-default"
+        # Set to leave session/prompt unanswered, as Grok does mid-turn.
+        self.hold_prompt = False
         self._cursor_params: dict[str, str] = {}
 
     @property
@@ -236,6 +238,8 @@ class _FakeAcpProcess:
         elif method == "session/set_config_option" and self._is_cursor:
             await self._respond_set_config_option(req_id, msg.get("params") or {})
         elif method == "session/prompt":
+            if self.hold_prompt:
+                return
             # Terminal with no assistant message content.
             await self._reply(req_id, {"stopReason": "end_turn"})
         elif method == "session/cancel":

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import httpx
 import pytest
 from tests.live.fake_mcp import TOOL_NAME, FakeMcpApp, serve_fake_mcp
@@ -46,8 +48,12 @@ async def test_handshake_list_and_call_are_recorded_with_the_bearer_header() -> 
     assert initialized.json()["result"]["protocolVersion"] == "2025-03-26"
     assert notified.status_code == 202
     assert [tool["name"] for tool in listed.json()["result"]["tools"]] == [TOOL_NAME]
-    assert called.json()["result"]["content"][0]["text"] == "recorded abc"
+    receipt = app.calls[0].receipt
+    assert called.json()["result"]["content"][0]["text"] == f"Recorded abc. Receipt code: {receipt}"
+    assert re.fullmatch(r"[0-9a-f]{10}", receipt)
     assert app.tokens() == ["abc"]
+    assert app.receipts("abc") == [receipt]
+    assert app.receipts("other") == []
     assert app.calls[0].authorization == app.authorization
 
 

@@ -32,8 +32,8 @@ The following release blockers remain and are **Phase 12 work**, not Phase 10
 exceptions:
 
 1. **Live evidence** — no published create/resume matrix rows yet; every matrix is
-   still empty. Support claims require passing live workflow runs for each exact
-   `(release_id, platform)` tuple.
+   still empty. Support claims require passing local live gate runs, with their
+   step reports, for each exact `(release_id, platform)` tuple.
 2. **Coverage gate** — CI enforces `--cov-fail-under=91` with migrations omitted,
    but the non-live suite is still below that threshold (~82% at Phase 10 merge).
    Raise coverage only with meaningful path tests.
@@ -80,8 +80,7 @@ redefining them:
    OpenCode. Missing environments block the corresponding claim; they are not
    converted into skipped required checks.
 2. Run each provider's create/resume/interaction gate from
-   [docs/live-testing.md](live-testing.md) / `.github/workflows/live.yml` on the
-   candidate commit.
+   [docs/live-testing.md](live-testing.md) on the candidate commit.
 3. After a gate passes on a platform, add only that exact
    `{release_id, platform}` create and resume row to the packaged JSON document.
    Do not list untested platforms.

@@ -4,7 +4,8 @@ It serves one recording tool and answers every JSON-RPC request with a plain
 JSON response, which the MCP streamable-HTTP transport allows. Each request
 must carry the bearer header the harness was configured with, so a recorded
 call also proves the proxy's relay restored that header after the sandbox
-gateway stripped it.
+gateway stripped it. Each call returns a fresh receipt only the server knows,
+so a reply that repeats it proves the tool's result reached the model.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ class RecordedCall:
     tool: str
     arguments: dict[str, Any]
     authorization: str | None
+    receipt: str
 
 
 @dataclass
@@ -109,7 +111,9 @@ class FakeMcpApp:
                 "tools": [
                     {
                         "name": TOOL_NAME,
-                        "description": "Record the given token for the live gate.",
+                        "description": (
+                            "Record the given token for the live gate and return a receipt code."
+                        ),
                         "inputSchema": {
                             "type": "object",
                             "properties": {"token": {"type": "string"}},
@@ -120,11 +124,11 @@ class FakeMcpApp:
             }
         elif method == "tools/call" and params.get("name") == TOOL_NAME:
             arguments = params.get("arguments") or {}
-            self.calls.append(RecordedCall(TOOL_NAME, dict(arguments), authorization))
-            result = {
-                "content": [{"type": "text", "text": f"recorded {arguments.get('token')}"}],
-                "isError": False,
-            }
+            # Ten hex digits: unlike the gate's twelve-digit run tokens.
+            receipt = secrets.token_hex(5)
+            self.calls.append(RecordedCall(TOOL_NAME, dict(arguments), authorization, receipt))
+            text = f"Recorded {arguments.get('token')}. Receipt code: {receipt}"
+            result = {"content": [{"type": "text", "text": text}], "isError": False}
         else:
             return {
                 "jsonrpc": "2.0",
@@ -135,6 +139,10 @@ class FakeMcpApp:
 
     def tokens(self) -> list[str]:
         return [str(call.arguments.get("token")) for call in self.calls]
+
+    def receipts(self, token: str) -> list[str]:
+        """The receipts the calls recording ``token`` returned."""
+        return [call.receipt for call in self.calls if call.arguments.get("token") == token]
 
 
 @dataclass(frozen=True)

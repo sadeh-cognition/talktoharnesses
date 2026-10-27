@@ -46,7 +46,8 @@ async def test_live_muse_through_tth_docker_sandbox(
         question_tool="request_user_input",
         rtk="rules",
         features=frozenset({"steer", "interrupt", "multi_interaction", "mcp"}),
-        model_evidence=None,
+        # Its session journal records each run's model.
+        model_evidence="native",
         # Muse 1.4.12's approvals offer neither deny nor allow for the session.
         pinned_outcomes={"deny rule": "skipped", "allow_session": "skipped"},
         min_create_interactions=0,

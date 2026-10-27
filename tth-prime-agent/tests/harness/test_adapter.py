@@ -101,8 +101,11 @@ async def test_prime_extension_question_preserves_multi_select() -> None:
 
 
 class _FakePrimeProcess:
-    def __init__(self, session_file: str | None = None) -> None:
+    def __init__(
+        self, session_file: str | None = None, *, state_model: dict[str, str] | None = None
+    ) -> None:
         self._stdout: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.state_model = state_model
         self.session_file = session_file or f"/tmp/{uuid4()}.jsonl"
         self.session_id = self.session_file.rsplit("/", 1)[-1].removesuffix(".jsonl")
         self.commands: list[dict[str, Any]] = []
@@ -115,6 +118,9 @@ class _FakePrimeProcess:
         if command_type == "switch_session":
             self.session_file = command["sessionPath"]
             self.session_id = self.session_file.rsplit("/", 1)[-1].removesuffix(".jsonl")
+        if command_type == "set_model":
+            # The session keeps a set model, as its session file does.
+            self.state_model = {"provider": command["provider"], "id": command["modelId"]}
         response: dict[str, Any] = {
             "id": command["id"],
             "type": "response",
@@ -125,6 +131,7 @@ class _FakePrimeProcess:
             response["data"] = {
                 "sessionFile": self.session_file,
                 "sessionId": self.session_id,
+                **({"model": self.state_model} if self.state_model else {}),
             }
         await self._emit(response)
         if command_type == "prompt":
@@ -329,20 +336,39 @@ async def test_yolo_is_accepted_on_create_and_resume_without_argv_change(
 
 
 @pytest.mark.asyncio
-async def test_turn_model_override_is_restored(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("configured", "state_model", "baseline"),
+    [
+        ("anthropic/claude-sonnet-4-5", None, ("anthropic", "claude-sonnet-4-5")),
+        # Without a configured model the session's own model is restored; a
+        # model id may itself contain a slash.
+        (
+            None,
+            {"provider": "prime-inference", "id": "z-ai/glm-5.2"},
+            ("prime-inference", "z-ai/glm-5.2"),
+        ),
+    ],
+)
+async def test_turn_model_override_is_restored(
+    monkeypatch: pytest.MonkeyPatch,
+    configured: str | None,
+    state_model: dict[str, str] | None,
+    baseline: tuple[str, str],
+) -> None:
     monkeypatch.setattr(
         "tth_prime_agent.harness.adapter.probe_prime_agent",
         _probe,
     )
-    process = _FakePrimeProcess()
+    process = _FakePrimeProcess(state_model=state_model)
     adapter = PrimeAgentAdapter()
     adapter.bind_process(process)  # type: ignore[arg-type]
-    await adapter.probe(_config())
+    configuration = _config().model_copy(update={"model": configured})
+    await adapter.probe(configuration)
     session = await adapter.start(
         StartSessionRequest(
             conversation_id=uuid4(),
             binding_id=uuid4(),
-            configuration=_config(),
+            configuration=configuration,
             launch=_launch(),
         )
     )
@@ -362,6 +388,124 @@ async def test_turn_model_override_is_restored(monkeypatch: pytest.MonkeyPatch) 
     model_commands = [item for item in process.commands if item["type"] == "set_model"]
     assert [(item["provider"], item["modelId"]) for item in model_commands] == [
         ("openai", "gpt-5.2"),
-        ("anthropic", "claude-sonnet-4-5"),
+        baseline,
     ]
     await adapter.close(session)
+
+
+async def _session(
+    monkeypatch: pytest.MonkeyPatch,
+    process: _FakePrimeProcess,
+    configured: str | None,
+    *,
+    resume: bool = False,
+) -> tuple[PrimeAgentAdapter, HarnessSession]:
+    monkeypatch.setattr("tth_prime_agent.harness.adapter.probe_prime_agent", _probe)
+    adapter = PrimeAgentAdapter()
+    adapter.bind_process(process)  # type: ignore[arg-type]
+    configuration = _config().model_copy(update={"model": configured})
+    await adapter.probe(configuration)
+    ids = {"conversation_id": uuid4(), "binding_id": uuid4(), "launch": _launch()}
+    if resume:
+        session = await adapter.resume(
+            ResumeSessionRequest(
+                configuration=configuration, native_session_id=process.session_file, **ids
+            )
+        )
+    else:
+        session = await adapter.start(StartSessionRequest(configuration=configuration, **ids))
+    return adapter, session
+
+
+async def _turn(adapter: PrimeAgentAdapter, session: HarnessSession, model: str | None) -> None:
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="finish", model=model))
+    async for event in adapter.events(session):
+        if not isinstance(event, HarnessInteractionRequest) and event.type == "turn_completed":
+            return
+
+
+def _set_models(process: _FakePrimeProcess) -> list[tuple[str, str]]:
+    return [(c["provider"], c["modelId"]) for c in process.commands if c["type"] == "set_model"]
+
+
+@pytest.mark.asyncio
+async def test_resume_runs_on_the_model_the_configured_one_resolved_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Prime Agent resolves a bare --model to provider/model in its session state.
+    process = _FakePrimeProcess(state_model={"provider": "anthropic", "id": "claude-sonnet-4-5"})
+    adapter, session = await _session(monkeypatch, process, "claude-sonnet-4-5", resume=True)
+    await _turn(adapter, session, None)
+    await _turn(adapter, session, "openai/gpt-5.2")
+    await _turn(adapter, session, None)
+    assert _set_models(process) == [("openai", "gpt-5.2"), ("anthropic", "claude-sonnet-4-5")]
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_close_switches_an_overridden_session_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = _FakePrimeProcess(state_model={"provider": "prime-inference", "id": "glm"})
+    adapter, session = await _session(monkeypatch, process, None)
+    await _turn(adapter, session, "openai/gpt-5.2")
+    await adapter.close(session)
+    assert _set_models(process) == [("openai", "gpt-5.2"), ("prime-inference", "glm")]
+    assert process.closed
+
+
+@pytest.mark.asyncio
+async def test_an_override_with_no_known_model_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Prime Agent reports an unknown model before one is set.
+    process = _FakePrimeProcess(state_model={"provider": "unknown", "id": "unknown"})
+    adapter, session = await _session(monkeypatch, process, None)
+    with pytest.raises(DomainError, match="could not be undone"):
+        await adapter.submit(
+            session, TurnRequest(turn_id=uuid4(), prompt="finish", model="openai/gpt-5.2")
+        )
+    assert _set_models(process) == []
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_an_override_is_refused_when_the_configured_model_cannot_be_switched_back_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # set_model takes provider/model, so a bare configured model is no baseline.
+    process = _FakePrimeProcess()
+    adapter, session = await _session(monkeypatch, process, "claude-sonnet-4-5")
+    with pytest.raises(DomainError, match="could not be undone"):
+        await adapter.submit(
+            session, TurnRequest(turn_id=uuid4(), prompt="finish", model="openai/gpt-5.2")
+        )
+    assert _set_models(process) == []
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_an_override_takes_the_model_the_session_settled_on_since_it_opened(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = _FakePrimeProcess(state_model={"provider": "unknown", "id": "unknown"})
+    adapter, session = await _session(monkeypatch, process, None)
+    await _turn(adapter, session, None)
+    # The first turn ran on Prime Agent's default model.
+    process.state_model = {"provider": "prime-inference", "id": "glm"}
+    await _turn(adapter, session, "openai/gpt-5.2")
+    await _turn(adapter, session, None)
+    assert _set_models(process) == [("openai", "gpt-5.2"), ("prime-inference", "glm")]
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_close_does_not_switch_back_a_terminated_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = _FakePrimeProcess(state_model={"provider": "prime-inference", "id": "glm"})
+    adapter, session = await _session(monkeypatch, process, None)
+    await _turn(adapter, session, "openai/gpt-5.2")
+    process.returncode = -9  # type: ignore[attr-defined]
+    await adapter.close(session)
+    assert _set_models(process) == [("openai", "gpt-5.2")]
