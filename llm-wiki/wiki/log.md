@@ -1343,3 +1343,17 @@ Against baseline `bc3e7f5` plus this working tree:
 - Updated [Reach local services from sandboxes](requirements/reach-local-services-from-sandboxes.md),
   [Project sandbox policies](requirements/project-sandbox-policies.md) and
   `deploy/README.md`.
+
+## [2026-10-27] fix | Local service relays start on Python 3.13 with long state paths
+
+- A relay bound through a directory descriptor (state paths of 100 characters
+  or more) failed to start on Python 3.13 when a file had taken that
+  descriptor's number: `asyncio.start_unix_server` stat'ed the socket's stale
+  `/proc/self/fd/<n>/` address and raised `NotADirectoryError`, so the scope
+  failed to prepare and Agentbahn's probe reported `provider_incompatible`.
+  The relay now passes `cleanup_socket=False` on 3.13 and later; its stop
+  already removes its own socket files.
+- Evidence: `src/talktoharnesses/remote/service_relay.py`,
+  `test_a_relay_serves_when_its_bind_descriptor_was_reused` in
+  `tests/unit/remote/test_service_relay.py`.
+- Updated [Reach local services from sandboxes](requirements/reach-local-services-from-sandboxes.md).

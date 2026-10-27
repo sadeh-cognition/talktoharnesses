@@ -96,6 +96,35 @@ async def test_relay_pipes_both_ways_to_the_service(tmp_path: Path, echo: int) -
     assert service_relay._relays == {}
 
 
+async def test_a_relay_serves_when_its_bind_descriptor_was_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, echo: int
+) -> None:
+    """A long path binds through a directory descriptor closed before the relay
+    serves; a file opened in between takes its number, so the socket's address
+    no longer names a directory. Before, Python 3.13 failed to start the relay."""
+    state = tmp_path / ("s" * 90)
+    state.mkdir()
+    held: list[int] = []
+    bind = service_relay.bind_unix_socket
+
+    def bind_then_reuse(path: Path) -> socket.socket:
+        sock = bind(path)
+        held.append(os.open(tmp_path / "reused", os.O_RDWR | os.O_CREAT))
+        assert sock.getsockname().startswith(f"/proc/self/fd/{held[0]}/")
+        return sock
+
+    monkeypatch.setattr(service_relay, "bind_unix_socket", bind_then_reuse)
+    revision = _revision(LocalService(name="pg", host=UPSTREAM, port=echo))
+    try:
+        await asyncio.to_thread(ensure_service_relay, state, revision)
+        assert await _exchange(state, "pg", b"SELECT 1") == b"echo:SELECT 1"
+        await asyncio.to_thread(stop_service_relay, state)
+        assert not service_socket_path(state, "pg").exists()
+    finally:
+        for descriptor in held:
+            os.close(descriptor)
+
+
 async def test_changed_services_replace_the_relay(tmp_path: Path, echo: int) -> None:
     await asyncio.to_thread(
         ensure_service_relay, tmp_path, _revision(LocalService(name="pg", host=UPSTREAM, port=echo))

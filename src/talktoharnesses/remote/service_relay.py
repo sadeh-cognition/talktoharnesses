@@ -18,7 +18,9 @@ import contextlib
 import logging
 import shutil
 import socket
+import sys
 import threading
+from collections.abc import Awaitable, Callable
 from functools import partial
 from pathlib import Path
 from uuid import UUID
@@ -131,9 +133,7 @@ class _ServiceRelay:
         servers: list[asyncio.Server] = []
         try:
             for service, sock in self._sockets:
-                servers.append(
-                    await asyncio.start_unix_server(partial(self._handle, service), sock=sock)
-                )
+                servers.append(await _serve_unix(partial(self._handle, service), sock))
         except BaseException as exc:
             self._failure = exc
             raise
@@ -187,6 +187,21 @@ class _ServiceRelay:
                 self._connections.discard(upstream[1])
         finally:
             self._connections.discard(writer)
+
+
+async def _serve_unix(
+    handler: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
+    sock: socket.socket,
+) -> asyncio.Server:
+    """Serve ``sock`` without asyncio's cleanup of its file, which stop() does.
+
+    A long path's socket is bound through a directory descriptor closed since
+    (``bind_unix_socket``), so its address names whatever now has that number;
+    from 3.13 asyncio stats it to clean up, which fails when it is no directory.
+    """
+    if sys.version_info >= (3, 13):
+        return await asyncio.start_unix_server(handler, sock=sock, cleanup_socket=False)
+    return await asyncio.start_unix_server(handler, sock=sock)
 
 
 _relays: dict[Path, _ServiceRelay] = {}

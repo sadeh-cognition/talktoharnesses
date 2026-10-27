@@ -62,7 +62,13 @@ A policy revision's services reach its sandboxes in three hops:
    connection. In the proxy's container a loopback host is sent to
    `host.docker.internal`, as the MCP relay does. A failed connect closes the
    agent's connection and logs `local_service_unavailable` with the policy,
-   service name and upstream host and port only.
+   service name and upstream host and port only. A long state path's socket
+   is bound through a directory descriptor closed before the relay serves, so
+   the relay leaves the socket files to its own stop instead of asyncio's
+   cleanup: before 2026-10-27, Python 3.13 stat'ed the stale
+   `/proc/self/fd/<n>/<name>.sock` address, and when a file had taken that
+   descriptor number the relay failed with `NotADirectoryError`, the scope's
+   preparation failed, and the probe reported `provider_incompatible`.
 
 Bytes pass both ways unchanged, with a half-close passed on, so any TCP
 protocol works. The split's `NO_PROXY`/`no_proxy` list every service name, so
@@ -135,7 +141,8 @@ this page describes the associated uncommitted worktree changes.
 and ports, and a revision without services serializing to the exact JSON
 from before the field. `tests/unit/remote/test_service_relay.py` pipes bytes
 both ways over the relay's socket to a TCP echo service (a long state path
-included), replaces the relay when the services change, closes the
+included, also with its closed bind descriptor reused by a file, which fails
+on Python 3.13 without the fix), replaces the relay when the services change, closes the
 connection and logs only the coordinates when the service is down, and sends
 a loopback host through the host alias in a container.
 `tests/unit/gateway/test_gateway_http.py` covers the listener on the scope
