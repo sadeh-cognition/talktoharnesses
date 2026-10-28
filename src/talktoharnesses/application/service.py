@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4, uuid5
 
 from pydantic import ValidationError
-from tth_types.sandbox import SandboxPolicyRevision, SaveSandboxPolicy
+from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
 from talktoharnesses.application.command_processor import CommandProcessor
 from talktoharnesses.application.conflict_retry import retry_on_conflict
@@ -109,6 +109,8 @@ logger = logging.getLogger(__name__)
 # Removes a configuration's sandbox containers, keeping its session volumes;
 # False while another runtime still uses them.
 SandboxStopper = Callable[[HarnessConfiguration], Awaitable[bool]]
+# Reads a configuration's sandbox, or begins preparing it without waiting.
+SandboxReader = Callable[[HarnessConfiguration], Awaitable[SandboxStatus]]
 
 # Keyed transcript imports derive their conversation id from owner and key.
 _IMPORT_KEY_NAMESPACE = UUID("6f0b1d3e-3c1a-5b8e-9a57-6e2f4c1d8a90")
@@ -118,6 +120,12 @@ async def _no_sandbox(configuration: HarnessConfiguration) -> bool:
     """Without a sandbox layer there is nothing to stop."""
     del configuration
     return False
+
+
+async def _unsandboxed(configuration: HarnessConfiguration) -> SandboxStatus:
+    """Without a sandbox layer a harness runs where the proxy does."""
+    del configuration
+    return SandboxStatus(state="unsandboxed")
 
 
 def _turn_projection(turn: Turn) -> TurnProjection:
@@ -163,9 +171,13 @@ class TalkToHarnessesService:
         readiness_adapter_factory: ProbeAdapterFactory | None = None,
         sandbox_policies: SandboxPolicyStore | None = None,
         stop_sandbox: SandboxStopper = _no_sandbox,
+        sandbox_status: SandboxReader = _unsandboxed,
+        prepare_sandbox: SandboxReader = _unsandboxed,
     ) -> None:
         self._sandbox_policies = sandbox_policies
         self._stop_sandbox = stop_sandbox
+        self._sandbox_status = sandbox_status
+        self._prepare_sandbox = prepare_sandbox
         self._persistence = persistence
         self._registry = registry
         self._publisher = publisher
@@ -436,6 +448,22 @@ class TalkToHarnessesService:
             self._probe_advisories[harness_id] = advisory
             projection = projection.model_copy(update={"version_advisory": advisory})
         return projection
+
+    async def get_harness_sandbox(self, owner_id: str, harness_id: UUID) -> SandboxStatus:
+        """The harness's sandbox as this process sees it (:class:`SandboxStatus`)."""
+        harness = await self._persistence.get_harness(harness_id, owner_id)
+        return await self._sandbox_status(
+            await self._sandbox_configuration(owner_id, harness.configuration)
+        )
+
+    async def prepare_harness_sandbox(self, owner_id: str, harness_id: UUID) -> SandboxStatus:
+        """Begin preparing the harness's sandbox without waiting for it, so a
+        client need not hold a request open through an image build; a probe or
+        a turn meanwhile waits for the same preparation."""
+        harness = await self._persistence.get_harness(harness_id, owner_id)
+        return await self._prepare_sandbox(
+            await self._sandbox_configuration(owner_id, harness.configuration)
+        )
 
     async def get_harness_capabilities(
         self, owner_id: str, harness_id: UUID

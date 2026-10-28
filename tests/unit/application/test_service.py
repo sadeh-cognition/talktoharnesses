@@ -11,7 +11,7 @@ from uuid import uuid4
 import pytest
 from tests.runtime.conftest import FakeAdapter
 from tests.runtime.memory_persistence import MemoryPersistence
-from tth_types.sandbox import SandboxPolicyRef
+from tth_types.sandbox import SandboxPolicyRef, SandboxStatus
 
 from talktoharnesses.application.service import TalkToHarnessesService
 from talktoharnesses.domain import (
@@ -131,6 +131,35 @@ async def test_harness_create_probe_and_owner_isolation() -> None:
     assert caps.capabilities.version == "1.0.0"
     with pytest.raises(DomainError) as exc:
         await service.get_harness("owner-b", h.id)
+    assert exc.value.code is ErrorCode.NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_harness_sandbox_reads_and_prepares_through_the_sandbox_layer() -> None:
+    service, _p, _pub = _service()
+    config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
+    h = await service.create_harness("owner-a", name="local", configuration=config)
+    # Without a sandbox layer the harness runs where the proxy does.
+    assert await service.get_harness_sandbox("owner-a", h.id) == SandboxStatus(state="unsandboxed")
+
+    seen: list[tuple[str, HarnessConfiguration]] = []
+
+    def reader(action: str, state: str) -> Any:
+        async def read(configuration: HarnessConfiguration) -> SandboxStatus:
+            seen.append((action, configuration))
+            return SandboxStatus.model_validate({"state": state})
+
+        return read
+
+    service._sandbox_status = reader("status", "ready")
+    service._prepare_sandbox = reader("prepare", "preparing")
+    assert await service.prepare_harness_sandbox("owner-a", h.id) == SandboxStatus(
+        state="preparing"
+    )
+    assert await service.get_harness_sandbox("owner-a", h.id) == SandboxStatus(state="ready")
+    assert seen == [("prepare", h.configuration), ("status", h.configuration)]
+    with pytest.raises(DomainError) as exc:
+        await service.prepare_harness_sandbox("owner-b", h.id)
     assert exc.value.code is ErrorCode.NOT_FOUND
 
 

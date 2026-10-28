@@ -121,6 +121,8 @@ def _build_components() -> _Components:
         readiness_adapter_factory=partial(running_sandbox_adapter, sandboxes),
         sandbox_policies=policies,
         stop_sandbox=sandboxes.stop,
+        sandbox_status=sandboxes.status,
+        prepare_sandbox=sandboxes.prepare,
     )
     return _Components(service, ScopeReaper(sandboxes, ScopeReaperPolicy.from_env()))
 

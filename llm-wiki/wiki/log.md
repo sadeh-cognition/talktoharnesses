@@ -1547,3 +1547,17 @@ Against baseline `bc3e7f5` plus this working tree:
   `matcher_matches`. Agentbahn gives the harness of a chat with its actions
   such a rule, so their calls never wait for an answer.
 - Updated [Apply approval rules](requirements/apply-approval-rules.md).
+
+## [2026-10-28] implement | A harness's sandbox status and preparation without waiting
+
+- `POST /harnesses/{id}/sandbox/prepare` begins preparing a harness's sandbox
+  and answers at once (202) with its `SandboxStatus`; `GET
+  /harnesses/{id}/sandbox` follows it (`unsandboxed`, `stopped`, `preparing`,
+  `ready`, or `failed` with the error). `SandboxManager.start_preparing`
+  starts the shared preparation probes and turns join, and `status` reads
+  this process's preparation, else the persisted, running sandbox. The
+  official client has `get_harness_sandbox` and `prepare_harness_sandbox`.
+- Agentbahn's chats used to probe in a background task for up to 15 minutes
+  to learn when a sandbox was ready; they now ask TalkToHarnesses.
+- Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md)
+  and the [HTTP API map](maps/http-api.md).

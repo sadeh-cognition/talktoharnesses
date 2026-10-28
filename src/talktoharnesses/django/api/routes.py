@@ -8,7 +8,7 @@ from uuid import UUID
 from django.db import connection
 from django.http import HttpRequest, StreamingHttpResponse
 from ninja import Router
-from tth_types.sandbox import SandboxPolicyRevision, SaveSandboxPolicy
+from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
 from talktoharnesses.application.observability import get_observability
 from talktoharnesses.django.api.schemas import (
@@ -180,6 +180,20 @@ async def probe_harness(request: HttpRequest, harness_id: UUID) -> HarnessProbeP
 @router.get("/harnesses/{harness_id}/capabilities", response=HarnessProbeProjection)
 async def harness_capabilities(request: HttpRequest, harness_id: UUID) -> HarnessProbeProjection:
     return await get_service().get_harness_capabilities(_owner(request), harness_id)
+
+
+@router.get("/harnesses/{harness_id}/sandbox", response=SandboxStatus)
+async def harness_sandbox(request: HttpRequest, harness_id: UUID) -> SandboxStatus:
+    return await get_service().get_harness_sandbox(_owner(request), harness_id)
+
+
+@router.post("/harnesses/{harness_id}/sandbox/prepare", response={202: SandboxStatus})
+async def prepare_harness_sandbox(
+    request: HttpRequest, harness_id: UUID
+) -> tuple[int, SandboxStatus]:
+    """Begin preparing the harness's sandbox and answer at once with its status;
+    ``GET .../sandbox`` follows the preparation."""
+    return 202, await get_service().prepare_harness_sandbox(_owner(request), harness_id)
 
 
 @router.get("/harnesses/{harness_id}/models", response=list[HarnessModelInfo])

@@ -175,6 +175,18 @@ def test_phase5_authenticated_conversation_gate(
         HTTP_AUTHORIZATION=header_b,
     )
     assert foreign_harness.status_code == 404
+    # Without a sandbox layer the harness's sandbox reads as none, also when
+    # asked to prepare it; B cannot reach it.
+    prepared = client.post(
+        f"/api/v1/harnesses/{harness_id}/sandbox/prepare", HTTP_AUTHORIZATION=header_a
+    )
+    assert (prepared.status_code, prepared.json()) == (202, {"state": "unsandboxed", "error": None})
+    sandbox = client.get(f"/api/v1/harnesses/{harness_id}/sandbox", HTTP_AUTHORIZATION=header_a)
+    assert sandbox.json() == {"state": "unsandboxed", "error": None}
+    foreign_sandbox = client.get(
+        f"/api/v1/harnesses/{harness_id}/sandbox", HTTP_AUTHORIZATION=header_b
+    )
+    assert foreign_sandbox.status_code == 404
     b_list = client.get("/api/v1/conversations", HTTP_AUTHORIZATION=header_b)
     assert b_list.status_code == 200
     assert b_list.json()["items"] == []

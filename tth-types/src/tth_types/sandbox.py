@@ -273,6 +273,25 @@ class CommandDecision(PolicyModel):
         return self
 
 
+class SandboxStatus(PolicyModel):
+    """A harness's sandbox as the proxy serving the request sees it.
+
+    ``unsandboxed`` without policy sandboxes; ``stopped`` when none runs,
+    which its next use prepares; ``preparing`` while its image is built or it
+    starts; ``ready``; ``failed`` when its latest preparation failed or it
+    cannot be prepared, with ``error`` saying why.
+    """
+
+    state: Literal["unsandboxed", "stopped", "preparing", "ready", "failed"]
+    error: str | None = None
+
+    @model_validator(mode="after")
+    def failure_has_error(self) -> Self:
+        if (self.state == "failed") != (self.error is not None):
+            raise ValueError("Only a failed sandbox has an error.")
+        return self
+
+
 CommandGuardCoverage = Literal["pre_execution", "approval_only", "unavailable"]
 
 

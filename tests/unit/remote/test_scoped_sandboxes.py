@@ -9,7 +9,7 @@ import pytest
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration
-from tth_types.sandbox import SandboxPolicy, SaveSandboxPolicy
+from tth_types.sandbox import SandboxPolicy, SandboxStatus, SaveSandboxPolicy
 
 from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.django.sandbox_store import DjangoSandboxStore
@@ -395,3 +395,50 @@ async def test_a_keyed_harness_reattaches_to_its_own_scope(
 
     assert asked == [prepared.name]
     assert prepared.name != unkeyed.name
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_status_and_prepare_go_to_the_configurations_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    policies = DjangoSandboxPolicyStore()
+    revision = await policies.save(
+        "owner",
+        uuid4(),
+        SaveSandboxPolicy(policy=SandboxPolicy(project_root=str(root)), expected_revision=0),
+    )
+    manager = ScopedSandboxManager(
+        SandboxConfig(mount_roots=(str(tmp_path),)),
+        store=DjangoSandboxStore(),
+        policies=policies,
+        state_root=tmp_path / "private",
+    )
+    configuration = HarnessConfiguration(
+        kind=HarnessKind.CODEX, working_directory=str(root), sandbox_policy=revision.ref
+    )
+    started: list[tuple[str, HarnessKind, tuple[str, ...]]] = []
+
+    async def start_preparing(
+        self: IsolatedSandbox, kind: HarnessKind, required_paths: tuple[str, ...] = ()
+    ) -> None:
+        started.append((self.name, kind, required_paths))
+
+    async def status(self: IsolatedSandbox, kind: HarnessKind) -> SandboxStatus:
+        return SandboxStatus(state="preparing" if started else "stopped")
+
+    monkeypatch.setattr(IsolatedSandbox, "start_preparing", start_preparing)
+    monkeypatch.setattr(IsolatedSandbox, "status", status)
+
+    assert await manager.status(configuration) == SandboxStatus(state="stopped")
+    assert await manager.prepare(configuration) == SandboxStatus(state="preparing")
+    scope = await manager.for_configuration(configuration)
+    assert started == [(scope.name, HarnessKind.CODEX, (str(root),))]
+
+    # A configuration that cannot have a sandbox says why instead of raising.
+    unmounted = configuration.model_copy(update={"working_directory": str(tmp_path / "gone")})
+    failed = await manager.prepare(unmounted)
+    assert failed.state == "failed"
+    assert failed.error == "A workspace path does not exist."
+    assert await manager.status(unmounted) == failed

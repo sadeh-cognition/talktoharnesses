@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, TypeAdapter
-from tth_types.sandbox import SandboxPolicyRevision, SaveSandboxPolicy
+from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
 from talktoharnesses import __version__
 from talktoharnesses._sse import SseDecoder
@@ -438,6 +438,35 @@ class AsyncTalkToHarnessesClient:
             timeout=timeout,
         )
         return self._parse_model(HarnessProbeProjection, response)
+
+    async def get_harness_sandbox(
+        self,
+        harness_id: UUID,
+        *,
+        timeout: _Timeout = _UNSET,
+    ) -> SandboxStatus:
+        response = await self._request(
+            "GET",
+            f"harnesses/{harness_id}/sandbox",
+            accepted=200,
+            timeout=timeout,
+        )
+        return self._parse_model(SandboxStatus, response)
+
+    async def prepare_harness_sandbox(
+        self,
+        harness_id: UUID,
+        *,
+        timeout: _Timeout = _UNSET,
+    ) -> SandboxStatus:
+        """Begin preparing the harness's sandbox; answers without waiting for it."""
+        response = await self._request(
+            "POST",
+            f"harnesses/{harness_id}/sandbox/prepare",
+            accepted=202,
+            timeout=timeout,
+        )
+        return self._parse_model(SandboxStatus, response)
 
     async def get_harness_capabilities(
         self,

@@ -13,6 +13,7 @@ from typing import Any
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration
+from tth_types.sandbox import SandboxStatus
 
 from talktoharnesses.remote import custom_images, docker_ops
 from talktoharnesses.remote.host_paths import UnbindablePath
@@ -259,6 +260,28 @@ class ScopedSandboxManager:
             del self._retiring[name]
             done.set_result(None)
         return True
+
+    async def status(self, configuration: HarnessConfiguration) -> SandboxStatus:
+        """The configuration's sandbox as this process sees it; ``failed`` when
+        the configuration cannot have one."""
+        try:
+            instance = await self.for_configuration(configuration)
+        except DomainError as exc:
+            return SandboxStatus(state="failed", error=exc.message)
+        return await instance.status(configuration.kind)
+
+    async def prepare(self, configuration: HarnessConfiguration) -> SandboxStatus:
+        """Begin preparing the configuration's sandbox, as its first use would,
+        without waiting for it; its status afterwards."""
+        try:
+            instance = await self.for_configuration(configuration)
+            await instance.start_preparing(
+                configuration.kind,
+                (configuration.working_directory, *configuration.workspace_roots),
+            )
+        except DomainError as exc:
+            return SandboxStatus(state="failed", error=exc.message)
+        return await instance.status(configuration.kind)
 
     async def running_endpoint(self, configuration: HarnessConfiguration) -> SplitEndpoint | None:
         # Resolve the same scope as foreground preparation, then return only

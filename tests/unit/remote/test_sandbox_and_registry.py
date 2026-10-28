@@ -16,6 +16,7 @@ import httpx
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
+from tth_types.sandbox import SandboxStatus
 
 from talktoharnesses.providers.registry import AdapterRegistry
 from talktoharnesses.remote.adapter import RemoteHarnessAdapter
@@ -242,6 +243,57 @@ async def test_slow_prepare_raises_sandbox_preparing_then_attaches(
     assert endpoint.base_url == "http://127.0.0.1:8111"
     # The retry joined the in-flight preparation instead of starting another.
     assert prepares == 1
+
+
+async def test_start_preparing_returns_at_once_and_status_follows_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = FakeStore()
+    manager, _ = _spawnable_manager(monkeypatch, store=store)
+    assert await manager.status(HarnessKind.GROK) == SandboxStatus(state="stopped")
+    release = asyncio.Event()
+    prepares = 0
+
+    async def slow_wait(kind: HarnessKind, base_url: str) -> None:
+        nonlocal prepares
+        prepares += 1
+        await release.wait()
+
+    monkeypatch.setattr(manager, "_wait_healthy", slow_wait)
+
+    await manager.start_preparing(HarnessKind.GROK)
+    await manager.start_preparing(HarnessKind.GROK)
+    assert await manager.status(HarnessKind.GROK) == SandboxStatus(state="preparing")
+
+    release.set()
+    endpoint = await manager.endpoint(HarnessKind.GROK)
+    assert endpoint.base_url == "http://127.0.0.1:8111"
+    # Both starts and the endpoint shared one preparation.
+    assert prepares == 1
+    assert await manager.status(HarnessKind.GROK) == SandboxStatus(state="ready")
+
+
+async def test_status_reports_the_latest_preparations_failure_until_one_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = FakeStore()
+    manager, _ = _spawnable_manager(monkeypatch, store=store)
+
+    def boom(kind: HarnessKind) -> None:
+        raise DomainError(ErrorCode.SANDBOX_UNAVAILABLE, "build failed")
+
+    monkeypatch.setattr(manager, "_ensure_image", boom)
+    await manager.start_preparing(HarnessKind.GROK)
+    await asyncio.wait([manager._prepare_tasks[HarnessKind.GROK]])
+    assert await manager.status(HarnessKind.GROK) == SandboxStatus(
+        state="failed", error="build failed"
+    )
+
+    built: list[HarnessKind] = []
+    monkeypatch.setattr(manager, "_ensure_image", built.append)
+    await manager.endpoint(HarnessKind.GROK)
+    assert built == [HarnessKind.GROK]
+    assert await manager.status(HarnessKind.GROK) == SandboxStatus(state="ready")
 
 
 async def test_endpoint_rejects_paths_outside_mount_roots(

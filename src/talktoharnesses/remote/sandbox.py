@@ -25,6 +25,7 @@ from pydantic import BaseModel
 from tth_types.base import FROZEN
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
+from tth_types.sandbox import SandboxStatus
 
 from talktoharnesses.remote import docker_ops, sandbox_auth, sandbox_rtk, sandbox_workspace
 from talktoharnesses.remote.docker_ops import container_otlp_endpoint as _container_otlp_endpoint
@@ -299,6 +300,11 @@ def credentialed_kinds(environ: Mapping[str, str]) -> list[HarnessKind]:
     ]
 
 
+def _retrieve_outcome(task: asyncio.Task[SplitEndpoint]) -> None:
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.info("sandbox preparation failed: %r", error)
+
+
 @dataclass(frozen=True)
 class SplitEndpoint:
     base_url: str
@@ -441,6 +447,30 @@ class SandboxManager:
         kind: HarnessKind,
         required_paths: tuple[str, ...] = (),
     ) -> SplitEndpoint:
+        preparation = await self._preparation(kind, required_paths)
+        if isinstance(preparation, SplitEndpoint):
+            return preparation
+        # Shield the shared prepare task: a caller timing out (or being
+        # cancelled) must not abort an image build other callers will join.
+        try:
+            return await asyncio.wait_for(asyncio.shield(preparation), self.config.prepare_grace)
+        except TimeoutError:
+            raise DomainError(
+                ErrorCode.SANDBOX_PREPARING,
+                f"sandbox for {kind.value} is being prepared",
+                details={"kind": kind.value},
+            ) from None
+
+    async def start_preparing(
+        self, kind: HarnessKind, required_paths: tuple[str, ...] = ()
+    ) -> None:
+        """Begin preparing the kind's sandbox unless it is ready or underway; no waiting."""
+        await self._preparation(kind, required_paths)
+
+    async def _preparation(
+        self, kind: HarnessKind, required_paths: tuple[str, ...]
+    ) -> SplitEndpoint | asyncio.Task[SplitEndpoint]:
+        """The kind's healthy endpoint, else the task preparing it, started if none runs."""
         self._require_mounted(kind, required_paths)
         async with self._lock_for(kind):
             cached = self._endpoints.get(kind)
@@ -451,17 +481,31 @@ class SandboxManager:
             task = self._prepare_tasks.get(kind)
             if task is None or task.done():
                 task = asyncio.create_task(self._prepare(kind))
+                # Nobody may await it (a caller that started it and left):
+                # retrieving the outcome keeps a failure from being reported
+                # as never retrieved; status() reads it from the task.
+                task.add_done_callback(_retrieve_outcome)
                 self._prepare_tasks[kind] = task
-        # Shield the shared prepare task: a caller timing out (or being
-        # cancelled) must not abort an image build other callers will join.
-        try:
-            return await asyncio.wait_for(asyncio.shield(task), self.config.prepare_grace)
-        except TimeoutError:
-            raise DomainError(
-                ErrorCode.SANDBOX_PREPARING,
-                f"sandbox for {kind.value} is being prepared",
-                details={"kind": kind.value},
-            ) from None
+            return task
+
+    async def status(self, kind: HarnessKind) -> SandboxStatus:
+        """The kind's sandbox as this process sees it.
+
+        Its preparation in this process decides while it runs or after it
+        failed; otherwise a ready, running sandbox is ``ready`` and anything
+        else ``stopped``. A preparation in another process reads as stopped
+        until it is ready.
+        """
+        task = self._prepare_tasks.get(kind)
+        if task is not None:
+            if not task.done():
+                return SandboxStatus(state="preparing")
+            if not task.cancelled() and (error := task.exception()) is not None:
+                message = error.message if isinstance(error, DomainError) else str(error)
+                return SandboxStatus(state="failed", error=message or type(error).__name__)
+        if await self.running_endpoint(kind) is not None:
+            return SandboxStatus(state="ready")
+        return SandboxStatus(state="stopped")
 
     async def prepare_workspace(
         self,

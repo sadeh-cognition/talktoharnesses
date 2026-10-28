@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from pydantic import BaseModel, ValidationError
+from tth_types.sandbox import SandboxStatus
 
 from talktoharnesses.client import APIError, AsyncTalkToHarnessesClient
 from talktoharnesses.domain import (
@@ -722,6 +723,20 @@ async def test_harness_methods(handler: RecordingHandler) -> None:
             handler.respond(200, _probe())
             assert (await client.get_harness_capabilities(_HARNESS_ID)).harness_id == _HARNESS_ID
             assert handler.requests[-1].method == "GET"
+
+            handler.respond(202, {"state": "preparing"})
+            assert await client.prepare_harness_sandbox(_HARNESS_ID) == SandboxStatus(
+                state="preparing"
+            )
+            assert handler.requests[-1].method == "POST"
+            _assert_url(handler.requests[-1], f"harnesses/{_HARNESS_ID}/sandbox/prepare")
+
+            handler.respond(200, {"state": "failed", "error": "image build failed"})
+            assert await client.get_harness_sandbox(_HARNESS_ID) == SandboxStatus(
+                state="failed", error="image build failed"
+            )
+            assert handler.requests[-1].method == "GET"
+            _assert_url(handler.requests[-1], f"harnesses/{_HARNESS_ID}/sandbox")
 
             models = (HarnessModelInfo(id="m1", label="M1"),)
             handler.respond(200, [m.model_dump(mode="json") for m in models])
