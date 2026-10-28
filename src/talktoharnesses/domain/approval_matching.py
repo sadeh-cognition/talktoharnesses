@@ -7,17 +7,20 @@ Rule evaluation never mutates a rule.
 from __future__ import annotations
 
 import os
+import shlex
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from uuid import UUID
 
 from talktoharnesses.domain.enums import ApprovalRuleDecision, ApprovalRuleScopeKind, FileOperation
 from talktoharnesses.domain.models import (
+    AnyActionMatcher,
     ApprovalAction,
     ApprovalMatcher,
     ApprovalRule,
     ApprovalRuleScope,
     CommandApprovalAction,
+    CommandPrefixMatcher,
     ConversationHarnessBinding,
     ConversationRuleScope,
     ExactArgvMatcher,
@@ -28,6 +31,7 @@ from talktoharnesses.domain.models import (
     McpServerMatcher,
     NetworkApprovalAction,
     RecursiveDirectoryMatcher,
+    SubjectRuleScope,
     UserRuleScope,
 )
 
@@ -35,17 +39,26 @@ _SCOPE_RANK: dict[str, int] = {
     ApprovalRuleScopeKind.CONVERSATION.value: 0,
     ApprovalRuleScopeKind.HARNESS_INSTANCE.value: 1,
     ApprovalRuleScopeKind.EXECUTABLE.value: 2,
-    ApprovalRuleScopeKind.USER.value: 3,
-    ApprovalRuleScopeKind.PRINCIPAL_GLOBAL.value: 4,
+    ApprovalRuleScopeKind.SUBJECT.value: 3,
+    ApprovalRuleScopeKind.USER.value: 4,
+    ApprovalRuleScopeKind.PRINCIPAL_GLOBAL.value: 5,
 }
 
 _MATCHER_RANK: dict[str, int] = {
     "exact_argv": 0,
     "exact_path": 0,
     "recursive_directory": 1,
+    "command_prefix": 1,
+    "any": 2,
     "blanket_network": 0,
     "mcp_server": 1,
 }
+
+# Shells whose ``-c`` script is the command a harness really runs.
+_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+# Shell control syntax: anything after it is not the command the prefix names.
+_CONTROL_CHARS = frozenset(";&|<>")
+_CONTROL_CHARACTERS = ("\n", "`", "$(", "<(", ">(")
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +70,7 @@ class InteractionMatchContext:
     owner_id: str
     binding: ConversationHarnessBinding | None
     working_directory: str | None = None
+    approval_subject: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,9 +222,39 @@ def scope_applies(scope: ApprovalRuleScope, ctx: InteractionMatchContext) -> boo
         if ctx.binding is None or ctx.binding.launch_snapshot is None:
             return False
         return scope.resolved_executable == ctx.binding.launch_snapshot.resolved_executable
+    if isinstance(scope, SubjectRuleScope):
+        return ctx.approval_subject is not None and scope.subject == ctx.approval_subject
     if isinstance(scope, UserRuleScope):
         return scope.user_id == ctx.owner_id
     return True
+
+
+def command_words(argv: tuple[str, ...]) -> tuple[str, ...] | None:
+    """The words of the one command ``argv`` runs, or ``None`` when it runs
+    more than one or cannot be split.
+
+    Harnesses send a shell command line either as one string or as argv; a
+    ``sh -c`` wrapper is read as the script it runs. Any shell control syntax
+    (lists, pipes, redirection, substitution) makes it ``None``.
+    """
+    if len(argv) == 3 and os.path.basename(argv[0]) in _SHELLS and argv[1] in {"-c", "-lc", "-cl"}:
+        argv = (argv[2],)
+    if len(argv) == 1:
+        line = argv[0]
+        if any(marker in line for marker in _CONTROL_CHARACTERS):
+            return None
+        try:
+            lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+            lexer.whitespace_split = True
+            words = tuple(lexer)
+        except ValueError:
+            return None
+        if any(word and set(word) <= _CONTROL_CHARS for word in words):
+            return None
+        return words or None
+    if any(any(marker in word for marker in _CONTROL_CHARACTERS) for word in argv):
+        return None
+    return argv
 
 
 def matcher_matches(
@@ -223,8 +267,15 @@ def matcher_matches(
     server's matcher by the tool name harnesses give its tools."""
     if isinstance(matcher, McpServerMatcher):
         return tool_name is not None and tool_name.startswith(f"mcp__{matcher.server}__")
+    if isinstance(matcher, AnyActionMatcher):
+        return True
     if action is None:
         return False
+    if isinstance(matcher, CommandPrefixMatcher):
+        if not isinstance(action, CommandApprovalAction):
+            return False
+        words = command_words(action.argv)
+        return words is not None and words[: len(matcher.prefix)] == matcher.prefix
     if isinstance(matcher, ExactArgvMatcher):
         return isinstance(action, CommandApprovalAction) and matcher.argv == action.argv
     if isinstance(matcher, ExactPathMatcher):

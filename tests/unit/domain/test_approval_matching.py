@@ -9,12 +9,14 @@ from uuid import UUID, uuid4
 import pytest
 
 from talktoharnesses.domain import (
+    AnyActionMatcher,
     ApprovalMatcher,
     ApprovalRule,
     ApprovalRuleDecision,
     ApprovalRuleScope,
     BlanketNetworkMatcher,
     CommandApprovalAction,
+    CommandPrefixMatcher,
     ConversationHarnessBinding,
     ConversationRuleScope,
     ExactArgvMatcher,
@@ -31,6 +33,7 @@ from talktoharnesses.domain import (
     NetworkApprovalAction,
     PrincipalGlobalRuleScope,
     RecursiveDirectoryMatcher,
+    SubjectRuleScope,
     UserRuleScope,
     normalize_approval_action,
     normalize_approval_rule,
@@ -94,6 +97,7 @@ def _ctx(
     conversation_id: UUID | None = None,
     harness_instance_id: UUID | None = None,
     resolved_executable: str | None = "/usr/bin/grok",
+    approval_subject: str | None = None,
 ) -> InteractionMatchContext:
     cid = conversation_id or uuid4()
     hid = harness_instance_id or uuid4()
@@ -118,6 +122,7 @@ def _ctx(
         owner_id=owner_id,
         binding=binding,
         working_directory="/tmp/ws",
+        approval_subject=approval_subject,
     )
 
 
@@ -522,3 +527,127 @@ def test_exact_path_more_specific_than_recursive(tmp_path: Path) -> None:
     # Deny still wins even if less specific matcher.
     result = select_matching_rule([exact_allow, recursive_deny], action=action, ctx=ctx)
     assert result.decision is ApprovalRuleDecision.DENY
+
+
+@pytest.mark.parametrize(
+    ("argv", "matches"),
+    [
+        (("git diff",), True),
+        (("git diff --stat HEAD~1",), True),
+        (("git", "diff", "--stat"), True),
+        (("bash", "-lc", "git diff --stat"), True),
+        (("/bin/sh", "-c", "git diff"), True),
+        (("git",), False),
+        (("git status",), False),
+        (("git difftool",), False),
+        (("git diff && rm -rf /",), False),
+        (("git diff; rm -rf /",), False),
+        (("git diff | sh",), False),
+        (("git diff > /etc/passwd",), False),
+        (("git diff $(rm -rf /)",), False),
+        (("git diff `rm -rf /`",), False),
+        (("git diff\nrm -rf /",), False),
+        (("bash", "-lc", "git diff && rm -rf /"), False),
+        (("git diff 'unterminated",), False),
+        (("git", "diff", "$(rm -rf /)"), False),
+    ],
+)
+def test_command_prefix_matches_one_command_by_its_leading_words(
+    argv: tuple[str, ...], matches: bool
+) -> None:
+    allow = _rule(
+        decision=ApprovalRuleDecision.ALLOW,
+        scope=PrincipalGlobalRuleScope(),
+        matcher=CommandPrefixMatcher(prefix=("git", "diff")),
+    )
+    decision = select_matching_rule(
+        [allow], action=CommandApprovalAction(argv=argv), ctx=_ctx()
+    ).decision
+    assert (decision is ApprovalRuleDecision.ALLOW) is matches
+
+
+def test_command_prefix_ignores_other_actions() -> None:
+    allow = _rule(
+        decision=ApprovalRuleDecision.ALLOW,
+        scope=PrincipalGlobalRuleScope(),
+        matcher=CommandPrefixMatcher(prefix=("git",)),
+    )
+    for action in (
+        NetworkApprovalAction(),
+        FileApprovalAction(path="/tmp/ws/git", operation=FileOperation.MODIFY),
+        None,
+    ):
+        assert select_matching_rule([allow], action=action, ctx=_ctx()).decision is None
+
+
+def test_any_matcher_matches_every_request_and_deny_still_wins() -> None:
+    allow_any = _rule(
+        decision=ApprovalRuleDecision.ALLOW,
+        scope=PrincipalGlobalRuleScope(),
+        matcher=AnyActionMatcher(),
+    )
+    ctx = _ctx()
+    for action in (
+        CommandApprovalAction(argv=("rm -rf / && echo",)),
+        FileApprovalAction(path="/tmp/ws/a", operation=FileOperation.DELETE),
+        NetworkApprovalAction(),
+        None,
+    ):
+        assert (
+            select_matching_rule([allow_any], action=action, ctx=ctx).decision
+            is ApprovalRuleDecision.ALLOW
+        )
+    assert (
+        select_matching_rule([allow_any], action=None, ctx=ctx, tool_name="mcp__x__y").decision
+        is ApprovalRuleDecision.ALLOW
+    )
+    deny = _rule(
+        decision=ApprovalRuleDecision.DENY,
+        scope=PrincipalGlobalRuleScope(),
+        matcher=ExactArgvMatcher(argv=("rm",)),
+    )
+    match = select_matching_rule(
+        [allow_any, deny], action=CommandApprovalAction(argv=("rm",)), ctx=ctx
+    )
+    assert match.decision is ApprovalRuleDecision.DENY
+
+
+def test_subject_scope_applies_only_to_conversations_with_that_subject() -> None:
+    allow = _rule(
+        decision=ApprovalRuleDecision.ALLOW,
+        scope=SubjectRuleScope(subject="app:user:1"),
+        matcher=CommandPrefixMatcher(prefix=("pytest",)),
+    )
+    action = CommandApprovalAction(argv=("pytest tests/unit",))
+    assert (
+        select_matching_rule(
+            [allow], action=action, ctx=_ctx(approval_subject="app:user:1")
+        ).decision
+        is ApprovalRuleDecision.ALLOW
+    )
+    for subject in ("app:user:2", None):
+        assert (
+            select_matching_rule(
+                [allow], action=action, ctx=_ctx(approval_subject=subject)
+            ).decision
+            is None
+        )
+
+
+def test_conversation_rule_is_more_specific_than_subject_rule() -> None:
+    cid = uuid4()
+    ctx = _ctx(conversation_id=cid, approval_subject="s")
+    subject_rule = _rule(
+        decision=ApprovalRuleDecision.ALLOW,
+        scope=SubjectRuleScope(subject="s"),
+        matcher=CommandPrefixMatcher(prefix=("ls",)),
+    )
+    conversation_rule = _rule(
+        decision=ApprovalRuleDecision.ALLOW,
+        scope=ConversationRuleScope(conversation_id=cid),
+        matcher=AnyActionMatcher(),
+    )
+    match = select_matching_rule(
+        [subject_rule, conversation_rule], action=CommandApprovalAction(argv=("ls",)), ctx=ctx
+    )
+    assert match.rule == conversation_rule

@@ -134,6 +134,8 @@ class CreateConversationBody(BaseModel):
 
     harness_id: UUID
     title: str | None = None
+    # Whose standing approval rules apply here (``SubjectRuleScope``).
+    approval_subject: str | None = Field(default=None, min_length=1, max_length=255)
 
 
 class ImportTranscriptBody(BaseModel):

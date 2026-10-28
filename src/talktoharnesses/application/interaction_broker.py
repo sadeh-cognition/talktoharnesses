@@ -477,6 +477,7 @@ class InteractionBroker:
             owner_id=state.conversation.owner_id,
             binding=state.binding,
             working_directory=InteractionBroker._working_directory(state),
+            approval_subject=state.conversation.approval_subject,
         )
         if not rule_matches_request(rule, action=action, tool_name=tool_name, ctx=ctx):
             raise DomainError(

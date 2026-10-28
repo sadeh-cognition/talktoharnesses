@@ -15,6 +15,7 @@ from talktoharnesses.domain import (
     ApprovalRuleDecision,
     CommandApprovalAction,
     CommandKind,
+    CommandPrefixMatcher,
     CommandStatus,
     DomainError,
     ErrorCode,
@@ -27,6 +28,7 @@ from talktoharnesses.domain import (
     PrincipalGlobalRuleScope,
     ProcessRecord,
     ProcessStatus,
+    SubjectRuleScope,
     append_events,
     new_conversation_state,
     pin_conversation,
@@ -455,6 +457,70 @@ async def test_automatic_resolution_allows_an_mcp_servers_tools() -> None:
         # MCP tool calls carry no normalized action.
         request=ApprovalRequestPayload(
             tool_name="mcp__agentbahn__create_task",
+            available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY),
+        ),
+        created_at=now,
+    )
+    requested = request_interaction(running.state, interaction, now=now)
+    await persistence.commit_interaction_request(
+        state.conversation.id,
+        state.conversation.version,
+        requested.state,
+        (*queued.events, *running.events, *requested.events),
+        interaction_id=interaction.id,
+        request_event_sequence=requested.events[-1].sequence,
+    )
+
+    result = await persistence.commit_interaction_resolution(
+        state.conversation.id,
+        "owner",
+        requested.state.conversation.version,
+        requested.state,
+        (),
+        InteractionAnswer(interaction_id=interaction.id, submitted_at=now),
+        automatic=True,
+        resolution_event_sequence=0,
+        mark_policy_evaluated=True,
+    )
+
+    assert result.answer.decision is ApprovalDecision.ALLOW_ONCE
+    assert result.audit is not None
+    assert result.audit.deciding_rule_id == rule.id
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.asyncio
+async def test_automatic_resolution_applies_a_subjects_rules() -> None:
+    now = datetime(2026, 8, 8, tzinfo=UTC)
+    created = new_conversation_state(owner_id="owner", now=now)
+    state = created.model_copy(
+        update={
+            "conversation": created.conversation.model_copy(
+                update={"approval_subject": "app:user:1"}
+            )
+        }
+    )
+    persistence = DjangoPersistence()
+    await persistence.save_snapshot(state)
+    loaded = await persistence.get_snapshot(state.conversation.id, "owner")
+    assert loaded.conversation.approval_subject == "app:user:1"
+    rule = ApprovalRule(
+        principal_id="owner",
+        decision=ApprovalRuleDecision.ALLOW,
+        scope=SubjectRuleScope(subject="app:user:1"),
+        matcher=CommandPrefixMatcher(prefix=("git", "diff")),
+        created_at=now,
+        updated_at=now,
+    )
+    await persistence.create_approval_rule(rule)
+    queued = submit_turn(state, prompt="x", idempotency_key="turn", now=now)
+    running = start_turn(queued.state, now=now)
+    interaction = PendingInteraction(
+        conversation_id=state.conversation.id,
+        turn_id=running.state.active_turn.id,  # type: ignore[union-attr]
+        kind=InteractionKind.APPROVAL,
+        request=ApprovalRequestPayload(
+            action=CommandApprovalAction(argv=("git diff --stat",)),
             available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY),
         ),
         created_at=now,

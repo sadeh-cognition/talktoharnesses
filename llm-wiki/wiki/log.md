@@ -1561,3 +1561,14 @@ Against baseline `bc3e7f5` plus this working tree:
   to learn when a sandbox was ready; they now ask TalkToHarnesses.
 - Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md)
   and the [HTTP API map](maps/http-api.md).
+
+## [2026-10-28] implement | Command-prefix and any matchers, subject scope
+
+- A `command_prefix` matcher (`CommandPrefixMatcher`) matches a command by
+  its leading words and never matches a command line with shell control
+  syntax; an `any` matcher (`AnyActionMatcher`) matches every approval.
+- A `subject` scope (`SubjectRuleScope`) applies to the conversations created
+  with that `approval_subject`, so a client keeps rules per user of its own.
+  Agentbahn uses them for "Always allow" (per person and Project) and "Auto"
+  (everything in one chat).
+- Updated [Apply approval rules](requirements/apply-approval-rules.md).

@@ -55,6 +55,7 @@ APPROVED: dict[str, frozenset[str]] = {
         {
             "ActivityProjection",
             "ActivityStatus",
+            "AnyActionMatcher",
             "ApprovalAction",
             "ApprovalDecision",
             "ApprovalMatcher",
@@ -71,6 +72,7 @@ APPROVED: dict[str, frozenset[str]] = {
             "Command",
             "CommandApprovalAction",
             "CommandKind",
+            "CommandPrefixMatcher",
             "CommandProjection",
             "CommandStatus",
             "Conversation",
@@ -138,6 +140,7 @@ APPROVED: dict[str, frozenset[str]] = {
             "RetentionPolicyProjection",
             "RetentionPreviewProjection",
             "SearchSnippet",
+            "SubjectRuleScope",
             "SubmitTurnResult",
             "SyncProjection",
             "TokenProjection",

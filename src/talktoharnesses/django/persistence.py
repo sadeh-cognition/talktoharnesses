@@ -1004,6 +1004,7 @@ class DjangoPersistence:
                     owner_id=owner_id,
                     binding=current_state.binding,
                     working_directory=working_directory,
+                    approval_subject=current_state.conversation.approval_subject,
                 ),
             )
             immediate = None
@@ -1084,6 +1085,7 @@ class DjangoPersistence:
                     if state.binding and state.binding.launch_snapshot
                     else None
                 ),
+                approval_subject=state.conversation.approval_subject,
             )
             if (
                 create_rule.decision is not ApprovalRuleDecision.ALLOW

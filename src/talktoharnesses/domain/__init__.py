@@ -52,6 +52,7 @@ from talktoharnesses.domain.fixtures import (
 )
 from talktoharnesses.domain.models import (
     ActivityProjection,
+    AnyActionMatcher,
     ApprovalAction,
     ApprovalMatcher,
     ApprovalRequestPayload,
@@ -64,6 +65,7 @@ from talktoharnesses.domain.models import (
     CanonicalToolResult,
     Command,
     CommandApprovalAction,
+    CommandPrefixMatcher,
     CommandProjection,
     Conversation,
     ConversationDetail,
@@ -113,6 +115,7 @@ from talktoharnesses.domain.models import (
     RetentionPolicyProjection,
     RetentionPreviewProjection,
     SearchSnippet,
+    SubjectRuleScope,
     SubmitTurnResult,
     SyncProjection,
     TokenProjection,
@@ -179,6 +182,7 @@ from talktoharnesses.domain.transitions import (
 __all__ = [
     "ActivityProjection",
     "ActivityStatus",
+    "AnyActionMatcher",
     "ApprovalAction",
     "ApprovalDecision",
     "ApprovalMatcher",
@@ -194,6 +198,7 @@ __all__ = [
     "CanonicalToolResult",
     "Command",
     "CommandApprovalAction",
+    "CommandPrefixMatcher",
     "CommandKind",
     "CommandProjection",
     "CommandStatus",
@@ -262,6 +267,7 @@ __all__ = [
     "RetentionPolicyProjection",
     "RetentionPreviewProjection",
     "SearchSnippet",
+    "SubjectRuleScope",
     "SubmitTurnResult",
     "SyncProjection",
     "TokenProjection",

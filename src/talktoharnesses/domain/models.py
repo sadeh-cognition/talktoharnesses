@@ -89,6 +89,9 @@ class Conversation(BaseModel):
     snoozed_until: UtcDateTime | None = None
     deleted_at: UtcDateTime | None = None
     retention_exempt: bool = False
+    # Whose standing approval rules apply here (``SubjectRuleScope``), as the
+    # client names them; set once, when the conversation is created.
+    approval_subject: str | None = None
     version: int = 0
     next_event_sequence: int = 1
     active_turn_id: UUID | None = None
@@ -348,6 +351,16 @@ class ExecutableRuleScope(BaseModel):
     resolved_executable: str = Field(min_length=1)
 
 
+class SubjectRuleScope(BaseModel):
+    """Every conversation created with this ``approval_subject``: a client's
+    own name for whom the rule speaks, such as one of its users."""
+
+    model_config = FROZEN
+
+    kind: Literal["subject"] = "subject"
+    subject: str = Field(min_length=1)
+
+
 class UserRuleScope(BaseModel):
     model_config = FROZEN
 
@@ -365,6 +378,7 @@ ApprovalRuleScope = Annotated[
     ConversationRuleScope
     | HarnessInstanceRuleScope
     | ExecutableRuleScope
+    | SubjectRuleScope
     | UserRuleScope
     | PrincipalGlobalRuleScope,
     Field(discriminator="kind"),
@@ -394,6 +408,25 @@ class RecursiveDirectoryMatcher(BaseModel):
     operation: FileOperation
 
 
+class CommandPrefixMatcher(BaseModel):
+    """Every command whose words start with ``prefix``. A command using shell
+    control syntax (a pipe, list, substitution or redirection) never
+    matches: its later commands are not the prefix's."""
+
+    model_config = FROZEN
+
+    kind: Literal["command_prefix"] = "command_prefix"
+    prefix: tuple[str, ...] = Field(min_length=1)
+
+
+class AnyActionMatcher(BaseModel):
+    """Every approval request, whatever it asks for."""
+
+    model_config = FROZEN
+
+    kind: Literal["any"] = "any"
+
+
 class BlanketNetworkMatcher(BaseModel):
     model_config = FROZEN
 
@@ -414,6 +447,8 @@ ApprovalMatcher = Annotated[
     ExactArgvMatcher
     | ExactPathMatcher
     | RecursiveDirectoryMatcher
+    | CommandPrefixMatcher
+    | AnyActionMatcher
     | BlanketNetworkMatcher
     | McpServerMatcher,
     Field(discriminator="kind"),

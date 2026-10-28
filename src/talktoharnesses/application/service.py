@@ -500,6 +500,7 @@ class TalkToHarnessesService:
         *,
         conversation_id: UUID | None = None,
         title: str | None = None,
+        approval_subject: str | None = None,
     ) -> ConversationSnapshot:
         harness = await self._persistence.get_harness(harness_id, owner_id)
         configuration = await self._sandbox_configuration(
@@ -527,6 +528,14 @@ class TalkToHarnessesService:
             conversation_id=cid,
             capabilities=capabilities,
         )
+        if approval_subject:
+            state = state.model_copy(
+                update={
+                    "conversation": state.conversation.model_copy(
+                        update={"approval_subject": approval_subject}
+                    )
+                }
+            )
         if title:
             state = state.model_copy(
                 update={

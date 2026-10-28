@@ -582,6 +582,7 @@ class MemoryPersistence:
                         if current.binding and current.binding.launch_snapshot
                         else None
                     ),
+                    approval_subject=current.conversation.approval_subject,
                 ),
             )
             immediate = None

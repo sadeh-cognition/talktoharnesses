@@ -236,6 +236,7 @@ async def create_conversation(
         _owner(request),
         body.harness_id,
         title=body.title,
+        approval_subject=body.approval_subject,
     )
     return 201, snap
 

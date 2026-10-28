@@ -86,6 +86,7 @@ class ApprovalRuleScopeKind(StrEnum):
     CONVERSATION = "conversation"
     HARNESS_INSTANCE = "harness_instance"
     EXECUTABLE = "executable"
+    SUBJECT = "subject"
     USER = "user"
     PRINCIPAL_GLOBAL = "principal_global"
 

@@ -540,11 +540,14 @@ class AsyncTalkToHarnessesClient:
         harness_id: UUID,
         *,
         title: str | None = None,
+        approval_subject: str | None = None,
         timeout: _Timeout = _UNSET,
     ) -> ConversationSnapshot:
         body: dict[str, Any] = {"harness_id": str(harness_id)}
         if title is not None:
             body["title"] = title
+        if approval_subject is not None:
+            body["approval_subject"] = approval_subject
         response = await self._request(
             "POST",
             "conversations",
