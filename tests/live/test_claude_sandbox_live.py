@@ -37,7 +37,7 @@ def proxy_environment() -> ProxyEnvironment:
 
 
 # What Claude Code CLI 2.1.88 and 2.1.316 call besides inference; the gate
-# passes with each denied (2026-10-26, 2026-10-31).
+# passes with each denied (2026-10-26, 2026-10-31, 2026-11-01).
 _EXPECTED_DENIALS = tuple(
     ExpectedDenial("api.anthropic.com", path, why)
     for path, why in (
@@ -49,6 +49,7 @@ _EXPECTED_DENIALS = tuple(
         ("/api/claude_code_penguin_mode", "fast mode eligibility"),
         ("/api/oauth/organizations/*/referral/eligibility", "referral offers"),
         ("/mcp-registry/v0/servers", "the MCP registry; the gate configures its servers"),
+        ("/api/directory/plugins", "the plugin directory (seen 2026-11-01); sandboxes load none"),
         ("/v1/mcp_servers", "claude.ai connectors; sandboxes get only configured servers"),
     )
 )

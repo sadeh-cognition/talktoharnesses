@@ -1635,3 +1635,10 @@ Against baseline `bc3e7f5` plus this working tree:
   [Project sandbox policies](requirements/project-sandbox-policies.md),
   [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md)
   and the [testing guidelines](operations/testing-guidelines.md).
+
+## [2026-11-01] update | Claude Code and Prime Agent gates after the steer rewrite
+
+- Reran both gates on images rebuilt from `d42dac6`; both pass end to end.
+  Claude Code CLI 2.1.316 newly calls `api.anthropic.com/api/directory/plugins`;
+  it stays denied and is listed in the gate's expected denials.
+- Updated [Testing guidelines](operations/testing-guidelines.md).
