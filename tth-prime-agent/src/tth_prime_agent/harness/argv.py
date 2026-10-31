@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 
@@ -11,8 +9,7 @@ THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def build_prime_agent_argv(*, model: str | None, effort: str | None) -> tuple[str, ...]:
-    question_extension = Path(__file__).with_name("request_user_input.ts")
-    argv = ["--mode", "rpc", "--extension", str(question_extension)]
+    argv = ["--mode", "rpc"]
     if model:
         argv.extend(("--model", model))
     if effort:

@@ -81,6 +81,7 @@ def build_pre_tool_use_hook(
     cwd: str = "/",
     accept_edits: bool = False,
     plan: bool = False,
+    turn_active: Callable[[], bool] | None = None,
 ) -> Callable[..., Awaitable[dict[str, Any]]]:
     """SDK ``PreToolUse`` hook: RTK-rewrite Bash and, unless yolo, force the broker ask.
 
@@ -89,6 +90,11 @@ def build_pre_tool_use_hook(
     the working directories and still asks, through ``can_use_tool``, elsewhere.
     Under ``plan`` the hook enforces the mode itself: every tool outside
     ``PLAN_MODE_TOOLS`` is denied without asking, MCP tools included.
+
+    While ``turn_active`` reports no turn, every tool is denied, in every
+    mode: the CLI calls ``can_use_tool`` for neither yolo's tools nor
+    ``acceptEdits``' file edits, so only the hook sees a tool of a native turn
+    the CLI runs for a leftover steer.
     """
 
     async def _pre_tool_use(
@@ -98,6 +104,10 @@ def build_pre_tool_use_hook(
     ) -> dict[str, Any]:
         del tool_use_id, context
         output: dict[str, Any] = {"hookEventName": "PreToolUse"}
+        if turn_active is not None and not turn_active():
+            output["permissionDecision"] = "deny"
+            output["permissionDecisionReason"] = "No turn is running; this tool call is not run."
+            return {"hookSpecificOutput": output}
         if plan and input_data.get("tool_name") not in PLAN_MODE_TOOLS:
             output["permissionDecision"] = "deny"
             output["permissionDecisionReason"] = (

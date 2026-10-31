@@ -1,8 +1,8 @@
 {
   "adapter_version": "2026.8.5",
   "floor": {
-    "version": "2.1.88",
-    "sdk_version": "0.1.53",
+    "version": "2.1.316",
+    "sdk_version": "0.2.176",
     "platforms": ["linux"],
     "capabilities": {
       "supports_resume": true,
@@ -12,11 +12,11 @@
       "supports_nested_activity": false,
       "supports_mcp_servers": true
     },
-    "notes": "Live create/resume/interaction proven on linux with SDK-bundled Claude Code CLI. Interrupt, multi-interaction and steer are published for the same linux gate. A steer reaches the model through the PostToolUse hook after the next tool result, or as the turn's next query when the turn ends first. Nested activity is not published: adapters do not emit activity_started. The SDK remains a pinned split dependency; explicit CLI paths at or above the floor are accepted. Modes default, acceptEdits and plan set the SDK permission mode; bypassPermissions is reserved for yolo. Allow-for-session grants are scoped to the CLI session and never written to settings files."
+    "notes": "Live create/resume/interaction proven on linux with SDK-bundled Claude Code CLI. Interrupt, multi-interaction and steer are published for the same linux gate. A steer goes to the CLI as a queued user message, which reaches the model after the next tool result, or as a native turn of its own (kept in the steered turn) when the turn ends first. The turn ends once the CLI reports each of its user messages (sent with their own uuid) completed or cancelled in its command_lifecycle frames, which the adapter reads from the pinned SDK's raw message stream. Nested activity is not published: adapters do not emit activity_started. The SDK remains a pinned split dependency; explicit CLI paths at or above the floor are accepted. The floor is CLI 2.1.316, the CLI the queued steer was verified on; CLI 2.1.88's model ignored a queued message. Modes default, acceptEdits and plan set the SDK permission mode; bypassPermissions is reserved for yolo. Allow-for-session grants are scoped to the CLI session and never written to settings files."
   },
   "latest_verified": {
-    "version": "2.1.88",
-    "identity": "claude-agent-sdk-0.1.53-bundled-2.1.88",
+    "version": "2.1.316",
+    "identity": "claude-agent-sdk-0.2.176-bundled-2.1.316",
     "platform": "linux"
   }
 }

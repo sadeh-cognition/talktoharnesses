@@ -1,7 +1,7 @@
 {
   "adapter_version": "2026.8.5",
   "floor": {
-    "version": "0.7.1",
+    "version": "0.10.2",
     "platforms": ["linux"],
     "capabilities": {
       "supports_resume": true,
@@ -11,11 +11,11 @@
       "supports_nested_activity": false,
       "supports_mcp_servers": false
     },
-    "notes": "Uses Prime Agent's official JSONL RPC mode. Create, resume, steer, and interrupt are published for the linux live gate."
+    "notes": "Uses Prime Agent's official JSONL RPC mode of the native build (0.10), run directly rather than through its npm launcher. Create, resume, steer, and interrupt are published for the linux live gate. The native build loads no extensions, so Prime Agent asks no structured questions; its one tool is a Python REPL."
   },
   "latest_verified": {
-    "version": "0.7.1",
-    "identity": "prime-agent-0.7.1",
+    "version": "0.10.2",
+    "identity": "prime-agent-0.10.2",
     "platform": "linux"
   }
 }

@@ -139,7 +139,7 @@ Tuning environment:
 - `TTH_SANDBOX_<KIND>_AUTH_FILE`: host native credential file. Conventional
   defaults are `.grok/auth.json`, `.config/cursor/auth.json`,
   `.codex/auth.json`, `.claude/.credentials.json`,
-  `.local/share/opencode/auth.json`, `.prime/config.json`, and `.config/muse/auth.json`.
+  `.local/share/opencode/auth.json`, `.prime/agent/auth.json`, and `.config/muse/auth.json`.
   Log in on the host; do not log in inside agent containers. Unsupported native
   secret formats fail with `credential_proxy_unsupported`. A kind with neither
   a credential file nor one of its API key variables fails with
@@ -602,8 +602,8 @@ Project dependencies still belong in `.tth/setup.sh`.
 so the harness reads a token-trimmed version of the output. The pinned
 release binary (`RTK_VERSION` build arg) is installed in the claude, codex,
 cursor, opencode, grok, and muse images. prime_agent runs shell commands
-through its `ipython` tool (`%%bash` cells) rather than Pi's `bash` tool, so
-RTK's Pi extension never sees them; that image is untouched. Integration
+inside its one tool, a Python REPL, so no RTK hook sees them; that image is
+untouched. Integration
 differs per kind:
 
 | Kind | Mechanism | Where it lives |

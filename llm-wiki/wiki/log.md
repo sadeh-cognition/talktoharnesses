@@ -1572,3 +1572,66 @@ Against baseline `bc3e7f5` plus this working tree:
   Agentbahn uses them for "Always allow" (per person and Project) and "Auto"
   (everything in one chat).
 - Updated [Apply approval rules](requirements/apply-approval-rules.md).
+
+## [2026-10-31] update | Bump harnesses and rerun the live gates
+
+- Claude Code moved to `claude-agent-sdk` 0.2.176 (bundled CLI 2.1.316),
+  which is also its floor's SDK version; Codex to `openai-codex` and
+  `openai-codex-cli-bin` 0.163.0, its exact floor; Cursor Agent to
+  2026.10.22-27dcf5f; OpenCode to 1.19.5. `latest_verified` names each.
+  Grok 1.0.70 and Muse Code 1.4.14-R7309.1 install unpinned and were already
+  current. Prime Agent moved to 0.10.2, a native rewrite (floor 0.10.2): the
+  image installs the native build and its Python kernel at build time and the
+  split runs it directly; TTH seeds `~/.prime/agent/auth.json` (only the
+  providers a Prime Agent sandbox may reach) instead of `~/.prime/config.json`;
+  the injected `request_user_input` extension is gone, since 0.10 loads none,
+  so Prime Agent asks no structured questions.
+- Claude Code's steer now goes to the CLI as a queued user message, and
+  `--replay-user-messages` shows when the CLI hands it over; CLI 2.1.316's
+  model refused the PostToolUse hook context as a prompt injection. A steer
+  left queued by an interrupt runs as a native turn the adapter drains and
+  interrupts as it starts. A review of that change found, and the same change
+  fixed: a second steer resent while the CLI already held it, one echo marking
+  two identical steers handed, a steer resent after an interrupt, a drain that
+  absorbed only one leftover native turn, an SDK `TimeoutError` taken for a
+  missing steer turn (which sent an empty prompt), system messages stopping
+  the steer turn's start timer, and a new turn that waited for the drain
+  without rechecking a close or an interrupt. The consumer now tracks one
+  phase (running, awaiting the steer's native turn, draining).
+- A second review found, and this change fixed: tools of a leftover steer's
+  native turn ran in yolo and under `acceptEdits`, where the CLI never calls
+  `can_use_tool` (the PreToolUse hook now matches every tool and denies all
+  outside a turn); SDK 0.2.176's `ConversationResetMessage` (`/clear`) failed
+  as an unrecognized message (now a plain `protocol_error`); steers starting
+  with `/` or holding `@path` were run or expanded by the CLI and then resent
+  (now sent `client_composed`); and a steer whose send failed was still
+  awaited and resent.
+- The same review's other fixes: the Claude floor is CLI 2.1.316, the CLI the
+  queued steer was verified on (2.1.88's model ignored a queued message); a
+  submit refused while a turn runs no longer clears that turn's interrupt;
+  Prime Agent cancels an extension dialog and ignores other UI requests
+  instead of failing the session; and the Prime Agent image keeps its
+  kernel venv and Python under `/opt/harness/prime-agent`, so scopes whose
+  home volume predates the image get it, and checks the native build's
+  version.
+- Claude Code's steer now follows the CLI's own `command_lifecycle` reports
+  (found probing CLI 2.1.316: `queued`, `started`, `completed`,
+  `cancelled`, per user message under the uuid it was sent with). The
+  adapter reads them from the pinned SDK's raw stream with one reader per
+  session, holds a native turn's result until the turn's messages end, and
+  interrupts a leftover's native turn as it starts. This replaced echo text
+  matching and the 30 s and 60 s timers, and with them the review's
+  findings on slow steer turns being resent, messages dropped by a cancelled
+  read, an interrupt losing the turn's cost, and a new turn blocked by a
+  drain. Checked against the real CLI (haiku) by driving the adapter: a
+  plain turn, a steer run after the turn, one handed over after a tool
+  result, and an interrupt with a steer queued, whose next turn started at
+  once and stayed clean, also without `--replay-user-messages`, which the
+  adapter no longer passes. No live gate was rerun.
+- The vault admits Grok's new `coding_data_team` login field as metadata.
+- Live: every provider gate passed except Cursor (its strict expected failure
+  on usage) and Muse Code (`rtk rules`, model behaviour, two runs).
+- Updated [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md),
+  [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md)
+  and the [testing guidelines](operations/testing-guidelines.md).

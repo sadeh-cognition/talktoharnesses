@@ -110,8 +110,8 @@ def harness_config() -> HarnessConfiguration:
 
 def launch_snapshot() -> LaunchSnapshot:
     return LaunchSnapshot(
-        harness_version="0.159.2",
+        harness_version="0.163.0",
         working_directory="/tmp",
         adapter_version="2026.8.1",
-        capabilities=HarnessCapabilities(kind=HarnessKind.CODEX, version="0.159.2"),
+        capabilities=HarnessCapabilities(kind=HarnessKind.CODEX, version="0.163.0"),
     )

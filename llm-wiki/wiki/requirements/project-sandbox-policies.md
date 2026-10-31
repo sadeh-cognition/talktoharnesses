@@ -8,7 +8,7 @@ audiences:
 tags:
   - type/requirement
   - status/implemented
-last_verified: 2026-10-25
+last_verified: 2026-10-31
 verified_against_commit: bfb0cc75b994781cc6424c00a03e934531c0cadc
 ---
 
@@ -220,7 +220,7 @@ added to `src/talktoharnesses/gateway/routes.py`, every Codex turn failed with
 analytics in `/etc/codex/config.toml` and forbids remote control in
 `/etc/codex/requirements.toml`, because the gateway denied those requests on
 every Codex start. The gateway admits the one remaining call, Codex's GET of
-`wham/settings/user` at each turn start, as a read-only route. Refresh rotation, cross-scope JWT handles, and secret filtering are
+`wham/settings/user` at each turn start, as a read-only route. Logins change shape too: on 2026-10-31 the host Grok login gained `coding_data_team`, a string naming its coding-data sharing setting, and the vault refused the whole login as an unknown field (every Grok sandbox start failed `credential_proxy_unsupported`) until `codingdatateam` was admitted as metadata in `src/talktoharnesses/gateway/credentials.py`. Prime Agent 0.10 reads its key from its own `~/.prime/agent/auth.json`, one entry per provider; the vault seeds that file with only the providers a Prime Agent sandbox may reach (an entry for Cursor, say, is dropped) and admits the `role` and `slug` of the entry's `primeTeam`. Claude Code CLI 2.1.316 posts its telemetry to `/api/event_logging/v2/batch`, which stays denied like the older `/api/event_logging/batch`. Refresh rotation, cross-scope JWT handles, and secret filtering are
 covered by deterministic gateway tests; forced live refresh was not exercised
 for every provider.
 Existing deployment images must be rebuilt with the shared policy wire types and

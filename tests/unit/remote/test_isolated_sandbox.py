@@ -618,7 +618,7 @@ def _credential_scope(tmp_path: Path, config: SandboxConfig) -> IsolatedSandbox:
         (
             HarnessKind.PRIME_AGENT,
             (),
-            ".prime/config.json",
+            ".prime/agent/auth.json",
             "or set TTH_SANDBOX_PRIME_AGENT_AUTH_FILE to a credential file",
         ),
     ],

@@ -245,8 +245,8 @@ def test_permission_result_fallback_without_the_sdk(monkeypatch: pytest.MonkeyPa
 async def _probe(config: HarnessConfiguration) -> tuple[HarnessCapabilities, ClaudeReleaseRecord]:
     del config
     release = match_release(
-        sdk_version="0.1.53",
-        cli_version="2.1.88",
+        sdk_version="0.2.176",
+        cli_version="2.1.316",
         cli_source="bundled",
         platform="linux",
     )
@@ -255,10 +255,10 @@ async def _probe(config: HarnessConfiguration) -> tuple[HarnessCapabilities, Cla
 
 def _launch() -> LaunchSnapshot:
     return LaunchSnapshot(
-        harness_version="0.1.53+cli-2.1.88",
+        harness_version="0.2.176+cli-2.1.316",
         working_directory="/tmp",
         adapter_version="2026.8.5",
-        capabilities=HarnessCapabilities(kind=HarnessKind.CLAUDE, version="0.1.53+cli-2.1.88"),
+        capabilities=HarnessCapabilities(kind=HarnessKind.CLAUDE, version="0.2.176+cli-2.1.316"),
     )
 
 
@@ -278,8 +278,13 @@ async def _open(
     config: HarnessConfiguration,
     *,
     resume: bool,
+    in_turn: bool = True,
 ) -> tuple[Any, HarnessSession]:
-    """Start or resume with ``config``; the SDK options and the session."""
+    """Start or resume with ``config``; the SDK options and the session.
+
+    ``in_turn`` leaves a turn active, so the options' hook decides as it does
+    inside one.
+    """
     monkeypatch.setattr("tth_claude.harness.adapter.probe_claude", _probe)
     clients: list[_Client] = []
 
@@ -309,6 +314,9 @@ async def _open(
             )
         )
     await adapter.close(session)
+    if in_turn:
+        # The hook decides by mode only inside a turn; outside one it denies all.
+        adapter._normalizer.begin_turn(uuid4())  # pyright: ignore[reportPrivateUsage]
     return clients[0].options, session
 
 
@@ -386,6 +394,24 @@ async def test_accept_edits_leaves_file_edits_to_the_cli(
         assert (await decision(tool_name, {"file_path": "/tmp/a"}) == "ask") is edits_asked
     assert await decision("Bash", {"command": "ls"}) == "ask"
     assert await decision("Read", {"file_path": "/tmp/a"}) == "ask"
+
+
+@pytest.mark.asyncio
+async def test_accept_edits_denies_file_edits_outside_a_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The CLI accepts these edits without ``can_use_tool``: only the hook guards them."""
+    monkeypatch.setattr("tth_claude.harness.rtk_hook.rtk_updated_input", _no_rewrite)
+    config = HarnessConfiguration(
+        kind=HarnessKind.CLAUDE, working_directory="/tmp", mode="acceptEdits"
+    )
+    options, _ = await _open(monkeypatch, config, resume=False, in_turn=False)
+    hook = options.hooks["PreToolUse"][0].hooks[0]
+    for tool_name in ("Write", "Edit", "Read"):
+        output = await hook(
+            {"tool_name": tool_name, "tool_input": {"file_path": "/tmp/a"}}, "t", None
+        )
+        assert output["hookSpecificOutput"]["permissionDecision"] == "deny", tool_name
 
 
 @pytest.mark.asyncio

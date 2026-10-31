@@ -99,6 +99,11 @@ _METADATA_KEYS = frozenset(
         "principaltype",
         "principalid",
         "teamid",
+        # Prime Agent's login names the Prime team its key acts for (primeTeam).
+        "role",
+        "slug",
+        # Grok's login records its coding-data sharing setting (seen 2026-10-31).
+        "codingdatateam",
         "teamname",
         "teamrole",
         "oidcissuer",
@@ -138,16 +143,9 @@ class CredentialVault:
 
     def _provider(self, path: tuple[str, ...]) -> str:
         if self.kind in {HarnessKind.OPENCODE, HarnessKind.PRIME_AGENT}:
-            for part in path:
-                part = part.lower().removesuffix("_api_key")
-                normalized = {
-                    "codex": "openai",
-                    "claude": "anthropic",
-                    "grok": "xai",
-                    "prime-inference": "prime",
-                }.get(part, part)
-                if normalized in KIND_PROVIDERS[self.kind]:
-                    return normalized
+            provider = self._known_provider(path)
+            if provider is not None:
+                return provider
             if self.kind is HarnessKind.OPENCODE:
                 raise UnsupportedCredential("The OpenCode credential provider is not supported.")
             return "prime"
@@ -200,12 +198,45 @@ class CredentialVault:
                 )
         return value
 
+    def _prime_agent_entries(self, document: Any) -> dict[str, Any]:
+        """Keep the providers a Prime Agent sandbox may reach from its login.
+
+        ``~/.prime/agent/auth.json`` holds one entry per provider, and other
+        providers' keys (Cursor's, for example) never enter the sandbox.
+        """
+        if not isinstance(document, dict):
+            raise UnsupportedCredential("The Prime Agent credential file is not supported.")
+        entries = {
+            str(name): entry
+            for name, entry in cast(dict[str, Any], document).items()
+            if self._known_provider((str(name),)) is not None
+        }
+        if not entries:
+            raise UnsupportedCredential("The Prime Agent login has no supported provider.")
+        return entries
+
+    def _known_provider(self, path: tuple[str, ...]) -> str | None:
+        for part in path:
+            part = part.lower().removesuffix("_api_key")
+            normalized = {
+                "codex": "openai",
+                "claude": "anthropic",
+                "grok": "xai",
+                "prime-inference": "prime",
+            }.get(part, part)
+            if normalized in KIND_PROVIDERS[self.kind]:
+                return normalized
+        return None
+
     def snapshot(self) -> tuple[dict[str, str], Any | None]:
         self._handles.clear()
         env = {name: self._handle(value, (name,)) for name, value in self.api_keys.items()}
         document = None
         if self.auth_file is not None:
-            document = self._virtualize(json.loads(self.auth_file.read_text()))
+            native = json.loads(self.auth_file.read_text())
+            if self.kind is HarnessKind.PRIME_AGENT:
+                native = self._prime_agent_entries(native)
+            document = self._virtualize(native)
         if self.cursor_login_file is not None and self.cursor_login_file.exists():
             login = CursorLoginTokens.model_validate_json(self.cursor_login_file.read_text())
             self._virtualize(login.model_dump(), ("cursor_login",))

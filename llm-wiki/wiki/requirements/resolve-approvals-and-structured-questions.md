@@ -9,7 +9,7 @@ tags:
   - type/requirement
   - capability/interactions
   - status/partially-implemented
-last_verified: 2026-10-11
+last_verified: 2026-10-31
 verified_against_commit: bc3e7f5f57c92f3e734a8340367f9d17d2e76ea4
 ---
 
@@ -85,7 +85,16 @@ Cursor Agent offers its model no `AskQuestion` tool over ACP (2026.08.11 in the
 sandbox and 2026.09.23 on a host, with Composer, Claude, GPT and Gemini models
 and in every mode; the model reports the tool unavailable), so the Cursor gate
 states no question tool. The Cursor adapter still answers
-`cursor/ask_question`, which the CLI's ACP layer would send.
+`cursor/ask_question`, which the CLI's ACP layer would send. Prime Agent asked
+through a TypeScript extension TTH injected (`request_user_input.ts`, answered
+over RPC `extension_ui_request`) until 0.10 (2026-10-31), a native build that
+loads no extensions and sends no UI requests, so its gate states no question
+tool either. Should one still come, the adapter answers a dialog (`select`,
+`confirm`, `input`, `editor`) cancelled, so the run does not wait on it, and
+ignores the rest (`notify`, `setStatus`); before, any such request failed the
+session as an unsupported event
+(`tth-prime-agent/tests/harness/test_adapter.py`,
+`test_extension_ui_dialogs_are_cancelled_and_notices_ignored`).
 
 Muse approval receipt requests and approval notifications remain distinct.
 Decision delivery is deduplicated before IO; repeated answers share the original

@@ -82,7 +82,7 @@ def _patch_probe(monkeypatch: Any, kind: HarnessKind) -> None:
     async def probe_codex(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
 
-        release = match_release(sdk_version="0.159.2", runtime_version="0.159.2", platform="linux")
+        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", probe_codex)

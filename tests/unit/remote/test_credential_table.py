@@ -22,7 +22,7 @@ def test_one_line_per_kind_with_its_login_and_api_keys() -> None:
         "claude|TTH_SANDBOX_CLAUDE_AUTH_FILE|.claude/.credentials.json|ANTHROPIC_API_KEY" in lines
     )
     # Image slugs, and a kind without API key variables keeps the empty field.
-    assert "prime-agent|TTH_SANDBOX_PRIME_AGENT_AUTH_FILE|.prime/config.json|" in lines
+    assert "prime-agent|TTH_SANDBOX_PRIME_AGENT_AUTH_FILE|.prime/agent/auth.json|" in lines
 
 
 def test_the_module_runs_without_django_settings() -> None:

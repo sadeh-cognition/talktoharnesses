@@ -61,7 +61,7 @@ async def test_start_submit_terminal_without_final_and_steer(
     async def fake_probe(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
 
-        release = match_release(sdk_version="0.159.2", runtime_version="0.159.2", platform="linux")
+        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
@@ -112,7 +112,7 @@ async def test_turn_model_override_is_undone_on_the_next_turn(
     async def fake_probe(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
 
-        release = match_release(sdk_version="0.159.2", runtime_version="0.159.2", platform="linux")
+        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
@@ -160,7 +160,7 @@ async def test_resume_switches_back_from_a_leftover_override(
     async def fake_probe(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
 
-        release = match_release(sdk_version="0.159.2", runtime_version="0.159.2", platform="linux")
+        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
@@ -200,7 +200,7 @@ async def test_resume_keeps_the_reported_model_when_codex_refuses_the_recorded_o
     async def fake_probe(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
 
-        release = match_release(sdk_version="0.159.2", runtime_version="0.159.2", platform="linux")
+        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
@@ -235,7 +235,7 @@ async def test_two_conversations_isolated(monkeypatch: pytest.MonkeyPatch) -> No
     async def fake_probe(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
 
-        release = match_release(sdk_version="0.159.2", runtime_version="0.159.2", platform="linux")
+        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
@@ -270,7 +270,7 @@ async def test_stream_approval_notification_fails_closed(monkeypatch: pytest.Mon
     async def fake_probe(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
 
-        release = match_release(sdk_version="0.159.2", runtime_version="0.159.2", platform="linux")
+        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
@@ -1121,7 +1121,7 @@ async def test_probe_accepts_supported_codex_modes(
     async def fake_probe(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
 
-        release = match_release(sdk_version="0.159.2", runtime_version="0.159.2", platform="linux")
+        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
@@ -1135,7 +1135,7 @@ async def test_probe_rejects_unsupported_codex_mode(monkeypatch: pytest.MonkeyPa
     async def fake_probe(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
 
-        release = match_release(sdk_version="0.159.2", runtime_version="0.159.2", platform="linux")
+        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)

@@ -95,6 +95,22 @@ class ClaudeResultMessage(BaseModel):
     errors: list[str] | None = None
 
 
+class ClaudeCommandLifecycle(BaseModel):
+    """The CLI's report on one user message it was sent (``command_lifecycle``).
+
+    ``command_uuid`` is the uuid the message was sent with. CLI 2.1.316
+    reports ``queued``, ``started`` (handed to the model, mid-turn or as a
+    native turn of its own), ``completed`` and ``cancelled``. Fields the CLI
+    adds later are ignored: only these two decide anything.
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    type: Literal["command_lifecycle"] = "command_lifecycle"
+    command_uuid: str
+    state: str
+
+
 ClaudeMessage = (
     ClaudeSystemMessage | ClaudeAssistantMessage | ClaudeUserMessage | ClaudeResultMessage
 )

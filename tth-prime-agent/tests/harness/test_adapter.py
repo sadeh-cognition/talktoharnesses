@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -23,81 +22,10 @@ from tth_types.errors import DomainError
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
-    InteractionAnswer,
     LaunchSnapshot,
-    StructuredQuestionPayload,
 )
 
 from tth_prime_agent.harness.adapter import PrimeAgentAdapter
-
-
-@pytest.mark.asyncio
-async def test_prime_extension_question_preserves_multi_select() -> None:
-    writes: list[dict[str, Any]] = []
-
-    class Writer:
-        async def write_stdin(self, data: bytes) -> None:
-            writes.append(json.loads(data))
-
-    adapter = PrimeAgentAdapter()
-    session = HarnessSession(
-        conversation_id=uuid4(),
-        binding_id=uuid4(),
-        kind=HarnessKind.PRIME_AGENT,
-        native_session_id="prime-session",
-    )
-    adapter._session = session
-    adapter._process = Writer()  # type: ignore[assignment]
-    adapter._normalizer.begin_turn(uuid4())
-    await adapter._handle_extension_ui(
-        {
-            "type": "extension_ui_request",
-            "id": "ui-question",
-            "method": "select",
-            "title": "Choose a style",
-            "options": [
-                json.dumps(
-                    {
-                        "type": "talktoharnesses/structured-question",
-                        "question": {
-                            "id": "style",
-                            "question": "Choose styles",
-                            "options": [
-                                {"label": "Done", "value": "Done"},
-                                {
-                                    "label": "Detailed",
-                                    "value": "detailed",
-                                    "description": "More context",
-                                },
-                            ],
-                            "multiSelect": True,
-                        },
-                    }
-                ),
-            ],
-        }
-    )
-    interaction = adapter._event_q.get_nowait()
-    assert isinstance(interaction, HarnessInteractionRequest)
-    assert isinstance(interaction.payload.request, StructuredQuestionPayload)
-    question = interaction.payload.request.questions[0]
-    assert question.id == "style"
-    assert question.multi_select is True
-    assert question.options[0].value == "Done"
-    await adapter.answer_interaction(
-        session,
-        InteractionAnswer(
-            interaction_id=interaction.payload.interaction_id,
-            answers={"style": ["Done", "detailed"]},
-        ),
-    )
-    assert writes == [
-        {
-            "type": "extension_ui_response",
-            "id": "ui-question",
-            "value": ('{"type":"talktoharnesses/structured-answer","values":["Done","detailed"]}'),
-        }
-    ]
 
 
 class _FakePrimeProcess:
@@ -117,6 +45,8 @@ class _FakePrimeProcess:
         command = json.loads(data)
         self.commands.append(command)
         command_type = command["type"]
+        if command_type == "extension_ui_response":
+            return  # an answer, not a command: Prime Agent sends no response
         if (
             command_type == "set_model"
             and f"{command['provider']}/{command['modelId']}" in self.refused_models
@@ -205,13 +135,13 @@ def _config() -> HarnessConfiguration:
 def _launch() -> LaunchSnapshot:
     capabilities = HarnessCapabilities(
         kind=HarnessKind.PRIME_AGENT,
-        version="0.7.1",
+        version="0.10.2",
         supports_resume=True,
         supports_steer=True,
     )
     return LaunchSnapshot(
         resolved_executable="/bin/true",
-        harness_version="0.7.1",
+        harness_version="0.10.2",
         working_directory="/tmp",
         adapter_version="2026.8.1",
         capabilities=capabilities,
@@ -221,10 +151,9 @@ def _launch() -> LaunchSnapshot:
 def test_build_argv_uses_effort_and_rejects_legacy_mode() -> None:
     adapter = PrimeAgentAdapter()
     argv = adapter.build_argv(_config())
-    assert argv[-2:] == ("--thinking", "high")
-    extension_path = Path(argv[argv.index("--extension") + 1])
-    assert extension_path.name == "request_user_input.ts"
-    assert extension_path.is_file()
+    # Prime Agent 0.10 loads no extensions: RPC mode, model and thinking only.
+    assert argv[:2] == ("--mode", "rpc")
+    assert "--extension" not in argv
     with pytest.raises(DomainError, match="mode no longer represents thinking"):
         adapter.build_argv(_config().model_copy(update={"mode": "high", "effort": None}))
 
@@ -233,7 +162,7 @@ async def _probe(config: HarnessConfiguration):
     del config
     from tth_prime_agent.harness.compatibility import match_release
 
-    release = match_release("0.7.1", platform="linux")
+    release = match_release("0.10.2", platform="linux")
     return release.to_harness_capabilities(), release
 
 
@@ -276,6 +205,38 @@ async def test_start_submit_steer_and_close(monkeypatch: pytest.MonkeyPatch) -> 
     ]
     await adapter.close(session)
     assert process.closed
+
+
+@pytest.mark.asyncio
+async def test_extension_ui_dialogs_are_cancelled_and_notices_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("tth_prime_agent.harness.adapter.probe_prime_agent", _probe)
+    process = _FakePrimeProcess()
+    adapter = PrimeAgentAdapter()
+    adapter.bind_process(process)  # type: ignore[arg-type]
+    await adapter.probe(_config())
+    session = await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=_config(),
+            launch=_launch(),
+        )
+    )
+    await process._emit({"type": "extension_ui_request", "id": "n1", "method": "notify"})
+    await process._emit({"type": "extension_ui_request", "id": "s1", "method": "setStatus"})
+    await process._emit(
+        {"type": "extension_ui_request", "id": "q1", "method": "select", "options": ["a"]}
+    )
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="finish"))
+    async for event in adapter.events(session):
+        if getattr(event, "type", None) == "turn_completed":
+            break
+    answers = [c for c in process.commands if c["type"] == "extension_ui_response"]
+    assert answers == [{"type": "extension_ui_response", "id": "q1", "cancelled": True}]
+    await adapter.close(session)
 
 
 @pytest.mark.asyncio

@@ -560,7 +560,6 @@ def test_a_steered_turn_adds_up_its_queries_usage_and_ends_once() -> None:
         )
 
     first = result(10, 3)
-    assert normalizer.can_continue(first)
     held = normalizer.continue_after(first)
     assert normalizer.turn_active
     assert [e.type for e in held] == ["usage_updated"]
@@ -569,14 +568,3 @@ def test_a_steered_turn_adds_up_its_queries_usage_and_ends_once() -> None:
     assert (usage.turn_id, usage.input_tokens, usage.output_tokens) == (turn_id, 22, 5)
     assert [e.type for e in terminal][-1] == "turn_completed"
     assert not normalizer.turn_active
-
-
-def test_an_interrupted_or_failed_result_cannot_continue_for_a_steer() -> None:
-    normalizer = ClaudeNormalizer()
-    normalizer.set_session("sess-1")
-    normalizer.begin_turn(uuid4())
-    assert not normalizer.can_continue(
-        ClaudeResultMessage(subtype="error_during_execution", session_id="sess-1", is_error=True)
-    )
-    normalizer.request_interrupt()
-    assert not normalizer.can_continue(ClaudeResultMessage(subtype="success", session_id="sess-1"))

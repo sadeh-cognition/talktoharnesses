@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, cast
 from uuid import uuid4
 
 from tth_types.adapter import HarnessAdapter
@@ -33,6 +34,9 @@ class _FakeClaude:
     session_id: str = ""
     interrupted: bool = False
     disconnected: bool = False
+    _feed: asyncio.Queue[dict[str, object]] = field(
+        default_factory=asyncio.Queue[dict[str, object]]
+    )
 
     def __post_init__(self) -> None:
         session_id = _option_get(self.options, "session_id")
@@ -50,18 +54,31 @@ class _FakeClaude:
     async def disconnect(self) -> None:
         self.disconnected = True
 
-    async def query(self, prompt: str, session_id: str = "default") -> None:
-        del prompt, session_id
+    async def query(self, prompt: object, session_id: str = "default") -> None:
+        """Answer each user message the way the CLI does, lifecycle reports included."""
+        del session_id
+        if isinstance(prompt, str):
+            raise AssertionError("the adapter sends user messages with a uuid")
+        async for message in cast(AsyncIterator[dict[str, object]], prompt):
+            command = message["uuid"]
+            for frame in (
+                {"type": "command_lifecycle", "command_uuid": command, "state": "queued"},
+                {"type": "command_lifecycle", "command_uuid": command, "state": "started"},
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "session_id": self.session_id,
+                    "is_error": False,
+                    "stop_reason": "end_turn",
+                },
+                {"type": "command_lifecycle", "command_uuid": command, "state": "completed"},
+            ):
+                self._feed.put_nowait(frame)
 
-    def receive_response(self) -> AsyncIterator[dict[str, object]]:
+    def receive_messages(self) -> AsyncIterator[dict[str, object]]:
         async def _gen() -> AsyncIterator[dict[str, object]]:
-            yield {
-                "type": "result",
-                "subtype": "success",
-                "session_id": self.session_id,
-                "is_error": False,
-                "stop_reason": "end_turn",
-            }
+            while True:
+                yield await self._feed.get()
 
         return _gen()
 
@@ -81,8 +98,8 @@ def _patch_probe(monkeypatch: Any, kind: HarnessKind) -> None:
         from tth_claude.harness.compatibility import match_release
 
         release = match_release(
-            sdk_version="0.1.53",
-            cli_version="2.1.88",
+            sdk_version="0.2.176",
+            cli_version="2.1.316",
             cli_source="bundled",
             platform="linux",
         )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import cast
@@ -19,13 +19,19 @@ from claude_agent_sdk import (
 )
 from claude_agent_sdk._internal.message_parser import parse_message
 from tth_types.adapter import (
+    HarnessSession,
     ResumeSessionRequest,
     StartSessionRequest,
     SteerRequest,
     TurnRequest,
 )
 from tth_types.enums import HarnessKind, ToolOutcome
-from tth_types.events import ToolCompletedPayload, ToolStartedPayload, TurnFailedPayload
+from tth_types.events import (
+    ToolCompletedPayload,
+    ToolStartedPayload,
+    TurnFailedPayload,
+    UsageUpdatedPayload,
+)
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -48,6 +54,13 @@ def _option_get(options: object, key: str) -> object | None:
 
 @dataclass
 class FakeClaudeClient:
+    """Streams the CLI's messages for a session; answers each user message itself.
+
+    Each message the adapter sends gets the CLI's lifecycle reports around a
+    reply (``responses``, else "pong"). Canned ``responses`` end the stream
+    after them, as a CLI that exits would.
+    """
+
     options: object
     session_id: str = ""
     prompts: list[str] = field(default_factory=list[str])
@@ -55,6 +68,13 @@ class FakeClaudeClient:
     disconnected: bool = False
     responses: list[dict[str, object]] | None = None
     models: list[str | None] = field(default_factory=list[str | None])
+    # The user messages the adapter sent, and an error a send raises.
+    streamed: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+    query_error: BaseException | None = None
+    feed: asyncio.Queue[dict[str, object] | None] = field(
+        default_factory=asyncio.Queue[dict[str, object] | None]
+    )
+    auto_reply: bool = True
 
     def __post_init__(self) -> None:
         resume = _option_get(self.options, "resume")
@@ -72,29 +92,60 @@ class FakeClaudeClient:
     async def disconnect(self) -> None:
         self.disconnected = True
 
-    async def query(self, prompt: str, session_id: str = "default") -> None:
+    async def query(
+        self, prompt: str | AsyncIterator[dict[str, object]], session_id: str = "default"
+    ) -> None:
         del session_id
-        self.prompts.append(prompt)
+        assert not isinstance(prompt, str), "the adapter sends user messages with a uuid"
+        async for message in prompt:
+            self.streamed.append(message)
+            inner = cast(dict[str, object], message["message"])
+            self.prompts.append(cast(str, inner["content"]))
+            if self.query_error is not None:
+                raise self.query_error
+            if self.auto_reply:
+                self._reply(str(message["uuid"]))
 
-    def receive_response(self) -> AsyncIterator[dict[str, object]]:
-        async def _gen() -> AsyncIterator[dict[str, object]]:
-            if self.responses is not None:
-                for response in self.responses:
-                    yield response
-                return
-            yield {
+    def _reply(self, command: str) -> None:
+        self.lifecycle(command, "queued")
+        self.lifecycle(command, "started")
+        if self.responses is not None:
+            for response in self.responses:
+                self.feed.put_nowait(response)
+            self.feed.put_nowait(None)
+            return
+        self.feed.put_nowait(
+            {
                 "type": "assistant",
                 "content": [{"type": "text", "text": "pong"}],
                 "model": "claude",
                 "session_id": self.session_id,
             }
-            yield {
+        )
+        self.feed.put_nowait(
+            {
                 "type": "result",
                 "subtype": "success",
                 "session_id": self.session_id,
                 "is_error": False,
                 "stop_reason": "end_turn",
             }
+        )
+        self.lifecycle(command, "completed")
+
+    def lifecycle(self, command: str, state: str) -> None:
+        self.feed.put_nowait({"type": "command_lifecycle", "command_uuid": command, "state": state})
+
+    def receive_messages(self) -> AsyncIterator[dict[str, object]]:
+        async def _gen() -> AsyncIterator[dict[str, object]]:
+            while True:
+                message = await self.feed.get()
+                if message is None:
+                    return
+                error = message.get("raise")
+                if isinstance(error, BaseException):
+                    raise error
+                yield message
 
         return _gen()
 
@@ -115,33 +166,106 @@ def _config() -> HarnessConfiguration:
 
 def _launch() -> LaunchSnapshot:
     return LaunchSnapshot(
-        harness_version="0.1.53+cli-2.1.88",
+        harness_version="0.2.176+cli-2.1.316",
         working_directory="/tmp",
         adapter_version="2026.8.1",
-        capabilities=HarnessCapabilities(kind=HarnessKind.CLAUDE, version="0.1.53+cli-2.1.88"),
+        capabilities=HarnessCapabilities(kind=HarnessKind.CLAUDE, version="0.2.176+cli-2.1.316"),
     )
 
 
-@pytest.mark.asyncio
-async def test_a_steer_runs_as_the_next_query_of_a_turn_without_tools(
+@dataclass
+class ScriptedClaudeClient(FakeClaudeClient):
+    """Streams only what a test feeds it, the way the CLI streams a session."""
+
+    auto_reply: bool = False
+    interrupts: int = 0
+
+    async def interrupt(self) -> None:
+        self.interrupted = True
+        self.interrupts += 1
+
+    def command(self, text: str, nth: int = 0) -> str:
+        """The uuid the adapter sent the ``nth`` user message ``text`` with."""
+        sent = [
+            str(m["uuid"])
+            for m in self.streamed
+            if cast(dict[str, object], m["message"])["content"] == text
+        ]
+        return sent[nth]
+
+    def queued(self, text: str, nth: int = 0) -> None:
+        self.lifecycle(self.command(text, nth), "queued")
+
+    def started(self, text: str, nth: int = 0) -> None:
+        self.lifecycle(self.command(text, nth), "started")
+
+    def completed(self, text: str, nth: int = 0) -> None:
+        self.lifecycle(self.command(text, nth), "completed")
+
+    def cancelled(self, text: str, nth: int = 0) -> None:
+        self.lifecycle(self.command(text, nth), "cancelled")
+
+    def fail(self, error: BaseException) -> None:
+        """The SDK stream raises ``error`` where the next message would come."""
+        self.feed.put_nowait({"raise": error})
+
+    def system(self, subtype: str = "status") -> None:
+        self.feed.put_nowait({"type": "system", "subtype": subtype, "data": {}})
+
+    def say(self, message_id: str, text: str) -> None:
+        self.feed.put_nowait(
+            {
+                "type": "assistant",
+                "content": [{"type": "text", "text": text}],
+                "model": "claude",
+                "session_id": self.session_id,
+                "message_id": message_id,
+            }
+        )
+
+    def replay(self, text: str) -> None:
+        """The CLI's echo of a user message it hands to the model."""
+        self.feed.put_nowait({"type": "user", "content": text, "session_id": self.session_id})
+
+    def result(
+        self,
+        *,
+        interrupted: bool = False,
+        cost: float | None = None,
+        usage: dict[str, int] | None = None,
+    ) -> None:
+        self.feed.put_nowait(
+            {
+                "type": "result",
+                "subtype": "error_during_execution" if interrupted else "success",
+                "session_id": self.session_id,
+                "is_error": interrupted,
+                "stop_reason": "tool_use" if interrupted else "end_turn",
+                "total_cost_usd": cost,
+                "usage": usage,
+            }
+        )
+
+
+async def _scripted_session(
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> tuple[ClaudeAdapter, HarnessSession, ScriptedClaudeClient]:
     async def fake_probe(config: HarnessConfiguration):
         from tth_claude.harness.compatibility import match_release
 
         release = match_release(
-            sdk_version="0.1.53",
-            cli_version="2.1.88",
+            sdk_version="0.2.176",
+            cli_version="2.1.316",
             cli_source="bundled",
             platform="linux",
         )
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_claude.harness.adapter.probe_claude", fake_probe)
-    clients: list[FakeClaudeClient] = []
+    clients: list[ScriptedClaudeClient] = []
 
-    def factory(options: object) -> FakeClaudeClient:
-        client = FakeClaudeClient(options=options)
+    def factory(options: object) -> ScriptedClaudeClient:
+        client = ScriptedClaudeClient(options=options)
         clients.append(client)
         return client
 
@@ -155,35 +279,574 @@ async def test_a_steer_runs_as_the_next_query_of_a_turn_without_tools(
             launch=_launch(),
         )
     )
-    assert session.native_session_id
-    assert session.effort == "medium"
-    assert _option_get(clients[0].options, "session_id") == session.native_session_id
-    assert _option_get(clients[0].options, "effort") == "medium"
-    turn_id = uuid4()
-    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
-    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="more")) is True
+    return adapter, session, clients[0]
 
+
+async def _turn_events(adapter: ClaudeAdapter, session: HarnessSession) -> list[object]:
     async def _drain() -> list[object]:
         out: list[object] = []
         async for item in adapter.events(session):
             out.append(item)
-            if getattr(item, "type", None) == "turn_completed":
+            if getattr(item, "type", None) in {"turn_completed", "turn_interrupted", "turn_failed"}:
                 return out
         return out
 
-    events = await asyncio.wait_for(_drain(), timeout=2.0)
-    # No tool result carried the steer, so it ran as the turn's next query and
-    # both replies belong to the one turn.
-    assert clients[0].prompts == ["hi", "more"]
+    return await asyncio.wait_for(_drain(), timeout=2.0)
+
+
+async def _events_until_text(adapter: ClaudeAdapter, session: HarnessSession, text: str) -> None:
+    """Read the turn's events until the message ``text`` completes."""
+
+    async def _read() -> None:
+        async for item in adapter.events(session):
+            if getattr(item, "type", None) == "assistant_message_completed" and (
+                getattr(item, "text", None) == text
+            ):
+                return
+
+    await asyncio.wait_for(_read(), timeout=2.0)
+
+
+async def _events_until_type(adapter: ClaudeAdapter, session: HarnessSession, kind: str) -> None:
+    """Read the turn's events until one of type ``kind``."""
+
+    async def _read() -> None:
+        async for item in adapter.events(session):
+            if getattr(item, "type", None) == kind:
+                return
+
+    await asyncio.wait_for(_read(), timeout=2.0)
+
+
+async def _until(predicate: Callable[[], bool]) -> None:
+    for _ in range(200):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached")
+
+
+def _texts(events: list[object]) -> list[str]:
+    return [
+        str(getattr(e, "text", ""))
+        for e in events
+        if getattr(e, "type", None) == "assistant_message_completed"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_steer_goes_to_the_cli_as_a_user_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await _scripted_session(monkeypatch)
+    # The turn follows the CLI's lifecycle reports, which need no echoes.
+    assert not _option_get(client.options, "extra_args")
+    hooks = cast(dict[str, object], _option_get(client.options, "hooks") or {})
+    assert "PostToolUse" not in hooks
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
+    client.queued("hi")
+    client.started("hi")
+    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="more")) is True
+    assert client.prompts == ["hi", "more"]
+    # Each goes with its own uuid; the steer as written, so the CLI neither
+    # runs a leading "/" nor expands "@path" in it, while the prompt keeps both.
+    assert len({m["uuid"] for m in client.streamed}) == 2
+    assert [m.get("client_composed") for m in client.streamed] == [None, True]
+    # Handed over after a tool result (CLI 2.1.316's order): one native turn.
+    client.queued("more")
+    client.started("more")
+    client.say("m1", "did both")
+    client.completed("more")
+    client.result()
+    client.completed("hi")
+    events = await _turn_events(adapter, session)
     types = [getattr(e, "type", None) for e in events]
-    assert types.count("assistant_message_completed") == 2
     assert types.count("turn_completed") == 1
     # Once the turn ended, a steer is refused and the orchestrator queues it.
     assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="late")) is False
-    await adapter.interrupt(session)
-    assert clients[0].interrupted is True
+    assert client.prompts == ["hi", "more"]
     await adapter.close(session)
-    assert clients[0].disconnected is True
+
+
+@pytest.mark.asyncio
+async def test_a_steer_the_cli_runs_as_its_next_native_turn_stays_in_the_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await _scripted_session(monkeypatch)
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
+    client.started("hi")
+    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="more")) is True
+    client.queued("more")
+    # No tool result came to carry the steer: the CLI ends the native turn and
+    # runs the steer as its next one.
+    client.say("m1", "story")
+    client.result(usage={"input_tokens": 10, "output_tokens": 3})
+    client.completed("hi")
+    client.started("more")
+    client.system("init")
+    client.replay("more")
+    client.say("m2", "and more")
+    client.result(cost=0.25, usage={"input_tokens": 12, "output_tokens": 2})
+    client.completed("more")
+    events = await _turn_events(adapter, session)
+    types = [getattr(e, "type", None) for e in events]
+    assert _texts(events) == ["story", "and more"]
+    assert types.count("turn_completed") == 1
+    usage = [e for e in events if isinstance(e, UsageUpdatedPayload)][-1]
+    assert (usage.input_tokens, usage.output_tokens) == (22, 5)
+    assert [
+        getattr(e, "cost", None) for e in events if getattr(e, "type", None) == "cost_updated"
+    ] == ["0.25"]
+    assert client.prompts == ["hi", "more"]
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_a_slow_steer_turn_is_awaited_without_a_timer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once the CLI reports the steer started, its native turn may take its time."""
+    monkeypatch.setattr("tth_claude.harness.adapter._LIFECYCLE_TIMEOUT", 0.05)
+    adapter, session, client = await _scripted_session(monkeypatch)
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
+    client.started("hi")
+    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="more")) is True
+    client.queued("more")
+    client.say("m1", "story")
+    client.result()
+    client.completed("hi")
+    client.started("more")
+    client.system("init")
+    client.system("api_retry")
+    await asyncio.sleep(0.2)  # a slow first block, or API retries
+    client.say("m2", "and more")
+    client.result()
+    client.completed("more")
+    events = await _turn_events(adapter, session)
+    assert _texts(events) == ["story", "and more"]
+    assert [getattr(e, "type", None) for e in events].count("turn_completed") == 1
+    assert client.prompts == ["hi", "more"]
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_a_steer_sent_while_the_cli_runs_another_stays_in_the_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await _scripted_session(monkeypatch)
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
+    client.started("hi")
+    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="s1")) is True
+    client.say("m1", "story")
+    client.result()
+    client.completed("hi")
+    client.started("s1")
+    await _events_until_text(adapter, session, "story")
+    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="s2")) is True
+    client.queued("s2")
+    client.say("m2", "on s1")
+    client.result()
+    client.completed("s1")
+    client.started("s2")
+    client.say("m3", "on s2")
+    client.result()
+    client.completed("s2")
+    events = await _turn_events(adapter, session)
+    assert _texts(events) == ["on s1", "on s2"]
+    assert [getattr(e, "type", None) for e in events].count("turn_completed") == 1
+    assert client.prompts == ["hi", "s1", "s2"]
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_identical_steers_are_told_apart_by_their_uuids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await _scripted_session(monkeypatch)
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="please fix the tests"))
+    client.started("please fix the tests")
+    for prompt in ("fix", "yes", "yes"):
+        assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt=prompt)) is True
+    # The prompt's text contains a steer's; only uuids say which is which.
+    client.replay("please fix the tests")
+    client.started("fix")
+    client.started("yes", 0)
+    client.say("m1", "first")
+    client.completed("fix")
+    client.completed("yes", 0)
+    client.result()
+    client.completed("please fix the tests")
+    # One "yes" is still queued in the CLI, which runs it as its next native turn.
+    client.started("yes", 1)
+    client.say("m2", "second")
+    client.result()
+    client.completed("yes", 1)
+    events = await _turn_events(adapter, session)
+    assert _texts(events) == ["first", "second"]
+    assert [getattr(e, "type", None) for e in events].count("turn_completed") == 1
+    assert client.prompts == ["please fix the tests", "fix", "yes", "yes"]
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_a_cli_that_never_reports_the_steer_ended_ends_the_turn_on_its_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("tth_claude.harness.adapter._LIFECYCLE_TIMEOUT", 0.05)
+    adapter, session, client = await _scripted_session(monkeypatch)
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
+    client.started("hi")
+    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="more")) is True
+    client.say("m1", "story")
+    client.result()
+    client.completed("hi")
+    # The steer never starts: the turn ends on the result it has, nothing resent.
+    events = await _turn_events(adapter, session)
+    assert getattr(events[-1], "type", None) == "turn_completed"
+    assert client.prompts == ["hi", "more"]
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_a_cli_that_reports_no_lifecycle_ends_each_turn_on_its_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await _scripted_session(monkeypatch)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
+    client.say("m1", "pong")
+    client.result()
+    events = await _turn_events(adapter, session)
+    assert getattr(events[-1], "type", None) == "turn_completed"
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_an_interrupt_between_native_turns_ends_the_turn_with_its_cost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await _scripted_session(monkeypatch)
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
+    client.started("hi")
+    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="s1")) is True
+    client.queued("s1")
+    client.say("m1", "story")
+    client.result(cost=0.42, usage={"input_tokens": 10, "output_tokens": 3})
+    client.completed("hi")
+    await _events_until_text(adapter, session, "story")
+    await _until(
+        lambda: adapter._held is not None and not adapter._turn_commands - {client.command("s1")}
+    )  # pyright: ignore[reportPrivateUsage]
+    # The turn waits for the native turn the CLI runs for s1; the user interrupts.
+    await adapter.interrupt(session)
+    events = await _turn_events(adapter, session)
+    types = [getattr(e, "type", None) for e in events]
+    assert types[-1] == "turn_interrupted"
+    assert [
+        getattr(e, "cost", None) for e in events if types[events.index(e)] == "cost_updated"
+    ] == ["0.42"]
+    usage = [e for e in events if isinstance(e, UsageUpdatedPayload)][-1]
+    assert (usage.input_tokens, usage.output_tokens) == (10, 3)
+    # s1 is left over: its native turn is stopped as it starts, nothing resent.
+    client.started("s1")
+    await _until(lambda: client.interrupts == 2)
+    assert client.prompts == ["hi", "s1"]
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_submit_keeps_the_running_turns_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await _scripted_session(monkeypatch)
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
+    client.started("hi")
+    client.say("m1", "story")
+    await _events_until_type(adapter, session, "assistant_message_started")
+    await adapter.interrupt(session)
+    from tth_types.enums import ErrorCode
+    from tth_types.errors import DomainError
+
+    with pytest.raises(DomainError) as exc:
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="again"))
+    assert exc.value.code is ErrorCode.INVALID_STATE
+    assert adapter._interrupted.is_set()  # pyright: ignore[reportPrivateUsage]
+    client.result(interrupted=True)
+    client.cancelled("hi")
+    events = await _turn_events(adapter, session)
+    assert [getattr(e, "type", None) for e in events][-1] == "turn_interrupted"
+    assert client.prompts == ["hi"]
+    await adapter.close(session)
+
+
+async def _interrupted_with_a_leftover_steer(
+    adapter: ClaudeAdapter, session: HarnessSession, client: ScriptedClaudeClient
+) -> None:
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
+    client.started("hi")
+    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="more")) is True
+    client.queued("more")
+    await adapter.interrupt(session)
+    client.result(interrupted=True)
+    client.cancelled("hi")
+    events = await _turn_events(adapter, session)
+    assert [getattr(e, "type", None) for e in events][-1] == "turn_interrupted"
+
+
+@pytest.mark.asyncio
+async def test_a_steer_left_by_an_interrupt_runs_in_no_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await _scripted_session(monkeypatch)
+    await _interrupted_with_a_leftover_steer(adapter, session, client)
+    # Only the user's interrupt so far: after a result no native turn runs.
+    assert client.interrupts == 1
+    # The CLI still runs the queued steer; that native turn is no turn's.
+    client.started("more")
+    await _until(lambda: client.interrupts == 2)
+    client.replay("more")
+    client.say("stray", "stray reply")
+    next_turn = uuid4()
+    submit = asyncio.create_task(
+        adapter.submit(session, TurnRequest(turn_id=next_turn, prompt="next"))
+    )
+    await asyncio.sleep(0.05)
+    # The new turn waits for the leftover to end, so nothing of it lands there.
+    assert not submit.done()
+    client.result(interrupted=True)
+    client.cancelled("more")
+    await asyncio.wait_for(submit, timeout=2.0)
+    client.started("next")
+    client.say("m2", "next reply")
+    client.result()
+    client.completed("next")
+    events = await _turn_events(adapter, session)
+    assert _texts(events) == ["next reply"]
+    assert all(getattr(e, "turn_id", next_turn) == next_turn for e in events)
+    # The user's interrupt, then one as the leftover's native turn started.
+    assert client.interrupts == 2
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_steers_left_by_an_interrupt_share_one_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await _scripted_session(monkeypatch)
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
+    client.started("hi")
+    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="s1")) is True
+    assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="s2")) is True
+    await adapter.interrupt(session)
+    client.result(interrupted=True)
+    client.cancelled("hi")
+    events = await _turn_events(adapter, session)
+    assert [getattr(e, "type", None) for e in events][-1] == "turn_interrupted"
+    # The CLI runs both leftovers as one native turn.
+    client.started("s1")
+    client.started("s2")
+    client.say("stray", "stray")
+    client.result(interrupted=True)
+    client.cancelled("s1")
+    client.cancelled("s2")
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="next"))
+    # The user's, then one for the native turn both leftovers started.
+    assert client.interrupts == 2
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_a_steer_the_cli_refuses_is_not_awaited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await _scripted_session(monkeypatch)
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
+    client.started("hi")
+    client.query_error = ConnectionError("cli gone")
+    with pytest.raises(ConnectionError):
+        await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="more"))
+    # The caller re-queues it; the turn ends when its prompt does.
+    client.say("m1", "done")
+    client.result()
+    client.completed("hi")
+    events = await _turn_events(adapter, session)
+    assert getattr(events[-1], "type", None) == "turn_completed"
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_the_sdk_clients_raw_stream_keeps_the_lifecycle_reports() -> None:
+    """The SDK client's parser drops ``command_lifecycle``; the adapter reads around it.
+
+    The frames are CLI 2.1.316's, as a probe of it streamed them.
+    """
+    from claude_agent_sdk import ClaudeSDKClient, ResultMessage
+    from claude_agent_sdk import UserMessage as SdkUserMessage
+
+    command = str(uuid4())
+    frames: list[dict[str, object]] = [
+        {"type": "command_lifecycle", "command_uuid": command, "state": "started", "uuid": "u1"},
+        {"type": "system", "subtype": "init", "session_id": "s1", "uuid": "u2"},
+        {
+            "type": "user",
+            "message": {"role": "user", "content": "hi"},
+            "uuid": command,
+            "isReplay": True,
+            "session_id": "s1",
+            "parent_tool_use_id": None,
+        },
+        {"type": "some_future_frame", "uuid": "u3"},
+        {
+            "type": "result",
+            "subtype": "success",
+            "duration_ms": 1,
+            "duration_api_ms": 1,
+            "is_error": False,
+            "num_turns": 1,
+            "session_id": "s1",
+            "uuid": "u4",
+        },
+        {"type": "command_lifecycle", "command_uuid": command, "state": "completed", "uuid": "u5"},
+    ]
+
+    class _Query:
+        async def receive_messages(self) -> AsyncIterator[dict[str, object]]:
+            for frame in frames:
+                yield frame
+
+    client = ClaudeSDKClient.__new__(ClaudeSDKClient)
+    client._query = cast(object, _Query())  # pyright: ignore[reportAttributeAccessIssue, reportPrivateUsage]
+    adapter = ClaudeAdapter()
+    adapter._client = client  # pyright: ignore[reportPrivateUsage]
+    out = [m async for m in adapter._native_messages()]  # pyright: ignore[reportPrivateUsage]
+    assert [type(m).__name__ for m in out] == [
+        "dict",
+        "SystemMessage",
+        "UserMessage",
+        "ResultMessage",
+        "dict",
+    ]
+    assert cast(dict[str, object], out[0])["state"] == "started"
+    assert isinstance(out[2], SdkUserMessage) and out[2].uuid == command
+    assert isinstance(out[3], ResultMessage)
+
+
+def test_a_conversation_reset_fails_the_session_plainly() -> None:
+    from claude_agent_sdk import ConversationResetMessage
+    from tth_types.enums import ErrorCode
+    from tth_types.errors import DomainError
+
+    reset = ConversationResetMessage(new_conversation_id="c2", uuid="u1", session_id="s1")
+    with pytest.raises(DomainError) as exc:
+        ClaudeAdapter()._coerce_message(reset)  # pyright: ignore[reportPrivateUsage]
+    assert exc.value.code is ErrorCode.PROTOCOL_ERROR
+    assert "reset" in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_a_permission_request_outside_a_turn_is_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, _client = await _scripted_session(monkeypatch)
+    from claude_agent_sdk import PermissionResultDeny
+
+    # A leftover steer's native turn runs in no turn: its tools never run.
+    result = await adapter._can_use_tool("Bash", {"command": "ls"}, None)  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(result, PermissionResultDeny)
+    assert result.interrupt is True
+    yolo = await adapter._can_use_tool_yolo("Bash", {"command": "ls"}, None)  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(yolo, PermissionResultDeny)
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_sdk_stream_fails_the_turn_and_is_read_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await _scripted_session(monkeypatch)
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
+    client.fail(TimeoutError("sdk read timed out"))
+    events = await _turn_events(adapter, session)
+    assert isinstance(events[-1], TurnFailedPayload)
+    assert client.prompts == ["hi"]
+    # The reader reads on: the next turn streams.
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="again"))
+    client.say("m1", "back")
+    client.result()
+    events = await _turn_events(adapter, session)
+    assert _texts(events) == ["back"]
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_a_submit_waiting_for_a_drain_is_refused_when_the_session_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tth_types.errors import DomainError
+
+    adapter, session, client = await _scripted_session(monkeypatch)
+    await _interrupted_with_a_leftover_steer(adapter, session, client)
+    submit = asyncio.create_task(
+        adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="next"))
+    )
+    await asyncio.sleep(0.05)
+    assert not submit.done()
+    await adapter.close(session)
+    with pytest.raises(DomainError):
+        await asyncio.wait_for(submit, timeout=2.0)
+    assert client.prompts == ["hi", "more"]
+
+
+@pytest.mark.asyncio
+async def test_an_interrupt_while_a_submit_waits_for_a_drain_interrupts_the_new_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await _scripted_session(monkeypatch)
+    await _interrupted_with_a_leftover_steer(adapter, session, client)
+    next_turn = uuid4()
+    submit = asyncio.create_task(
+        adapter.submit(session, TurnRequest(turn_id=next_turn, prompt="next"))
+    )
+    await asyncio.sleep(0.05)
+    await adapter.interrupt(session)
+    # The leftover native turn ends; the new turn never reaches the CLI.
+    client.started("more")
+    client.result(interrupted=True)
+    client.cancelled("more")
+    await asyncio.wait_for(submit, timeout=2.0)
+    events = await _turn_events(adapter, session)
+    assert [(getattr(e, "type", None), getattr(e, "turn_id", None)) for e in events][-1] == (
+        "turn_interrupted",
+        next_turn,
+    )
+    assert client.prompts == ["hi", "more"]
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_a_drain_the_cli_never_reports_ends_after_a_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("tth_claude.harness.adapter._LEFTOVER_TIMEOUT", 0.05)
+    adapter, session, client = await _scripted_session(monkeypatch)
+    await _interrupted_with_a_leftover_steer(adapter, session, client)
+    # The CLI never reports the leftover: the next turn starts after the bound.
+    await asyncio.wait_for(
+        adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="next")), timeout=2.0
+    )
+    assert client.prompts == ["hi", "more", "next"]
+    await adapter.close(session)
 
 
 @pytest.mark.asyncio
@@ -242,8 +905,8 @@ async def test_response_protocol_error_fails_turn_and_ends_stream(
         from tth_claude.harness.compatibility import match_release
 
         release = match_release(
-            sdk_version="0.1.53",
-            cli_version="2.1.88",
+            sdk_version="0.2.176",
+            cli_version="2.1.316",
             cli_source="bundled",
             platform="linux",
         )
@@ -526,8 +1189,8 @@ async def _claude_release_probe(config: HarnessConfiguration):
     from tth_claude.harness.compatibility import match_release
 
     release = match_release(
-        sdk_version="0.1.53",
-        cli_version="2.1.88",
+        sdk_version="0.2.176",
+        cli_version="2.1.316",
         cli_source="bundled",
         platform="linux",
     )
@@ -564,7 +1227,16 @@ async def test_yolo_keeps_structured_question_callback_on_create_and_resume(
     assert _option_get(clients[0].options, "can_use_tool") is not None
     yolo_hooks = _option_get(clients[0].options, "hooks")
     assert isinstance(yolo_hooks, dict)
-    assert [matcher.matcher for matcher in yolo_hooks["PreToolUse"]] == ["Bash"]
+    # Yolo's tools never reach can_use_tool: the hook sees every one of them,
+    # so it can deny those of a native turn that runs in no turn.
+    assert [matcher.matcher for matcher in yolo_hooks["PreToolUse"]] == [None]
+    hook = yolo_hooks["PreToolUse"][0].hooks[0]
+    write = {"tool_name": "Write", "tool_input": {"file_path": "/tmp/a", "content": "x"}}
+    outside = await hook(write, "tool-1", None)
+    assert outside["hookSpecificOutput"]["permissionDecision"] == "deny"
+    adapter._normalizer.begin_turn(uuid4())  # pyright: ignore[reportPrivateUsage]
+    inside = await hook(write, "tool-2", None)
+    assert inside == {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
     await adapter.close(session)
 
     resume_adapter = ClaudeAdapter(client_factory=factory)
@@ -785,19 +1457,3 @@ async def test_start_passes_configured_mcp_servers_to_sdk_options(
         }
     }
     await adapter.close(session)
-
-
-@pytest.mark.asyncio
-async def test_a_steer_reaches_the_model_through_the_next_tool_result() -> None:
-    adapter = ClaudeAdapter()
-    adapter._steers.append("change of plan")
-    output = await adapter._post_tool_use({"tool_name": "Bash"}, "tool-1", None)
-    assert output == {
-        "hookSpecificOutput": {
-            "hookEventName": "PostToolUse",
-            "additionalContext": "The user sent this message while you were working: "
-            "change of plan",
-        }
-    }
-    # Delivered once: the next tool result carries nothing.
-    assert await adapter._post_tool_use({"tool_name": "Bash"}, "tool-2", None) == {}

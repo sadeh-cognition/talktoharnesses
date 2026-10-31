@@ -62,13 +62,12 @@ AUTH_FILE_DEFAULTS: dict[HarnessKind, AuthFileSpec] = {
         Path(".local/share/opencode/auth.json"),
         "/home/agent/.local/share/opencode",
     ),
-    # ~/.prime/agent/auth.json holds third-party OAuth entries only; the
-    # prime-inference credential (api_key + endpoints) lives in config.json.
+    # Prime Agent 0.10 reads its prime-inference key from its own login, never
+    # the Prime CLI's ~/.prime/config.json; `prime-agent` /login writes it.
     HarnessKind.PRIME_AGENT: AuthFileSpec(
         "TTH_SANDBOX_PRIME_AGENT_AUTH_FILE",
-        Path(".prime/config.json"),
-        "/home/agent/.prime",
-        target_filename="config.json",
+        Path(".prime/agent/auth.json"),
+        "/home/agent/.prime/agent",
     ),
 }
 

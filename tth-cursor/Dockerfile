@@ -45,7 +45,7 @@ COPY --from=uv /uv /bin/uv
 
 # Pinned versioned artifact (the cursor.com/install script always installs
 # latest, which can run ahead of the adapter's verified matrix).
-ARG CURSOR_VERSION=2026.08.11-e8db854
+ARG CURSOR_VERSION=2026.10.22-27dcf5f
 ARG CURSOR_DOWNLOADS=https://downloads.cursor.com/lab
 RUN mkdir -p /opt/harness/cursor-agent \
     && curl -fSL "${CURSOR_DOWNLOADS}/${CURSOR_VERSION}/linux/x64/agent-cli-package.tar.gz" \

@@ -33,7 +33,7 @@ async def test_probe_accepts_version_on_stderr(
     executable.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then\n'
-        "  echo 0.7.1 >&2\n"
+        "  echo 0.10.2 >&2\n"
         "else\n"
         "  echo 'provider model context max-out thinking images'\n"
         "  echo 'prime-inference openai/gpt-5.6-sol 1.1M 128K yes yes'\n"
@@ -48,6 +48,6 @@ async def test_probe_accepts_version_on_stderr(
             working_directory=str(tmp_path),
         )
     )
-    assert release.id == "prime-agent-0.7.1"
-    assert capabilities.version == "0.7.1"
+    assert release.id == "prime-agent-0.10.2"
+    assert capabilities.version == "0.10.2"
     assert capabilities.models[0].id == "prime-inference/openai/gpt-5.6-sol"

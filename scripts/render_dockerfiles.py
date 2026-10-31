@@ -68,7 +68,7 @@ LABEL io.talktoharnesses.command-guard="pre-tool-use-hook\""""
 CURSOR_INSTALL = """\
 # Pinned versioned artifact (the cursor.com/install script always installs
 # latest, which can run ahead of the adapter's verified matrix).
-ARG CURSOR_VERSION=2026.08.11-e8db854
+ARG CURSOR_VERSION=2026.10.22-27dcf5f
 ARG CURSOR_DOWNLOADS=https://downloads.cursor.com/lab
 RUN mkdir -p /opt/harness/cursor-agent \\
     && curl -fSL "${CURSOR_DOWNLOADS}/${CURSOR_VERSION}/linux/x64/agent-cli-package.tar.gz" \\
@@ -78,7 +78,7 @@ RUN mkdir -p /opt/harness/cursor-agent \\
 ENV TALKTOHARNESSES_CURSOR_EXECUTABLE=/opt/harness/cursor-agent/cursor-agent"""
 
 OPENCODE_INSTALL = """\
-ARG OPENCODE_VERSION=1.18.19
+ARG OPENCODE_VERSION=1.19.5
 RUN npm install -g opencode-ai@${OPENCODE_VERSION} \\
     && chown -R ${UID}:${GID} /usr/lib/node_modules/opencode-ai
 # OpenCode installs its plugin API on first launch. Seed it in the home image
@@ -100,11 +100,34 @@ ENV TALKTOHARNESSES_GROK_EXECUTABLE=/opt/harness/.grok/bin/grok"""
 
 PRIME_AGENT_INSTALL = """\
 # prime-agent is not published to the npm registry; releases ship as tarballs.
-ARG PRIME_AGENT_VERSION=0.7.1
+# Since 0.10 the package is only a launcher that installs the native build on
+# its first run (PRIME_AGENT_AGENT_INSTALL); the split runs that build directly.
+ARG PRIME_AGENT_VERSION=0.10.2
 ARG PRIME_AGENT_RELEASES=https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev/releases
 RUN npm install -g \\
       "${PRIME_AGENT_RELEASES}/v${PRIME_AGENT_VERSION}/prime-agent-${PRIME_AGENT_VERSION}.tgz" \\
-    && chown -R ${UID}:${GID} /usr/lib/node_modules/prime-agent"""
+    && mkdir -p /opt/harness/prime-agent \\
+    && chown -R ${UID}:${GID} /usr/lib/node_modules/prime-agent /opt/harness/prime-agent"""
+
+# Runs as the service user: the native build, its Python kernel venv and the
+# uv-managed Python that venv runs on all land under /opt/harness, never under
+# $HOME. A sandbox has no egress to download Python, and its home volume
+# outlives image upgrades: Docker seeds a volume from the image only while it
+# is empty, so a kernel kept in $HOME never reaches a scope created on an
+# older image. UV_PYTHON_INSTALL_DIR is set for this step only, so agents'
+# own uv keeps its defaults. The launcher installs the native build of its
+# own package version (it passes PRIME_AGENT_VERSION to the installer, which
+# checks the release's SHA256SUMS); the build fails unless that is the pin.
+# Telemetry stays off.
+PRIME_AGENT_AGENT_INSTALL = """\
+ENV PRIME_AGENT_RUST_PREFIX=/opt/harness/prime-agent \\
+    PRIME_AGENT_KERNEL_VENV=/opt/harness/prime-agent/kernel-venv \\
+    PRIME_AGENT_TELEMETRY=0 \\
+    TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE=/opt/harness/prime-agent/share/prime-agent/prime-agent
+RUN UV_PYTHON_INSTALL_DIR=/opt/harness/prime-agent/python prime-agent --version \\
+    && "${TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE}" --version | grep -qF "${PRIME_AGENT_VERSION}" \\
+    && test -x "${PRIME_AGENT_KERNEL_VENV}/bin/python" \\
+    && ! test -e "${HOME}/.prime/agent/kernel-venv\""""
 
 # Runs as the service user (the installer writes under $HOME).
 MUSE_INSTALL = """\
@@ -151,7 +174,11 @@ SPLITS: dict[str, Split] = {
         Split("codex", root_installs=(RTK_INSTALL,), root_config=(CODEX_SYSTEM_CONFIG,)),
         Split("claude", root_installs=(RTK_INSTALL,)),
         Split("opencode", root_installs=(OPENCODE_INSTALL, RTK_INSTALL)),
-        Split("prime-agent", root_installs=(PRIME_AGENT_INSTALL,)),
+        Split(
+            "prime-agent",
+            root_installs=(PRIME_AGENT_INSTALL,),
+            agent_installs=(PRIME_AGENT_AGENT_INSTALL,),
+        ),
         Split("muse", root_installs=(RTK_INSTALL,), agent_installs=(MUSE_INSTALL,)),
     )
 }

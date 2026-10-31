@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from uuid import UUID, uuid4
 
-from claude_agent_sdk import PermissionUpdate, SystemMessage
+from claude_agent_sdk import ClaudeSDKClient, PermissionUpdate, SystemMessage
 from claude_agent_sdk.types import PermissionRuleValue
 from tth_types.adapter import (
     HarnessInteractionRequest,
@@ -37,7 +37,12 @@ from tth_claude.harness.compatibility import (
 from tth_claude.harness.normalizer import ClaudeNormalizer
 from tth_claude.harness.probe import CLAUDE_MODES, probe_claude
 from tth_claude.harness.rtk_hook import build_pre_tool_use_hook
-from tth_claude.harness.schemas import ClaudeResultMessage, parse_claude_message
+from tth_claude.harness.schemas import (
+    ClaudeCommandLifecycle,
+    ClaudeResultMessage,
+    ClaudeSystemMessage,
+    parse_claude_message,
+)
 from tth_claude.shared.questions import canonical_answer_values, canonical_questions
 
 if TYPE_CHECKING:
@@ -49,6 +54,17 @@ ClientFactory = Callable[[Any], Any]
 _ClaudeEffort = Literal["low", "medium", "high", "max"]
 _PermissionMode = Literal["default", "acceptEdits", "plan", "bypassPermissions"]
 _MODE_IDS = frozenset(mode.id for mode in CLAUDE_MODES)
+# How long the adapter holds a native turn's result for the CLI to report its
+# turn's user messages ended (``command_lifecycle``). The reports come within
+# milliseconds; past this the turn ends on the result it holds.
+_LIFECYCLE_TIMEOUT = 30.0
+# How long a new turn waits for the CLI to end the user messages an ended turn
+# left behind. Each is interrupted as it starts, so they end within seconds.
+_LEFTOVER_TIMEOUT = 60.0
+# The ``command_lifecycle`` states after which a user message is done with.
+_FINAL_STATES = frozenset({"completed", "cancelled"})
+# Stream failures in a row (no message between them) the reader retries.
+_STREAM_RETRIES = 3
 
 
 def _claude_effort(value: str | None) -> _ClaudeEffort | None:
@@ -143,7 +159,6 @@ class ClaudeAdapter:
         self._client_factory = client_factory
         self._client: Any | None = None
         self._options: Any | None = None
-        self._response_task: asyncio.Task[None] | None = None
         self._normalizer = ClaudeNormalizer()
         self._release: ClaudeReleaseRecord | None = None
         self._capabilities: HarnessCapabilities | None = None
@@ -160,8 +175,31 @@ class ClaudeAdapter:
         # The model the SDK client is currently set to; a per-turn override
         # switches it and the next turn without one switches back.
         self._active_model: str | None = None
-        # Steers for the running turn the model has not been given yet.
-        self._steers: list[str] = []
+        # The CLI reports each user message's lifecycle under the uuid the
+        # adapter gives it (``command_lifecycle``: queued, started, completed,
+        # cancelled). The active turn's messages not yet ended: its prompt and
+        # its steers. The turn ends once none is left.
+        self._turn_commands: set[str] = set()
+        # Whether the CLI reported any of the turn's messages: a CLI that
+        # reports none leaves each result to end the turn.
+        self._turn_reported = False
+        # Messages an ended turn left; the native turns the CLI runs for them
+        # belong to no turn, and each is interrupted as it starts.
+        self._leftovers: set[str] = set()
+        self._no_leftovers = asyncio.Event()
+        self._no_leftovers.set()
+        self._leftover_stop_sent = False
+        # Messages the CLI reported started and not yet ended.
+        self._started: set[str] = set()
+        # A native turn's result, held while the turn's messages still run: it
+        # ends the turn once they end, or continues it when another starts.
+        self._held: ClaudeResultMessage | None = None
+        self._held_timer: asyncio.TimerHandle | None = None
+        # The one reader of the CLI's messages, from the first turn to close.
+        self._reader_task: asyncio.Task[None] | None = None
+        # Set by an interrupt; a new turn clears it. It stops a turn whose
+        # prompt has not reached the CLI yet.
+        self._interrupted = asyncio.Event()
 
     def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None:
         self._normalizer.set_redaction_patterns(patterns)
@@ -243,7 +281,15 @@ class ClaudeAdapter:
         self._require_session(session)
         if self._client is None:
             raise DomainError(ErrorCode.INVALID_STATE, "claude client not connected")
-        if self._response_task is not None and not self._response_task.done():
+        if self._normalizer.turn_active:
+            # Refused before touching the running turn's interrupt signal.
+            raise DomainError(ErrorCode.INVALID_STATE, "claude turn already active")
+        # Only an interrupt sent from here on is this turn's.
+        self._interrupted.clear()
+        await self._await_leftovers()
+        if self._closed or self._client is None:
+            raise DomainError(ErrorCode.INVALID_STATE, "claude client not connected")
+        if self._normalizer.turn_active:
             raise DomainError(ErrorCode.INVALID_STATE, "claude turn already active")
         assert self._session is not None
         target_model = request.model if request.model is not None else self._session.model
@@ -251,56 +297,106 @@ class ClaudeAdapter:
             await self._client.set_model(target_model)
             self._active_model = target_model
         self._normalizer.begin_turn(request.turn_id)
-        self._steers.clear()
-        await self._client.query(request.prompt)
-        self._response_task = asyncio.create_task(
-            self._consume_response(),
-            name=f"claude-response-{request.turn_id}",
-        )
+        if self._interrupted.is_set():
+            # Interrupted before its prompt reached the CLI: the turn ends here.
+            self._normalizer.request_interrupt()
+            self._emit_now(
+                self._normalizer.fail_active_turn(
+                    error_code="interrupted", message="claude turn interrupted"
+                )
+            )
+            return
+        self._ensure_reader()
+        command = str(uuid4())
+        self._turn_commands = {command}
+        self._turn_reported = False
+        try:
+            await self._send(request.prompt, command, verbatim=False)
+        except BaseException:
+            # The caller learns from the error: the turn never started.
+            self._turn_commands.clear()
+            self._normalizer.fail_active_turn(error_code="provider_error", message="not sent")
+            raise
 
     async def steer(self, session: HarnessSession, request: SteerRequest) -> bool:
-        """Hold the steer for the running turn's next tool result, or its end.
+        """Send the steer to the CLI, which queues it as a user message.
 
-        Claude Code queues a message sent mid-turn and hands it to the model
-        after the next tool result in a form the model ignores, so the steer
-        goes in through the PostToolUse hook instead. A turn that ends first
-        runs the steer as its next query (``_consume_response``).
+        Claude Code hands a queued message to the model after the next tool
+        result. A native turn that ends first is followed by one the CLI runs
+        for the steer, which stays in the steered turn: the turn ends only once
+        the CLI reports each of its messages ended (``_on_lifecycle``). CLI
+        2.1.316 refuses a steer passed as PostToolUse hook context as a prompt
+        injection, so the steer goes in as a real user message.
         """
         self._require_session(session)
         if self._release is None or not self._release.capabilities.supports_steer:
             return False
         enforce_published_operation(self._release, mode="steer")
-        if (
-            self._response_task is None
-            or self._response_task.done()
-            or not self._normalizer.turn_active
-        ):
+        if not self._normalizer.turn_active or self._reader_task is None:
             return False
-        self._steers.append(request.prompt)
+        command = str(uuid4())
+        self._turn_commands.add(command)
+        try:
+            await self._send(request.prompt, command, verbatim=True)
+        except BaseException:
+            # The caller learns the steer failed: nothing waits for it.
+            self._turn_commands.discard(command)
+            self._leftovers.discard(command)
+            raise
         return True
 
-    async def _post_tool_use(
-        self, input_data: dict[str, Any], tool_use_id: str | None, context: Any
-    ) -> dict[str, Any]:
-        """Give the model the steers sent while the tool ran."""
-        del input_data, tool_use_id, context
-        if not self._steers:
-            return {}
-        text = "\n\n".join(self._steers)
-        self._steers.clear()
-        return {
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "additionalContext": f"The user sent this message while you were working: {text}",
-            }
+    async def _send(self, text: str, command: str, *, verbatim: bool) -> None:
+        """Queue ``text`` as the user message ``command`` names.
+
+        The CLI reports the message's lifecycle under that uuid. A verbatim
+        (``client_composed``) message is handed over as written: the CLI
+        neither runs a leading ``/`` as a command nor expands ``@path``
+        mentions, which a steer must not do; a prompt keeps both.
+        """
+        assert self._client is not None
+        message: dict[str, Any] = {
+            "type": "user",
+            "message": {"role": "user", "content": text},
+            "parent_tool_use_id": None,
+            "session_id": "default",
+            "uuid": command,
         }
+        if verbatim:
+            message["client_composed"] = True
+
+        async def _one() -> AsyncIterator[dict[str, Any]]:
+            yield message
+
+        await self._client.query(_one())
+
+    async def _await_leftovers(self) -> None:
+        """Wait for the CLI to end the messages an ended turn left behind.
+
+        The new turn's prompt would queue behind their native turns, whose
+        messages would land in it. Each is interrupted as it starts, so they
+        end within seconds; a CLI that never reports one ended would hold
+        every later turn, so past ``_LEFTOVER_TIMEOUT`` the turn starts anyway.
+        """
+        if self._no_leftovers.is_set():
+            return
+        try:
+            await asyncio.wait_for(self._no_leftovers.wait(), _LEFTOVER_TIMEOUT)
+        except TimeoutError:
+            logger.warning(
+                "claude never ended %d leftover user messages; starting the turn",
+                len(self._leftovers),
+            )
+            self._started -= self._leftovers
+            self._leftovers.clear()
+            self._no_leftovers.set()
+            self._leftover_stop_sent = False
 
     async def interrupt(self, session: HarnessSession) -> None:
         self._require_session(session)
         if self._release is not None and self._release.capabilities.supports_interrupt:
             enforce_published_operation(self._release, mode="interrupt")
         self._normalizer.request_interrupt()
-        self._steers.clear()
+        self._interrupted.set()
         for interaction_id, future in list(self._pending_interactions.items()):
             if not future.done():
                 future.set_result(
@@ -310,11 +406,16 @@ class ClaudeAdapter:
                     )
                 )
             del self._pending_interactions[interaction_id]
+        if self._held is not None:
+            # Between native turns nothing runs for the CLI to stop, and the
+            # turn's steers would start one: the turn ends on its last result.
+            self._finish_turn(self._held)
         if self._client is not None:
             try:
                 await self._client.interrupt()
             except Exception:
                 self._normalizer.cancel_interrupt()
+                self._interrupted.clear()
                 raise
 
     async def answer_interaction(
@@ -353,15 +454,18 @@ class ClaudeAdapter:
         if self._closed:
             return
         self._closed = True
+        self._cancel_held_timer()
+        # A submit waiting for leftovers wakes and finds the session closed.
+        self._no_leftovers.set()
         if (
-            self._response_task is not None
-            and self._response_task is not asyncio.current_task()
-            and not self._response_task.done()
+            self._reader_task is not None
+            and self._reader_task is not asyncio.current_task()
+            and not self._reader_task.done()
         ):
-            self._response_task.cancel()
+            self._reader_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._response_task
-        self._response_task = None
+                await self._reader_task
+        self._reader_task = None
         if self._client is not None:
             disconnect = getattr(self._client, "disconnect", None)
             aexit = getattr(self._client, "__aexit__", None)
@@ -452,14 +556,17 @@ class ClaudeAdapter:
             options["can_use_tool"] = self._can_use_tool_yolo if config.yolo else self._can_use_tool
             return options
         permission_mode = _permission_mode(config)
-        # Non-yolo matches every tool so the hook can force the broker ask;
-        # yolo only needs the Bash rewrite.
+        # The hook matches every tool, yolo included: it forces the broker ask
+        # outside yolo, and in every mode it denies the tools of a native turn
+        # that runs in no turn, which ``can_use_tool`` never sees in yolo or
+        # for ``acceptEdits``' file edits.
         hook = build_pre_tool_use_hook(
             yolo=config.yolo,
             sandbox_policy=config.sandbox_policy is not None,
             cwd=config.working_directory,
             accept_edits=permission_mode == "acceptEdits",
             plan=permission_mode == "plan",
+            turn_active=lambda: self._normalizer.turn_active,
         )
         return ClaudeAgentOptions(
             cwd=cwd,
@@ -475,76 +582,242 @@ class ClaudeAdapter:
             mcp_servers=_sdk_mcp_servers(config),
             hooks={
                 "PreToolUse": [
-                    HookMatcher(matcher="Bash" if config.yolo else None, hooks=[cast(Any, hook)]),
-                ],
-                "PostToolUse": [
-                    HookMatcher(matcher=None, hooks=[cast(Any, self._post_tool_use)]),
+                    HookMatcher(matcher=None, hooks=[cast(Any, hook)]),
                 ],
             },
         )
 
-    async def _consume_response(self) -> None:
-        assert self._client is not None
+    def _ensure_reader(self) -> None:
+        if self._reader_task is None or self._reader_task.done():
+            self._reader_task = asyncio.create_task(self._read_native(), name="claude-native")
+
+    async def _read_native(self) -> None:
+        """Read the CLI's messages, one at a time, until the session closes.
+
+        One reader that no wait ever cancels, so no message is lost between
+        native turns. A failed stream fails the active turn and is read again;
+        a protocol fault, or a stream that ends, ends the session.
+        """
+        failures = 0
         try:
-            while True:
-                saw_result = False
-                steered = False
-                async for message in self._client.receive_response():
-                    raw = self._coerce_message(message)
-                    if raw is None:
-                        continue
-                    try:
-                        parsed = parse_claude_message(raw)
-                    except Exception as exc:
-                        raise DomainError(
-                            ErrorCode.UNSUPPORTED_NATIVE_EVENT,
-                            f"unsupported claude message: {exc}",
-                        ) from exc
-                    if raw.get("type") == "result":
-                        saw_result = True
-                        if (
-                            self._steers
-                            and isinstance(parsed, ClaudeResultMessage)
-                            and self._normalizer.can_continue(parsed)
-                        ):
-                            # No tool result came to carry the steer: run it as
-                            # the turn's next query.
-                            await self._emit_many(self._normalizer.continue_after(parsed))
-                            steered = True
-                            continue
-                    events = self._normalizer.on_message(parsed)
-                    await self._emit_many(events)
-                if not saw_result:
-                    raise DomainError(
-                        ErrorCode.PROTOCOL_ERROR,
-                        "claude response ended without ResultMessage",
+            while not self._closed:
+                try:
+                    async for message in self._native_messages():
+                        failures = 0
+                        await self._on_native(message)
+                except DomainError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    failures += 1
+                    logger.warning("claude message stream failed: %s", exc)
+                    self._end_turn(
+                        self._normalizer.fail_active_turn(
+                            error_code="provider_error", message=str(exc)
+                        ),
+                        stop=True,
                     )
-                if not steered:
-                    return
-                prompt = "\n\n".join(self._steers)
-                self._steers.clear()
-                await self._client.query(prompt)
+                    if failures < _STREAM_RETRIES:
+                        continue
+                    raise DomainError(
+                        ErrorCode.PROTOCOL_ERROR, "claude message stream keeps failing"
+                    ) from exc
+                if not self._closed:
+                    raise DomainError(ErrorCode.PROTOCOL_ERROR, "claude message stream ended")
         except asyncio.CancelledError:
             return
         except DomainError as exc:
             logger.warning("claude response rejected: %s", exc.message)
-            await self._emit_many(
-                self._normalizer.fail_active_turn(
-                    error_code=exc.code.value,
-                    message=exc.message,
-                )
+            self._end_turn(
+                self._normalizer.fail_active_turn(error_code=exc.code.value, message=exc.message)
             )
-            # Protocol/schema faults make the response stream unusable. Publish
-            # the terminal event first, then let the runtime close this adapter.
-            await self._event_q.put(None)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("claude response consumer failed")
-            await self._emit_many(
-                self._normalizer.fail_active_turn(
-                    error_code="provider_error",
-                    message=str(exc),
-                )
+            # Protocol/schema faults make the stream unusable. Publish the
+            # terminal event first, then let the runtime close this adapter.
+            self._event_q.put_nowait(None)
+
+    def _native_messages(self) -> AsyncIterator[Any]:
+        """The CLI's messages, its ``command_lifecycle`` reports included.
+
+        The SDK client drops message types it does not model, the lifecycle
+        reports among them, so the adapter reads the SDK's raw stream
+        (``_query``, of the pinned SDK) and parses the rest as the client
+        does. A client that is not the SDK's streams its messages itself.
+        """
+        client = self._client
+        if not isinstance(client, ClaudeSDKClient):
+            return aiter(cast(Any, client).receive_messages())
+        query = getattr(client, "_query", None)
+        if query is None:
+            raise DomainError(
+                ErrorCode.PROVIDER_INCOMPATIBLE, "claude SDK client exposes no message stream"
             )
+        from claude_agent_sdk._internal.message_parser import parse_message
+
+        async def _messages() -> AsyncIterator[Any]:
+            async for data in query.receive_messages():
+                if isinstance(data, dict) and data.get("type") == "command_lifecycle":
+                    yield data
+                    continue
+                message = parse_message(data)
+                if message is not None:
+                    yield message
+
+        return _messages()
+
+    async def _on_native(self, message: Any) -> None:
+        raw = self._coerce_message(message)
+        if raw is None:
+            return
+        if raw.get("type") == "command_lifecycle":
+            try:
+                report = ClaudeCommandLifecycle.model_validate(raw)
+            except Exception as exc:
+                raise DomainError(
+                    ErrorCode.UNSUPPORTED_NATIVE_EVENT,
+                    f"unsupported claude command lifecycle: {exc}",
+                ) from exc
+            await self._on_lifecycle(report)
+            return
+        try:
+            parsed = parse_claude_message(raw)
+        except Exception as exc:
+            raise DomainError(
+                ErrorCode.UNSUPPORTED_NATIVE_EVENT,
+                f"unsupported claude message: {exc}",
+            ) from exc
+        if not self._normalizer.turn_active:
+            # A leftover's native turn (interrupted as it starts), or what
+            # trails a turn that ended early. Its end lets the next one be
+            # interrupted too.
+            if isinstance(parsed, ClaudeResultMessage):
+                self._leftover_stop_sent = False
+            return
+        if self._held is not None and not isinstance(parsed, ClaudeSystemMessage):
+            # Another native turn of the turn runs: the held result was not its last.
+            self._continue_held()
+        if isinstance(parsed, ClaudeResultMessage):
+            self._on_result(parsed)
+            return
+        await self._emit_many(self._normalizer.on_message(parsed))
+
+    def _on_result(self, result: ClaudeResultMessage) -> None:
+        """End the turn on a native turn's result, or hold it while its messages run."""
+        if (
+            self._normalizer.interrupt_requested
+            or result.is_error
+            or not self._turn_commands
+            or not self._turn_reported
+        ):
+            if not self._turn_reported and self._turn_commands:
+                logger.warning("claude reported no message lifecycle; its result ends the turn")
+            self._finish_turn(result)
+            return
+        self._held = result
+        # Its native turn is over: its message completes now, whatever follows.
+        self._emit_now(self._normalizer.close_streams())
+        self._held_timer = asyncio.get_running_loop().call_later(
+            _LIFECYCLE_TIMEOUT, self._lifecycle_overdue, result
+        )
+
+    async def _on_lifecycle(self, report: ClaudeCommandLifecycle) -> None:
+        command = report.command_uuid
+        if command in self._turn_commands:
+            self._turn_reported = True
+        if report.state == "started":
+            self._started.add(command)
+            if command in self._turn_commands and self._held is not None:
+                # The CLI runs the turn's next native turn for this steer.
+                self._continue_held()
+            elif command in self._leftovers:
+                await self._stop_leftovers()
+            return
+        if report.state not in _FINAL_STATES:
+            return
+        self._started.discard(command)
+        if command in self._leftovers:
+            self._leftovers.discard(command)
+            if not self._leftovers:
+                self._no_leftovers.set()
+                self._leftover_stop_sent = False
+            return
+        if command in self._turn_commands:
+            self._turn_commands.discard(command)
+            if not self._turn_commands and self._held is not None:
+                self._finish_turn(self._held)
+
+    def _continue_held(self) -> None:
+        """The held result closes one native turn of a turn that goes on."""
+        held = self._held
+        assert held is not None
+        self._held = None
+        self._cancel_held_timer()
+        self._emit_now(self._normalizer.continue_after(held))
+
+    def _lifecycle_overdue(self, result: ClaudeResultMessage) -> None:
+        if self._held is result:
+            logger.warning(
+                "claude never ended %d user messages of the turn; ending it on its last result",
+                len(self._turn_commands),
+            )
+            self._finish_turn(result)
+
+    def _finish_turn(self, result: ClaudeResultMessage) -> None:
+        """End the active turn on ``result``; its messages still running become leftovers."""
+        self._held = None
+        self._cancel_held_timer()
+        try:
+            events = self._normalizer.on_message(result)
+        except DomainError as exc:
+            logger.warning("claude result rejected: %s", exc.message)
+            self._end_turn(
+                self._normalizer.fail_active_turn(error_code=exc.code.value, message=exc.message)
+            )
+            self._event_q.put_nowait(None)
+            return
+        self._end_turn(events)
+
+    def _end_turn(self, events: list[HarnessEvent], *, stop: bool = False) -> None:
+        """Publish the turn's terminal events and leave its open messages to the drain.
+
+        Messages of a turn the CLI never reported are not waited for: no
+        report would end them either. ``stop`` interrupts at once whatever
+        the CLI may still run for the turn, as after a failed stream.
+        """
+        self._held = None
+        self._cancel_held_timer()
+        self._emit_now(events)
+        commands, self._turn_commands = self._turn_commands, set()
+        if not commands or not self._turn_reported:
+            return
+        self._leftovers |= commands
+        self._no_leftovers.clear()
+        if stop:
+            # The stream failed mid-turn: the CLI may still run its native turn.
+            # (After a result none runs; a leftover is stopped as it starts.)
+            asyncio.get_running_loop().create_task(self._interrupt_cli())
+
+    async def _stop_leftovers(self) -> None:
+        """Interrupt the native turn the CLI starts for leftover messages, once.
+
+        The CLI may report several leftovers started for one native turn;
+        that native turn's result lets the next one be interrupted.
+        """
+        if self._leftover_stop_sent:
+            return
+        self._leftover_stop_sent = True
+        await self._interrupt_cli()
+
+    async def _interrupt_cli(self) -> None:
+        if self._client is None:
+            return
+        try:
+            await self._client.interrupt()
+        except Exception:  # noqa: BLE001
+            logger.warning("claude leftover native turn not interrupted")
+
+    def _cancel_held_timer(self) -> None:
+        if self._held_timer is not None:
+            self._held_timer.cancel()
+            self._held_timer = None
 
     async def _can_use_tool(
         self,
@@ -552,6 +825,9 @@ class ClaudeAdapter:
         tool_input: dict[str, Any],
         context: Any,
     ) -> Any:
+        if not self._normalizer.turn_active:
+            # A native turn the CLI runs for a leftover steer is no turn's.
+            return self._to_permission_result(ApprovalDecision.CANCEL)
         if tool_name == "AskUserQuestion":
             # Asking is not a side effect: publish the questions themselves,
             # not an approval that cannot carry the answers.
@@ -590,6 +866,8 @@ class ClaudeAdapter:
         context: Any,
     ) -> Any:
         del context
+        if not self._normalizer.turn_active:
+            return self._to_permission_result(ApprovalDecision.CANCEL)
         if tool_name != "AskUserQuestion":
             return self._to_permission_result(
                 ApprovalDecision.ALLOW_ONCE,
@@ -694,6 +972,15 @@ class ClaudeAdapter:
         if name in {"RateLimitEvent"}:
             # Advisory SDK events; not part of the turn message model.
             return None
+        if name == "ConversationResetMessage":
+            # ``/clear`` and the like replace the transcript, and the messages
+            # after it carry a new native session the binding cannot follow.
+            raise DomainError(
+                ErrorCode.PROTOCOL_ERROR,
+                "claude conversation was reset (for example by /clear); "
+                "the session's native transcript is gone",
+                details={"session_id": getattr(message, "session_id", None)},
+            )
         if name == "ResultMessage":
             return {
                 "type": "result",
@@ -792,6 +1079,10 @@ class ClaudeAdapter:
     async def _emit_many(self, events: list[HarnessEvent]) -> None:
         for event in events:
             await self._event_q.put(event)
+
+    def _emit_now(self, events: list[HarnessEvent]) -> None:
+        for event in events:
+            self._event_q.put_nowait(event)
 
     def _require_session(self, session: HarnessSession) -> None:
         if self._session is None:

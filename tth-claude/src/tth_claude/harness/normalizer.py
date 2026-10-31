@@ -119,12 +119,6 @@ class ClaudeNormalizer:
     def turn_active(self) -> bool:
         return self._active_turn_id is not None
 
-    def can_continue(self, msg: ClaudeResultMessage) -> bool:
-        """Whether a steer may continue the turn after this result instead of ending it."""
-        return (
-            self._active_turn_id is not None and not self._interrupt_requested and not msg.is_error
-        )
-
     def continue_after(self, msg: ClaudeResultMessage) -> list[HarnessEvent]:
         """Close a query's result without ending the turn: a steer runs as the next query.
 
@@ -139,6 +133,20 @@ class ClaudeNormalizer:
         if self._carried is not None:
             events.extend(self._usage.replace(self._active_turn_id, final=False, **self._carried))
         return events
+
+    def close_streams(self) -> list[HarnessEvent]:
+        """Complete the turn's open message and reasoning, as a native turn's end does.
+
+        For a result the adapter holds: the turn's next native turn, or its
+        end, follows, and completes nothing twice.
+        """
+        if self._active_turn_id is None:
+            return []
+        return self._close_open_streams()
+
+    @property
+    def interrupt_requested(self) -> bool:
+        return self._interrupt_requested
 
     def request_interrupt(self) -> None:
         if self._active_turn_id is not None:

@@ -36,12 +36,13 @@ def proxy_environment() -> ProxyEnvironment:
     return provider_environment(HarnessKind.CLAUDE)
 
 
-# What Claude Code CLI 2.1.88 calls besides inference; the gate passes with
-# each denied (2026-10-26).
+# What Claude Code CLI 2.1.88 and 2.1.316 call besides inference; the gate
+# passes with each denied (2026-10-26, 2026-10-31).
 _EXPECTED_DENIALS = tuple(
     ExpectedDenial("api.anthropic.com", path, why)
     for path, why in (
         ("/api/event_logging/batch", "telemetry"),
+        ("/api/event_logging/v2/batch", "telemetry (CLI 2.1.316)"),
         ("/api/eval/sdk-*", "feature flags; the CLI falls back to its defaults"),
         ("/api/claude_cli/bootstrap", "startup configuration; the CLI falls back to defaults"),
         ("/api/claude_code_grove", "an account notice check"),

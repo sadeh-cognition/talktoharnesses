@@ -12,7 +12,7 @@ from tth_types.harness import HarnessConfiguration
 from tth_claude.harness.probe import probe_claude
 
 
-def _sdk(version: str = "0.1.53") -> SimpleNamespace:
+def _sdk(version: str = "0.2.176") -> SimpleNamespace:
     class _Options:
         def __init__(self, **_kwargs: object) -> None:
             pass
@@ -53,7 +53,7 @@ async def test_bundled_cli_probe_success_and_import_edges(
         "_import_claude_sdk",
         _sdk,
     )
-    monkeypatch.setattr(probe_mod, "_bundled_cli_version", lambda: "2.1.88")
+    monkeypatch.setattr(probe_mod, "_bundled_cli_version", lambda: "2.1.316")
     caps, release = await probe_claude(
         HarnessConfiguration(
             kind=HarnessKind.CLAUDE,
@@ -95,7 +95,7 @@ async def test_bundled_cli_probe_success_and_import_edges(
     monkeypatch.setattr(
         probe_mod,
         "_import_claude_sdk",
-        lambda: SimpleNamespace(__version__="0.1.53"),
+        lambda: SimpleNamespace(__version__="0.2.176"),
     )
     monkeypatch.setattr(probe_mod, "_bundled_cli_version", _bundled_fail)
     with pytest.raises(DomainError):
@@ -119,7 +119,7 @@ async def test_probe_takes_an_empty_mode_as_the_default(
     from tth_claude.harness import probe as probe_mod
 
     monkeypatch.setattr(probe_mod, "_import_claude_sdk", _sdk)
-    monkeypatch.setattr(probe_mod, "_bundled_cli_version", lambda: "2.1.88")
+    monkeypatch.setattr(probe_mod, "_bundled_cli_version", lambda: "2.1.316")
     caps, _ = await probe_claude(
         HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp", mode=mode)
     )

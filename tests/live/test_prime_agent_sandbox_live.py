@@ -43,9 +43,9 @@ async def test_live_prime_agent_through_tth_docker_sandbox(live_http: LiveHttp) 
             working_directory=str(live_http.workspace),
             model=os.environ.get("TALKTOHARNESSES_PRIME_AGENT_MODEL"),
         ),
-        # Prime Agent asks through TTH's injected tool; it has no approvals,
-        # no RTK, and no MCP support.
-        question_tool="request_user_input",
+        # Prime Agent 0.10 loads no extensions, so it asks no structured
+        # questions; it has no approvals, no RTK, and no MCP support.
+        question_tool=None,
         rtk=None,
         features=frozenset({"steer", "interrupt", "effort"}),
         # Its session file names each reply's model and its thinking level.
@@ -55,11 +55,11 @@ async def test_live_prime_agent_through_tth_docker_sandbox(live_http: LiveHttp) 
         min_create_interactions=0,
         min_resume_interactions=0,
         use_shell=False,
-        # Its ipython kernel tries `uv python install`, which the sandbox has
-        # no egress for; the gate runs no Python.
+        # Prime Agent 0.10 refreshes its model and plugin catalogs from
+        # PrimeIntellect-ai/prime-agent-catalog; denied, it serves the bundled
+        # catalog. Its Python kernel is built into the image (no uv download).
         expected_denials=(
-            ExpectedDenial("github.com", why="uv python install"),
-            ExpectedDenial("releases.astral.sh", why="uv python install"),
+            ExpectedDenial("raw.githubusercontent.com", why="catalog refresh; bundled catalog"),
         ),
         prompt_fn=unique_text_prompt,
     )

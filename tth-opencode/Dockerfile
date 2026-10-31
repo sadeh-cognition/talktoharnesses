@@ -43,7 +43,7 @@ RUN git config --system user.name "Agentbahn Sandbox Agent" \
 # UV_PROJECT_ENVIRONMENT once let an agent's `uv run` replace the service venv.
 COPY --from=uv /uv /bin/uv
 
-ARG OPENCODE_VERSION=1.18.19
+ARG OPENCODE_VERSION=1.19.5
 RUN npm install -g opencode-ai@${OPENCODE_VERSION} \
     && chown -R ${UID}:${GID} /usr/lib/node_modules/opencode-ai
 # OpenCode installs its plugin API on first launch. Seed it in the home image

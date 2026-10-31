@@ -116,6 +116,32 @@ async def test_pre_tool_use_hook_in_yolo_only_rewrites(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "modes",
+    [{"yolo": True}, {"yolo": False, "accept_edits": True}, {"yolo": False}],
+    ids=["yolo", "accept-edits", "default"],
+)
+async def test_pre_tool_use_hook_denies_every_tool_outside_a_turn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, modes: dict[str, bool]
+) -> None:
+    _install_fake_rtk(monkeypatch, tmp_path, REWRITE_SCRIPT)
+    active = False
+    hook = build_pre_tool_use_hook(**modes, turn_active=lambda: active)
+    for tool_name, tool_input in (
+        ("Bash", {"command": "git status"}),
+        ("Write", {"file_path": "/tmp/x", "content": "y"}),
+        ("Read", {"file_path": "/tmp/x"}),
+    ):
+        output = await hook({"tool_name": tool_name, "tool_input": tool_input}, "t", None)
+        assert output["hookSpecificOutput"]["permissionDecision"] == "deny", tool_name
+        assert "updatedInput" not in output["hookSpecificOutput"]
+    active = True
+    write = {"tool_name": "Write", "tool_input": {"file_path": "/tmp/x", "content": "y"}}
+    output = await hook(write, "t", None)
+    assert output["hookSpecificOutput"].get("permissionDecision") != "deny"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("yolo", [False, True])
 async def test_command_guard_checks_rewritten_input_and_denies_even_in_yolo(
     monkeypatch: pytest.MonkeyPatch,

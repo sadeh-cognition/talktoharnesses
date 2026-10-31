@@ -76,7 +76,7 @@ class FakeAdapter:
     async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
         return HarnessCapabilities(
             kind=HarnessKind.CLAUDE,
-            version="0.1.53+cli-2.0.10",
+            version="0.2.176+cli-2.0.10",
             supports_resume=True,
             supports_interrupt=True,
         )

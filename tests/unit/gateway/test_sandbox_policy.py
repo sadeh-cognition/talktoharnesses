@@ -307,6 +307,57 @@ def test_claude_oauth_metadata_passes_through_and_tokens_become_handles(tmp_path
     assert "real-" not in json.dumps(document)
 
 
+def test_grok_login_metadata_passes_through_and_tokens_become_handles(tmp_path: Path) -> None:
+    path = tmp_path / "auth.json"
+    login = {
+        "key": "real-key",
+        "refresh_token": "real-refresh",
+        "auth_mode": "oidc",
+        "team_id": "team",
+        "team_zero_data_retention": False,
+        "coding_data_retention_opt_out": False,
+        "coding_data_team": "personal",
+        "expires_at": "2026-11-01T00:00:00Z",
+    }
+    atomic_json(path, {"https://auth.x.ai::client": login})
+    _, document = CredentialVault(kind=HarnessKind.GROK, seed="scope", auth_file=path).snapshot()
+    assert document is not None
+    copied = document["https://auth.x.ai::client"]
+    metadata = {k: v for k, v in login.items() if k not in {"key", "refresh_token"}}
+    assert {key: copied[key] for key in metadata} == metadata
+    assert "real-" not in json.dumps(document)
+
+
+def test_prime_agent_login_keeps_only_providers_its_sandbox_may_reach(tmp_path: Path) -> None:
+    path = tmp_path / "auth.json"
+    team = {
+        "createdAt": "2026-08-08T00:00:00Z",
+        "name": "Team",
+        "role": "owner",
+        "slug": "team",
+        "teamId": "team-1",
+    }
+    atomic_json(
+        path,
+        {
+            "cursor": {"type": "api_key", "key": "real-cursor"},
+            "prime-inference": {"type": "api_key", "key": "real-prime", "primeTeam": team},
+        },
+    )
+    vault = CredentialVault(kind=HarnessKind.PRIME_AGENT, seed="scope", auth_file=path)
+    _, document = vault.snapshot()
+    assert document is not None
+    # Another provider's key never enters a Prime Agent sandbox.
+    assert sorted(document) == ["prime-inference"]
+    assert document["prime-inference"]["primeTeam"] == team
+    handle = document["prime-inference"]["key"]
+    assert vault.substitute(handle, "prime") == "real-prime"
+    assert "real-" not in json.dumps(document)
+    atomic_json(path, {"cursor": {"type": "api_key", "key": "real-cursor"}})
+    with pytest.raises(UnsupportedCredential):
+        CredentialVault(kind=HarnessKind.PRIME_AGENT, seed="scope", auth_file=path).snapshot()
+
+
 def test_muse_api_key_uses_fixed_private_gateway_and_rejects_custom_origins(tmp_path: Path) -> None:
     vault = CredentialVault(
         kind=HarnessKind.MUSE, seed="scope", api_keys={"META_API_KEY": "real-key"}

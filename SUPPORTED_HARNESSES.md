@@ -33,7 +33,7 @@ are accepted; `latest_verified` is advisory only.
 
 - Adapter version: `2026.8.5`
 - Floor: CLI `>= 2026.08.04` on linux
-- Latest verified: `2026.08.11-e8db854` on linux
+- Latest verified: `2026.10.22-27dcf5f` on linux
 - Models and efforts are discovered at probe from the installed CLI.
 - Modes: the values of the session's ACP `mode` config option, read at probe.
 - ACP: v1
@@ -46,13 +46,13 @@ are accepted; `latest_verified` is advisory only.
 
 ### Notes
 
-- Live create/resume, permissions, model-family selection, parameter selection, and Agent/Plan/Ask selection proven on linux. Interrupt and multi-interaction are published for the same linux gate. Tested Cursor Agent releases 2026.08.04, 2026.08.11, and 2026.08.25 omit token usage from ACP, so the live gate is a strict expected failure on its token-usage check and runs every other step. Cursor Agent does not run RTK's hooks.json hook in ACP mode.
+- Live create/resume, permissions, model-family selection, parameter selection, and Agent/Plan/Ask selection proven on linux. Interrupt and multi-interaction are published for the same linux gate. Tested Cursor Agent releases 2026.08.04, 2026.08.11, 2026.08.25, and 2026.10.22 omit token usage from ACP, so the live gate is a strict expected failure on its token-usage check and runs every other step. Cursor Agent does not run RTK's hooks.json hook in ACP mode.
 
 ## Codex
 
 - Adapter version: `2026.8.5`
-- Floor: SDK `0.159.2` + `openai-codex-cli-bin` `0.159.2` (exact) on linux
-- Latest verified: `codex-openai-codex-0.159.2` on linux
+- Floor: SDK `0.163.0` + `openai-codex-cli-bin` `0.163.0` (exact) on linux
+- Latest verified: `codex-openai-codex-0.163.0` on linux
 - Models and efforts are discovered at probe from the installed CLI.
 - Modes: `read_only`, `workspace_write` and `full_access`, applied as the sandbox level.
 
@@ -69,8 +69,8 @@ are accepted; `latest_verified` is advisory only.
 ## Claude Code
 
 - Adapter version: `2026.8.5`
-- Floor: SDK `0.1.53` + CLI `>= 2.1.88` on linux
-- Latest verified: `claude-agent-sdk-0.1.53-bundled-2.1.88` on linux
+- Floor: SDK `0.2.176` + CLI `>= 2.1.316` on linux
+- Latest verified: `claude-agent-sdk-0.2.176-bundled-2.1.316` on linux
 - Models and efforts are discovered at probe from the installed CLI.
 - Modes: `default`, `acceptEdits` and `plan`, applied as the CLI's permission mode (`bypassPermissions` is `yolo`).
 
@@ -82,13 +82,13 @@ are accepted; `latest_verified` is advisory only.
 
 ### Notes
 
-- Live create/resume/interaction proven on linux with SDK-bundled Claude Code CLI. Interrupt, multi-interaction and steer are published for the same linux gate. A steer reaches the model through the PostToolUse hook after the next tool result, or as the turn's next query when the turn ends first. Nested activity is not published: adapters do not emit activity_started. The SDK remains a pinned split dependency; explicit CLI paths at or above the floor are accepted. Modes default, acceptEdits and plan set the SDK permission mode; bypassPermissions is reserved for yolo. Allow-for-session grants are scoped to the CLI session and never written to settings files.
+- Live create/resume/interaction proven on linux with SDK-bundled Claude Code CLI. Interrupt, multi-interaction and steer are published for the same linux gate. A steer goes to the CLI as a queued user message, which reaches the model after the next tool result, or as a native turn of its own (kept in the steered turn) when the turn ends first. The turn ends once the CLI reports each of its user messages (sent with their own uuid) completed or cancelled in its command_lifecycle frames, which the adapter reads from the pinned SDK's raw message stream. Nested activity is not published: adapters do not emit activity_started. The SDK remains a pinned split dependency; explicit CLI paths at or above the floor are accepted. The floor is CLI 2.1.316, the CLI the queued steer was verified on; CLI 2.1.88's model ignored a queued message. Modes default, acceptEdits and plan set the SDK permission mode; bypassPermissions is reserved for yolo. Allow-for-session grants are scoped to the CLI session and never written to settings files.
 
 ## OpenCode
 
 - Adapter version: `2026.8.5`
 - Floor: CLI `>= 1.2.27` on linux
-- Latest verified: `opencode-1.18.19` on linux
+- Latest verified: `opencode-1.19.5` on linux
 - Models and efforts are discovered at probe from the installed CLI.
 - Modes: the selectable primary agents `opencode agent list` reports, read at probe.
 
@@ -105,8 +105,8 @@ are accepted; `latest_verified` is advisory only.
 ## Prime Agent
 
 - Adapter version: `2026.8.5`
-- Floor: CLI `>= 0.7.1` on linux
-- Latest verified: `prime-agent-0.7.1` on linux
+- Floor: CLI `>= 0.10.2` on linux
+- Latest verified: `prime-agent-0.10.2` on linux
 - Models and efforts are discovered at probe from the installed CLI.
 - Modes: none; any mode is rejected (effort replaced it).
 - Transport: JSONL RPC
@@ -119,7 +119,7 @@ are accepted; `latest_verified` is advisory only.
 
 ### Notes
 
-- Uses Prime Agent's official JSONL RPC mode. Create, resume, steer, and interrupt are published for the linux live gate.
+- Uses Prime Agent's official JSONL RPC mode of the native build (0.10), run directly rather than through its npm launcher. Create, resume, steer, and interrupt are published for the linux live gate. The native build loads no extensions, so Prime Agent asks no structured questions; its one tool is a Python REPL.
 
 ## Muse Code
 

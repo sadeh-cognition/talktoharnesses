@@ -315,7 +315,7 @@ def _patch_probe(monkeypatch: Any, kind: HarnessKind) -> None:
     async def probe_prime_agent(config: HarnessConfiguration):
         from tth_prime_agent.harness.compatibility import match_release
 
-        release = match_release("0.7.1", platform="linux")
+        release = match_release("0.10.2", platform="linux")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_prime_agent.harness.adapter.probe_prime_agent", probe_prime_agent)

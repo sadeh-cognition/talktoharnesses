@@ -44,14 +44,26 @@ RUN git config --system user.name "Agentbahn Sandbox Agent" \
 COPY --from=uv /uv /bin/uv
 
 # prime-agent is not published to the npm registry; releases ship as tarballs.
-ARG PRIME_AGENT_VERSION=0.7.1
+# Since 0.10 the package is only a launcher that installs the native build on
+# its first run (PRIME_AGENT_AGENT_INSTALL); the split runs that build directly.
+ARG PRIME_AGENT_VERSION=0.10.2
 ARG PRIME_AGENT_RELEASES=https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev/releases
 RUN npm install -g \
       "${PRIME_AGENT_RELEASES}/v${PRIME_AGENT_VERSION}/prime-agent-${PRIME_AGENT_VERSION}.tgz" \
-    && chown -R ${UID}:${GID} /usr/lib/node_modules/prime-agent
+    && mkdir -p /opt/harness/prime-agent \
+    && chown -R ${UID}:${GID} /usr/lib/node_modules/prime-agent /opt/harness/prime-agent
 
 USER agent
 ENV HOME=/home/agent
+
+ENV PRIME_AGENT_RUST_PREFIX=/opt/harness/prime-agent \
+    PRIME_AGENT_KERNEL_VENV=/opt/harness/prime-agent/kernel-venv \
+    PRIME_AGENT_TELEMETRY=0 \
+    TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE=/opt/harness/prime-agent/share/prime-agent/prime-agent
+RUN UV_PYTHON_INSTALL_DIR=/opt/harness/prime-agent/python prime-agent --version \
+    && "${TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE}" --version | grep -qF "${PRIME_AGENT_VERSION}" \
+    && test -x "${PRIME_AGENT_KERNEL_VENV}/bin/python" \
+    && ! test -e "${HOME}/.prime/agent/kernel-venv"
 
 # Per-kind from here on. Layers are ordered by change frequency: locked
 # third-party dependencies, then the shared schemas, then the service source.
