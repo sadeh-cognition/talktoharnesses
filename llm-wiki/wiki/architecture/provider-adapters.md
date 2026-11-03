@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/architecture
   - audience/developer
-last_verified: 2026-09-25
-verified_against_commit: 3643af2
+last_verified: 2026-11-01
+verified_against_commit: bcdb67dcd446d9a4a1ad91efcbe1497d36973381
 ---
 
 # Provider Adapters
@@ -48,6 +48,21 @@ checks, and non-admission retries. Approval delivery shares the first decision's
 outcome across concurrent calls and replay.
 Implementation evidence: `tth-muse/src/tth_muse/harness/`. Protocol fixtures and
 adapter tests: `tth-muse/tests/test_muse.py`.
+
+Antigravity runs `agy acp --disable-telemetry` (plus
+`--dangerously-skip-permissions` in yolo) as a supervised process, like Cursor's
+ACP split, with its own allowlist (`antigravity_acp_protocol`): agy's tool-call
+updates carry its tool `name` and `args` beside the ACP fields, permission
+requests repeat the whole tool call, and `elicitation/create` is the one extra
+inbound request. A `run_command` approval carries the command line as its
+command action; `view_file`, `edit_file` and `delete_file` approvals carry a
+file action, `read_url_content` and `search_web` a network action. A session
+request answered `-32000` authenticates once with `gemini-api-key` when
+`GEMINI_API_KEY` is set (a seeded Google login signs in silently before that).
+Allow-for-session grants ignore agy's per-call `toolSummary` and
+`WaitMsBeforeAsync`, so the same command is covered when asked again.
+Implementation evidence: `tth-antigravity/src/tth_antigravity/`. Tests:
+`tth-antigravity/tests/` (fake `agy acp` process and recorded 1.4.12 frames).
 
 Codex's MCP tool confirmation elicitations are parsed in its adapter-owned
 schemas and normalized into existing approval interactions. Responses use the

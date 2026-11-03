@@ -50,6 +50,7 @@ SPLITS: tuple[Split, ...] = (
     Split("opencode", "opencode"),
     Split("prime-agent", "prime-agent"),
     Split("muse", "muse"),
+    Split("antigravity", "agy"),
     Split("claude", None),
     Split("codex", None),
 )

@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/adapters
   - status/partially-implemented
-last_verified: 2026-09-10
-verified_against_commit: aba89791044fd897c152452cccec4d32382058f9
+last_verified: 2026-11-01
+verified_against_commit: bcdb67dcd446d9a4a1ad91efcbe1497d36973381
 sources:
   - raw/product/harness-token-usage-requirements.md
   - raw/engineering/live-testing-token-usage.md
@@ -58,7 +58,12 @@ the running reports omit that category too. OpenCode aggregates unique
 `step-finish` parts and reconciles message history before terminal. Prime Agent
 aggregates assistant-message usage. Muse Code accumulates MSP per-completion
 usage for the active turn and is superseded by the aggregate its terminal frame
-reports. These six providers produce the existing canonical `usage_updated`
+reports. Antigravity reports the turn's tokens on the ACP prompt response
+(`inputTokens`, `outputTokens`, `cachedReadTokens`, `totalTokens`), which the
+shared ACP normalizer maps when the turn ends. A count of 0 is reported as 0
+(agy's `cachedReadTokens` is 0 on every recorded response); before a code
+review (2026-11-01) the normalizer read each field as the first truthy alias
+and reported it as unknown. These seven providers produce the existing canonical `usage_updated`
 payload before a successful turn terminal.
 
 Because a turn reports many times, `tth.usage_observations` counts reports
@@ -68,8 +73,8 @@ reported, and `tth.token_cost` carries reported cost alone so the two are not
 mixed in one distribution. A provider that reports no total has its input and
 output added for that metric only; the canonical payload still omits it.
 
-Grok, Claude, and Codex report while a turn runs; OpenCode, Prime Agent, and
-Cursor report only once the turn ends. The ACP `usage_update` branch Grok's
+Grok, Claude, and Codex report while a turn runs; OpenCode, Prime Agent,
+Antigravity, and Cursor report only once the turn ends. The ACP `usage_update` branch Grok's
 normalizer inherits is not exercised by shipped Grok builds, and any
 session-notification kind other than `response_completed` and `turn_completed`
 that carries usage is logged rather than mapped, so a further signal is

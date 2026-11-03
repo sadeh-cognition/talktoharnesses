@@ -1,6 +1,6 @@
 // Bake definition for the tth-<kind> split service images.
 //
-//   docker buildx bake            # all seven, in parallel (run from the repo root)
+//   docker buildx bake            # all eight, in parallel (run from the repo root)
 //   docker buildx bake claude     # one kind
 //
 // deploy/build-splits.sh wraps this and fills in TAG/HOST_UID/HOST_GID; the proxy's
@@ -18,7 +18,7 @@ group "default" {
 
 target "split" {
   name     = kind
-  matrix   = { kind = ["grok", "cursor", "codex", "claude", "opencode", "prime-agent", "muse"] }
+  matrix   = { kind = ["grok", "cursor", "codex", "claude", "opencode", "prime-agent", "muse", "antigravity"] }
   context  = "tth-${kind}"
   tags     = ["tth-${kind}:${TAG}"]
   args     = { UID = HOST_UID, GID = HOST_GID }

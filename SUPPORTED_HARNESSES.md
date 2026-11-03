@@ -138,3 +138,22 @@ are accepted; `latest_verified` is advisory only.
 ### Notes
 
 - Uses the official Muse Session Protocol v1 over muse serve. Models come from model/list; mode and effort discovery are not exposed by MSP. Approval-ledger durability errors after resume reproduce with the official SDK on Muse 1.0.3-R2198.1; the live delivery gate fails and latest_verified remains unset.
+
+## Antigravity
+
+- Adapter version: `2026.8.5`
+- Floor: CLI `>= 1.4.12` on linux
+- Latest verified: `agy-1.4.12` on linux
+- Models and efforts are discovered at probe from the installed CLI.
+- Modes: the values of the session's ACP `mode` config option, read at probe; agy 1.4.12 advertises none, so any mode other than `default` is rejected.
+- ACP: v1
+
+### Adapter capabilities
+
+| Resume | Interrupt | Steer | Multi-interaction | Nested | MCP servers |
+| --- | --- | --- | --- | --- | --- |
+| yes | yes | no | yes | no | yes |
+
+### Notes
+
+- Live create/resume, approvals, allow-for-session, structured questions, rules, MCP, per-turn model, effort, interrupt and multi-interaction proven on linux through agy acp, the CLI's ACP stdio server, on a Google login seeded through the gateway. Permissions arrive as session/request_permission with one-time allow and deny options; ask_question arrives as an elicitation/create form. Model and thinking level are ACP configuration options; the ACP server advertises no modes. ACP has no mid-turn message, so steer is not published.

@@ -3,7 +3,7 @@
 
 The split images share everything except the harness CLI they embed. Keeping the
 common instructions byte-identical, in the same order, lets BuildKit reuse the base
-layers across all seven images in one bake run, and a ``--check`` run in the static
+layers across all eight images in one bake run, and a ``--check`` run in the static
 gate stops the copies drifting apart the way the vendored modules once did.
 
 Usage: ``python scripts/render_dockerfiles.py [--check]``. Exit status 1 when a
@@ -129,6 +129,37 @@ RUN UV_PYTHON_INSTALL_DIR=/opt/harness/prime-agent/python prime-agent --version 
     && test -x "${PRIME_AGENT_KERNEL_VENV}/bin/python" \\
     && ! test -e "${HOME}/.prime/agent/kernel-venv\""""
 
+# Pinned versioned artifact, checked against its SHA-512: the antigravity.google
+# install script always installs the latest release, but the adapter validates
+# agy's ACP messages strictly, so an unverified release could break it on a
+# rebuild. This is the archive the installer's manifest names for the release
+# (antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/
+# linux_x64.json); the installer's own last step, shell profile setup, is not
+# needed. TTH refuses executables not owned by the effective UID, so the
+# install is chowned to the service user. Self-updates cannot reach the
+# release server: the sandbox gateway admits only the model routes.
+_ANTIGRAVITY_SHA512 = (
+    "ea01c73b772187bca928852cf96235f0d846d6da5ebdac188b9ae719597465737f"
+    "325540d483ee5f3f62d151029001713344972a187ddfb98cc7b97f7204b7f4"
+)
+ANTIGRAVITY_INSTALL = f"""\
+ARG ANTIGRAVITY_VERSION=1.4.12
+ARG ANTIGRAVITY_BUILD=4768735748292608
+ARG ANTIGRAVITY_SHA512={_ANTIGRAVITY_SHA512}
+ARG ANTIGRAVITY_DOWNLOADS=https://storage.googleapis.com/antigravity-public/antigravity-cli
+RUN mkdir -p /opt/harness/antigravity \\
+    && release="${{ANTIGRAVITY_VERSION}}-${{ANTIGRAVITY_BUILD}}" \\
+    && curl -fSL -o /tmp/agy.tar.gz \\
+       "${{ANTIGRAVITY_DOWNLOADS}}/${{release}}/linux-x64/cli_linux_x64.tar.gz" \\
+    && echo "${{ANTIGRAVITY_SHA512}}  /tmp/agy.tar.gz" | sha512sum -c - \\
+    && tar -xzf /tmp/agy.tar.gz -C /opt/harness/antigravity antigravity \\
+    && mv /opt/harness/antigravity/antigravity /opt/harness/antigravity/agy \\
+    && rm /tmp/agy.tar.gz \\
+    && chown -R ${{UID}}:${{GID}} /opt/harness/antigravity \\
+    && chmod -R a+rX /opt/harness/antigravity \\
+    && /opt/harness/antigravity/agy --version | grep -qF "${{ANTIGRAVITY_VERSION}}"
+ENV TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE=/opt/harness/antigravity/agy"""
+
 # Runs as the service user (the installer writes under $HOME).
 MUSE_INSTALL = """\
 ENV PATH=/home/agent/.local/bin:$PATH \\
@@ -180,6 +211,7 @@ SPLITS: dict[str, Split] = {
             agent_installs=(PRIME_AGENT_AGENT_INSTALL,),
         ),
         Split("muse", root_installs=(RTK_INSTALL,), agent_installs=(MUSE_INSTALL,)),
+        Split("antigravity", root_installs=(ANTIGRAVITY_INSTALL, RTK_INSTALL)),
     )
 }
 assert tuple(SPLITS) == KINDS

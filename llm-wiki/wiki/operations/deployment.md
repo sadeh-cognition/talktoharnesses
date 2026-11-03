@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/operation
   - audience/developer
-last_verified: 2026-10-17
-verified_against_commit: c332a2066656388feba0aa817f3e0a8f72aaff86
+last_verified: 2026-11-01
+verified_against_commit: bcdb67dcd446d9a4a1ad91efcbe1497d36973381
 ---
 
 # Deployment
@@ -48,6 +48,19 @@ Muse Code uses port 8117 and image `tth-muse`. The proxy forwards
 `META_API_KEY` and seeds `~/.config/muse/auth.json` when present;
 `TTH_SANDBOX_MUSE_AUTH_FILE` overrides the source. Deployment evidence:
 `src/talktoharnesses/remote/sandbox.py`, `src/talktoharnesses/remote/sandbox_auth.py`, and `tth-muse/Dockerfile`.
+
+Antigravity uses port 8118 and image `tth-antigravity`, which installs `agy`
+into `/opt/harness/antigravity` from its pinned release archive
+(`ANTIGRAVITY_VERSION`, checked against its SHA-512; agy's install script would
+take the latest release, and the adapter validates agy's ACP messages
+strictly). The proxy seeds the agy Google login
+`~/.gemini/antigravity-cli/antigravity-oauth-token` when present
+(`TTH_SANDBOX_ANTIGRAVITY_AUTH_FILE` overrides the source) and forwards
+`GEMINI_API_KEY` as the fallback. The gateway admits Gemini Code Assist's model
+methods on `cloudcode-pa.googleapis.com` and `daily-cloudcode-pa.googleapis.com`,
+the token refresh on `oauth2.googleapis.com`, and the Gemini API for a key;
+agy's telemetry stays off. Deployment evidence: `src/talktoharnesses/gateway/routes.py`
+and `tth-antigravity/Dockerfile`.
 
 Sandboxes provision project environments themselves: a working directory's
 `.tth/setup.sh` installs workspace dependencies inside the kind's container
@@ -149,7 +162,14 @@ state directory; the log line keeps only the host. It is off by default, since
 paths can carry arbitrary text and the file grows with every denial; the live
 gates turn it on. It needs a gateway image labelled with the `denied-paths`
 feature (preparation fails with `gateway_outdated` otherwise), and a running
-gateway whose configuration disagrees with the setting is recreated.
+gateway whose configuration disagrees with the setting is recreated. A gateway
+reads its configuration strictly, so the policy fields it never reads (the
+image text and `providers`) are left out of it, and an older gateway image
+keeps serving policies that list a later kind. A sandbox of a kind added since
+the feature label (Antigravity) needs the image's `kind-<kind>` feature, and
+its preparation fails `gateway_outdated` otherwise (`kind_feature` in
+`src/talktoharnesses/remote/isolated_sandbox.py`; `deploy/gateway.Dockerfile`
+must list every such kind).
 
 Several proxies can share one Docker daemon, each with its own database and
 `TTH_SANDBOX_STATE_DIR`. A scope's name hashes its policy, kind and roots, so

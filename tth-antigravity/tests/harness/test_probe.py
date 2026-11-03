@@ -1,0 +1,175 @@
+"""agy --version probe and ACP model discovery with a fake process."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.errors import DomainError
+from tth_types.harness import HarnessCapabilities, HarnessConfiguration, LaunchSnapshot
+
+from tests.fakes import AGY_VERSION, FakeAgyProcess
+from tth_antigravity.harness import probe as probe_mod
+
+
+class _Proc:
+    def __init__(self, stdout: bytes, returncode: int = 0) -> None:
+        self.returncode = returncode
+        self._stdout = stdout
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        return self._stdout, b"err"
+
+
+@pytest.fixture(autouse=True)
+def clear_discovery_state() -> None:
+    probe_mod._CACHE.clear()  # pyright: ignore[reportPrivateUsage]
+    probe_mod._IN_FLIGHT.clear()  # pyright: ignore[reportPrivateUsage]
+
+
+def _install(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    version: bytes = b"1.4.12\n",
+    returncode: int = 0,
+    make_process: Callable[[], FakeAgyProcess] = FakeAgyProcess,
+) -> list[FakeAgyProcess]:
+    spawned: list[FakeAgyProcess] = []
+
+    async def create_subprocess_exec(*argv: str, **_kwargs: object) -> _Proc:
+        assert argv[1:] == ("--version",)
+        return _Proc(version, returncode)
+
+    class _Supervisor:
+        def build_launch_snapshot(self, **_kwargs: object) -> LaunchSnapshot:
+            return LaunchSnapshot(
+                resolved_executable="/usr/local/bin/agy",
+                harness_version=AGY_VERSION,
+                working_directory="/tmp",
+                adapter_version="antigravity-model-probe",
+                capabilities=HarnessCapabilities(kind=HarnessKind.ANTIGRAVITY, version=AGY_VERSION),
+            )
+
+        async def spawn(self, _spec: object) -> FakeAgyProcess:
+            process = make_process()
+            spawned.append(process)
+            return process
+
+    def resolve(_kind: HarnessKind) -> Path:
+        return Path("/usr/local/bin/agy")
+
+    monkeypatch.setattr(probe_mod, "resolve_kind_executable", resolve)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
+    monkeypatch.setattr(probe_mod, "ProcessSupervisor", _Supervisor)
+    return spawned
+
+
+def _config(**overrides: object) -> HarnessConfiguration:
+    values: dict[str, object] = {"kind": HarnessKind.ANTIGRAVITY, "working_directory": "/tmp"}
+    values.update(overrides)
+    return HarnessConfiguration.model_validate(values)
+
+
+async def test_probe_discovers_models_and_thinking_levels_without_a_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned = _install(monkeypatch)
+
+    capabilities, release = await probe_mod.probe_antigravity(_config())
+
+    assert release.cli_version == "1.4.12"
+    assert capabilities.version == "1.4.12"
+    assert [(m.id, m.label) for m in capabilities.models] == [
+        ("gemini-4-argon", "Gemini 4 Argon"),
+        ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+    ]
+    assert all(
+        [e.id for e in model.efforts or ()] == ["low", "medium", "high"]
+        for model in capabilities.models
+    )
+    assert [e.id for e in capabilities.efforts] == ["low", "medium", "high"]
+    assert capabilities.modes == ()
+    assert capabilities.supports_resume is True
+    (process,) = spawned
+    assert "session/prompt" not in process.methods()
+    assert process.methods()[-1] == "session/close"
+    assert process.returncode == 0
+
+
+async def test_probe_is_cached_per_executable_release_and_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned = _install(monkeypatch)
+    await probe_mod.probe_antigravity(_config())
+    await probe_mod.probe_antigravity(_config())
+    assert len(spawned) == 1
+    await probe_mod.probe_antigravity(_config(working_directory="/"))
+    assert len(spawned) == 2
+
+
+async def test_probe_authenticates_with_an_api_key_when_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "virtual")
+    spawned = _install(monkeypatch, make_process=lambda: FakeAgyProcess(requires_auth=True))
+    await probe_mod.probe_antigravity(_config())
+    assert "authenticate" in spawned[0].methods()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"model": "gemini-0"}, "model is not advertised"),
+        ({"effort": "max"}, "does not support the requested effort"),
+        ({"mode": "plan"}, "mode is not advertised"),
+    ],
+)
+async def test_probe_rejects_what_agy_does_not_advertise(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, object], message: str
+) -> None:
+    _install(monkeypatch)
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_antigravity(_config(**overrides))
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert message in str(exc.value)
+
+
+async def test_default_mode_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch)
+    await probe_mod.probe_antigravity(_config(mode="default"))
+
+
+async def test_probe_version_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, returncode=2)
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_antigravity(_config())
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+
+    _install(monkeypatch, version=b"1.0.0\n")
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_antigravity(_config())
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+
+
+async def test_a_failed_discovery_is_not_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    spawned = _install(monkeypatch, make_process=lambda: FakeAgyProcess(requires_auth=True))
+    with pytest.raises(DomainError):
+        await probe_mod.probe_antigravity(_config())
+    monkeypatch.setenv("GEMINI_API_KEY", "virtual")
+    await probe_mod.probe_antigravity(_config())
+    assert len(spawned) == 2
+
+
+def test_the_probe_session_conversation_is_deleted(tmp_path: Path) -> None:
+    conversations = tmp_path / ".gemini" / "antigravity-cli" / "conversations"
+    conversations.mkdir(parents=True)
+    probe_session = "76671708-6ad0-42f9-a791-0ac05af9567e"
+    for name in (f"{probe_session}.db", f"{probe_session}.db-wal", "other.db"):
+        (conversations / name).write_bytes(b"x")
+    probe_mod.forget_probe_conversation(probe_session, home=tmp_path)
+    probe_mod.forget_probe_conversation("../other", home=tmp_path)
+    assert sorted(path.name for path in conversations.iterdir()) == ["other.db"]

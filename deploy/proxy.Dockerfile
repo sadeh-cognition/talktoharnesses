@@ -56,6 +56,7 @@ COPY tth-codex ./tth-codex
 COPY tth-cursor ./tth-cursor
 COPY tth-grok ./tth-grok
 COPY tth-muse ./tth-muse
+COPY tth-antigravity ./tth-antigravity
 COPY tth-opencode ./tth-opencode
 COPY tth-prime-agent ./tth-prime-agent
 RUN uv sync --frozen --no-dev --extra django \

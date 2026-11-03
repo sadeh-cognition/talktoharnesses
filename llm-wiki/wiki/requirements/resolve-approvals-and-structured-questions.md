@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/interactions
   - status/partially-implemented
-last_verified: 2026-10-31
-verified_against_commit: bc3e7f5f57c92f3e734a8340367f9d17d2e76ea4
+last_verified: 2026-11-01
+verified_against_commit: bcdb67dcd446d9a4a1ad91efcbe1497d36973381
 ---
 
 # Resolve Approvals and Structured Questions
@@ -42,7 +42,21 @@ option, for `deny` either: Cursor saves an `allow_always` answer as a
 command-prefix entry (`Shell(python3)`) in `~/.cursor/cli-config.json`, which
 every conversation in the sandbox shares, and Grok's covers every bash command.
 Before 2026-10-14 both selected `allow_always`, so a session grant reached later
-conversations. OpenCode and Prime Agent do not offer it.
+conversations. Antigravity holds the grant the same way; agy's permission
+requests offer only one-time allow and deny, and its tool input carries the
+model's per-call `toolSummary` and `WaitMsBeforeAsync`, which the grant leaves
+out so the same command asked again is covered. OpenCode and Prime Agent do not
+offer it.
+
+Antigravity's `ask_question` arrives as an ACP `elicitation/create` form: one
+schema property per question (`q1`, `q2`, ...; a string `oneOf` for one answer,
+an array for several) and an optional `<question>_other` free-form property. The
+split publishes it as a structured question whose options are the form's
+choices and whose `allowOther` follows the free-form property, and answers
+`accept` with the chosen option values, or the written answer under the
+free-form key; a property with no choices is a free-text question, whose written
+answer is its own value. `cancel` answers the form `cancel` after
+`session/cancel`.
 
 `cancel` denies the request and ends the turn as `turn_interrupted`. Claude
 Code marks the turn interrupted when its deny interrupts the CLI (before, the
@@ -51,7 +65,8 @@ and aborts the session; Muse sends its `abort` choice, which refuses only that
 request, and then `turn/interrupt`; Codex answers `cancel`; Grok answers ACP
 `cancelled`; Cursor sends `session/cancel` and then answers every pending
 request `cancelled`, ACP's cancellation order, because Cursor reads a
-`cancelled` answer alone as a rejection and finishes the turn. Before,
+`cancelled` answer alone as a rejection and finishes the turn; Antigravity
+does the same. Before,
 OpenCode and Muse treated `cancel` like `deny` and the turn carried on, and
 so did Cursor until 2026-10-17.
 
@@ -137,6 +152,9 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
   both permission callbacks).
 
 - `tth-muse/src/tth_muse/harness/` (Muse Code MSP integration)
+- `tth-antigravity/src/tth_antigravity/harness/adapter.py` (`elicitation_questions`,
+  `elicitation_content`, `_grant_view`) and `acp/schemas/antigravity_ext.py`
+  (the permission and elicitation shapes agy 1.4.12 sends).
 - `tth-cursor/src/tth_cursor/acp/grants.py` and `tth-grok/src/tth_grok/acp/grants.py`
   (the session grants), used by each split's `harness/adapter.py`; `acp/normalizer.py`
   (`map_approval_decision` selects only one-time ACP options).
@@ -158,6 +176,9 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 - `tth-claude/tests/harness/test_adapter.py`
   (`test_default_publishes_ask_user_question_as_a_structured_question`).
 - `tests/live/helpers.py` (`exercise_structured_question`, `exercise_denied_approval`).
+- `tth-antigravity/tests/harness/test_adapter.py` (approval actions, allow-for-session
+  across `toolSummary`, cancel, elicitation answers and cancellation) and
+  `tth-antigravity/tests/acp/test_antigravity_fixtures.py` (recorded agy frames).
 
 - `tth-cursor/tests/harness/test_session_grants.py` (also
   `test_cancel_cancels_the_prompt_and_every_pending_request`,

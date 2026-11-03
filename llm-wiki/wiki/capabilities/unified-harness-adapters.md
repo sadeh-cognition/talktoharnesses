@@ -9,13 +9,13 @@ tags:
   - type/capability
   - capability/adapters
   - status/implemented
-last_verified: 2026-09-05
-verified_against_commit: 92bdf81138628204f7b58df5f1f80545abdbbde3
+last_verified: 2026-11-01
+verified_against_commit: bcdb67dcd446d9a4a1ad91efcbe1497d36973381
 ---
 
 # Unified Harness Adapters
 
-TalkToHarnesses drives Grok, Cursor, Codex, Claude Code, OpenCode, Prime Agent, and Muse Code through one adapter protocol. Provider-specific types do not leak into the facade, HTTP API, or domain models.
+TalkToHarnesses drives Grok, Cursor, Codex, Claude Code, OpenCode, Prime Agent, Muse Code, and Antigravity through one adapter protocol. Provider-specific types do not leak into the facade, HTTP API, or domain models.
 
 ## Product value
 
@@ -25,7 +25,7 @@ Each kind runs in a separate split service. Process-bound splits locate their ex
 
 ## Current implementation
 
-Each split implements `HarnessAdapter` with probe, start, resume, submit, steer, interrupt, answer_interaction, events, and close. The proxy registry constructs the same `RemoteHarnessAdapter` for all seven kinds. Cursor model selectors use the string `model` field (`model-id[key=value,...]`). `yolo: true` suppresses approval prompts through provider-native mechanisms. `mcp_servers` attaches streamable HTTP MCP servers on Claude Code, Cursor, Grok, Codex, and Muse Code (the last through a private per-host settings directory); OpenCode and Prime Agent reject the field with `provider_incompatible`, and every split advertises `supports_mcp_servers`.
+Each split implements `HarnessAdapter` with probe, start, resume, submit, steer, interrupt, answer_interaction, events, and close. The proxy registry constructs the same `RemoteHarnessAdapter` for all eight kinds. Cursor model selectors use the string `model` field (`model-id[key=value,...]`). `yolo: true` suppresses approval prompts through provider-native mechanisms. `mcp_servers` attaches streamable HTTP MCP servers on Claude Code, Cursor, Grok, Codex, Antigravity, and Muse Code (the last through a private per-host settings directory); OpenCode and Prime Agent reject the field with `provider_incompatible`, and every split advertises `supports_mcp_servers`.
 
 Adapters map provider-reported token counts into the canonical `usage_updated`
 event before successful turn completion. Categories remain absent when the
@@ -39,6 +39,19 @@ and interruption into the existing adapter contract. Mode and effort discovery
 are unavailable in MSP; an effort, or a mode other than `default`, is rejected. Nested activity
 is not advertised. Evidence: `tth-muse/src/tth_muse/harness/adapter.py`,
 `tth-muse/tests/test_muse.py`, and `tests/live/test_muse_sandbox_live.py`.
+
+Antigravity (`kind: "antigravity"`) drives Google's `agy` CLI through
+`agy acp`, its ACP v1 stdio server, rather than headless print mode or the
+Python SDK (see the [Antigravity harness support source](../../raw/product/antigravity-harness-support.md)).
+Models and thinking levels are the session's ACP `model` and `thought_level`
+configuration options, read at probe; agy advertises no modes, so a mode other
+than `default` is rejected. Approvals arrive as `session/request_permission`,
+`ask_question` as an `elicitation/create` form that becomes a structured
+question, interrupt is `session/cancel`, resume is `session/load`, and usage
+comes from the prompt response. ACP has no mid-turn message, so steer is not
+published. Evidence: `tth-antigravity/src/tth_antigravity/harness/adapter.py`,
+`tth-antigravity/tests/harness/test_adapter.py`, the recorded agy 1.4.12 frames
+in `tth-antigravity/tests/fixtures/`, and `tests/live/test_antigravity_sandbox_live.py`.
 
 ## Requirements
 

@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -112,8 +113,26 @@ _METADATA_KEYS = frozenset(
         "inferenceurl",
         "sshkeypath",
         "currentenvironment",
+        # agy's Google login: how it signed in ("consumer") and as whom.
+        "authmethod",
+        "idtokenemail",
     }
 )
+
+# An OAuth client secret a native client sends with its refresh: agy's own
+# installed-app secret, public by design (Go's oauth2 sends it in the body).
+# For Google alone it passes through when it is no handle; any other provider's
+# refresh still carries only handles.
+_CLIENT_SECRET = "clientsecret"
+_PUBLIC_CLIENT_SECRET_PROVIDERS = frozenset({"google"})
+# Google's refresh response carries an id token that agy's login does not keep
+# (it stores the access and refresh tokens only). For Google alone it is left
+# out instead of failing the refresh; elsewhere an unmapped token is rejected.
+_ID_TOKEN = "idtoken"
+_UNKEPT_ID_TOKEN_PROVIDERS = frozenset({"google"})
+# agy keeps an RFC 3339 ``expiry`` next to its Google tokens; a refresh moves it
+# on. No other provider's ``expiry`` is rewritten.
+_RFC3339_EXPIRY_PROVIDERS = frozenset({"google"})
 
 
 def key_name(value: str) -> str:
@@ -302,8 +321,11 @@ class CredentialVault:
         if not isinstance(document, dict):
             raise UnsupportedCredential("Unsupported token exchange format.")
         result = dict(cast(dict[str, Any], document))
+        public_secret = provider in _PUBLIC_CLIENT_SECRET_PROVIDERS
         for key, value in result.items():
             if key_name(key) in _SECRET_KEYS and isinstance(value, str):
+                if public_secret and key_name(key) == _CLIENT_SECRET and value not in self._handles:
+                    continue
                 result[key] = self.substitute(value, provider)
         return result
 
@@ -338,6 +360,12 @@ class CredentialVault:
             if audience == provider and len(path) > 0
         }
         rejected: set[str] = set()
+        if provider in _UNKEPT_ID_TOKEN_PROVIDERS and _ID_TOKEN not in paths:
+            document = {
+                name: child
+                for name, child in cast(dict[str, Any], document).items()
+                if key_name(name) != _ID_TOKEN
+            }
 
         def replace(value: Any, key: str = "") -> Any:
             if isinstance(value, dict):
@@ -383,6 +411,14 @@ class CredentialVault:
                         parent[field] = int(
                             (time.time() + lifetime) * (1000 if value > 1e12 else 1)
                         )
+                    elif (
+                        provider in _RFC3339_EXPIRY_PROVIDERS
+                        and key_name(field) == "expiry"
+                        and isinstance(value, str)
+                    ):
+                        parent[field] = datetime.fromtimestamp(
+                            time.time() + lifetime, tz=UTC
+                        ).isoformat()
         atomic_json(self.auth_file, native)
         if rejected:
             # Field names only: values can be credentials.

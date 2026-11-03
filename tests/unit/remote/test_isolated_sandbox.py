@@ -22,6 +22,7 @@ from talktoharnesses.remote.isolated_sandbox import (
     GATEWAY_FEATURES_LABEL,
     LOCAL_SERVICES_FEATURE,
     IsolatedSandbox,
+    kind_feature,
 )
 from talktoharnesses.remote.sandbox import (
     SandboxConfig,
@@ -90,7 +91,10 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
     client: Any = Mock()
     client.images.get.return_value.attrs = {
         "Config": {
-            "Labels": {GATEWAY_FEATURES_LABEL: f"{LOCAL_SERVICES_FEATURE},{DENIED_PATHS_FEATURE}"}
+            "Labels": {
+                GATEWAY_FEATURES_LABEL: f"{LOCAL_SERVICES_FEATURE},{DENIED_PATHS_FEATURE},"
+                "kind-antigravity"
+            }
         }
     }
     network: Any = Mock()
@@ -314,6 +318,26 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
             manager._ensure_container(HarnessKind.CODEX, "host-only-control")
         assert outdated.value.details == {"kind": "codex", "reason": "gateway_outdated"}
         return
+    if failure == "none":
+        # The gateway never reads the policy's providers, so a gateway image
+        # built before Antigravity still serves the default policy, which
+        # lists it, in every earlier kind's sandbox.
+        assert "providers" not in config["revision"]["policy"]
+        labelled = client.images.get.return_value.attrs
+        client.images.get.return_value.attrs = {
+            "Config": {
+                "Labels": {
+                    GATEWAY_FEATURES_LABEL: f"{LOCAL_SERVICES_FEATURE},{DENIED_PATHS_FEATURE}"
+                }
+            }
+        }
+        manager._ensure_gateway_image(client, HarnessKind.CODEX)
+        # Only an Antigravity sandbox needs a gateway that serves the kind.
+        with pytest.raises(DomainError) as outdated:
+            manager._ensure_gateway_image(client, HarnessKind.ANTIGRAVITY)
+        assert outdated.value.details == {"kind": "antigravity", "reason": "gateway_outdated"}
+        assert "kind-antigravity" in str(outdated.value)
+        client.images.get.return_value.attrs = labelled
     split_images = {call["image"] for call in runs if call["image"] != manager.gateway_image}
     if failure == "custom_image":
         # The seeders and the split all run the derived image, built on the base.
@@ -460,6 +484,9 @@ async def test_docker_failures_become_sandbox_unavailable_reasons(
 ) -> None:
     manager = _scope(tmp_path)
     client: Any = Mock()
+    client.images.get.return_value.attrs = {
+        "Config": {"Labels": {GATEWAY_FEATURES_LABEL: "kind-antigravity"}}
+    }
     client.networks.get.side_effect = NotFound("scope-network")
     client.networks.create.side_effect = APIError(error_message)
     monkeypatch.setattr(manager, "_docker_client", _returning(client))
@@ -1094,3 +1121,14 @@ async def test_prerequisites_are_checked_once_per_preparation(
     with pytest.raises(DomainError) as excinfo:
         manager._checked_prerequisites(HarnessKind.CODEX)
     assert excinfo.value.details["reason"] == "auth_file_missing"
+
+
+def test_the_gateway_image_offers_the_feature_of_every_kind() -> None:
+    """A kind added later must be labelled, or its policies would need a rebuild forever."""
+    dockerfile = (Path(__file__).resolve().parents[3] / "deploy" / "gateway.Dockerfile").read_text()
+    (label,) = [line for line in dockerfile.splitlines() if GATEWAY_FEATURES_LABEL in line]
+    offered = label.partition("=")[2].strip('"').split(",")
+    assert kind_feature(HarnessKind.CODEX) is None
+    for kind in HarnessKind:
+        feature = kind_feature(kind)
+        assert feature is None or feature in offered, kind

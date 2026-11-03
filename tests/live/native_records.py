@@ -10,6 +10,7 @@ step rather than passing on TTH's word.
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -191,6 +192,55 @@ def muse_session(container: str, native_session_id: str) -> NativeSession:
     return muse_records(_one(files))
 
 
+# agy names a turn's model with its thinking level appended (``gemini-3.8-flash-low``).
+_AGY_MODEL = re.compile(r"(gemini-[0-9][a-z0-9.-]*?)-(minimal|low|medium|high|max)(?![a-z0-9.-])")
+
+# Reads the model strings of each execution agy recorded for a conversation:
+# its SQLite store keeps one ``executor_metadata`` row per turn, a protobuf
+# blob that names the turn's model. A protobuf string is its length then its
+# bytes, so each name is read by the length byte before it: the byte after it
+# is the next field's tag, which can look like part of a name. Only the names
+# leave the container.
+_AGY_READER = """\
+import json, re, sqlite3, sys
+name = re.compile(rb"gemini-[0-9][a-z0-9.-]*")
+def names(data):
+    found = []
+    for start in (m.start() for m in re.finditer(rb"gemini-", data)):
+        size = data[start - 1] if start else 0
+        if 0 < size < 0x80 and name.fullmatch(data[start : start + size]):
+            found.append(data[start : start + size].decode())
+    return found
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+rows = con.execute("select data from executor_metadata order by idx").fetchall()
+print(json.dumps([names(data or b"") for (data,) in rows]))
+"""
+
+
+def antigravity_records(executions: list[list[str]]) -> NativeSession:
+    """agy records each turn's execution with the model it ran, its thinking level
+    appended (``gemini-4-argon-low``): the turn's model and the effort it applied."""
+    models: list[str] = []
+    efforts: list[str | None] = []
+    for names in executions:
+        matched = [m for name in names if (m := _AGY_MODEL.fullmatch(name))]
+        assert len({m.group(0) for m in matched}) == 1, (
+            f"agy recorded an execution with models {names}"
+        )
+        models.append(matched[0].group(1))
+        efforts.append(matched[0].group(2))
+    return NativeSession(turn_models=tuple(models), efforts=tuple(efforts))
+
+
+def antigravity_session(container: str, native_session_id: str) -> NativeSession:
+    database = f"{SANDBOX_HOME}/.gemini/antigravity-cli/conversations/{native_session_id}.db"
+    exit_code, stdout, stderr = sandbox_exec(
+        container, ["python3", "-I", "-c", _AGY_READER, database]
+    )
+    assert exit_code == 0, f"reading {database} failed ({exit_code}): {stderr}"
+    return antigravity_records(json.loads(stdout))
+
+
 NativeReader = Callable[[str, str], NativeSession]
 
 # The kinds whose providers record the model of each turn in their session files.
@@ -199,4 +249,5 @@ NATIVE_READERS: Mapping[HarnessKind, NativeReader] = {
     HarnessKind.GROK: grok_session,
     HarnessKind.MUSE: muse_session,
     HarnessKind.PRIME_AGENT: prime_agent_session,
+    HarnessKind.ANTIGRAVITY: antigravity_session,
 }

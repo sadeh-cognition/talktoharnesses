@@ -1,0 +1,688 @@
+"""Antigravity HarnessAdapter — ``agy acp`` stdio over a supervised process."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Any, Literal, cast
+from uuid import UUID, uuid4
+
+from tth_types.adapter import (
+    HarnessInteractionRequest,
+    HarnessSession,
+    ResumeSessionRequest,
+    StartSessionRequest,
+    SteerRequest,
+    TurnRequest,
+)
+from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind
+from tth_types.errors import DomainError
+from tth_types.events import HarnessEvent, InteractionRequestedPayload
+from tth_types.harness import (
+    CanonicalQuestion,
+    HarnessCapabilities,
+    HarnessConfiguration,
+    InteractionAnswer,
+)
+from tth_types.mcp import acp_mcp_servers
+from tth_types.turn_model import TurnModels
+
+from tth_antigravity.acp.connection import AcpConnection
+from tth_antigravity.acp.grants import SessionGrants
+from tth_antigravity.acp.jsonrpc import JsonRpcRemoteError, ProtocolCloseError
+from tth_antigravity.acp.pending import PendingAcpApproval
+from tth_antigravity.acp.protocol import antigravity_acp_protocol
+from tth_antigravity.acp.schemas.antigravity_ext import (
+    ANTIGRAVITY_CONTROL_NOTIFICATIONS,
+    AntigravitySelectConfigOption,
+    ElicitationCreateParams,
+    parse_antigravity_config_options,
+)
+from tth_antigravity.harness.argv import build_antigravity_argv
+from tth_antigravity.harness.compatibility import (
+    AntigravityReleaseRecord,
+    enforce_published_operation,
+)
+from tth_antigravity.harness.control import (
+    auth_methods,
+    find_config_option,
+    initialize_antigravity,
+    request_with_authentication,
+    set_config_option,
+    thought_level_option,
+)
+from tth_antigravity.harness.normalizer import AntigravityNormalizer
+from tth_antigravity.harness.probe import probe_antigravity, requested_antigravity_mode
+from tth_antigravity.runtime.handle import ProcessHandle
+from tth_antigravity.shared.questions import canonical_answer_values, canonical_questions
+
+logger = logging.getLogger(__name__)
+
+_OTHER_SUFFIX = "_other"
+_CLOSE_TIMEOUT = 5.0
+_RESTORE_TIMEOUT = 5.0
+
+
+def _map_dict(value: object) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    return {str(k): v for k, v in cast(dict[object, object], value).items()}
+
+
+@dataclass(frozen=True, slots=True)
+class PendingElicitation:
+    """An ``elicitation/create`` form waiting for the proxy's answer.
+
+    Each question's id is its schema property key (``q1``); ``other_keys``
+    maps a question that accepts a free-form answer to that answer's key.
+    """
+
+    rpc_id: str | int
+    questions: tuple[CanonicalQuestion, ...]
+    other_keys: tuple[tuple[str, str], ...]
+
+
+_Pending = PendingAcpApproval | PendingElicitation
+
+
+class AntigravityAdapter:
+    """Process-bound Antigravity adapter. One instance per conversation runtime."""
+
+    kind: HarnessKind = HarnessKind.ANTIGRAVITY
+
+    def __init__(self) -> None:
+        self._process: ProcessHandle | None = None
+        self._connection: AcpConnection | None = None
+        self._normalizer = AntigravityNormalizer()
+        self._release: AntigravityReleaseRecord | None = None
+        self._capabilities: HarnessCapabilities | None = None
+        self._session: HarnessSession | None = None
+        self._event_q: asyncio.Queue[HarnessEvent | HarnessInteractionRequest | None] = (
+            asyncio.Queue()
+        )
+        self._prompt_task: asyncio.Task[None] | None = None
+        self._pending_interactions: dict[UUID, _Pending] = {}
+        # ``allow_session`` grants, held here: agy offers no session-wide option.
+        self._grants = SessionGrants()
+        self._closed = False
+        self._active_turn_id: UUID | None = None
+        self._config_options: tuple[AntigravitySelectConfigOption, ...] = ()
+        # The session's own model and the one a turn override left active.
+        self._models = TurnModels("Antigravity")
+        self._effort: str | None = None
+
+    def bind_process(self, process: ProcessHandle) -> None:
+        self._process = process
+
+    def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None:
+        self._normalizer.set_redaction_patterns(patterns)
+
+    def import_seen(self, native_ids: frozenset[str], stream_offsets: frozenset[str]) -> None:
+        self._normalizer.import_seen(native_ids, stream_offsets)
+
+    def export_seen(self) -> tuple[frozenset[str], frozenset[str]]:
+        return self._normalizer.export_seen()
+
+    def build_argv(self, config: HarnessConfiguration) -> tuple[str, ...]:
+        return build_antigravity_argv(yolo=config.yolo)
+
+    async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
+        caps, release = await probe_antigravity(config)
+        self._capabilities = caps
+        self._release = release
+        return caps
+
+    def preflight_operation(self, mode: Literal["create", "resume"]) -> None:
+        if self._release is None:
+            raise DomainError(
+                ErrorCode.INVALID_STATE, "antigravity adapter must be probed before operation"
+            )
+        enforce_published_operation(self._release, mode=mode)
+
+    async def start(self, request: StartSessionRequest) -> HarnessSession:
+        self.preflight_operation("create")
+        init_result = await self._open()
+        cwd = request.launch.working_directory or request.configuration.working_directory
+        assert self._connection is not None
+        result = await request_with_authentication(
+            self._connection,
+            "session/new",
+            {"cwd": cwd, "mcpServers": acp_mcp_servers(request.configuration)},
+            methods=auth_methods(init_result),
+        )
+        session_id = _require_session_id(result)
+        await self._apply_session_configuration(
+            session_id=session_id,
+            session_result=result,
+            configuration=request.configuration,
+            set_model=True,
+        )
+        # What the session reports after the configured model is what it runs.
+        self._models.opened(configured=request.configuration.model, reported=self._current_model())
+        self._normalizer.set_session(session_id, resync=False)
+        return self._bind_session(request, session_id)
+
+    async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
+        self.preflight_operation("resume")
+        init_result = await self._open()
+        if _map_dict(init_result.get("agentCapabilities")).get("loadSession") is not True:
+            raise DomainError(
+                ErrorCode.PROVIDER_INCOMPATIBLE,
+                "initialize result does not advertise session loading",
+                details={"release_id": self._release.id if self._release is not None else None},
+            )
+        cwd = request.launch.working_directory or request.configuration.working_directory
+        assert self._connection is not None
+        # session/load replays the conversation as session/update frames
+        # before it answers; resync mode records them without re-emitting.
+        self._normalizer.set_session(request.native_session_id, resync=True)
+        result = await request_with_authentication(
+            self._connection,
+            "session/load",
+            {
+                "sessionId": request.native_session_id,
+                "cwd": cwd,
+                "mcpServers": acp_mcp_servers(request.configuration),
+            },
+            methods=auth_methods(init_result),
+        )
+        session_id = _session_id_or_none(result) or request.native_session_id
+        # agy keeps a loaded conversation's model; a resume switches back to
+        # the baseline the proxy recorded rather than re-applying the
+        # configured model over a session that already runs its own.
+        await self._apply_session_configuration(
+            session_id=session_id,
+            session_result=result,
+            configuration=request.configuration,
+            set_model=not request.session_model,
+        )
+        self._models.opened(
+            configured=request.configuration.model,
+            reported=self._current_model(),
+            recorded=request.session_model,
+        )
+        await self._models.switch_back(lambda model: self._set_model(session_id, model))
+        self._normalizer.set_session(session_id, resync=False)
+        return self._bind_session(request, session_id)
+
+    def _bind_session(
+        self, request: StartSessionRequest | ResumeSessionRequest, session_id: str
+    ) -> HarnessSession:
+        session = HarnessSession(
+            conversation_id=request.conversation_id,
+            binding_id=request.binding_id,
+            kind=HarnessKind.ANTIGRAVITY,
+            native_session_id=session_id,
+            model=request.configuration.model,
+            mode=request.configuration.mode,
+            effort=request.configuration.effort,
+            session_model=self._models.session_model,
+        )
+        self._session = session
+        return session
+
+    async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
+        self._require_session(session)
+        assert self._connection is not None
+        if not session.native_session_id:
+            raise DomainError(ErrorCode.INVALID_STATE, "session has no native_session_id")
+        if self._prompt_task is not None and not self._prompt_task.done():
+            # A second session/prompt would cancel the one in flight, so a
+            # duplicate for the same turn is acknowledged and others refused.
+            if request.turn_id == self._active_turn_id:
+                return
+            raise DomainError(
+                ErrorCode.CONVERSATION_BUSY,
+                "turn already active",
+                details={
+                    "active_turn_id": str(self._active_turn_id),
+                    "requested_turn_id": str(request.turn_id),
+                },
+            )
+        target = self._models.target(request.model)
+        if target is not None:
+            await self._set_model(session.native_session_id, target)
+        self._normalizer.begin_turn(request.turn_id)
+        self._active_turn_id = request.turn_id
+        future, _delivered = await self._connection.request(
+            "session/prompt",
+            {
+                "sessionId": session.native_session_id,
+                "prompt": [{"type": "text", "text": request.prompt}],
+            },
+        )
+        self._prompt_task = asyncio.create_task(
+            self._watch_prompt(future),
+            name=f"antigravity-prompt-{request.turn_id}",
+        )
+
+    async def steer(self, session: HarnessSession, request: SteerRequest) -> bool:
+        self._require_session(session)
+        # ACP has no mid-turn user message; agy's ACP server offers none either.
+        if self._release is None or not self._release.capabilities.supports_steer:
+            return False
+        enforce_published_operation(self._release, mode="steer")
+        return False
+
+    async def interrupt(self, session: HarnessSession) -> None:
+        self._require_session(session)
+        if self._release is not None and self._release.capabilities.supports_interrupt:
+            enforce_published_operation(self._release, mode="interrupt")
+        assert self._connection is not None
+        # ACP's order: session/cancel, then every pending request answered as
+        # cancelled. agy answers the prompt with stopReason "cancelled".
+        if session.native_session_id:
+            await self._connection.notify(
+                "session/cancel",
+                {"sessionId": session.native_session_id},
+            )
+        for interaction_id, pending in list(self._pending_interactions.items()):
+            with contextlib.suppress(Exception):
+                await self._connection.respond(pending.rpc_id, _cancelled(pending))
+            del self._pending_interactions[interaction_id]
+            self._grants.answered(interaction_id, None)
+            self._normalizer.on_approval_answered(interaction_id, None)
+
+    async def answer_interaction(
+        self,
+        session: HarnessSession,
+        answer: InteractionAnswer,
+    ) -> None:
+        self._require_session(session)
+        assert self._connection is not None
+        pending = self._pending_interactions.get(answer.interaction_id)
+        if pending is None:
+            raise DomainError(
+                ErrorCode.INVALID_STATE,
+                "no pending interaction for answer",
+                details={"interaction_id": str(answer.interaction_id)},
+            )
+        if isinstance(pending, PendingElicitation):
+            if answer.decision is ApprovalDecision.CANCEL:
+                await self.interrupt(session)
+                return
+            content = elicitation_content(answer, pending)
+            del self._pending_interactions[answer.interaction_id]
+            await self._connection.respond(pending.rpc_id, {"action": "accept", "content": content})
+            return
+        result = self._normalizer.map_approval_decision(answer.decision, pending.options)
+        outcome_map = _map_dict(result.get("outcome"))
+        # Reject unmapped decisions before popping the native waiter.
+        if (
+            answer.decision is not None
+            and outcome_map.get("outcome") == "cancelled"
+            and answer.decision is not ApprovalDecision.CANCEL
+        ):
+            raise DomainError(
+                ErrorCode.INVALID_STATE,
+                f"decision {answer.decision.value} not available on native request",
+                details={"interaction_id": str(answer.interaction_id)},
+            )
+        if answer.decision is ApprovalDecision.CANCEL:
+            # A cancelled permission alone reads as a rejection and the turn
+            # goes on; cancel is the turn's, so cancel the prompt.
+            await self.interrupt(session)
+            return
+        del self._pending_interactions[answer.interaction_id]
+        self._grants.answered(answer.interaction_id, answer.decision)
+        self._normalizer.on_approval_answered(answer.interaction_id, answer.decision)
+        await self._connection.respond(pending.rpc_id, result)
+
+    def events(
+        self,
+        session: HarnessSession,
+    ) -> AsyncIterator[HarnessEvent | HarnessInteractionRequest]:
+        self._require_session(session)
+
+        async def _gen() -> AsyncIterator[HarnessEvent | HarnessInteractionRequest]:
+            while True:
+                item = await self._event_q.get()
+                if item is None:
+                    return
+                yield item
+
+        return _gen()
+
+    async def close(self, session: HarnessSession) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        turn_active = self._prompt_task is not None and not self._prompt_task.done()
+        if (
+            self._prompt_task is not None
+            and self._prompt_task is not asyncio.current_task()
+            and not self._prompt_task.done()
+        ):
+            self._prompt_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._prompt_task
+        if self._connection is not None:
+            native_id = self._session.native_session_id if self._session is not None else None
+            if native_id and not turn_active:
+                await self._restore_model(native_id)
+            if native_id:
+                # Lets agy flush the conversation before the process stops.
+                with contextlib.suppress(Exception):
+                    future, _ = await self._connection.request(
+                        "session/close", {"sessionId": native_id}
+                    )
+                    await asyncio.wait_for(future, timeout=_CLOSE_TIMEOUT)
+            await self._connection.close()
+            self._connection = None
+        with contextlib.suppress(asyncio.QueueFull):
+            self._event_q.put_nowait(None)
+
+    async def _open(self) -> dict[str, Any]:
+        if self._process is None:
+            raise DomainError(
+                ErrorCode.INVALID_STATE,
+                "AntigravityAdapter has no bound process; the split must bind_process first",
+            )
+        if self._connection is None:
+            conn = AcpConnection(self._process, protocol=antigravity_acp_protocol())
+            conn.set_notification_handler("session/update", self._on_session_update)
+            for method in ANTIGRAVITY_CONTROL_NOTIFICATIONS:
+                conn.set_notification_handler(method, self._on_control_notification)
+            conn.set_request_handler("session/request_permission", self._on_permission_request)
+            conn.set_request_handler("elicitation/create", self._on_elicitation_request)
+            await conn.start()
+            self._connection = conn
+        assert self._release is not None
+        return await initialize_antigravity(self._connection, self._release)
+
+    async def _apply_session_configuration(
+        self,
+        *,
+        session_id: str,
+        session_result: object,
+        configuration: HarnessConfiguration,
+        set_model: bool,
+    ) -> None:
+        options = parse_antigravity_config_options(session_result)
+        if find_config_option(options, "model") is None:
+            raise DomainError(
+                ErrorCode.PROVIDER_INCOMPATIBLE,
+                "Antigravity session did not advertise a model configuration option",
+            )
+        self._config_options = options
+        self._effort = configuration.effort
+        if set_model and configuration.model is not None:
+            await self._set_option(session_id, "model", configuration.model)
+        await self._apply_effort(session_id)
+        requested_mode = requested_antigravity_mode(configuration.mode)
+        if requested_mode is not None:
+            await self._set_option(session_id, "mode", requested_mode)
+
+    async def _apply_effort(self, session_id: str) -> None:
+        """Keep the configured thinking level across model switches."""
+        if self._effort is None:
+            return
+        thought = thought_level_option(self._config_options)
+        if thought is None:
+            raise DomainError(
+                ErrorCode.PROVIDER_INCOMPATIBLE,
+                "Antigravity model does not advertise a thinking level",
+                details={"model": self._current_model()},
+            )
+        await self._set_option(session_id, thought.id, self._effort)
+
+    async def _set_model(self, session_id: str, model: str) -> None:
+        await self._set_option(session_id, "model", model)
+        self._models.applied(model)
+        await self._apply_effort(session_id)
+
+    async def _restore_model(self, session_id: str) -> None:
+        """Switch back to a baseline the proxy did not record, so a resume does not
+        take an override left in place for the session's own model."""
+        assert self._session is not None
+        model = self._models.restore(self._session.session_model)
+        if model is None:
+            return
+        # Best effort: the process may already be gone.
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self._set_model(session_id, model), _RESTORE_TIMEOUT)
+
+    def _current_model(self) -> str | None:
+        model = find_config_option(self._config_options, "model")
+        return model.currentValue if model is not None else None
+
+    async def _set_option(self, session_id: str, config_id: str, value: str) -> None:
+        assert self._connection is not None
+        self._config_options = await set_config_option(
+            self._connection,
+            session_id=session_id,
+            config_id=config_id,
+            value=value,
+            options=self._config_options,
+        )
+
+    async def _watch_prompt(self, future: asyncio.Future[Any]) -> None:
+        try:
+            result = await future
+        except asyncio.CancelledError:
+            return
+        except ProtocolCloseError as exc:
+            await self._emit_prompt_outcome_unknown_and_close(exc.message)
+            return
+        except JsonRpcRemoteError as exc:
+            await self._emit_many(
+                self._normalizer.on_prompt_terminal("error", error_message=exc.message)
+            )
+            return
+        except DomainError as exc:
+            await self._emit_prompt_outcome_unknown_and_close(exc.message)
+            return
+        except Exception as exc:
+            await self._emit_many(
+                self._normalizer.on_prompt_terminal("error", error_message=str(exc))
+            )
+            return
+
+        stop_reason = "end_turn"
+        usage: object = None
+        if isinstance(result, dict):
+            result_map = _map_dict(cast(object, result))
+            raw = result_map.get("stopReason") or result_map.get("stop_reason")
+            if isinstance(raw, str):
+                stop_reason = raw
+            # agy reports the turn's tokens on the prompt response.
+            usage = result_map.get("usage")
+        await self._emit_many(self._normalizer.on_prompt_terminal(stop_reason, usage=usage))
+
+    async def _emit_prompt_outcome_unknown_and_close(self, message: str) -> None:
+        # The ACP connection has stopped accepting writes. Persist the
+        # uncertain outcome before closing only this adapter's event stream.
+        await self._emit_many(self._normalizer.on_prompt_outcome_unknown(message))
+        await self._event_q.put(None)
+
+    async def _on_session_update(self, notification: Any) -> None:
+        params = _map_dict(cast(object, notification.params))
+        update = _map_dict(params.get("update"))
+        if update.get("sessionUpdate") == "config_option_update":
+            options = update.get("configOptions")
+            with contextlib.suppress(DomainError):
+                self._config_options = parse_antigravity_config_options({"configOptions": options})
+        await self._emit_many(self._normalizer.on_session_update(params))
+
+    async def _on_control_notification(self, notification: Any) -> None:
+        logger.debug("ignoring Antigravity control notification %s", notification.method)
+
+    async def _on_permission_request(self, request: Any) -> Any | None:
+        params = _map_dict(request.params)
+        interaction_id = uuid4()
+        options = tuple(
+            mapped for item in _as_list(params.get("options")) if (mapped := _map_dict(item))
+        )
+        reported = _grant_input(self._normalizer.reported_input(params))
+        grant_params = _grant_view(params)
+        if self._grants.covers(grant_params, reported):
+            allowed = self._normalizer.map_approval_decision(ApprovalDecision.ALLOW_ONCE, options)
+            if _map_dict(allowed.get("outcome")).get("outcome") == "selected":
+                # Allowed for the session already: answered here, nothing to ask.
+                return allowed
+        self._pending_interactions[interaction_id] = PendingAcpApproval(
+            rpc_id=request.id, options=options
+        )
+        self._grants.asked(interaction_id, grant_params, reported)
+        events = self._normalizer.on_permission_request(params, interaction_id=interaction_id)
+        correlation = {"json_rpc_request_id": str(request.id)}
+        tool_call_id = _map_dict(params.get("toolCall")).get("toolCallId")
+        if isinstance(tool_call_id, str):
+            correlation["tool_call_id"] = tool_call_id
+        session_id = params.get("sessionId")
+        if isinstance(session_id, str):
+            correlation["native_session_id"] = session_id
+        await self._emit_interaction(events, correlation)
+        return None
+
+    async def _on_elicitation_request(self, request: Any) -> Any | None:
+        params = ElicitationCreateParams.model_validate(request.params)
+        questions, other_keys = elicitation_questions(params)
+        interaction_id = uuid4()
+        self._pending_interactions[interaction_id] = PendingElicitation(
+            rpc_id=request.id, questions=questions, other_keys=other_keys
+        )
+        events = self._normalizer.on_question(questions, interaction_id=interaction_id)
+        correlation = {
+            "json_rpc_request_id": str(request.id),
+            "tool_call_id": params.toolCallId or "",
+        }
+        await self._emit_interaction(events, correlation)
+        return None
+
+    async def _emit_interaction(
+        self, events: list[HarnessEvent], correlation: dict[str, str]
+    ) -> None:
+        for event in events:
+            if isinstance(event, InteractionRequestedPayload):
+                await self._event_q.put(
+                    HarnessInteractionRequest(payload=event, provider_correlation=correlation)
+                )
+            else:
+                await self._event_q.put(event)
+
+    async def _emit_many(self, events: list[HarnessEvent]) -> None:
+        for event in events:
+            await self._event_q.put(event)
+
+    def _require_session(self, session: HarnessSession) -> None:
+        if self._session is None:
+            raise DomainError(ErrorCode.INVALID_STATE, "adapter has no active session")
+        if self._closed:
+            raise DomainError(ErrorCode.INVALID_STATE, "adapter is closed")
+
+
+def elicitation_questions(
+    params: ElicitationCreateParams,
+) -> tuple[tuple[CanonicalQuestion, ...], tuple[tuple[str, str], ...]]:
+    """Canonical questions from an agy elicitation form, and their free-form keys."""
+    properties = params.requestedSchema.properties
+    raw_questions: list[dict[str, Any]] = []
+    other_keys: list[tuple[str, str]] = []
+    for key, prop in properties.items():
+        if key.endswith(_OTHER_SUFFIX) and key.removesuffix(_OTHER_SUFFIX) in properties:
+            continue
+        other_key = f"{key}{_OTHER_SUFFIX}"
+        allow_other = other_key in properties
+        if allow_other:
+            other_keys.append((key, other_key))
+        raw_questions.append(
+            {
+                "id": key,
+                "question": prop.title or prop.description or params.message or key,
+                "options": [
+                    {"label": choice.title, "value": choice.const} for choice in prop.choices()
+                ],
+                "multiSelect": prop.type == "array",
+                "allowOther": allow_other,
+            }
+        )
+    return canonical_questions(raw_questions), tuple(other_keys)
+
+
+def elicitation_content(answer: InteractionAnswer, pending: PendingElicitation) -> dict[str, Any]:
+    """The form ``content`` for an answer: option values, else the free-form key.
+
+    A question with no options is a free-text field: its text is its value.
+    """
+    values = canonical_answer_values(answer, pending.questions)
+    other_keys = dict(pending.other_keys)
+    content: dict[str, Any] = {}
+    for question in pending.questions:
+        option_values = {option.value for option in question.options}
+        selected = values[question.id]
+        if not option_values:
+            content[question.id] = selected if question.multi_select else selected[0]
+            continue
+        chosen = [value for value in selected if value in option_values]
+        written = [value for value in selected if value not in option_values]
+        if chosen:
+            content[question.id] = chosen if question.multi_select else chosen[0]
+        if written:
+            other_key = other_keys.get(question.id)
+            if other_key is None:
+                raise DomainError(
+                    ErrorCode.INVALID_STATE,
+                    f"structured question {question.id!r} received an invalid option",
+                )
+            content[other_key] = "\n".join(written)
+    return content
+
+
+# agy's per-call commentary in a tool input: the model's summary of the call and
+# how long to wait before backgrounding it. Neither is part of what was approved.
+_UNGRANTED_INPUT_KEYS: frozenset[str] = frozenset({"toolSummary", "WaitMsBeforeAsync"})
+
+
+def _grant_input(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    return {
+        key: value
+        for key, value in cast(dict[str, Any], raw).items()
+        if key not in _UNGRANTED_INPUT_KEYS
+    }
+
+
+def _grant_view(params: dict[str, Any]) -> dict[str, Any]:
+    """The permission request as an allow-for-session grant identifies it.
+
+    The same command asked again carries a new ``toolSummary``, so a grant keyed
+    on the whole input would never cover it.
+    """
+    tool_call = _map_dict(params.get("toolCall"))
+    if not tool_call:
+        return params
+    view = dict(tool_call)
+    view["rawInput"] = _grant_input(tool_call.get("rawInput"))
+    return {**params, "toolCall": view}
+
+
+def _cancelled(pending: _Pending) -> dict[str, Any]:
+    if isinstance(pending, PendingElicitation):
+        return {"action": "cancel"}
+    return {"outcome": {"outcome": "cancelled"}}
+
+
+def _as_list(value: object) -> list[object]:
+    return cast(list[object], value) if isinstance(value, list) else []
+
+
+def _session_id_or_none(result: Any) -> str | None:
+    if not isinstance(result, dict):
+        return None
+    result_map = _map_dict(cast(object, result))
+    session_id = result_map.get("sessionId") or result_map.get("session_id")
+    if isinstance(session_id, str) and session_id:
+        return session_id
+    return None
+
+
+def _require_session_id(result: Any) -> str:
+    session_id = _session_id_or_none(result)
+    if session_id is None:
+        raise DomainError(ErrorCode.PROTOCOL_ERROR, "session result missing sessionId")
+    return session_id
