@@ -16,7 +16,7 @@ verified_against_commit: aba8979
 
 A conversation is an owner-scoped durable session. Status values include idle, running, waiting, background-active, and archived. Title display prefers native, then manual, then derived.
 
-Pin, archive, snooze, soft-delete, and retention-exempt flags are stored on the conversation. `next_event_sequence` and `version` support optimistic concurrency and SSE replay. One active binding and at most one active turn are attached at a time. The conversation snapshot publishes that binding's harness kind and id, model, mode, effort, and approval policy, because the binding outlives the harness record and is what a resumed turn is actually launched from.
+Pin, archive, snooze, soft-delete, and retention-exempt flags are stored on the conversation. `next_event_sequence` and `version` support optimistic concurrency and SSE replay. One active binding and at most one active turn are attached at a time. The conversation snapshot publishes that binding's harness kind and id, model, mode, effort, service tier, and approval policy, because the binding outlives the harness record and is what a resumed turn is actually launched from.
 
 ## Related
 

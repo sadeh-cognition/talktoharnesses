@@ -1729,3 +1729,16 @@ companion worktree Git mounts. Updated the HTTP API map and wiki index.
   as `latest_verified`, while `7e5e995c5b22f0348111d3ea6d7d037d3fcb428e`, its
   stamped commit, pins OpenCode 1.19.5. It now points to each split's packaged
   compatibility JSON and `SUPPORTED_HARNESSES.md` instead of restating the pins.
+
+## [2026-11-05] feature | Harness service tiers
+
+- A harness may name a provider service tier (`service_tier`); capabilities
+  advertise each model's tiers beside its efforts. Codex lists `priority`
+  (Fast) and starts and resumes threads on the named tier, so Agentbahn's
+  agent configurations can offer it. The proxy checks the tier against the
+  model's advertised tiers for every kind.
+- Added the [service tier requirements](../raw/product/harness-service-tiers-requirements.md)
+  source and updated
+  [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Harness instance](domain/harness-instance.md) and
+  [Conversation](domain/conversation.md).

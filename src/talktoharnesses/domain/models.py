@@ -25,6 +25,7 @@ from tth_types.harness import HarnessMcpServer as HarnessMcpServer
 from tth_types.harness import HarnessModeInfo as HarnessModeInfo
 from tth_types.harness import HarnessModelInfo as HarnessModelInfo
 from tth_types.harness import HarnessProviderInfo as HarnessProviderInfo
+from tth_types.harness import HarnessServiceTierInfo as HarnessServiceTierInfo
 from tth_types.harness import InteractionAnswer as InteractionAnswer
 from tth_types.harness import InteractionRequestPayload as InteractionRequestPayload
 from tth_types.harness import LaunchSnapshot as LaunchSnapshot
@@ -791,6 +792,7 @@ class BindingProjection(TypedDict, total=False):
     model: str | None
     mode: str | None
     effort: str | None
+    service_tier: str | None
     yolo: bool | None
     sandbox_policy: SandboxPolicyRef | None
     command_guard: CommandGuardCoverage
@@ -808,6 +810,7 @@ class ConversationDetail(BaseModel):
     model: str | None = None
     mode: str | None = None
     effort: str | None = None
+    service_tier: str | None = None
     # The binding's approval policy, so a client resuming a conversation runs the
     # turn under the policy the conversation was created with rather than one it
     # has to supply itself.
@@ -839,6 +842,7 @@ class ConversationDetail(BaseModel):
             "model": binding.configuration.model,
             "mode": binding.configuration.mode,
             "effort": binding.configuration.effort,
+            "service_tier": binding.configuration.service_tier,
             "yolo": binding.configuration.yolo,
             "sandbox_policy": binding.configuration.sandbox_policy,
             "command_guard": command_guard_coverage(

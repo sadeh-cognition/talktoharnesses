@@ -109,12 +109,14 @@ async def test_thread_start_override_forces_user_reviewer(
     thread = await client.thread_start(
         cwd="/tmp",
         model="m",
+        service_tier="priority",
         sandbox=SimpleNamespace(value="workspace-write"),
     )
     assert thread.id == "thr-1"
     params = cast(SimpleNamespace, started["params"])
     assert params.approvals_reviewer.value == "user"
     assert params.cwd == "/tmp"
+    assert params.service_tier == "priority"
 
 
 @pytest.mark.asyncio
@@ -156,9 +158,12 @@ async def test_thread_start_and_resume_yolo_uses_never_without_reviewer(
         "thr-yolo",
         cwd="/tmp",
         model="m",
+        service_tier="priority",
         sandbox=SimpleNamespace(value="read-only"),
     )
     resume_params = cast(SimpleNamespace, resumed["params"])
+    assert resume_params.service_tier == "priority"
+    assert start_params.service_tier is None
     assert resume_params.approval_policy.root.value == "never"
     assert getattr(resume_params, "approvals_reviewer", None) is None
     assert resume_params.sandbox.value == "read-only"

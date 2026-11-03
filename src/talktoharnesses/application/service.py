@@ -99,7 +99,11 @@ from talktoharnesses.domain.transitions import (
     unpin_conversation,
     unsnooze_conversation,
 )
-from talktoharnesses.providers.effort import advertised_model_id, validate_effort
+from talktoharnesses.providers.effort import (
+    advertised_model_id,
+    validate_effort,
+    validate_service_tier,
+)
 from talktoharnesses.providers.registry import AdapterRegistry, release_probe_adapter
 from talktoharnesses.runtime.manager import RuntimeManager
 from talktoharnesses.sandbox_policies import SandboxPolicyStore
@@ -435,6 +439,8 @@ class TalkToHarnessesService:
             ) from exc
         finally:
             await release_probe_adapter(adapter)
+        # Splits check effort in their probes; the tier is checked here once for every kind.
+        validate_service_tier(configuration, capabilities)
         probed_at = self._clock()
         projection = await self._persistence.save_harness_probe(
             harness_id,
@@ -1365,6 +1371,7 @@ class TalkToHarnessesService:
                 details={"mode": configuration.mode},
             )
         validate_effort(configuration, capabilities)
+        validate_service_tier(configuration, capabilities)
 
     # ------------------------------------------------------------------
     # Interactions

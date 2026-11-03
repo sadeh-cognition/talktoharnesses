@@ -274,6 +274,32 @@ def test_create_harness_yolo_round_trip(service: TalkToHarnessesService, auth_he
     assert fetched.json()["configuration"]["yolo"] is True
 
 
+def test_create_harness_service_tier_round_trip(
+    service: TalkToHarnessesService, auth_header: str
+) -> None:
+    del service
+    client = Client()
+    create = _post_json(
+        client,
+        "/api/v1/harnesses",
+        {
+            "name": "fast-grok",
+            "configuration": {
+                "kind": "grok",
+                "working_directory": "/tmp/ws",
+                "service_tier": "priority",
+            },
+        },
+        HTTP_AUTHORIZATION=auth_header,
+    )
+    assert create.status_code == 201, create.content
+    body = create.json()
+    assert body["configuration"]["service_tier"] == "priority"
+    fetched = client.get(f"/api/v1/harnesses/{body['id']}", HTTP_AUTHORIZATION=auth_header)
+    assert fetched.status_code == 200
+    assert fetched.json()["configuration"]["service_tier"] == "priority"
+
+
 def test_create_harness_mcp_servers_round_trip(
     service: TalkToHarnessesService, auth_header: str
 ) -> None:
@@ -443,7 +469,13 @@ def test_harness_models_returns_persisted_probe_models(
 
     assert response.status_code == 200
     assert response.json() == [
-        {"id": "gpt-5.6-sol", "label": "GPT-5.6-Sol", "efforts": None, "provider": None}
+        {
+            "id": "gpt-5.6-sol",
+            "label": "GPT-5.6-Sol",
+            "efforts": None,
+            "service_tiers": None,
+            "provider": None,
+        }
     ]
 
 

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
-from tth_types.harness import HarnessConfiguration
+from tth_types.harness import HarnessConfiguration, HarnessServiceTierInfo
 
 from tests.releases import compatible_release
 from tth_codex.harness import probe as probe_mod
@@ -44,6 +45,7 @@ def _model(
     display_name: str | None = None,
     efforts: tuple[str, ...] = (),
     is_default: bool = False,
+    service_tiers: list[object] | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model=model,
@@ -52,7 +54,12 @@ def _model(
             SimpleNamespace(reasoning_effort=SimpleNamespace(value=effort)) for effort in efforts
         ],
         is_default=is_default,
+        service_tiers=service_tiers,
     )
+
+
+def _tier(tier_id: object, name: object = "Fast", description: object = "2x speed") -> object:
+    return SimpleNamespace(id=tier_id, name=name, description=description)
 
 
 @pytest.mark.asyncio
@@ -119,6 +126,56 @@ async def test_probe_advertises_the_configured_mode_alias(
     )
     assert [info.id for info in caps.modes] == expected
     assert [info.label for info in caps.modes] == ["Read only", "Workspace write", "Full access"]
+
+
+@pytest.mark.asyncio
+async def test_probe_advertises_each_models_service_tiers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The default model's tiers serve a harness configured with no model."""
+    monkeypatch.setattr(
+        probe_mod,
+        "_import_openai_codex",
+        lambda: _sdk_with_response(
+            [
+                _model("gpt-legacy"),
+                _model(
+                    "gpt-5.6-sol",
+                    is_default=True,
+                    service_tiers=[_tier("priority", "Fast", "1.5x speed, increased usage")],
+                ),
+            ]
+        ),
+    )
+    monkeypatch.setattr(probe_mod, "_runtime_version", lambda: "0.163.0")
+    caps, _release = await probe_mod.probe_codex(
+        HarnessConfiguration(kind=HarnessKind.CODEX, working_directory="/tmp")
+    )
+    assert [(model.id, model.service_tiers) for model in caps.models] == [
+        ("gpt-legacy", ()),
+        (
+            "gpt-5.6-sol",
+            (
+                HarnessServiceTierInfo(
+                    id="priority", label="Fast", description="1.5x speed, increased usage"
+                ),
+            ),
+        ),
+    ]
+    assert [tier.id for tier in caps.service_tiers] == ["priority"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service_tiers", ("fast", [_tier(None)], [_tier("")]))
+async def test_codex_model_discovery_rejects_a_malformed_service_tier_list(
+    service_tiers: object,
+) -> None:
+    sdk = _sdk_with_response(
+        [_model("gpt-5.6-sol", service_tiers=cast(list[object], service_tiers))]
+    )
+    with pytest.raises(DomainError) as exc:
+        await probe_mod._discover_models(sdk, "/tmp")
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
 
 
 @pytest.mark.parametrize(

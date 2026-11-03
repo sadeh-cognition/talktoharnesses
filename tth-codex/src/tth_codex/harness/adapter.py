@@ -170,6 +170,7 @@ def _build_broker_async_codex(
                 **_codex_sandbox_params(kwargs.get("sandbox"), kwargs.get("cwd")),
                 cwd=kwargs.get("cwd"),
                 model=kwargs.get("model"),
+                service_tier=kwargs.get("service_tier"),
             )
             started = await self._client.thread_start(params)
             self.thread_models[started.thread.id] = started.model
@@ -183,6 +184,7 @@ def _build_broker_async_codex(
                 **_codex_sandbox_params(kwargs.get("sandbox"), kwargs.get("cwd")),
                 cwd=kwargs.get("cwd"),
                 model=kwargs.get("model"),
+                service_tier=kwargs.get("service_tier"),
             )
             resumed = await self._client.thread_resume(thread_id, params)
             self.thread_models[thread_id] = resumed.model
@@ -271,6 +273,7 @@ class CodexAdapter:
         thread = await self._client.thread_start(
             cwd=cwd,
             model=request.configuration.model,
+            service_tier=request.configuration.service_tier,
             sandbox=sandbox,
             approval_mode=approval_mode,
         )
@@ -317,6 +320,7 @@ class CodexAdapter:
                 request.native_session_id,
                 cwd=cwd,
                 model=recorded or request.configuration.model,
+                service_tier=request.configuration.service_tier,
                 sandbox=sandbox,
                 approval_mode=approval_mode,
             )
@@ -329,6 +333,7 @@ class CodexAdapter:
                 request.native_session_id,
                 cwd=cwd,
                 model=request.configuration.model,
+                service_tier=request.configuration.service_tier,
                 sandbox=sandbox,
                 approval_mode=approval_mode,
             )

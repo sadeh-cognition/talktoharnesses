@@ -167,6 +167,50 @@ async def test_resume_switches_back_from_a_leftover_override(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("service_tier", ["priority", None])
+async def test_start_and_resume_run_on_the_configured_service_tier(
+    monkeypatch: pytest.MonkeyPatch, service_tier: str | None
+) -> None:
+    """The tier is a thread setting: Codex keeps it for every later turn."""
+    FakeCodex.instances.clear()
+
+    async def fake_probe(config: HarnessConfiguration):
+        from tth_codex.harness.compatibility import match_release
+
+        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
+        return release.to_harness_capabilities(), release
+
+    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
+    configuration = harness_config().model_copy(update={"service_tier": service_tier})
+    adapter = CodexAdapter(client_factory=FakeCodex)
+    await adapter.probe(configuration)
+    session = await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=configuration,
+            launch=launch_snapshot(),
+        )
+    )
+    assert FakeCodex.instances[0].start_kwargs["service_tier"] == service_tier
+    await adapter.close(session)
+
+    resumer = CodexAdapter(client_factory=FakeCodex)
+    await resumer.probe(configuration)
+    resumed = await resumer.resume(
+        ResumeSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=configuration,
+            native_session_id="thread-1",
+            launch=launch_snapshot(),
+        )
+    )
+    assert FakeCodex.instances[-1].resume_service_tiers == [service_tier]
+    await resumer.close(resumed)
+
+
+@pytest.mark.asyncio
 async def test_resume_keeps_the_reported_model_when_codex_refuses_the_recorded_one(
     compatible_codex_probe: None,
     monkeypatch: pytest.MonkeyPatch,

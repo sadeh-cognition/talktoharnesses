@@ -67,6 +67,7 @@ class FakeCodex:
         self.threads: list[FakeThread] = []
         self.start_kwargs: dict[str, object] = {}
         self.resume_models: list[object] = []
+        self.resume_service_tiers: list[object] = []
         # Mirrors BrokerAsyncCodex: the model each thread reported.
         self.thread_models: dict[str, str] = {}
         self._id = str(uuid4())
@@ -90,6 +91,7 @@ class FakeCodex:
 
     async def thread_resume(self, thread_id: str, **kwargs: object) -> FakeThread:
         self.resume_models.append(kwargs.get("model"))
+        self.resume_service_tiers.append(kwargs.get("service_tier"))
         if kwargs.get("model") in self.refused_models:
             from openai_codex.errors import InvalidParamsError
 

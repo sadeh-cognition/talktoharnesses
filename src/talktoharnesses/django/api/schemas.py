@@ -74,6 +74,15 @@ class HarnessConfigurationBody(BaseModel):
             "selected provider and model."
         ),
     )
+    service_tier: str | None = Field(
+        default=None,
+        description=(
+            "Provider service tier the conversation runs on, such as Codex's "
+            "`priority` (shown as Fast). Values must be advertised by the "
+            "selected model's `service_tiers`; omit it for the provider's "
+            "default tier."
+        ),
+    )
     yolo: bool = Field(
         default=False,
         description=(
@@ -114,6 +123,7 @@ class HarnessConfigurationBody(BaseModel):
             model=self.model,
             mode=self.mode,
             effort=self.effort,
+            service_tier=self.service_tier,
             yolo=self.yolo,
             working_directory=self.working_directory,
             workspace_roots=self.workspace_roots,

@@ -25,6 +25,19 @@ class HarnessEffortInfo(BaseModel):
     label: str | None = None
 
 
+class HarnessServiceTierInfo(BaseModel):
+    """A provider service tier a session can run on, such as Codex's ``priority`` (Fast).
+
+    Not choosing one leaves the provider on its own default tier.
+    """
+
+    model_config = FROZEN
+
+    id: str = Field(min_length=1)
+    label: str | None = None
+    description: str | None = None
+
+
 class HarnessProviderInfo(BaseModel):
     """A provider a harness routes its models to, such as OpenCode's ``opencode-go``."""
 
@@ -41,6 +54,8 @@ class HarnessModelInfo(BaseModel):
     label: str | None = None
     # None inherits provider-wide efforts; an empty tuple means unsupported.
     efforts: tuple[HarnessEffortInfo, ...] | None = None
+    # None inherits provider-wide service tiers; an empty tuple means none.
+    service_tiers: tuple[HarnessServiceTierInfo, ...] | None = None
     # The id of the provider in ``HarnessCapabilities.providers`` serving the
     # model; None where the harness offers no choice of provider.
     provider: str | None = Field(default=None, min_length=1)
@@ -112,6 +127,9 @@ class HarnessConfiguration(BaseModel):
     model: str | None = None
     mode: str | None = None
     effort: str | None = None
+    # A service tier the selected model advertises; None runs on the
+    # provider's default tier.
+    service_tier: str | None = None
     yolo: bool = False
     sandbox_policy: SandboxPolicyRef | None = None
     working_directory: str
@@ -151,6 +169,7 @@ class HarnessCapabilities(BaseModel):
     models: tuple[HarnessModelInfo, ...] = ()
     modes: tuple[HarnessModeInfo, ...] = ()
     efforts: tuple[HarnessEffortInfo, ...] = ()
+    service_tiers: tuple[HarnessServiceTierInfo, ...] = ()
     # The providers the models name, in the harness's order.
     providers: tuple[HarnessProviderInfo, ...] = ()
 

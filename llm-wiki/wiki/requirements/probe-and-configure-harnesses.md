@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/adapters
   - status/implemented
-last_verified: 2026-10-25
-verified_against_commit: 80055b76f60d9da1984dc493fa53965a1a61cecf
+last_verified: 2026-11-03
+verified_against_commit: 9e1cc3e11fd740a0c8ee7c82ea8289a1b07534cf
 sources:
   - raw/product/readme.md
   - raw/product/tth-owned-harness-executable-discovery-requirements.md
@@ -18,6 +18,7 @@ sources:
   - raw/product/on-demand-sandbox-provisioning.md
   - raw/product/harness-mcp-servers-requirements.md
   - raw/product/harness-mcp-servers-muse-amendment.md
+  - raw/product/harness-service-tiers-requirements.md
   - raw/engineering/adr-0007-floor-and-probe-compatibility.md
 ---
 
@@ -25,7 +26,7 @@ sources:
 
 ## Intent
 
-An owner can create a named harness of a supported kind, store its configuration, probe the configured split against its packaged floor, and read advertised models, modes, efforts, and capability flags.
+An owner can create a named harness of a supported kind, store its configuration, probe the configured split against its packaged floor, and read advertised models, modes, efforts, service tiers, and capability flags.
 
 ## Current behavior
 
@@ -49,13 +50,34 @@ Muse Code is available as `muse` with a Linux floor of `1.0.3-R2198.1`.
 Probe compares the numeric R-build identity, verifies MSP v1 and durable sessions,
 and queries the live model catalog. Mode and effort lists are empty; `default` is the only mode it accepts.
 
+Since 2026-11-03 a harness may name a provider service tier
+(`service_tier`), per the
+[service tier requirements](../../raw/product/harness-service-tiers-requirements.md).
+Capabilities advertise tiers as efforts are advertised: each model's
+`service_tiers` (id, label, description; null inherits the harness-wide
+`service_tiers`, empty means none) and a harness-wide list. Codex lists each
+model's `serviceTiers` from the app-server model list, today `priority`
+labelled Fast on every model, and its harness-wide tiers are the default
+model's. Codex passes the tier as `serviceTier` when it starts and resumes a
+thread, so every turn runs on it; a harness naming no tier leaves Codex on
+its configured default. Other kinds advertise none. Splits check efforts in
+their probes, but the proxy checks the tier against the configured model's
+advertised tiers for every kind, after `POST /harnesses/{id}/probe`, before a
+switch, and after the probe that launches a session, failing with
+`provider_incompatible`. The conversation snapshot publishes the binding's
+tier. The proxy leaves an unset tier out of split requests, so earlier split
+images keep working until a harness names one; capabilities and models now
+always carry the new fields, so readers built against an earlier `tth-types`
+(such as an agentbahn image) must be upgraded with the proxy.
+
 ## Gap
 
 No gap remains against the documented floor-and-probe contract.
 
 ## Acceptance criteria
 
-- Creating a harness stores kind, working directory, workspace roots, optional model, mode, effort, yolo, and MCP servers without an executable path or invented CLI flags.
+- Creating a harness stores kind, working directory, workspace roots, optional model, mode, effort, service tier, yolo, and MCP servers without an executable path or invented CLI flags.
+- Codex advertises each model's service tiers; a harness naming a tier its model does not advertise fails with `provider_incompatible`, and Codex threads start and resume on the named tier.
 - MCP servers accept only absolute `http(s)` URLs with unique names; supporting splits attach them in the provider-native shape, unsupported splits fail with `provider_incompatible`, and loopback URLs reach a managed sandbox rewritten to its host gateway.
 - HTTP, direct domain construction, and stored configuration reject `executable_path`.
 - Every kind resolves through a proxy-managed Docker sandbox spawned on demand, with the image built locally when missing.
@@ -82,6 +104,7 @@ No gap remains against the documented floor-and-probe contract.
 - `tth-*/src/tth_*/harness/compatibility.py`
 - `tth-*/src/tth_*/data/compatibility/*.json`
 - `src/talktoharnesses/django/api/routes.py`
+- `tth-types/src/tth_types/harness.py` (`HarnessServiceTierInfo`, `HarnessModelInfo.service_tiers`, `HarnessCapabilities.service_tiers`, `HarnessConfiguration.service_tier`), `src/talktoharnesses/providers/effort.py` (`effective_service_tiers`, `validate_service_tier`), `tth-codex/src/tth_codex/harness/probe.py` (`_service_tiers`), `tth-codex/src/tth_codex/harness/adapter.py` (`BrokerAsyncCodex.thread_start`, `thread_resume`)
 
 ## Test evidence
 
@@ -100,6 +123,7 @@ No gap remains against the documented floor-and-probe contract.
 - `tests/unit/django/test_sandbox_store.py`
 - `tests/live/test_*_sandbox_live.py` (`tests/live/test_opencode_sandbox_live.py` requires a labelled `opencode` provider)
 - `tests/test_render_supported.py`
+- `tests/unit/application/test_service_tier.py`, `tests/unit/django/test_api.py` (`test_create_harness_service_tier_round_trip`), `tth-codex/tests/harness/test_probe.py` (`test_probe_advertises_each_models_service_tiers`, `test_codex_model_discovery_rejects_a_malformed_service_tier_list`), `tth-codex/tests/harness/test_adapter.py` (`test_start_and_resume_run_on_the_configured_service_tier`), `tth-codex/tests/harness/test_broker_client.py`
 
 ## Related
 
@@ -110,3 +134,4 @@ No gap remains against the documented floor-and-probe contract.
 - [Approved executable-discovery requirements](../../raw/product/tth-owned-harness-executable-discovery-requirements.md)
 - [Approved split runtime ownership](../../raw/product/split-service-runtime-ownership.md)
 - [Approved on-demand sandbox provisioning](../../raw/product/on-demand-sandbox-provisioning.md)
+- [Approved service tier requirements](../../raw/product/harness-service-tiers-requirements.md)
