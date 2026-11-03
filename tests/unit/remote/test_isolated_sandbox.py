@@ -23,6 +23,7 @@ from talktoharnesses.remote.isolated_sandbox import (
     LOCAL_SERVICES_FEATURE,
     IsolatedSandbox,
 )
+from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import (
     SandboxConfig,
     SandboxManager,
@@ -35,6 +36,7 @@ from talktoharnesses.remote.sandbox import (
     "failure",
     [
         "none",
+        "companion",
         "attachment",
         "replacement",
         "credentials",
@@ -71,6 +73,15 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
             else (),
         ),
     )
+    writable = (str(root),)
+    read_only = revision.policy.read_only_roots
+    companion = tmp_path / "sdk"
+    git_directory, nested = companion / ".git", companion / "run"
+    if failure == "companion":
+        git_directory.mkdir(parents=True)
+        nested.mkdir()
+        writable += (str(git_directory), str(nested))
+        read_only += (str(companion),)
     manager = IsolatedSandbox(
         SandboxConfig(
             auth_files={HarnessKind.CODEX: str(auth)},
@@ -80,7 +91,7 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
         store=None,
         revision=revision,
         name="scope",
-        roots=(str(root),),
+        mount_plan=MountPlan.for_roots(writable, read_only),
         state_root=tmp_path / "private",
         # A proxy in a container: the daemon binds its paths from elsewhere.
         host_paths=HostPaths(
@@ -345,6 +356,22 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
     assert len(gateways) == (2 if failure == "attachment" else 1)
     assert len([call for call in runs if call.get("name") == "scope"]) == 1
     assert network.connect.call_count == (2 if failure == "attachment" else 1)
+    if failure == "companion":
+        binds = {m["Target"]: m for m in sandbox["mounts"]}
+        assert binds[str(companion)]["ReadOnly"] is True
+        assert binds[str(git_directory)]["ReadOnly"] is False
+        assert binds[str(nested)]["ReadOnly"] is False
+        destinations = [m["Target"] for m in sandbox["mounts"]]
+        assert destinations.index(str(companion)) < destinations.index(str(git_directory))
+        assert destinations.index(str(companion)) < destinations.index(str(nested))
+        # Reconciliation must enforce the very access modes used at creation.
+        actual = next(
+            m for m in containers["scope"].attrs["Mounts"] if m["Destination"] == str(git_directory)
+        )
+        actual["RW"] = False
+        manager._ensure_container(HarnessKind.CODEX, "host-only-control")
+        assert len([call for call in runs if call.get("name") == "scope"]) == 2
+        return
     if failure == "stopped_gateway":
         # A Docker Desktop restart can leave a stopped gateway unstartable;
         # it holds no state, so it is recreated instead of restarted.
@@ -442,7 +469,7 @@ def _scope(tmp_path: Path, image_dockerfile: str | None = None) -> IsolatedSandb
         store=None,
         revision=revision,
         name="scope",
-        roots=(str(root),),
+        mount_plan=MountPlan.for_roots((str(root),), revision.policy.read_only_roots),
         state_root=tmp_path / "private",
     )
 
@@ -604,7 +631,7 @@ def _credential_scope(tmp_path: Path, config: SandboxConfig) -> IsolatedSandbox:
             policy=SandboxPolicy(project_root=str(root)),
         ),
         name="scope",
-        roots=(str(root),),
+        mount_plan=MountPlan.for_roots((str(root),), ()),
         state_root=tmp_path / "private",
     )
 
@@ -1042,7 +1069,7 @@ async def test_unbindable_roots_fail_before_any_image_build(
             policy=SandboxPolicy(project_root=str(root), read_only_roots=(str(dependency),)),
         ),
         name="scope",
-        roots=(str(root),),
+        mount_plan=MountPlan.for_roots((str(root),), (str(dependency),)),
         state_root=tmp_path / "private",
         host_paths=HostPaths(
             HostPathMap.from_mapping(

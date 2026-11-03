@@ -9,7 +9,6 @@ from uuid import uuid4
 import pytest
 from tth_types.adapter import StartSessionRequest
 from tth_types.enums import ApprovalDecision
-from tth_types.harness import HarnessConfiguration
 
 from tests.harness.fakes import (
     FakeCodex,
@@ -18,7 +17,6 @@ from tests.harness.fakes import (
 )
 from tth_codex.harness import adapter as adapter_mod
 from tth_codex.harness.adapter import CodexAdapter
-from tth_codex.harness.compatibility import match_release
 
 
 def test_build_broker_async_codex_forwards_public_approval_handler() -> None:
@@ -64,15 +62,10 @@ def test_codex_settings_modes() -> None:
 
 @pytest.mark.asyncio
 async def test_interrupt_and_close_cancel_pending(
-    monkeypatch: pytest.MonkeyPatch,
+    compatible_codex_probe: None,
 ) -> None:
     FakeCodex.instances.clear()
 
-    async def fake_probe(config: HarnessConfiguration):
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr(adapter_mod, "probe_codex", fake_probe)
     adapter = CodexAdapter(client_factory=FakeCodex)
     await adapter.probe(harness_config())
     session = await adapter.start(

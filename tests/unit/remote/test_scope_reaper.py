@@ -20,6 +20,7 @@ from tth_types.sandbox import SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevi
 
 from talktoharnesses.remote import custom_images, scope_layout
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
+from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import SandboxConfig, SandboxRecordData
 from talktoharnesses.remote.scope_layout import ScopeLayout
 from talktoharnesses.remote.scope_reaper import (
@@ -29,6 +30,7 @@ from talktoharnesses.remote.scope_reaper import (
     _missing_mount,
 )
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
+from talktoharnesses.sandbox_policies import ResolvedSandboxPolicy
 
 NOW = 2_000_000_000.0
 HOUR = 60 * 60
@@ -171,7 +173,7 @@ def _instance(manager: ScopedSandboxManager, project: Path) -> IsolatedSandbox:
             policy=SandboxPolicy(project_root=str(project)),
         ),
         name=SCOPE,
-        roots=(str(project),),
+        mount_plan=MountPlan.for_roots((str(project),), ()),
         state_root=manager.state_root,
     )
     manager.instances[SCOPE] = instance
@@ -360,7 +362,7 @@ async def test_stop_removes_a_configurations_containers_but_keeps_volumes_once_u
         policy=SandboxPolicy(project_root=str(project)),
     )
     policies = Mock()
-    policies.resolve = AsyncMock(return_value=revision)
+    policies.resolve = AsyncMock(return_value=ResolvedSandboxPolicy(revision, {}))
     store = FakeStore()
     docker = FakeDocker()
     manager = ScopedSandboxManager(

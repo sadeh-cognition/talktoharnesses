@@ -15,6 +15,7 @@ from talktoharnesses.django.models import SandboxPolicyRevisionRecord
 from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.django.sandbox_store import DjangoSandboxStore
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
+from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import SandboxConfig, SandboxRecordData
 from talktoharnesses.remote.scope_layout import SCOPE_NAME, SCOPE_PREFIX
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
@@ -599,10 +600,7 @@ async def test_companion_worktrees_inside_the_checkout_are_writable_workspaces(
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("recorded", [True, False])
-async def test_a_companion_git_directory_cannot_redirect_the_next_sandbox(
-    tmp_path: Path, recorded: bool
-) -> None:
+async def test_a_companion_git_directory_cannot_redirect_the_next_sandbox(tmp_path: Path) -> None:
     """A sandbox writes a companion's Git directory; pointing it at another
     repository must not make that repository writable in the next sandbox."""
     root = _repository(tmp_path / "project")
@@ -618,14 +616,9 @@ async def test_a_companion_git_directory_cannot_redirect_the_next_sandbox(
             expected_revision=0,
         ),
     )
-    assert await policies.companion_directories(revision.ref.id, revision.ref.revision) == {
-        str(sdk): str(sdk / ".git")
-    }
-    if not recorded:
-        # A revision saved before the directories were recorded.
-        await SandboxPolicyRevisionRecord.objects.filter(policy_id=revision.ref.id).aupdate(
-            companion_directories={}
-        )
+    assert (
+        await policies.resolve(revision.ref.id, revision.ref.revision)
+    ).companion_directories == {str(sdk): str(sdk / ".git")}
     manager = ScopedSandboxManager(
         SandboxConfig(mount_roots=(str(tmp_path),)),
         store=DjangoSandboxStore(),
@@ -678,3 +671,149 @@ async def test_companion_repositories_must_be_separate_repositories(
             "owner", uuid4(), SaveSandboxPolicy(policy=policy, expected_revision=0)
         )
     assert failure.value.code is ErrorCode.SANDBOX_POLICY_DENIED
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_companion_availability_does_not_change_the_mount_contract(
+    tmp_path: Path,
+) -> None:
+    root = _repository(tmp_path / "project")
+    sdk = _repository(tmp_path / "sdk")
+    policies = DjangoSandboxPolicyStore()
+    revision = await policies.save(
+        "owner",
+        uuid4(),
+        SaveSandboxPolicy(
+            policy=SandboxPolicy(project_root=str(root), companion_repositories=(str(sdk),)),
+            expected_revision=0,
+        ),
+    )
+    config = SandboxConfig(mount_roots=(str(tmp_path),))
+    configuration = HarnessConfiguration(
+        kind=HarnessKind.CODEX, working_directory=str(root), sandbox_policy=revision.ref
+    )
+
+    def manager() -> ScopedSandboxManager:
+        return ScopedSandboxManager(
+            config, store=DjangoSandboxStore(), policies=policies, state_root=tmp_path / "private"
+        )
+
+    cached = manager()
+    original = await cached.for_configuration(configuration)
+    # Preserve names of scopes whose recorded contract has not changed.
+    identity = [revision.ref.model_dump(mode="json"), "codex", [str(root)]]
+    assert (
+        original.name
+        == SCOPE_PREFIX
+        + hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
+    )
+    sdk.rename(tmp_path / "unavailable-sdk")
+    assert await cached.for_configuration(configuration) is original
+    fresh = await manager().for_configuration(configuration)
+    assert fresh.name == original.name
+    assert fresh.mount_plan == original.mount_plan
+    assert fresh.read_only_roots == (str(sdk),)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("metadata", [{}, {"/missing": "/missing/.git"}, [], None, {"/sdk": 3}])
+async def test_incomplete_or_malformed_companion_metadata_is_denied_without_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metadata: object
+) -> None:
+    root = _repository(tmp_path / "project")
+    sdk = _repository(tmp_path / "sdk")
+    second = _repository(tmp_path / "second")
+    policies = DjangoSandboxPolicyStore()
+    revision = await policies.save(
+        "owner",
+        uuid4(),
+        SaveSandboxPolicy(
+            policy=SandboxPolicy(
+                project_root=str(root), companion_repositories=(str(sdk), str(second))
+            ),
+            expected_revision=0,
+        ),
+    )
+    # None is not stored by JSONField; exercise an invalid scalar as well as
+    # missing, partial and wrongly typed identity maps.
+    stored = {str(sdk): str(sdk / ".git")} if metadata is None else metadata
+    await SandboxPolicyRevisionRecord.objects.filter(policy_id=revision.ref.id).aupdate(
+        companion_directories=stored
+    )
+
+    def no_discovery(*args: object) -> None:
+        pytest.fail("runtime metadata rejection must not discover Git identities")
+
+    monkeypatch.setattr("talktoharnesses.remote.sandbox_paths.repository_directory", no_discovery)
+    monkeypatch.setattr("talktoharnesses.remote.scoped_sandboxes.git_directories", no_discovery)
+    manager = ScopedSandboxManager(
+        SandboxConfig(mount_roots=(str(tmp_path),)),
+        store=DjangoSandboxStore(),
+        policies=policies,
+        state_root=tmp_path / "private",
+    )
+    with pytest.raises(DomainError, match="recorded companion identities") as failure:
+        await manager.for_configuration(
+            HarnessConfiguration(
+                kind=HarnessKind.CODEX, working_directory=str(root), sandbox_policy=revision.ref
+            )
+        )
+    assert failure.value.code is ErrorCode.SANDBOX_POLICY_DENIED
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("companions", [False, True])
+def test_runtime_policy_resolution_queries_one_revision_and_keeps_public_projection(
+    tmp_path: Path,
+    companions: bool,
+) -> None:
+    from tth_types.sandbox import SandboxPolicyRef
+
+    from talktoharnesses.django.models import SandboxPolicyRecord
+
+    policy_id = uuid4()
+    root, sdk = tmp_path / "project", tmp_path / "sdk"
+    rules = SandboxPolicy(
+        project_root=str(root), companion_repositories=(str(sdk),) if companions else ()
+    ).model_dump(mode="json")
+    identities: dict[str, str] = {str(sdk): str(sdk / ".git")} if companions else {}
+    if not companions:
+        # The pre-feature wire format had neither configured companions nor identities.
+        rules.pop("companion_repositories", None)
+    policy = SandboxPolicyRecord.objects.create(id=policy_id, owner_id="owner", latest_revision=1)
+    SandboxPolicyRevisionRecord.objects.create(
+        policy=policy,
+        revision=1,
+        rules=rules,
+        companion_directories=identities,
+    )
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    with CaptureQueriesContext(connection) as queries:
+        resolved = DjangoSandboxPolicyStore().resolve_sync(policy_id, 1)
+    assert len(queries) == 1
+    assert resolved.companion_directories == identities
+    assert resolved.revision.ref == SandboxPolicyRef(id=policy_id, revision=1)
+    assert set(resolved.revision.model_dump()) == {"ref", "policy", "repository_directory"}
+
+
+def test_scope_contract_distinguishes_read_only_destinations_and_modes() -> None:
+    policy = SandboxPolicy(
+        project_root="/allowed/project", companion_repositories=("/allowed/sdk",)
+    )
+    full = MountPlan.for_roots(("/allowed/project",), ("/allowed/sdk",))
+    missing = MountPlan.for_roots(("/allowed/project",), ())
+    writable = MountPlan.for_roots(("/allowed/project", "/allowed/sdk"), ())
+    other = MountPlan.for_roots(("/allowed/project",), ("/allowed/other",))
+    # The immutable policy's exact contract keeps its established scope key.
+    assert full.scope_key(policy) == ("/allowed/project",)
+    assert (
+        len(
+            {
+                json.dumps(p.scope_key(policy), sort_keys=True)
+                for p in (full, missing, writable, other)
+            }
+        )
+        == 4
+    )

@@ -21,6 +21,7 @@ from tth_types.sandbox import LocalService, SandboxPolicy, SandboxPolicyRef, San
 from talktoharnesses.domain.enums import HarnessKind
 from talktoharnesses.gateway.routes import GATEWAY_HOST, MCP_RELAY_PORT
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
+from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import SandboxConfig
 from talktoharnesses.remote.scope_layout import ScopeLayout
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
@@ -63,7 +64,7 @@ async def test_gateway_boot_reuse_network_denials_and_command_guard(
         store=None,
         revision=revision,
         name=name,
-        roots=(str(root),),
+        mount_plan=MountPlan.for_roots((str(root),), revision.policy.read_only_roots),
         state_root=tmp_path / "private",
     )
     client = docker.from_env()
@@ -218,7 +219,7 @@ async def test_local_service_reaches_the_host_loopback_by_name_only(
         store=None,
         revision=revision,
         name=name,
-        roots=(str(root),),
+        mount_plan=MountPlan.for_roots((str(root),), revision.policy.read_only_roots),
         state_root=tmp_path / "private",
     )
     client = docker.from_env()

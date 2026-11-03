@@ -24,6 +24,7 @@ from talktoharnesses.gateway.routes import GATEWAY_HOST, GATEWAY_PORT
 from talktoharnesses.remote import custom_images, docker_ops, sandbox_auth, sandbox_rtk
 from talktoharnesses.remote.host_paths import HostPaths
 from talktoharnesses.remote.mcp_relay import ROUTES_FILE, ensure_mcp_relay, register_mcp_servers
+from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import (
     SPLIT_ADAPTER_FACTORY_ENV,
     HostCredentials,
@@ -42,6 +43,7 @@ GATEWAY_IMAGE = "tth-policy-gateway"
 # The gateway's proxy for its sandbox, which reaches it as GATEWAY_HOST.
 _GATEWAY_PROXY = f"http://{GATEWAY_HOST}:{GATEWAY_PORT}"
 CA_MOUNT_PATHS = ("/etc/tth/ca.pem", "/etc/ssl/certs/ca-certificates.crt")
+
 # What a gateway image can serve beyond the policy fields every gateway reads
 # (deploy/gateway.Dockerfile sets it). Images are only built when missing, so
 # one built before local services would refuse such a policy's configuration,
@@ -96,20 +98,14 @@ class IsolatedSandbox(SandboxManager):
         store: SandboxStore | None,
         revision: SandboxPolicyRevision,
         name: str,
-        roots: tuple[str, ...],
+        mount_plan: MountPlan,
         state_root: Path,
         host_paths: HostPaths | None = None,
-        read_only_roots: tuple[str, ...] | None = None,
     ) -> None:
         super().__init__(config, store=store, host_paths=host_paths)
         self.revision = revision
         self.name = name
-        self.roots = roots
-        # The policy's read-only roots and, when the manager adds them, its
-        # companion repositories' own checkouts.
-        self.read_only_roots = (
-            revision.policy.read_only_roots if read_only_roots is None else read_only_roots
-        )
+        self.mount_plan = mount_plan
         self.layout = ScopeLayout(name, state_root)
         self.state = self.layout.state
         # Where the proxy reaches the gateway, once it runs (see _gateway_address).
@@ -121,6 +117,14 @@ class IsolatedSandbox(SandboxManager):
         self._users: set[object] = set()
         # Checked before the image build, consumed by _ensure_container.
         self._prerequisites: dict[HarnessKind, _Prerequisites] = {}
+
+    @property
+    def roots(self) -> tuple[str, ...]:
+        return self.mount_plan.writable_roots
+
+    @property
+    def read_only_roots(self) -> tuple[str, ...]:
+        return self.mount_plan.read_only_roots
 
     def acquire(self, user: object) -> None:
         """Mark the scope in use by ``user`` until :meth:`release`."""
@@ -615,8 +619,9 @@ class IsolatedSandbox(SandboxManager):
             and attrs["HostConfig"].get("Dns") == ["127.0.0.1"]
             and not attrs["HostConfig"].get("PortBindings")
             and all(
-                mounts[root]["Type"] == "bind" and mounts[root]["RW"] == (root in self.roots)
-                for root in (*self.roots, *self.read_only_roots)
+                mounts[m.destination]["Type"] == "bind"
+                and mounts[m.destination]["RW"] == (not m.read_only)
+                for m in self.mount_plan.mounts
             )
             and mounts["/home/agent"].get("Name") == self.layout.home_volume
             and mounts["/data"].get("Name") == self.layout.data_volume
@@ -647,8 +652,7 @@ class IsolatedSandbox(SandboxManager):
             **{target: (certificate, True) for target in CA_MOUNT_PATHS},
             # Identical container paths: harness configs and git worktrees
             # embed absolute host paths.
-            **{root: (root, False) for root in self.roots},
-            **{root: (root, True) for root in self.read_only_roots},
+            **{m.destination: (m.destination, m.read_only) for m in self.mount_plan.mounts},
         }
         # Parents before the binds inside them: a companion's writable Git
         # directory lies inside its read-only checkout.

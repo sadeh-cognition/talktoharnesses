@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -22,6 +23,7 @@ from tth_types.sandbox import (
 
 from talktoharnesses.django.models import SandboxPolicyRecord, SandboxPolicyRevisionRecord
 from talktoharnesses.remote.sandbox_paths import repository_directory
+from talktoharnesses.sandbox_policies import ResolvedSandboxPolicy
 
 
 class DjangoSandboxPolicyStore:
@@ -34,37 +36,40 @@ class DjangoSandboxPolicyStore:
         policy = SandboxPolicyRecord.objects.filter(pk=policy_id, owner_id=owner_id).first()
         if policy is None:
             raise DomainError(ErrorCode.NOT_FOUND, "Sandbox policy not found.")
-        return self.resolve_sync(policy_id, revision or policy.latest_revision)
+        return self.resolve_sync(policy_id, revision or policy.latest_revision).revision
 
-    async def resolve(self, policy_id: UUID, revision: int) -> SandboxPolicyRevision:
+    async def resolve(self, policy_id: UUID, revision: int) -> ResolvedSandboxPolicy:
         return await sync_to_async(self.resolve_sync, thread_sensitive=True)(policy_id, revision)
 
-    def resolve_sync(self, policy_id: UUID, revision: int) -> SandboxPolicyRevision:
+    def resolve_sync(self, policy_id: UUID, revision: int) -> ResolvedSandboxPolicy:
         row = SandboxPolicyRevisionRecord.objects.filter(
             policy_id=policy_id, revision=revision
         ).first()
         if row is None:
             raise DomainError(ErrorCode.NOT_FOUND, "Sandbox policy revision not found.")
-        return SandboxPolicyRevision(
+        public = SandboxPolicyRevision(
             ref=SandboxPolicyRef(id=policy_id, revision=revision),
             policy=SandboxPolicy.model_validate(row.rules),
             repository_directory=row.repository_directory,
         )
-
-    async def companion_directories(self, policy_id: UUID, revision: int) -> dict[str, str]:
-        return await sync_to_async(self._companion_directories, thread_sensitive=True)(
-            policy_id, revision
-        )
-
-    def _companion_directories(self, policy_id: UUID, revision: int) -> dict[str, str]:
-        row = (
-            SandboxPolicyRevisionRecord.objects.filter(policy_id=policy_id, revision=revision)
-            .values_list("companion_directories", flat=True)
-            .first()
-        )
-        if row is None:
-            raise DomainError(ErrorCode.NOT_FOUND, "Sandbox policy revision not found.")
-        return dict(row)
+        metadata = row.companion_directories
+        if (
+            not isinstance(metadata, dict)
+            or any(
+                not isinstance(checkout, str)
+                or not isinstance(common, str)
+                or not Path(checkout).is_absolute()
+                or not Path(common).is_absolute()
+                or Path(common).parent != Path(checkout)
+                for checkout, common in metadata.items()
+            )
+            or set(metadata) != set(public.policy.companion_repositories)
+        ):
+            raise DomainError(
+                ErrorCode.SANDBOX_POLICY_DENIED,
+                "Sandbox policy has incomplete or invalid recorded companion identities.",
+            )
+        return ResolvedSandboxPolicy(public, MappingProxyType(dict(metadata)))
 
     async def save(
         self, owner_id: str, policy_id: UUID, request: SaveSandboxPolicy
@@ -193,7 +198,7 @@ def approval_is_blocked(state: ConversationState, interaction_id: UUID) -> bool:
     if argv is None:
         return False
     ref = binding.configuration.sandbox_policy
-    revision = DjangoSandboxPolicyStore().resolve_sync(ref.id, ref.revision)
+    resolved = DjangoSandboxPolicyStore().resolve_sync(ref.id, ref.revision)
     return not check_argv(
-        argv, binding.configuration.working_directory, revision.policy.command_rules
+        argv, binding.configuration.working_directory, resolved.revision.policy.command_rules
     ).allowed

@@ -18,8 +18,9 @@ from tth_types.sandbox import SandboxStatus
 from talktoharnesses.remote import custom_images, docker_ops
 from talktoharnesses.remote.host_paths import UnbindablePath
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
+from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import SandboxConfig, SandboxStore, SplitEndpoint
-from talktoharnesses.remote.sandbox_paths import git_directories, repository_directory
+from talktoharnesses.remote.sandbox_paths import git_directories
 from talktoharnesses.remote.scope_layout import SCOPE_NAME, SCOPE_PREFIX, ScopeLayout
 from talktoharnesses.sandbox_policies import SandboxPolicyStore
 
@@ -33,31 +34,6 @@ def _run_directory(path: Path, root: Path) -> bool:
     directories and no Git repository contains it.
     """
     return path.parent == root.parent and path.name.startswith(f"{root.name}-")
-
-
-def _companion_repositories(
-    checkouts: tuple[str, ...], recorded: dict[str, str]
-) -> dict[str, Path]:
-    """Blocking; each companion repository's common Git directory, to its checkout.
-
-    The directory recorded when the policy was saved: a sandbox can write a
-    companion's Git directory, and so could point a fresh lookup at another
-    repository's. A revision saved before they were recorded looks each one up,
-    admitting only a Git directory directly in the checkout, which the sandbox
-    cannot create there. A companion that is no longer a directory admits nothing.
-    """
-    found: dict[str, Path] = {}
-    for raw in checkouts:
-        checkout = Path(raw)
-        if not checkout.is_dir():
-            continue
-        common = recorded.get(raw)
-        if common is None:
-            common = repository_directory(checkout)
-            if common is None or Path(common).parent != checkout:
-                continue
-        found[common] = checkout
-    return found
 
 
 class ScopedSandboxManager:
@@ -123,7 +99,8 @@ class ScopedSandboxManager:
         ref = configuration.sandbox_policy
         if ref is None:
             raise DomainError(ErrorCode.SANDBOX_POLICY_REQUIRED, "Select a sandbox policy.")
-        revision = await self.policies.resolve(ref.id, ref.revision)
+        resolved = await self.policies.resolve(ref.id, ref.revision)
+        revision = resolved.revision
         if configuration.kind not in revision.policy.providers:
             raise DomainError(ErrorCode.SANDBOX_POLICY_DENIED, "Provider is not permitted.")
         root = Path(revision.policy.project_root)
@@ -140,12 +117,7 @@ class ScopedSandboxManager:
             ) from exc
         writable = {str(root)}
         repository = revision.repository_directory
-        companions: dict[str, Path] = {}
-        if revision.policy.companion_repositories:
-            recorded = await self.policies.companion_directories(ref.id, ref.revision)
-            companions = await asyncio.to_thread(
-                _companion_repositories, revision.policy.companion_repositories, recorded
-            )
+        companions = resolved.companion_directories
         for raw in paths:
             path = Path(raw)
             if path.is_relative_to(root):
@@ -159,7 +131,7 @@ class ScopedSandboxManager:
             if common is None and revision.policy.run_directories and _run_directory(path, root):
                 writable.add(str(path))
                 continue
-            if common is not None and common in companions and git_dir != common:
+            if common is not None and common in companions.values() and git_dir != common:
                 # A linked worktree of a companion repository, beside its
                 # checkout or within it: it and the repository's common Git
                 # directory are writable; the checkout itself, whose Git
@@ -179,11 +151,7 @@ class ScopedSandboxManager:
         # A companion's own checkout is readable, so paths relative to the
         # project (such as a path dependency on it) resolve; its worktrees
         # and Git directory are what may be written.
-        read_only = tuple(
-            dict.fromkeys(
-                (*revision.policy.read_only_roots, *(str(c) for c in companions.values()))
-            )
-        )
+        read_only = tuple(dict.fromkeys((*revision.policy.read_only_roots, *companions)))
         if any(
             Path(read).is_relative_to(write) or Path(write).is_relative_to(read)
             for read in revision.policy.read_only_roots
@@ -193,11 +161,12 @@ class ScopedSandboxManager:
                 ErrorCode.SANDBOX_POLICY_DENIED,
                 "Read-only dependencies must be outside the writable project roots.",
             )
+        plan = MountPlan.for_roots(roots, read_only)
         allowed = tuple(Path(path).resolve() for path in self.config.mount_roots)
         credentials = await asyncio.to_thread(self._credential_sources)
         private = await asyncio.to_thread(self._private_paths)
-        for raw in (*roots, *read_only):
-            path = Path(raw)
+        for mount in plan.mounts:
+            path = Path(mount.destination)
             if not any(path.is_relative_to(parent) for parent in allowed):
                 raise DomainError(
                     ErrorCode.SANDBOX_PATH_NOT_MOUNTED,
@@ -216,7 +185,15 @@ class ScopedSandboxManager:
                 raise DomainError(
                     ErrorCode.SANDBOX_POLICY_DENIED, "Host credentials cannot be mounted."
                 )
-        parts: list[object] = [ref.model_dump(mode="json"), configuration.kind.value, roots]
+        # Read-only destinations and access modes are fixed by the immutable
+        # revision (including every recorded companion, even when unavailable).
+        # Together with the plan's writable destinations this is the complete
+        # contract, encoded in the existing format to preserve scope identities.
+        parts: list[object] = [
+            ref.model_dump(mode="json"),
+            configuration.kind.value,
+            plan.scope_key(revision.policy),
+        ]
         if self.config.scope_namespace:
             parts.append(self.config.scope_namespace)
         if configuration.isolation_key is not None:
@@ -232,10 +209,9 @@ class ScopedSandboxManager:
                 store=self.store,
                 revision=revision,
                 name=name,
-                roots=roots,
+                mount_plan=plan,
                 state_root=self.state_root,
                 host_paths=self.host_paths,
-                read_only_roots=read_only,
             )
         return self.instances[name]
 

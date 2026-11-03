@@ -55,6 +55,7 @@ from talktoharnesses.remote.adapter import (
 )
 from talktoharnesses.remote.handle import RemoteProcessHandle
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
+from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import SplitEndpoint
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
 
@@ -957,7 +958,7 @@ async def test_policy_sandbox_split_receives_only_credential_free_relay_urls(
             policy=SandboxPolicy(project_root="/work"),
         ),
         name="scope",
-        roots=("/work",),
+        mount_plan=MountPlan.for_roots(("/work",), ()),
         state_root=tmp_path,
     )
     sandbox.state.mkdir()
@@ -1030,7 +1031,7 @@ async def test_policy_scope_is_in_use_while_an_adapter_is_bound(
             policy=SandboxPolicy(project_root="/work"),
         ),
         name="scope",
-        roots=("/work",),
+        mount_plan=MountPlan.for_roots(("/work",), ()),
         state_root=tmp_path,
     )
 

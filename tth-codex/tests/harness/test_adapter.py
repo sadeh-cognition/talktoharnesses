@@ -53,18 +53,9 @@ from tth_codex.harness.schemas import (
 
 @pytest.mark.asyncio
 async def test_start_submit_terminal_without_final_and_steer(
-    monkeypatch: pytest.MonkeyPatch,
+    compatible_codex_probe: None,
 ) -> None:
     FakeCodex.instances.clear()
-
-    # Bypass real probe version matching.
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_codex.harness.compatibility import match_release
-
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
 
     adapter = CodexAdapter(client_factory=FakeCodex)
     caps = await adapter.probe(harness_config())
@@ -104,18 +95,11 @@ async def test_start_submit_terminal_without_final_and_steer(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("configured", [None, "gpt-configured"])
 async def test_turn_model_override_is_undone_on_the_next_turn(
-    monkeypatch: pytest.MonkeyPatch, configured: str | None
+    compatible_codex_probe: None, configured: str | None
 ) -> None:
     """Codex keeps a turn's model, so the next plain turn names the baseline."""
     FakeCodex.instances.clear()
 
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_codex.harness.compatibility import match_release
-
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
     config = harness_config().model_copy(update={"model": configured})
     adapter = CodexAdapter(client_factory=FakeCodex)
     await adapter.probe(config)
@@ -151,19 +135,12 @@ async def test_turn_model_override_is_undone_on_the_next_turn(
 
 @pytest.mark.asyncio
 async def test_resume_switches_back_from_a_leftover_override(
-    monkeypatch: pytest.MonkeyPatch,
+    compatible_codex_probe: None,
 ) -> None:
     """A thread whose last turn named an override resumes on the model the proxy
     recorded for the session, so plain turns name none."""
     FakeCodex.instances.clear()
 
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_codex.harness.compatibility import match_release
-
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
     adapter = CodexAdapter(client_factory=FakeCodex)
     await adapter.probe(harness_config())
     session = await adapter.resume(
@@ -190,6 +167,7 @@ async def test_resume_switches_back_from_a_leftover_override(
 
 @pytest.mark.asyncio
 async def test_resume_keeps_the_reported_model_when_codex_refuses_the_recorded_one(
+    compatible_codex_probe: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A recorded model Codex retired would fail every plain turn, so the thread
@@ -197,13 +175,6 @@ async def test_resume_keeps_the_reported_model_when_codex_refuses_the_recorded_o
     FakeCodex.instances.clear()
     monkeypatch.setattr(FakeCodex, "refused_models", frozenset({"gpt-retired"}))
 
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_codex.harness.compatibility import match_release
-
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
     adapter = CodexAdapter(client_factory=FakeCodex)
     await adapter.probe(harness_config())
     session = await adapter.resume(
@@ -229,16 +200,11 @@ async def test_resume_keeps_the_reported_model_when_codex_refuses_the_recorded_o
 
 
 @pytest.mark.asyncio
-async def test_two_conversations_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_two_conversations_isolated(
+    compatible_codex_probe: None,
+) -> None:
     FakeCodex.instances.clear()
 
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_codex.harness.compatibility import match_release
-
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
     a1 = CodexAdapter(client_factory=FakeCodex)
     a2 = CodexAdapter(client_factory=FakeCodex)
     await a1.probe(harness_config())
@@ -266,14 +232,9 @@ async def test_two_conversations_isolated(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.mark.asyncio
-async def test_stream_approval_notification_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_codex.harness.compatibility import match_release
-
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
+async def test_stream_approval_notification_fails_closed(
+    compatible_codex_probe: None,
+) -> None:
     adapter = CodexAdapter(client_factory=FakeCodex)
     await adapter.probe(harness_config())
     session = await adapter.start(
@@ -1116,29 +1077,17 @@ def test_advertised_alias_selects_the_same_sandbox_as_its_canonical_mode(alias: 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", (None, "", "default", "read-only", "full_access"))
 async def test_probe_accepts_supported_codex_modes(
-    monkeypatch: pytest.MonkeyPatch, mode: str | None
+    compatible_codex_probe: None, mode: str | None
 ) -> None:
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_codex.harness.compatibility import match_release
-
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
     adapter = CodexAdapter(client_factory=FakeCodex)
 
     await adapter.probe(harness_config().model_copy(update={"mode": mode}))
 
 
 @pytest.mark.asyncio
-async def test_probe_rejects_unsupported_codex_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_codex.harness.compatibility import match_release
-
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
+async def test_probe_rejects_unsupported_codex_mode(
+    compatible_codex_probe: None,
+) -> None:
     adapter = CodexAdapter(client_factory=FakeCodex)
 
     with pytest.raises(DomainError) as exc:

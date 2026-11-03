@@ -126,7 +126,11 @@ async def test_pre_tool_use_hook_denies_every_tool_outside_a_turn(
 ) -> None:
     _install_fake_rtk(monkeypatch, tmp_path, REWRITE_SCRIPT)
     active = False
-    hook = build_pre_tool_use_hook(**modes, turn_active=lambda: active)
+    hook = build_pre_tool_use_hook(
+        yolo=modes["yolo"],
+        accept_edits=modes.get("accept_edits", False),
+        turn_active=lambda: active,
+    )
     for tool_name, tool_input in (
         ("Bash", {"command": "git status"}),
         ("Write", {"file_path": "/tmp/x", "content": "y"}),
