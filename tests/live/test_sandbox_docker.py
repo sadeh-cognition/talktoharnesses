@@ -10,13 +10,20 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, cast
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from tth_types.harness import HarnessConfiguration
-from tth_types.sandbox import LocalService, SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
+from tth_types.sandbox import (
+    LocalService,
+    SandboxPolicy,
+    SandboxPolicyRef,
+    SandboxPolicyRevision,
+    SaveSandboxPolicy,
+)
 
 from talktoharnesses.domain.enums import HarnessKind
 from talktoharnesses.gateway.routes import GATEWAY_HOST, MCP_RELAY_PORT
@@ -25,6 +32,7 @@ from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import SandboxConfig
 from talktoharnesses.remote.scope_layout import ScopeLayout
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
+from talktoharnesses.sandbox_policies import ResolvedSandboxPolicy
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("TALKTOHARNESSES_SANDBOX_DOCKER") != "1",
@@ -262,12 +270,21 @@ class _OnePolicy:
     def __init__(self, revision: SandboxPolicyRevision) -> None:
         self.revision = revision
 
-    async def resolve(self, policy_id: UUID, revision: int) -> SandboxPolicyRevision:
-        assert (policy_id, revision) == (self.revision.ref.id, self.revision.ref.revision)
+    async def get(
+        self, owner_id: str, policy_id: UUID, revision: int | None = None
+    ) -> SandboxPolicyRevision:
+        assert policy_id == self.revision.ref.id
+        assert revision is None or revision == self.revision.ref.revision
         return self.revision
 
-    async def companion_directories(self, policy_id: UUID, revision: int) -> dict[str, str]:
-        return {}
+    async def save(
+        self, owner_id: str, policy_id: UUID, request: SaveSandboxPolicy
+    ) -> SandboxPolicyRevision:
+        raise NotImplementedError("The live gate uses a fixed policy revision")
+
+    async def resolve(self, policy_id: UUID, revision: int) -> ResolvedSandboxPolicy:
+        assert (policy_id, revision) == (self.revision.ref.id, self.revision.ref.revision)
+        return ResolvedSandboxPolicy(self.revision, MappingProxyType({}))
 
 
 async def test_isolation_keys_put_harnesses_in_separate_containers(
@@ -296,7 +313,7 @@ async def test_isolation_keys_put_harnesses_in_separate_containers(
     manager = ScopedSandboxManager(
         config,
         store=cast(Any, None),
-        policies=cast(Any, _OnePolicy(revision)),
+        policies=_OnePolicy(revision),
         state_root=tmp_path / "private",
     )
 

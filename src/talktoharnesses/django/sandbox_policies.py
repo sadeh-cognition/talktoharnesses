@@ -135,7 +135,8 @@ def _normalize(policy: SandboxPolicy) -> tuple[SandboxPolicy, str | None, dict[s
         ) from exc
     if not root.is_dir():
         raise DomainError(ErrorCode.SANDBOX_POLICY_DENIED, "Project root is not a directory.")
-    directories = _check_companions(root, read_only_roots, companions)
+    repository = repository_directory(root)
+    directories = _check_companions(root, read_only_roots, companions, repository)
     normalized = policy.model_copy(
         update={
             "project_root": str(root),
@@ -143,11 +144,14 @@ def _normalize(policy: SandboxPolicy) -> tuple[SandboxPolicy, str | None, dict[s
             "companion_repositories": tuple(str(path) for path in companions),
         }
     )
-    return normalized, repository_directory(root), directories
+    return normalized, repository, directories
 
 
 def _check_companions(
-    root: Path, read_only_roots: tuple[str, ...], companions: tuple[Path, ...]
+    root: Path,
+    read_only_roots: tuple[str, ...],
+    companions: tuple[Path, ...],
+    repository: str | None,
 ) -> dict[str, str]:
     """Each companion repository's common Git directory, by its checkout.
 
@@ -177,6 +181,11 @@ def _check_companions(
             raise DomainError(
                 ErrorCode.SANDBOX_POLICY_DENIED,
                 "A companion repository must be the main checkout of a Git repository.",
+            )
+        if common == repository:
+            raise DomainError(
+                ErrorCode.SANDBOX_POLICY_DENIED,
+                "A companion repository must be distinct from the project repository.",
             )
         directories[str(companion)] = common
     return directories

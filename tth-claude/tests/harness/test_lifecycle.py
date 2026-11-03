@@ -10,6 +10,7 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
+from tth_types.errors import DomainError
 from tth_types.events import (
     TurnFailedPayload,
     UsageUpdatedPayload,
@@ -407,8 +408,18 @@ async def test_a_failed_sdk_stream_fails_the_turn_and_is_read_again(
     events = await _turn_events(adapter, session)
     assert isinstance(events[-1], TurnFailedPayload)
     assert client.prompts == ["hi"]
-    # The reader reads on: the next turn streams.
-    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="again"))
+    # Even before any lifecycle report, the failed command stays owned.
+    await _until(lambda: client.interrupts == 1)
+    submit = asyncio.create_task(
+        adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="again"))
+    )
+    await asyncio.sleep(0.05)
+    assert not submit.done() and client.prompts == ["hi"]
+    client.started("hi")
+    client.say("late", "old reply")
+    client.result(interrupted=True)
+    client.cancelled("hi")
+    await asyncio.wait_for(submit, 2.0)
     client.say("m1", "back")
     client.result()
     events = await _turn_events(adapter, session)
@@ -462,17 +473,29 @@ async def test_an_interrupt_while_a_submit_waits_for_a_drain_interrupts_the_new_
 
 
 @pytest.mark.asyncio
-async def test_a_drain_the_cli_never_reports_ends_after_a_bound(
+async def test_a_drain_deadline_retires_the_session_before_late_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("tth_claude.harness.lifecycle._LEFTOVER_TIMEOUT", 0.05)
     adapter, session, client = await _scripted_session(monkeypatch)
     await _interrupted_with_a_leftover_steer(adapter, session, client)
-    # The CLI never reports the leftover: the next turn starts after the bound.
-    await asyncio.wait_for(
-        adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="next")), timeout=2.0
-    )
-    assert client.prompts == ["hi", "more", "next"]
+    # A deadline cannot admit another turn onto this unsafe native session.
+    with pytest.raises(DomainError, match="leftover"):
+        await asyncio.wait_for(
+            adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="next")), timeout=2.0
+        )
+    assert client.disconnected
+    client.started("more")
+    client.say("late", "wrong turn")
+    client.result(interrupted=True)
+    client.completed("more")
+    with pytest.raises(DomainError, match="closed"):
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="later"))
+    assert client.prompts == ["hi", "more"]
+    assert adapter._reader_task is None
+    assert not adapter._normalizer.turn_active
+    while not adapter._event_q.empty():
+        assert adapter._event_q.get_nowait() is None
     await adapter.close(session)
 
 
@@ -515,7 +538,6 @@ async def test_close_settles_a_blocked_background_interrupt_before_disconnect(
 async def test_a_delayed_stop_settles_before_the_next_prompt_is_admitted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("tth_claude.harness.lifecycle._LEFTOVER_TIMEOUT", 0.01)
     adapter, session, client = await _scripted_session(monkeypatch)
     stopping = asyncio.Event()
     release = asyncio.Event()
@@ -533,6 +555,8 @@ async def test_a_delayed_stop_settles_before_the_next_prompt_is_admitted(
     client.fail(ConnectionError("stream failed"))
     await asyncio.wait_for(stopping.wait(), 2.0)
     await _turn_events(adapter, session)
+    client.result(interrupted=True)
+    client.cancelled("hi")
     submit = asyncio.create_task(
         adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="next"))
     )
@@ -557,6 +581,8 @@ async def test_a_rejected_prompt_clears_membership_and_held_timer(
         await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
     assert not adapter._normalizer.turn_active
     assert not adapter._lifecycle._turn_commands
+    assert not adapter._lifecycle._leftovers
+    assert client.interrupts == 0
     assert adapter._lifecycle.held is None
     assert adapter._lifecycle._held_timer is None
     client.query_error = None
@@ -565,4 +591,48 @@ async def test_a_rejected_prompt_clears_membership_and_held_timer(
     client.result()
     client.completed("next")
     assert getattr((await _turn_events(adapter, session))[-1], "type", None) == "turn_completed"
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("steer", [False, True])
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_an_uncertain_send_stays_owned_until_native_completion(
+    monkeypatch: pytest.MonkeyPatch, steer: bool, cancelled: bool
+) -> None:
+    adapter, session, client = await _scripted_session(monkeypatch)
+    turn_id = uuid4()
+    if steer:
+        await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
+        client.started("hi")
+    client.query_error_after_send = (
+        asyncio.CancelledError() if cancelled else ConnectionError("possibly sent")
+    )
+    with pytest.raises(asyncio.CancelledError if cancelled else ConnectionError):
+        if steer:
+            await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="uncertain"))
+        else:
+            await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="uncertain"))
+    client.query_error_after_send = None
+    if steer:
+        client.result(interrupted=True)
+        client.completed("hi")
+        await _turn_events(adapter, session)
+    else:
+        await _until(lambda: client.interrupts == 1)
+    submit = asyncio.create_task(
+        adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="next"))
+    )
+    await asyncio.sleep(0.05)
+    assert not submit.done() and "next" not in client.prompts
+    client.started("uncertain")
+    client.say("late", "old reply")
+    client.result(interrupted=True)
+    client.cancelled("uncertain")
+    await asyncio.wait_for(submit, 2.0)
+    client.started("next")
+    client.say("new", "safe reply")
+    client.result()
+    client.completed("next")
+    assert _texts(await _turn_events(adapter, session)) == ["safe reply"]
     await adapter.close(session)

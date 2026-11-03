@@ -674,6 +674,48 @@ async def test_companion_repositories_must_be_separate_repositories(
 
 
 @pytest.mark.django_db(transaction=True)
+async def test_a_project_worktree_cannot_register_its_main_checkout_as_a_companion(
+    tmp_path: Path,
+) -> None:
+    main = _repository(tmp_path / "project")
+    linked = _worktree(main, tmp_path / "project-run", "run")
+    policies = DjangoSandboxPolicyStore()
+    policy = SandboxPolicy(project_root=str(linked), companion_repositories=(str(main),))
+    with pytest.raises(DomainError, match="distinct") as failure:
+        await policies.save("owner", uuid4(), SaveSandboxPolicy(policy=policy, expected_revision=0))
+    assert failure.value.code is ErrorCode.SANDBOX_POLICY_DENIED
+
+    # A previously saved conflicting revision must also deny the companion's
+    # main checkout rather than fall through to primary-repository access.
+    revision = await policies.save(
+        "owner",
+        uuid4(),
+        SaveSandboxPolicy(policy=SandboxPolicy(project_root=str(linked)), expected_revision=0),
+    )
+    await SandboxPolicyRevisionRecord.objects.filter(policy_id=revision.ref.id).aupdate(
+        rules=policy.model_dump(mode="json"),
+        companion_directories={str(main): str(main / ".git")},
+    )
+    manager = ScopedSandboxManager(
+        SandboxConfig(mount_roots=(str(tmp_path),)),
+        store=DjangoSandboxStore(),
+        policies=policies,
+        state_root=tmp_path / "private",
+    )
+    for working, workspaces in ((str(main), ()), (str(linked), (str(main),))):
+        with pytest.raises(DomainError, match="main checkout") as failure:
+            await manager.for_configuration(
+                HarnessConfiguration(
+                    kind=HarnessKind.CODEX,
+                    working_directory=working,
+                    workspace_roots=workspaces,
+                    sandbox_policy=revision.ref,
+                )
+            )
+        assert failure.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED
+
+
+@pytest.mark.django_db(transaction=True)
 async def test_companion_availability_does_not_change_the_mount_contract(
     tmp_path: Path,
 ) -> None:

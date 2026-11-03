@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 
+from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 from tth_types.events import HarnessEvent
 
@@ -62,10 +63,10 @@ class TurnLifecycle:
     def add(self, command: str) -> None:
         self._turn_commands.add(command)
 
-    def reject_unsent(self) -> None:
-        """A rejected prompt produces no events: its caller receives the send error."""
-        self._normalizer.fail_active_turn(error_code="provider_error", message="not sent")
-        self.end_turn([], unsent=True)
+    def reject_prompt(self) -> None:
+        """The caller receives the send error; any uncertain send stays owned."""
+        self._normalizer.fail_active_turn(error_code="provider_error", message="send failed")
+        self.end_turn([], stop=True)
 
     def unsent(self, command: str) -> None:
         self._turn_commands.discard(command)
@@ -92,21 +93,17 @@ class TurnLifecycle:
 
         The new turn's prompt would queue behind their native turns, whose
         messages would land in it. Each is interrupted as it starts, so they
-        end within seconds; a CLI that never reports one ended would hold
-        every later turn, so past ``_LEFTOVER_TIMEOUT`` the turn starts anyway.
+        end within seconds. A deadline failure requires retiring the session,
+        since late output cannot safely be assigned to another turn.
         """
         if self._no_leftovers.is_set():
             return
         try:
             await asyncio.wait_for(self._no_leftovers.wait(), _LEFTOVER_TIMEOUT)
-        except TimeoutError:
-            logger.warning(
-                "claude never ended %d leftover user messages; starting the turn",
-                len(self._leftovers),
-            )
-            self._leftovers.clear()
-            self._no_leftovers.set()
-            self._leftover_stop_sent = False
+        except TimeoutError as exc:
+            raise DomainError(
+                ErrorCode.PROTOCOL_ERROR, "claude never ended leftover user messages"
+            ) from exc
 
     def on_result(self, result: ClaudeResultMessage) -> None:
         """End the turn on a native turn's result, or hold it while its messages run."""
@@ -118,6 +115,10 @@ class TurnLifecycle:
         ):
             if not self._turn_reported and self._turn_commands:
                 logger.warning("claude reported no message lifecycle; its result ends the turn")
+                if len(self._turn_commands) == 1:
+                    # With just one submission, this result proves its native
+                    # completion even on a CLI without lifecycle reports.
+                    self._turn_commands.clear()
             self.finish_turn(result)
             return
         self._cancel_held_timer()
@@ -183,21 +184,18 @@ class TurnLifecycle:
             return
         self.end_turn(events)
 
-    def end_turn(
-        self, events: list[HarnessEvent], *, stop: bool = False, unsent: bool = False
-    ) -> None:
+    def end_turn(self, events: list[HarnessEvent], *, stop: bool = False) -> None:
         """Publish the turn's terminal events and leave its open messages to the drain.
 
-        Messages of a turn the CLI never reported are not waited for: no
-        report would end them either. ``stop`` interrupts at once whatever
-        the CLI may still run for the turn, as after a failed stream.
+        Even messages with no lifecycle report remain owned. ``stop`` interrupts
+        at once whatever the CLI may still run for the turn, as after a failed stream.
         """
         self._held = None
         self._cancel_held_timer()
         self._emit(events)
         commands, self._turn_commands = self._turn_commands, set()
-        reported, self._turn_reported = self._turn_reported, False
-        if unsent or not commands or not reported:
+        self._turn_reported = False
+        if not commands:
             return
         self._leftovers |= commands
         self._no_leftovers.clear()

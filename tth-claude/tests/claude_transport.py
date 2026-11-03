@@ -37,6 +37,7 @@ class FakeClaudeClient:
     # The user messages the adapter sent, and an error a send raises.
     streamed: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
     query_error: BaseException | None = None
+    query_error_after_send: BaseException | None = None
     feed: asyncio.Queue[dict[str, object] | None] = field(
         default_factory=asyncio.Queue[dict[str, object] | None]
     )
@@ -63,12 +64,14 @@ class FakeClaudeClient:
     ) -> None:
         del session_id
         assert not isinstance(prompt, str), "the adapter sends user messages with a uuid"
+        if self.query_error is not None:
+            raise self.query_error
         async for message in prompt:
             self.streamed.append(message)
             inner = cast(dict[str, object], message["message"])
             self.prompts.append(cast(str, inner["content"]))
-            if self.query_error is not None:
-                raise self.query_error
+            if self.query_error_after_send is not None:
+                raise self.query_error_after_send
             if self.auto_reply:
                 self._reply(str(message["uuid"]))
 

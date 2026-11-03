@@ -131,7 +131,12 @@ class ScopedSandboxManager:
             if common is None and revision.policy.run_directories and _run_directory(path, root):
                 writable.add(str(path))
                 continue
-            if common is not None and common in companions.values() and git_dir != common:
+            if common is not None and common in companions.values():
+                if git_dir == common:
+                    raise DomainError(
+                        ErrorCode.SANDBOX_PATH_NOT_MOUNTED,
+                        "A companion repository's main checkout cannot be a writable workspace.",
+                    )
                 # A linked worktree of a companion repository, beside its
                 # checkout or within it: it and the repository's common Git
                 # directory are writable; the checkout itself, whose Git

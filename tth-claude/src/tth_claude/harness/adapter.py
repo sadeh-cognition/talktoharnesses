@@ -265,7 +265,11 @@ class ClaudeAdapter:
             raise DomainError(ErrorCode.INVALID_STATE, "claude turn already active")
         # Only an interrupt sent from here on is this turn's.
         self._interrupted.clear()
-        await self._lifecycle.await_drain()
+        try:
+            await self._lifecycle.await_drain()
+        except DomainError:
+            await self.close(session)
+            raise
         # A stop may still be in flight after its lifecycle reports ended.
         # It must settle before a new prompt can reach the same client.
         while self._interrupt_tasks:
@@ -295,8 +299,7 @@ class ClaudeAdapter:
         try:
             await self._send(request.prompt, command, verbatim=False)
         except BaseException:
-            # The caller learns from the error: the turn never started.
-            self._lifecycle.reject_unsent()
+            self._lifecycle.reject_prompt()
             raise
 
     async def steer(self, session: HarnessSession, request: SteerRequest) -> bool:
@@ -317,12 +320,7 @@ class ClaudeAdapter:
             return False
         command = str(uuid4())
         self._lifecycle.add(command)
-        try:
-            await self._send(request.prompt, command, verbatim=True)
-        except BaseException:
-            # The caller learns the steer failed: nothing waits for it.
-            self._lifecycle.unsent(command)
-            raise
+        await self._send(request.prompt, command, verbatim=True)
         return True
 
     async def _send(self, text: str, command: str, *, verbatim: bool) -> None:
@@ -344,10 +342,21 @@ class ClaudeAdapter:
         if verbatim:
             message["client_composed"] = True
 
+        offered = False
+
         async def _one() -> AsyncIterator[dict[str, Any]]:
+            nonlocal offered
+            offered = True
             yield message
 
-        await self._client.query(_one())
+        try:
+            await self._client.query(_one())
+        except BaseException:
+            # Only a rejection before the transport consumes the message proves
+            # it unsent. Once offered, a failed/cancelled send may have queued it.
+            if not offered:
+                self._lifecycle.unsent(command)
+            raise
 
     async def interrupt(self, session: HarnessSession) -> None:
         self._require_session(session)
@@ -592,8 +601,10 @@ class ClaudeAdapter:
                 self._normalizer.fail_active_turn(error_code=exc.code.value, message=exc.message)
             )
             # Protocol/schema faults make the stream unusable. Publish the
-            # terminal event first, then let the runtime close this adapter.
+            # terminal event first, then retire the session before another submit.
             self._event_q.put_nowait(None)
+            if self._session is not None:
+                await self.close(self._session)
 
     async def _native_messages(self) -> AsyncIterator[NativeMessage]:
         """Read raw frames, including lifecycle reports the SDK's parser drops."""
