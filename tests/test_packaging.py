@@ -65,6 +65,13 @@ def _run_isolated(
             "--no-project",
             "--find-links",
             str(find_links),
+            # Both local packages keep their version across changes, so uv
+            # would reuse a wheel it cached for that version from an earlier
+            # build instead of the one just built.
+            "--refresh-package",
+            "tth-types",
+            "--refresh-package",
+            "talktoharnesses",
             "--with",
             requirement,
             "--",
