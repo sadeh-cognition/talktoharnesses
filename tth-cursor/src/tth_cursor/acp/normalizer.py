@@ -435,15 +435,11 @@ class AcpSessionNormalizer:
             self._usage.replace(
                 turn_id,
                 final=False,
-                input_tokens=_optional_int(update.get("inputTokens") or update.get("input_tokens")),
-                output_tokens=_optional_int(
-                    update.get("outputTokens") or update.get("output_tokens")
-                ),
-                total_tokens=_optional_int(update.get("totalTokens") or update.get("total_tokens")),
+                input_tokens=_optional_int(_first(update, "inputTokens", "input_tokens")),
+                output_tokens=_optional_int(_first(update, "outputTokens", "output_tokens")),
+                total_tokens=_optional_int(_first(update, "totalTokens", "total_tokens")),
                 cached_input_tokens=_optional_int(
-                    update.get("cachedReadTokens")
-                    or update.get("cachedInputTokens")
-                    or update.get("cached_input_tokens")
+                    _first(update, "cachedReadTokens", "cachedInputTokens", "cached_input_tokens")
                 ),
             )
         )
@@ -675,6 +671,11 @@ class AcpSessionNormalizer:
             ):
                 return {"outcome": {"outcome": "selected", "optionId": option_id}}
         return {"outcome": {"outcome": "cancelled"}}
+
+
+def _first(mapping: dict[str, Any], *keys: str) -> Any:
+    """The value of the first of ``keys`` present (not None): a count of 0 is a count."""
+    return next((mapping[key] for key in keys if mapping.get(key) is not None), None)
 
 
 def _optional_int(value: Any) -> int | None:

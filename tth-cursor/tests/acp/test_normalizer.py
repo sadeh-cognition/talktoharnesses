@@ -692,3 +692,25 @@ def test_a_secret_split_across_chunks_of_one_message_is_redacted_before_the_next
     # The deltas of each message append to its completed text.
     first = [e for e in events if isinstance(e, AssistantMessageDeltaPayload)][:-1]
     assert "".join(e.text for e in first) == "the key is [REDACTED]"
+
+
+def test_a_zero_token_count_is_reported_not_dropped() -> None:
+    """A count of 0 is a count, not a missing one, and wins over a later alias."""
+    usage = _n().on_session_update(
+        {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "inputTokens": 0,
+                "input_tokens": 9,
+                "outputTokens": 5,
+                "totalTokens": 5,
+                "cachedReadTokens": 0,
+                "cachedInputTokens": 7,
+            },
+        }
+    )
+    assert isinstance(usage[0], UsageUpdatedPayload)
+    assert usage[0].input_tokens == 0
+    assert usage[0].output_tokens == 5
+    assert usage[0].cached_input_tokens == 0

@@ -84,10 +84,11 @@ aggregates assistant-message usage. Muse Code accumulates MSP per-completion
 usage for the active turn and is superseded by the aggregate its terminal frame
 reports. Antigravity reports the turn's tokens on the ACP prompt response
 (`inputTokens`, `outputTokens`, `cachedReadTokens`, `totalTokens`), which the
-shared ACP normalizer maps when the turn ends. A count of 0 is reported as 0
-(agy's `cachedReadTokens` is 0 on every recorded response); before a code
-review (2026-11-01) the normalizer read each field as the first truthy alias
-and reported it as unknown. These seven providers produce the existing canonical `usage_updated`
+shared ACP normalizer maps when the turn ends. In the ACP normalizers
+(Antigravity, Grok, Cursor) a count of 0 is reported as 0 (agy's
+`cachedReadTokens` is 0 on every recorded response); before a code review
+(2026-11-01) they read each field as the first truthy alias and reported it
+as unknown. These seven providers produce the existing canonical `usage_updated`
 payload before a successful turn terminal.
 
 Because a turn reports many times, `tth.usage_observations` counts reports
