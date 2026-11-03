@@ -51,14 +51,42 @@ class DjangoSandboxPolicyStore:
             repository_directory=row.repository_directory,
         )
 
+    async def companion_directories(self, policy_id: UUID, revision: int) -> dict[str, str]:
+        return await sync_to_async(self._companion_directories, thread_sensitive=True)(
+            policy_id, revision
+        )
+
+    def _companion_directories(self, policy_id: UUID, revision: int) -> dict[str, str]:
+        row = (
+            SandboxPolicyRevisionRecord.objects.filter(policy_id=policy_id, revision=revision)
+            .values_list("companion_directories", flat=True)
+            .first()
+        )
+        if row is None:
+            raise DomainError(ErrorCode.NOT_FOUND, "Sandbox policy revision not found.")
+        return dict(row)
+
     async def save(
         self, owner_id: str, policy_id: UUID, request: SaveSandboxPolicy
     ) -> SandboxPolicyRevision:
-        return await sync_to_async(self._save, thread_sensitive=True)(owner_id, policy_id, request)
+        # The paths and repositories are checked before the transaction: its
+        # first write locks the database, and Git takes a while.
+        normalized, repository, companions = await sync_to_async(
+            _normalize, thread_sensitive=False
+        )(request.policy)
+        return await sync_to_async(self._save, thread_sensitive=True)(
+            owner_id, policy_id, request.expected_revision, normalized, repository, companions
+        )
 
     @transaction.atomic
     def _save(
-        self, owner_id: str, policy_id: UUID, request: SaveSandboxPolicy
+        self,
+        owner_id: str,
+        policy_id: UUID,
+        expected_revision: int,
+        normalized: SandboxPolicy,
+        repository: str | None,
+        companions: dict[str, str],
     ) -> SandboxPolicyRevision:
         policy, _ = SandboxPolicyRecord.objects.get_or_create(
             pk=policy_id, defaults={"owner_id": owner_id}
@@ -66,40 +94,87 @@ class DjangoSandboxPolicyStore:
         if policy.owner_id != owner_id:
             raise DomainError(ErrorCode.NOT_FOUND, "Sandbox policy not found.")
         changed = SandboxPolicyRecord.objects.filter(
-            pk=policy_id, latest_revision=request.expected_revision
-        ).update(latest_revision=request.expected_revision + 1)
+            pk=policy_id, latest_revision=expected_revision
+        ).update(latest_revision=expected_revision + 1)
         if not changed:
             raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "Sandbox policy changed; reload it.")
-        revision = request.expected_revision + 1
-        try:
-            root = Path(request.policy.project_root).resolve(strict=True)
-            read_only_roots = tuple(
-                str(Path(path).resolve(strict=True)) for path in request.policy.read_only_roots
-            )
-        except OSError as exc:
-            raise DomainError(
-                ErrorCode.SANDBOX_POLICY_DENIED, "A sandbox mount path does not exist."
-            ) from exc
-        if not root.is_dir():
-            raise DomainError(ErrorCode.SANDBOX_POLICY_DENIED, "Project root is not a directory.")
-        normalized = request.policy.model_copy(
-            update={
-                "project_root": str(root),
-                "read_only_roots": read_only_roots,
-            }
-        )
-        repository = repository_directory(root)
+        revision = expected_revision + 1
         SandboxPolicyRevisionRecord.objects.create(
             policy=policy,
             revision=revision,
             rules=normalized.model_dump(mode="json"),
             repository_directory=repository,
+            companion_directories=companions,
         )
         return SandboxPolicyRevision(
             ref=SandboxPolicyRef(id=policy_id, revision=revision),
             policy=normalized,
             repository_directory=repository,
         )
+
+
+def _normalize(policy: SandboxPolicy) -> tuple[SandboxPolicy, str | None, dict[str, str]]:
+    """Blocking; ``policy`` with its paths resolved, the project's common Git
+    directory, and each companion checkout's."""
+    try:
+        root = Path(policy.project_root).resolve(strict=True)
+        read_only_roots = tuple(
+            str(Path(path).resolve(strict=True)) for path in policy.read_only_roots
+        )
+        companions = tuple(
+            Path(path).resolve(strict=True) for path in policy.companion_repositories
+        )
+    except OSError as exc:
+        raise DomainError(
+            ErrorCode.SANDBOX_POLICY_DENIED, "A sandbox mount path does not exist."
+        ) from exc
+    if not root.is_dir():
+        raise DomainError(ErrorCode.SANDBOX_POLICY_DENIED, "Project root is not a directory.")
+    directories = _check_companions(root, read_only_roots, companions)
+    normalized = policy.model_copy(
+        update={
+            "project_root": str(root),
+            "read_only_roots": read_only_roots,
+            "companion_repositories": tuple(str(path) for path in companions),
+        }
+    )
+    return normalized, repository_directory(root), directories
+
+
+def _check_companions(
+    root: Path, read_only_roots: tuple[str, ...], companions: tuple[Path, ...]
+) -> dict[str, str]:
+    """Each companion repository's common Git directory, by its checkout.
+
+    Each must be the main checkout of a Git repository, apart from the project
+    root and every read-only root: their linked worktrees are mounted writable,
+    so no other mount may contain them or lie within them.
+    """
+    if len(set(companions)) != len(companions):
+        raise DomainError(ErrorCode.SANDBOX_POLICY_DENIED, "Companion repositories must be unique.")
+    directories: dict[str, str] = {}
+    for companion in companions:
+        others = (
+            root,
+            *(Path(path) for path in read_only_roots),
+            *(other for other in companions if other != companion),
+        )
+        if any(
+            companion.is_relative_to(other) or other.is_relative_to(companion) for other in others
+        ):
+            raise DomainError(
+                ErrorCode.SANDBOX_POLICY_DENIED,
+                "Companion repositories must be apart from each other, the project root "
+                "and the read-only roots.",
+            )
+        common = repository_directory(companion) if companion.is_dir() else None
+        if common is None or Path(common).parent != companion:
+            raise DomainError(
+                ErrorCode.SANDBOX_POLICY_DENIED,
+                "A companion repository must be the main checkout of a Git repository.",
+            )
+        directories[str(companion)] = common
+    return directories
 
 
 def approval_is_blocked(state: ConversationState, interaction_id: UUID) -> bool:

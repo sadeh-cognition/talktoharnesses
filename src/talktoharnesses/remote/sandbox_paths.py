@@ -8,6 +8,17 @@ from pathlib import Path
 
 
 def repository_directory(root: Path) -> str | None:
+    """Blocking; the common Git directory of the repository ``root`` is in."""
+    found = git_directories(root)
+    return found[1] if found is not None else None
+
+
+def git_directories(path: Path) -> tuple[str, str] | None:
+    """Blocking; the Git directory of the checkout ``path`` is in and its
+    repository's common Git directory, or None outside a repository.
+
+    The two differ in a linked worktree and match in the main checkout.
+    """
     result = subprocess.run(
         [
             "git",
@@ -16,9 +27,10 @@ def repository_directory(root: Path) -> str | None:
             "-c",
             "core.hooksPath=/dev/null",
             "-C",
-            str(root),
+            str(path),
             "rev-parse",
             "--path-format=absolute",
+            "--git-dir",
             "--git-common-dir",
         ],
         env={
@@ -31,4 +43,8 @@ def repository_directory(root: Path) -> str | None:
         check=False,
         timeout=10,
     )
-    return str(Path(result.stdout.strip()).resolve()) if result.returncode == 0 else None
+    lines = result.stdout.splitlines()
+    if result.returncode != 0 or len(lines) != 2:
+        return None
+    git_dir, common = (str(Path(line).resolve()) for line in lines)
+    return git_dir, common

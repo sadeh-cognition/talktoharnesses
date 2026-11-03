@@ -11,6 +11,7 @@ from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration
 from tth_types.sandbox import SandboxPolicy, SandboxStatus, SaveSandboxPolicy
 
+from talktoharnesses.django.models import SandboxPolicyRevisionRecord
 from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.django.sandbox_store import DjangoSandboxStore
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
@@ -442,3 +443,238 @@ async def test_status_and_prepare_go_to_the_configurations_scope(
     assert failed.state == "failed"
     assert failed.error == "A workspace path does not exist."
     assert await manager.status(unmounted) == failed
+
+
+def _repository(path: Path) -> Path:
+    path.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(path)], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(path),
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return path
+
+
+def _worktree(repository: Path, path: Path, branch: str) -> Path:
+    subprocess.run(
+        ["git", "-C", str(repository), "worktree", "add", "-b", branch, str(path)],
+        check=True,
+        capture_output=True,
+    )
+    return path
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_companion_repository_worktrees_are_writable_workspaces(tmp_path: Path) -> None:
+    root = _repository(tmp_path / "project")
+    sdk = _repository(tmp_path / "sdk")
+    unlisted = _repository(tmp_path / "unlisted")
+    run = _worktree(root, tmp_path / "project-run-1", "run-1")
+    sdk_run = _worktree(sdk, tmp_path / "sdk-run-1", "run-1")
+    unlisted_run = _worktree(unlisted, tmp_path / "unlisted-run-1", "run-1")
+    policies = DjangoSandboxPolicyStore()
+    revision = await policies.save(
+        "owner",
+        uuid4(),
+        SaveSandboxPolicy(
+            policy=SandboxPolicy(project_root=str(root), companion_repositories=(str(sdk),)),
+            expected_revision=0,
+        ),
+    )
+    assert revision.policy.companion_repositories == (str(sdk),)
+    closed = await policies.save(
+        "owner",
+        uuid4(),
+        SaveSandboxPolicy(policy=SandboxPolicy(project_root=str(root)), expected_revision=0),
+    )
+    manager = ScopedSandboxManager(
+        SandboxConfig(mount_roots=(str(tmp_path),)),
+        store=DjangoSandboxStore(),
+        policies=policies,
+        state_root=tmp_path / "private",
+    )
+    configuration = HarnessConfiguration(
+        kind=HarnessKind.CODEX,
+        working_directory=str(run),
+        workspace_roots=(str(sdk_run),),
+        sandbox_policy=revision.ref,
+    )
+    sandbox = await manager.for_configuration(configuration)
+    assert set(sandbox.roots) == {
+        str(root),
+        str(run),
+        str(sdk_run),
+        str(sdk / ".git"),
+    }
+    # The companion's own checkout is readable, mounted before its Git
+    # directory inside it, so paths relative to the project resolve.
+    assert sandbox.read_only_roots == (str(sdk),)
+    binds = list(sandbox._split_binds())
+    assert binds.index(str(sdk)) < binds.index(str(sdk / ".git"))
+    assert sandbox._split_binds()[str(sdk)] == (str(sdk), True)
+    assert sandbox._split_binds()[str(sdk / ".git")] == (str(sdk / ".git"), False)
+    # A run's companion worktree is part of its scope's identity.
+    alone = await manager.for_configuration(
+        configuration.model_copy(update={"workspace_roots": ()})
+    )
+    assert alone.name != sandbox.name and str(sdk_run) not in alone.roots
+    refused = [
+        # The companion's own checkout, where someone else may be working, as
+        # a writable workspace.
+        configuration.model_copy(update={"workspace_roots": (str(sdk),)}),
+        # A worktree of a repository the policy does not list.
+        configuration.model_copy(update={"workspace_roots": (str(unlisted_run),)}),
+        # A policy that lists no companions.
+        configuration.model_copy(update={"sandbox_policy": closed.ref}),
+    ]
+    for denied in refused:
+        with pytest.raises(DomainError) as failure:
+            await manager.for_configuration(denied)
+        assert failure.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED
+    outside = ScopedSandboxManager(
+        SandboxConfig(mount_roots=(str(root), str(run))),
+        store=DjangoSandboxStore(),
+        policies=policies,
+        state_root=tmp_path / "private",
+    )
+    with pytest.raises(DomainError) as failure:
+        await outside.for_configuration(configuration)
+    assert failure.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_companion_worktrees_inside_the_checkout_are_writable_workspaces(
+    tmp_path: Path,
+) -> None:
+    root = _repository(tmp_path / "project")
+    sdk = _repository(tmp_path / "sdk")
+    (sdk / "src").mkdir()
+    nested = _worktree(sdk, sdk / ".worktrees" / "feat", "feat")
+    policies = DjangoSandboxPolicyStore()
+    revision = await policies.save(
+        "owner",
+        uuid4(),
+        SaveSandboxPolicy(
+            policy=SandboxPolicy(project_root=str(root), companion_repositories=(str(sdk),)),
+            expected_revision=0,
+        ),
+    )
+    manager = ScopedSandboxManager(
+        SandboxConfig(mount_roots=(str(tmp_path),)),
+        store=DjangoSandboxStore(),
+        policies=policies,
+        state_root=tmp_path / "private",
+    )
+    configuration = HarnessConfiguration(
+        kind=HarnessKind.CODEX,
+        working_directory=str(root),
+        workspace_roots=(str(nested),),
+        sandbox_policy=revision.ref,
+    )
+    sandbox = await manager.for_configuration(configuration)
+    assert set(sandbox.roots) == {str(root), str(nested), str(sdk / ".git")}
+    assert sandbox.read_only_roots == (str(sdk),)
+    # Parents first: the read-only checkout, then the writable binds inside it.
+    binds = list(sandbox._split_binds())
+    assert binds.index(str(sdk)) < binds.index(str(nested))
+    # A directory of the companion's own checkout stays read-only.
+    with pytest.raises(DomainError) as failure:
+        await manager.for_configuration(
+            configuration.model_copy(update={"workspace_roots": (str(sdk / "src"),)})
+        )
+    assert failure.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("recorded", [True, False])
+async def test_a_companion_git_directory_cannot_redirect_the_next_sandbox(
+    tmp_path: Path, recorded: bool
+) -> None:
+    """A sandbox writes a companion's Git directory; pointing it at another
+    repository must not make that repository writable in the next sandbox."""
+    root = _repository(tmp_path / "project")
+    sdk = _repository(tmp_path / "sdk")
+    secret = _repository(tmp_path / "secret")
+    sdk_run = _worktree(sdk, tmp_path / "sdk-run-1", "run-1")
+    policies = DjangoSandboxPolicyStore()
+    revision = await policies.save(
+        "owner",
+        uuid4(),
+        SaveSandboxPolicy(
+            policy=SandboxPolicy(project_root=str(root), companion_repositories=(str(sdk),)),
+            expected_revision=0,
+        ),
+    )
+    assert await policies.companion_directories(revision.ref.id, revision.ref.revision) == {
+        str(sdk): str(sdk / ".git")
+    }
+    if not recorded:
+        # A revision saved before the directories were recorded.
+        await SandboxPolicyRevisionRecord.objects.filter(policy_id=revision.ref.id).aupdate(
+            companion_directories={}
+        )
+    manager = ScopedSandboxManager(
+        SandboxConfig(mount_roots=(str(tmp_path),)),
+        store=DjangoSandboxStore(),
+        policies=policies,
+        state_root=tmp_path / "private",
+    )
+    configuration = HarnessConfiguration(
+        kind=HarnessKind.CODEX,
+        working_directory=str(root),
+        workspace_roots=(str(sdk_run),),
+        sandbox_policy=revision.ref,
+    )
+    sandbox = await manager.for_configuration(configuration)
+    assert str(sdk / ".git") in sandbox.roots
+    # What an agent can do with the companion's Git directory mounted writable.
+    (sdk / ".git" / "commondir").write_text(f"{secret / '.git'}\n")
+    (sdk / ".git" / "worktrees" / "sdk-run-1" / "commondir").write_text(f"{secret / '.git'}\n")
+    manager.instances.clear()
+    with pytest.raises(DomainError) as failure:
+        await manager.for_configuration(configuration)
+    assert failure.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED
+    # Neither is the redirected repository mounted beside the project.
+    alone = await manager.for_configuration(
+        configuration.model_copy(update={"workspace_roots": ()})
+    )
+    assert not any(Path(path).is_relative_to(secret) for path in alone._mount_roots())
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("violation", ["read_only", "inside_project", "not_repository", "nested"])
+async def test_companion_repositories_must_be_separate_repositories(
+    tmp_path: Path, violation: str
+) -> None:
+    root = _repository(tmp_path / "project")
+    sdk = _repository(tmp_path / "sdk")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    policy = SandboxPolicy(project_root=str(root), companion_repositories=(str(sdk),))
+    if violation == "read_only":
+        policy = policy.model_copy(update={"read_only_roots": (str(sdk),)})
+    elif violation == "inside_project":
+        policy = policy.model_copy(update={"companion_repositories": (str(root),)})
+    elif violation == "not_repository":
+        policy = policy.model_copy(update={"companion_repositories": (str(plain),)})
+    else:
+        inner = _repository(sdk / "inner")
+        policy = policy.model_copy(update={"companion_repositories": (str(sdk), str(inner))})
+    with pytest.raises(DomainError) as failure:
+        await DjangoSandboxPolicyStore().save(
+            "owner", uuid4(), SaveSandboxPolicy(policy=policy, expected_revision=0)
+        )
+    assert failure.value.code is ErrorCode.SANDBOX_POLICY_DENIED

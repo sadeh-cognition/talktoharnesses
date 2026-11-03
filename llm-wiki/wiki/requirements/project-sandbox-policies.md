@@ -8,8 +8,8 @@ audiences:
 tags:
   - type/requirement
   - status/implemented
-last_verified: 2026-10-31
-verified_against_commit: bfb0cc75b994781cc6424c00a03e934531c0cadc
+last_verified: 2026-11-01
+verified_against_commit: bcdb67dcd446d9a4a1ad91efcbe1497d36973381
 ---
 
 # Project sandbox policies
@@ -118,7 +118,25 @@ code review (2026-10-18) showed it made any Git-free `<project>-*` sibling, such
 as an unrelated `api-billing` beside `api`, writable without the policy's
 approval; `run_directories` defaults to off and is left out of the serialized
 policy when off. Each run directory is part of the mount set, so it gets a scope
-of its own. Any other path,
+of its own. A policy may also list `companion_repositories` (2026-11-01): the
+main checkouts of other Git repositories, such as a project's generated SDKs,
+whose linked worktrees a session may name as workspace roots, beside the
+checkout or inside it (such as `sdk/.worktrees/feat`). Such a worktree
+is mounted writable with its repository's common Git directory, as linked
+worktrees of the project's own repository are. Each companion's common Git
+directory is recorded when the policy is saved, as the project's is, and a
+worktree is admitted only when it belongs to the recorded one: a sandbox can
+write that directory, and a code review (2026-11-01) reproduced how rewriting
+its `commondir` files pointed the next lookup at another repository's Git
+directory, which the next sandbox then mounted writable. A revision saved
+before the directories were recorded looks each one up, admitting only a Git
+directory directly in the checkout, which the sandbox cannot create there. The companion's own checkout is
+mounted read-only, beneath its writable Git directory, so paths relative to the
+project such as a path dependency on it resolve; it is never a writable
+workspace. Saving refuses a companion that is not its
+repository's main checkout, or that overlaps the project root, a read-only
+root or another companion. The list is left out of the serialized policy when
+empty. Any other path,
 including a read-only dependency root used as the working directory, is
 rejected with `sandbox_path_not_mounted`.
 
@@ -289,6 +307,18 @@ admits a Git-free run directory beside the project under a policy with
 `run_directories`, and rejects it under one without, and one inside a Git
 repository, one not named after the project, and one elsewhere; it fails
 without the run-directory admission or without the policy check.
+`test_companion_repository_worktrees_are_writable_workspaces` admits a
+companion's linked worktree with its common Git directory, mounts the
+companion's checkout read-only before that directory, and refuses the
+companion's checkout as a workspace, an unlisted repository's worktree, a policy without
+companions and a worktree outside the mount roots;
+`test_companion_worktrees_inside_the_checkout_are_writable_workspaces` admits a
+worktree inside the companion's checkout and refuses a directory of the
+checkout itself; `test_a_companion_git_directory_cannot_redirect_the_next_sandbox`
+rewrites the companion's `commondir` files to another repository and finds it
+neither admitted nor mounted, with and without recorded directories;
+`test_companion_repositories_must_be_separate_repositories` refuses saving
+overlapping or non-repository companions.
 `test_relay_in_a_container_sends_loopback_upstreams_to_the_host` covers the
 relay's loopback rewrite, and the `private_on_host` and `private_data` cases of
 `test_scope_admission_rejects_mount_and_policy_violations` a data directory in

@@ -19,7 +19,7 @@ from talktoharnesses.remote import custom_images, docker_ops
 from talktoharnesses.remote.host_paths import UnbindablePath
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.sandbox import SandboxConfig, SandboxStore, SplitEndpoint
-from talktoharnesses.remote.sandbox_paths import repository_directory
+from talktoharnesses.remote.sandbox_paths import git_directories, repository_directory
 from talktoharnesses.remote.scope_layout import SCOPE_NAME, SCOPE_PREFIX, ScopeLayout
 from talktoharnesses.sandbox_policies import SandboxPolicyStore
 
@@ -33,6 +33,31 @@ def _run_directory(path: Path, root: Path) -> bool:
     directories and no Git repository contains it.
     """
     return path.parent == root.parent and path.name.startswith(f"{root.name}-")
+
+
+def _companion_repositories(
+    checkouts: tuple[str, ...], recorded: dict[str, str]
+) -> dict[str, Path]:
+    """Blocking; each companion repository's common Git directory, to its checkout.
+
+    The directory recorded when the policy was saved: a sandbox can write a
+    companion's Git directory, and so could point a fresh lookup at another
+    repository's. A revision saved before they were recorded looks each one up,
+    admitting only a Git directory directly in the checkout, which the sandbox
+    cannot create there. A companion that is no longer a directory admits nothing.
+    """
+    found: dict[str, Path] = {}
+    for raw in checkouts:
+        checkout = Path(raw)
+        if not checkout.is_dir():
+            continue
+        common = recorded.get(raw)
+        if common is None:
+            common = repository_directory(checkout)
+            if common is None or Path(common).parent != checkout:
+                continue
+        found[common] = checkout
+    return found
 
 
 class ScopedSandboxManager:
@@ -115,6 +140,12 @@ class ScopedSandboxManager:
             ) from exc
         writable = {str(root)}
         repository = revision.repository_directory
+        companions: dict[str, Path] = {}
+        if revision.policy.companion_repositories:
+            recorded = await self.policies.companion_directories(ref.id, ref.revision)
+            companions = await asyncio.to_thread(
+                _companion_repositories, revision.policy.companion_repositories, recorded
+            )
         for raw in paths:
             path = Path(raw)
             if path.is_relative_to(root):
@@ -123,20 +154,36 @@ class ScopedSandboxManager:
                 path.is_relative_to(read) for read in revision.policy.read_only_roots
             ):
                 continue
-            common = await asyncio.to_thread(repository_directory, path)
+            found = await asyncio.to_thread(git_directories, path)
+            git_dir, common = found if found is not None else (None, None)
             if common is None and revision.policy.run_directories and _run_directory(path, root):
                 writable.add(str(path))
+                continue
+            if common is not None and common in companions and git_dir != common:
+                # A linked worktree of a companion repository, beside its
+                # checkout or within it: it and the repository's common Git
+                # directory are writable; the checkout itself, whose Git
+                # directory is the common one, is only mounted read-only (below).
+                writable.update((str(path), common))
                 continue
             if repository is None or common != repository:
                 raise DomainError(
                     ErrorCode.SANDBOX_PATH_NOT_MOUNTED,
-                    "Workspace is not in this project, a linked worktree, "
-                    "or a run directory the policy admits.",
+                    "Workspace is not in this project, a linked worktree of it or of a "
+                    "companion repository, or a run directory the policy admits.",
                 )
             writable.add(str(path))
         if repository and not Path(repository).is_relative_to(root):
             writable.add(repository)
         roots = tuple(sorted(writable))
+        # A companion's own checkout is readable, so paths relative to the
+        # project (such as a path dependency on it) resolve; its worktrees
+        # and Git directory are what may be written.
+        read_only = tuple(
+            dict.fromkeys(
+                (*revision.policy.read_only_roots, *(str(c) for c in companions.values()))
+            )
+        )
         if any(
             Path(read).is_relative_to(write) or Path(write).is_relative_to(read)
             for read in revision.policy.read_only_roots
@@ -149,7 +196,7 @@ class ScopedSandboxManager:
         allowed = tuple(Path(path).resolve() for path in self.config.mount_roots)
         credentials = await asyncio.to_thread(self._credential_sources)
         private = await asyncio.to_thread(self._private_paths)
-        for raw in (*roots, *revision.policy.read_only_roots):
+        for raw in (*roots, *read_only):
             path = Path(raw)
             if not any(path.is_relative_to(parent) for parent in allowed):
                 raise DomainError(
@@ -188,6 +235,7 @@ class ScopedSandboxManager:
                 roots=roots,
                 state_root=self.state_root,
                 host_paths=self.host_paths,
+                read_only_roots=read_only,
             )
         return self.instances[name]
 

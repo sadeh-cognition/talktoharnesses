@@ -1642,3 +1642,21 @@ Against baseline `bc3e7f5` plus this working tree:
   Claude Code CLI 2.1.316 newly calls `api.anthropic.com/api/directory/plugins`;
   it stays denied and is listed in the gate's expected denials.
 - Updated [Testing guidelines](operations/testing-guidelines.md).
+
+## [2026-11-01] update | Companion repositories in sandbox policies
+
+- Agentbahn Projects gained companion directories (sibling repositories such
+  as generated SDKs) whose per-run linked worktrees their workflow runs edit.
+  `SandboxPolicy.companion_repositories` lists those repositories; a session may
+  name their linked worktrees as workspace roots, mounted writable with the
+  repository's common Git directory, never the companion's own checkout.
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md).
+
+## [2026-11-01] update | Companion checkouts mounted read-only
+
+- Agentbahn's run worktree needs `../talktoharnesses` (a path dependency) while
+  talktoharnesses is a writable companion; its checkout was not mounted, so
+  workspace setup failed. A policy's companion checkouts are now mounted
+  read-only (binds ordered parents first, under the writable Git directory);
+  they are still never writable workspaces.
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md).

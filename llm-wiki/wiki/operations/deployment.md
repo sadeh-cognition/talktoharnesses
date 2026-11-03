@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/operation
   - audience/developer
-last_verified: 2026-10-17
-verified_against_commit: c332a2066656388feba0aa817f3e0a8f72aaff86
+last_verified: 2026-11-01
+verified_against_commit: bcdb67dcd446d9a4a1ad91efcbe1497d36973381
 ---
 
 # Deployment
@@ -149,7 +149,10 @@ state directory; the log line keeps only the host. It is off by default, since
 paths can carry arbitrary text and the file grows with every denial; the live
 gates turn it on. It needs a gateway image labelled with the `denied-paths`
 feature (preparation fails with `gateway_outdated` otherwise), and a running
-gateway whose configuration disagrees with the setting is recreated.
+gateway whose configuration disagrees with the setting is recreated. A gateway
+reads its configuration strictly, so the policy fields it never reads (the
+image text and `companion_repositories`) are left out of it, and an older
+gateway image keeps serving policies that name companions.
 
 Several proxies can share one Docker daemon, each with its own database and
 `TTH_SANDBOX_STATE_DIR`. A scope's name hashes its policy, kind and roots, so

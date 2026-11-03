@@ -50,6 +50,9 @@ GATEWAY_FEATURES_LABEL = "io.talktoharnesses.gateway-features"
 LOCAL_SERVICES_FEATURE = "local-services"
 DENIED_PATHS_FEATURE = "denied-paths"
 
+# Policy fields the gateway never reads, left out of its configuration.
+_UNREAD_POLICY_FIELDS = {"image_dockerfile", "companion_repositories"}
+
 
 class SandboxMounts(BaseModel):
     """Daemon bind identities recorded only when we create the container.
@@ -96,11 +99,17 @@ class IsolatedSandbox(SandboxManager):
         roots: tuple[str, ...],
         state_root: Path,
         host_paths: HostPaths | None = None,
+        read_only_roots: tuple[str, ...] | None = None,
     ) -> None:
         super().__init__(config, store=store, host_paths=host_paths)
         self.revision = revision
         self.name = name
         self.roots = roots
+        # The policy's read-only roots and, when the manager adds them, its
+        # companion repositories' own checkouts.
+        self.read_only_roots = (
+            revision.policy.read_only_roots if read_only_roots is None else read_only_roots
+        )
         self.layout = ScopeLayout(name, state_root)
         self.state = self.layout.state
         # Where the proxy reaches the gateway, once it runs (see _gateway_address).
@@ -224,7 +233,7 @@ class IsolatedSandbox(SandboxManager):
         )
 
     def _mount_roots(self) -> tuple[str, ...]:
-        return (*self.roots, *self.revision.policy.read_only_roots)
+        return (*self.roots, *self.read_only_roots)
 
     def _port_for(self, kind: HarnessKind) -> int:
         return self.gateway_address[1]
@@ -494,10 +503,10 @@ class IsolatedSandbox(SandboxManager):
                 self._bind(Mount, target, bound) for target, bound in gateway_binds.items()
             ]
             gateway_config = {
-                # The gateway never needs the image text, and older gateway
-                # images reject the field.
+                # Only what the gateway reads: older gateway images reject
+                # fields they predate, such as the companion repositories.
                 "revision": self.revision.model_dump(
-                    mode="json", exclude={"policy": {"image_dockerfile"}}
+                    mode="json", exclude={"policy": _UNREAD_POLICY_FIELDS}
                 ),
                 "kind": kind.value,
                 "seed": identity["seed"],
@@ -589,7 +598,7 @@ class IsolatedSandbox(SandboxManager):
         mounts = {mount["Destination"]: mount for mount in attrs.get("Mounts", [])}
         expected_paths = {
             *self.roots,
-            *self.revision.policy.read_only_roots,
+            *self.read_only_roots,
             "/home/agent",
             "/data",
             *CA_MOUNT_PATHS,
@@ -607,7 +616,7 @@ class IsolatedSandbox(SandboxManager):
             and not attrs["HostConfig"].get("PortBindings")
             and all(
                 mounts[root]["Type"] == "bind" and mounts[root]["RW"] == (root in self.roots)
-                for root in (*self.roots, *self.revision.policy.read_only_roots)
+                for root in (*self.roots, *self.read_only_roots)
             )
             and mounts["/home/agent"].get("Name") == self.layout.home_volume
             and mounts["/data"].get("Name") == self.layout.data_volume
@@ -634,13 +643,16 @@ class IsolatedSandbox(SandboxManager):
     def _split_binds(self) -> dict[str, tuple[Path | str, bool]]:
         """The split container's binds: target, the proxy's source, read-only."""
         certificate = self.state / "ca-public.pem"
-        return {
+        binds: dict[str, tuple[Path | str, bool]] = {
             **{target: (certificate, True) for target in CA_MOUNT_PATHS},
             # Identical container paths: harness configs and git worktrees
             # embed absolute host paths.
             **{root: (root, False) for root in self.roots},
-            **{root: (root, True) for root in self.revision.policy.read_only_roots},
+            **{root: (root, True) for root in self.read_only_roots},
         }
+        # Parents before the binds inside them: a companion's writable Git
+        # directory lies inside its read-only checkout.
+        return dict(sorted(binds.items(), key=lambda item: len(Path(item[0]).parts)))
 
     def _requested_sources(self) -> dict[str, str]:
         """Blocking on first use; the daemon source of each split bind."""

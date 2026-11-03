@@ -265,6 +265,9 @@ class _OnePolicy:
         assert (policy_id, revision) == (self.revision.ref.id, self.revision.ref.revision)
         return self.revision
 
+    async def companion_directories(self, policy_id: UUID, revision: int) -> dict[str, str]:
+        return {}
+
 
 async def test_isolation_keys_put_harnesses_in_separate_containers(
     tmp_path: Path,

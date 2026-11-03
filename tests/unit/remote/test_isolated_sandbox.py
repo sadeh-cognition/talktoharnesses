@@ -61,6 +61,8 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
             project_root=str(root),
             read_only_roots=(str(dependency),),
             image_dockerfile="USER root\nRUN true" if failure == "custom_image" else None,
+            # Older gateway images predate the field, which the gateway never reads.
+            companion_repositories=(str(tmp_path / "sdk"),) if failure == "none" else (),
             local_services=(
                 LocalService(name="pg", host="localhost", port=5433),
                 LocalService(name="mail", host="127.0.0.1", port=25),
@@ -302,6 +304,7 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
     assert "local_services" not in config["revision"]["policy"]
     # The gateway never sees image text, so older gateway images accept the config.
     assert "image_dockerfile" not in config["revision"]["policy"]
+    assert "companion_repositories" not in config["revision"]["policy"]
     GatewayConfig.model_validate_json((manager.state / "config.json").read_text())
     # Only an opted-in proxy logs denied paths; other gateways keep their configuration.
     assert config.get("log_denied_paths", False) is (failure == "denied_paths")

@@ -20,3 +20,9 @@ class SandboxPolicyStore(Protocol):
     async def resolve(self, policy_id: UUID, revision: int) -> SandboxPolicyRevision:
         """Runtime-only lookup of a binding already authorized by the service."""
         ...
+
+    async def companion_directories(self, policy_id: UUID, revision: int) -> dict[str, str]:
+        """Runtime-only; each companion checkout's common Git directory, as
+        recorded when the revision was saved (empty for revisions saved before
+        it was recorded)."""
+        ...
