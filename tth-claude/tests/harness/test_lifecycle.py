@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from typing import cast
 from uuid import uuid4
 
@@ -26,6 +27,109 @@ from tests.harness.helpers import (
     _until,
 )
 from tth_claude.harness.adapter import ClaudeAdapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_completed_prompt_send_cleanup_cannot_end_the_next_turn(
+    monkeypatch: pytest.MonkeyPatch, cancelled: bool
+) -> None:
+    adapter, session, client = await _scripted_session(monkeypatch)
+    release = asyncio.Event()
+    query = client.query
+
+    async def delayed_query(
+        prompt: str | AsyncIterator[dict[str, object]], session_id: str = "default"
+    ) -> None:
+        await query(prompt, session_id)
+        if client.prompts[-1] == "first":
+            await release.wait()
+            raise ConnectionError("late send failure")
+
+    monkeypatch.setattr(client, "query", delayed_query)
+    first = asyncio.create_task(
+        adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="first"))
+    )
+    await _until(lambda: client.prompts == ["first"])
+    client.started("first")
+    client.result()
+    client.completed("first")
+    assert getattr((await _turn_events(adapter, session))[-1], "type", None) == "turn_completed"
+    next_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=next_id, prompt="next"))
+    if cancelled:
+        first.cancel()
+    else:
+        release.set()
+    with pytest.raises(asyncio.CancelledError if cancelled else ConnectionError):
+        await first
+    assert adapter._normalizer.turn_active
+    assert client.interrupts == 0
+    client.started("next")
+    client.say("new", "safe reply")
+    client.result()
+    client.completed("next")
+    events = await _turn_events(adapter, session)
+    assert _texts(events) == ["safe reply"]
+    assert getattr(events[-1], "type", None) == "turn_completed"
+    assert getattr(events[-1], "turn_id", None) == next_id
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["result", "held_deadline", "held_continue", "frame"])
+async def test_fatal_protocol_errors_retire_all_session_work(
+    monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    monkeypatch.setattr("tth_claude.harness.lifecycle._LIFECYCLE_TIMEOUT", 0.02)
+    adapter, session, client = await _scripted_session(monkeypatch)
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
+    reader = adapter._reader_task
+    stream = adapter.events(session)
+    stop_started = asyncio.Event()
+    stop_cancelled = asyncio.Event()
+
+    async def blocked_interrupt() -> None:
+        stop_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stop_cancelled.set()
+
+    monkeypatch.setattr(client, "interrupt", blocked_interrupt)
+    stop = adapter._start_interrupt()
+    await stop_started.wait()
+    interaction_id = uuid4()
+    answer = asyncio.get_running_loop().create_future()
+    adapter._pending_interactions[interaction_id] = answer
+    if fault == "frame":
+        client.feed.put_nowait({"type": "assistant", "message": {"content": [7]}})
+    else:
+        if fault.startswith("held"):
+            client.started("hi")
+        client.feed.put_nowait(
+            {"type": "result", "subtype": "success", "session_id": "wrong-session"}
+        )
+        if fault == "held_continue":
+            client.say("next-native", "more")
+    events = await _turn_events(adapter, session)
+    terminal = events[-1]
+    assert isinstance(terminal, TurnFailedPayload) and terminal.turn_id == turn_id
+    assert terminal.error_code == (
+        "unsupported_native_event" if fault == "frame" else "protocol_error"
+    )
+    assert adapter._closed
+    with pytest.raises(DomainError, match="closed"):
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="refused"))
+    # The public close operation also waits for retirement already in progress.
+    await adapter.close(session)
+    assert client.disconnected and adapter._client is None
+    assert reader is not None and reader.done()
+    assert stop.done() and stop_cancelled.is_set() and not adapter._interrupt_tasks
+    assert adapter._lifecycle._held_timer is None and adapter._lifecycle.held is None
+    assert answer.done() and not adapter._pending_interactions
+    assert not [event async for event in stream]
 
 
 @pytest.mark.asyncio

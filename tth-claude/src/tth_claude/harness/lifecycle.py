@@ -24,18 +24,19 @@ class TurnLifecycle:
         self,
         normalizer: ClaudeNormalizer,
         emit: Callable[[list[HarnessEvent]], None],
-        stream_end: Callable[[], None],
+        retire: Callable[[DomainError], None],
         stop: Callable[[], asyncio.Task[None]],
     ) -> None:
         self._normalizer = normalizer
         self._emit = emit
-        self._stream_end = stream_end
+        self._retire = retire
         self._stop = stop
         # The CLI reports each user message's lifecycle under the uuid the
         # adapter gives it (``command_lifecycle``: queued, started, completed,
         # cancelled). The active turn's messages not yet ended: its prompt and
         # its steers. The turn ends once none is left.
         self._turn_commands: set[str] = set()
+        self._prompt_command: str | None = None
         # Whether the CLI reported any of the turn's messages: a CLI that
         # reports none leaves each result to end the turn.
         self._turn_reported = False
@@ -58,13 +59,16 @@ class TurnLifecycle:
         self._cancel_held_timer()
         self._held = None
         self._turn_commands = {command}
+        self._prompt_command = command
         self._turn_reported = False
 
     def add(self, command: str) -> None:
         self._turn_commands.add(command)
 
-    def reject_prompt(self) -> None:
+    def reject_prompt(self, command: str) -> None:
         """The caller receives the send error; any uncertain send stays owned."""
+        if command != self._prompt_command:
+            return
         self._normalizer.fail_active_turn(error_code="provider_error", message="send failed")
         self.end_turn([], stop=True)
 
@@ -80,6 +84,7 @@ class TurnLifecycle:
         self._leftover_stop_sent = False
 
     def close(self) -> None:
+        self._prompt_command = None
         self._cancel_held_timer()
         self._held = None
         self._turn_commands.clear()
@@ -176,11 +181,7 @@ class TurnLifecycle:
         try:
             events = self._normalizer.on_message(result)
         except DomainError as exc:
-            logger.warning("claude result rejected: %s", exc.message)
-            self.end_turn(
-                self._normalizer.fail_active_turn(error_code=exc.code.value, message=exc.message)
-            )
-            self._stream_end()
+            self._retire(exc)
             return
         self.end_turn(events)
 
@@ -192,6 +193,7 @@ class TurnLifecycle:
         """
         self._held = None
         self._cancel_held_timer()
+        self._prompt_command = None
         self._emit(events)
         commands, self._turn_commands = self._turn_commands, set()
         self._turn_reported = False

@@ -8,8 +8,8 @@ audiences:
 tags:
   - type/requirement
   - status/implemented
-last_verified: 2026-11-01
-verified_against_commit: bcdb67dcd446d9a4a1ad91efcbe1497d36973381
+last_verified: 2026-11-04
+verified_against_commit: 882d8cbd38efec7b170af303f941526053dc377a
 ---
 
 # Project sandbox policies
@@ -128,9 +128,11 @@ directory is recorded when the policy is saved, as the project's is, and a
 worktree is admitted only when it belongs to the recorded one: a sandbox can
 write that directory, and a code review (2026-11-01) reproduced how rewriting
 its `commondir` files pointed the next lookup at another repository's Git
-directory, which the next sandbox then mounted writable. A revision saved
-before the directories were recorded looks each one up, admitting only a Git
-directory directly in the checkout, which the sandbox cannot create there. The companion's own checkout is
+directory, which the next sandbox then mounted writable. Configured companions
+require complete recorded identities: resolution deterministically rejects
+missing or partial metadata with `sandbox_policy_denied`, without runtime
+rediscovery. Older policies that configure no companions still resolve with
+empty identity metadata. The companion's own checkout is
 mounted read-only, beneath its writable Git directory, so paths relative to the
 project such as a path dependency on it resolve; it is never a writable
 workspace. Saving refuses a companion that is not its
@@ -314,9 +316,16 @@ companion's checkout as a workspace, an unlisted repository's worktree, a policy
 companions and a worktree outside the mount roots;
 `test_companion_worktrees_inside_the_checkout_are_writable_workspaces` admits a
 worktree inside the companion's checkout and refuses a directory of the
-checkout itself; `test_a_companion_git_directory_cannot_redirect_the_next_sandbox`
+checkout itself, and also covers a companion worktree beneath the project root,
+whose common Git directory must still be mounted writable and included in the
+scope identity; `test_a_companion_git_directory_cannot_redirect_the_next_sandbox`
 rewrites the companion's `commondir` files to another repository and finds it
-neither admitted nor mounted, with and without recorded directories;
+neither admitted nor mounted, using recorded identities, both beside and beneath
+the project root.
+`test_incomplete_or_malformed_companion_metadata_is_denied_without_discovery`
+separately proves deterministic metadata rejection without Git discovery;
+`test_runtime_policy_resolution_queries_one_revision_and_keeps_public_projection`
+covers older policies without companions and their empty identity metadata.
 `test_companion_repositories_must_be_separate_repositories` refuses saving
 overlapping or non-repository companions.
 `test_relay_in_a_container_sends_loopback_upstreams_to_the_host` covers the

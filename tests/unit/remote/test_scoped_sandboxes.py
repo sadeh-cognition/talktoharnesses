@@ -557,13 +557,16 @@ async def test_companion_repository_worktrees_are_writable_workspaces(tmp_path: 
 
 
 @pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("inside_project", [False, True])
 async def test_companion_worktrees_inside_the_checkout_are_writable_workspaces(
     tmp_path: Path,
+    inside_project: bool,
 ) -> None:
     root = _repository(tmp_path / "project")
     sdk = _repository(tmp_path / "sdk")
     (sdk / "src").mkdir()
-    nested = _worktree(sdk, sdk / ".worktrees" / "feat", "feat")
+    parent = root if inside_project else sdk
+    nested = _worktree(sdk, parent / ".worktrees" / "feat", "feat")
     policies = DjangoSandboxPolicyStore()
     revision = await policies.save(
         "owner",
@@ -586,11 +589,22 @@ async def test_companion_worktrees_inside_the_checkout_are_writable_workspaces(
         sandbox_policy=revision.ref,
     )
     sandbox = await manager.for_configuration(configuration)
-    assert set(sandbox.roots) == {str(root), str(nested), str(sdk / ".git")}
+    expected = {str(root), str(sdk / ".git")}
+    if not inside_project:
+        expected.add(str(nested))
+    assert set(sandbox.roots) == expected
     assert sandbox.read_only_roots == (str(sdk),)
     # Parents first: the read-only checkout, then the writable binds inside it.
     binds = list(sandbox._split_binds())
-    assert binds.index(str(sdk)) < binds.index(str(nested))
+    assert binds.index(str(sdk)) < binds.index(str(sdk / ".git"))
+    if not inside_project:
+        assert binds.index(str(sdk)) < binds.index(str(nested))
+    assert sandbox._split_binds()[str(sdk / ".git")] == (str(sdk / ".git"), False)
+    alone = await manager.for_configuration(
+        configuration.model_copy(update={"workspace_roots": ()})
+    )
+    assert alone.name != sandbox.name
+    assert str(sdk / ".git") not in alone.roots
     # A directory of the companion's own checkout stays read-only.
     with pytest.raises(DomainError) as failure:
         await manager.for_configuration(
@@ -600,13 +614,16 @@ async def test_companion_worktrees_inside_the_checkout_are_writable_workspaces(
 
 
 @pytest.mark.django_db(transaction=True)
-async def test_a_companion_git_directory_cannot_redirect_the_next_sandbox(tmp_path: Path) -> None:
+@pytest.mark.parametrize("inside_project", [False, True])
+async def test_a_companion_git_directory_cannot_redirect_the_next_sandbox(
+    tmp_path: Path, inside_project: bool
+) -> None:
     """A sandbox writes a companion's Git directory; pointing it at another
     repository must not make that repository writable in the next sandbox."""
     root = _repository(tmp_path / "project")
     sdk = _repository(tmp_path / "sdk")
     secret = _repository(tmp_path / "secret")
-    sdk_run = _worktree(sdk, tmp_path / "sdk-run-1", "run-1")
+    sdk_run = _worktree(sdk, (root if inside_project else tmp_path) / "sdk-run-1", "run-1")
     policies = DjangoSandboxPolicyStore()
     revision = await policies.save(
         "owner",

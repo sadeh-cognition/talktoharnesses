@@ -1660,3 +1660,12 @@ Against baseline `bc3e7f5` plus this working tree:
   read-only (binds ordered parents first, under the writable Git directory);
   they are still never writable workspaces.
 - Updated [Project sandbox policies](requirements/project-sandbox-policies.md).
+
+## [2026-11-04] repair | Correct companion identity requirements and evidence
+
+Updated [Project sandbox policies](requirements/project-sandbox-policies.md) against
+`882d8cbd38efec7b170af303f941526053dc377a` and the current working tree:
+configured companions require complete recorded identities, while older policies
+without companions retain empty metadata support. Distinguished recorded-identity
+redirection tests from discovery-free metadata rejection and documented nested
+companion worktree Git mounts. Updated the HTTP API map and wiki index.

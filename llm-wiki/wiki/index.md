@@ -106,4 +106,4 @@ Use this catalog to route into the maintained knowledge graph. Obsidian users sh
 - [TalkToHarnesses Knowledge Base](../Home.md)
 - [Wiki log](log.md)
 
-- [Project sandbox policies](requirements/project-sandbox-policies.md): egress, credential exchange, read-only readiness, credential mount reconciliation, and tool command checks.
+- [Project sandbox policies](requirements/project-sandbox-policies.md): egress, credential exchange, read-only readiness, credential mount reconciliation, tool command checks, and deterministic rejection of incomplete companion identities.

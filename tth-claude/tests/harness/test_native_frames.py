@@ -121,6 +121,72 @@ async def test_transport_errors_are_identical(frame: dict[str, object], code: Er
     assert errors[0] == errors[1]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["assistant", "user"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        [7],
+        [{"type": "tool_use", "input": {}}],
+        [{"type": "tool_use", "id": "t", "input": {}}],
+        [{"type": "tool_use", "name": "Bash", "input": {}}],
+        [{"type": "tool_use", "id": 7, "name": "Bash", "input": {}}],
+        [{"type": "tool_use", "id": "t", "name": [], "input": {}}],
+        [{"type": "tool_use", "id": "t", "name": "Bash", "input": []}],
+        [{"type": "tool_use", "id": "t", "name": "Bash"}],
+        [{"type": "text"}],
+        [{"type": "text", "text": 7}],
+        [{"type": "thinking"}],
+        [{"type": "thinking", "thinking": {}}],
+        [{"type": "tool_result", "content": "done"}],
+        [{"type": "tool_result", "tool_use_id": 7}],
+        [{"type": "tool_result", "tool_use_id": "t", "content": 7}],
+        [{"type": "tool_result", "tool_use_id": "t", "content": [7]}],
+        [{"type": "tool_result", "tool_use_id": "t", "is_error": "false"}],
+        {"type": "text", "text": "not a list"},
+    ],
+)
+async def test_malformed_content_is_rejected_before_projection(kind: str, content: object) -> None:
+    frame: dict[str, object] = {"type": kind, "message": {"content": content}}
+    for sdk in (True, False):
+        with pytest.raises(DomainError) as failure:
+            await through_transport([frame], sdk)
+        assert failure.value.code is ErrorCode.UNSUPPORTED_NATIVE_EVENT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_content", ["done", None, [{"type": "text", "text": "done"}]])
+async def test_supported_content_with_metadata_is_identical_through_both_transports(
+    tool_content: object,
+) -> None:
+    content: list[dict[str, object]] = [
+        {"type": "text", "text": "hi", "citations": []},
+        {"type": "thinking", "thinking": "hmm", "signature": "s"},
+        {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"x": 1}, "caller": {}},
+        {"type": "tool_result", "tool_use_id": "t1", "content": tool_content, "is_error": False},
+    ]
+    frames: list[dict[str, object]] = [
+        {"type": kind, "message": {"content": content}} for kind in ("assistant", "user")
+    ]
+    sdk = await through_transport(frames, True)
+    assert sdk == await through_transport(frames, False)
+    for message in sdk:
+        assert isinstance(message, ClaudeAssistantMessage | ClaudeUserMessage)
+        assert isinstance(message.content, list)
+        assert [block.type for block in message.content] == [
+            "text",
+            "thinking",
+            "tool_use",
+            "tool_result",
+        ]
+        assert message.content[-1].model_dump() == {
+            "type": "tool_result",
+            "tool_use_id": "t1",
+            "content": tool_content if isinstance(tool_content, str) else None,
+            "is_error": False,
+        }
+
+
 @pytest.mark.parametrize("is_error", [False, True])
 def test_user_tool_result_completes_started_tool_with_utf8_tail(is_error: bool) -> None:
     normalizer = ClaudeNormalizer()

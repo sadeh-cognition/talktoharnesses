@@ -61,7 +61,8 @@ ENV PRIME_AGENT_RUST_PREFIX=/opt/harness/prime-agent \
     PRIME_AGENT_TELEMETRY=0 \
     TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE=/opt/harness/prime-agent/share/prime-agent/prime-agent
 RUN UV_PYTHON_INSTALL_DIR=/opt/harness/prime-agent/python prime-agent --version \
-    && "${TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE}" --version | grep -qF "${PRIME_AGENT_VERSION}" \
+    && native_version=$("${TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE}" --version) \
+    && test "${native_version}" = "prime-agent ${PRIME_AGENT_VERSION}" \
     && test -x "${PRIME_AGENT_KERNEL_VENV}/bin/python" \
     && ! test -e "${HOME}/.prime/agent/kernel-venv"
 

@@ -163,6 +163,7 @@ class ClaudeAdapter:
         # forced ask skips the CLI's rule check, so the adapter keeps them.
         self._session_grants: set[str] = set()
         self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
         self._native_session_id: str | None = None
         # The model the SDK client is currently set to; a per-turn override
         # switches it and the next turn without one switches back.
@@ -170,7 +171,7 @@ class ClaudeAdapter:
         self._lifecycle = TurnLifecycle(
             self._normalizer,
             self._emit_now,
-            lambda: self._event_q.put_nowait(None),
+            self._retire,
             lambda: self._start_interrupt(quiet=True),
         )
         self._interrupt_tasks: set[asyncio.Task[None]] = set()
@@ -299,7 +300,7 @@ class ClaudeAdapter:
         try:
             await self._send(request.prompt, command, verbatim=False)
         except BaseException:
-            self._lifecycle.reject_prompt()
+            self._lifecycle.reject_prompt(command)
             raise
 
     async def steer(self, session: HarnessSession, request: SteerRequest) -> bool:
@@ -418,10 +419,28 @@ class ClaudeAdapter:
         return _gen()
 
     async def close(self, session: HarnessSession) -> None:
+        self._begin_close()
+        assert self._close_task is not None
+        await asyncio.shield(self._close_task)
+
+    def _retire(self, error: DomainError) -> None:
+        """All fatal validation paths close admission before yielding to cleanup."""
         if self._closed:
+            return
+        logger.warning("claude response rejected: %s", error.message)
+        self._lifecycle.end_turn(
+            self._normalizer.fail_active_turn(error_code=error.code.value, message=error.message)
+        )
+        self._begin_close()
+
+    def _begin_close(self) -> None:
+        if self._close_task is not None:
             return
         self._closed = True
         self._lifecycle.close()
+        self._close_task = asyncio.create_task(self._close_resources(), name="claude-close")
+
+    async def _close_resources(self) -> None:
         if (
             self._reader_task is not None
             and self._reader_task is not asyncio.current_task()
@@ -575,6 +594,8 @@ class ClaudeAdapter:
                     async for message in self._native_messages():
                         failures = 0
                         await self._on_native(message)
+                        if self._closed:
+                            return
                 except DomainError:
                     raise
                 except Exception as exc:  # noqa: BLE001
@@ -596,15 +617,7 @@ class ClaudeAdapter:
         except asyncio.CancelledError:
             return
         except DomainError as exc:
-            logger.warning("claude response rejected: %s", exc.message)
-            self._lifecycle.end_turn(
-                self._normalizer.fail_active_turn(error_code=exc.code.value, message=exc.message)
-            )
-            # Protocol/schema faults make the stream unusable. Publish the
-            # terminal event first, then retire the session before another submit.
-            self._event_q.put_nowait(None)
-            if self._session is not None:
-                await self.close(self._session)
+            self._retire(exc)
 
     async def _native_messages(self) -> AsyncIterator[NativeMessage]:
         """Read raw frames, including lifecycle reports the SDK's parser drops."""

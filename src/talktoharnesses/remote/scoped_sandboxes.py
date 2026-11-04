@@ -120,7 +120,7 @@ class ScopedSandboxManager:
         companions = resolved.companion_directories
         for raw in paths:
             path = Path(raw)
-            if path.is_relative_to(root):
+            if path.is_relative_to(root) and not companions:
                 continue
             if raw != paths[0] and any(
                 path.is_relative_to(read) for read in revision.policy.read_only_roots
@@ -141,7 +141,11 @@ class ScopedSandboxManager:
                 # checkout or within it: it and the repository's common Git
                 # directory are writable; the checkout itself, whose Git
                 # directory is the common one, is only mounted read-only (below).
-                writable.update((str(path), common))
+                writable.add(common)
+                if not path.is_relative_to(root):
+                    writable.add(str(path))
+                continue
+            if path.is_relative_to(root) and (common is None or common == repository):
                 continue
             if repository is None or common != repository:
                 raise DomainError(
