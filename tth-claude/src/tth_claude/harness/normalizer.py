@@ -399,7 +399,7 @@ class ClaudeNormalizer:
             turn_id=self._active_turn_id,
             tool_name=name,
             outcome=outcome,
-            output_tail=self._redact(block.content or ""),
+            output_tail=self._redact(block.text or ""),
         ).output_tail
         return [
             ToolCompletedPayload(

@@ -17,14 +17,14 @@ from tth_types.events import (
     UsageUpdatedPayload,
 )
 
-from tests.claude_transport import ScriptedClaudeClient, _option_get
+from tests.claude_transport import ScriptedClaudeClient, option_get
 from tests.harness.helpers import (
-    _events_until_text,
-    _events_until_type,
-    _scripted_session,
-    _texts,
-    _turn_events,
-    _until,
+    events_until_text,
+    events_until_type,
+    scripted_session,
+    texts,
+    turn_events,
+    until,
 )
 from tth_claude.harness.adapter import ClaudeAdapter
 
@@ -34,7 +34,7 @@ from tth_claude.harness.adapter import ClaudeAdapter
 async def test_completed_prompt_send_cleanup_cannot_end_the_next_turn(
     monkeypatch: pytest.MonkeyPatch, cancelled: bool
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     release = asyncio.Event()
     query = client.query
 
@@ -50,11 +50,11 @@ async def test_completed_prompt_send_cleanup_cannot_end_the_next_turn(
     first = asyncio.create_task(
         adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="first"))
     )
-    await _until(lambda: client.prompts == ["first"])
+    await until(lambda: client.prompts == ["first"])
     client.started("first")
     client.result()
     client.completed("first")
-    assert getattr((await _turn_events(adapter, session))[-1], "type", None) == "turn_completed"
+    assert getattr((await turn_events(adapter, session))[-1], "type", None) == "turn_completed"
     next_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=next_id, prompt="next"))
     if cancelled:
@@ -69,8 +69,8 @@ async def test_completed_prompt_send_cleanup_cannot_end_the_next_turn(
     client.say("new", "safe reply")
     client.result()
     client.completed("next")
-    events = await _turn_events(adapter, session)
-    assert _texts(events) == ["safe reply"]
+    events = await turn_events(adapter, session)
+    assert texts(events) == ["safe reply"]
     assert getattr(events[-1], "type", None) == "turn_completed"
     assert getattr(events[-1], "turn_id", None) == next_id
     await adapter.close(session)
@@ -82,7 +82,7 @@ async def test_fatal_protocol_errors_retire_all_session_work(
     monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
     monkeypatch.setattr("tth_claude.harness.lifecycle._LIFECYCLE_TIMEOUT", 0.02)
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
     reader = adapter._reader_task
@@ -113,7 +113,7 @@ async def test_fatal_protocol_errors_retire_all_session_work(
         )
         if fault == "held_continue":
             client.say("next-native", "more")
-    events = await _turn_events(adapter, session)
+    events = await turn_events(adapter, session)
     terminal = events[-1]
     assert isinstance(terminal, TurnFailedPayload) and terminal.turn_id == turn_id
     assert terminal.error_code == (
@@ -127,19 +127,21 @@ async def test_fatal_protocol_errors_retire_all_session_work(
     assert client.disconnected and adapter._client is None
     assert reader is not None and reader.done()
     assert stop.done() and stop_cancelled.is_set() and not adapter._interrupt_tasks
-    assert adapter._lifecycle._held_timer is None and adapter._lifecycle.held is None
     assert answer.done() and not adapter._pending_interactions
+    # No held result's deadline outlives the session to publish after its end.
+    await asyncio.sleep(0.05)
     assert not [event async for event in stream]
+    assert adapter._event_q.empty()
 
 
 @pytest.mark.asyncio
 async def test_a_steer_goes_to_the_cli_as_a_user_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     # The turn follows the CLI's lifecycle reports, which need no echoes.
-    assert not _option_get(client.options, "extra_args")
-    hooks = cast(dict[str, object], _option_get(client.options, "hooks") or {})
+    assert not option_get(client.options, "extra_args")
+    hooks = cast(dict[str, object], option_get(client.options, "hooks") or {})
     assert "PostToolUse" not in hooks
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
@@ -158,7 +160,7 @@ async def test_a_steer_goes_to_the_cli_as_a_user_message(
     client.completed("more")
     client.result()
     client.completed("hi")
-    events = await _turn_events(adapter, session)
+    events = await turn_events(adapter, session)
     types = [getattr(e, "type", None) for e in events]
     assert types.count("turn_completed") == 1
     # Once the turn ended, a steer is refused and the orchestrator queues it.
@@ -171,7 +173,7 @@ async def test_a_steer_goes_to_the_cli_as_a_user_message(
 async def test_a_steer_the_cli_runs_as_its_next_native_turn_stays_in_the_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
     client.started("hi")
@@ -188,9 +190,9 @@ async def test_a_steer_the_cli_runs_as_its_next_native_turn_stays_in_the_turn(
     client.say("m2", "and more")
     client.result(cost=0.25, usage={"input_tokens": 12, "output_tokens": 2})
     client.completed("more")
-    events = await _turn_events(adapter, session)
+    events = await turn_events(adapter, session)
     types = [getattr(e, "type", None) for e in events]
-    assert _texts(events) == ["story", "and more"]
+    assert texts(events) == ["story", "and more"]
     assert types.count("turn_completed") == 1
     usage = [e for e in events if isinstance(e, UsageUpdatedPayload)][-1]
     assert (usage.input_tokens, usage.output_tokens) == (22, 5)
@@ -207,7 +209,7 @@ async def test_a_slow_steer_turn_is_awaited_without_a_timer(
 ) -> None:
     """Once the CLI reports the steer started, its native turn may take its time."""
     monkeypatch.setattr("tth_claude.harness.lifecycle._LIFECYCLE_TIMEOUT", 0.05)
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
     client.started("hi")
@@ -223,8 +225,8 @@ async def test_a_slow_steer_turn_is_awaited_without_a_timer(
     client.say("m2", "and more")
     client.result()
     client.completed("more")
-    events = await _turn_events(adapter, session)
-    assert _texts(events) == ["story", "and more"]
+    events = await turn_events(adapter, session)
+    assert texts(events) == ["story", "and more"]
     assert [getattr(e, "type", None) for e in events].count("turn_completed") == 1
     assert client.prompts == ["hi", "more"]
     await adapter.close(session)
@@ -234,7 +236,7 @@ async def test_a_slow_steer_turn_is_awaited_without_a_timer(
 async def test_a_steer_sent_while_the_cli_runs_another_stays_in_the_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
     client.started("hi")
@@ -243,7 +245,7 @@ async def test_a_steer_sent_while_the_cli_runs_another_stays_in_the_turn(
     client.result()
     client.completed("hi")
     client.started("s1")
-    await _events_until_text(adapter, session, "story")
+    await events_until_text(adapter, session, "story")
     assert await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="s2")) is True
     client.queued("s2")
     client.say("m2", "on s1")
@@ -253,8 +255,8 @@ async def test_a_steer_sent_while_the_cli_runs_another_stays_in_the_turn(
     client.say("m3", "on s2")
     client.result()
     client.completed("s2")
-    events = await _turn_events(adapter, session)
-    assert _texts(events) == ["on s1", "on s2"]
+    events = await turn_events(adapter, session)
+    assert texts(events) == ["on s1", "on s2"]
     assert [getattr(e, "type", None) for e in events].count("turn_completed") == 1
     assert client.prompts == ["hi", "s1", "s2"]
     await adapter.close(session)
@@ -264,7 +266,7 @@ async def test_a_steer_sent_while_the_cli_runs_another_stays_in_the_turn(
 async def test_identical_steers_are_told_apart_by_their_uuids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="please fix the tests"))
     client.started("please fix the tests")
@@ -284,8 +286,8 @@ async def test_identical_steers_are_told_apart_by_their_uuids(
     client.say("m2", "second")
     client.result()
     client.completed("yes", 1)
-    events = await _turn_events(adapter, session)
-    assert _texts(events) == ["first", "second"]
+    events = await turn_events(adapter, session)
+    assert texts(events) == ["first", "second"]
     assert [getattr(e, "type", None) for e in events].count("turn_completed") == 1
     assert client.prompts == ["please fix the tests", "fix", "yes", "yes"]
     await adapter.close(session)
@@ -296,7 +298,7 @@ async def test_a_cli_that_never_reports_the_steer_ended_ends_the_turn_on_its_res
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("tth_claude.harness.lifecycle._LIFECYCLE_TIMEOUT", 0.05)
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
     client.started("hi")
@@ -305,7 +307,7 @@ async def test_a_cli_that_never_reports_the_steer_ended_ends_the_turn_on_its_res
     client.result()
     client.completed("hi")
     # The steer never starts: the turn ends on the result it has, nothing resent.
-    events = await _turn_events(adapter, session)
+    events = await turn_events(adapter, session)
     assert getattr(events[-1], "type", None) == "turn_completed"
     assert client.prompts == ["hi", "more"]
     await adapter.close(session)
@@ -315,11 +317,11 @@ async def test_a_cli_that_never_reports_the_steer_ended_ends_the_turn_on_its_res
 async def test_a_cli_that_reports_no_lifecycle_ends_each_turn_on_its_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
     client.say("m1", "pong")
     client.result()
-    events = await _turn_events(adapter, session)
+    events = await turn_events(adapter, session)
     assert getattr(events[-1], "type", None) == "turn_completed"
     await adapter.close(session)
 
@@ -328,7 +330,7 @@ async def test_a_cli_that_reports_no_lifecycle_ends_each_turn_on_its_result(
 async def test_an_interrupt_between_native_turns_ends_the_turn_with_its_cost(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
     client.started("hi")
@@ -337,16 +339,13 @@ async def test_an_interrupt_between_native_turns_ends_the_turn_with_its_cost(
     client.say("m1", "story")
     client.result(cost=0.42, usage={"input_tokens": 10, "output_tokens": 3})
     client.completed("hi")
-    await _events_until_text(adapter, session, "story")
-    await _until(
-        lambda: (
-            adapter._lifecycle.held is not None
-            and not adapter._lifecycle._turn_commands - {client.command("s1")}
-        )
-    )  # pyright: ignore[reportPrivateUsage]
+    await events_until_text(adapter, session, "story")
+    # The reader takes whatever is queued without yielding: once the feed is
+    # empty, the result is held and only s1 is left running.
+    await until(client.feed.empty)
     # The turn waits for the native turn the CLI runs for s1; the user interrupts.
     await adapter.interrupt(session)
-    events = await _turn_events(adapter, session)
+    events = await turn_events(adapter, session)
     types = [getattr(e, "type", None) for e in events]
     assert types[-1] == "turn_interrupted"
     assert [
@@ -356,7 +355,7 @@ async def test_an_interrupt_between_native_turns_ends_the_turn_with_its_cost(
     assert (usage.input_tokens, usage.output_tokens) == (10, 3)
     # s1 is left over: its native turn is stopped as it starts, nothing resent.
     client.started("s1")
-    await _until(lambda: client.interrupts == 2)
+    await until(lambda: client.interrupts == 2)
     assert client.prompts == ["hi", "s1"]
     await adapter.close(session)
 
@@ -365,12 +364,12 @@ async def test_an_interrupt_between_native_turns_ends_the_turn_with_its_cost(
 async def test_a_refused_submit_keeps_the_running_turns_interrupt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
     client.started("hi")
     client.say("m1", "story")
-    await _events_until_type(adapter, session, "assistant_message_started")
+    await events_until_type(adapter, session, "assistant_message_started")
     await adapter.interrupt(session)
     from tth_types.enums import ErrorCode
     from tth_types.errors import DomainError
@@ -378,10 +377,11 @@ async def test_a_refused_submit_keeps_the_running_turns_interrupt(
     with pytest.raises(DomainError) as exc:
         await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="again"))
     assert exc.value.code is ErrorCode.INVALID_STATE
-    assert adapter._interrupted.is_set()  # pyright: ignore[reportPrivateUsage]
+    # The refusal kept the interrupt: the running turn's error result ends it
+    # as interrupted, not failed.
     client.result(interrupted=True)
     client.cancelled("hi")
-    events = await _turn_events(adapter, session)
+    events = await turn_events(adapter, session)
     assert [getattr(e, "type", None) for e in events][-1] == "turn_interrupted"
     assert client.prompts == ["hi"]
     await adapter.close(session)
@@ -398,7 +398,7 @@ async def _interrupted_with_a_leftover_steer(
     await adapter.interrupt(session)
     client.result(interrupted=True)
     client.cancelled("hi")
-    events = await _turn_events(adapter, session)
+    events = await turn_events(adapter, session)
     assert [getattr(e, "type", None) for e in events][-1] == "turn_interrupted"
 
 
@@ -406,13 +406,13 @@ async def _interrupted_with_a_leftover_steer(
 async def test_a_steer_left_by_an_interrupt_runs_in_no_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     await _interrupted_with_a_leftover_steer(adapter, session, client)
     # Only the user's interrupt so far: after a result no native turn runs.
     assert client.interrupts == 1
     # The CLI still runs the queued steer; that native turn is no turn's.
     client.started("more")
-    await _until(lambda: client.interrupts == 2)
+    await until(lambda: client.interrupts == 2)
     client.replay("more")
     client.say("stray", "stray reply")
     next_turn = uuid4()
@@ -429,8 +429,8 @@ async def test_a_steer_left_by_an_interrupt_runs_in_no_turn(
     client.say("m2", "next reply")
     client.result()
     client.completed("next")
-    events = await _turn_events(adapter, session)
-    assert _texts(events) == ["next reply"]
+    events = await turn_events(adapter, session)
+    assert texts(events) == ["next reply"]
     assert all(getattr(e, "turn_id", next_turn) == next_turn for e in events)
     # The user's interrupt, then one as the leftover's native turn started.
     assert client.interrupts == 2
@@ -441,7 +441,7 @@ async def test_a_steer_left_by_an_interrupt_runs_in_no_turn(
 async def test_steers_left_by_an_interrupt_share_one_stop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
     client.started("hi")
@@ -450,7 +450,7 @@ async def test_steers_left_by_an_interrupt_share_one_stop(
     await adapter.interrupt(session)
     client.result(interrupted=True)
     client.cancelled("hi")
-    events = await _turn_events(adapter, session)
+    events = await turn_events(adapter, session)
     assert [getattr(e, "type", None) for e in events][-1] == "turn_interrupted"
     # The CLI runs both leftovers as one native turn.
     client.started("s1")
@@ -469,7 +469,7 @@ async def test_steers_left_by_an_interrupt_share_one_stop(
 async def test_a_steer_the_cli_refuses_is_not_awaited(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
     client.started("hi")
@@ -480,7 +480,7 @@ async def test_a_steer_the_cli_refuses_is_not_awaited(
     client.say("m1", "done")
     client.result()
     client.completed("hi")
-    events = await _turn_events(adapter, session)
+    events = await turn_events(adapter, session)
     assert getattr(events[-1], "type", None) == "turn_completed"
     await adapter.close(session)
 
@@ -489,7 +489,7 @@ async def test_a_steer_the_cli_refuses_is_not_awaited(
 async def test_a_permission_request_outside_a_turn_is_denied(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, _client = await _scripted_session(monkeypatch)
+    adapter, session, _client = await scripted_session(monkeypatch)
     from claude_agent_sdk import PermissionResultDeny
 
     # A leftover steer's native turn runs in no turn: its tools never run.
@@ -505,15 +505,15 @@ async def test_a_permission_request_outside_a_turn_is_denied(
 async def test_a_failed_sdk_stream_fails_the_turn_and_is_read_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
     client.fail(TimeoutError("sdk read timed out"))
-    events = await _turn_events(adapter, session)
+    events = await turn_events(adapter, session)
     assert isinstance(events[-1], TurnFailedPayload)
     assert client.prompts == ["hi"]
     # Even before any lifecycle report, the failed command stays owned.
-    await _until(lambda: client.interrupts == 1)
+    await until(lambda: client.interrupts == 1)
     submit = asyncio.create_task(
         adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="again"))
     )
@@ -526,8 +526,8 @@ async def test_a_failed_sdk_stream_fails_the_turn_and_is_read_again(
     await asyncio.wait_for(submit, 2.0)
     client.say("m1", "back")
     client.result()
-    events = await _turn_events(adapter, session)
-    assert _texts(events) == ["back"]
+    events = await turn_events(adapter, session)
+    assert texts(events) == ["back"]
     await adapter.close(session)
 
 
@@ -537,7 +537,7 @@ async def test_a_submit_waiting_for_a_drain_is_refused_when_the_session_closes(
 ) -> None:
     from tth_types.errors import DomainError
 
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     await _interrupted_with_a_leftover_steer(adapter, session, client)
     submit = asyncio.create_task(
         adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="next"))
@@ -554,7 +554,7 @@ async def test_a_submit_waiting_for_a_drain_is_refused_when_the_session_closes(
 async def test_an_interrupt_while_a_submit_waits_for_a_drain_interrupts_the_new_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     await _interrupted_with_a_leftover_steer(adapter, session, client)
     next_turn = uuid4()
     submit = asyncio.create_task(
@@ -567,7 +567,7 @@ async def test_an_interrupt_while_a_submit_waits_for_a_drain_interrupts_the_new_
     client.result(interrupted=True)
     client.cancelled("more")
     await asyncio.wait_for(submit, timeout=2.0)
-    events = await _turn_events(adapter, session)
+    events = await turn_events(adapter, session)
     assert [(getattr(e, "type", None), getattr(e, "turn_id", None)) for e in events][-1] == (
         "turn_interrupted",
         next_turn,
@@ -581,7 +581,7 @@ async def test_a_drain_deadline_retires_the_session_before_late_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("tth_claude.harness.lifecycle._LEFTOVER_TIMEOUT", 0.05)
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     await _interrupted_with_a_leftover_steer(adapter, session, client)
     # A deadline cannot admit another turn onto this unsafe native session.
     with pytest.raises(DomainError, match="leftover"):
@@ -607,7 +607,7 @@ async def test_a_drain_deadline_retires_the_session_before_late_output(
 async def test_close_settles_a_blocked_background_interrupt_before_disconnect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     stopping = asyncio.Event()
     cancelled = asyncio.Event()
     disconnected = asyncio.Event()
@@ -629,7 +629,7 @@ async def test_close_settles_a_blocked_background_interrupt_before_disconnect(
     client.started("hi")
     client.fail(ConnectionError("stream failed"))
     await asyncio.wait_for(stopping.wait(), 2.0)
-    await _turn_events(adapter, session)
+    await turn_events(adapter, session)
     tasks = tuple(adapter._interrupt_tasks)
     assert tasks and any(not task.done() for task in tasks)
     await adapter.close(session)
@@ -642,7 +642,7 @@ async def test_close_settles_a_blocked_background_interrupt_before_disconnect(
 async def test_a_delayed_stop_settles_before_the_next_prompt_is_admitted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     stopping = asyncio.Event()
     release = asyncio.Event()
     stopped = asyncio.Event()
@@ -658,7 +658,7 @@ async def test_a_delayed_stop_settles_before_the_next_prompt_is_admitted(
     client.started("hi")
     client.fail(ConnectionError("stream failed"))
     await asyncio.wait_for(stopping.wait(), 2.0)
-    await _turn_events(adapter, session)
+    await turn_events(adapter, session)
     client.result(interrupted=True)
     client.cancelled("hi")
     submit = asyncio.create_task(
@@ -671,7 +671,7 @@ async def test_a_delayed_stop_settles_before_the_next_prompt_is_admitted(
     assert stopped.is_set() and client.prompts == ["hi", "next"]
     client.say("m2", "safe")
     client.result()
-    assert _texts(await _turn_events(adapter, session)) == ["safe"]
+    assert texts(await turn_events(adapter, session)) == ["safe"]
     await adapter.close(session)
 
 
@@ -679,22 +679,22 @@ async def test_a_delayed_stop_settles_before_the_next_prompt_is_admitted(
 async def test_a_rejected_prompt_clears_membership_and_held_timer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     client.query_error = ConnectionError("not sent")
     with pytest.raises(ConnectionError):
         await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
     assert not adapter._normalizer.turn_active
-    assert not adapter._lifecycle._turn_commands
-    assert not adapter._lifecycle._leftovers
     assert client.interrupts == 0
-    assert adapter._lifecycle.held is None
-    assert adapter._lifecycle._held_timer is None
     client.query_error = None
-    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="next"))
+    # Nothing was left to drain: the next prompt goes out at once.
+    await asyncio.wait_for(
+        adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="next")), timeout=1.0
+    )
+    assert client.prompts == ["next"]
     client.started("next")
     client.result()
     client.completed("next")
-    assert getattr((await _turn_events(adapter, session))[-1], "type", None) == "turn_completed"
+    assert getattr((await turn_events(adapter, session))[-1], "type", None) == "turn_completed"
     await adapter.close(session)
 
 
@@ -704,7 +704,7 @@ async def test_a_rejected_prompt_clears_membership_and_held_timer(
 async def test_an_uncertain_send_stays_owned_until_native_completion(
     monkeypatch: pytest.MonkeyPatch, steer: bool, cancelled: bool
 ) -> None:
-    adapter, session, client = await _scripted_session(monkeypatch)
+    adapter, session, client = await scripted_session(monkeypatch)
     turn_id = uuid4()
     if steer:
         await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
@@ -721,9 +721,9 @@ async def test_an_uncertain_send_stays_owned_until_native_completion(
     if steer:
         client.result(interrupted=True)
         client.completed("hi")
-        await _turn_events(adapter, session)
+        await turn_events(adapter, session)
     else:
-        await _until(lambda: client.interrupts == 1)
+        await until(lambda: client.interrupts == 1)
     submit = asyncio.create_task(
         adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="next"))
     )
@@ -738,5 +738,5 @@ async def test_an_uncertain_send_stays_owned_until_native_completion(
     client.say("new", "safe reply")
     client.result()
     client.completed("next")
-    assert _texts(await _turn_events(adapter, session)) == ["safe reply"]
+    assert texts(await turn_events(adapter, session)) == ["safe reply"]
     await adapter.close(session)

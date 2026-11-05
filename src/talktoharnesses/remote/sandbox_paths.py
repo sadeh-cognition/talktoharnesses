@@ -13,6 +13,15 @@ def repository_directory(root: Path) -> str | None:
     return found[1] if found is not None else None
 
 
+def main_checkout_git_directory(checkout: str | Path) -> str:
+    """The common Git directory of the main checkout at ``checkout``.
+
+    Derived, never discovered: a sandbox can write a companion repository's
+    Git directory, so what Git reports for its checkout is not trusted.
+    """
+    return str(Path(checkout) / ".git")
+
+
 def git_directories(path: Path) -> tuple[str, str] | None:
     """Blocking; the Git directory of the checkout ``path`` is in and its
     repository's common Git directory, or None outside a repository.

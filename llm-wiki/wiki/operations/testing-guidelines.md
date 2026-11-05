@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/operation
   - audience/developer
-last_verified: 2026-10-31
-verified_against_commit: acd543e6115fe70d96b07f66f430958820aba2ec
+last_verified: 2026-11-05
+verified_against_commit: 7e5e995c5b22f0348111d3ea6d7d037d3fcb428e
 ---
 
 # Testing Guidelines

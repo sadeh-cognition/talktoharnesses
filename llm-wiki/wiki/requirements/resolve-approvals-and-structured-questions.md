@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/interactions
   - status/partially-implemented
-last_verified: 2026-10-31
-verified_against_commit: bc3e7f5f57c92f3e734a8340367f9d17d2e76ea4
+last_verified: 2026-11-05
+verified_against_commit: 7e5e995c5b22f0348111d3ea6d7d037d3fcb428e
 ---
 
 # Resolve Approvals and Structured Questions

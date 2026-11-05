@@ -11,31 +11,52 @@ from tth_types.errors import DomainError
 from tth_types.events import ToolCompletedPayload, ToolStartedPayload
 
 from tth_claude.harness.adapter import ClaudeAdapter
-from tth_claude.harness.native_frames import parse_native_frame
+from tth_claude.harness.native_frames import native_transport, parse_native_frame
 from tth_claude.harness.normalizer import ClaudeNormalizer
 from tth_claude.harness.schemas import (
     ClaudeAssistantMessage,
     ClaudeCommandLifecycle,
     ClaudeResultMessage,
     ClaudeSystemMessage,
+    ClaudeToolResultBlock,
     ClaudeUserMessage,
 )
 
 
-async def through_transport(frames: list[dict[str, object]], sdk: bool):
-    class Transport:
-        async def receive_messages(self) -> AsyncIterator[dict[str, object]]:
-            for frame in frames:
-                yield frame
+class Transport:
+    def __init__(self, frames: list[dict[str, object]]) -> None:
+        self.frames = frames
 
-    adapter = ClaudeAdapter()
+    async def receive_messages(self) -> AsyncIterator[dict[str, object]]:
+        for frame in self.frames:
+            yield frame
+
+
+async def through_transport(frames: list[dict[str, object]], sdk: bool):
+    """Read ``frames`` from a real SDK client's raw stream, or from a fake client's own."""
     if sdk:
+        adapter = ClaudeAdapter()
         client = ClaudeSDKClient.__new__(ClaudeSDKClient)
-        client._query = cast(object, Transport())
-        adapter._client = client
+        client._query = cast(object, Transport(frames))
     else:
-        adapter._client = Transport()
+        adapter = ClaudeAdapter(transport_resolver=lambda client: client)
+        client = Transport(frames)
+    adapter._client = client
     return [m async for m in adapter._native_messages()]
+
+
+@pytest.mark.asyncio
+async def test_an_sdk_client_without_a_message_stream_is_incompatible() -> None:
+    client = ClaudeSDKClient.__new__(ClaudeSDKClient)
+    client._query = None
+    with pytest.raises(DomainError) as failure:
+        native_transport(client)
+    assert failure.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    adapter = ClaudeAdapter()
+    adapter._client = client
+    with pytest.raises(DomainError) as through_adapter:
+        _ = [m async for m in adapter._native_messages()]
+    assert through_adapter.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
 
 
 @pytest.mark.asyncio
@@ -179,12 +200,11 @@ async def test_supported_content_with_metadata_is_identical_through_both_transpo
             "tool_use",
             "tool_result",
         ]
-        assert message.content[-1].model_dump() == {
-            "type": "tool_result",
-            "tool_use_id": "t1",
-            "content": tool_content if isinstance(tool_content, str) else None,
-            "is_error": False,
-        }
+        result = message.content[-1]
+        assert isinstance(result, ClaudeToolResultBlock)
+        assert (result.tool_use_id, result.is_error) == ("t1", False)
+        # Only textual output is projected; structured content has no text.
+        assert result.text == (tool_content if isinstance(tool_content, str) else None)
 
 
 @pytest.mark.parametrize("is_error", [False, True])

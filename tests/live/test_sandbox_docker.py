@@ -10,7 +10,6 @@ import asyncio
 import json
 import os
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -32,7 +31,6 @@ from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import SandboxConfig
 from talktoharnesses.remote.scope_layout import ScopeLayout
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
-from talktoharnesses.sandbox_policies import ResolvedSandboxPolicy
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("TALKTOHARNESSES_SANDBOX_DOCKER") != "1",
@@ -282,9 +280,9 @@ class _OnePolicy:
     ) -> SandboxPolicyRevision:
         raise NotImplementedError("The live gate uses a fixed policy revision")
 
-    async def resolve(self, policy_id: UUID, revision: int) -> ResolvedSandboxPolicy:
+    async def resolve(self, policy_id: UUID, revision: int) -> SandboxPolicyRevision:
         assert (policy_id, revision) == (self.revision.ref.id, self.revision.ref.revision)
-        return ResolvedSandboxPolicy(self.revision, MappingProxyType({}))
+        return self.revision
 
 
 async def test_isolation_keys_put_harnesses_in_separate_containers(

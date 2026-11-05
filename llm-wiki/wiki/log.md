@@ -1620,10 +1620,11 @@ Against baseline `bc3e7f5` plus this working tree:
   adapter reads them from the pinned SDK's raw stream with one reader per
   session, holds a native turn's result until the turn's messages end, and
   interrupts a leftover's native turn as it starts. This replaced echo text
-  matching and the 30 s and 60 s timers, and with them the review's
-  findings on slow steer turns being resent, messages dropped by a cancelled
-  read, an interrupt losing the turn's cost, and a new turn blocked by a
-  drain. Checked against the real CLI (haiku) by driving the adapter: a
+  matching, and with it the review's findings on slow steer turns being
+  resent, messages dropped by a cancelled read, an interrupt losing the
+  turn's cost, and a new turn blocked by a drain. Two bounds remain for a CLI
+  that stops reporting: a 30 s deadline for a held result and a 60 s drain
+  deadline. Checked against the real CLI (haiku) by driving the adapter: a
   plain turn, a steer run after the turn, one handed over after a tool
   result, and an interrupt with a steer queued, whose next turn started at
   once and stayed clean, also without `--replay-user-messages`, which the
@@ -1669,3 +1670,30 @@ configured companions require complete recorded identities, while older policies
 without companions retain empty metadata support. Distinguished recorded-identity
 redirection tests from discovery-free metadata rejection and documented nested
 companion worktree Git mounts. Updated the HTTP API map and wiki index.
+
+## [2026-11-05] update | Claude turn ownership and native frame validation
+
+- `TurnLifecycle` now owns a Claude Code turn's messages, held result,
+  leftovers, pending interrupt and deadlines, and routes every native message;
+  the adapter only forwards messages and publishes what the lifecycle returns.
+- A drain that does not end within 60 s retires the session with
+  `protocol_error` instead of starting the next turn, so late leftover output
+  cannot land in it.
+- Raw CLI frames are validated strictly once, at `native_frames`, into typed
+  content blocks; a malformed frame or block fails the session with
+  `unsupported_native_event` instead of being defaulted.
+- Updated [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md).
+
+## [2026-11-05] update | Companion Git directories derived, not recorded
+
+- A companion's common Git directory is no longer recorded with the policy;
+  saving requires it to be `<checkout>/.git` and resolution derives it from
+  the policy without asking Git. Saving also refuses a duplicate companion and
+  the project's own repository.
+- Mount decisions for each workspace path are one classifier, whose result does
+  not depend on whether companions are configured: a nested repository under
+  the project root stays a project path.
+- Correction to the first 2026-11-01 entry: a companion's own checkout is
+  mounted read-only (since the second 2026-11-01 entry); it is only never a
+  writable workspace.
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md).

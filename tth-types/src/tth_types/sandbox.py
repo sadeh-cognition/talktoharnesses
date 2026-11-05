@@ -183,11 +183,11 @@ class SandboxPolicy(PolicyModel):
     # TCP services of the proxy host the policy's sandboxes reach by name,
     # through their gateway; nothing else on the host or its networks is.
     local_services: tuple[LocalService, ...] = ()
-    # Other Git repositories, by the directory of their main checkout, whose
-    # linked worktrees a session may name in its workspace roots. Such a
-    # worktree is mounted writable with its repository's common Git directory,
-    # by the rule linked worktrees of the project's own repository follow; the
-    # repository's own checkout is never mounted through this list.
+    # Other Git repositories, by the directory of their main checkout. Each
+    # listed checkout is mounted read-only, and a session may name its linked
+    # worktrees in its workspace roots: such a worktree is mounted writable
+    # together with the repository's common Git directory (<checkout>/.git,
+    # bound after the checkout that contains it).
     companion_repositories: tuple[str, ...] = ()
 
     @field_validator("project_root")

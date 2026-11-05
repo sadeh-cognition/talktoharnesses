@@ -3,7 +3,6 @@
 from pathlib import Path
 from uuid import uuid4
 
-import pytest
 from tests.live.test_sandbox_docker import _OnePolicy
 from tth_types.enums import HarnessKind
 from tth_types.harness import HarnessConfiguration
@@ -23,10 +22,7 @@ async def test_live_policy_fixture_resolves_isolation_keys_without_docker(tmp_pa
         policy=SandboxPolicy(project_root=str(root)),
     )
     policies: SandboxPolicyStore = _OnePolicy(revision)
-    resolved = await policies.resolve(revision.ref.id, revision.ref.revision)
-    assert resolved.revision is revision and not resolved.companion_directories
-    with pytest.raises(TypeError):
-        resolved.companion_directories["checkout"] = "git"  # type: ignore[index]
+    assert await policies.resolve(revision.ref.id, revision.ref.revision) is revision
     manager = ScopedSandboxManager(
         SandboxConfig(mount_roots=(str(root),), host_path_map={}),
         store=DjangoSandboxStore(),

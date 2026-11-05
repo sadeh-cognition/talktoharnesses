@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 
+from tth_claude.harness.adapter import ClaudeAdapter
 
-def _option_get(options: object, key: str) -> object | None:
+
+def option_get(options: object, key: str) -> object | None:
     getter = getattr(options, "get", None)
     if callable(getter):
         value = getter(key)
         return value if value is not None else None
     return getattr(options, key, None)
+
+
+def fake_client_adapter(factory: Callable[[Any], FakeClaudeClient]) -> ClaudeAdapter:
+    """An adapter over fake clients, which stream the CLI's frames themselves."""
+    return ClaudeAdapter(client_factory=factory, transport_resolver=lambda client: client)
 
 
 @dataclass
@@ -44,8 +51,8 @@ class FakeClaudeClient:
     auto_reply: bool = True
 
     def __post_init__(self) -> None:
-        resume = _option_get(self.options, "resume")
-        session_id = _option_get(self.options, "session_id")
+        resume = option_get(self.options, "resume")
+        session_id = option_get(self.options, "session_id")
         if isinstance(session_id, str) and session_id:
             self.session_id = session_id
         elif isinstance(resume, str) and resume:

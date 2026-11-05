@@ -32,6 +32,7 @@ from tth_types.harness import (
     InteractionAnswer,
 )
 
+from tests.releases import compatible_release
 from tth_claude import service, sessions
 
 # Default-on OTel export must never engage in tests: opt out before any
@@ -76,7 +77,7 @@ class FakeAdapter:
     async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
         return HarnessCapabilities(
             kind=HarnessKind.CLAUDE,
-            version="0.2.176+cli-2.0.10",
+            version=compatible_release().to_harness_capabilities().version,
             supports_resume=True,
             supports_interrupt=True,
         )

@@ -19,12 +19,9 @@ from tth_types.adapter import (
 )
 from tth_types.enums import HarnessKind
 from tth_types.errors import DomainError
-from tth_types.harness import (
-    HarnessCapabilities,
-    HarnessConfiguration,
-    LaunchSnapshot,
-)
+from tth_types.harness import HarnessConfiguration
 
+from tests.releases import compatible_probe, launch_snapshot
 from tth_prime_agent.harness.adapter import PrimeAgentAdapter
 
 
@@ -132,22 +129,6 @@ def _config() -> HarnessConfiguration:
     )
 
 
-def _launch() -> LaunchSnapshot:
-    capabilities = HarnessCapabilities(
-        kind=HarnessKind.PRIME_AGENT,
-        version="0.10.2",
-        supports_resume=True,
-        supports_steer=True,
-    )
-    return LaunchSnapshot(
-        resolved_executable="/bin/true",
-        harness_version="0.10.2",
-        working_directory="/tmp",
-        adapter_version="2026.8.1",
-        capabilities=capabilities,
-    )
-
-
 def test_build_argv_uses_effort_and_rejects_legacy_mode() -> None:
     adapter = PrimeAgentAdapter()
     argv = adapter.build_argv(_config())
@@ -158,19 +139,11 @@ def test_build_argv_uses_effort_and_rejects_legacy_mode() -> None:
         adapter.build_argv(_config().model_copy(update={"mode": "high", "effort": None}))
 
 
-async def _probe(config: HarnessConfiguration):
-    del config
-    from tth_prime_agent.harness.compatibility import match_release
-
-    release = match_release("0.10.2", platform="linux")
-    return release.to_harness_capabilities(), release
-
-
 @pytest.mark.asyncio
 async def test_start_submit_steer_and_close(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "tth_prime_agent.harness.adapter.probe_prime_agent",
-        _probe,
+        compatible_probe,
     )
     process = _FakePrimeProcess()
     adapter = PrimeAgentAdapter()
@@ -181,7 +154,7 @@ async def test_start_submit_steer_and_close(monkeypatch: pytest.MonkeyPatch) -> 
             conversation_id=uuid4(),
             binding_id=uuid4(),
             configuration=_config(),
-            launch=_launch(),
+            launch=launch_snapshot(),
         )
     )
     assert session.native_session_id == process.session_file
@@ -211,7 +184,7 @@ async def test_start_submit_steer_and_close(monkeypatch: pytest.MonkeyPatch) -> 
 async def test_extension_ui_dialogs_are_cancelled_and_notices_ignored(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("tth_prime_agent.harness.adapter.probe_prime_agent", _probe)
+    monkeypatch.setattr("tth_prime_agent.harness.adapter.probe_prime_agent", compatible_probe)
     process = _FakePrimeProcess()
     adapter = PrimeAgentAdapter()
     adapter.bind_process(process)  # type: ignore[arg-type]
@@ -221,7 +194,7 @@ async def test_extension_ui_dialogs_are_cancelled_and_notices_ignored(
             conversation_id=uuid4(),
             binding_id=uuid4(),
             configuration=_config(),
-            launch=_launch(),
+            launch=launch_snapshot(),
         )
     )
     await process._emit({"type": "extension_ui_request", "id": "n1", "method": "notify"})
@@ -243,7 +216,7 @@ async def test_extension_ui_dialogs_are_cancelled_and_notices_ignored(
 async def test_resume_switches_to_persisted_session(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "tth_prime_agent.harness.adapter.probe_prime_agent",
-        _probe,
+        compatible_probe,
     )
     original = "/tmp/existing-prime-session.jsonl"
     process = _FakePrimeProcess()
@@ -256,7 +229,7 @@ async def test_resume_switches_to_persisted_session(monkeypatch: pytest.MonkeyPa
             binding_id=uuid4(),
             configuration=_config(),
             native_session_id=original,
-            launch=_launch(),
+            launch=launch_snapshot(),
         )
     )
     assert session.native_session_id == original
@@ -271,7 +244,7 @@ async def test_yolo_is_accepted_on_create_and_resume_without_argv_change(
 ) -> None:
     monkeypatch.setattr(
         "tth_prime_agent.harness.adapter.probe_prime_agent",
-        _probe,
+        compatible_probe,
     )
     yolo = HarnessConfiguration(
         kind=HarnessKind.PRIME_AGENT,
@@ -290,7 +263,7 @@ async def test_yolo_is_accepted_on_create_and_resume_without_argv_change(
             conversation_id=uuid4(),
             binding_id=uuid4(),
             configuration=yolo,
-            launch=_launch(),
+            launch=launch_snapshot(),
         )
     )
     await adapter.close(session)
@@ -305,7 +278,7 @@ async def test_yolo_is_accepted_on_create_and_resume_without_argv_change(
             binding_id=uuid4(),
             configuration=yolo,
             native_session_id="/tmp/existing-prime-session.jsonl",
-            launch=_launch(),
+            launch=launch_snapshot(),
         )
     )
     assert resume_process.commands[0]["type"] == "switch_session"
@@ -334,7 +307,7 @@ async def test_turn_model_override_is_restored(
 ) -> None:
     monkeypatch.setattr(
         "tth_prime_agent.harness.adapter.probe_prime_agent",
-        _probe,
+        compatible_probe,
     )
     process = _FakePrimeProcess(state_model=state_model)
     adapter = PrimeAgentAdapter()
@@ -346,7 +319,7 @@ async def test_turn_model_override_is_restored(
             conversation_id=uuid4(),
             binding_id=uuid4(),
             configuration=configuration,
-            launch=_launch(),
+            launch=launch_snapshot(),
         )
     )
 
@@ -378,12 +351,12 @@ async def _session(
     resume: bool = False,
     session_model: str | None = None,
 ) -> tuple[PrimeAgentAdapter, HarnessSession]:
-    monkeypatch.setattr("tth_prime_agent.harness.adapter.probe_prime_agent", _probe)
+    monkeypatch.setattr("tth_prime_agent.harness.adapter.probe_prime_agent", compatible_probe)
     adapter = PrimeAgentAdapter()
     adapter.bind_process(process)  # type: ignore[arg-type]
     configuration = _config().model_copy(update={"model": configured})
     await adapter.probe(configuration)
-    ids = {"conversation_id": uuid4(), "binding_id": uuid4(), "launch": _launch()}
+    ids = {"conversation_id": uuid4(), "binding_id": uuid4(), "launch": launch_snapshot()}
     if resume:
         session = await adapter.resume(
             ResumeSessionRequest(

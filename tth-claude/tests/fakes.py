@@ -9,25 +9,13 @@ from tth_types.adapter import HarnessAdapter
 from tth_types.enums import HarnessKind
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration
 
-from tests.claude_transport import FakeClaudeClient
-from tth_claude.harness.adapter import ClaudeAdapter
+from tests.claude_transport import FakeClaudeClient, fake_client_adapter
+from tests.releases import compatible_probe
 
 
 def _patch_probe(monkeypatch: Any, kind: HarnessKind) -> None:
     assert kind is HarnessKind.CLAUDE
-
-    async def probe_claude(config: HarnessConfiguration):
-        from tth_claude.harness.compatibility import match_release
-
-        release = match_release(
-            sdk_version="0.2.176",
-            cli_version="2.1.316",
-            cli_source="bundled",
-            platform="linux",
-        )
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_claude.harness.adapter.probe_claude", probe_claude)
+    monkeypatch.setattr("tth_claude.harness.adapter.probe_claude", compatible_probe)
 
 
 def make_adapter_factory(
@@ -37,7 +25,7 @@ def make_adapter_factory(
     _patch_probe(monkeypatch, kind)
 
     def factory() -> tuple[HarnessAdapter, Callable[[HarnessAdapter], Any]]:
-        adapter: HarnessAdapter = ClaudeAdapter(client_factory=FakeClaudeClient)
+        adapter: HarnessAdapter = fake_client_adapter(FakeClaudeClient)
         return adapter, _noop_bind
 
     return factory

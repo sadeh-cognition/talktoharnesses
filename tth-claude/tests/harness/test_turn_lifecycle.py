@@ -1,0 +1,200 @@
+"""TurnLifecycle on its own: a real normalizer and recording callbacks, no adapter."""
+
+from __future__ import annotations
+
+import asyncio
+from uuid import UUID, uuid4
+
+import pytest
+from tth_types.enums import ErrorCode
+from tth_types.errors import DomainError
+from tth_types.events import HarnessEvent
+
+from tth_claude.harness.lifecycle import TurnLifecycle
+from tth_claude.harness.normalizer import ClaudeNormalizer
+from tth_claude.harness.schemas import (
+    ClaudeAssistantMessage,
+    ClaudeCommandLifecycle,
+    ClaudeResultMessage,
+    ClaudeSystemMessage,
+    ClaudeTextBlock,
+)
+
+_SESSION = "session-1"
+_TERMINAL = {"turn_completed", "turn_interrupted", "turn_failed"}
+
+
+class Recorder:
+    """The adapter's side of the callbacks: what was published, retired and stopped."""
+
+    def __init__(self) -> None:
+        self.events: list[HarnessEvent] = []
+        self.retired: list[DomainError] = []
+        self.stops = 0
+
+    def emit(self, events: list[HarnessEvent]) -> None:
+        self.events.extend(events)
+
+    def retire(self, error: DomainError) -> None:
+        self.retired.append(error)
+
+    def stop(self) -> asyncio.Task[None]:
+        self.stops += 1
+        return asyncio.get_running_loop().create_task(asyncio.sleep(0))
+
+    def terminals(self) -> list[tuple[str, UUID | None]]:
+        return [
+            (event.type, getattr(event, "turn_id", None))
+            for event in self.events
+            if event.type in _TERMINAL
+        ]
+
+
+def _lifecycle() -> tuple[TurnLifecycle, Recorder]:
+    normalizer = ClaudeNormalizer()
+    normalizer.set_session(_SESSION)
+    recorder = Recorder()
+    return TurnLifecycle(normalizer, recorder.emit, recorder.retire, recorder.stop), recorder
+
+
+def _report(command: str, state: str) -> ClaudeCommandLifecycle:
+    return ClaudeCommandLifecycle(command_uuid=command, state=state)
+
+
+def _result(*, is_error: bool = False) -> ClaudeResultMessage:
+    return ClaudeResultMessage(
+        subtype="error_during_execution" if is_error else "success",
+        session_id=_SESSION,
+        is_error=is_error,
+    )
+
+
+def _say(message_id: str, text: str) -> ClaudeAssistantMessage:
+    return ClaudeAssistantMessage(
+        content=[ClaudeTextBlock(text=text)], message_id=message_id, session_id=_SESSION
+    )
+
+
+async def _steered_turn_with_held_result(lifecycle: TurnLifecycle, recorder: Recorder) -> UUID:
+    """A turn whose prompt ended in a result while its steer still runs."""
+    turn_id = uuid4()
+    assert lifecycle.begin(turn_id, "prompt")
+    await lifecycle.on_native(_report("prompt", "started"))
+    lifecycle.add("steer")
+    recorder.emit(await lifecycle.on_native(_say("m1", "story")))
+    assert await lifecycle.on_native(_result()) == []
+    await lifecycle.on_native(_report("prompt", "completed"))
+    # The result is held: the steer may still run as the turn's next native turn.
+    assert recorder.terminals() == []
+    return turn_id
+
+
+@pytest.mark.asyncio
+async def test_a_held_result_continues_when_the_turn_runs_another_native_turn() -> None:
+    lifecycle, recorder = _lifecycle()
+    turn_id = await _steered_turn_with_held_result(lifecycle, recorder)
+    # A system message neither continues nor ends the held result.
+    assert await lifecycle.on_native(ClaudeSystemMessage(subtype="init")) == []
+    assert recorder.terminals() == []
+    await lifecycle.on_native(_report("steer", "started"))
+    recorder.emit(await lifecycle.on_native(_say("m2", "and more")))
+    assert await lifecycle.on_native(_result()) == []
+    assert recorder.terminals() == []
+    await lifecycle.on_native(_report("steer", "completed"))
+    assert recorder.terminals() == [("turn_completed", turn_id)]
+    texts = [
+        getattr(event, "text", None)
+        for event in recorder.events
+        if event.type == "assistant_message_completed"
+    ]
+    assert texts == ["story", "and more"]
+    assert recorder.stops == 0
+
+
+@pytest.mark.asyncio
+async def test_a_held_result_ends_the_turn_when_its_last_message_ends() -> None:
+    lifecycle, recorder = _lifecycle()
+    turn_id = await _steered_turn_with_held_result(lifecycle, recorder)
+    # The CLI handed the steer over mid-turn: it ends without a native turn of its own.
+    await lifecycle.on_native(_report("steer", "completed"))
+    assert recorder.terminals() == [("turn_completed", turn_id)]
+    # Nothing is left to drain.
+    await asyncio.wait_for(lifecycle.await_drain(), timeout=0.1)
+    assert recorder.stops == 0
+
+
+@pytest.mark.asyncio
+async def test_an_interrupt_ends_the_turn_on_its_held_result() -> None:
+    lifecycle, recorder = _lifecycle()
+    turn_id = await _steered_turn_with_held_result(lifecycle, recorder)
+    lifecycle.interrupt()
+    assert recorder.terminals() == [("turn_interrupted", turn_id)]
+
+
+@pytest.mark.asyncio
+async def test_leftover_messages_of_one_native_turn_share_one_stop() -> None:
+    lifecycle, recorder = _lifecycle()
+    turn_id = uuid4()
+    assert lifecycle.begin(turn_id, "prompt")
+    await lifecycle.on_native(_report("prompt", "started"))
+    lifecycle.add("s1")
+    lifecycle.add("s2")
+    lifecycle.interrupt()
+    await lifecycle.on_native(_result(is_error=True))
+    assert recorder.terminals() == [("turn_interrupted", turn_id)]
+    await lifecycle.on_native(_report("prompt", "cancelled"))
+    # Ending after a result, the turn stopped nothing: no native turn runs.
+    assert recorder.stops == 0
+    # The CLI runs both leftovers as one native turn: it is stopped once.
+    await lifecycle.on_native(_report("s1", "started"))
+    await lifecycle.on_native(_report("s2", "started"))
+    assert recorder.stops == 1
+    # Its output belongs to no turn.
+    assert await lifecycle.on_native(_say("stray", "stray")) == []
+    await lifecycle.on_native(_result(is_error=True))
+    await lifecycle.on_native(_report("s1", "cancelled"))
+    await lifecycle.on_native(_report("s2", "cancelled"))
+    await asyncio.wait_for(lifecycle.await_drain(), timeout=0.1)
+    assert recorder.terminals() == [("turn_interrupted", turn_id)]
+
+
+@pytest.mark.asyncio
+async def test_a_drain_deadline_raises_a_protocol_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("tth_claude.harness.lifecycle._LEFTOVER_TIMEOUT", 0.01)
+    lifecycle, recorder = _lifecycle()
+    turn_id = uuid4()
+    assert lifecycle.begin(turn_id, "prompt")
+    lifecycle.add("steer")
+    # A failed stream: whatever the CLI still runs for the turn is stopped and drained.
+    lifecycle.fail("provider_error", "stream failed", stop=True)
+    assert recorder.terminals() == [("turn_failed", turn_id)]
+    assert recorder.stops == 1
+    with pytest.raises(DomainError) as failure:
+        await lifecycle.await_drain()
+    assert failure.value.code is ErrorCode.PROTOCOL_ERROR
+
+
+@pytest.mark.asyncio
+async def test_an_interrupt_before_a_turn_ends_it_until_cleared() -> None:
+    lifecycle, recorder = _lifecycle()
+    # No turn is active, yet the interrupt is kept for the next one.
+    lifecycle.interrupt()
+    interrupted = uuid4()
+    assert not lifecycle.begin(interrupted, "prompt")
+    assert recorder.terminals() == [("turn_interrupted", interrupted)]
+    # A new submission clears it.
+    lifecycle.clear_interrupt()
+    assert lifecycle.begin(uuid4(), "next")
+    assert recorder.terminals() == [("turn_interrupted", interrupted)]
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_prompt_ends_its_turn_silently() -> None:
+    lifecycle, recorder = _lifecycle()
+    assert lifecycle.begin(uuid4(), "prompt")
+    lifecycle.unsent("prompt")
+    # The caller receives the send error; nothing is published or stopped.
+    lifecycle.reject_prompt("prompt")
+    assert recorder.events == [] and recorder.stops == 0
+    await asyncio.wait_for(lifecycle.await_drain(), timeout=0.1)
+    assert lifecycle.begin(uuid4(), "next")

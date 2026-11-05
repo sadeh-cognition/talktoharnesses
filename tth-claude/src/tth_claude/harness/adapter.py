@@ -35,15 +35,15 @@ from tth_claude.harness.compatibility import (
     enforce_published_operation,
 )
 from tth_claude.harness.lifecycle import TurnLifecycle
-from tth_claude.harness.native_frames import NativeMessage, parse_native_frame
+from tth_claude.harness.native_frames import (
+    NativeMessage,
+    NativeTransport,
+    native_transport,
+    parse_native_frame,
+)
 from tth_claude.harness.normalizer import ClaudeNormalizer
 from tth_claude.harness.probe import CLAUDE_MODES, probe_claude
 from tth_claude.harness.rtk_hook import build_pre_tool_use_hook
-from tth_claude.harness.schemas import (
-    ClaudeCommandLifecycle,
-    ClaudeResultMessage,
-    ClaudeSystemMessage,
-)
 from tth_claude.shared.questions import canonical_answer_values, canonical_questions
 
 if TYPE_CHECKING:
@@ -52,6 +52,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ClientFactory = Callable[[Any], Any]
+# The raw message stream of a connected client (``native_transport``).
+TransportResolver = Callable[[Any], NativeTransport]
 _ClaudeEffort = Literal["low", "medium", "high", "max"]
 _PermissionMode = Literal["default", "acceptEdits", "plan", "bypassPermissions"]
 _MODE_IDS = frozenset(mode.id for mode in CLAUDE_MODES)
@@ -147,8 +149,14 @@ class ClaudeAdapter:
     kind: HarnessKind = HarnessKind.CLAUDE
     sdk_managed: ClassVar[Literal[True]] = True
 
-    def __init__(self, *, client_factory: ClientFactory | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        client_factory: ClientFactory | None = None,
+        transport_resolver: TransportResolver = native_transport,
+    ) -> None:
         self._client_factory = client_factory
+        self._transport_resolver = transport_resolver
         self._client: Any | None = None
         self._options: Any | None = None
         self._normalizer = ClaudeNormalizer()
@@ -162,7 +170,7 @@ class ClaudeAdapter:
         # Calls allowed for the session (``_grant_key``). The PreToolUse hook's
         # forced ask skips the CLI's rule check, so the adapter keeps them.
         self._session_grants: set[str] = set()
-        self._closed = False
+        # Set once, by the first close or retirement; the session is closed from then on.
         self._close_task: asyncio.Task[None] | None = None
         self._native_session_id: str | None = None
         # The model the SDK client is currently set to; a per-turn override
@@ -177,9 +185,10 @@ class ClaudeAdapter:
         self._interrupt_tasks: set[asyncio.Task[None]] = set()
         # The one reader of the CLI's messages, from the first turn to close.
         self._reader_task: asyncio.Task[None] | None = None
-        # Set by an interrupt; a new turn clears it. It stops a turn whose
-        # prompt has not reached the CLI yet.
-        self._interrupted = asyncio.Event()
+
+    @property
+    def _closed(self) -> bool:
+        return self._close_task is not None
 
     def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None:
         self._normalizer.set_redaction_patterns(patterns)
@@ -265,7 +274,7 @@ class ClaudeAdapter:
             # Refused before touching the running turn's interrupt signal.
             raise DomainError(ErrorCode.INVALID_STATE, "claude turn already active")
         # Only an interrupt sent from here on is this turn's.
-        self._interrupted.clear()
+        self._lifecycle.clear_interrupt()
         try:
             await self._lifecycle.await_drain()
         except DomainError:
@@ -284,19 +293,10 @@ class ClaudeAdapter:
         if target_model != self._active_model:
             await self._client.set_model(target_model)
             self._active_model = target_model
-        self._normalizer.begin_turn(request.turn_id)
-        if self._interrupted.is_set():
-            # Interrupted before its prompt reached the CLI: the turn ends here.
-            self._normalizer.request_interrupt()
-            self._emit_now(
-                self._normalizer.fail_active_turn(
-                    error_code="interrupted", message="claude turn interrupted"
-                )
-            )
+        command = str(uuid4())
+        if not self._lifecycle.begin(request.turn_id, command):
             return
         self._ensure_reader()
-        command = str(uuid4())
-        self._lifecycle.begin(command)
         try:
             await self._send(request.prompt, command, verbatim=False)
         except BaseException:
@@ -309,7 +309,7 @@ class ClaudeAdapter:
         Claude Code hands a queued message to the model after the next tool
         result. A native turn that ends first is followed by one the CLI runs
         for the steer, which stays in the steered turn: the turn ends only once
-        the CLI reports each of its messages ended (``_on_lifecycle``). CLI
+        the CLI reports each of its messages ended (``TurnLifecycle``). CLI
         2.1.316 refuses a steer passed as PostToolUse hook context as a prompt
         injection, so the steer goes in as a real user message.
         """
@@ -363,8 +363,6 @@ class ClaudeAdapter:
         self._require_session(session)
         if self._release is not None and self._release.capabilities.supports_interrupt:
             enforce_published_operation(self._release, mode="interrupt")
-        self._normalizer.request_interrupt()
-        self._interrupted.set()
         for interaction_id, future in list(self._pending_interactions.items()):
             if not future.done():
                 future.set_result(
@@ -374,16 +372,12 @@ class ClaudeAdapter:
                     )
                 )
             del self._pending_interactions[interaction_id]
-        if self._lifecycle.held is not None:
-            # Between native turns nothing runs for the CLI to stop, and the
-            # turn's steers would start one: the turn ends on its last result.
-            self._lifecycle.finish_turn(self._lifecycle.held)
+        self._lifecycle.interrupt()
         if self._client is not None:
             try:
                 await self._start_interrupt()
             except Exception:
-                self._normalizer.cancel_interrupt()
-                self._interrupted.clear()
+                self._lifecycle.clear_interrupt()
                 raise
 
     async def answer_interaction(
@@ -419,26 +413,22 @@ class ClaudeAdapter:
         return _gen()
 
     async def close(self, session: HarnessSession) -> None:
-        self._begin_close()
-        assert self._close_task is not None
-        await asyncio.shield(self._close_task)
+        await asyncio.shield(self._begin_close())
 
     def _retire(self, error: DomainError) -> None:
         """All fatal validation paths close admission before yielding to cleanup."""
         if self._closed:
             return
         logger.warning("claude response rejected: %s", error.message)
-        self._lifecycle.end_turn(
-            self._normalizer.fail_active_turn(error_code=error.code.value, message=error.message)
-        )
+        self._lifecycle.fail(error.code.value, error.message)
         self._begin_close()
 
-    def _begin_close(self) -> None:
-        if self._close_task is not None:
-            return
-        self._closed = True
-        self._lifecycle.close()
-        self._close_task = asyncio.create_task(self._close_resources(), name="claude-close")
+    def _begin_close(self) -> asyncio.Task[None]:
+        """The session's one close task, started by the first call."""
+        if self._close_task is None:
+            self._lifecycle.close()
+            self._close_task = asyncio.create_task(self._close_resources(), name="claude-close")
+        return self._close_task
 
     async def _close_resources(self) -> None:
         if (
@@ -499,14 +489,6 @@ class ClaudeAdapter:
         if self._client_factory is not None:
             client = self._client_factory(options)
         else:
-            try:
-                from claude_agent_sdk import ClaudeSDKClient
-            except ImportError as exc:
-                raise DomainError(
-                    ErrorCode.PROVIDER_INCOMPATIBLE,
-                    "claude-agent-sdk extra is not installed",
-                    details={"extra": "claude"},
-                ) from exc
             client = ClaudeSDKClient(options=options)
         connect = getattr(client, "connect", None)
         aenter = getattr(client, "__aenter__", None)
@@ -593,7 +575,7 @@ class ClaudeAdapter:
                 try:
                     async for message in self._native_messages():
                         failures = 0
-                        await self._on_native(message)
+                        await self._emit_many(await self._lifecycle.on_native(message))
                         if self._closed:
                             return
                 except DomainError:
@@ -601,12 +583,7 @@ class ClaudeAdapter:
                 except Exception as exc:  # noqa: BLE001
                     failures += 1
                     logger.warning("claude message stream failed: %s", exc)
-                    self._lifecycle.end_turn(
-                        self._normalizer.fail_active_turn(
-                            error_code="provider_error", message=str(exc)
-                        ),
-                        stop=True,
-                    )
+                    self._lifecycle.fail("provider_error", str(exc), stop=True)
                     if failures < _STREAM_RETRIES:
                         continue
                     raise DomainError(
@@ -624,37 +601,10 @@ class ClaudeAdapter:
         client = self._client
         if client is None:
             raise DomainError(ErrorCode.INVALID_STATE, "claude client not connected")
-        if isinstance(client, ClaudeSDKClient):
-            transport = client._query
-            if transport is None:
-                raise DomainError(
-                    ErrorCode.PROVIDER_INCOMPATIBLE, "claude SDK client exposes no message stream"
-                )
-        else:
-            transport = client
-        async for raw in transport.receive_messages():
+        async for raw in self._transport_resolver(client).receive_messages():
             parsed = parse_native_frame(raw)
             if parsed is not None:
                 yield parsed
-
-    async def _on_native(self, parsed: NativeMessage) -> None:
-        if isinstance(parsed, ClaudeCommandLifecycle):
-            await self._lifecycle.on_lifecycle(parsed)
-            return
-        if not self._normalizer.turn_active:
-            # A leftover's native turn (interrupted as it starts), or what
-            # trails a turn that ended early. Its end lets the next one be
-            # interrupted too.
-            if isinstance(parsed, ClaudeResultMessage):
-                self._lifecycle.native_result_drained()
-            return
-        if self._lifecycle.held is not None and not isinstance(parsed, ClaudeSystemMessage):
-            # Another native turn of the turn runs: the held result was not its last.
-            self._lifecycle.continue_held()
-        if isinstance(parsed, ClaudeResultMessage):
-            self._lifecycle.on_result(parsed)
-            return
-        await self._emit_many(self._normalizer.on_message(parsed))
 
     def _start_interrupt(self, *, quiet: bool = False) -> asyncio.Task[None]:
         """Every stop is session-owned, including stops initiated by the reader."""

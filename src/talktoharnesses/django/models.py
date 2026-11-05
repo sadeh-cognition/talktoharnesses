@@ -452,9 +452,6 @@ class SandboxPolicyRevisionRecord(models.Model):
     repository_directory: models.CharField[str | None, str | None] = models.CharField(
         max_length=4096, null=True
     )
-    # Each companion checkout's common Git directory, recorded on save: a
-    # sandbox can write that directory, so it is never looked up again.
-    companion_directories = models.JSONField(default=dict)
     created_at: models.DateTimeField[datetime, datetime] = models.DateTimeField(auto_now_add=True)
 
     class Meta:

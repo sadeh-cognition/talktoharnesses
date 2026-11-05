@@ -8,8 +8,8 @@ audiences:
 tags:
   - type/requirement
   - status/implemented
-last_verified: 2026-11-04
-verified_against_commit: 882d8cbd38efec7b170af303f941526053dc377a
+last_verified: 2026-11-05
+verified_against_commit: 7e5e995c5b22f0348111d3ea6d7d037d3fcb428e
 ---
 
 # Project sandbox policies
@@ -122,23 +122,25 @@ of its own. A policy may also list `companion_repositories` (2026-11-01): the
 main checkouts of other Git repositories, such as a project's generated SDKs,
 whose linked worktrees a session may name as workspace roots, beside the
 checkout or inside it (such as `sdk/.worktrees/feat`). Such a worktree
-is mounted writable with its repository's common Git directory, as linked
-worktrees of the project's own repository are. Each companion's common Git
-directory is recorded when the policy is saved, as the project's is, and a
-worktree is admitted only when it belongs to the recorded one: a sandbox can
-write that directory, and a code review (2026-11-01) reproduced how rewriting
-its `commondir` files pointed the next lookup at another repository's Git
-directory, which the next sandbox then mounted writable. Configured companions
-require complete recorded identities: resolution deterministically rejects
-missing or partial metadata with `sandbox_policy_denied`, without runtime
-rediscovery. Older policies that configure no companions still resolve with
-empty identity metadata. The companion's own checkout is
-mounted read-only, beneath its writable Git directory, so paths relative to the
-project such as a path dependency on it resolve; it is never a writable
-workspace. Saving refuses a companion that is not its
-repository's main checkout, or that overlaps the project root, a read-only
-root or another companion. The list is left out of the serialized policy when
-empty. Any other path,
+is mounted writable together with its repository's common Git directory
+(`<checkout>/.git`), as linked worktrees of the project's own repository are.
+A companion's common Git directory is derived from the saved policy as
+`<checkout>/.git`, never discovered at resolution, and a worktree is admitted
+only when Git reports that directory as its common one: a sandbox can write
+that directory, and a code review (2026-11-01) reproduced how rewriting its
+`commondir` files pointed a fresh lookup at another repository's Git
+directory, which the next sandbox then mounted writable. A redirected worktree
+beside the project is refused; one under the project root is only a project
+path, as any path under the root is whether or not companions are configured.
+Each listed checkout is itself mounted read-only, and its writable `.git` is
+bound after the checkout that contains it, so paths relative to the project
+such as a path dependency on it resolve; the checkout is never a writable
+workspace. Saving refuses a companion that is not its repository's main
+checkout (its common Git directory must be `<checkout>/.git`), that is the
+project's own repository, that duplicates another companion (also through a
+symlink), or that overlaps the project root, a read-only root or another
+companion. The list is left out of the serialized policy when empty. Any other
+path,
 including a read-only dependency root used as the working directory, is
 rejected with `sandbox_path_not_mounted`.
 
@@ -319,15 +321,23 @@ worktree inside the companion's checkout and refuses a directory of the
 checkout itself, and also covers a companion worktree beneath the project root,
 whose common Git directory must still be mounted writable and included in the
 scope identity; `test_a_companion_git_directory_cannot_redirect_the_next_sandbox`
-rewrites the companion's `commondir` files to another repository and finds it
-neither admitted nor mounted, using recorded identities, both beside and beneath
-the project root.
-`test_incomplete_or_malformed_companion_metadata_is_denied_without_discovery`
-separately proves deterministic metadata rejection without Git discovery;
+rewrites the companion's `commondir` files to another repository and finds that
+repository never mounted, both beside and beneath the project root.
+`test_resolution_never_discovers_a_companion_checkouts_git_directory` shows
+resolution never asks Git about a companion checkout, and
+`test_a_nested_foreign_repository_in_the_project_is_a_project_path` admits a
+nested repository under the project root with and without a companion.
+`tests/unit/remote/test_mount_plan.py` covers the path classifier and the
+plan's read-only/writable overlap check. In
+`tests/unit/django/test_sandbox_policy_store.py`,
+`test_companion_repositories_must_be_separate_repositories` refuses saving a
+companion that overlaps the project root, a read-only root or another
+companion, duplicates another, or is the project repository;
+`test_a_companion_must_be_a_main_checkout_with_its_git_directory_at_dot_git`
+refuses a non-repository, a linked worktree and a checkout whose Git directory
+is elsewhere; and
 `test_runtime_policy_resolution_queries_one_revision_and_keeps_public_projection`
-covers older policies without companions and their empty identity metadata.
-`test_companion_repositories_must_be_separate_repositories` refuses saving
-overlapping or non-repository companions.
+covers resolution of one revision and its public projection.
 `test_relay_in_a_container_sends_loopback_upstreams_to_the_host` covers the
 relay's loopback rewrite, and the `private_on_host` and `private_data` cases of
 `test_scope_admission_rejects_mount_and_policy_violations` a data directory in

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from types import MappingProxyType
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -22,8 +21,10 @@ from tth_types.sandbox import (
 )
 
 from talktoharnesses.django.models import SandboxPolicyRecord, SandboxPolicyRevisionRecord
-from talktoharnesses.remote.sandbox_paths import repository_directory
-from talktoharnesses.sandbox_policies import ResolvedSandboxPolicy
+from talktoharnesses.remote.sandbox_paths import (
+    main_checkout_git_directory,
+    repository_directory,
+)
 
 
 class DjangoSandboxPolicyStore:
@@ -36,51 +37,33 @@ class DjangoSandboxPolicyStore:
         policy = SandboxPolicyRecord.objects.filter(pk=policy_id, owner_id=owner_id).first()
         if policy is None:
             raise DomainError(ErrorCode.NOT_FOUND, "Sandbox policy not found.")
-        return self.resolve_sync(policy_id, revision or policy.latest_revision).revision
+        return self.resolve_sync(policy_id, revision or policy.latest_revision)
 
-    async def resolve(self, policy_id: UUID, revision: int) -> ResolvedSandboxPolicy:
+    async def resolve(self, policy_id: UUID, revision: int) -> SandboxPolicyRevision:
         return await sync_to_async(self.resolve_sync, thread_sensitive=True)(policy_id, revision)
 
-    def resolve_sync(self, policy_id: UUID, revision: int) -> ResolvedSandboxPolicy:
+    def resolve_sync(self, policy_id: UUID, revision: int) -> SandboxPolicyRevision:
         row = SandboxPolicyRevisionRecord.objects.filter(
             policy_id=policy_id, revision=revision
         ).first()
         if row is None:
             raise DomainError(ErrorCode.NOT_FOUND, "Sandbox policy revision not found.")
-        public = SandboxPolicyRevision(
+        return SandboxPolicyRevision(
             ref=SandboxPolicyRef(id=policy_id, revision=revision),
             policy=SandboxPolicy.model_validate(row.rules),
             repository_directory=row.repository_directory,
         )
-        metadata = row.companion_directories
-        if (
-            not isinstance(metadata, dict)
-            or any(
-                not isinstance(checkout, str)
-                or not isinstance(common, str)
-                or not Path(checkout).is_absolute()
-                or not Path(common).is_absolute()
-                or Path(common).parent != Path(checkout)
-                for checkout, common in metadata.items()
-            )
-            or set(metadata) != set(public.policy.companion_repositories)
-        ):
-            raise DomainError(
-                ErrorCode.SANDBOX_POLICY_DENIED,
-                "Sandbox policy has incomplete or invalid recorded companion identities.",
-            )
-        return ResolvedSandboxPolicy(public, MappingProxyType(dict(metadata)))
 
     async def save(
         self, owner_id: str, policy_id: UUID, request: SaveSandboxPolicy
     ) -> SandboxPolicyRevision:
         # The paths and repositories are checked before the transaction: its
         # first write locks the database, and Git takes a while.
-        normalized, repository, companions = await sync_to_async(
-            _normalize, thread_sensitive=False
-        )(request.policy)
+        normalized, repository = await sync_to_async(_normalize, thread_sensitive=False)(
+            request.policy
+        )
         return await sync_to_async(self._save, thread_sensitive=True)(
-            owner_id, policy_id, request.expected_revision, normalized, repository, companions
+            owner_id, policy_id, request.expected_revision, normalized, repository
         )
 
     @transaction.atomic
@@ -91,7 +74,6 @@ class DjangoSandboxPolicyStore:
         expected_revision: int,
         normalized: SandboxPolicy,
         repository: str | None,
-        companions: dict[str, str],
     ) -> SandboxPolicyRevision:
         policy, _ = SandboxPolicyRecord.objects.get_or_create(
             pk=policy_id, defaults={"owner_id": owner_id}
@@ -109,7 +91,6 @@ class DjangoSandboxPolicyStore:
             revision=revision,
             rules=normalized.model_dump(mode="json"),
             repository_directory=repository,
-            companion_directories=companions,
         )
         return SandboxPolicyRevision(
             ref=SandboxPolicyRef(id=policy_id, revision=revision),
@@ -118,9 +99,9 @@ class DjangoSandboxPolicyStore:
         )
 
 
-def _normalize(policy: SandboxPolicy) -> tuple[SandboxPolicy, str | None, dict[str, str]]:
-    """Blocking; ``policy`` with its paths resolved, the project's common Git
-    directory, and each companion checkout's."""
+def _normalize(policy: SandboxPolicy) -> tuple[SandboxPolicy, str | None]:
+    """Blocking; ``policy`` with its paths resolved, and the project's common
+    Git directory."""
     try:
         root = Path(policy.project_root).resolve(strict=True)
         read_only_roots = tuple(
@@ -136,7 +117,7 @@ def _normalize(policy: SandboxPolicy) -> tuple[SandboxPolicy, str | None, dict[s
     if not root.is_dir():
         raise DomainError(ErrorCode.SANDBOX_POLICY_DENIED, "Project root is not a directory.")
     repository = repository_directory(root)
-    directories = _check_companions(root, read_only_roots, companions, repository)
+    _check_companions(root, read_only_roots, companions, repository)
     normalized = policy.model_copy(
         update={
             "project_root": str(root),
@@ -144,7 +125,7 @@ def _normalize(policy: SandboxPolicy) -> tuple[SandboxPolicy, str | None, dict[s
             "companion_repositories": tuple(str(path) for path in companions),
         }
     )
-    return normalized, repository, directories
+    return normalized, repository
 
 
 def _check_companions(
@@ -152,16 +133,15 @@ def _check_companions(
     read_only_roots: tuple[str, ...],
     companions: tuple[Path, ...],
     repository: str | None,
-) -> dict[str, str]:
-    """Each companion repository's common Git directory, by its checkout.
-
-    Each must be the main checkout of a Git repository, apart from the project
-    root and every read-only root: their linked worktrees are mounted writable,
-    so no other mount may contain them or lie within them.
+) -> None:
+    """Each companion must be the main checkout of a Git repository, whose
+    common Git directory is ``<checkout>/.git`` (sandbox resolution derives it
+    so), apart from the project root and every read-only root: their linked
+    worktrees are mounted writable, so no other mount may contain them or lie
+    within them.
     """
     if len(set(companions)) != len(companions):
         raise DomainError(ErrorCode.SANDBOX_POLICY_DENIED, "Companion repositories must be unique.")
-    directories: dict[str, str] = {}
     for companion in companions:
         others = (
             root,
@@ -177,7 +157,7 @@ def _check_companions(
                 "and the read-only roots.",
             )
         common = repository_directory(companion) if companion.is_dir() else None
-        if common is None or Path(common).parent != companion:
+        if common != main_checkout_git_directory(companion):
             raise DomainError(
                 ErrorCode.SANDBOX_POLICY_DENIED,
                 "A companion repository must be the main checkout of a Git repository.",
@@ -187,8 +167,6 @@ def _check_companions(
                 ErrorCode.SANDBOX_POLICY_DENIED,
                 "A companion repository must be distinct from the project repository.",
             )
-        directories[str(companion)] = common
-    return directories
 
 
 def approval_is_blocked(state: ConversationState, interaction_id: UUID) -> bool:
@@ -207,7 +185,7 @@ def approval_is_blocked(state: ConversationState, interaction_id: UUID) -> bool:
     if argv is None:
         return False
     ref = binding.configuration.sandbox_policy
-    resolved = DjangoSandboxPolicyStore().resolve_sync(ref.id, ref.revision)
+    revision = DjangoSandboxPolicyStore().resolve_sync(ref.id, ref.revision)
     return not check_argv(
-        argv, binding.configuration.working_directory, resolved.revision.policy.command_rules
+        argv, binding.configuration.working_directory, revision.policy.command_rules
     ).allowed

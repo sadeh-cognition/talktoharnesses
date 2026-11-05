@@ -74,14 +74,14 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
         ),
     )
     writable = (str(root),)
-    read_only = revision.policy.read_only_roots
+    companions: tuple[str, ...] = ()
     companion = tmp_path / "sdk"
     git_directory, nested = companion / ".git", companion / "run"
     if failure == "companion":
         git_directory.mkdir(parents=True)
         nested.mkdir()
         writable += (str(git_directory), str(nested))
-        read_only += (str(companion),)
+        companions = (str(companion),)
     manager = IsolatedSandbox(
         SandboxConfig(
             auth_files={HarnessKind.CODEX: str(auth)},
@@ -91,7 +91,7 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
         store=None,
         revision=revision,
         name="scope",
-        mount_plan=MountPlan.for_roots(writable, read_only),
+        mount_plan=MountPlan.for_roots(writable, revision.policy.read_only_roots, companions),
         state_root=tmp_path / "private",
         # A proxy in a container: the daemon binds its paths from elsewhere.
         host_paths=HostPaths(

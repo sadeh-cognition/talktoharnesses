@@ -18,22 +18,11 @@ from tth_types.sandbox import SandboxStatus
 from talktoharnesses.remote import custom_images, docker_ops
 from talktoharnesses.remote.host_paths import UnbindablePath
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
-from talktoharnesses.remote.mount_plan import MountPlan
+from talktoharnesses.remote.mount_plan import MountRules
 from talktoharnesses.remote.sandbox import SandboxConfig, SandboxStore, SplitEndpoint
-from talktoharnesses.remote.sandbox_paths import git_directories
+from talktoharnesses.remote.sandbox_paths import git_directories, main_checkout_git_directory
 from talktoharnesses.remote.scope_layout import SCOPE_NAME, SCOPE_PREFIX, ScopeLayout
 from talktoharnesses.sandbox_policies import SandboxPolicyStore
-
-
-def _run_directory(path: Path, root: Path) -> bool:
-    """Whether ``path`` can be a run's own directory beside the project.
-
-    A client that runs a job apart from the project's repository gives it a
-    fresh directory where a linked worktree would go: beside the project and
-    named after it. It is admitted only when the policy enables run
-    directories and no Git repository contains it.
-    """
-    return path.parent == root.parent and path.name.startswith(f"{root.name}-")
 
 
 class ScopedSandboxManager:
@@ -99,11 +88,10 @@ class ScopedSandboxManager:
         ref = configuration.sandbox_policy
         if ref is None:
             raise DomainError(ErrorCode.SANDBOX_POLICY_REQUIRED, "Select a sandbox policy.")
-        resolved = await self.policies.resolve(ref.id, ref.revision)
-        revision = resolved.revision
-        if configuration.kind not in revision.policy.providers:
+        revision = await self.policies.resolve(ref.id, ref.revision)
+        policy = revision.policy
+        if configuration.kind not in policy.providers:
             raise DomainError(ErrorCode.SANDBOX_POLICY_DENIED, "Provider is not permitted.")
-        root = Path(revision.policy.project_root)
         try:
             paths = tuple(
                 dict.fromkeys(
@@ -115,62 +103,20 @@ class ScopedSandboxManager:
             raise DomainError(
                 ErrorCode.SANDBOX_PATH_NOT_MOUNTED, "A workspace path does not exist."
             ) from exc
-        writable = {str(root)}
-        repository = revision.repository_directory
-        companions = resolved.companion_directories
-        for raw in paths:
-            path = Path(raw)
-            if path.is_relative_to(root) and not companions:
-                continue
-            if raw != paths[0] and any(
-                path.is_relative_to(read) for read in revision.policy.read_only_roots
-            ):
-                continue
-            found = await asyncio.to_thread(git_directories, path)
-            git_dir, common = found if found is not None else (None, None)
-            if common is None and revision.policy.run_directories and _run_directory(path, root):
-                writable.add(str(path))
-                continue
-            if common is not None and common in companions.values():
-                if git_dir == common:
-                    raise DomainError(
-                        ErrorCode.SANDBOX_PATH_NOT_MOUNTED,
-                        "A companion repository's main checkout cannot be a writable workspace.",
-                    )
-                # A linked worktree of a companion repository, beside its
-                # checkout or within it: it and the repository's common Git
-                # directory are writable; the checkout itself, whose Git
-                # directory is the common one, is only mounted read-only (below).
-                writable.add(common)
-                if not path.is_relative_to(root):
-                    writable.add(str(path))
-                continue
-            if path.is_relative_to(root) and (common is None or common == repository):
-                continue
-            if repository is None or common != repository:
-                raise DomainError(
-                    ErrorCode.SANDBOX_PATH_NOT_MOUNTED,
-                    "Workspace is not in this project, a linked worktree of it or of a "
-                    "companion repository, or a run directory the policy admits.",
-                )
-            writable.add(str(path))
-        if repository and not Path(repository).is_relative_to(root):
-            writable.add(repository)
-        roots = tuple(sorted(writable))
-        # A companion's own checkout is readable, so paths relative to the
-        # project (such as a path dependency on it) resolve; its worktrees
-        # and Git directory are what may be written.
-        read_only = tuple(dict.fromkeys((*revision.policy.read_only_roots, *companions)))
-        if any(
-            Path(read).is_relative_to(write) or Path(write).is_relative_to(read)
-            for read in revision.policy.read_only_roots
-            for write in roots
-        ):
-            raise DomainError(
-                ErrorCode.SANDBOX_POLICY_DENIED,
-                "Read-only dependencies must be outside the writable project roots.",
-            )
-        plan = MountPlan.for_roots(roots, read_only)
+        rules = MountRules(
+            project_root=Path(policy.project_root),
+            read_only_roots=policy.read_only_roots,
+            run_directories=policy.run_directories,
+            repository=revision.repository_directory,
+            # Derived from the immutable revision, never discovered: a sandbox
+            # can write a companion's Git directory, so Git's answer for its
+            # checkout could name another repository.
+            companions={
+                checkout: main_checkout_git_directory(checkout)
+                for checkout in policy.companion_repositories
+            },
+        )
+        plan = await asyncio.to_thread(rules.plan, paths, git_directories)
         allowed = tuple(Path(path).resolve() for path in self.config.mount_roots)
         credentials = await asyncio.to_thread(self._credential_sources)
         private = await asyncio.to_thread(self._private_paths)
@@ -194,14 +140,11 @@ class ScopedSandboxManager:
                 raise DomainError(
                     ErrorCode.SANDBOX_POLICY_DENIED, "Host credentials cannot be mounted."
                 )
-        # Read-only destinations and access modes are fixed by the immutable
-        # revision (including every recorded companion, even when unavailable).
-        # Together with the plan's writable destinations this is the complete
-        # contract, encoded in the existing format to preserve scope identities.
+        # Read-only destinations are fixed by the revision in ``ref``.
         parts: list[object] = [
             ref.model_dump(mode="json"),
             configuration.kind.value,
-            plan.scope_key(revision.policy),
+            plan.writable_roots,
         ]
         if self.config.scope_namespace:
             parts.append(self.config.scope_namespace)

@@ -12,6 +12,7 @@ from tth_types.adapter import HarnessAdapter
 from tth_types.enums import HarnessKind
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration
 
+from tests.releases import compatible_probe
 from tth_prime_agent.harness.adapter import PrimeAgentAdapter
 from tth_prime_agent.runtime.process_bound import ProcessBoundAdapter
 
@@ -311,14 +312,7 @@ class _FakePrimeProcess(_FakeAcpProcess):
 
 def _patch_probe(monkeypatch: Any, kind: HarnessKind) -> None:
     assert kind is HarnessKind.PRIME_AGENT
-
-    async def probe_prime_agent(config: HarnessConfiguration):
-        from tth_prime_agent.harness.compatibility import match_release
-
-        release = match_release("0.10.2", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_prime_agent.harness.adapter.probe_prime_agent", probe_prime_agent)
+    monkeypatch.setattr("tth_prime_agent.harness.adapter.probe_prime_agent", compatible_probe)
 
 
 def make_adapter_factory(

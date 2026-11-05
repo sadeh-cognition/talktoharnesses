@@ -22,12 +22,9 @@ from tth_types.harness import (
     HarnessMcpServer,
 )
 
-from tests.claude_transport import FakeClaudeClient, _option_get
-from tests.harness.helpers import (
-    _claude_release_probe,
-    _config,
-    _launch,
-)
+from tests.claude_transport import FakeClaudeClient, fake_client_adapter, option_get
+from tests.harness.helpers import harness_config
+from tests.releases import compatible_probe, launch_snapshot
 from tth_claude.harness.adapter import ClaudeAdapter
 
 
@@ -35,7 +32,7 @@ from tth_claude.harness.adapter import ClaudeAdapter
 async def test_turn_model_override_switches_and_restores_the_configured_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("tth_claude.harness.adapter.probe_claude", _claude_release_probe)
+    monkeypatch.setattr("tth_claude.harness.adapter.probe_claude", compatible_probe)
     clients: list[FakeClaudeClient] = []
 
     def factory(options: object) -> FakeClaudeClient:
@@ -43,15 +40,15 @@ async def test_turn_model_override_switches_and_restores_the_configured_model(
         clients.append(client)
         return client
 
-    config = _config().model_copy(update={"model": "sonnet"})
-    adapter = ClaudeAdapter(client_factory=factory)
+    config = harness_config().model_copy(update={"model": "sonnet"})
+    adapter = fake_client_adapter(factory)
     await adapter.probe(config)
     session = await adapter.start(
         StartSessionRequest(
             conversation_id=uuid4(),
             binding_id=uuid4(),
             configuration=config,
-            launch=_launch(),
+            launch=launch_snapshot(),
         )
     )
 
@@ -83,30 +80,19 @@ async def test_response_protocol_error_fails_turn_and_ends_stream(
     error_code: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_claude.harness.compatibility import match_release
-
-        release = match_release(
-            sdk_version="0.2.176",
-            cli_version="2.1.316",
-            cli_source="bundled",
-            platform="linux",
-        )
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_claude.harness.adapter.probe_claude", fake_probe)
+    monkeypatch.setattr("tth_claude.harness.adapter.probe_claude", compatible_probe)
 
     def factory(options: object) -> FakeClaudeClient:
         return FakeClaudeClient(options=options, responses=responses)
 
-    adapter = ClaudeAdapter(client_factory=factory)
-    await adapter.probe(_config())
+    adapter = fake_client_adapter(factory)
+    await adapter.probe(harness_config())
     session = await adapter.start(
         StartSessionRequest(
             conversation_id=uuid4(),
             binding_id=uuid4(),
-            configuration=_config(),
-            launch=_launch(),
+            configuration=harness_config(),
+            launch=launch_snapshot(),
         )
     )
     turn_id = uuid4()
@@ -137,7 +123,6 @@ async def test_can_use_tool_and_answer_interaction() -> None:
         native_session_id="claude-1",
     )
     adapter._session = session
-    adapter._closed = False
     adapter._normalizer.set_session("claude-1")
     adapter._normalizer.begin_turn(uuid4())
 
@@ -182,7 +167,6 @@ async def test_close_cancels_pending_and_disconnect_branches() -> None:
         native_session_id="claude-1",
     )
     adapter._session = session
-    adapter._closed = False
     interaction_id = uuid4()
     future: asyncio.Future[InteractionAnswer] = asyncio.get_running_loop().create_future()
     adapter._pending_interactions[interaction_id] = future
@@ -200,7 +184,6 @@ async def test_close_cancels_pending_and_disconnect_branches() -> None:
     # __aexit__ close path
     adapter2 = ClaudeAdapter()
     adapter2._session = session
-    adapter2._closed = False
     exited: list[object] = []
 
     async def aexit(*_a: object) -> None:
@@ -217,7 +200,7 @@ async def test_yolo_keeps_structured_question_callback_on_create_and_resume(
 ) -> None:
     monkeypatch.setattr(
         "tth_claude.harness.adapter.probe_claude",
-        _claude_release_probe,
+        compatible_probe,
     )
     clients: list[FakeClaudeClient] = []
 
@@ -234,12 +217,12 @@ async def test_yolo_keeps_structured_question_callback_on_create_and_resume(
             conversation_id=uuid4(),
             binding_id=uuid4(),
             configuration=yolo,
-            launch=_launch(),
+            launch=launch_snapshot(),
         )
     )
-    assert _option_get(clients[0].options, "permission_mode") == "bypassPermissions"
-    assert _option_get(clients[0].options, "can_use_tool") is not None
-    yolo_hooks = _option_get(clients[0].options, "hooks")
+    assert option_get(clients[0].options, "permission_mode") == "bypassPermissions"
+    assert option_get(clients[0].options, "can_use_tool") is not None
+    yolo_hooks = option_get(clients[0].options, "hooks")
     assert isinstance(yolo_hooks, dict)
     # Yolo's tools never reach can_use_tool: the hook sees every one of them,
     # so it can deny those of a native turn that runs in no turn.
@@ -261,11 +244,11 @@ async def test_yolo_keeps_structured_question_callback_on_create_and_resume(
             binding_id=uuid4(),
             configuration=yolo,
             native_session_id="claude-resume",
-            launch=_launch(),
+            launch=launch_snapshot(),
         )
     )
-    assert _option_get(clients[1].options, "permission_mode") == "bypassPermissions"
-    assert _option_get(clients[1].options, "can_use_tool") is not None
+    assert option_get(clients[1].options, "permission_mode") == "bypassPermissions"
+    assert option_get(clients[1].options, "can_use_tool") is not None
     await resume_adapter.close(resumed)
 
 
@@ -400,7 +383,7 @@ async def test_default_keeps_broker_permission_callback(
 ) -> None:
     monkeypatch.setattr(
         "tth_claude.harness.adapter.probe_claude",
-        _claude_release_probe,
+        compatible_probe,
     )
     clients: list[FakeClaudeClient] = []
 
@@ -410,17 +393,17 @@ async def test_default_keeps_broker_permission_callback(
         return client
 
     adapter = ClaudeAdapter(client_factory=factory)
-    await adapter.probe(_config())
+    await adapter.probe(harness_config())
     session = await adapter.start(
         StartSessionRequest(
             conversation_id=uuid4(),
             binding_id=uuid4(),
-            configuration=_config(),
-            launch=_launch(),
+            configuration=harness_config(),
+            launch=launch_snapshot(),
         )
     )
-    assert _option_get(clients[0].options, "permission_mode") == "default"
-    assert _option_get(clients[0].options, "can_use_tool") is not None
+    assert option_get(clients[0].options, "permission_mode") == "default"
+    assert option_get(clients[0].options, "can_use_tool") is not None
     await adapter.close(session)
 
 
@@ -431,7 +414,7 @@ async def test_start_passes_configured_mcp_servers_to_sdk_options(
 ) -> None:
     monkeypatch.setattr(
         "tth_claude.harness.adapter.probe_claude",
-        _claude_release_probe,
+        compatible_probe,
     )
     clients: list[FakeClaudeClient] = []
 
@@ -460,10 +443,10 @@ async def test_start_passes_configured_mcp_servers_to_sdk_options(
             conversation_id=uuid4(),
             binding_id=uuid4(),
             configuration=config,
-            launch=_launch(),
+            launch=launch_snapshot(),
         )
     )
-    assert _option_get(clients[0].options, "mcp_servers") == {
+    assert option_get(clients[0].options, "mcp_servers") == {
         "memory": {
             "type": "http",
             "url": "http://host.docker.internal:8001/mcp/projects/7/memory",

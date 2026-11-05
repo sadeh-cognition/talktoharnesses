@@ -118,14 +118,6 @@ class IsolatedSandbox(SandboxManager):
         # Checked before the image build, consumed by _ensure_container.
         self._prerequisites: dict[HarnessKind, _Prerequisites] = {}
 
-    @property
-    def roots(self) -> tuple[str, ...]:
-        return self.mount_plan.writable_roots
-
-    @property
-    def read_only_roots(self) -> tuple[str, ...]:
-        return self.mount_plan.read_only_roots
-
     def acquire(self, user: object) -> None:
         """Mark the scope in use by ``user`` until :meth:`release`."""
         self._users.add(user)
@@ -237,7 +229,7 @@ class IsolatedSandbox(SandboxManager):
         )
 
     def _mount_roots(self) -> tuple[str, ...]:
-        return (*self.roots, *self.read_only_roots)
+        return tuple(m.destination for m in self.mount_plan.mounts)
 
     def _port_for(self, kind: HarnessKind) -> int:
         return self.gateway_address[1]
@@ -601,8 +593,7 @@ class IsolatedSandbox(SandboxManager):
         actual_env = docker_ops.image_environment(attrs["Config"])
         mounts = {mount["Destination"]: mount for mount in attrs.get("Mounts", [])}
         expected_paths = {
-            *self.roots,
-            *self.read_only_roots,
+            *self._mount_roots(),
             "/home/agent",
             "/data",
             *CA_MOUNT_PATHS,
@@ -648,15 +639,14 @@ class IsolatedSandbox(SandboxManager):
     def _split_binds(self) -> dict[str, tuple[Path | str, bool]]:
         """The split container's binds: target, the proxy's source, read-only."""
         certificate = self.state / "ca-public.pem"
-        binds: dict[str, tuple[Path | str, bool]] = {
-            **{target: (certificate, True) for target in CA_MOUNT_PATHS},
+        # In the plan's order, parents before the binds inside them (see
+        # MountPlan), then the certificate files, which contain nothing.
+        return {
             # Identical container paths: harness configs and git worktrees
             # embed absolute host paths.
             **{m.destination: (m.destination, m.read_only) for m in self.mount_plan.mounts},
+            **{target: (certificate, True) for target in CA_MOUNT_PATHS},
         }
-        # Parents before the binds inside them: a companion's writable Git
-        # directory lies inside its read-only checkout.
-        return dict(sorted(binds.items(), key=lambda item: len(Path(item[0]).parts)))
 
     def _requested_sources(self) -> dict[str, str]:
         """Blocking on first use; the daemon source of each split bind."""
