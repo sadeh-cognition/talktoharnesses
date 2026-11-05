@@ -101,6 +101,22 @@ Decision delivery is deduplicated before IO; repeated answers share the original
 outcome. SDK-style retries retain the command identity and apply only to explicit
 overload/backpressure errors. Internal errors remain visible.
 
+A harness waits on an answer for as long as it takes, so an answer lost between
+the proxy and its split would stall the turn for good. The proxy sends an answer
+again after an attempt that may not have reached the split: a connection error,
+or a 502, 503 or 504 without the split's error body, which the scope's gateway
+returns when it cannot get the split's response. It retries five times over
+about eight seconds. Every split refuses a second answer to one interaction with
+`invalid_state`; after an uncertain attempt that refusal means an earlier
+attempt got through, so delivery is done. When delivery still fails, the answer
+command's outcome is unknown and the turn the interaction belongs to ends as
+`outcome_unknown` (delivery phase `answer_delivery`), unless the split refused
+with `invalid_state`. The first answer stays the interaction's resolution. On
+2026-11-05 an Agentbahn Strict Code Review run hung: the gateway answered an
+auto-approved `allow_once` with a 502 about five seconds after the previous
+answer, likely the split's 5-second keep-alive closing the connection the
+gateway reused, and the proxy neither retried nor ended the turn.
+
 ## Gap
 
 A turn Grok ends because its tool was denied is reported as `turn_interrupted`,
@@ -146,6 +162,9 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 
 - `src/talktoharnesses/application/service.py` (`list_pending_interactions`, `update_interaction_draft`, `resolve_interaction`)
 - `src/talktoharnesses/application/interaction_broker.py`
+- `src/talktoharnesses/remote/adapter.py` (`answer_interaction` retries on
+  `SplitDeliveryUncertain`) and `src/talktoharnesses/application/command_processor.py`
+  (`_end_turn_waiting_on_answer`).
 - `src/talktoharnesses/domain/questions.py`
 - `src/talktoharnesses/django/api/routes.py`
 
@@ -171,6 +190,11 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 
 - `tests/e2e/test_phase6_approvals_gate.py`
 - `tests/property/test_interaction_resolution.py`
+- `tests/unit/remote/test_remote_adapter.py` (`test_an_answer_the_gateway_failed_to_forward_is_sent_again`,
+  `test_an_answer_an_earlier_attempt_delivered_is_not_refused` and the other
+  `test_an_answer_*` tests) and `tests/unit/application/test_command_processor_interactions.py`
+  (`test_an_answer_the_harness_never_got_ends_its_turn_as_outcome_unknown`,
+  `test_an_answer_the_harness_no_longer_waits_for_leaves_its_turn_running`).
 - `tests/unit/domain/test_questions.py`
 - `tests/unit/django/test_approval_api.py`
 

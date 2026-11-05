@@ -50,6 +50,7 @@ from talktoharnesses.providers.adapter import (
 )
 from talktoharnesses.remote.adapter import (
     RemoteHarnessAdapter,
+    SplitDeliveryUncertain,
     _raise_split_error,
     _split_wire_json,
 )
@@ -697,6 +698,101 @@ async def test_non_json_split_error_is_generic_protocol_error() -> None:
     assert excinfo.value.code is ErrorCode.PROTOCOL_ERROR
     assert excinfo.value.message == "split returned HTTP 502"
     assert excinfo.value.details == {"status": 502}
+
+
+class _AnswerSplit:
+    """A split session behind a gateway that answers ``/answers`` with the
+    scripted responses, one per attempt; other requests succeed."""
+
+    def __init__(self, *responses: httpx.Response | Exception) -> None:
+        self.split = FakeSplit()
+        self.responses = list(responses)
+        self.answer_attempts = 0
+        self.sleeps: list[float] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/answers"):
+            return self.split.handler(request)
+        self.answer_attempts += 1
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+
+    async def answer(self) -> None:
+        transport = httpx.MockTransport(self.handler)
+
+        class _Client(httpx.AsyncClient):
+            def __init__(self, **kwargs: Any) -> None:
+                kwargs["transport"] = transport
+                super().__init__(**kwargs)
+
+        adapter = RemoteHarnessAdapter(
+            HarnessKind.CLAUDE, _Endpoints(), client_factory=_Client, sleep=self.sleep
+        )
+        session = await adapter.start(_start_request())
+        await adapter.answer_interaction(session, InteractionAnswer(interaction_id=uuid4()))
+
+
+def _gateway_failure() -> httpx.Response:
+    return httpx.Response(502, content=b"<html>bad gateway</html>")
+
+
+def _no_pending_interaction() -> httpx.Response:
+    error = SplitError(
+        code=ErrorCode.INVALID_STATE.value, message="no pending interaction for answer"
+    )
+    return httpx.Response(409, content=error.model_dump_json())
+
+
+async def test_an_answer_the_gateway_failed_to_forward_is_sent_again() -> None:
+    split = _AnswerSplit(_gateway_failure(), httpx.Response(204))
+
+    await split.answer()
+
+    assert split.answer_attempts == 2
+    assert split.sleeps == [0.2]
+
+
+async def test_an_answer_an_earlier_attempt_delivered_is_not_refused() -> None:
+    split = _AnswerSplit(httpx.ReadError("connection reset"), _no_pending_interaction())
+
+    await split.answer()
+
+    assert split.answer_attempts == 2
+
+
+async def test_an_answer_the_split_refuses_first_time_is_not_sent_again() -> None:
+    split = _AnswerSplit(_no_pending_interaction())
+
+    with pytest.raises(DomainError) as excinfo:
+        await split.answer()
+
+    assert excinfo.value.code is ErrorCode.INVALID_STATE
+    assert split.answer_attempts == 1
+
+
+async def test_an_answer_the_split_itself_failed_is_not_sent_again() -> None:
+    split = _AnswerSplit(httpx.Response(500, content=b"internal"))
+
+    with pytest.raises(DomainError):
+        await split.answer()
+
+    assert split.answer_attempts == 1
+
+
+async def test_an_answer_that_never_gets_through_fails_after_the_last_retry() -> None:
+    split = _AnswerSplit(*(_gateway_failure() for _ in range(6)))
+
+    with pytest.raises(SplitDeliveryUncertain) as excinfo:
+        await split.answer()
+
+    assert excinfo.value.message == "split returned HTTP 502"
+    assert split.answer_attempts == 6
+    assert split.sleeps == [0.2, 0.5, 1.0, 2.0, 4.0]
 
 
 async def test_force_terminate_marks_forced_and_posts() -> None:

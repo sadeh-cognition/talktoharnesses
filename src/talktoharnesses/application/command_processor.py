@@ -627,6 +627,7 @@ class CommandProcessor:
         session: HarnessSession,
     ) -> None:
         assert isinstance(command.payload, AnswerInteractionPayload)
+        delivering = False
         try:
             await self._renew_lease(command)
             answer = state.answers.get(command.payload.interaction_id)
@@ -635,7 +636,9 @@ class CommandProcessor:
                     interaction_id=command.payload.interaction_id,
                     submitted_at=self._clock(),
                 )
+            delivering = True
             await adapter.answer_interaction(session, answer)
+            delivering = False
             await checkpoint(self._fault_callback, FaultPoint.AFTER_NATIVE_ACK)
 
             if self._draining:
@@ -678,7 +681,39 @@ class CommandProcessor:
             await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERED)
         except BaseException as exc:
             await asyncio.shield(self._mark_answer_outcome_unknown(command, exc))
+            if delivering and _harness_still_waits(exc):
+                await asyncio.shield(self._end_turn_waiting_on_answer(command, exc))
             raise
+
+    async def _end_turn_waiting_on_answer(self, command: Command, exc: BaseException) -> None:
+        """End the turn whose answer the harness never got, as outcome_unknown.
+
+        The harness waits on an answer for as long as it takes, so its turn
+        would never end; the first answer stays the interaction's resolution,
+        and ending the turn makes the failure visible to whoever waits on it.
+        """
+        assert isinstance(command.payload, AnswerInteractionPayload)
+        state = await self._persistence.get_worker_snapshot(command.conversation_id)
+        interaction = state.interactions.get(command.payload.interaction_id)
+        if interaction is None:
+            return
+        logger.warning(
+            "ending turn %s: the answer to interaction %s was not delivered",
+            interaction.turn_id,
+            interaction.id,
+        )
+        await self._mark_active_turn_outcome_unknown(
+            command.conversation_id,
+            delivery_phase="answer_delivery",
+            message=(
+                "the answer to an approval or question was not delivered: "
+                + public_message(
+                    exc.code if isinstance(exc, DomainError) else ErrorCode.PROTOCOL_ERROR,
+                    details=exc.details if isinstance(exc, DomainError) else None,
+                )
+            ),
+            turn_id=interaction.turn_id,
+        )
 
     async def _mark_answer_outcome_unknown(
         self,
@@ -1230,9 +1265,14 @@ class CommandProcessor:
         *,
         delivery_phase: str,
         message: str,
+        turn_id: UUID | None = None,
     ) -> None:
+        """End the active turn as outcome_unknown; with ``turn_id``, only when
+        that turn is still the active one."""
         state = await self._persistence.get_worker_snapshot(conversation_id)
         if state.active_turn is None:
+            return
+        if turn_id is not None and state.active_turn.id != turn_id:
             return
         result = apply_outcome_unknown(
             state,
@@ -1466,3 +1506,15 @@ class CommandProcessor:
             await checkpoint(self._fault_callback, FaultPoint.AFTER_PUBLICATION)
         except Exception:
             logger.exception("publisher failed after commit; events remain durable")
+
+
+def _harness_still_waits(exc: BaseException) -> bool:
+    """Whether a failed answer delivery leaves the harness waiting on it.
+
+    Cancellation (shutdown, a drained worker) is not a delivery failure. An
+    ``invalid_state`` refusal means the harness no longer has the interaction,
+    so its turn does not wait on this answer and reports its own outcome.
+    """
+    if not isinstance(exc, Exception):
+        return False
+    return not (isinstance(exc, DomainError) and exc.code is ErrorCode.INVALID_STATE)

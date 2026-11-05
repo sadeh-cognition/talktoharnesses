@@ -7,10 +7,11 @@ split service this adapter talks to.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
@@ -66,6 +67,13 @@ from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
 logger = logging.getLogger(__name__)
 
 _UNARY_TIMEOUT = httpx.Timeout(90.0, connect=10.0)
+# Statuses a proxy in front of the split (the scope's gateway) answers with
+# when it cannot get the split's own response, for example when the split
+# closed a kept-alive connection just as the proxy reused it.
+_PROXY_FAILURE_STATUSES = frozenset({502, 503, 504})
+# The waits between attempts to deliver an answer, after an attempt that may
+# not have reached the split.
+_ANSWER_RETRY_DELAYS = (0.2, 0.5, 1.0, 2.0, 4.0)
 _SESSION_CREATE_TIMEOUT = httpx.Timeout(None, connect=10.0)
 _STREAM_TIMEOUT = httpx.Timeout(30.0, connect=10.0, read=None)
 
@@ -170,6 +178,11 @@ def _without_input_values(message: str) -> str:
     return _INPUT_VALUE.sub("input_value=<redacted>", message)
 
 
+class SplitDeliveryUncertain(DomainError):
+    """A request the split may not have received: the connection failed, or a
+    proxy in front of the split answered instead of it."""
+
+
 def _raise_split_error(response: httpx.Response) -> None:
     """Re-raise a split's SplitError body as a lossless DomainError.
 
@@ -180,7 +193,14 @@ def _raise_split_error(response: httpx.Response) -> None:
     try:
         error = SplitError.model_validate_json(response.content)
     except ValueError:
-        raise DomainError(
+        # The split answers every error with a SplitError body; any other
+        # body came from something in front of it.
+        failure = (
+            SplitDeliveryUncertain
+            if response.status_code in _PROXY_FAILURE_STATUSES
+            else DomainError
+        )
+        raise failure(
             ErrorCode.PROTOCOL_ERROR,
             f"split returned HTTP {response.status_code}",
             details={"status": response.status_code},
@@ -226,8 +246,10 @@ class RemoteHarnessAdapter:
         *,
         adapter_version: str = "0",
         client_factory: type[httpx.AsyncClient] | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.kind = kind
+        self._sleep = sleep
         self._endpoints = endpoints
         self._adapter_version = adapter_version
         self._client_type = client_factory or httpx.AsyncClient
@@ -335,7 +357,7 @@ class RemoteHarnessAdapter:
                 timeout=timeout,
             )
         except httpx.HTTPError as exc:
-            raise DomainError(
+            raise SplitDeliveryUncertain(
                 ErrorCode.PROTOCOL_ERROR,
                 f"split request failed: {exc}",
                 details={"kind": self.kind.value, "path": path},
@@ -622,8 +644,43 @@ class RemoteHarnessAdapter:
         session: HarnessSession,
         answer: InteractionAnswer,
     ) -> None:
+        """Deliver the answer, retrying while attempts may not reach the split.
+
+        The harness waits on the answer for as long as it takes, so an answer
+        lost on the way would stall the turn for good. Every split refuses a
+        second answer to one interaction with ``invalid_state``; after an
+        uncertain attempt that refusal means an earlier attempt got through
+        (or the interaction is gone with its turn), so delivery is done.
+        """
         sid = self._require_session_id()
-        await self._post(f"/v1/sessions/{sid}/answers", answer.model_dump_json())
+        path = f"/v1/sessions/{sid}/answers"
+        body = answer.model_dump_json()
+        uncertain = False
+        for delay in (*_ANSWER_RETRY_DELAYS, None):
+            try:
+                await self._post(path, body)
+                return
+            except SplitDeliveryUncertain as error:
+                if delay is None:
+                    raise
+                logger.warning(
+                    "answer may not have reached the split; retrying in %ss "
+                    "interaction=%s error=%s",
+                    delay,
+                    answer.interaction_id,
+                    error.message,
+                )
+                uncertain = True
+                await self._sleep(delay)
+            except DomainError as error:
+                if uncertain and error.code is ErrorCode.INVALID_STATE:
+                    logger.info(
+                        "split already has no pending interaction %s; an earlier "
+                        "attempt delivered the answer",
+                        answer.interaction_id,
+                    )
+                    return
+                raise
 
     def events(
         self,

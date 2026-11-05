@@ -561,6 +561,106 @@ async def test_failed_answer_delivery_is_outcome_unknown_in_row_and_aggregate() 
     await processor.stop()
 
 
+async def _seed_answered_interaction(p: MemoryPersistence) -> tuple[UUID, UUID, Command]:
+    """A running turn with an approval the owner answered, and its answer command."""
+    cid, turn_id = await _seed_running(p)
+    state = await p.get_worker_snapshot(cid)
+    interaction = PendingInteraction(
+        conversation_id=cid,
+        turn_id=turn_id,
+        kind=InteractionKind.APPROVAL,
+        request=ApprovalRequestPayload(
+            available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY)
+        ),
+        created_at=_now(),
+    )
+    requested = request_interaction(state, interaction, now=_now())
+    answered = submit_interaction_answer(
+        requested.state,
+        InteractionAnswer(interaction_id=interaction.id, decision=ApprovalDecision.ALLOW_ONCE),
+        now=_now(),
+    )
+    await p.commit_facade_mutation(
+        cid,
+        "owner",
+        state.conversation.version,
+        answered.state,
+        (*requested.events, *answered.events),
+        interaction_answers=(answered.state.answers[interaction.id],),
+    )
+    command = Command(
+        conversation_id=cid,
+        kind=CommandKind.ANSWER_INTERACTION,
+        status=CommandStatus.ACCEPTED,
+        idempotency_key=f"answer-interaction:{interaction.id}",
+        target_turn_id=turn_id,
+        payload=AnswerInteractionPayload(interaction_id=interaction.id),
+        created_at=_now(),
+    )
+    await p.accept_command(command)
+    return cid, turn_id, command
+
+
+async def _deliver_failing_answer(
+    error: BaseException,
+) -> tuple[MemoryPersistence, _Publisher, UUID, UUID, Command]:
+    p = MemoryPersistence()
+    publisher = _Publisher()
+    broker = InteractionBroker(p, publisher, clock=_now)
+    adapter = _InteractionAdapter()
+    adapter.answer_error = error
+    runtime = _Runtime(adapter, p)
+    processor = CommandProcessor(
+        p,
+        publisher,
+        cast(RuntimeManager, runtime),
+        clock=_now,
+        interaction_broker=broker,
+        poll_interval=0.01,
+    )
+    cid, turn_id, command = await _seed_answered_interaction(p)
+    await runtime.start(conversation_id=cid, owner_id="owner")
+    await processor.start("w1")
+    for _ in range(50):
+        if p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN:
+            break
+        await asyncio.sleep(0.02)
+    # Let the turn's ending, which follows the command's, commit too.
+    await asyncio.sleep(0.05)
+    await processor.stop()
+    return p, publisher, cid, turn_id, command
+
+
+@pytest.mark.asyncio
+async def test_an_answer_the_harness_never_got_ends_its_turn_as_outcome_unknown() -> None:
+    p, publisher, cid, turn_id, command = await _deliver_failing_answer(
+        DomainError(ErrorCode.PROTOCOL_ERROR, "split returned HTTP 502")
+    )
+
+    assert p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
+    state = await p.get_worker_snapshot(cid)
+    assert state.active_turn is None
+    ended = [event for event in publisher.events if event.type == "turn_outcome_unknown"]
+    assert len(ended) == 1
+    payload = cast(TurnOutcomeUnknownPayload, ended[0].payload)
+    assert payload.turn_id == turn_id
+    assert payload.delivery_phase == "answer_delivery"
+    assert payload.message is not None
+    assert "was not delivered: protocol error" in payload.message
+
+
+@pytest.mark.asyncio
+async def test_an_answer_the_harness_no_longer_waits_for_leaves_its_turn_running() -> None:
+    p, publisher, cid, turn_id, command = await _deliver_failing_answer(
+        DomainError(ErrorCode.INVALID_STATE, "no pending interaction for answer")
+    )
+
+    assert p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
+    state = await p.get_worker_snapshot(cid)
+    assert state.active_turn is not None and state.active_turn.id == turn_id
+    assert "turn_outcome_unknown" not in [event.type for event in publisher.events]
+
+
 @pytest.mark.asyncio
 async def test_interrupt_cancels_open_interactions_before_adapter() -> None:
     p = MemoryPersistence()

@@ -1809,3 +1809,16 @@ Against baseline `1de4fd6` plus the service tier feature and this working tree:
   build naming the reported version and the pin. Checked against the native
   binary in the built `tth-prime-agent` image: the 0.10.2 pin is accepted and
   a 0.10.3 pin fails with that message.
+
+## [2026-11-05] fix | An answer the gateway failed to forward is sent again
+
+- Agentbahn run 37 (Strict Code Review) hung in its validation step: the
+  proxy auto-approved a Claude Code `grep`, and the scope's gateway answered
+  the delivery with a 502 that never reached the split. The proxy marked the
+  answer command's outcome unknown and kept the interaction resolved, so the
+  CLI waited for good and the turn never ended.
+- The proxy sends an answer again after a connection error or a gateway 502,
+  503 or 504, five times over about eight seconds, and takes the split's
+  `invalid_state` refusal after such an attempt as delivered.
+- An answer that still cannot be delivered ends its turn as `outcome_unknown`.
+- Updated [Resolve Approvals and Structured Questions](requirements/resolve-approvals-and-structured-questions.md).
