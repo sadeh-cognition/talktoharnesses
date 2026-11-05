@@ -119,12 +119,11 @@ async def test_probe_keeps_a_harness_on_an_advertised_tier() -> None:
     assert harness.configuration.service_tier == "priority"
 
 
-async def test_probe_refuses_a_tier_the_model_does_not_offer() -> None:
+async def test_an_empty_tier_is_stored_as_none() -> None:
+    """A client that sends an empty tier for "none" gets the default tier."""
     service = _service()
     harness = await service.create_harness(
-        "owner", name="plain", configuration=_configuration("gpt-plain", "priority")
+        "owner", name="plain", configuration=_configuration("gpt-plain", "")
     )
-    with pytest.raises(DomainError) as exc:
-        await service.probe_harness("owner", harness.id)
-    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details["advertised_service_tiers"] == []
+    assert harness.configuration.service_tier is None
+    await service.probe_harness("owner", harness.id)

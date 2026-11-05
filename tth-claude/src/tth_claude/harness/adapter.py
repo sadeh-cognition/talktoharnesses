@@ -374,8 +374,16 @@ class ClaudeAdapter:
             del self._pending_interactions[interaction_id]
         self._lifecycle.interrupt()
         if self._client is not None:
+            task = self._start_interrupt()
             try:
-                await self._start_interrupt()
+                await task
+            except asyncio.CancelledError:
+                # Close cancels the interrupt with the session it was to stop:
+                # that answers the interrupt, unless its caller was cancelled.
+                current = asyncio.current_task()
+                if not task.cancelled() or not self._closed or (current and current.cancelling()):
+                    raise
+                await self.close(session)
             except Exception:
                 self._lifecycle.clear_interrupt()
                 raise

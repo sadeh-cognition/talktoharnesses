@@ -393,9 +393,14 @@ class TalkToHarnessesService:
         configuration: HarnessConfiguration,
         harness_id: UUID | None = None,
     ) -> HarnessProjection:
-        # An empty mode means the kind's default, which is stored as no mode.
-        if configuration.mode == "":
-            configuration = configuration.model_copy(update={"mode": None})
+        # An empty mode or tier means the default one, which is stored as none.
+        if configuration.mode == "" or configuration.service_tier == "":
+            configuration = configuration.model_copy(
+                update={
+                    "mode": configuration.mode or None,
+                    "service_tier": configuration.service_tier or None,
+                }
+            )
         configuration = await self._sandbox_configuration(owner_id, configuration)
         now = self._clock()
         instance = HarnessInstance(
@@ -439,8 +444,6 @@ class TalkToHarnessesService:
             ) from exc
         finally:
             await release_probe_adapter(adapter)
-        # Splits check effort in their probes; the tier is checked here once for every kind.
-        validate_service_tier(configuration, capabilities)
         probed_at = self._clock()
         projection = await self._persistence.save_harness_probe(
             harness_id,

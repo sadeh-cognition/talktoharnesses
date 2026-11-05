@@ -227,6 +227,8 @@ class CodexAdapter:
         self._release: CodexReleaseRecord | None = None
         self._capabilities: HarnessCapabilities | None = None
         self._session: HarnessSession | None = None
+        # The tier the thread runs on (Codex keeps it for every turn).
+        self._service_tier: str | None = None
         self._event_q: asyncio.Queue[HarnessEvent | HarnessInteractionRequest | None] = (
             asyncio.Queue()
         )
@@ -270,6 +272,7 @@ class CodexAdapter:
         assert self._client is not None
         cwd = request.launch.working_directory or request.configuration.working_directory
         approval_mode, sandbox = _codex_settings(request.configuration.mode)
+        self._service_tier = request.configuration.service_tier
         thread = await self._client.thread_start(
             cwd=cwd,
             model=request.configuration.model,
@@ -315,6 +318,16 @@ class CodexAdapter:
         from openai_codex.errors import JsonRpcError
 
         recorded = request.session_model
+        self._service_tier = request.configuration.service_tier
+        if recorded and self._offers_tier(recorded) is False:
+            # The proxy checked the tier against the configured model only.
+            logger.warning(
+                "codex session model %s does not offer service tier %s; resuming on the "
+                "configured model",
+                recorded,
+                self._service_tier,
+            )
+            recorded = None
         try:
             thread = await self._client.thread_resume(
                 request.native_session_id,
@@ -370,6 +383,14 @@ class CodexAdapter:
             raise DomainError(ErrorCode.INVALID_STATE, "codex thread not started")
         if self._stream_task is not None and not self._stream_task.done():
             raise DomainError(ErrorCode.INVALID_STATE, "codex turn already active")
+        if request.model and self._offers_tier(request.model) is False:
+            # The thread's tier applies to every turn; Codex would refuse the
+            # turn mid-flight.
+            raise DomainError(
+                ErrorCode.PROVIDER_INCOMPATIBLE,
+                "the turn's model does not offer the harness's service tier",
+                details={"model": request.model, "service_tier": self._service_tier},
+            )
         turn_options: dict[str, Any] = {}
         model = self._models.target(request.model)
         if model is not None:
@@ -387,6 +408,18 @@ class CodexAdapter:
             self._consume_stream(handle),
             name=f"codex-stream-{request.turn_id}",
         )
+
+    def _offers_tier(self, model: str) -> bool | None:
+        """Whether ``model`` offers the thread's tier; None when no tier is set
+        or the probe did not list the model."""
+        if self._service_tier is None or self._capabilities is None:
+            return None
+        caps = self._capabilities
+        info = next((item for item in caps.models if item.id == model), None)
+        if info is None:
+            return None
+        tiers = info.service_tiers if info.service_tiers is not None else caps.service_tiers
+        return any(tier.id == self._service_tier for tier in tiers)
 
     def _reported_model(self, thread_id: str) -> str | None:
         # What the thread reports is what it runs; switching back names that id.

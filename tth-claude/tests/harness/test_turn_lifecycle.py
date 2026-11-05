@@ -168,6 +168,7 @@ async def test_a_drain_deadline_raises_a_protocol_error(monkeypatch: pytest.Monk
     turn_id = uuid4()
     assert lifecycle.begin(turn_id, "prompt")
     lifecycle.add("steer")
+    await lifecycle.on_native(_report("prompt", "started"))
     # A failed stream: whatever the CLI still runs for the turn is stopped and drained.
     lifecycle.fail("provider_error", "stream failed", stop=True)
     assert recorder.terminals() == [("turn_failed", turn_id)]
@@ -175,6 +176,22 @@ async def test_a_drain_deadline_raises_a_protocol_error(monkeypatch: pytest.Monk
     with pytest.raises(DomainError) as failure:
         await lifecycle.await_drain()
     assert failure.value.code is ErrorCode.PROTOCOL_ERROR
+
+
+@pytest.mark.asyncio
+async def test_a_cli_without_lifecycle_reports_holds_the_next_turn_only_briefly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing would ever end its leftovers, so the drain gives up on them."""
+    monkeypatch.setattr("tth_claude.harness.lifecycle._UNREPORTED_LEFTOVER_GRACE", 0.01)
+    lifecycle, recorder = _lifecycle()
+    turn_id = uuid4()
+    assert lifecycle.begin(turn_id, "prompt")
+    lifecycle.add("steer")
+    lifecycle.fail("provider_error", "stream failed", stop=True)
+    assert recorder.terminals() == [("turn_failed", turn_id)]
+    await asyncio.wait_for(lifecycle.await_drain(), timeout=1)
+    await asyncio.wait_for(lifecycle.await_drain(), timeout=0.1)
 
 
 @pytest.mark.asyncio

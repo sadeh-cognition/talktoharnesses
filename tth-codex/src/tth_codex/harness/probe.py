@@ -26,6 +26,9 @@ from tth_codex.shared.effort import validate_effort
 
 logger = logging.getLogger(__name__)
 
+# The tier Codex names standard speed.
+STANDARD_SERVICE_TIER = "default"
+
 # The canonical modes ``_codex_settings`` maps to Codex sandboxes.
 CODEX_MODES = (
     HarnessModeInfo(id="read_only", label="Read only"),
@@ -169,6 +172,7 @@ async def _discover_models(
             label=label if isinstance(label, str) and label else None,
             efforts=tuple(efforts),
             service_tiers=_service_tiers(model),
+            default_service_tier=_catalog_default_tier(model),
         )
         models.append(info)
         if is_default:
@@ -176,18 +180,37 @@ async def _discover_models(
     return tuple(models), default_model
 
 
+def _catalog_default_tier(model: object) -> str | None:
+    """The tier Codex runs the model on when a thread names none, if not the standard one."""
+    tier = getattr(model, "default_service_tier", None)
+    return tier if isinstance(tier, str) and tier and tier != STANDARD_SERVICE_TIER else None
+
+
 def _service_tiers(model: object) -> tuple[HarnessServiceTierInfo, ...]:
-    """The tiers beyond the default one a Codex model offers, such as ``priority`` (Fast)."""
+    """The tiers beyond the default one a Codex model offers, such as ``priority`` (Fast).
+
+    A tier without an id is skipped: it cannot be chosen, and one malformed
+    optional tier must not make every Codex harness unusable. A model whose
+    catalog default is another tier also offers the standard one, Codex's
+    ``default``, so a harness can still choose standard speed.
+    """
     raw_tiers = getattr(model, "service_tiers", None) or []
     if not isinstance(raw_tiers, list):
         raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "malformed Codex service tier list")
     tiers: list[HarnessServiceTierInfo] = []
+    if _catalog_default_tier(model) is not None:
+        tiers.append(HarnessServiceTierInfo(id=STANDARD_SERVICE_TIER, label="Standard"))
     for tier in cast(list[object], raw_tiers):
         tier_id = getattr(tier, "id", None)
         name = getattr(tier, "name", None)
         description = getattr(tier, "description", None)
         if not isinstance(tier_id, str) or not tier_id:
-            raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "malformed Codex service tier list")
+            logger.warning(
+                "Codex model %s lists a service tier without an id", getattr(model, "model", None)
+            )
+            continue
+        if any(listed.id == tier_id for listed in tiers):
+            continue
         tiers.append(
             HarnessServiceTierInfo(
                 id=tier_id,

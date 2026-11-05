@@ -36,6 +36,8 @@ from tth_types.harness import (
     HarnessConfiguration,
     HarnessMcpHeader,
     HarnessMcpServer,
+    HarnessModelInfo,
+    HarnessServiceTierInfo,
     InteractionAnswer,
     LaunchSnapshot,
 )
@@ -208,6 +210,75 @@ async def test_start_and_resume_run_on_the_configured_service_tier(
     )
     assert FakeCodex.instances[-1].resume_service_tiers == [service_tier]
     await resumer.close(resumed)
+
+
+def _tiered_probe(release_caps_models: tuple[HarnessModelInfo, ...]):
+    async def fake_probe(config: HarnessConfiguration):
+        from tth_codex.harness.compatibility import match_release
+
+        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
+        caps = release.to_harness_capabilities().model_copy(update={"models": release_caps_models})
+        return caps, release
+
+    return fake_probe
+
+
+_FAST = HarnessServiceTierInfo(id="priority", label="Fast")
+_TIERED_MODELS = (
+    HarnessModelInfo(id="gpt-fast", service_tiers=(_FAST,)),
+    HarnessModelInfo(id="gpt-plain", service_tiers=()),
+)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_model_without_the_threads_tier_is_refused_up_front(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    FakeCodex.instances.clear()
+    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", _tiered_probe(_TIERED_MODELS))
+    config = harness_config().model_copy(update={"model": "gpt-fast", "service_tier": "priority"})
+    adapter = CodexAdapter(client_factory=FakeCodex)
+    await adapter.probe(config)
+    session = await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=config,
+            launch=launch_snapshot(),
+        )
+    )
+    with pytest.raises(DomainError) as exc:
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi", model="gpt-plain"))
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert exc.value.details == {"model": "gpt-plain", "service_tier": "priority"}
+    assert not FakeCodex.instances[0].threads[0].handles
+    # A model the probe did not list is left to Codex.
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi", model="gpt-unlisted"))
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_resume_skips_a_recorded_model_without_the_threads_tier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    FakeCodex.instances.clear()
+    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", _tiered_probe(_TIERED_MODELS))
+    config = harness_config().model_copy(update={"model": "gpt-fast", "service_tier": "priority"})
+    adapter = CodexAdapter(client_factory=FakeCodex)
+    await adapter.probe(config)
+    session = await adapter.resume(
+        ResumeSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=config,
+            native_session_id="thread-1",
+            launch=launch_snapshot(),
+            session_model="gpt-plain",
+        )
+    )
+    assert FakeCodex.instances[0].resume_models == ["gpt-fast"]
+    assert FakeCodex.instances[0].resume_service_tiers == ["priority"]
+    await adapter.close(session)
 
 
 @pytest.mark.asyncio

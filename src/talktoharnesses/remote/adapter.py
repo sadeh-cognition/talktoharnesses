@@ -53,6 +53,7 @@ from tth_types.split_api import (
 from talktoharnesses._sse import SseDecoder
 from talktoharnesses.domain.events import HarnessEvent
 from talktoharnesses.domain.models import SplitStreamCursor
+from talktoharnesses.providers.effort import validate_service_tier
 from talktoharnesses.remote.handle import RemoteProcessHandle
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.sandbox import SplitEndpoint, rewrite_loopback_url
@@ -405,7 +406,7 @@ class RemoteHarnessAdapter:
             else None
         )
         self._probe_advisory = probe.advisory
-        return probe.capabilities.model_copy(
+        capabilities = probe.capabilities.model_copy(
             update={
                 "command_guard": command_guard_coverage(
                     config.kind,
@@ -414,6 +415,10 @@ class RemoteHarnessAdapter:
                 )
             }
         )
+        # Splits check effort in their probes; every probe passes here, so the
+        # tier is checked once for every kind.
+        validate_service_tier(config, capabilities)
+        return capabilities
 
     async def start(self, request: StartSessionRequest) -> HarnessSession:
         return await self._create_session(

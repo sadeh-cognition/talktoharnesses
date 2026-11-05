@@ -33,7 +33,8 @@ def native_transport(client: ClaudeSDKClient) -> NativeTransport:
     needs. ``_query`` is checked against claude-agent-sdk 0.2.176, the
     packaged floor; an SDK bump must re-check it.
     """
-    transport: NativeTransport | None = client._query  # pyright: ignore[reportPrivateUsage]
+    # An SDK that renames it is incompatible, not a stream that fails now and again.
+    transport: NativeTransport | None = getattr(client, "_query", None)
     if transport is None:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE, "claude SDK client exposes no message stream"

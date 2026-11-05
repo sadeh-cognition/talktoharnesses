@@ -55,7 +55,6 @@ from talktoharnesses.providers.adapter import (
     StartSessionRequest,
     TurnRequest,
 )
-from talktoharnesses.providers.effort import validate_service_tier
 from talktoharnesses.providers.registry import AdapterRegistry
 from talktoharnesses.runtime.events import (
     ProcessEvent,
@@ -1149,7 +1148,6 @@ class RuntimeManager:
                 plan.adapter.probe(configuration),
                 timeout=self._policy.start_resume_timeout,
             )
-        validate_service_tier(configuration, caps)
         launch_getter = getattr(plan.adapter, "last_probe_launch", None)
         if callable(launch_getter):
             remote_launch = launch_getter()

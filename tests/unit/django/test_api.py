@@ -474,6 +474,7 @@ def test_harness_models_returns_persisted_probe_models(
             "label": "GPT-5.6-Sol",
             "efforts": None,
             "service_tiers": None,
+            "default_service_tier": None,
             "provider": None,
         }
     ]

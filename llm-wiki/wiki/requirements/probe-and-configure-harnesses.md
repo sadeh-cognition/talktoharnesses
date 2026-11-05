@@ -58,12 +58,22 @@ Capabilities advertise tiers as efforts are advertised: each model's
 `service_tiers`, empty means none) and a harness-wide list. Codex lists each
 model's `serviceTiers` from the app-server model list, today `priority`
 labelled Fast on every model, and its harness-wide tiers are the default
-model's. Codex passes the tier as `serviceTier` when it starts and resumes a
-thread, so every turn runs on it; a harness naming no tier leaves Codex on
-its configured default. Other kinds advertise none. Splits check efforts in
-their probes, but the proxy checks the tier against the configured model's
-advertised tiers for every kind, after `POST /harnesses/{id}/probe`, before a
-switch, and after the probe that launches a session, failing with
+model's. A listed tier without an id is skipped with a warning rather than
+failing the probe of every Codex harness. A model whose catalog default
+(`defaultServiceTier`) is not the standard tier advertises it as
+`default_service_tier` and also offers the standard tier, Codex's `default`
+(labelled Standard), so a harness can still choose standard speed; Codex
+documents `default` as standard speed for a turn's tier, and no live run has
+yet started a thread on it. Codex passes the tier as `serviceTier` when it
+starts and resumes a thread, so every turn runs on it; a harness naming no
+tier, or an empty one (stored as none), leaves Codex on the model's catalog
+default. A thread on a tier refuses, with `provider_incompatible` before the
+turn starts, a per-turn model the probe lists without that tier, and a resume
+whose recorded session model lacks it resumes on the configured model. Other
+kinds advertise none. Splits check efforts in their probes; the proxy checks
+the tier against the configured model's advertised tiers for every kind in
+the remote adapter's probe, which every harness probe and launch passes
+through, and against the stored probe before a switch, failing with
 `provider_incompatible`. The conversation snapshot publishes the binding's
 tier. The proxy leaves an unset tier out of split requests, so earlier split
 images keep working until a harness names one; capabilities and models now
@@ -104,7 +114,7 @@ No gap remains against the documented floor-and-probe contract.
 - `tth-*/src/tth_*/harness/compatibility.py`
 - `tth-*/src/tth_*/data/compatibility/*.json`
 - `src/talktoharnesses/django/api/routes.py`
-- `tth-types/src/tth_types/harness.py` (`HarnessServiceTierInfo`, `HarnessModelInfo.service_tiers`, `HarnessCapabilities.service_tiers`, `HarnessConfiguration.service_tier`), `src/talktoharnesses/providers/effort.py` (`effective_service_tiers`, `validate_service_tier`), `tth-codex/src/tth_codex/harness/probe.py` (`_service_tiers`), `tth-codex/src/tth_codex/harness/adapter.py` (`BrokerAsyncCodex.thread_start`, `thread_resume`)
+- `tth-types/src/tth_types/harness.py` (`HarnessServiceTierInfo`, `HarnessModelInfo.service_tiers`, `HarnessModelInfo.default_service_tier`, `HarnessCapabilities.service_tiers`, `HarnessConfiguration.service_tier`), `src/talktoharnesses/providers/effort.py` (`effective_service_tiers`, `validate_service_tier`), `src/talktoharnesses/remote/adapter.py` (`RemoteHarnessAdapter.probe`), `src/talktoharnesses/application/service.py` (`create_harness`, `_validate_switch_target`), `tth-codex/src/tth_codex/harness/probe.py` (`_service_tiers`, `_catalog_default_tier`), `tth-codex/src/tth_codex/harness/adapter.py` (`BrokerAsyncCodex.thread_start`, `thread_resume`, `CodexAdapter._offers_tier`)
 
 ## Test evidence
 
@@ -123,7 +133,7 @@ No gap remains against the documented floor-and-probe contract.
 - `tests/unit/django/test_sandbox_store.py`
 - `tests/live/test_*_sandbox_live.py` (`tests/live/test_opencode_sandbox_live.py` requires a labelled `opencode` provider)
 - `tests/test_render_supported.py`
-- `tests/unit/application/test_service_tier.py`, `tests/unit/django/test_api.py` (`test_create_harness_service_tier_round_trip`), `tth-codex/tests/harness/test_probe.py` (`test_probe_advertises_each_models_service_tiers`, `test_codex_model_discovery_rejects_a_malformed_service_tier_list`), `tth-codex/tests/harness/test_adapter.py` (`test_start_and_resume_run_on_the_configured_service_tier`), `tth-codex/tests/harness/test_broker_client.py`
+- `tests/unit/application/test_service_tier.py`, `tests/unit/remote/test_remote_adapter.py` (`test_probe_refuses_a_tier_the_model_does_not_offer`), `tests/unit/django/test_api.py` (`test_create_harness_service_tier_round_trip`), `tth-codex/tests/harness/test_probe.py` (`test_probe_advertises_each_models_service_tiers`, `test_codex_model_discovery_skips_a_tier_without_an_id`, `test_a_non_standard_catalog_default_tier_also_offers_standard`), `tth-codex/tests/harness/test_adapter.py` (`test_start_and_resume_run_on_the_configured_service_tier`, `test_a_turn_model_without_the_threads_tier_is_refused_up_front`, `test_resume_skips_a_recorded_model_without_the_threads_tier`), `tth-codex/tests/harness/test_broker_client.py`
 
 ## Related
 

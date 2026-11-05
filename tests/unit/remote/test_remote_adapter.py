@@ -247,6 +247,20 @@ async def test_probe_passes_workspace_paths_to_endpoint_provider() -> None:
     assert endpoints.required_paths == ("/work", "/work-extra")
 
 
+async def test_probe_refuses_a_tier_the_model_does_not_offer() -> None:
+    """Every probe, the harness's and each launch's, passes through here."""
+    split = FakeSplit(kind=HarnessKind.CODEX)
+    adapter = _adapter(split)
+    with pytest.raises(DomainError) as exc:
+        await adapter.probe(
+            HarnessConfiguration(
+                kind=HarnessKind.CODEX, working_directory="/work", service_tier="priority"
+            )
+        )
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert exc.value.details == {"service_tier": "priority", "advertised_service_tiers": []}
+
+
 async def test_probe_caches_launch_and_advisory() -> None:
     split = FakeSplit()
     adapter = _adapter(split)

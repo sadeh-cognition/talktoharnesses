@@ -79,8 +79,9 @@ class HarnessConfigurationBody(BaseModel):
         description=(
             "Provider service tier the conversation runs on, such as Codex's "
             "`priority` (shown as Fast). Values must be advertised by the "
-            "selected model's `service_tiers`; omit it for the provider's "
-            "default tier."
+            "selected model's `service_tiers`; omit it (or send an empty "
+            "string) for the model's `default_service_tier`, else the "
+            "provider's standard tier."
         ),
     )
     yolo: bool = Field(

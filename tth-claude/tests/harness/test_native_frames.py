@@ -332,3 +332,10 @@ def test_a_conversation_reset_fails_the_session_plainly() -> None:
         )
     assert failure.value.code is ErrorCode.PROTOCOL_ERROR
     assert "reset" in failure.value.message
+
+
+def test_an_sdk_without_its_private_stream_is_incompatible() -> None:
+    client = ClaudeSDKClient.__new__(ClaudeSDKClient)
+    with pytest.raises(DomainError) as exc:
+        native_transport(client)
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE

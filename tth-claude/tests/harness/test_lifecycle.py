@@ -643,6 +643,49 @@ async def test_close_settles_a_blocked_background_interrupt_before_disconnect(
 
 
 @pytest.mark.asyncio
+async def test_close_during_a_public_interrupt_answers_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its caller was never cancelled, so close must not raise CancelledError there."""
+    adapter, session, client = await scripted_session(monkeypatch)
+    entered = asyncio.Event()
+
+    async def interrupt() -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(client, "interrupt", interrupt)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
+    stopping = asyncio.create_task(adapter.interrupt(session))
+    await asyncio.wait_for(entered.wait(), 2.0)
+    await adapter.close(session)
+    await asyncio.wait_for(stopping, 2.0)
+    assert client.disconnected
+    assert not adapter._interrupt_tasks
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_interrupt_caller_is_still_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await scripted_session(monkeypatch)
+    entered = asyncio.Event()
+
+    async def interrupt() -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(client, "interrupt", interrupt)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
+    stopping = asyncio.create_task(adapter.interrupt(session))
+    await asyncio.wait_for(entered.wait(), 2.0)
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
 async def test_a_delayed_stop_settles_before_the_next_prompt_is_admitted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

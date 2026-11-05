@@ -1742,3 +1742,20 @@ companion worktree Git mounts. Updated the HTTP API map and wiki index.
   [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
   [Harness instance](domain/harness-instance.md) and
   [Conversation](domain/conversation.md).
+
+## [2026-11-05] review | Service tier review fixes on master
+
+Against baseline `1de4fd6` plus the service tier feature and this working tree:
+
+- Service tiers: the tier check moved into the remote adapter's probe, which
+  every harness probe and launch passes through; an empty tier is stored as
+  none; Codex skips a tier without an id, advertises a model's non-standard
+  catalog default (`default_service_tier`) with the standard tier `default`
+  beside it, refuses a per-turn model without the thread's tier before the
+  turn, and resumes on the configured model when the recorded one lacks it.
+- Claude Code: a close while an interrupt is in flight answers the interrupt
+  instead of cancelling its caller; a CLI that reports no lifecycle holds the
+  next turn at most 5 s for leftovers instead of retiring the session; an SDK
+  without its private stream is `provider_incompatible`.
+- Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md)
+  and [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md).

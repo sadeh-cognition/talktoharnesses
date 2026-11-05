@@ -22,6 +22,10 @@ from tth_claude.harness.schemas import (
 logger = logging.getLogger(__name__)
 _LIFECYCLE_TIMEOUT = 30.0
 _LEFTOVER_TIMEOUT = 60.0
+# How long a new turn waits for leftovers while the CLI has reported no
+# lifecycle at all this session. A CLI that reports none never ends a leftover
+# either, so past this the turn starts, each result ending its turn.
+_UNREPORTED_LEFTOVER_GRACE = 5.0
 _FINAL_STATES = frozenset({"completed", "cancelled"})
 
 
@@ -52,6 +56,8 @@ class TurnLifecycle:
         # Whether the CLI reported any of the turn's messages: a CLI that
         # reports none leaves each result to end the turn.
         self._turn_reported = False
+        # Whether the CLI reported any message's lifecycle this session.
+        self._lifecycle_seen = False
         # Messages an ended turn left; the native turns the CLI runs for them
         # belong to no turn, and each is interrupted as it starts.
         self._leftovers: set[str] = set()
@@ -176,16 +182,37 @@ class TurnLifecycle:
         The new turn's prompt would queue behind their native turns, whose
         messages would land in it. Each is interrupted as it starts, so they
         end within seconds. A deadline failure requires retiring the session,
-        since late output cannot safely be assigned to another turn.
+        since late output cannot safely be assigned to another turn. A CLI that
+        has reported no lifecycle this session would never end a leftover
+        either: past ``_UNREPORTED_LEFTOVER_GRACE`` the turn starts, each
+        result ending its turn as before lifecycle reports.
         """
         if self._no_leftovers.is_set():
             return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _LEFTOVER_TIMEOUT
+        waiter = asyncio.ensure_future(self._no_leftovers.wait())
         try:
-            await asyncio.wait_for(self._no_leftovers.wait(), _LEFTOVER_TIMEOUT)
-        except TimeoutError as exc:
-            raise DomainError(
-                ErrorCode.PROTOCOL_ERROR, "claude never ended leftover user messages"
-            ) from exc
+            done, _ = await asyncio.wait(
+                {waiter}, timeout=min(_UNREPORTED_LEFTOVER_GRACE, _LEFTOVER_TIMEOUT)
+            )
+            if not done and self._lifecycle_seen:
+                done, _ = await asyncio.wait({waiter}, timeout=max(0.0, deadline - loop.time()))
+        finally:
+            waiter.cancel()
+        if done:
+            return
+        if not self._lifecycle_seen:
+            logger.warning(
+                "claude reported no message lifecycle; starting the turn without waiting "
+                "for %d leftover user messages",
+                len(self._leftovers),
+            )
+            self._leftovers.clear()
+            self._no_leftovers.set()
+            self._leftover_stop_sent = False
+            return
+        raise DomainError(ErrorCode.PROTOCOL_ERROR, "claude never ended leftover user messages")
 
     def _on_result(self, result: ClaudeResultMessage) -> None:
         """End the turn on a native turn's result, or hold it while its messages run."""
@@ -213,6 +240,7 @@ class TurnLifecycle:
 
     async def _on_lifecycle(self, report: ClaudeCommandLifecycle) -> None:
         command = report.command_uuid
+        self._lifecycle_seen = True
         if command in self._turn_commands:
             self._turn_reported = True
         if report.state == "started":

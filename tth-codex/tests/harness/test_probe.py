@@ -166,16 +166,36 @@ async def test_probe_advertises_each_models_service_tiers(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("service_tiers", ("fast", [_tier(None)], [_tier("")]))
-async def test_codex_model_discovery_rejects_a_malformed_service_tier_list(
-    service_tiers: object,
-) -> None:
-    sdk = _sdk_with_response(
-        [_model("gpt-5.6-sol", service_tiers=cast(list[object], service_tiers))]
-    )
+async def test_codex_model_discovery_rejects_a_service_tier_list_that_is_not_a_list() -> None:
+    sdk = _sdk_with_response([_model("gpt-5.6-sol", service_tiers=cast(list[object], "fast"))])
     with pytest.raises(DomainError) as exc:
         await probe_mod._discover_models(sdk, "/tmp")
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier_id", (None, ""))
+async def test_codex_model_discovery_skips_a_tier_without_an_id(tier_id: object) -> None:
+    """One malformed optional tier must not fail the probe of every Codex harness."""
+    sdk = _sdk_with_response(
+        [_model("gpt-5.6-sol", service_tiers=[_tier(tier_id), _tier("priority", "Fast", "")])]
+    )
+    models, _default = await probe_mod._discover_models(sdk, "/tmp")
+    assert models[0].service_tiers == (HarnessServiceTierInfo(id="priority", label="Fast"),)
+
+
+@pytest.mark.asyncio
+async def test_a_non_standard_catalog_default_tier_also_offers_standard() -> None:
+    model = _model("gpt-5.6-sol", service_tiers=[_tier("priority", "Fast", "")])
+    model.default_service_tier = "priority"
+    plain = _model("gpt-plain", service_tiers=[_tier("priority", "Fast", "")])
+    plain.default_service_tier = "default"
+    models, _default = await probe_mod._discover_models(_sdk_with_response([model, plain]), "/tmp")
+    assert models[0].default_service_tier == "priority"
+    assert [tier.id for tier in models[0].service_tiers or ()] == ["default", "priority"]
+    # A catalog default that is the standard tier changes nothing.
+    assert models[1].default_service_tier is None
+    assert [tier.id for tier in models[1].service_tiers or ()] == ["priority"]
 
 
 @pytest.mark.parametrize(

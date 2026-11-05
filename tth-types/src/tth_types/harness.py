@@ -56,6 +56,9 @@ class HarnessModelInfo(BaseModel):
     efforts: tuple[HarnessEffortInfo, ...] | None = None
     # None inherits provider-wide service tiers; an empty tuple means none.
     service_tiers: tuple[HarnessServiceTierInfo, ...] | None = None
+    # The tier the model runs on when a configuration names none, where that
+    # is not the provider's standard tier (Codex's catalog default).
+    default_service_tier: str | None = None
     # The id of the provider in ``HarnessCapabilities.providers`` serving the
     # model; None where the harness offers no choice of provider.
     provider: str | None = Field(default=None, min_length=1)
@@ -128,7 +131,8 @@ class HarnessConfiguration(BaseModel):
     mode: str | None = None
     effort: str | None = None
     # A service tier the selected model advertises; None runs on the
-    # provider's default tier.
+    # model's default tier (``HarnessModelInfo.default_service_tier``, else
+    # the provider's standard one).
     service_tier: str | None = None
     yolo: bool = False
     sandbox_policy: SandboxPolicyRef | None = None
