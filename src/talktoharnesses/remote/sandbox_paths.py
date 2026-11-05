@@ -5,12 +5,25 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from typing import NamedTuple
+
+
+class GitLocation(NamedTuple):
+    """Where Git keeps a checkout's state.
+
+    ``git_dir`` is the checkout's own Git directory and ``common`` its
+    repository's common Git directory: they differ in a linked worktree and
+    match in the main checkout.
+    """
+
+    git_dir: str
+    common: str
 
 
 def repository_directory(root: Path) -> str | None:
     """Blocking; the common Git directory of the repository ``root`` is in."""
     found = git_directories(root)
-    return found[1] if found is not None else None
+    return found.common if found is not None else None
 
 
 def main_checkout_git_directory(checkout: str | Path) -> str:
@@ -22,12 +35,9 @@ def main_checkout_git_directory(checkout: str | Path) -> str:
     return str(Path(checkout) / ".git")
 
 
-def git_directories(path: Path) -> tuple[str, str] | None:
-    """Blocking; the Git directory of the checkout ``path`` is in and its
-    repository's common Git directory, or None outside a repository.
-
-    The two differ in a linked worktree and match in the main checkout.
-    """
+def git_directories(path: Path) -> GitLocation | None:
+    """Blocking; where Git keeps the state of the checkout ``path`` is in,
+    or None outside a repository."""
     result = subprocess.run(
         [
             "git",
@@ -56,4 +66,4 @@ def git_directories(path: Path) -> tuple[str, str] | None:
     if result.returncode != 0 or len(lines) != 2:
         return None
     git_dir, common = (str(Path(line).resolve()) for line in lines)
-    return git_dir, common
+    return GitLocation(git_dir, common)

@@ -17,17 +17,21 @@ from talktoharnesses.remote.mount_plan import (
     ReadOnlyPath,
     RunDirectory,
 )
+from talktoharnesses.remote.sandbox_paths import GitLocation
 
 ROOT = Path("/work/project")
 SDK = "/work/sdk"
 # Each path's Git directory and common Git directory, as Git would report them.
 GIT = {
-    "/work/project/vendor/lib": ("/work/project/vendor/lib/.git", "/work/project/vendor/lib/.git"),
-    "/work/project/.worktrees/sdk": ("/work/sdk/.git/worktrees/sdk", "/work/sdk/.git"),
-    "/work/project-feat": ("/work/project/.git/worktrees/feat", "/work/project/.git"),
-    "/work/sdk": ("/work/sdk/.git", "/work/sdk/.git"),
-    "/work/sdk-run": ("/work/sdk/.git/worktrees/sdk-run", "/work/sdk/.git"),
-    "/work/other": ("/work/other/.git", "/work/other/.git"),
+    "/work/project": GitLocation("/work/project/.git", "/work/project/.git"),
+    "/work/project/vendor/lib": GitLocation(
+        "/work/project/vendor/lib/.git", "/work/project/vendor/lib/.git"
+    ),
+    "/work/project/.worktrees/sdk": GitLocation("/work/sdk/.git/worktrees/sdk", "/work/sdk/.git"),
+    "/work/project-feat": GitLocation("/work/project/.git/worktrees/feat", "/work/project/.git"),
+    "/work/sdk": GitLocation("/work/sdk/.git", "/work/sdk/.git"),
+    "/work/sdk-run": GitLocation("/work/sdk/.git/worktrees/sdk-run", "/work/sdk/.git"),
+    "/work/other": GitLocation("/work/other/.git", "/work/other/.git"),
 }
 
 
@@ -41,19 +45,19 @@ def rules(*, companions: bool = True, run_directories: bool = False) -> MountRul
     )
 
 
-def git_directories(path: Path) -> tuple[str, str] | None:
+def git_lookup(path: Path) -> GitLocation | None:
     return GIT.get(str(path))
 
 
 def classify(
     rules: MountRules, path: str, *, working_directory: bool = False, asked: list[str] | None = None
 ) -> MountOutcome:
-    def fake(candidate: Path) -> tuple[str, str] | None:
+    def fake(candidate: Path) -> GitLocation | None:
         if asked is not None:
             asked.append(str(candidate))
-        return git_directories(candidate)
+        return git_lookup(candidate)
 
-    return rules.classify(Path(path), working_directory=working_directory, git_directories=fake)
+    return rules.classify(Path(path), working_directory=working_directory, git_lookup=fake)
 
 
 @pytest.mark.parametrize("companions", [False, True])
@@ -70,7 +74,9 @@ def test_one_rule_order_whether_or_not_companions_are_configured(companions: boo
 
 def test_git_is_asked_under_the_root_only_when_companions_could_claim_the_path() -> None:
     asked: list[str] = []
-    classify(rules(companions=False), "/work/project/vendor/lib", asked=asked)
+    under_root = ("/work/project", "/work/project/vendor/lib", "/work/project/.worktrees/sdk")
+    for path in under_root:
+        assert classify(rules(companions=False), path, asked=asked) == ProjectPath()
     assert asked == []
     classify(rules(), "/work/project/vendor/lib", asked=asked)
     assert asked == ["/work/project/vendor/lib"]
@@ -103,7 +109,7 @@ def test_a_run_directory_needs_the_policy_and_no_repository(enabled: bool) -> No
 def test_the_plan_mounts_each_outcome_and_orders_parents_first() -> None:
     plan = rules().plan(
         ("/work/project", "/work/project-feat", "/work/sdk-run", "/work/project/.worktrees/sdk"),
-        git_directories,
+        git_lookup,
     )
     assert [(m.destination, m.read_only) for m in plan.mounts] == [
         ("/work/deps", True),
@@ -114,7 +120,7 @@ def test_the_plan_mounts_each_outcome_and_orders_parents_first() -> None:
         ("/work/sdk/.git", False),
     ]
     with pytest.raises(DomainError, match="main checkout") as failure:
-        rules().plan(("/work/project", SDK), git_directories)
+        rules().plan(("/work/project", SDK), git_lookup)
     assert failure.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED
 
 

@@ -7,9 +7,7 @@ from dataclasses import dataclass, field
 from uuid import uuid4
 
 from tth_types.enums import HarnessKind
-from tth_types.harness import HarnessConfiguration, LaunchSnapshot
-
-from tests.releases import compatible_release
+from tth_types.harness import HarnessConfiguration
 
 
 @dataclass
@@ -107,13 +105,4 @@ def harness_config() -> HarnessConfiguration:
         kind=HarnessKind.CODEX,
         working_directory="/tmp",
         effort="high",
-    )
-
-
-def launch_snapshot() -> LaunchSnapshot:
-    return LaunchSnapshot(
-        harness_version=compatible_release().sdk_version,
-        working_directory="/tmp",
-        adapter_version="2026.8.1",
-        capabilities=compatible_release().to_harness_capabilities(),
     )

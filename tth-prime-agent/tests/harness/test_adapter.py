@@ -184,29 +184,14 @@ async def test_start_submit_steer_and_close(monkeypatch: pytest.MonkeyPatch) -> 
 async def test_extension_ui_dialogs_are_cancelled_and_notices_ignored(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("tth_prime_agent.harness.adapter.probe_prime_agent", compatible_probe)
     process = _FakePrimeProcess()
-    adapter = PrimeAgentAdapter()
-    adapter.bind_process(process)  # type: ignore[arg-type]
-    await adapter.probe(_config())
-    session = await adapter.start(
-        StartSessionRequest(
-            conversation_id=uuid4(),
-            binding_id=uuid4(),
-            configuration=_config(),
-            launch=launch_snapshot(),
-        )
-    )
+    adapter, session = await _session(monkeypatch, process, None)
     await process._emit({"type": "extension_ui_request", "id": "n1", "method": "notify"})
     await process._emit({"type": "extension_ui_request", "id": "s1", "method": "setStatus"})
     await process._emit(
         {"type": "extension_ui_request", "id": "q1", "method": "select", "options": ["a"]}
     )
-    turn_id = uuid4()
-    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="finish"))
-    async for event in adapter.events(session):
-        if getattr(event, "type", None) == "turn_completed":
-            break
+    await _turn(adapter, session, None)
     answers = [c for c in process.commands if c["type"] == "extension_ui_response"]
     assert answers == [{"type": "extension_ui_response", "id": "q1", "cancelled": True}]
     await adapter.close(session)

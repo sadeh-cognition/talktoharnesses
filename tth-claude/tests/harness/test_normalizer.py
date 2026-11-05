@@ -116,8 +116,7 @@ def test_thinking_tool_result_and_terminal_variants() -> None:
     assert any(isinstance(e, TurnFailedPayload) and "boom" in e.message for e in failed)
 
     n.begin_turn(uuid4())
-    n.request_interrupt()
-    interrupted = n.on_message(
+    interrupted = n.finish_turn(
         ClaudeResultMessage(
             subtype="error",
             session_id="sess-1",
@@ -126,7 +125,8 @@ def test_thinking_tool_result_and_terminal_variants() -> None:
             stop_reason=None,
             result=None,
             usage=None,
-        )
+        ),
+        interrupted=True,
     )
     assert any(isinstance(e, TurnInterruptedPayload) for e in interrupted)
 
@@ -183,8 +183,8 @@ def test_permission_request_mapping() -> None:
         tool_name="Read", tool_input={"file_path": "/repo/a"}, interaction_id=uuid4()
     )
     assert read[0].request.summary == "Claude tool permission: Read"  # type: ignore[attr-defined]
-    assert n.fail_active_turn(error_code="x", message="y")
-    assert n.fail_active_turn(error_code="x", message="y") == []
+    assert n.fail_active_turn(error_code="x", message="y", interrupted=False)
+    assert n.fail_active_turn(error_code="x", message="y", interrupted=False) == []
 
 
 @pytest.mark.parametrize(
@@ -476,16 +476,15 @@ def test_reported_cost_precedes_terminal_event(outcome: str, amount: float) -> N
     normalizer = ClaudeNormalizer()
     turn_id = uuid4()
     normalizer.begin_turn(turn_id)
-    if outcome == "interrupted":
-        normalizer.request_interrupt()
 
-    events = normalizer.on_message(
+    events = normalizer.finish_turn(
         ClaudeResultMessage(
             subtype=outcome,
             session_id="session",
             is_error=outcome != "success",
             total_cost_usd=amount,
-        )
+        ),
+        interrupted=outcome == "interrupted",
     )
 
     assert events[:-1] == [CostUpdatedPayload(turn_id=turn_id, cost=str(amount), currency="USD")]

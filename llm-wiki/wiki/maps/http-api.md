@@ -26,7 +26,7 @@ The Django Ninja API is mounted at `/api/v1`. Health, readiness, and OpenAPI doc
 - Search and retention.
 - SSE event stream with `Last-Event-ID` replay, including the `workspace_setup_started` / `workspace_setup_completed` events that bracket a sandbox's repo-declared setup; a failing setup ends the turn with `workspace_setup_failed` (409 on direct HTTP surfaces).
 
-- [Project sandbox policies](../requirements/project-sandbox-policies.md): read-only background probes, reconciled credential mounts, and complete recorded companion identities required for resolution.
+- [Project sandbox policies](../requirements/project-sandbox-policies.md): read-only background probes, reconciled credential mounts, and companion repositories whose main checkouts mount read-only and whose linked worktrees mount writable with a Git directory derived as `<checkout>/.git`, never recorded or discovered.
 
 ## Related
 

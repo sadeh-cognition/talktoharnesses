@@ -9,8 +9,8 @@ import pytest
 from tth_types.adapter import ResumeSessionRequest, StartSessionRequest
 from tth_types.harness import HarnessConfiguration
 
-from tests.harness.fakes import FakeCodex, harness_config, launch_snapshot
-from tests.releases import compatible_release
+from tests.harness.fakes import FakeCodex, harness_config
+from tests.releases import compatible_release, launch_snapshot
 from tth_codex.harness.codex_home import CodexHomeGate
 
 

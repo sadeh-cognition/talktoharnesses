@@ -40,7 +40,8 @@ from tth_types.harness import (
     LaunchSnapshot,
 )
 
-from tests.harness.fakes import FakeCodex, harness_config, launch_snapshot
+from tests.harness.fakes import FakeCodex, harness_config
+from tests.releases import launch_snapshot
 from tth_codex.harness.adapter import CodexAdapter
 from tth_codex.harness.normalizer import CodexNormalizer
 from tth_codex.harness.schemas import (

@@ -10,7 +10,7 @@ tags:
   - capability/adapters
   - status/implemented
 last_verified: 2026-11-05
-verified_against_commit: 7e5e995c5b22f0348111d3ea6d7d037d3fcb428e
+verified_against_commit: cd81820ec18e4b0a8653d2d3353e6c0de806ed8b
 ---
 
 # Steer, Interrupt, and Switch Harness

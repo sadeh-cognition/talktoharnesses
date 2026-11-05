@@ -1,6 +1,6 @@
 """Compatible identities for behavioral tests, derived from packaged data."""
 
-from tth_types.harness import HarnessConfiguration
+from tth_types.harness import HarnessCapabilities, HarnessConfiguration, LaunchSnapshot
 
 from tth_codex.harness.compatibility import (
     CodexReleaseRecord,
@@ -16,7 +16,19 @@ def compatible_release() -> CodexReleaseRecord:
     )
 
 
-async def compatible_probe(config: HarnessConfiguration):
+async def compatible_probe(
+    config: HarnessConfiguration,
+) -> tuple[HarnessCapabilities, CodexReleaseRecord]:
     del config
     release = compatible_release()
     return release.to_harness_capabilities(), release
+
+
+def launch_snapshot() -> LaunchSnapshot:
+    capabilities = compatible_release().to_harness_capabilities()
+    return LaunchSnapshot(
+        harness_version=capabilities.version,
+        working_directory="/tmp",
+        adapter_version=load_codex_compatibility().adapter_version,
+        capabilities=capabilities,
+    )

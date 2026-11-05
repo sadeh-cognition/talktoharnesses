@@ -497,7 +497,7 @@ async def test_resolution_never_discovers_a_companion_checkouts_git_directory(
 
     looked_up: list[Path] = []
 
-    def git_directories(path: Path) -> tuple[str, str] | None:
+    def git_directories(path: Path) -> sandbox_paths.GitLocation | None:
         looked_up.append(path)
         return sandbox_paths.git_directories(path)
 

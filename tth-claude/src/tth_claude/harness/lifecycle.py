@@ -63,16 +63,15 @@ class TurnLifecycle:
         self._held: ClaudeResultMessage | None = None
         self._held_timer: asyncio.TimerHandle | None = None
         # Set by a user interrupt, even with no turn active; only a new
-        # submission (``clear_interrupt``) clears it. It stops a turn whose
-        # prompt has not reached the CLI yet.
-        self._interrupt_pending = False
+        # submission (``clear_interrupt``) clears it. It ends the active turn as
+        # interrupted, and stops a turn whose prompt has not reached the CLI yet.
+        self._interrupted = False
 
     def begin(self, turn_id: UUID, command: str) -> bool:
         """Begin the turn whose prompt is ``command``; False if an interrupt ended it."""
         self._normalizer.begin_turn(turn_id)
-        if self._interrupt_pending:
+        if self._interrupted:
             # Interrupted before its prompt reached the CLI: the turn ends here.
-            self._normalizer.request_interrupt()
             self.fail("interrupted", "claude turn interrupted")
             return False
         self._cancel_held_timer()
@@ -101,17 +100,20 @@ class TurnLifecycle:
 
     def interrupt(self) -> None:
         """Record the user's interrupt for the active turn, or the next one."""
-        self._interrupt_pending = True
-        self._normalizer.request_interrupt()
+        self._interrupted = True
         if self._held is not None:
             # Between native turns nothing runs for the CLI to stop, and the
             # turn's steers would start one: the turn ends on its last result.
             self._finish_turn(self._held)
 
+    def mark_interrupted(self) -> None:
+        """The CLI stops the active turn itself (a cancelled approval): it ends interrupted."""
+        if self._normalizer.turn_active:
+            self._interrupted = True
+
     def clear_interrupt(self) -> None:
         """A new submission begins, or the interrupt never reached the CLI."""
-        self._interrupt_pending = False
-        self._normalizer.cancel_interrupt()
+        self._interrupted = False
 
     def fail(
         self, error_code: str, message: str, *, stop: bool = False, publish: bool = True
@@ -121,28 +123,30 @@ class TurnLifecycle:
         ``publish`` False drops its terminal events, for a caller that
         receives the error itself.
         """
-        events = self._normalizer.fail_active_turn(error_code=error_code, message=message)
+        events = self._normalizer.fail_active_turn(
+            error_code=error_code, message=message, interrupted=self._interrupted
+        )
         self._end_turn(events if publish else [], stop=stop)
 
-    async def on_native(self, message: NativeMessage) -> list[HarnessEvent]:
-        """Take one CLI message; returns the events to publish in order."""
+    async def on_native(self, message: NativeMessage) -> None:
+        """Take one CLI message, publishing its events through ``emit`` in order."""
         if isinstance(message, ClaudeCommandLifecycle):
             await self._on_lifecycle(message)
-            return []
+            return
         if not self._normalizer.turn_active:
             # A leftover's native turn (interrupted as it starts), or what
             # trails a turn that ended early. Its end lets the next one be
             # interrupted too.
             if isinstance(message, ClaudeResultMessage):
                 self._leftover_stop_sent = False
-            return []
+            return
         if self._held is not None and not isinstance(message, ClaudeSystemMessage):
             # Another native turn of the turn runs: the held result was not its last.
             self._continue_held()
         if isinstance(message, ClaudeResultMessage):
             self._on_result(message)
-            return []
-        return self._normalizer.on_message(message)
+        else:
+            self._emit(self._normalizer.on_message(message))
 
     def close(self) -> None:
         self._prompt_command = None
@@ -174,7 +178,7 @@ class TurnLifecycle:
     def _on_result(self, result: ClaudeResultMessage) -> None:
         """End the turn on a native turn's result, or hold it while its messages run."""
         if (
-            self._normalizer.interrupt_requested
+            self._interrupted
             or result.is_error
             or not self._turn_commands
             or not self._turn_reported
@@ -240,7 +244,7 @@ class TurnLifecycle:
         self._held = None
         self._cancel_held_timer()
         try:
-            events = self._normalizer.on_message(result)
+            events = self._normalizer.finish_turn(result, interrupted=self._interrupted)
         except DomainError as exc:
             self._retire(exc)
             return

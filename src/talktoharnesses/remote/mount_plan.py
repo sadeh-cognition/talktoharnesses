@@ -15,10 +15,16 @@ from pathlib import Path
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 
-# Blocking; the Git directory of the checkout a path is in and its
-# repository's common Git directory, or None outside a repository
-# (see sandbox_paths.git_directories).
-GitDirectories = Callable[[Path], tuple[str, str] | None]
+from talktoharnesses.remote.sandbox_paths import GitLocation
+
+# Blocking; where Git keeps the state of the checkout a path is in, or None
+# outside a repository (see sandbox_paths.git_directories).
+GitLookup = Callable[[Path], GitLocation | None]
+
+_NOT_ADMITTED = (
+    "Workspace is not in this project, a linked worktree of it or of a "
+    "companion repository, or a run directory the policy admits."
+)
 
 
 @dataclass(frozen=True)
@@ -87,7 +93,7 @@ class MountRules:
     companions: Mapping[str, str]
 
     def classify(
-        self, path: Path, *, working_directory: bool, git_directories: GitDirectories
+        self, path: Path, *, working_directory: bool, git_lookup: GitLookup
     ) -> MountOutcome:
         """Blocking; one resolved ``path``, by one rule order whether or not
         companions are configured.
@@ -99,35 +105,32 @@ class MountRules:
         if not working_directory and any(path.is_relative_to(r) for r in self.read_only_roots):
             return ReadOnlyPath()
         inside = path.is_relative_to(self.project_root)
-        # Without companions nothing under the root classifies differently,
-        # so Git is not asked there.
-        found = git_directories(path) if self.companions or not inside else None
-        git_dir, common = found if found is not None else (None, None)
-        if common is not None and common in self.companions.values():
-            if git_dir == common:
+        if inside and not self.companions:
+            # No companion can claim it, so Git is not asked.
+            return ProjectPath()
+        found = git_lookup(path)
+        if found is not None and found.common in self.companions.values():
+            if found.git_dir == found.common:
                 return Denied(
                     "A companion repository's main checkout cannot be a writable workspace."
                 )
-            return CompanionWorktree(str(path), common)
+            return CompanionWorktree(str(path), found.common)
         if inside:
             return ProjectPath()
-        if common is None and self.run_directories and is_run_directory(path, self.project_root):
-            return RunDirectory(str(path))
-        if common is not None and common == self.repository:
+        if found is None:
+            if self.run_directories and is_run_directory(path, self.project_root):
+                return RunDirectory(str(path))
+            return Denied(_NOT_ADMITTED)
+        if found.common == self.repository:
             return ProjectWorktree(str(path))
-        return Denied(
-            "Workspace is not in this project, a linked worktree of it or of a "
-            "companion repository, or a run directory the policy admits."
-        )
+        return Denied(_NOT_ADMITTED)
 
-    def plan(self, paths: tuple[str, ...], git_directories: GitDirectories) -> MountPlan:
+    def plan(self, paths: tuple[str, ...], git_lookup: GitLookup) -> MountPlan:
         """Blocking; the binds for resolved ``paths``, the working directory first."""
         root = self.project_root
         writable = {str(root)}
         for index, raw in enumerate(paths):
-            outcome = self.classify(
-                Path(raw), working_directory=index == 0, git_directories=git_directories
-            )
+            outcome = self.classify(Path(raw), working_directory=index == 0, git_lookup=git_lookup)
             match outcome:
                 case Denied(reason):
                     raise DomainError(ErrorCode.SANDBOX_PATH_NOT_MOUNTED, reason)

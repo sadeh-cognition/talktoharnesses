@@ -26,6 +26,7 @@ from tth_types.harness import (
 
 from tests.releases import compatible_probe, launch_snapshot
 from tth_claude.harness.adapter import ClaudeAdapter
+from tth_claude.harness.schemas import ClaudeResultMessage
 
 
 def _turn_adapter() -> tuple[ClaudeAdapter, HarnessSession]:
@@ -422,4 +423,9 @@ async def test_cancel_marks_the_turn_interrupted() -> None:
     result = await _ask(adapter, session, "Bash", {"command": "ls"}, ApprovalDecision.CANCEL)
     assert getattr(result, "interrupt", None) is True
     # The CLI's error result for the interrupted turn then ends it as interrupted.
-    assert adapter._normalizer._interrupt_requested is True
+    await adapter._lifecycle.on_native(
+        ClaudeResultMessage(subtype="error_during_execution", session_id="claude-1", is_error=True)
+    )
+    events = adapter.events(session)
+    terminal = await asyncio.wait_for(anext(events), timeout=1.0)
+    assert getattr(terminal, "type", None) == "turn_interrupted"

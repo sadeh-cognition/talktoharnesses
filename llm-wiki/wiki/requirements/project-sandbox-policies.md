@@ -9,7 +9,7 @@ tags:
   - type/requirement
   - status/implemented
 last_verified: 2026-11-05
-verified_against_commit: 7e5e995c5b22f0348111d3ea6d7d037d3fcb428e
+verified_against_commit: cd81820ec18e4b0a8653d2d3353e6c0de806ed8b
 ---
 
 # Project sandbox policies
@@ -273,8 +273,15 @@ invalid bind-mount sources that a Docker Desktop restart can leave behind.
 ## Implementation evidence
 
 `tth-types/src/tth_types/sandbox.py`, `src/talktoharnesses/gateway/`,
-`src/talktoharnesses/remote/scoped_sandboxes.py` (scope identity, with the
-isolation key), `tth-types/src/tth_types/harness.py` (`isolation_key`),
+`src/talktoharnesses/remote/scoped_sandboxes.py` (`ScopedSandboxManager`:
+policy lookup, operator, credential and private-state screening, and scope
+identity with the isolation key),
+`src/talktoharnesses/remote/mount_plan.py` (`MountRules.classify`: the rule
+order for one workspace path; `MountRules.plan`; `MountPlan.for_roots`: the
+read-only/writable overlap check and parent-before-child bind order),
+`src/talktoharnesses/remote/sandbox_paths.py` (`main_checkout_git_directory`:
+a companion's derived `<checkout>/.git`; `git_directories`: what Git reports
+for a requested path), `tth-types/src/tth_types/harness.py` (`isolation_key`),
 `src/talktoharnesses/remote/adapter.py` (`configuration_for_split`),
 `src/talktoharnesses/remote/isolated_sandbox.py`,
 `src/talktoharnesses/remote/mcp_relay.py`,
@@ -285,8 +292,6 @@ read),
 `src/talktoharnesses/remote/host_paths.py` (bind sources for a proxy in a
 container, see [Deployment](../operations/deployment.md)), and
 `src/talktoharnesses/django/sandbox_policies.py`.
-The recorded commit is the inspected baseline; this page describes the associated
-uncommitted worktree changes.
 
 ## Test evidence
 

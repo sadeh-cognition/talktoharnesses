@@ -153,7 +153,7 @@ async def test_a_steer_goes_to_the_cli_as_a_user_message(
     # runs a leading "/" nor expands "@path" in it, while the prompt keeps both.
     assert len({m["uuid"] for m in client.streamed}) == 2
     assert [m.get("client_composed") for m in client.streamed] == [None, True]
-    # Handed over after a tool result (CLI 2.1.316's order): one native turn.
+    # Handed over after a tool result (the floor CLI's order): one native turn.
     client.queued("more")
     client.started("more")
     client.say("m1", "did both")

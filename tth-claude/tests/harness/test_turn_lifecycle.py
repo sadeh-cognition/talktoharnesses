@@ -81,8 +81,8 @@ async def _steered_turn_with_held_result(lifecycle: TurnLifecycle, recorder: Rec
     assert lifecycle.begin(turn_id, "prompt")
     await lifecycle.on_native(_report("prompt", "started"))
     lifecycle.add("steer")
-    recorder.emit(await lifecycle.on_native(_say("m1", "story")))
-    assert await lifecycle.on_native(_result()) == []
+    await lifecycle.on_native(_say("m1", "story"))
+    await lifecycle.on_native(_result())
     await lifecycle.on_native(_report("prompt", "completed"))
     # The result is held: the steer may still run as the turn's next native turn.
     assert recorder.terminals() == []
@@ -94,11 +94,12 @@ async def test_a_held_result_continues_when_the_turn_runs_another_native_turn() 
     lifecycle, recorder = _lifecycle()
     turn_id = await _steered_turn_with_held_result(lifecycle, recorder)
     # A system message neither continues nor ends the held result.
-    assert await lifecycle.on_native(ClaudeSystemMessage(subtype="init")) == []
-    assert recorder.terminals() == []
+    published = len(recorder.events)
+    await lifecycle.on_native(ClaudeSystemMessage(subtype="init"))
+    assert len(recorder.events) == published
     await lifecycle.on_native(_report("steer", "started"))
-    recorder.emit(await lifecycle.on_native(_say("m2", "and more")))
-    assert await lifecycle.on_native(_result()) == []
+    await lifecycle.on_native(_say("m2", "and more"))
+    await lifecycle.on_native(_result())
     assert recorder.terminals() == []
     await lifecycle.on_native(_report("steer", "completed"))
     assert recorder.terminals() == [("turn_completed", turn_id)]
@@ -150,7 +151,9 @@ async def test_leftover_messages_of_one_native_turn_share_one_stop() -> None:
     await lifecycle.on_native(_report("s2", "started"))
     assert recorder.stops == 1
     # Its output belongs to no turn.
-    assert await lifecycle.on_native(_say("stray", "stray")) == []
+    published = len(recorder.events)
+    await lifecycle.on_native(_say("stray", "stray"))
+    assert len(recorder.events) == published
     await lifecycle.on_native(_result(is_error=True))
     await lifecycle.on_native(_report("s1", "cancelled"))
     await lifecycle.on_native(_report("s2", "cancelled"))
@@ -186,6 +189,19 @@ async def test_an_interrupt_before_a_turn_ends_it_until_cleared() -> None:
     lifecycle.clear_interrupt()
     assert lifecycle.begin(uuid4(), "next")
     assert recorder.terminals() == [("turn_interrupted", interrupted)]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_approval_ends_the_turn_interrupted() -> None:
+    lifecycle, recorder = _lifecycle()
+    # With no turn active there is nothing for the CLI to stop.
+    lifecycle.mark_interrupted()
+    turn_id = uuid4()
+    assert lifecycle.begin(turn_id, "prompt")
+    lifecycle.mark_interrupted()
+    # The CLI stops the turn and reports an error result for it.
+    await lifecycle.on_native(_result(is_error=True))
+    assert recorder.terminals() == [("turn_interrupted", turn_id)]
 
 
 @pytest.mark.asyncio

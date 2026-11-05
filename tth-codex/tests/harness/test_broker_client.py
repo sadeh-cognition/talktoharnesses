@@ -10,11 +10,8 @@ import pytest
 from tth_types.adapter import StartSessionRequest
 from tth_types.enums import ApprovalDecision
 
-from tests.harness.fakes import (
-    FakeCodex,
-    harness_config,
-    launch_snapshot,
-)
+from tests.harness.fakes import FakeCodex, harness_config
+from tests.releases import launch_snapshot
 from tth_codex.harness import adapter as adapter_mod
 from tth_codex.harness.adapter import CodexAdapter
 

@@ -575,7 +575,7 @@ class ClaudeAdapter:
                 try:
                     async for message in self._native_messages():
                         failures = 0
-                        await self._emit_many(await self._lifecycle.on_native(message))
+                        await self._lifecycle.on_native(message)
                         if self._closed:
                             return
                 except DomainError:
@@ -655,7 +655,7 @@ class ClaudeAdapter:
         if answer.decision is ApprovalDecision.CANCEL:
             # The deny's ``interrupt`` stops the CLI's turn; without the mark
             # its error result would end the turn as failed, not interrupted.
-            self._normalizer.request_interrupt()
+            self._lifecycle.mark_interrupted()
         if answer.decision is not ApprovalDecision.ALLOW_SESSION:
             return self._to_permission_result(answer.decision)
         self._session_grants.add(_grant_key(tool_name, tool_input))
@@ -768,10 +768,6 @@ class ClaudeAdapter:
             message="denied by talktoharnesses",
             interrupt=decision is ApprovalDecision.CANCEL,
         )
-
-    async def _emit_many(self, events: list[HarnessEvent]) -> None:
-        for event in events:
-            await self._event_q.put(event)
 
     def _emit_now(self, events: list[HarnessEvent]) -> None:
         for event in events:

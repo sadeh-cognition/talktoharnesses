@@ -85,7 +85,6 @@ class ClaudeNormalizer:
         self._has_assistant_message = False
         self._reasoning_id: UUID | None = None
         self._reasoning_text = ""
-        self._interrupt_requested = False
         self._tools: dict[str, UUID] = {}
         self._tool_names: dict[str, str] = {}
         self._seen_native_ids: set[str] = set()
@@ -111,7 +110,6 @@ class ClaudeNormalizer:
         self._has_assistant_message = False
         self._reasoning_id = None
         self._reasoning_text = ""
-        self._interrupt_requested = False
         self._usage.reset()
         self._carried = None
 
@@ -144,17 +142,6 @@ class ClaudeNormalizer:
             return []
         return self._close_open_streams()
 
-    @property
-    def interrupt_requested(self) -> bool:
-        return self._interrupt_requested
-
-    def request_interrupt(self) -> None:
-        if self._active_turn_id is not None:
-            self._interrupt_requested = True
-
-    def cancel_interrupt(self) -> None:
-        self._interrupt_requested = False
-
     def import_seen(
         self,
         native_ids: frozenset[str],
@@ -181,7 +168,7 @@ class ClaudeNormalizer:
                 if isinstance(block, ClaudeToolResultBlock)
                 for event in self._tool_result(block)
             ]
-        return self._result(msg)
+        return self.finish_turn(msg, interrupted=False)
 
     def on_permission_request(
         self,
@@ -261,12 +248,14 @@ class ClaudeNormalizer:
             )
         ]
 
-    def fail_active_turn(self, *, error_code: str, message: str) -> list[HarnessEvent]:
-        """Close open streams and fail the active turn."""
+    def fail_active_turn(
+        self, *, error_code: str, message: str, interrupted: bool
+    ) -> list[HarnessEvent]:
+        """Close open streams and fail the active turn, or end it as ``interrupted``."""
         if self._active_turn_id is None:
             return []
         events = self._close_open_streams()
-        if self._interrupt_requested:
+        if interrupted:
             events.append(
                 TurnInterruptedPayload(turn_id=self._active_turn_id, reason="interrupted")
             )
@@ -279,7 +268,6 @@ class ClaudeNormalizer:
                 )
             )
         self._active_turn_id = None
-        self._interrupt_requested = False
         return events
 
     def _assistant(self, msg: ClaudeAssistantMessage) -> list[HarnessEvent]:
@@ -411,7 +399,8 @@ class ClaudeNormalizer:
             )
         ]
 
-    def _result(self, msg: ClaudeResultMessage) -> list[HarnessEvent]:
+    def finish_turn(self, msg: ClaudeResultMessage, *, interrupted: bool) -> list[HarnessEvent]:
+        """End the active turn on its result, as ``interrupted`` when the user stopped it."""
         if self._active_turn_id is None:
             raise DomainError(ErrorCode.INVALID_STATE, "result without active turn")
         self._check_session(msg)
@@ -436,7 +425,7 @@ class ClaudeNormalizer:
                     currency="USD",
                 )
             )
-        if self._interrupt_requested:
+        if interrupted:
             events.append(
                 TurnInterruptedPayload(turn_id=self._active_turn_id, reason="interrupted")
             )
@@ -458,7 +447,6 @@ class ClaudeNormalizer:
                 )
             )
         self._active_turn_id = None
-        self._interrupt_requested = False
         return events
 
     def _check_session(self, msg: ClaudeResultMessage) -> None:

@@ -9,7 +9,11 @@ from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration
 
+from tests.releases import compatible_release
 from tth_codex.harness import probe as probe_mod
+from tth_codex.harness.compatibility import load_codex_compatibility
+
+_FLOOR = load_codex_compatibility().floor
 
 
 class _Config:
@@ -31,7 +35,7 @@ def _sdk_with_response(data: list[object]) -> SimpleNamespace:
         async def models(self) -> SimpleNamespace:
             return SimpleNamespace(data=data)
 
-    return SimpleNamespace(__version__="0.163.0", AsyncCodex=_Client, CodexConfig=_Config)
+    return SimpleNamespace(__version__=_FLOOR.sdk_version, AsyncCodex=_Client, CodexConfig=_Config)
 
 
 def _model(
@@ -67,11 +71,11 @@ async def test_probe_matches_pinned_release(monkeypatch: pytest.MonkeyPatch) -> 
             ]
         ),
     )
-    monkeypatch.setattr(probe_mod, "_runtime_version", lambda: "0.163.0")
+    monkeypatch.setattr(probe_mod, "_runtime_version", lambda: _FLOOR.runtime_version)
     caps, release = await probe_mod.probe_codex(
         HarnessConfiguration(kind=HarnessKind.CODEX, working_directory="/tmp")
     )
-    assert release.id == "codex-openai-codex-0.163.0"
+    assert release.id == compatible_release().id
     assert caps.supports_resume is True
     assert [(model.id, model.label) for model in caps.models] == [("gpt-5.6-sol", "GPT-5.6-Sol")]
     assert [effort.id for effort in caps.efforts] == ["low", "medium", "high"]
@@ -109,7 +113,7 @@ async def test_probe_advertises_the_configured_mode_alias(
         "_import_openai_codex",
         lambda: _sdk_with_response([_model("gpt-5.6-sol", is_default=True)]),
     )
-    monkeypatch.setattr(probe_mod, "_runtime_version", lambda: "0.163.0")
+    monkeypatch.setattr(probe_mod, "_runtime_version", lambda: _FLOOR.runtime_version)
     caps, _release = await probe_mod.probe_codex(
         HarnessConfiguration(kind=HarnessKind.CODEX, working_directory="/tmp", mode=mode)
     )
@@ -160,9 +164,9 @@ def test_import_and_runtime_version_helpers(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(
         probe_mod,
         "_import_openai_codex",
-        lambda: SimpleNamespace(__version__="0.163.0"),
+        lambda: SimpleNamespace(__version__=_FLOOR.sdk_version),
     )
-    assert probe_mod._import_openai_codex().__version__ == "0.163.0"
+    assert probe_mod._import_openai_codex().__version__ == _FLOOR.sdk_version
 
     def _missing_import() -> object:
         raise DomainError(
@@ -178,13 +182,13 @@ def test_import_and_runtime_version_helpers(monkeypatch: pytest.MonkeyPatch) -> 
     def version(name: str) -> str:
         if name == "openai-codex-cli-bin":
             raise importlib.metadata.PackageNotFoundError(name)
-        return "0.163.0"
+        return _FLOOR.runtime_version
 
     monkeypatch.setattr(importlib.metadata, "version", version)
     # Restore real helper body for runtime version fallback.
     monkeypatch.undo()
     monkeypatch.setattr(importlib.metadata, "version", version)
-    assert probe_mod._runtime_version() == "0.163.0"
+    assert probe_mod._runtime_version() == _FLOOR.runtime_version
 
 
 @pytest.mark.asyncio
@@ -199,7 +203,9 @@ async def test_discovery_failure_reports_cause() -> None:
         async def __aexit__(self, *_args: object) -> None:
             return None
 
-    sdk = SimpleNamespace(__version__="0.163.0", AsyncCodex=_FailingClient, CodexConfig=_Config)
+    sdk = SimpleNamespace(
+        __version__=_FLOOR.sdk_version, AsyncCodex=_FailingClient, CodexConfig=_Config
+    )
 
     with pytest.raises(DomainError) as exc:
         await probe_mod._discover_models(sdk, "/tmp")

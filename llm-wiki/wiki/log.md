@@ -1696,4 +1696,19 @@ companion worktree Git mounts. Updated the HTTP API map and wiki index.
 - Correction to the first 2026-11-01 entry: a companion's own checkout is
   mounted read-only (since the second 2026-11-01 entry); it is only never a
   writable workspace.
-- Updated [Project sandbox policies](requirements/project-sandbox-policies.md).
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md),
+  the [wiki index](index.md) and the [HTTP API map](maps/http-api.md).
+
+## [2026-11-05] repair | Re-verify steer, sandbox policy and deployment pages
+
+- Re-verified [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md) and
+  [Deployment](operations/deployment.md) against
+  `cd81820ec18e4b0a8653d2d3353e6c0de806ed8b`, the first commit that holds every
+  test, symbol and storage model they cite; their earlier stamps named commits
+  without them.
+- Project sandbox policies now cites `mount_plan.py` and `sandbox_paths.py`,
+  which own path classification, the overlap check, bind order and the derived
+  companion `<checkout>/.git`.
+- Correction to the Claude turn ownership entry above: `TurnLifecycle` now
+  publishes every event itself and holds the turn's only interrupt flag.

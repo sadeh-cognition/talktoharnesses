@@ -8,8 +8,8 @@ from uuid import uuid4
 import pytest
 from tth_types.adapter import HarnessSession, StartSessionRequest
 
-from tests.harness.fakes import FakeCodex, harness_config, launch_snapshot
-from tests.releases import compatible_probe, compatible_release
+from tests.harness.fakes import FakeCodex, harness_config
+from tests.releases import compatible_probe, compatible_release, launch_snapshot
 from tth_codex.harness.adapter import CodexAdapter
 
 
