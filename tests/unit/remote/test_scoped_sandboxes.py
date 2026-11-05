@@ -9,9 +9,8 @@ from tests.sandbox_policy_fixtures import git_repo, git_worktree, save_policy
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration
-from tth_types.sandbox import SandboxPolicy, SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
+from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
-from talktoharnesses.django.models import SandboxPolicyRevisionRecord
 from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.django.sandbox_store import DjangoSandboxStore
 from talktoharnesses.remote import sandbox_paths
@@ -491,43 +490,19 @@ async def test_resolution_never_discovers_a_companion_checkouts_git_directory(
     sdk = git_repo(tmp_path / "sdk")
     sdk_run = git_worktree(sdk, tmp_path / "sdk-run-1", "run-1")
     revision = await save_policy(root, companion_repositories=(str(sdk),))
-
-    def no_discovery(path: Path) -> None:
-        pytest.fail(f"resolution must not discover the Git directory of {path}")
-
     looked_up: list[Path] = []
 
     def git_directories(path: Path) -> sandbox_paths.GitLocation | None:
+        # Resolution's only Git seam. A companion's Git directory is derived
+        # from its checkout (``main_checkout_git_directory``), never asked.
         looked_up.append(path)
         return sandbox_paths.git_directories(path)
 
-    monkeypatch.setattr(sandbox_paths, "repository_directory", no_discovery)
-    monkeypatch.setattr(
-        "talktoharnesses.django.sandbox_policies.repository_directory", no_discovery
-    )
     monkeypatch.setattr("talktoharnesses.remote.scoped_sandboxes.git_directories", git_directories)
     sandbox = await scoped_manager(tmp_path).for_configuration(codex(revision, root, sdk_run))
     assert str(sdk / ".git") in sandbox.mount_plan.writable_roots
     # Git is asked only about the requested paths, never the companion checkout.
     assert looked_up == [root, sdk_run]
-
-
-@pytest.mark.django_db(transaction=True)
-async def test_a_conflicting_revision_denies_the_companion_main_checkout(tmp_path: Path) -> None:
-    """A revision saved before the project-repository rule, whose companion is
-    the project's main checkout, still never mounts that checkout writable."""
-    main = git_repo(tmp_path / "project")
-    linked = git_worktree(main, tmp_path / "project-run", "run")
-    revision = await save_policy(linked)
-    conflicting = SandboxPolicy(project_root=str(linked), companion_repositories=(str(main),))
-    await SandboxPolicyRevisionRecord.objects.filter(policy_id=revision.ref.id).aupdate(
-        rules=conflicting.model_dump(mode="json")
-    )
-    manager = scoped_manager(tmp_path)
-    for working, workspaces in ((main, ()), (linked, (main,))):
-        with pytest.raises(DomainError, match="main checkout") as failure:
-            await manager.for_configuration(codex(revision, working, *workspaces))
-        assert failure.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED
 
 
 @pytest.mark.django_db(transaction=True)

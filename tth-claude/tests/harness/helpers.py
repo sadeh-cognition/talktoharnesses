@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from tth_types.adapter import (
@@ -23,6 +23,13 @@ def harness_config() -> HarnessConfiguration:
         working_directory="/tmp",
         effort="medium",
     )
+
+
+def begin_turn(adapter: ClaudeAdapter) -> UUID:
+    """Begin a turn through its owner, as ``submit`` does before sending the prompt."""
+    turn_id = uuid4()
+    assert adapter._lifecycle.begin(turn_id, str(uuid4()))  # pyright: ignore[reportPrivateUsage]
+    return turn_id
 
 
 async def scripted_session(

@@ -87,7 +87,7 @@ def test_thinking_tool_result_and_terminal_variants() -> None:
         isinstance(e, ToolCompletedPayload) and e.outcome is ToolOutcome.SUCCESS for e in completed
     )
 
-    terminal = n.on_message(
+    terminal = n.finish_turn(
         ClaudeResultMessage(
             subtype="success",
             session_id="sess-1",
@@ -95,14 +95,15 @@ def test_thinking_tool_result_and_terminal_variants() -> None:
             stop_reason="end_turn",
             result="done",
             usage={"input_tokens": 1, "output_tokens": 2, "total_tokens": 3},
-        )
+        ),
+        interrupted=False,
     )
     assert any(isinstance(e, ReasoningCompletedPayload) for e in terminal)
     assert any(isinstance(e, UsageUpdatedPayload) for e in terminal)
     assert any(isinstance(e, TurnCompletedPayload) for e in terminal)
 
     n.begin_turn(uuid4())
-    failed = n.on_message(
+    failed = n.finish_turn(
         ClaudeResultMessage(
             subtype="error",
             session_id="sess-1",
@@ -111,7 +112,8 @@ def test_thinking_tool_result_and_terminal_variants() -> None:
             stop_reason=None,
             result=None,
             usage=None,
-        )
+        ),
+        interrupted=False,
     )
     assert any(isinstance(e, TurnFailedPayload) and "boom" in e.message for e in failed)
 
@@ -132,7 +134,7 @@ def test_thinking_tool_result_and_terminal_variants() -> None:
 
     n.begin_turn(uuid4())
     with pytest.raises(DomainError) as mismatch:
-        n.on_message(
+        n.finish_turn(
             ClaudeResultMessage(
                 subtype="success",
                 session_id="other",
@@ -140,12 +142,13 @@ def test_thinking_tool_result_and_terminal_variants() -> None:
                 stop_reason="end_turn",
                 result="x",
                 usage=None,
-            )
+            ),
+            interrupted=False,
         )
     assert mismatch.value.code is ErrorCode.PROTOCOL_ERROR
 
     with pytest.raises(DomainError):
-        ClaudeNormalizer().on_message(
+        ClaudeNormalizer().finish_turn(
             ClaudeResultMessage(
                 subtype="success",
                 session_id="s",
@@ -153,7 +156,8 @@ def test_thinking_tool_result_and_terminal_variants() -> None:
                 stop_reason="end_turn",
                 result="x",
                 usage=None,
-            )
+            ),
+            interrupted=False,
         )
 
     assert _as_int(3) == 3
@@ -356,7 +360,7 @@ def test_assistant_message_usage_accumulates_and_the_result_replaces_it() -> Non
     # A re-delivered message must not be counted twice.
     assert not [e for e in assistant("m2", 20, 5) if isinstance(e, UsageUpdatedPayload)]
 
-    terminal = normalizer.on_message(
+    terminal = normalizer.finish_turn(
         ClaudeResultMessage(
             subtype="success",
             session_id="sess-1",
@@ -365,7 +369,8 @@ def test_assistant_message_usage_accumulates_and_the_result_replaces_it() -> Non
                 "output_tokens": 9,
                 "cache_read_input_tokens": 8,
             },
-        )
+        ),
+        interrupted=False,
     )
     final = next(e for e in terminal if isinstance(e, UsageUpdatedPayload))
     # The result reports the turn's authoritative total, superseding the
@@ -383,7 +388,7 @@ def test_model_usage_is_aggregated_without_inventing_total() -> None:
     turn_id = uuid4()
     normalizer.begin_turn(turn_id)
 
-    events = normalizer.on_message(
+    events = normalizer.finish_turn(
         ClaudeResultMessage(
             subtype="success",
             session_id="sess-1",
@@ -401,7 +406,8 @@ def test_model_usage_is_aggregated_without_inventing_total() -> None:
                     "cacheReadInputTokens": 6,
                 },
             },
-        )
+        ),
+        interrupted=False,
     )
 
     usage = next(event for event in events if isinstance(event, UsageUpdatedPayload))
@@ -425,13 +431,14 @@ def test_unrecognized_model_usage_falls_back_to_top_level_usage(
     normalizer.set_session("sess-1")
     normalizer.begin_turn(uuid4())
 
-    events = normalizer.on_message(
+    events = normalizer.finish_turn(
         ClaudeResultMessage(
             subtype="success",
             session_id="sess-1",
             usage={"input_tokens": 10, "output_tokens": 3},
             model_usage=model_usage,
-        )
+        ),
+        interrupted=False,
     )
 
     usage = next(event for event in events if isinstance(event, UsageUpdatedPayload))
@@ -444,13 +451,14 @@ def test_unrecognized_usage_is_omitted() -> None:
     normalizer.set_session("sess-1")
     normalizer.begin_turn(uuid4())
 
-    events = normalizer.on_message(
+    events = normalizer.finish_turn(
         ClaudeResultMessage(
             subtype="success",
             session_id="sess-1",
             usage={"unrecognized": 10},
             model_usage={"claude": {"unrecognized": 20}},
-        )
+        ),
+        interrupted=False,
     )
 
     assert not any(isinstance(event, UsageUpdatedPayload) for event in events)
@@ -500,13 +508,14 @@ def test_reported_cost_precedes_terminal_event(outcome: str, amount: float) -> N
 def test_missing_or_invalid_cost_is_not_reported(amount: float | None) -> None:
     normalizer = ClaudeNormalizer()
     normalizer.begin_turn(uuid4())
-    events = normalizer.on_message(
+    events = normalizer.finish_turn(
         ClaudeResultMessage(
             subtype="success",
             session_id="session",
             total_cost_usd=amount,
             usage={"input_tokens": 3, "output_tokens": 1},
-        )
+        ),
+        interrupted=False,
     )
     assert len(events) == 2
     assert isinstance(events[0], UsageUpdatedPayload)
@@ -528,14 +537,15 @@ def test_completed_message_names_the_model_that_wrote_it() -> None:
                 session_id="sess-1",
             )
         )
-        terminal = n.on_message(
+        terminal = n.finish_turn(
             ClaudeResultMessage(
                 subtype="success",
                 session_id="sess-1",
                 is_error=False,
                 stop_reason="end_turn",
                 result="hello",
-            )
+            ),
+            interrupted=False,
         )
         return [e.model for e in terminal if isinstance(e, AssistantMessageCompletedPayload)]
 
@@ -560,10 +570,31 @@ def test_a_steered_turn_adds_up_its_queries_usage_and_ends_once() -> None:
 
     first = result(10, 3)
     held = normalizer.continue_after(first)
-    assert normalizer.turn_active
+    assert normalizer.active_turn_id == turn_id
     assert [e.type for e in held] == ["usage_updated"]
-    terminal = normalizer.on_message(result(12, 2))
+    terminal = normalizer.finish_turn(result(12, 2), interrupted=False)
     usage = next(e for e in terminal if isinstance(e, UsageUpdatedPayload))
     assert (usage.turn_id, usage.input_tokens, usage.output_tokens) == (turn_id, 22, 5)
     assert [e.type for e in terminal][-1] == "turn_completed"
-    assert not normalizer.turn_active
+    assert normalizer.active_turn_id is None
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        ClaudeResultMessage(subtype="success", session_id="sess-1"),
+        {"type": "result", "subtype": "success", "session_id": "sess-1"},
+    ],
+)
+def test_a_result_never_ends_the_turn_through_on_message(
+    result: ClaudeResultMessage | dict[str, object],
+) -> None:
+    """Only ``finish_turn`` ends a turn, so its caller always decides ``interrupted``."""
+    normalizer = ClaudeNormalizer()
+    normalizer.set_session("sess-1")
+    turn_id = uuid4()
+    normalizer.begin_turn(turn_id)
+    with pytest.raises(DomainError, match="finish_turn") as rejected:
+        normalizer.on_message(result)  # pyrefly: ignore[bad-argument-type]
+    assert rejected.value.code is ErrorCode.INVALID_STATE
+    assert normalizer.active_turn_id == turn_id

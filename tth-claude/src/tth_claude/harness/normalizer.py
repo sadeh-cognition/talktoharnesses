@@ -46,7 +46,6 @@ from tth_types.usage import TurnUsage, UsageFields
 
 from tth_claude.harness.schemas import (
     ClaudeAssistantMessage,
-    ClaudeMessage,
     ClaudeResultMessage,
     ClaudeSystemMessage,
     ClaudeTextBlock,
@@ -67,6 +66,10 @@ _FILE_TOOL_TARGETS: dict[str, tuple[str, FileOperation]] = {
     "MultiEdit": ("file_path", FileOperation.MODIFY),
     "NotebookEdit": ("notebook_path", FileOperation.MODIFY),
 }
+
+
+# What a turn carries besides its result, which only ``finish_turn`` takes.
+TurnMessage = ClaudeSystemMessage | ClaudeAssistantMessage | ClaudeUserMessage
 
 
 def _stable_uuid(native_key: str) -> UUID:
@@ -114,8 +117,9 @@ class ClaudeNormalizer:
         self._carried = None
 
     @property
-    def turn_active(self) -> bool:
-        return self._active_turn_id is not None
+    def active_turn_id(self) -> UUID | None:
+        """The turn being normalized; ``TurnLifecycle`` alone asks."""
+        return self._active_turn_id
 
     def continue_after(self, msg: ClaudeResultMessage) -> list[HarnessEvent]:
         """Close a query's result without ending the turn: a steer runs as the next query.
@@ -153,7 +157,8 @@ class ClaudeNormalizer:
     def export_seen(self) -> tuple[frozenset[str], frozenset[str]]:
         return frozenset(self._seen_native_ids), frozenset(self._seen_offsets)
 
-    def on_message(self, raw: dict[str, Any] | ClaudeMessage) -> list[HarnessEvent]:
+    def on_message(self, raw: dict[str, Any] | TurnMessage) -> list[HarnessEvent]:
+        """Normalize a message within a turn; a result ends it through ``finish_turn``."""
         msg = raw if not isinstance(raw, dict) else parse_claude_message(raw)
         if isinstance(msg, ClaudeSystemMessage):
             return []
@@ -168,7 +173,8 @@ class ClaudeNormalizer:
                 if isinstance(block, ClaudeToolResultBlock)
                 for event in self._tool_result(block)
             ]
-        return self.finish_turn(msg, interrupted=False)
+        # Only the lifecycle knows whether the user interrupted the turn.
+        raise DomainError(ErrorCode.INVALID_STATE, "results end turns through finish_turn")
 
     def on_permission_request(
         self,

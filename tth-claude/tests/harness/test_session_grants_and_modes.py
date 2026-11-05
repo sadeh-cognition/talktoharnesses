@@ -24,6 +24,7 @@ from tth_types.harness import (
     InteractionAnswer,
 )
 
+from tests.harness.helpers import begin_turn
 from tests.releases import compatible_probe, launch_snapshot
 from tth_claude.harness.adapter import ClaudeAdapter
 from tth_claude.harness.schemas import ClaudeResultMessage
@@ -39,7 +40,7 @@ def _turn_adapter() -> tuple[ClaudeAdapter, HarnessSession]:
     )
     adapter._session = session
     adapter._normalizer.set_session("claude-1")
-    adapter._normalizer.begin_turn(uuid4())
+    begin_turn(adapter)
     return adapter, session
 
 
@@ -295,7 +296,7 @@ async def _open(
     await adapter.close(session)
     if in_turn:
         # The hook decides by mode only inside a turn; outside one it denies all.
-        adapter._normalizer.begin_turn(uuid4())  # pyright: ignore[reportPrivateUsage]
+        begin_turn(adapter)
     return clients[0].options, session
 
 

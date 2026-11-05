@@ -23,7 +23,7 @@ from tth_types.harness import (
 )
 
 from tests.claude_transport import FakeClaudeClient, fake_client_adapter, option_get
-from tests.harness.helpers import harness_config
+from tests.harness.helpers import begin_turn, harness_config
 from tests.releases import compatible_probe, launch_snapshot
 from tth_claude.harness.adapter import ClaudeAdapter
 
@@ -124,7 +124,7 @@ async def test_can_use_tool_and_answer_interaction() -> None:
     )
     adapter._session = session
     adapter._normalizer.set_session("claude-1")
-    adapter._normalizer.begin_turn(uuid4())
+    begin_turn(adapter)
 
     task = asyncio.create_task(
         adapter._can_use_tool(
@@ -231,7 +231,7 @@ async def test_yolo_keeps_structured_question_callback_on_create_and_resume(
     write = {"tool_name": "Write", "tool_input": {"file_path": "/tmp/a", "content": "x"}}
     outside = await hook(write, "tool-1", None)
     assert outside["hookSpecificOutput"]["permissionDecision"] == "deny"
-    adapter._normalizer.begin_turn(uuid4())  # pyright: ignore[reportPrivateUsage]
+    begin_turn(adapter)
     inside = await hook(write, "tool-2", None)
     assert inside == {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
     await adapter.close(session)
@@ -267,7 +267,7 @@ async def test_yolo_routes_ask_user_question_and_auto_allows_other_tools() -> No
     )
     adapter._session = session
     adapter._normalizer.set_session("claude-1")
-    adapter._normalizer.begin_turn(uuid4())
+    begin_turn(adapter)
 
     allowed = await adapter._can_use_tool_yolo(
         "Bash",
@@ -336,7 +336,7 @@ async def test_default_publishes_ask_user_question_as_a_structured_question() ->
     )
     adapter._session = session
     adapter._normalizer.set_session("claude-1")
-    adapter._normalizer.begin_turn(uuid4())
+    begin_turn(adapter)
     tool_input = {
         "questions": [
             {

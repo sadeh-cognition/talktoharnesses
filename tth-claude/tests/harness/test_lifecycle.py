@@ -2,20 +2,24 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import cast
 from uuid import uuid4
 
 import pytest
 from tth_types.adapter import (
+    HarnessInteractionRequest,
     HarnessSession,
     SteerRequest,
     TurnRequest,
 )
+from tth_types.enums import ApprovalDecision
 from tth_types.errors import DomainError
 from tth_types.events import (
     TurnFailedPayload,
     UsageUpdatedPayload,
 )
+from tth_types.harness import InteractionAnswer
 
 from tests.claude_transport import ScriptedClaudeClient, option_get
 from tests.harness.helpers import (
@@ -63,7 +67,7 @@ async def test_completed_prompt_send_cleanup_cannot_end_the_next_turn(
         release.set()
     with pytest.raises(asyncio.CancelledError if cancelled else ConnectionError):
         await first
-    assert adapter._normalizer.turn_active
+    assert adapter._lifecycle.active
     assert client.interrupts == 0
     client.started("next")
     client.say("new", "safe reply")
@@ -597,7 +601,7 @@ async def test_a_drain_deadline_retires_the_session_before_late_output(
         await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="later"))
     assert client.prompts == ["hi", "more"]
     assert adapter._reader_task is None
-    assert not adapter._normalizer.turn_active
+    assert not adapter._lifecycle.active
     while not adapter._event_q.empty():
         assert adapter._event_q.get_nowait() is None
     await adapter.close(session)
@@ -683,7 +687,7 @@ async def test_a_rejected_prompt_clears_membership_and_held_timer(
     client.query_error = ConnectionError("not sent")
     with pytest.raises(ConnectionError):
         await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
-    assert not adapter._normalizer.turn_active
+    assert not adapter._lifecycle.active
     assert client.interrupts == 0
     client.query_error = None
     # Nothing was left to drain: the next prompt goes out at once.
@@ -739,4 +743,44 @@ async def test_an_uncertain_send_stays_owned_until_native_completion(
     client.result()
     client.completed("next")
     assert texts(await turn_events(adapter, session)) == ["safe reply"]
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_a_stale_cancel_after_a_stream_failure_leaves_the_next_turn_uninterrupted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await scripted_session(monkeypatch)
+    failed = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=failed, prompt="hi"))
+    client.started("hi")
+    approval = asyncio.create_task(
+        adapter._can_use_tool("Bash", {"command": "ls"}, SimpleNamespace(tool_use_id="tool-1"))
+    )
+    request = await asyncio.wait_for(adapter._event_q.get(), timeout=1.0)
+    assert isinstance(request, HarnessInteractionRequest)
+    # The stream fails with the approval still pending: nothing resolves it.
+    client.fail(ConnectionError("stream failed"))
+    assert getattr((await turn_events(adapter, session))[-1], "type", None) == "turn_failed"
+    client.result(interrupted=True)
+    client.cancelled("hi")
+    following = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=following, prompt="next"))
+    await adapter.answer_interaction(
+        session,
+        InteractionAnswer(
+            interaction_id=request.payload.interaction_id, decision=ApprovalDecision.CANCEL
+        ),
+    )
+    await asyncio.wait_for(approval, timeout=1.0)
+    client.started("next")
+    client.say("m2", "safe")
+    client.result()
+    client.completed("next")
+    events = await turn_events(adapter, session)
+    assert texts(events) == ["safe"]
+    assert (getattr(events[-1], "type", None), getattr(events[-1], "turn_id", None)) == (
+        "turn_completed",
+        following,
+    )
     await adapter.close(session)

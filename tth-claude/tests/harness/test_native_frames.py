@@ -1,4 +1,4 @@
-"""Raw CLI frames cross the same typed boundary for SDK and fake transports."""
+"""Raw CLI frames cross one typed boundary, ``parse_native_frame``, whatever the transport."""
 
 from collections.abc import AsyncIterator
 from typing import cast
@@ -11,7 +11,7 @@ from tth_types.errors import DomainError
 from tth_types.events import ToolCompletedPayload, ToolStartedPayload
 
 from tth_claude.harness.adapter import ClaudeAdapter
-from tth_claude.harness.native_frames import native_transport, parse_native_frame
+from tth_claude.harness.native_frames import NativeMessage, native_transport, parse_native_frame
 from tth_claude.harness.normalizer import ClaudeNormalizer
 from tth_claude.harness.schemas import (
     ClaudeAssistantMessage,
@@ -32,17 +32,30 @@ class Transport:
             yield frame
 
 
-async def through_transport(frames: list[dict[str, object]], sdk: bool):
-    """Read ``frames`` from a real SDK client's raw stream, or from a fake client's own."""
-    if sdk:
-        adapter = ClaudeAdapter()
-        client = ClaudeSDKClient.__new__(ClaudeSDKClient)
-        client._query = cast(object, Transport(frames))
-    else:
-        adapter = ClaudeAdapter(transport_resolver=lambda client: client)
-        client = Transport(frames)
+def parsed(frames: list[dict[str, object]]) -> list[NativeMessage]:
+    """The messages ``frames`` carry, without the frames the boundary skips."""
+    return [message for frame in frames if (message := parse_native_frame(frame)) is not None]
+
+
+@pytest.mark.asyncio
+async def test_the_adapter_reads_raw_frames_from_a_real_sdk_client() -> None:
+    command = str(uuid4())
+    client = ClaudeSDKClient.__new__(ClaudeSDKClient)
+    client._query = cast(
+        object,
+        Transport(
+            [
+                {"type": "command_lifecycle", "command_uuid": command, "state": "started"},
+                {"type": "system", "subtype": "init", "session_id": "s1"},
+            ]
+        ),
+    )
+    adapter = ClaudeAdapter()
     adapter._client = client
-    return [m async for m in adapter._native_messages()]
+    messages = [m async for m in adapter._native_messages()]
+    assert [type(m) for m in messages] == [ClaudeCommandLifecycle, ClaudeSystemMessage]
+    assert isinstance(messages[0], ClaudeCommandLifecycle)
+    assert messages[0].command_uuid == command
 
 
 @pytest.mark.asyncio
@@ -59,8 +72,7 @@ async def test_an_sdk_client_without_a_message_stream_is_incompatible() -> None:
     assert through_adapter.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
 
 
-@pytest.mark.asyncio
-async def test_raw_stream_preserves_lifecycle_usage_and_unknown_frame_policy() -> None:
+def test_raw_stream_preserves_lifecycle_usage_and_unknown_frame_policy() -> None:
     command = str(uuid4())
     frames: list[dict[str, object]] = [
         {"type": "command_lifecycle", "command_uuid": command, "state": "started", "uuid": "u1"},
@@ -99,9 +111,8 @@ async def test_raw_stream_preserves_lifecycle_usage_and_unknown_frame_policy() -
         },
         {"type": "command_lifecycle", "command_uuid": command, "state": "completed", "uuid": "u5"},
     ]
-    sdk = await through_transport(frames, True)
-    assert sdk == await through_transport(frames, False)
-    assert [type(m) for m in sdk] == [
+    messages = parsed(frames)
+    assert [type(m) for m in messages] == [
         ClaudeCommandLifecycle,
         ClaudeSystemMessage,
         ClaudeUserMessage,
@@ -109,18 +120,17 @@ async def test_raw_stream_preserves_lifecycle_usage_and_unknown_frame_policy() -
         ClaudeResultMessage,
         ClaudeCommandLifecycle,
     ]
-    assert isinstance(sdk[0], ClaudeCommandLifecycle) and sdk[0].state == "started"
-    assert isinstance(sdk[2], ClaudeUserMessage) and sdk[2].content == "hi"
-    assert isinstance(sdk[3], ClaudeAssistantMessage) and sdk[3].usage == {
+    assert isinstance(messages[0], ClaudeCommandLifecycle) and messages[0].state == "started"
+    assert isinstance(messages[2], ClaudeUserMessage) and messages[2].content == "hi"
+    assert isinstance(messages[3], ClaudeAssistantMessage) and messages[3].usage == {
         "input_tokens": 3,
         "output_tokens": 1,
     }
-    assert isinstance(sdk[4], ClaudeResultMessage)
-    assert sdk[4].model_usage == {"claude": {"inputTokens": 3}}
-    assert sdk[4].usage == {"input_tokens": 3}
+    assert isinstance(messages[4], ClaudeResultMessage)
+    assert messages[4].model_usage == {"claude": {"inputTokens": 3}}
+    assert messages[4].usage == {"input_tokens": 3}
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "frame,code",
     [
@@ -132,17 +142,14 @@ async def test_raw_stream_preserves_lifecycle_usage_and_unknown_frame_policy() -
         ({"type": "assistant", "message": {}}, ErrorCode.UNSUPPORTED_NATIVE_EVENT),
     ],
 )
-async def test_transport_errors_are_identical(frame: dict[str, object], code: ErrorCode) -> None:
-    errors = []
-    for sdk in (True, False):
-        with pytest.raises(DomainError) as failure:
-            await through_transport([frame], sdk)
-        assert failure.value.code is code
-        errors.append(failure.value.message)
-    assert errors[0] == errors[1]
+def test_unusable_frames_are_refused_with_their_error_code(
+    frame: dict[str, object], code: ErrorCode
+) -> None:
+    with pytest.raises(DomainError) as failure:
+        parse_native_frame(frame)
+    assert failure.value.code is code
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["assistant", "user"])
 @pytest.mark.parametrize(
     "content",
@@ -167,31 +174,25 @@ async def test_transport_errors_are_identical(frame: dict[str, object], code: Er
         {"type": "text", "text": "not a list"},
     ],
 )
-async def test_malformed_content_is_rejected_before_projection(kind: str, content: object) -> None:
-    frame: dict[str, object] = {"type": kind, "message": {"content": content}}
-    for sdk in (True, False):
-        with pytest.raises(DomainError) as failure:
-            await through_transport([frame], sdk)
-        assert failure.value.code is ErrorCode.UNSUPPORTED_NATIVE_EVENT
+def test_malformed_content_is_rejected_before_projection(kind: str, content: object) -> None:
+    with pytest.raises(DomainError) as failure:
+        parse_native_frame({"type": kind, "message": {"content": content}})
+    assert failure.value.code is ErrorCode.UNSUPPORTED_NATIVE_EVENT
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("tool_content", ["done", None, [{"type": "text", "text": "done"}]])
-async def test_supported_content_with_metadata_is_identical_through_both_transports(
-    tool_content: object,
-) -> None:
+def test_supported_content_with_metadata_parses_into_typed_blocks(tool_content: object) -> None:
     content: list[dict[str, object]] = [
         {"type": "text", "text": "hi", "citations": []},
         {"type": "thinking", "thinking": "hmm", "signature": "s"},
         {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"x": 1}, "caller": {}},
         {"type": "tool_result", "tool_use_id": "t1", "content": tool_content, "is_error": False},
     ]
-    frames: list[dict[str, object]] = [
-        {"type": kind, "message": {"content": content}} for kind in ("assistant", "user")
-    ]
-    sdk = await through_transport(frames, True)
-    assert sdk == await through_transport(frames, False)
-    for message in sdk:
+    messages = parsed(
+        [{"type": kind, "message": {"content": content}} for kind in ("assistant", "user")]
+    )
+    assert len(messages) == 2
+    for message in messages:
         assert isinstance(message, ClaudeAssistantMessage | ClaudeUserMessage)
         assert isinstance(message.content, list)
         assert [block.type for block in message.content] == [
@@ -276,8 +277,8 @@ def test_task_messages_preserve_active_turn(subtype: str) -> None:
     turn_id = uuid4()
     normalizer.begin_turn(turn_id)
     assert normalizer.on_message(parsed) == []
-    events = normalizer.on_message(
-        {"type": "result", "subtype": "success", "session_id": "session-1"}
+    events = normalizer.finish_turn(
+        ClaudeResultMessage(subtype="success", session_id="session-1"), interrupted=False
     )
     assert any(event.type == "turn_completed" and event.turn_id == turn_id for event in events)
 

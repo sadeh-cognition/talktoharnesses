@@ -95,6 +95,26 @@ def test_companion_worktrees_are_companions_before_project_paths() -> None:
     assert isinstance(classify(rules(companions=False), "/work/sdk-run"), Denied)
 
 
+def test_a_companion_that_is_the_project_repository_is_never_a_project_worktree() -> None:
+    """Defence in depth: the store refuses such a companion, and were one
+    configured, the companion rule still comes first, so the project's main
+    checkout is never admitted as a writable worktree of its linked one."""
+    current = MountRules(
+        project_root=Path("/work/project-feat"),
+        read_only_roots=(),
+        run_directories=False,
+        repository="/work/project/.git",
+        companions={"/work/project": "/work/project/.git"},
+    )
+    for working_directory in (True, False):
+        outcome = classify(current, "/work/project", working_directory=working_directory)
+        assert isinstance(outcome, Denied)
+    for paths in (("/work/project",), ("/work/project-feat", "/work/project")):
+        with pytest.raises(DomainError, match="main checkout") as failure:
+            current.plan(paths, git_lookup)
+        assert failure.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_a_run_directory_needs_the_policy_and_no_repository(enabled: bool) -> None:
     current = rules(run_directories=enabled)

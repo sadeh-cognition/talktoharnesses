@@ -194,14 +194,31 @@ async def test_an_interrupt_before_a_turn_ends_it_until_cleared() -> None:
 @pytest.mark.asyncio
 async def test_a_cancelled_approval_ends_the_turn_interrupted() -> None:
     lifecycle, recorder = _lifecycle()
-    # With no turn active there is nothing for the CLI to stop.
-    lifecycle.mark_interrupted()
     turn_id = uuid4()
+    # With no turn active there is nothing for the CLI to stop.
+    lifecycle.mark_interrupted(turn_id)
     assert lifecycle.begin(turn_id, "prompt")
-    lifecycle.mark_interrupted()
+    assert lifecycle.active and lifecycle.turn_id == turn_id
+    lifecycle.mark_interrupted(turn_id)
     # The CLI stops the turn and reports an error result for it.
     await lifecycle.on_native(_result(is_error=True))
     assert recorder.terminals() == [("turn_interrupted", turn_id)]
+    assert not lifecycle.active
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_approval_of_an_ended_turn_leaves_the_next_one_unmarked() -> None:
+    lifecycle, recorder = _lifecycle()
+    ended = uuid4()
+    assert lifecycle.begin(ended, "prompt")
+    lifecycle.fail("provider_error", "stream failed", stop=True)
+    lifecycle.clear_interrupt()
+    following = uuid4()
+    assert lifecycle.begin(following, "next")
+    # The ended turn's approval is answered only now.
+    lifecycle.mark_interrupted(ended)
+    await lifecycle.on_native(_result())
+    assert recorder.terminals() == [("turn_failed", ended), ("turn_completed", following)]
 
 
 @pytest.mark.asyncio

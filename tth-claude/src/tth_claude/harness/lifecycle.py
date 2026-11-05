@@ -67,6 +67,15 @@ class TurnLifecycle:
         # interrupted, and stops a turn whose prompt has not reached the CLI yet.
         self._interrupted = False
 
+    @property
+    def turn_id(self) -> UUID | None:
+        """The active turn, the one an approval or a stop belongs to."""
+        return self._normalizer.active_turn_id
+
+    @property
+    def active(self) -> bool:
+        return self.turn_id is not None
+
     def begin(self, turn_id: UUID, command: str) -> bool:
         """Begin the turn whose prompt is ``command``; False if an interrupt ended it."""
         self._normalizer.begin_turn(turn_id)
@@ -106,9 +115,12 @@ class TurnLifecycle:
             # turn's steers would start one: the turn ends on its last result.
             self._finish_turn(self._held)
 
-    def mark_interrupted(self) -> None:
-        """The CLI stops the active turn itself (a cancelled approval): it ends interrupted."""
-        if self._normalizer.turn_active:
+    def mark_interrupted(self, turn_id: UUID) -> None:
+        """The CLI stops ``turn_id`` itself (a cancelled approval): it ends interrupted.
+
+        A turn that already ended leaves the active one, if any, unmarked.
+        """
+        if turn_id == self.turn_id:
             self._interrupted = True
 
     def clear_interrupt(self) -> None:
@@ -133,7 +145,7 @@ class TurnLifecycle:
         if isinstance(message, ClaudeCommandLifecycle):
             await self._on_lifecycle(message)
             return
-        if not self._normalizer.turn_active:
+        if not self.active:
             # A leftover's native turn (interrupted as it starts), or what
             # trails a turn that ended early. Its end lets the next one be
             # interrupted too.

@@ -1710,5 +1710,22 @@ companion worktree Git mounts. Updated the HTTP API map and wiki index.
 - Project sandbox policies now cites `mount_plan.py` and `sandbox_paths.py`,
   which own path classification, the overlap check, bind order and the derived
   companion `<checkout>/.git`.
-- Correction to the Claude turn ownership entry above: `TurnLifecycle` now
-  publishes every event itself and holds the turn's only interrupt flag.
+
+## [2026-11-05] update | Claude interrupt has one owner
+
+- At `9ce489146fc00e4259c039a2fe3297b826e88c22`, `TurnLifecycle` holds a Claude
+  Code turn's only interrupt flag; the normalizer keeps none, and a cancelled
+  approval marks the turn interrupted through `TurnLifecycle.mark_interrupted`.
+- `TurnLifecycle` publishes every event itself; the adapter no longer publishes
+  what it returns. This corrects the Claude turn ownership entry above.
+- Re-verified [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md)
+  against that commit, the first where its ownership sentence holds; at
+  `cd81820ec18e4b0a8653d2d3353e6c0de806ed8b` the normalizer still held the
+  interrupt flag.
+
+## [2026-11-05] repair | Stop restating latest verified pins on testing guidelines
+
+- [Testing guidelines](operations/testing-guidelines.md) named OpenCode 1.18.19
+  as `latest_verified`, while `7e5e995c5b22f0348111d3ea6d7d037d3fcb428e`, its
+  stamped commit, pins OpenCode 1.19.5. It now points to each split's packaged
+  compatibility JSON and `SUPPORTED_HARNESSES.md` instead of restating the pins.

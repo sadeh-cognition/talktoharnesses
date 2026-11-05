@@ -270,7 +270,7 @@ class ClaudeAdapter:
         self._require_session(session)
         if self._client is None:
             raise DomainError(ErrorCode.INVALID_STATE, "claude client not connected")
-        if self._normalizer.turn_active:
+        if self._lifecycle.active:
             # Refused before touching the running turn's interrupt signal.
             raise DomainError(ErrorCode.INVALID_STATE, "claude turn already active")
         # Only an interrupt sent from here on is this turn's.
@@ -286,7 +286,7 @@ class ClaudeAdapter:
             await asyncio.gather(*(asyncio.shield(t) for t in self._interrupt_tasks))
         if self._closed or self._client is None:
             raise DomainError(ErrorCode.INVALID_STATE, "claude client not connected")
-        if self._normalizer.turn_active:
+        if self._lifecycle.active:
             raise DomainError(ErrorCode.INVALID_STATE, "claude turn already active")
         assert self._session is not None
         target_model = request.model if request.model is not None else self._session.model
@@ -317,7 +317,7 @@ class ClaudeAdapter:
         if self._release is None or not self._release.capabilities.supports_steer:
             return False
         enforce_published_operation(self._release, mode="steer")
-        if not self._normalizer.turn_active or self._reader_task is None:
+        if not self._lifecycle.active or self._reader_task is None:
             return False
         command = str(uuid4())
         self._lifecycle.add(command)
@@ -537,7 +537,7 @@ class ClaudeAdapter:
             cwd=config.working_directory,
             accept_edits=permission_mode == "acceptEdits",
             plan=permission_mode == "plan",
-            turn_active=lambda: self._normalizer.turn_active,
+            turn_active=lambda: self._lifecycle.active,
         )
         return ClaudeAgentOptions(
             cwd=cwd,
@@ -630,7 +630,7 @@ class ClaudeAdapter:
         tool_input: dict[str, Any],
         context: Any,
     ) -> Any:
-        if not self._normalizer.turn_active:
+        if not self._lifecycle.active:
             # A native turn the CLI runs for a leftover steer is no turn's.
             return self._to_permission_result(ApprovalDecision.CANCEL)
         if tool_name == "AskUserQuestion":
@@ -643,6 +643,9 @@ class ClaudeAdapter:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[InteractionAnswer] = loop.create_future()
         self._pending_interactions[interaction_id] = future
+        # The approval is this turn's, even if answered after the turn ended.
+        turn_id = self._lifecycle.turn_id
+        assert turn_id is not None
         tool_use_id = getattr(context, "tool_use_id", None)
         events = self._normalizer.on_permission_request(
             tool_name=tool_name,
@@ -655,7 +658,7 @@ class ClaudeAdapter:
         if answer.decision is ApprovalDecision.CANCEL:
             # The deny's ``interrupt`` stops the CLI's turn; without the mark
             # its error result would end the turn as failed, not interrupted.
-            self._lifecycle.mark_interrupted()
+            self._lifecycle.mark_interrupted(turn_id)
         if answer.decision is not ApprovalDecision.ALLOW_SESSION:
             return self._to_permission_result(answer.decision)
         self._session_grants.add(_grant_key(tool_name, tool_input))
@@ -671,7 +674,7 @@ class ClaudeAdapter:
         context: Any,
     ) -> Any:
         del context
-        if not self._normalizer.turn_active:
+        if not self._lifecycle.active:
             return self._to_permission_result(ApprovalDecision.CANCEL)
         if tool_name != "AskUserQuestion":
             return self._to_permission_result(
