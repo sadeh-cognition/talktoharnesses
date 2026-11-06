@@ -1809,3 +1809,21 @@ Against baseline `1de4fd6` plus the service tier feature and this working tree:
   build naming the reported version and the pin. Checked against the native
   binary in the built `tth-prime-agent` image: the 0.10.2 pin is accepted and
   a 0.10.3 pin fails with that message.
+
+## [2026-11-06] fix | Policy saves work again on databases that applied migration 0007
+
+- `dab1de9` added migration `0007_policy_companion_directories`, a NOT NULL
+  `companion_directories` column on policy revisions. `cd81820` derived
+  companion Git directories as `<checkout>/.git` instead and deleted the
+  migration file rather than reversing it, so a database that had applied
+  0007 kept the column while the model stopped writing it. Every policy save
+  there failed with `NOT NULL constraint failed:
+  talktoharnesses_sandbox_policy_revision.companion_directories`, which
+  Agentbahn reported as a 502 on saving a Project's sandbox settings.
+- 0007 is restored unchanged and `0008_remove_policy_companion_directories`
+  drops the column, so databases that applied 0007 and new ones reach the
+  same schema; existing revisions keep their rules and repository directory.
+  `tests/unit/django/test_policy_companion_directories_migration.py`
+  reproduces the failed save at the 0007 schema and saves a policy after
+  0008. [Project sandbox policies](requirements/project-sandbox-policies.md)
+  is unchanged: what a revision stores is the same.
