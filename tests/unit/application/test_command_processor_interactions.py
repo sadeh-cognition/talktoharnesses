@@ -15,6 +15,7 @@ from tests.runtime.memory_persistence import MemoryPersistence
 
 from talktoharnesses.application.command_processor import CommandProcessor
 from talktoharnesses.application.delta_batcher import DeltaBatcher
+from talktoharnesses.application.faults import FaultPoint
 from talktoharnesses.application.interaction_broker import InteractionBroker
 from talktoharnesses.domain import (
     ApprovalDecision,
@@ -56,7 +57,11 @@ from talktoharnesses.domain.models import (
     InteractionAnswer,
     PendingInteraction,
 )
-from talktoharnesses.providers.adapter import HarnessInteractionRequest, HarnessSession
+from talktoharnesses.providers.adapter import (
+    HarnessAdapter,
+    HarnessInteractionRequest,
+    HarnessSession,
+)
 from talktoharnesses.runtime.manager import RuntimeManager
 
 
@@ -601,10 +606,46 @@ async def _seed_answered_interaction(p: MemoryPersistence) -> tuple[UUID, UUID, 
     return cid, turn_id, command
 
 
+class _AnswerFailurePersistence(MemoryPersistence):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failure_batches: list[
+            tuple[ConversationState, Sequence[ConversationEvent], Sequence[Command]]
+        ] = []
+
+    async def commit_turn_batch(
+        self,
+        conversation_id: UUID,
+        expected_version: int,
+        state: ConversationState,
+        events: Sequence[ConversationEvent],
+        commands: Sequence[Command] = (),
+        *,
+        worker_id: str | None = None,
+        fence: int | None = None,
+    ) -> Sequence[ConversationEvent]:
+        committed = await super().commit_turn_batch(
+            conversation_id,
+            expected_version,
+            state,
+            events,
+            commands,
+            worker_id=worker_id,
+            fence=fence,
+        )
+        if any(
+            command.kind is CommandKind.ANSWER_INTERACTION
+            and command.status is CommandStatus.OUTCOME_UNKNOWN
+            for command in state.commands.values()
+        ):
+            self.failure_batches.append((state, events, commands))
+        return committed
+
+
 async def _deliver_failing_answer(
     error: BaseException,
-) -> tuple[MemoryPersistence, _Publisher, UUID, UUID, Command]:
-    p = MemoryPersistence()
+) -> tuple[_AnswerFailurePersistence, _Publisher, UUID, UUID, Command]:
+    p = _AnswerFailurePersistence()
     publisher = _Publisher()
     broker = InteractionBroker(p, publisher, clock=_now)
     adapter = _InteractionAdapter()
@@ -625,8 +666,6 @@ async def _deliver_failing_answer(
         if p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN:
             break
         await asyncio.sleep(0.02)
-    # Let the turn's ending, which follows the command's, commit too.
-    await asyncio.sleep(0.05)
     await processor.stop()
     return p, publisher, cid, turn_id, command
 
@@ -647,6 +686,12 @@ async def test_an_answer_the_harness_never_got_ends_its_turn_as_outcome_unknown(
     assert payload.delivery_phase == "answer_delivery"
     assert payload.message is not None
     assert "was not delivered: protocol error" in payload.message
+    assert len(p.failure_batches) == 1
+    batch_state, batch_events, batch_commands = p.failure_batches[0]
+    assert batch_state.active_turn is None
+    assert [event.type for event in batch_events] == ["turn_outcome_unknown"]
+    assert command.id in {item.id for item in batch_commands}
+    assert all(item.status is CommandStatus.OUTCOME_UNKNOWN for item in batch_commands)
 
 
 @pytest.mark.asyncio
@@ -799,3 +844,74 @@ async def test_interrupt_flushes_pending_deltas_before_cancelling_interactions()
     event_types = [event.type for event in p.events[cid]]
     assert event_types.count("interaction_resolved") == 1
     assert event_types[-1] == "turn_interrupted"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_answer_leaves_the_waiting_turn_active() -> None:
+    p, publisher, cid, turn_id, command = await _deliver_failing_answer(asyncio.CancelledError())
+    state = await p.get_worker_snapshot(cid)
+    assert p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
+    assert state.active_turn is not None and state.active_turn.id == turn_id
+    assert not publisher.events
+    assert len(p.failure_batches) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interaction", ["missing", "another_turn"])
+async def test_failed_answer_does_not_end_an_unrelated_turn(interaction: str) -> None:
+    p = _AnswerFailurePersistence()
+    cid, turn_id, command = await _seed_answered_interaction(p)
+    state = await p.get_worker_snapshot(cid)
+    assert isinstance(command.payload, AnswerInteractionPayload)
+    interactions = dict(state.interactions)
+    if interaction == "missing":
+        interactions.pop(command.payload.interaction_id)
+    else:
+        original = interactions[command.payload.interaction_id]
+        interactions[original.id] = original.model_copy(update={"turn_id": uuid4()})
+    await p.commit_turn_batch(
+        cid, state.conversation.version, state.model_copy(update={"interactions": interactions}), ()
+    )
+    publisher = _Publisher()
+    processor = CommandProcessor(
+        p, publisher, cast(RuntimeManager, _Runtime(_InteractionAdapter(), p)), clock=_now
+    )
+    await processor._fail_answer_delivery(command, RuntimeError("delivery failed"))
+    state = await p.get_worker_snapshot(cid)
+    assert state.active_turn is not None and state.active_turn.id == turn_id
+    assert p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
+    assert len(p.failure_batches) == 1
+    assert not publisher.events
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_failure_after_answer_delivery_leaves_turn_active() -> None:
+    p = _AnswerFailurePersistence()
+    cid, turn_id, command = await _seed_answered_interaction(p)
+    # Lease renewal requires the command to be claimed by this worker.
+    claimed = await p.claim_commands("w1", lease_duration=30, limit=10)
+    command = next(item.command for item in claimed if item.command.id == command.id)
+    adapter = _InteractionAdapter()
+    runtime = _Runtime(adapter, p)
+    session = await runtime.start(conversation_id=cid, owner_id="owner")
+
+    async def fail_after_delivery(point: FaultPoint) -> None:
+        if point is FaultPoint.AFTER_NATIVE_ACK:
+            raise RuntimeError("checkpoint failed")
+
+    publisher = _Publisher()
+    processor = CommandProcessor(
+        p, publisher, cast(RuntimeManager, runtime), clock=_now, fault_callback=fail_after_delivery
+    )
+    processor._worker_id = "w1"
+    state = await p.get_worker_snapshot(cid)
+    with pytest.raises(RuntimeError, match="checkpoint failed"):
+        await processor._execute_answer_delivery(
+            command, state, cast(HarnessAdapter, adapter), session
+        )
+    state = await p.get_worker_snapshot(cid)
+    assert len(adapter.answers) == 1
+    assert state.active_turn is not None and state.active_turn.id == turn_id
+    assert p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
+    assert len(p.failure_batches) == 1
+    assert not publisher.events
