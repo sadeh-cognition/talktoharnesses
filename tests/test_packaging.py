@@ -11,7 +11,9 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-MIGRATIONS = ("0001_initial.py",)
+MIGRATIONS = tuple(
+    path.name for path in (ROOT / "src/talktoharnesses/django/migrations").glob("[0-9]*.py")
+)
 REQUIRED_EXTRAS = (
     "django",
     "postgres",

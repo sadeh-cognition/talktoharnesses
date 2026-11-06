@@ -1827,3 +1827,8 @@ Against baseline `1de4fd6` plus the service tier feature and this working tree:
   reproduces the failed save at the 0007 schema and saves a policy after
   0008. [Project sandbox policies](requirements/project-sandbox-policies.md)
   is unchanged: what a revision stores is the same.
+- `makemigrations --check` passed when `cd81820` deleted the migration with
+  its field, so `tests/test_migration_drift.py` now pins every committed
+  migration: deleting or renaming one fails, and a new migration is appended
+  to the list. The packaging tests check every migration ships in the wheel
+  and sdist, not only `0001`.
