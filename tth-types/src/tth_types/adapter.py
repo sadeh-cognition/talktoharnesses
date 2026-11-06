@@ -16,6 +16,7 @@ from tth_types.harness import (
     HarnessConfiguration,
     InteractionAnswer,
     LaunchSnapshot,
+    WorkspaceGrant,
 )
 
 
@@ -26,6 +27,8 @@ class StartSessionRequest(BaseModel):
     binding_id: UUID
     configuration: HarnessConfiguration
     launch: LaunchSnapshot
+    # What the session's sandbox policy lets it write; None without a policy.
+    workspace_grant: WorkspaceGrant | None = None
 
 
 class ResumeSessionRequest(BaseModel):
@@ -40,6 +43,8 @@ class ResumeSessionRequest(BaseModel):
     # started or resumed (``HarnessSession.session_model``). A turn that names
     # no model switches back to it, whatever override the session was left on.
     session_model: str | None = None
+    # What the session's sandbox policy lets it write; None without a policy.
+    workspace_grant: WorkspaceGrant | None = None
 
 
 class TurnRequest(BaseModel):

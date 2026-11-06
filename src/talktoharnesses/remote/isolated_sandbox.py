@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
-from tth_types.harness import HarnessMcpServer
+from tth_types.harness import HarnessMcpServer, WorkspaceGrant
 from tth_types.sandbox import SandboxPolicyRevision
 
 from talktoharnesses.gateway.credentials import CredentialVault, UnsupportedCredential, atomic_json
@@ -24,7 +24,7 @@ from talktoharnesses.gateway.routes import GATEWAY_HOST, GATEWAY_PORT
 from talktoharnesses.remote import custom_images, docker_ops, sandbox_auth, sandbox_rtk
 from talktoharnesses.remote.host_paths import HostPaths
 from talktoharnesses.remote.mcp_relay import ROUTES_FILE, ensure_mcp_relay, register_mcp_servers
-from talktoharnesses.remote.mount_plan import MountPlan
+from talktoharnesses.remote.mount_plan import MountPlan, resolve_workspace_paths
 from talktoharnesses.remote.sandbox import (
     SPLIT_ADAPTER_FACTORY_ENV,
     HostCredentials,
@@ -35,6 +35,7 @@ from talktoharnesses.remote.sandbox import (
     pids_limit,
     security_options,
 )
+from talktoharnesses.remote.sandbox_paths import git_directories
 from talktoharnesses.remote.sandbox_workspace import TOOLCHAIN_ENV
 from talktoharnesses.remote.scope_layout import SCOPE_LABEL, ScopeLayout
 from talktoharnesses.remote.service_relay import ensure_service_relay
@@ -227,6 +228,17 @@ class IsolatedSandbox(SandboxManager):
             state_root=self.layout.state_root,
             timeout=self.config.build_timeout,
         )
+
+    async def workspace_grant(self, paths: tuple[str, ...], *, git: bool) -> WorkspaceGrant:
+        """What a session on ``paths``, the working directory first, may write
+        here (see :meth:`MountPlan.grant`), with the Git directories of their
+        checkouts only when ``git``, since finding them asks Git."""
+        lookup = git_directories if git else None
+
+        def grant() -> WorkspaceGrant:
+            return self.mount_plan.grant(resolve_workspace_paths(paths), lookup)
+
+        return await asyncio.to_thread(grant)
 
     def _mount_roots(self) -> tuple[str, ...]:
         return tuple(m.destination for m in self.mount_plan.mounts)

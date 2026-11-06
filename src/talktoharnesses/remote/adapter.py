@@ -135,6 +135,23 @@ def _split_wire_json(request: ProbeRequest | CreateSessionRequest) -> str:
     return request.model_dump_json(exclude={"configuration": {"isolation_key"}}, exclude_none=True)
 
 
+# Optional session fields a split image built before them refuses, with the
+# warning logged when one is dropped for such an image.
+_NEWER_SESSION_FIELDS = {
+    "session_model": "%s split image predates recorded session models; resuming without one",
+    "workspace_grant": "%s split image predates workspace grants; starting without one",
+}
+
+# The kinds whose splits apply a policy session's WorkspaceGrant: Codex adds
+# it to its own sandbox, and Claude Code accepts edits in its writable roots
+# as in the working directory. No other kind is sent one.
+_GRANT_KINDS = frozenset({HarnessKind.CODEX, HarnessKind.CLAUDE})
+# The kinds whose grant names Git directories. A split image built before
+# grants finds them by asking Git in the workspace, which a session can
+# steer, so it is refused rather than started without one.
+_GIT_GRANT_KINDS = frozenset({HarnessKind.CODEX})
+
+
 def _refused_unknown_field(exc: DomainError, field: str) -> bool:
     """Whether a split refused ``field`` as one its image does not know."""
     return (
@@ -454,14 +471,24 @@ class RemoteHarnessAdapter:
             configuration.working_directory,
             *configuration.workspace_roots,
         )
+        split_configuration = await self._split_configuration(configuration)
+        # Binding the policy above chose the scope the grant comes from.
+        grant = (
+            await self._scope.workspace_grant(
+                self._required_paths, git=self.kind in _GIT_GRANT_KINDS
+            )
+            if self._scope is not None and self.kind in _GRANT_KINDS
+            else None
+        )
         body = CreateSessionRequest.model_validate(
             {
                 "mode": mode,
                 "conversation_id": conversation_id,
                 "binding_id": binding_id,
-                "configuration": await self._split_configuration(configuration),
+                "configuration": split_configuration,
                 "native_session_id": native_session_id,
                 "session_model": session_model,
+                "workspace_grant": grant,
                 "adapter_version": self._adapter_version,
                 "redaction_patterns": self._redaction_patterns,
                 "seen_native_ids": tuple(sorted(self._seen_native)),
@@ -479,16 +506,27 @@ class RemoteHarnessAdapter:
                 "/v1/sessions", _split_wire_json(body), timeout=_SESSION_CREATE_TIMEOUT
             )
         except DomainError as exc:
-            if body.session_model is None or not _refused_unknown_field(exc, "session_model"):
+            refused = [
+                field
+                for field in _NEWER_SESSION_FIELDS
+                if getattr(body, field) is not None and _refused_unknown_field(exc, field)
+            ]
+            if not refused:
                 raise
-            # A split image built before session models were recorded resumes
-            # the session on the model it reports, as it did then, rather than
-            # failing the resume over to a handoff.
-            logger.warning(
-                "%s split image predates recorded session models; resuming without one",
-                self.kind.value,
-            )
-            body = body.model_copy(update={"session_model": None})
+            if "workspace_grant" in refused and self.kind in _GIT_GRANT_KINDS:
+                raise DomainError(
+                    ErrorCode.SANDBOX_UNAVAILABLE,
+                    f"{self.kind.value} split image predates workspace grants; rebuild it",
+                    details={"kind": self.kind.value, "reason": "image_outdated"},
+                ) from exc
+            # Otherwise a split image built before a field was added starts
+            # the session as it did then rather than failing it: without a
+            # recorded model it resumes on the model it reports, and without
+            # a grant Claude Code asks before edits outside the working
+            # directory.
+            for field in refused:
+                logger.warning(_NEWER_SESSION_FIELDS[field], self.kind.value)
+            body = body.model_copy(update=dict.fromkeys(refused))
             response = await self._post(
                 "/v1/sessions", _split_wire_json(body), timeout=_SESSION_CREATE_TIMEOUT
             )

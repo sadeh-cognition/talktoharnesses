@@ -40,6 +40,7 @@ from tth_types.harness import (
     HarnessServiceTierInfo,
     InteractionAnswer,
     LaunchSnapshot,
+    WorkspaceGrant,
 )
 
 from tests.harness.fakes import FakeCodex, harness_config
@@ -209,6 +210,58 @@ async def test_start_and_resume_run_on_the_configured_service_tier(
         )
     )
     assert FakeCodex.instances[-1].resume_service_tiers == [service_tier]
+    await resumer.close(resumed)
+
+
+@pytest.mark.asyncio
+async def test_start_and_every_resume_attempt_carry_the_workspace_grant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What the session's sandbox policy grants reaches every thread Codex
+    opens for it, the resume retried on the configured model included."""
+    FakeCodex.instances.clear()
+
+    async def fake_probe(config: HarnessConfiguration):
+        from tth_codex.harness.compatibility import match_release
+
+        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
+        return release.to_harness_capabilities(), release
+
+    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
+    monkeypatch.setattr(FakeCodex, "refused_models", frozenset({"gpt-retired"}))
+    grant = WorkspaceGrant(
+        writable=("/w/project", "/w/sdk"),
+        git_directories=("/r/sdk/.git", "/r/sdk/.git/worktrees/sdk"),
+    )
+    configuration = harness_config()
+    adapter = CodexAdapter(client_factory=FakeCodex)
+    await adapter.probe(configuration)
+    session = await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=configuration,
+            launch=launch_snapshot(),
+            workspace_grant=grant,
+        )
+    )
+    assert FakeCodex.instances[0].start_kwargs["workspace_grant"] == grant
+    await adapter.close(session)
+
+    resumer = CodexAdapter(client_factory=FakeCodex)
+    await resumer.probe(configuration)
+    resumed = await resumer.resume(
+        ResumeSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=configuration,
+            native_session_id="thread-1",
+            launch=launch_snapshot(),
+            session_model="gpt-retired",
+            workspace_grant=grant,
+        )
+    )
+    assert FakeCodex.instances[-1].resume_grants == [grant, grant]
     await resumer.close(resumed)
 
 

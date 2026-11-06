@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from uuid import uuid4
@@ -20,6 +21,7 @@ from tth_types.harness import (
     HarnessConfiguration,
     HarnessMcpHeader,
     HarnessMcpServer,
+    WorkspaceGrant,
 )
 
 from tests.claude_transport import FakeClaudeClient, fake_client_adapter, option_get
@@ -453,4 +455,55 @@ async def test_start_passes_configured_mcp_servers_to_sdk_options(
             "headers": {"Authorization": "Bearer tok"},
         }
     }
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", [False, True])
+async def test_start_passes_the_granted_roots_as_additional_directories(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: bool
+) -> None:
+    """Under acceptEdits Claude Code accepts edits in additional directories
+    unasked, so only the roots a policy lets the session write are ones:
+    neither a read-only dependency nor, without a policy, any root."""
+    monkeypatch.setattr(
+        "tth_claude.harness.adapter.probe_claude",
+        compatible_probe,
+    )
+    clients: list[FakeClaudeClient] = []
+
+    def factory(options: object) -> FakeClaudeClient:
+        client = FakeClaudeClient(options=options)
+        clients.append(client)
+        return client
+
+    sdk = tmp_path / "sdk"
+    deps = tmp_path / "deps"
+    sdk.mkdir()
+    deps.mkdir()
+    config = HarnessConfiguration(
+        kind=HarnessKind.CLAUDE,
+        working_directory=str(tmp_path),
+        workspace_roots=(str(sdk), str(deps)),
+        mode="acceptEdits",
+    )
+    adapter = ClaudeAdapter(client_factory=factory)
+    await adapter.probe(config)
+    session = await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=config,
+            launch=launch_snapshot().model_copy(
+                update={
+                    "working_directory": str(tmp_path),
+                    "workspace_roots": (str(sdk), str(deps)),
+                }
+            ),
+            # What the scope binds writable; the working directory is not
+            # an additional one.
+            workspace_grant=WorkspaceGrant(writable=(str(tmp_path), str(sdk))) if policy else None,
+        )
+    )
+    assert option_get(clients[0].options, "add_dirs") == ([str(sdk)] if policy else [])
     await adapter.close(session)

@@ -1056,3 +1056,128 @@ async def test_policy_scope_is_in_use_while_an_adapter_is_bound(
 
     await adapter.aclose()
     assert not scope.in_use
+
+
+def _granting_adapter(
+    split: FakeSplit, tmp_path: Any, monkeypatch: pytest.MonkeyPatch, asked: list[Any]
+) -> RemoteHarnessAdapter:
+    """An adapter bound to a policy scope that grants ``/work`` and records
+    the paths each grant was asked for."""
+    from tth_types.harness import WorkspaceGrant
+    from tth_types.sandbox import SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
+
+    from talktoharnesses.remote.sandbox import SandboxConfig
+
+    class _GrantingSandbox(IsolatedSandbox):
+        async def endpoint(
+            self, kind: HarnessKind, required_paths: tuple[str, ...] = ()
+        ) -> SplitEndpoint:
+            del kind, required_paths
+            return SplitEndpoint(base_url="http://split.test", token="tok-1")
+
+        async def workspace_grant(self, paths: tuple[str, ...], *, git: bool) -> WorkspaceGrant:
+            asked.append((paths, git))
+            return WorkspaceGrant(writable=paths, git_directories=("/work/.git",) if git else ())
+
+    scope = _GrantingSandbox(
+        SandboxConfig(),
+        store=None,
+        revision=SandboxPolicyRevision(
+            ref=SandboxPolicyRef(id=uuid4(), revision=1),
+            policy=SandboxPolicy(project_root="/work"),
+        ),
+        name="scope",
+        mount_plan=MountPlan.for_roots(("/work",), ()),
+        state_root=tmp_path,
+    )
+    transport = httpx.MockTransport(split.handler)
+
+    class _Client(httpx.AsyncClient):
+        def __init__(self, **kwargs: Any) -> None:
+            kwargs["transport"] = transport
+            super().__init__(**kwargs)
+
+    return RemoteHarnessAdapter(
+        split.kind, _resolving_to(scope, tmp_path, monkeypatch), client_factory=_Client
+    )
+
+
+def _start_request_for(kind: HarnessKind) -> StartSessionRequest:
+    request = _start_request()
+    configuration = request.configuration.model_copy(
+        update={"kind": kind, "workspace_roots": ("/work/sdk",)}
+    )
+    return request.model_copy(update={"configuration": configuration})
+
+
+@pytest.mark.parametrize(
+    ("kind", "git", "grant"),
+    [
+        # Codex's own sandbox needs the Git directories too.
+        (
+            HarnessKind.CODEX,
+            True,
+            {"writable": ["/work", "/work/sdk"], "git_directories": ["/work/.git"]},
+        ),
+        # Claude Code only accepts edits in the writable roots; Git is not asked.
+        (HarnessKind.CLAUDE, False, {"writable": ["/work", "/work/sdk"], "git_directories": []}),
+        # No other kind applies a grant, so none is made or sent.
+        (HarnessKind.CURSOR, None, None),
+    ],
+)
+async def test_a_policy_session_carries_the_grant_its_kind_applies(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: HarnessKind,
+    git: bool | None,
+    grant: dict[str, Any] | None,
+) -> None:
+    split = FakeSplit(kind=kind)
+    asked: list[Any] = []
+    adapter = _granting_adapter(split, tmp_path, monkeypatch, asked)
+    await adapter.start(_start_request_for(kind))
+    assert asked == ([] if git is None else [(("/work", "/work/sdk"), git)])
+    (body,) = [body for _method, path, body in split.requests if path == "/v1/sessions"]
+    assert body.get("workspace_grant") == grant
+
+
+async def test_a_claude_image_that_predates_grants_starts_without_one(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the grant, Claude Code asks before edits outside the working
+    directory, as it did when the image was built."""
+    split = FakeSplit()
+    split.stale_fields = frozenset({"workspace_grant", "session_model"})
+    adapter = _granting_adapter(split, tmp_path, monkeypatch, [])
+    request = _start_request_for(HarnessKind.CLAUDE)
+    session = await adapter.resume(
+        ResumeSessionRequest(
+            conversation_id=request.conversation_id,
+            binding_id=request.binding_id,
+            configuration=request.configuration,
+            native_session_id="native-9",
+            launch=request.launch,
+            session_model="model-1",
+        )
+    )
+    assert session.native_session_id == "native-1"
+    sent = [body for _method, path, body in split.requests if path == "/v1/sessions"]
+    assert len(sent) == 2
+    assert {"workspace_grant", "session_model"} <= set(sent[0])
+    assert not {"workspace_grant", "session_model"} & set(sent[1])
+
+
+async def test_a_codex_image_that_predates_grants_is_refused(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Such an image asks Git in the workspace where the repository keeps its
+    state, which a session can steer to another repository, so it is not
+    started without the grant."""
+    split = FakeSplit(kind=HarnessKind.CODEX)
+    split.stale_fields = frozenset({"workspace_grant"})
+    adapter = _granting_adapter(split, tmp_path, monkeypatch, [])
+    with pytest.raises(DomainError, match="predates workspace grants; rebuild it") as failure:
+        await adapter.start(_start_request_for(HarnessKind.CODEX))
+    assert failure.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+    assert failure.value.details == {"kind": "codex", "reason": "image_outdated"}
+    assert len([path for _method, path, _body in split.requests if path == "/v1/sessions"]) == 1

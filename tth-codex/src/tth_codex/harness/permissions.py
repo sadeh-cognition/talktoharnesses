@@ -7,19 +7,17 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from tth_types.harness import WorkspaceGrant
 
-def git_workspace_config(cwd: str) -> dict[str, Any] | None:
-    """Allow this repository's metadata without removing the workspace sandbox.
 
-    The proxy has already admitted the working directory and its repository
-    into the Project's Docker mount set. Git resolves both ordinary repositories
-    and linked worktrees; no parent directory becomes writable here.
-    """
+def _git_metadata(directory: str) -> list[str]:
+    """Blocking; the absolute Git directory and common directory of
+    ``directory``, or none when Git finds no repository there."""
     result = subprocess.run(
         [
             "git",
             "-C",
-            cwd,
+            directory,
             "rev-parse",
             "--path-format=absolute",
             "--git-dir",
@@ -32,14 +30,49 @@ def git_workspace_config(cwd: str) -> dict[str, Any] | None:
         timeout=10,
     )
     if result.returncode:
+        return []
+    return [str(Path(path).resolve()) for path in result.stdout.splitlines()]
+
+
+def _granted(cwd: str, grant: WorkspaceGrant) -> dict[str, str]:
+    """Exactly what the session's sandbox policy grants, in profile form.
+
+    The working directory is already writable in ``:workspace``; listing it
+    again is left out. A worktree's own Git directory must be named: Codex
+    keeps it read-only behind the worktree's ``.git`` file otherwise.
+    """
+    working_directory = Path(cwd).resolve()
+    filesystem = {path: "write" for path in grant.writable if Path(path) != working_directory}
+    filesystem.update(dict.fromkeys(grant.git_directories, "write"))
+    return filesystem
+
+
+def git_workspace_config(cwd: str, grant: WorkspaceGrant | None = None) -> dict[str, Any] | None:
+    """Blocking; allow repository metadata without removing the workspace sandbox.
+
+    Under a sandbox policy, ``grant`` is what the proxy admitted for the
+    session: its writable workspace roots, such as linked worktrees of
+    companion repositories, and their Git directories. Nothing is discovered
+    here, so whatever a session writes into a worktree's Git files cannot
+    widen it; what the scope binds read-only inside a granted directory, such
+    as a companion's hooks and configuration, stays read-only.
+
+    Without a policy, only the working directory's own repository metadata, as
+    Git reports it, is writable; workspace roots stay read-only and no parent
+    directory becomes writable. None when there is nothing to add, so the
+    session keeps Codex's plain workspace-write sandbox.
+    """
+    filesystem = (
+        _granted(cwd, grant) if grant is not None else dict.fromkeys(_git_metadata(cwd), "write")
+    )
+    if not filesystem:
         return None
-    metadata = {str(Path(path).resolve()): "write" for path in result.stdout.splitlines()}
     return {
         "default_permissions": "tth-git-workspace",
         "permissions": {
             "tth-git-workspace": {
                 "extends": ":workspace",
-                "filesystem": metadata,
+                "filesystem": filesystem,
             },
         },
     }

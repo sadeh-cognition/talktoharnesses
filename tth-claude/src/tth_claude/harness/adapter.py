@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from uuid import UUID, uuid4
 
@@ -27,6 +28,7 @@ from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
     InteractionAnswer,
+    WorkspaceGrant,
 )
 from tth_types.mcp import claude_mcp_servers
 
@@ -86,6 +88,16 @@ def _permission_mode(config: HarnessConfiguration) -> _PermissionMode:
             details={"mode": config.mode},
         )
     return cast(_PermissionMode, mode)
+
+
+def _additional_directories(grant: WorkspaceGrant | None, cwd: str) -> list[Path | str]:
+    """The workspace roots the session's sandbox policy lets it write, apart
+    from the working directory itself; none without a policy, where Claude
+    Code asks before each edit outside the working directory."""
+    if grant is None:
+        return []
+    working_directory = Path(cwd).resolve()
+    return [root for root in grant.writable if Path(root) != working_directory]
 
 
 def _grant_key(tool_name: str, tool_input: dict[str, Any]) -> str:
@@ -218,6 +230,7 @@ class ClaudeAdapter:
         await self._connect(
             request.configuration,
             cwd=cwd,
+            add_dirs=_additional_directories(request.workspace_grant, cwd),
             resume=None,
             session_id=session_id,
         )
@@ -247,6 +260,7 @@ class ClaudeAdapter:
         await self._connect(
             request.configuration,
             cwd=cwd,
+            add_dirs=_additional_directories(request.workspace_grant, cwd),
             resume=request.native_session_id,
             session_id=None,
         )
@@ -484,12 +498,14 @@ class ClaudeAdapter:
         config: HarnessConfiguration,
         *,
         cwd: str,
+        add_dirs: list[Path | str],
         resume: str | None,
         session_id: str | None,
     ) -> None:
         options = self._build_options(
             config,
             cwd=cwd,
+            add_dirs=add_dirs,
             resume=resume,
             session_id=session_id,
         )
@@ -515,6 +531,7 @@ class ClaudeAdapter:
         config: HarnessConfiguration,
         *,
         cwd: str,
+        add_dirs: list[Path | str],
         resume: str | None,
         session_id: str | None,
     ) -> Any:
@@ -524,6 +541,7 @@ class ClaudeAdapter:
             # Fake factory path: return a simple namespace.
             options: dict[str, Any] = {
                 "cwd": cwd,
+                "add_dirs": add_dirs,
                 "model": config.model,
                 "effort": config.effort,
                 "resume": resume,
@@ -549,6 +567,11 @@ class ClaudeAdapter:
         )
         return ClaudeAgentOptions(
             cwd=cwd,
+            # The other workspace roots the policy lets the session write,
+            # such as a run's worktrees of the project's companion
+            # repositories, are working directories too: acceptEdits accepts
+            # edits there as it does in ``cwd``.
+            add_dirs=add_dirs,
             model=config.model,
             effort=_claude_effort(config.effort),
             resume=resume,

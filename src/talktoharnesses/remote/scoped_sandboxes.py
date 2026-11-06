@@ -18,7 +18,7 @@ from tth_types.sandbox import SandboxStatus
 from talktoharnesses.remote import custom_images, docker_ops
 from talktoharnesses.remote.host_paths import UnbindablePath
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
-from talktoharnesses.remote.mount_plan import MountRules
+from talktoharnesses.remote.mount_plan import MountRules, resolve_workspace_paths
 from talktoharnesses.remote.sandbox import SandboxConfig, SandboxStore, SplitEndpoint
 from talktoharnesses.remote.sandbox_paths import git_directories, main_checkout_git_directory
 from talktoharnesses.remote.scope_layout import SCOPE_NAME, SCOPE_PREFIX, ScopeLayout
@@ -92,17 +92,10 @@ class ScopedSandboxManager:
         policy = revision.policy
         if configuration.kind not in policy.providers:
             raise DomainError(ErrorCode.SANDBOX_POLICY_DENIED, "Provider is not permitted.")
-        try:
-            paths = tuple(
-                dict.fromkeys(
-                    str(Path(path).resolve(strict=True))
-                    for path in (configuration.working_directory, *configuration.workspace_roots)
-                )
-            )
-        except OSError as exc:
-            raise DomainError(
-                ErrorCode.SANDBOX_PATH_NOT_MOUNTED, "A workspace path does not exist."
-            ) from exc
+        paths = await asyncio.to_thread(
+            resolve_workspace_paths,
+            (configuration.working_directory, *configuration.workspace_roots),
+        )
         rules = MountRules(
             project_root=Path(policy.project_root),
             read_only_roots=policy.read_only_roots,
@@ -140,12 +133,17 @@ class ScopedSandboxManager:
                 raise DomainError(
                     ErrorCode.SANDBOX_POLICY_DENIED, "Host credentials cannot be mounted."
                 )
-        # Read-only destinations are fixed by the revision in ``ref``.
+        # Read-only dependencies and companion checkouts are fixed by the
+        # revision in ``ref``; what is protected in a companion's Git
+        # directory depends on what exists there, so it is named too.
         parts: list[object] = [
             ref.model_dump(mode="json"),
             configuration.kind.value,
             plan.writable_roots,
         ]
+        fixed = {*rules.read_only_roots, *rules.companions}
+        if protected := [root for root in plan.read_only_roots if root not in fixed]:
+            parts.append({"protected": protected})
         if self.config.scope_namespace:
             parts.append(self.config.scope_namespace)
         if configuration.isolation_key is not None:

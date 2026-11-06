@@ -25,6 +25,7 @@ from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
     InteractionAnswer,
+    WorkspaceGrant,
 )
 from tth_types.mcp import codex_mcp_overrides
 from tth_types.turn_model import TurnModels
@@ -120,13 +121,16 @@ def _codex_approval_params(*, yolo: bool) -> dict[str, Any]:
     }
 
 
-def _codex_sandbox_params(sandbox: Any, cwd: str | None) -> dict[str, Any]:
-    """Use the Git workspace profile only for workspace-write sessions."""
+def _codex_sandbox_params(
+    sandbox: Any, cwd: str | None, grant: WorkspaceGrant | None = None
+) -> dict[str, Any]:
+    """Blocking; use the Git workspace profile only for workspace-write
+    sessions, with what the session's sandbox policy grants."""
     from openai_codex.generated.v2_all import SandboxMode
 
     mode = _sandbox_wire_value(sandbox) if sandbox is not None else None
     if mode is SandboxMode.workspace_write and cwd is not None:
-        config = git_workspace_config(cwd)
+        config = git_workspace_config(cwd, grant)
         if config is not None:
             # An explicit legacy sandbox mode would override permission profiles.
             return {"config": config}
@@ -148,6 +152,22 @@ def _build_broker_async_codex(
         ThreadStartParams,
     )
 
+    async def _thread_params(kwargs: dict[str, Any]) -> dict[str, Any]:
+        """What starting and resuming a thread both send."""
+        cwd = kwargs.get("cwd")
+        # Without a grant, Git is asked where the working directory's
+        # repository keeps its state; that must not block the event loop.
+        sandbox = await asyncio.to_thread(
+            _codex_sandbox_params, kwargs.get("sandbox"), cwd, kwargs.get("workspace_grant")
+        )
+        return {
+            **_codex_approval_params(yolo=yolo),
+            **sandbox,
+            "cwd": cwd,
+            "model": kwargs.get("model"),
+            "service_tier": kwargs.get("service_tier"),
+        }
+
     class BrokerAsyncCodexClient(AsyncCodexClient):
         def __init__(self, config: Any = None) -> None:
             # Public CodexClient accepts approval_handler; AsyncCodexClient does not forward it.
@@ -165,27 +185,14 @@ def _build_broker_async_codex(
 
         async def thread_start(self, **kwargs: Any) -> Any:
             await self._ensure_initialized()
-            params = ThreadStartParams(
-                **_codex_approval_params(yolo=yolo),
-                **_codex_sandbox_params(kwargs.get("sandbox"), kwargs.get("cwd")),
-                cwd=kwargs.get("cwd"),
-                model=kwargs.get("model"),
-                service_tier=kwargs.get("service_tier"),
-            )
+            params = ThreadStartParams(**await _thread_params(kwargs))
             started = await self._client.thread_start(params)
             self.thread_models[started.thread.id] = started.model
             return AsyncThread(self, started.thread.id)
 
         async def thread_resume(self, thread_id: str, **kwargs: Any) -> Any:
             await self._ensure_initialized()
-            params = ThreadResumeParams(
-                thread_id=thread_id,
-                **_codex_approval_params(yolo=yolo),
-                **_codex_sandbox_params(kwargs.get("sandbox"), kwargs.get("cwd")),
-                cwd=kwargs.get("cwd"),
-                model=kwargs.get("model"),
-                service_tier=kwargs.get("service_tier"),
-            )
+            params = ThreadResumeParams(thread_id=thread_id, **await _thread_params(kwargs))
             resumed = await self._client.thread_resume(thread_id, params)
             self.thread_models[thread_id] = resumed.model
             return AsyncThread(self, thread_id)
@@ -275,6 +282,7 @@ class CodexAdapter:
         self._service_tier = request.configuration.service_tier
         thread = await self._client.thread_start(
             cwd=cwd,
+            workspace_grant=request.workspace_grant,
             model=request.configuration.model,
             service_tier=request.configuration.service_tier,
             sandbox=sandbox,
@@ -332,6 +340,7 @@ class CodexAdapter:
             thread = await self._client.thread_resume(
                 request.native_session_id,
                 cwd=cwd,
+                workspace_grant=request.workspace_grant,
                 model=recorded or request.configuration.model,
                 service_tier=request.configuration.service_tier,
                 sandbox=sandbox,
@@ -345,6 +354,7 @@ class CodexAdapter:
             thread = await self._client.thread_resume(
                 request.native_session_id,
                 cwd=cwd,
+                workspace_grant=request.workspace_grant,
                 model=request.configuration.model,
                 service_tier=request.configuration.service_tier,
                 sandbox=sandbox,

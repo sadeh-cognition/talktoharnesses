@@ -3,17 +3,19 @@
 :meth:`MountRules.classify` decides one requested path on its own, and
 :meth:`MountRules.plan` builds the immutable :class:`MountPlan` from the
 outcomes: the binds a scope is named after and its containers are checked
-against.
+against. :meth:`MountPlan.grant` derives from the plan alone what one session
+may write, for a harness that runs its own sandbox inside the scope.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
+from tth_types.harness import WorkspaceGrant
 
 from talktoharnesses.remote.sandbox_paths import GitLocation
 
@@ -53,10 +55,12 @@ class RunDirectory:
 
 @dataclass(frozen=True)
 class CompanionWorktree:
-    """A linked worktree of a companion repository, with its common Git directory."""
+    """A linked worktree of a companion repository, with its common Git
+    directory and its own one, which lies in the common one's ``worktrees``."""
 
     path: str
     common: str
+    git_dir: str
 
 
 @dataclass(frozen=True)
@@ -78,6 +82,64 @@ def is_run_directory(path: Path, root: Path) -> bool:
     directories and no Git repository contains it.
     """
     return path.parent == root.parent and path.name.startswith(f"{root.name}-")
+
+
+def resolve_workspace_paths(paths: Iterable[str]) -> tuple[str, ...]:
+    """Blocking; ``paths``, the working directory first, resolved and
+    deduplicated as every rule here expects them."""
+    try:
+        return tuple(dict.fromkeys(str(Path(path).resolve(strict=True)) for path in paths))
+    except OSError as exc:
+        raise DomainError(
+            ErrorCode.SANDBOX_PATH_NOT_MOUNTED, "A workspace path does not exist."
+        ) from exc
+
+
+# What Git in a companion's main checkout runs or reads from its common Git
+# directory, besides the objects and refs its linked worktrees share: hooks
+# and configuration (core.fsmonitor, filters and aliases run commands), the
+# main checkout's per-worktree configuration, the Git directories of its
+# submodules, and its HEAD and index. The first three are created empty when
+# missing, as ``git init`` would leave them, so they can be bound and no
+# session creates them; a missing ``modules`` or ``index`` is inert, since the
+# read-only configuration and checkout decide whether Git uses one.
+_COMPANION_CREATED = (("hooks", True), ("config", False), ("config.worktree", False))
+_COMPANION_IF_PRESENT = ("modules", "HEAD", "index")
+
+
+def companion_protected(common: Path) -> tuple[str, ...]:
+    """Blocking; what in a companion's common Git directory ``common`` stays
+    read-only while the directory itself is writable.
+
+    ``worktrees`` is among it: the other checkouts' Git directories, whose
+    ``commondir`` and ``config.worktree`` Git reads when it runs in them. A
+    session's own worktree's Git directory is bound writable inside it.
+    """
+    for name, directory in _COMPANION_CREATED:
+        path = common / name
+        if path.is_symlink() or path.exists():
+            continue
+        try:
+            if directory:
+                path.mkdir()
+            else:
+                path.touch(exist_ok=False)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise DomainError(
+                ErrorCode.SANDBOX_UNAVAILABLE,
+                f"A companion repository's Git {name} cannot be created to protect it.",
+            ) from exc
+    names = (*(name for name, _ in _COMPANION_CREATED), *_COMPANION_IF_PRESENT, "worktrees")
+    protected = [common / name for name in names]
+    if any(path.is_symlink() for path in protected):
+        # A bind would follow it to wherever it points.
+        raise DomainError(
+            ErrorCode.SANDBOX_POLICY_DENIED,
+            "A companion repository's Git hooks, configuration or worktrees are a symbolic link.",
+        )
+    return tuple(str(path) for path in protected if path.exists())
 
 
 @dataclass(frozen=True)
@@ -114,7 +176,11 @@ class MountRules:
                 return Denied(
                     "A companion repository's main checkout cannot be a writable workspace."
                 )
-            return CompanionWorktree(str(path), found.common)
+            if Path(found.git_dir).parent != Path(found.common) / "worktrees":
+                # Git keeps every linked worktree's own state there; a ``.git``
+                # file naming anything else was not written by Git.
+                return Denied("A companion worktree's Git directory is not its repository's.")
+            return CompanionWorktree(str(path), found.common, found.git_dir)
         if inside:
             return ProjectPath()
         if found is None:
@@ -125,10 +191,18 @@ class MountRules:
             return ProjectWorktree(str(path))
         return Denied(_NOT_ADMITTED)
 
-    def plan(self, paths: tuple[str, ...], git_lookup: GitLookup) -> MountPlan:
-        """Blocking; the binds for resolved ``paths``, the working directory first."""
+    def plan(
+        self,
+        paths: tuple[str, ...],
+        git_lookup: GitLookup,
+        protected_in: Callable[[Path], tuple[str, ...]] = companion_protected,
+    ) -> MountPlan:
+        """Blocking; the binds for resolved ``paths``, the working directory
+        first, with ``protected_in`` a writable companion Git directory kept
+        read-only within it."""
         root = self.project_root
         writable = {str(root)}
+        companion_commons: set[str] = set()
         for index, raw in enumerate(paths):
             outcome = self.classify(Path(raw), working_directory=index == 0, git_lookup=git_lookup)
             match outcome:
@@ -136,19 +210,27 @@ class MountRules:
                     raise DomainError(ErrorCode.SANDBOX_PATH_NOT_MOUNTED, reason)
                 case ProjectWorktree(path) | RunDirectory(path):
                     writable.add(path)
-                case CompanionWorktree(path, common):
+                case CompanionWorktree(path, common, git_dir):
                     # The worktree and the repository's common Git directory
-                    # are writable; the checkout itself only read-only.
-                    writable.add(common)
+                    # are writable, apart from what Git uses in the
+                    # companion's other checkouts; the checkout itself is
+                    # only read-only.
+                    writable.update((common, git_dir))
+                    companion_commons.add(common)
                     if not Path(path).is_relative_to(root):
                         writable.add(path)
                 case ProjectPath() | ReadOnlyPath():
                     pass
         if self.repository and not Path(self.repository).is_relative_to(root):
             writable.add(self.repository)
+        protected = tuple(
+            path for common in sorted(companion_commons) for path in protected_in(Path(common))
+        )
         # A companion's own checkout is readable, so paths relative to the
         # project (such as a path dependency on it) resolve.
-        return MountPlan.for_roots(tuple(writable), self.read_only_roots, tuple(self.companions))
+        return MountPlan.for_roots(
+            tuple(writable), self.read_only_roots, tuple(self.companions), protected
+        )
 
 
 @dataclass(frozen=True)
@@ -175,10 +257,13 @@ class MountPlan:
         writable: tuple[str, ...],
         read_only: tuple[str, ...],
         companions: tuple[str, ...] = (),
+        protected: tuple[str, ...] = (),
     ) -> MountPlan:
         """``companions`` are read-only checkouts that writable binds may lie
-        in; no read-only destination may lie in a writable one, and no other
-        may contain one."""
+        in, and ``protected`` read-only binds within writable ones (see
+        :func:`companion_protected`), which writable binds may lie in too; no
+        other read-only destination may lie in a writable one, and no
+        dependency may contain one."""
         reads = (*read_only, *companions)
         if any(Path(read).is_relative_to(write) for read in reads for write in writable) or any(
             Path(write).is_relative_to(read) for read in read_only for write in writable
@@ -187,8 +272,34 @@ class MountPlan:
                 ErrorCode.SANDBOX_POLICY_DENIED,
                 "Read-only dependencies must be outside the writable project roots.",
             )
-        modes = {path: False for path in writable} | {path: True for path in reads}
+        modes = {path: False for path in writable} | {path: True for path in (*reads, *protected)}
         return cls(tuple(WorkspaceMount(path, modes[path]) for path in sorted(modes)))
+
+    def is_writable(self, path: Path) -> bool:
+        """Whether the innermost bind containing ``path`` is writable."""
+        containing = [m for m in self.mounts if path.is_relative_to(m.destination)]
+        return bool(containing) and not containing[-1].read_only
+
+    def grant(self, paths: tuple[str, ...], git_lookup: GitLookup | None) -> WorkspaceGrant:
+        """Blocking; what a session on resolved ``paths``, the working
+        directory first, may write here: the paths this plan binds writable
+        and, with ``git_lookup``, the Git directories of their checkouts that
+        it binds writable too.
+
+        What Git reports may have been written by a session (a worktree's
+        ``.git`` file or ``commondir``), so nothing outside the writable binds
+        counts, and read-only binds within them, such as a companion's hooks
+        and configuration, stay read-only whatever is granted.
+        """
+        writable = tuple(path for path in paths if self.is_writable(Path(path)))
+        if git_lookup is None:
+            return WorkspaceGrant(writable=writable)
+        git: dict[str, None] = {}
+        for path in writable:
+            for directory in git_lookup(Path(path)) or ():
+                if self.is_writable(Path(directory)):
+                    git[directory] = None
+        return WorkspaceGrant(writable=writable, git_directories=tuple(git))
 
     @property
     def writable_roots(self) -> tuple[str, ...]:

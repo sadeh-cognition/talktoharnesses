@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from codex_cli_bin import bundled_codex_path
+from tth_types.harness import WorkspaceGrant
 
 from tth_codex.harness.adapter import _codex_sandbox_params
 from tth_codex.harness.permissions import git_workspace_config
@@ -151,12 +152,179 @@ async def test_start_and_resume_select_git_profile(
     monkeypatch.setattr(client, "_ensure_initialized", initialized)
     monkeypatch.setattr(client._client, "thread_start", start)
     monkeypatch.setattr(client._client, "thread_resume", resume)
-    await client.thread_start(cwd=str(repository), sandbox="workspace-write")
-    await client.thread_resume("test", cwd=str(repository), sandbox="workspace-write")
+    grant = WorkspaceGrant(writable=(str(repository),), git_directories=("/r/.git",))
+    await client.thread_start(cwd=str(repository), workspace_grant=grant, sandbox="workspace-write")
+    await client.thread_resume(
+        "test", cwd=str(repository), workspace_grant=grant, sandbox="workspace-write"
+    )
     assert len(requests) == 2
     for request in requests:
         assert request.sandbox is None
         assert request.approval_policy.root.value == "never"
-        assert (
-            request.model_dump(mode="json")["config"]["default_permissions"] == "tth-git-workspace"
+        config = request.model_dump(mode="json")["config"]
+        assert config["default_permissions"] == "tth-git-workspace"
+        # Exactly the grant: nothing Git reports for the working directory.
+        assert config["permissions"]["tth-git-workspace"]["filesystem"] == {"/r/.git": "write"}
+
+
+def test_a_grant_is_applied_as_given(tmp_path: Path, repository: Path) -> None:
+    """Under a policy nothing is discovered: the working directory is a
+    repository here, yet only what the grant names is added."""
+    grant = WorkspaceGrant(
+        writable=(str(repository), "/w/sdk"),
+        git_directories=("/r/sdk/.git", "/r/sdk/.git/worktrees/sdk"),
+    )
+    config = git_workspace_config(str(repository), grant)
+    assert config is not None
+    assert config["permissions"]["tth-git-workspace"]["filesystem"] == {
+        "/w/sdk": "write",
+        "/r/sdk/.git": "write",
+        "/r/sdk/.git/worktrees/sdk": "write",
+    }
+    # A grant that adds nothing keeps Codex's plain workspace-write sandbox.
+    assert git_workspace_config(str(tmp_path), WorkspaceGrant(writable=(str(tmp_path),))) is None
+
+
+# What the proxy's mount plan binds read-only in a companion's writable Git
+# directory (talktoharnesses.remote.mount_plan.companion_protected), with the
+# session's own worktree's Git directory writable inside ``worktrees``.
+_SCOPE_BINDS = """
+set -e
+common=$1; own=$2; shift 2
+for name in hooks config config.worktree modules HEAD index worktrees; do
+    if [ -e "$common/$name" ]; then
+        mount --bind "$common/$name" "$common/$name"
+        mount -o remount,bind,ro "$common/$name" "$common/$name"
+    fi
+done
+mount --bind "$own" "$own"
+mount -o remount,bind,rw "$own" "$own"
+exec "$@"
+"""
+
+
+def _mount_namespaces() -> bool:
+    """Whether an unprivileged user may bind inside a mount namespace here."""
+    try:
+        return (
+            subprocess.run(
+                ["unshare", "--user", "--map-root-user", "--mount", "true"],
+                capture_output=True,
+                check=False,
+                timeout=10,
+            ).returncode
+            == 0
         )
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(not _mount_namespaces(), reason="needs unprivileged user and mount namespaces")
+def test_a_granted_companion_worktree_commits_inside_the_scopes_binds() -> None:
+    """The grant the proxy sends for a companion worktree, in the bundled
+    Codex sandbox, inside the binds the scope gives the companion's Git
+    directory (reproduced in a mount namespace): the session edits and
+    commits there, and cannot plant a hook, configuration or another
+    worktree's ``commondir`` that Git would use in the companion's other
+    checkouts.
+    """
+    # Outside /tmp: that directory is deliberately writable in :workspace.
+    with TemporaryDirectory(prefix="tth-codex-grant-", dir=Path.home()) as base:
+        project = Path(base) / "project"
+        project.mkdir()
+        companion = Path(base) / "companion"
+        companion.mkdir()
+        git(companion, "init", "-q")
+        git(
+            companion,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@localhost",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "seed",
+        )
+        worktree = Path(base) / "companion-run"
+        git(companion, "worktree", "add", "-qb", "run", str(worktree))
+        other = Path(base) / "companion-other"
+        git(companion, "worktree", "add", "-qb", "other", str(other))
+        common = companion / ".git"
+        own = git(worktree, "rev-parse", "--absolute-git-dir")
+        grant = WorkspaceGrant(
+            writable=(str(project), str(worktree)), git_directories=(str(common), own)
+        )
+        config = git_workspace_config(str(project), grant)
+        assert config is not None
+        metadata = config["permissions"]["tth-git-workspace"]["filesystem"]
+        overrides = [
+            "-c",
+            'permissions.tth-git-workspace.extends=":workspace"',
+            "-c",
+            "permissions.tth-git-workspace.filesystem={"
+            + ",".join(
+                f"{json.dumps(path)} = {json.dumps(access)}" for path, access in metadata.items()
+            )
+            + "}",
+        ]
+        script = """
+import errno, pathlib, subprocess, sys
+root, common = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+for path in [
+    common / 'hooks' / 'post-checkout',
+    common / 'config',
+    common / 'HEAD',
+    common / 'worktrees' / 'companion-other' / 'commondir',
+    common / 'worktrees' / 'planted' / 'commondir',
+]:
+    try:
+        path.parent.mkdir(exist_ok=True)
+        with path.open('a') as file:
+            file.write('planted')
+    except OSError as exc:
+        assert exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM, errno.ENOTDIR), exc
+    else:
+        raise AssertionError(f'write allowed: {path}')
+(root / 'generated.ts').write_text('export {}\\n')
+subprocess.run(['git', '-C', str(root), 'add', 'generated.ts'], check=True)
+subprocess.run(['git', '-C', str(root), '-c', 'user.name=Test', '-c',
+                'user.email=test@localhost', 'commit', '-qm', 'regenerate'], check=True)
+"""
+        result = subprocess.run(
+            [
+                "unshare",
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "sh",
+                "-c",
+                _SCOPE_BINDS,
+                "scope-binds",
+                str(common),
+                own,
+                str(bundled_codex_path()),
+                "sandbox",
+                "-C",
+                str(project),
+                "-P",
+                "tth-git-workspace",
+                *overrides,
+                "--",
+                "python3",
+                "-c",
+                script,
+                str(worktree),
+                str(common),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert git(worktree, "log", "-1", "--format=%s") == "regenerate"
+        assert "planted" not in (common / "config").read_text()
+        assert not (common / "hooks" / "post-checkout").exists()
+        assert "planted" not in (common / "worktrees" / "companion-other" / "commondir").read_text()
+        assert not (common / "worktrees" / "planted").exists()

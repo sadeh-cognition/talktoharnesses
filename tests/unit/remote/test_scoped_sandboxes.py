@@ -15,6 +15,7 @@ from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.django.sandbox_store import DjangoSandboxStore
 from talktoharnesses.remote import sandbox_paths
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
+from talktoharnesses.remote.mount_plan import companion_protected
 from talktoharnesses.remote.sandbox import SandboxConfig, SandboxRecordData
 from talktoharnesses.remote.scope_layout import SCOPE_NAME, SCOPE_PREFIX
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
@@ -51,6 +52,11 @@ def scope_name(revision: SandboxPolicyRevision, writable: list[str]) -> str:
         SCOPE_PREFIX
         + hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
     )
+
+
+def protected(checkout: Path) -> tuple[str, ...]:
+    """What a companion's Git directory keeps read-only (see companion_protected)."""
+    return companion_protected(checkout / ".git")
 
 
 async def assert_not_mounted(manager: ScopedSandboxManager, *refused: HarnessConfiguration) -> None:
@@ -384,14 +390,28 @@ async def test_companion_repository_worktrees_are_writable_workspaces(tmp_path: 
         str(run),
         str(sdk_run),
         str(sdk / ".git"),
+        str(sdk / ".git" / "worktrees" / "sdk-run-1"),
     }
     # The companion's own checkout is readable, mounted before its Git
-    # directory inside it, so paths relative to the project resolve.
-    assert sandbox.mount_plan.read_only_roots == (str(sdk),)
-    binds = sandbox._split_binds()
-    assert list(binds).index(str(sdk)) < list(binds).index(str(sdk / ".git"))
-    assert binds[str(sdk)] == (str(sdk), True)
-    assert binds[str(sdk / ".git")] == (str(sdk / ".git"), False)
+    # directory inside it, so paths relative to the project resolve; what
+    # Git runs and reads in the companion's other checkouts is read-only
+    # inside that, apart from the session's own worktree's Git directory.
+    assert sandbox.mount_plan.read_only_roots == (str(sdk), *sorted(protected(sdk)))
+    assert {str(sdk / ".git" / name) for name in ("hooks", "config", "worktrees")} <= set(
+        protected(sdk)
+    )
+    binds = list(sandbox._split_binds().items())
+    order = [target for target, _ in binds]
+    assert order.index(str(sdk)) < order.index(str(sdk / ".git"))
+    for path in protected(sdk):
+        assert order.index(str(sdk / ".git")) < order.index(path)
+    assert order.index(str(sdk / ".git" / "worktrees")) < order.index(
+        str(sdk / ".git" / "worktrees" / "sdk-run-1")
+    )
+    binds_by_target = dict(binds)
+    assert binds_by_target[str(sdk)] == (str(sdk), True)
+    assert binds_by_target[str(sdk / ".git")] == (str(sdk / ".git"), False)
+    assert binds_by_target[str(sdk / ".git" / "hooks")] == (str(sdk / ".git" / "hooks"), True)
     # A run's companion worktree is part of its scope's identity.
     alone = await manager.for_configuration(
         configuration.model_copy(update={"workspace_roots": ()})
@@ -412,6 +432,120 @@ async def test_companion_repository_worktrees_are_writable_workspaces(tmp_path: 
 
 
 @pytest.mark.django_db(transaction=True)
+async def test_a_workspace_of_side_by_side_worktrees_is_writable(tmp_path: Path) -> None:
+    """A client's workspace holds a linked worktree of the project and of each
+    companion, named like the repositories. Each is bound at its own path, so
+    ``../sdk`` from the project's worktree is the workspace's own worktree of
+    the companion in the sandbox too; the session's grant names both
+    worktrees with their Git directories."""
+    root = git_repo(tmp_path / "project")
+    sdk = git_repo(tmp_path / "sdk")
+    workspace = tmp_path / ".workspaces" / "feature-x"
+    run = git_worktree(root, workspace / "project", "feature/x")
+    sdk_run = git_worktree(sdk, workspace / "sdk", "feature/x")
+    revision = await save_policy(root, companion_repositories=(str(sdk),))
+    sandbox = await scoped_manager(tmp_path).for_configuration(codex(revision, run, sdk_run))
+    sdk_git = sdk / ".git" / "worktrees" / "sdk"
+    assert set(sandbox.mount_plan.writable_roots) == {
+        str(root),
+        str(run),
+        str(sdk_run),
+        str(sdk / ".git"),
+        str(sdk_git),
+    }
+    assert sandbox.mount_plan.read_only_roots == (str(sdk), *sorted(protected(sdk)))
+    binds = sandbox._split_binds()
+    assert binds[str(run)] == (str(run), False)
+    assert binds[str(sdk_run)] == (str(sdk_run), False)
+    grant = await sandbox.workspace_grant((str(run), str(sdk_run)), git=True)
+    assert grant.writable == (str(run), str(sdk_run))
+    assert set(grant.git_directories) == {
+        str(root / ".git"),
+        str(root / ".git" / "worktrees" / "project"),
+        str(sdk / ".git"),
+        str(sdk_git),
+    }
+    # A kind that needs no Git directories gets none, and Git is not asked.
+    assert (
+        await sandbox.workspace_grant((str(run), str(sdk_run)), git=False)
+    ).git_directories == ()
+    # A session that points its worktree at another repository on the host
+    # gains nothing there when it starts again.
+    other = git_repo(tmp_path / "other")
+    (sdk_git / "commondir").write_text(f"{other / '.git'}\n")
+    regranted = await sandbox.workspace_grant((str(run), str(sdk_run)), git=True)
+    assert not any(path.startswith(str(other)) for path in regranted.git_directories)
+    # A workspace path removed since the scope was resolved is refused.
+    sdk_run.rename(tmp_path / "gone")
+    with pytest.raises(DomainError) as failure:
+        await sandbox.workspace_grant((str(run), str(sdk_run)), git=True)
+    assert failure.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_a_project_of_several_repositories_grants_each_their_git_directories(
+    tmp_path: Path,
+) -> None:
+    """A project root that is a folder of repositories, made after the policy
+    was saved: each is bound writable with the root, so its Git directory is
+    granted."""
+    root = tmp_path / "project"
+    root.mkdir()
+    revision = await save_policy(root)
+    assert revision.repository_directory is None
+    repo = git_repo(root / "repo-a")
+    sandbox = await scoped_manager(tmp_path).for_configuration(codex(revision, repo))
+    grant = await sandbox.workspace_grant((str(repo),), git=True)
+    assert grant.writable == (str(repo),)
+    assert grant.git_directories == (str(repo / ".git"),)
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_git_that_cannot_be_asked_fails_resolution_as_a_domain_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = git_repo(tmp_path / "project")
+    sdk = git_repo(tmp_path / "sdk")
+    sdk_run = git_worktree(sdk, tmp_path / "sdk-run-1", "run-1")
+    revision = await save_policy(root, companion_repositories=(str(sdk),))
+    manager = scoped_manager(tmp_path)
+    configuration = codex(revision, root, sdk_run)
+    sandbox = await manager.for_configuration(configuration)
+    manager.instances.clear()
+
+    def hung(path: Path) -> object:
+        raise sandbox_paths.subprocess.TimeoutExpired(["git"], 10)
+
+    monkeypatch.setattr(sandbox_paths, "_rev_parse", hung)
+    for attempt in (
+        manager.for_configuration(configuration),
+        sandbox.workspace_grant((str(root), str(sdk_run)), git=True),
+    ):
+        with pytest.raises(DomainError) as failure:
+            await attempt
+        assert failure.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+        assert failure.value.details == {"reason": "git_unavailable"}
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_what_a_companion_protects_is_part_of_the_scope(tmp_path: Path) -> None:
+    """A protected file that appears later, such as the Git directories of a
+    submodule the companion's owner initialized, needs a bind the running
+    scope lacks, so the configuration resolves to a new scope."""
+    root = git_repo(tmp_path / "project")
+    sdk = git_repo(tmp_path / "sdk")
+    sdk_run = git_worktree(sdk, tmp_path / "sdk-run-1", "run-1")
+    revision = await save_policy(root, companion_repositories=(str(sdk),))
+    manager = scoped_manager(tmp_path)
+    configuration = codex(revision, root, sdk_run)
+    sandbox = await manager.for_configuration(configuration)
+    (sdk / ".git" / "modules").mkdir()
+    grown = await manager.for_configuration(configuration)
+    assert grown.name != sandbox.name
+    assert str(sdk / ".git" / "modules") in grown.mount_plan.read_only_roots
+
+
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("inside_project", [False, True])
 async def test_companion_worktrees_inside_the_checkout_are_writable_workspaces(
     tmp_path: Path,
@@ -426,11 +560,11 @@ async def test_companion_worktrees_inside_the_checkout_are_writable_workspaces(
     manager = scoped_manager(tmp_path)
     configuration = codex(revision, root, nested)
     sandbox = await manager.for_configuration(configuration)
-    expected = {str(root), str(sdk / ".git")}
+    expected = {str(root), str(sdk / ".git"), str(sdk / ".git" / "worktrees" / "feat")}
     if not inside_project:
         expected.add(str(nested))
     assert set(sandbox.mount_plan.writable_roots) == expected
-    assert sandbox.mount_plan.read_only_roots == (str(sdk),)
+    assert sandbox.mount_plan.read_only_roots == (str(sdk), *sorted(protected(sdk)))
     # Parents first: the read-only checkout, then the writable binds inside it.
     binds = list(sandbox._split_binds())
     assert binds.index(str(sdk)) < binds.index(str(sdk / ".git"))

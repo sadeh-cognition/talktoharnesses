@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/architecture
   - audience/developer
-last_verified: 2026-09-25
-verified_against_commit: 3643af2
+last_verified: 2026-11-06
+verified_against_commit: f63b3bc52669c9f4b451e2728db9a682c9f5e54e
 ---
 
 # Provider Adapters
@@ -82,11 +82,53 @@ granting writes to parent directories or disabling the inner sandbox. Start and
 resume use the same profile selection. Other modes, approval selection, Project
 mounts, and network restrictions are unchanged. This implements the
 [approved worktree integration fix](../../raw/product/codex-worktree-commits.md).
+Under a sandbox policy the profile adds exactly the session's
+`WorkspaceGrant` (2026-11-06), which the proxy derives from the scope's mount
+plan: the session's workspace roots that the scope mounts writable, such as
+linked worktrees of a policy's companion repositories, and the Git
+directories of their checkouts that it mounts writable too (each worktree's
+own one must be named, or Codex keeps it read-only behind the worktree's
+`.git` file). The split asks Git nothing under a grant: a session can rewrite
+a worktree's `commondir`, and a code review on 2026-11-06 reproduced how the
+earlier discovery then granted the next session writes to another
+repository's Git directory. A companion's hooks, configuration and other
+worktrees are not in the grant's terms at all: the scope binds them read-only
+inside the companion's writable Git directory, and Codex's sandbox keeps those
+binds read-only within a directory it grants. A Codex split image built
+before grants is refused under a policy rather than started without one.
+Without a policy there is no grant; the profile adds only the working
+directory's own Git directories, as before, and workspace roots stay
+read-only. The Git lookup runs off the event loop, and one that fails fails
+the session start. See
+[Project sandbox policies](../requirements/project-sandbox-policies.md) for how
+the grant is derived.
 Implementation evidence: `tth-codex/src/tth_codex/harness/permissions.py` and
 `adapter.py`. Test evidence: `tth-codex/tests/harness/test_permissions.py` uses
 real Git and the pinned Codex sandbox for ordinary and linked repositories,
-including denied protected-path, unrelated-directory, and network attempts.
-The recorded commit is the baseline for these uncommitted changes.
+including denied protected-path, unrelated-directory, and network attempts;
+`test_a_granted_companion_worktree_commits_inside_the_scopes_binds` reproduces
+the scope's binds of a companion's Git directory in an unprivileged mount
+namespace and, in it, commits in a companion worktree under `$HOME` (outside
+`:workspace`'s writable `/tmp`) while refused the companion's hooks,
+configuration, `HEAD` and another worktree's `commondir`; it fails without the
+`worktrees` bind;
+`test_a_grant_is_applied_as_given` shows nothing discovered is added; and
+`tth-codex/tests/harness/test_adapter.py::test_start_and_every_resume_attempt_carry_the_workspace_grant`
+covers start and both resume attempts.
+
+Claude Code gets the writable roots of its session's `WorkspaceGrant`, without
+the working directory, as additional working directories
+(`ClaudeAgentOptions.add_dirs`, 2026-11-06), so under `acceptEdits` it
+accepts edits in a client's linked worktrees of companion repositories as it
+does in the working directory, instead of asking for each one. A read-only
+dependency root is not one, and without a policy there is no grant and no
+additional directory, so edits outside the working directory are asked for as
+before. A Claude Code split image built before grants starts without one.
+OpenCode, Grok, Cursor, Muse and Prime Agent are sent no grant; they still
+only check that the roots exist, and their sessions reach them through
+absolute paths and the usual approvals. Implementation evidence:
+`tth-claude/src/tth_claude/harness/adapter.py`. Test evidence:
+`tth-claude/tests/harness/test_adapter.py::test_start_passes_the_granted_roots_as_additional_directories`.
 
 Codex processes started together on a fresh `CODEX_HOME` race to create its
 SQLite state, and the losers exit. The Codex split owns one `CodexHomeGate`

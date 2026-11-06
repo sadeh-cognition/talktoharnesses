@@ -1759,3 +1759,39 @@ Against baseline `1de4fd6` plus the service tier feature and this working tree:
   without its private stream is `provider_incompatible`.
 - Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md)
   and [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md).
+
+## [2026-11-06] fix | Sessions may write their companion worktrees under a policy
+
+- Agentbahn run 14's Codex session could not write the run's companion
+  worktrees: the proxy mounted them writable, but Codex's workspace-write
+  profile granted writes only to the working directory and its Git
+  directories. The proxy now sends Codex and Claude Code policy sessions a
+  `WorkspaceGrant` derived from the scope's mount plan: their writable
+  workspace roots and, for Codex, the Git directories of those roots'
+  checkouts that the plan binds writable. Codex adds exactly that to its
+  profile. A first version had the Codex split ask Git
+  about each root; a code review reproduced how a session could rewrite a
+  worktree's `commondir` so that the next session was granted another
+  repository's Git directory, and found its test passing without the fix
+  because it ran under `/tmp`.
+- Claude Code gets the grant's writable roots, without the working directory,
+  as additional directories, so outside yolo it no longer asks before each
+  edit in a companion worktree; without a policy it gets none.
+- A scoped-sandbox test covers a workspace of side-by-side worktrees: each is
+  bound at its own path and granted with its repository's Git directories.
+- A second review found the first grant too narrow and the companion
+  protection too shallow. The grant is now derived from the mount plan alone:
+  every Git directory the plan binds writable counts, so a project root of
+  several repositories, a repository created after the policy and a
+  submodule commit again. The scope binds a companion's `hooks`, `config`,
+  `config.worktree`, `modules`, `HEAD`, `index` and `worktrees` read-only
+  inside its writable Git directory, with the session's own worktree's Git
+  directory writable, for every kind; the grant's read-only entries are gone.
+  A Codex split image that predates grants is refused under a policy instead
+  of falling back to Git discovery. Only Codex and Claude Code are sent a
+  grant, Git is asked only for Codex's, and a Git lookup that fails is a
+  `sandbox_unavailable` error on the proxy and fails the session start in the
+  Codex split, as before.
+- Updated [Provider adapters](architecture/provider-adapters.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md) and
+  [Adapter protocol](interfaces/adapter-protocol.md).

@@ -7,6 +7,9 @@ import subprocess
 from pathlib import Path
 from typing import NamedTuple
 
+from tth_types.enums import ErrorCode
+from tth_types.errors import DomainError
+
 
 class GitLocation(NamedTuple):
     """Where Git keeps a checkout's state.
@@ -37,8 +40,30 @@ def main_checkout_git_directory(checkout: str | Path) -> str:
 
 def git_directories(path: Path) -> GitLocation | None:
     """Blocking; where Git keeps the state of the checkout ``path`` is in,
-    or None outside a repository."""
-    result = subprocess.run(
+    or None outside a repository.
+
+    Raises ``sandbox_unavailable`` when Git cannot be asked: guessing that
+    ``path`` is in no repository could admit or grant the wrong thing.
+    """
+    try:
+        result = _rev_parse(path)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise DomainError(
+            ErrorCode.SANDBOX_UNAVAILABLE,
+            "Git could not tell where a workspace path's repository keeps its state.",
+            details={"reason": "git_unavailable"},
+        ) from exc
+    lines = result.stdout.splitlines()
+    if result.returncode != 0 or len(lines) != 2:
+        return None
+    git_dir, common = (str(Path(line).resolve()) for line in lines)
+    return GitLocation(git_dir, common)
+
+
+def _rev_parse(path: Path) -> subprocess.CompletedProcess[str]:
+    """Blocking; ``git rev-parse`` for ``path``'s Git directories, with no
+    configuration that could run a command."""
+    return subprocess.run(
         [
             "git",
             "-c",
@@ -62,8 +87,3 @@ def git_directories(path: Path) -> GitLocation | None:
         check=False,
         timeout=10,
     )
-    lines = result.stdout.splitlines()
-    if result.returncode != 0 or len(lines) != 2:
-        return None
-    git_dir, common = (str(Path(line).resolve()) for line in lines)
-    return GitLocation(git_dir, common)
