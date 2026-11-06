@@ -1795,3 +1795,17 @@ Against baseline `1de4fd6` plus the service tier feature and this working tree:
 - Updated [Provider adapters](architecture/provider-adapters.md),
   [Project sandbox policies](requirements/project-sandbox-policies.md) and
   [Adapter protocol](interfaces/adapter-protocol.md).
+
+## [2026-11-06] fix | The Prime Agent image build accepts the version its native build reports
+
+- Since `7e5e995` the Prime Agent image build compared the native build's
+  `--version` output with `prime-agent <pin>`, but the 0.10.2 native build
+  prints the bare version, so every build failed at that step without saying
+  why. The `/opt` layout evidence in
+  [Testing guidelines](operations/testing-guidelines.md) predates that check.
+- The build now reads the version as the split's probe does: stdout, else
+  stderr, with an optional `prime-agent ` and `v` prefix, and still requires
+  exactly the pin (`0.10.20` and `0.10.2-rc1` fail). A mismatch fails the
+  build naming the reported version and the pin. Checked against the native
+  binary in the built `tth-prime-agent` image: the 0.10.2 pin is accepted and
+  a 0.10.3 pin fails with that message.

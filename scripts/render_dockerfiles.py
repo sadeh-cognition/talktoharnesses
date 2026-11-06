@@ -121,16 +121,25 @@ PRIME_AGENT_AGENT_INSTALL = """\
 # UV_PYTHON_INSTALL_DIR is set for this step only, so agents' own uv keeps its
 # defaults. The launcher installs the native build of its own package version
 # (it passes PRIME_AGENT_VERSION to the installer, which checks the release's
-# SHA256SUMS); the build fails unless that is the pin. The final check fails
-# the build if the launcher put a kernel venv under $HOME after all.
-# Telemetry stays off.
+# SHA256SUMS); the build fails, naming what it saw, unless the native build
+# reports exactly the pin. The version is read as the split's probe reads it:
+# stdout, else stderr, with an optional "prime-agent " and "v" prefix. The
+# final check fails the build if the launcher put a kernel venv under $HOME
+# after all. Telemetry stays off.
 ENV PRIME_AGENT_RUST_PREFIX=/opt/harness/prime-agent \\
     PRIME_AGENT_KERNEL_VENV=/opt/harness/prime-agent/kernel-venv \\
     PRIME_AGENT_TELEMETRY=0 \\
     TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE=/opt/harness/prime-agent/share/prime-agent/prime-agent
 RUN UV_PYTHON_INSTALL_DIR=/opt/harness/prime-agent/python prime-agent --version \\
-    && native_version=$("${TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE}" --version) \\
-    && test "${native_version}" = "prime-agent ${PRIME_AGENT_VERSION}" \\
+    && reported=$("${TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE}" --version) \\
+    && { test -n "${reported}" \\
+         || reported=$("${TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE}" --version 2>&1 >/dev/null); } \\
+    && native_version=${reported#prime-agent } \\
+    && native_version=${native_version#v} \\
+    && { test "${native_version}" = "${PRIME_AGENT_VERSION}" \\
+         || { echo "native prime-agent reports '${reported}'," \\
+                   "the pin is ${PRIME_AGENT_VERSION}" >&2; \\
+              false; }; } \\
     && test -x "${PRIME_AGENT_KERNEL_VENV}/bin/python" \\
     && ! test -e "${HOME}/.prime/agent/kernel-venv\""""
 
