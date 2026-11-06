@@ -66,6 +66,24 @@ from talktoharnesses.runtime.manager import ManagedRuntime, RuntimeManager
 
 logger = logging.getLogger(__name__)
 
+
+def _with_answer_outcome_unknown(
+    state: ConversationState, command: Command
+) -> ConversationState | None:
+    current = state.commands.get(command.id, command)
+    if current.status in {CommandStatus.SETTLED, CommandStatus.OUTCOME_UNKNOWN}:
+        return None
+    failed = current.model_copy(
+        update={
+            "status": CommandStatus.OUTCOME_UNKNOWN,
+            "recovery_attempt_id": None,
+            "worker_id": None,
+            "lease_expires_at": None,
+        }
+    )
+    return state.model_copy(update={"commands": {**state.commands, failed.id: failed}})
+
+
 # Preparation and ownership/contention can recover without failing the turn.
 # Other startup failures must reach clients instead of retrying indefinitely.
 _RETRYABLE_STARTUP_ERRORS = frozenset(
@@ -681,8 +699,8 @@ class CommandProcessor:
 
             await retry_on_conflict(_settle)
             await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERED)
-        except BaseException as exc:
-            await asyncio.shield(self._mark_answer_outcome_unknown(command, exc))
+        except BaseException:
+            await asyncio.shield(self._mark_answer_outcome_unknown(command))
             raise
 
     async def _fail_answer_delivery(self, command: Command, exc: Exception) -> None:
@@ -692,20 +710,9 @@ class CommandProcessor:
 
         async def _fail() -> None:
             state = await self._persistence.get_worker_snapshot(command.conversation_id)
-            current = state.commands.get(command.id, command)
-            if current.status in {CommandStatus.SETTLED, CommandStatus.OUTCOME_UNKNOWN}:
+            failed_state = _with_answer_outcome_unknown(state, command)
+            if failed_state is None:
                 return
-            failed = current.model_copy(
-                update={
-                    "status": CommandStatus.OUTCOME_UNKNOWN,
-                    "recovery_attempt_id": None,
-                    "worker_id": None,
-                    "lease_expires_at": None,
-                }
-            )
-            commands = dict(state.commands)
-            commands[failed.id] = failed
-            failed_state = state.model_copy(update={"commands": commands})
             events: Sequence[ConversationEvent] = ()
             interaction = state.interactions.get(interaction_id)
             if (
@@ -723,50 +730,29 @@ class CommandProcessor:
                     ),
                 )
                 failed_state, events = result.state, result.events
-            committed = await self._persistence.commit_turn_batch(
+            await self._commit_outcome_unknown(
                 command.conversation_id,
                 state.conversation.version,
                 failed_state,
                 events,
-                tuple(
-                    item
-                    for item in failed_state.commands.values()
-                    if item.status is CommandStatus.OUTCOME_UNKNOWN
-                ),
-                **self._fence_kwargs(command.conversation_id),
             )
-            await self._safe_publish(committed, state=failed_state)
-            await self._wake_queued_submit(command.conversation_id)
 
         await retry_on_conflict(_fail)
 
     async def _mark_answer_outcome_unknown(
         self,
         command: Command,
-        exc: BaseException,
     ) -> None:
-        _ = exc
         state = await self._persistence.get_worker_snapshot(command.conversation_id)
-        current = state.commands.get(command.id, command)
-        if current.status in {CommandStatus.SETTLED, CommandStatus.OUTCOME_UNKNOWN}:
+        failed_state = _with_answer_outcome_unknown(state, command)
+        if failed_state is None:
             return
-        failed = current.model_copy(
-            update={
-                "status": CommandStatus.OUTCOME_UNKNOWN,
-                "recovery_attempt_id": None,
-                "worker_id": None,
-                "lease_expires_at": None,
-            }
-        )
-        commands = dict(state.commands)
-        commands[failed.id] = failed
-        failed_state = state.model_copy(update={"commands": commands})
         await self._persistence.commit_turn_batch(
             command.conversation_id,
             state.conversation.version,
             failed_state,
             (),
-            (failed,),
+            (failed_state.commands[command.id],),
             **self._fence_kwargs(command.conversation_id),
         )
 
@@ -1301,19 +1287,30 @@ class CommandProcessor:
             delivery_phase=delivery_phase,
             message=message,
         )
+        await self._commit_outcome_unknown(
+            conversation_id, state.conversation.version, result.state, result.events
+        )
+
+    async def _commit_outcome_unknown(
+        self,
+        conversation_id: UUID,
+        base_version: int,
+        state: ConversationState,
+        events: Sequence[ConversationEvent],
+    ) -> None:
         committed = await self._persistence.commit_turn_batch(
             conversation_id,
-            state.conversation.version,
-            result.state,
-            result.events,
+            base_version,
+            state,
+            events,
             tuple(
                 command
-                for command in result.state.commands.values()
+                for command in state.commands.values()
                 if command.status is CommandStatus.OUTCOME_UNKNOWN
             ),
             **self._fence_kwargs(conversation_id),
         )
-        await self._safe_publish(committed, state=result.state)
+        await self._safe_publish(committed, state=state)
         await self._wake_queued_submit(conversation_id)
 
     async def _on_harness_event(

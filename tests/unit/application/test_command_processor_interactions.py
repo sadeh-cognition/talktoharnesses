@@ -461,41 +461,7 @@ async def test_answer_command_settles_after_native_flush_at_most_once(
         interaction_broker=broker,
         poll_interval=0.01,
     )
-    cid, turn_id = await _seed_running(p)
-    state = await p.get_worker_snapshot(cid)
-    interaction = PendingInteraction(
-        conversation_id=cid,
-        turn_id=turn_id,
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(
-            available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY)
-        ),
-        created_at=_now(),
-    )
-    requested = request_interaction(state, interaction, now=_now())
-    answered = submit_interaction_answer(
-        requested.state,
-        InteractionAnswer(interaction_id=interaction.id, decision=ApprovalDecision.ALLOW_ONCE),
-        now=_now(),
-    )
-    await p.commit_facade_mutation(
-        cid,
-        "owner",
-        state.conversation.version,
-        answered.state,
-        (*requested.events, *answered.events),
-        interaction_answers=(answered.state.answers[interaction.id],),
-    )
-    command = Command(
-        conversation_id=cid,
-        kind=CommandKind.ANSWER_INTERACTION,
-        status=CommandStatus.ACCEPTED,
-        idempotency_key=f"answer-interaction:{interaction.id}",
-        target_turn_id=turn_id,
-        payload=AnswerInteractionPayload(interaction_id=interaction.id),
-        created_at=_now(),
-    )
-    await p.accept_command(command)
+    cid, _turn_id, command = await _seed_answered_interaction(p)
 
     await processor.start("w1")
     for _ in range(50):
@@ -523,47 +489,6 @@ async def test_answer_command_settles_after_native_flush_at_most_once(
     # Settled commands are not claimable from accepted_queue if status was overwritten;
     # assert adapter still has one answer only after another start cycle with empty queue.
     assert len(adapter.answers) == 1
-
-
-@pytest.mark.asyncio
-async def test_failed_answer_delivery_is_outcome_unknown_in_row_and_aggregate() -> None:
-    p = MemoryPersistence()
-    publisher = _Publisher()
-    broker = InteractionBroker(p, publisher, clock=_now)
-    adapter = _InteractionAdapter()
-    adapter.answer_error = RuntimeError("native delivery failed")
-    runtime = _Runtime(adapter, p)
-    processor = CommandProcessor(
-        p,
-        publisher,
-        cast(RuntimeManager, runtime),
-        clock=_now,
-        interaction_broker=broker,
-        poll_interval=0.01,
-    )
-    cid, turn_id = await _seed_running(p)
-    command = Command(
-        conversation_id=cid,
-        kind=CommandKind.ANSWER_INTERACTION,
-        status=CommandStatus.ACCEPTED,
-        idempotency_key="answer-failure",
-        target_turn_id=turn_id,
-        payload=AnswerInteractionPayload(interaction_id=uuid4()),
-        created_at=_now(),
-    )
-    await p.accept_command(command)
-    await runtime.start(conversation_id=cid, owner_id="owner")
-    await processor.start("w1")
-
-    for _ in range(50):
-        if p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN:
-            break
-        await asyncio.sleep(0.02)
-
-    assert p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
-    aggregate = await p.get_worker_snapshot(cid)
-    assert aggregate.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
-    await processor.stop()
 
 
 async def _seed_answered_interaction(p: MemoryPersistence) -> tuple[UUID, UUID, Command]:
@@ -679,6 +604,7 @@ async def test_an_answer_the_harness_never_got_ends_its_turn_as_outcome_unknown(
     assert p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
     state = await p.get_worker_snapshot(cid)
     assert state.active_turn is None
+    assert state.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
     ended = [event for event in publisher.events if event.type == "turn_outcome_unknown"]
     assert len(ended) == 1
     payload = cast(TurnOutcomeUnknownPayload, ended[0].payload)

@@ -1822,3 +1822,12 @@ Against baseline `1de4fd6` plus the service tier feature and this working tree:
   `invalid_state` refusal after such an attempt as delivered.
 - An answer that still cannot be delivered ends its turn as `outcome_unknown`.
 - Updated [Resolve Approvals and Structured Questions](requirements/resolve-approvals-and-structured-questions.md).
+
+## [2026-11-06] maintenance | Correct answer-failure ownership and test evidence
+
+- At baseline `9c333bfeffad0c3060968d87a2ac0eb20a207abc`, corrected
+  [Resolve Approvals and Structured Questions](requirements/resolve-approvals-and-structured-questions.md)
+  to name `_fail_answer_delivery` and the cancellation, unrelated-turn and
+  post-delivery checkpoint regressions.
+- Answer failure now shares its pure command transition and the turn-failure
+  commit/publish/wake path; interaction tests share their existing setup.

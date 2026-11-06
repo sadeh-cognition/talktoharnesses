@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/interactions
   - status/partially-implemented
-last_verified: 2026-11-05
-verified_against_commit: 7e5e995c5b22f0348111d3ea6d7d037d3fcb428e
+last_verified: 2026-11-06
+verified_against_commit: 9c333bfeffad0c3060968d87a2ac0eb20a207abc
 ---
 
 # Resolve Approvals and Structured Questions
@@ -164,7 +164,8 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 - `src/talktoharnesses/application/interaction_broker.py`
 - `src/talktoharnesses/remote/adapter.py` (`answer_interaction` retries on
   `SplitDeliveryUncertain`) and `src/talktoharnesses/application/command_processor.py`
-  (`_end_turn_waiting_on_answer`).
+  (`_fail_answer_delivery`, which commits the command and its waiting turn
+  together; `_with_answer_outcome_unknown` shares the command transition).
 - `src/talktoharnesses/domain/questions.py`
 - `src/talktoharnesses/django/api/routes.py`
 
@@ -194,7 +195,10 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
   `test_an_answer_an_earlier_attempt_delivered_is_not_refused` and the other
   `test_an_answer_*` tests) and `tests/unit/application/test_command_processor_interactions.py`
   (`test_an_answer_the_harness_never_got_ends_its_turn_as_outcome_unknown`,
-  `test_an_answer_the_harness_no_longer_waits_for_leaves_its_turn_running`).
+  `test_an_answer_the_harness_no_longer_waits_for_leaves_its_turn_running`,
+  `test_cancelled_answer_leaves_the_waiting_turn_active`,
+  `test_failed_answer_does_not_end_an_unrelated_turn`, and
+  `test_checkpoint_failure_after_answer_delivery_leaves_turn_active`).
 - `tests/unit/domain/test_questions.py`
 - `tests/unit/django/test_approval_api.py`
 
