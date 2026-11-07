@@ -253,9 +253,10 @@ class AsyncTalkToHarnessesClient:
         self,
         path: str,
         *,
-        body: dict[str, Any],
+        body: dict[str, Any] | None,
         idempotency_key: str,
         timeout: _Timeout,
+        accepted: int | Sequence[int] = 202,
     ) -> httpx.Response:
         """POST an idempotent command, waiting out a worker that cannot take it yet.
 
@@ -273,7 +274,7 @@ class AsyncTalkToHarnessesClient:
                 return await self._request(
                     "POST",
                     path,
-                    accepted=202,
+                    accepted=accepted,
                     json=body,
                     headers={"Idempotency-Key": idempotency_key},
                     timeout=timeout,
@@ -958,6 +959,30 @@ class AsyncTalkToHarnessesClient:
             idempotency_key=idempotency_key,
             timeout=timeout,
         )
+        return self._parse_model(CommandProjection, response)
+
+    async def refresh_sandbox_policy(
+        self,
+        conversation_id: UUID,
+        *,
+        idempotency_key: str,
+        timeout: _Timeout = _UNSET,
+    ) -> CommandProjection | None:
+        """Switch an idle conversation onto its sandbox policy's latest revision.
+
+        Returns the accepted switch command, which reports its outcome as a
+        ``harness_switched`` or ``harness_switch_failed`` event, or ``None``
+        when the conversation already runs the latest revision.
+        """
+        response = await self._command(
+            f"conversations/{conversation_id}/sandbox-policy/refresh",
+            body=None,
+            idempotency_key=idempotency_key,
+            timeout=timeout,
+            accepted=(202, 204),
+        )
+        if response.status_code == 204:
+            return None
         return self._parse_model(CommandProjection, response)
 
     async def interrupt(
