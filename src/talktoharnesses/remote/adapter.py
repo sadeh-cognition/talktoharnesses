@@ -369,11 +369,14 @@ class RemoteHarnessAdapter:
         self,
         configuration: HarnessConfiguration,
         *,
+        working_directory: str,
         on_started: Callable[[WorkspaceSetupStarted], None] | None = None,
     ) -> WorkspaceSetupOutcome | None:
-        """Run ``.tth/setup.sh`` in the sandbox before a session starts there.
+        """Run ``working_directory``'s ``.tth/setup.sh`` in the sandbox before
+        a session starts with ``configuration``.
 
-        Duck-typed hook read by RuntimeManager. Returns ``None`` when the
+        Duck-typed hook read by RuntimeManager, once for the working
+        directory and once for each workspace root. Returns ``None`` when the
         endpoint provider has no sandbox to run setup in; raises
         ``DomainError(WORKSPACE_SETUP_FAILED)`` when the script fails.
         """
@@ -386,7 +389,7 @@ class RemoteHarnessAdapter:
         await self._resolved_endpoint()
         return await provider.prepare_workspace(
             self.kind,
-            configuration.working_directory,
+            working_directory,
             redaction_patterns=self._redaction_patterns,
             on_started=on_started,
         )

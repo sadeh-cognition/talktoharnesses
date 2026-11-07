@@ -300,6 +300,15 @@ def credentialed_kinds(environ: Mapping[str, str]) -> list[HarnessKind]:
     ]
 
 
+def _resolved_strictly(path: str) -> Path | None:
+    """Blocking; ``path`` with every symbolic link resolved, or ``None`` when
+    it does not exist or cannot be resolved."""
+    try:
+        return Path(path).resolve(strict=True)
+    except (OSError, RuntimeError):  # RuntimeError: a symlink loop before Python 3.13
+        return None
+
+
 def _retrieve_outcome(task: asyncio.Task[SplitEndpoint]) -> None:
     if not task.cancelled() and (error := task.exception()) is not None:
         logger.info("sandbox preparation failed: %r", error)
@@ -431,16 +440,50 @@ class SandboxManager:
             path = Path(raw)
             if any(path.is_relative_to(root) for root in roots):
                 continue
-            raise DomainError(
-                ErrorCode.SANDBOX_PATH_NOT_MOUNTED,
-                f"{raw} is not mounted into the {kind.value} sandbox",
-                details={
-                    "kind": kind.value,
-                    "path": raw,
-                    "mount_roots": [str(root) for root in roots],
-                    "reason": "path_not_mounted",
-                },
-            )
+            raise self._not_mounted(kind, raw)
+
+    def _not_mounted(self, kind: HarnessKind, raw: str) -> DomainError:
+        return DomainError(
+            ErrorCode.SANDBOX_PATH_NOT_MOUNTED,
+            f"{raw} is not mounted into the {kind.value} sandbox",
+            details={
+                "kind": kind.value,
+                "path": raw,
+                "mount_roots": [str(Path(root)) for root in self._mount_roots()],
+                "reason": "path_not_mounted",
+            },
+        )
+
+    def _setup_target(self, kind: HarnessKind, directory: str) -> str | None:
+        """Blocking; ``directory`` as the sandbox sees it (below the mount root
+        that binds it, with links below that root resolved), or ``None`` when
+        there is nothing to set up there.
+
+        Every spelling of one directory (a trailing slash, a link to it, its
+        resolved path) yields the same string, so they share one lock and one
+        stamp. The root keeps the spelling the sandbox binds it at, since a
+        root that is itself a link is bound at the link's path. A directory
+        that does not exist yet (a companion worktree created later, say) or
+        has no setup script needs no run, so the sandbox is not asked. A
+        directory outside every root is refused: by its resolved path when it
+        exists, by its spelling when it does not.
+        """
+        resolved = _resolved_strictly(directory)
+        if resolved is None:
+            # Nothing there to resolve against: only its spelling can place it.
+            if any(Path(directory).is_relative_to(root) for root in self._mount_roots()):
+                return None
+            raise self._not_mounted(kind, directory)
+        for root in self._mount_roots():
+            resolved_root = _resolved_strictly(root)
+            if resolved_root is not None and resolved.is_relative_to(resolved_root):
+                spelling = Path(root) / resolved.relative_to(resolved_root)
+                break
+        else:
+            raise self._not_mounted(kind, directory)
+        if not (resolved / sandbox_workspace.SETUP_FILE).is_file():
+            return None
+        return str(spelling)
 
     async def endpoint(
         self,
@@ -517,12 +560,33 @@ class SandboxManager:
     ) -> WorkspaceSetupOutcome | None:
         """Run the working directory's ``.tth/setup.sh`` in the kind's sandbox.
 
-        Returns ``None`` when workspace setup is disabled. Callers resolve the
-        kind's endpoint first so the container is running and healthy.
-        Raises ``DomainError(WORKSPACE_SETUP_FAILED)`` on any failure.
+        The directory is spelled as the sandbox mounts it first (see
+        :meth:`_setup_target`), so every spelling of it shares one lock and
+        one stamp. Returns ``None`` when workspace setup is disabled or the
+        sandbox binds the directory read-only, and an ``absent`` outcome
+        without entering the sandbox when the directory or its script does
+        not exist. Callers resolve the kind's endpoint first so the container
+        is running and healthy. Raises ``DomainError(SANDBOX_PATH_NOT_MOUNTED)``
+        for a directory that resolves outside the mount roots and
+        ``DomainError(WORKSPACE_SETUP_FAILED)`` on any setup failure.
         """
-        self._require_mounted(kind, (working_directory,))
         if not self.config.workspace_setup_enabled:
+            return None
+        target = await asyncio.to_thread(self._setup_target, kind, working_directory)
+        if target is None:
+            return sandbox_workspace.WorkspaceSetupOutcome(
+                status="absent", working_directory=working_directory
+            )
+        working_directory = target
+        if not self._setup_writable(working_directory):
+            # Setup writes into the tree it provisions (.venv, node_modules),
+            # which a read-only bind refuses: a dependency the policy shares
+            # read-only is provisioned by whoever owns it.
+            logger.info(
+                "workspace setup skipped for %s: the %s sandbox binds it read-only",
+                working_directory,
+                kind.value,
+            )
             return None
         timeout = self.config.workspace_setup_timeout
         loop = asyncio.get_running_loop()
@@ -563,6 +627,13 @@ class SandboxManager:
                     ) from None
         finally:
             active = False
+
+    def _setup_writable(self, working_directory: str) -> bool:
+        """Whether this sandbox binds ``working_directory``, as
+        :meth:`_setup_target` spells it, writable; every mount root is
+        writable here."""
+        del working_directory
+        return True
 
     def _run_workspace_setup(
         self,

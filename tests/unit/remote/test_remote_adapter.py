@@ -57,6 +57,7 @@ from talktoharnesses.remote.handle import RemoteProcessHandle
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import SplitEndpoint
+from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupOutcome
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
 
 
@@ -245,6 +246,41 @@ async def test_probe_passes_workspace_paths_to_endpoint_provider() -> None:
         )
     )
     assert endpoints.required_paths == ("/work", "/work-extra")
+
+
+class _ProvisioningEndpoints(_Endpoints):
+    """An endpoint provider with a sandbox to run workspace setup in."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setups: list[tuple[HarnessKind, str]] = []
+
+    async def prepare_workspace(
+        self,
+        kind: HarnessKind,
+        working_directory: str,
+        *,
+        redaction_patterns: tuple[str, ...] = (),
+        on_started: Any = None,
+    ) -> WorkspaceSetupOutcome:
+        self.setups.append((kind, working_directory))
+        return WorkspaceSetupOutcome(status="absent", working_directory=working_directory)
+
+
+async def test_prepare_workspace_sets_up_the_directory_it_is_given() -> None:
+    endpoints = _ProvisioningEndpoints()
+    adapter = RemoteHarnessAdapter(HarnessKind.CLAUDE, endpoints, adapter_version="proxy-1")
+    configuration = HarnessConfiguration(
+        kind=HarnessKind.CLAUDE, working_directory="/work", workspace_roots=("/companion",)
+    )
+
+    outcome = await adapter.prepare_workspace(configuration, working_directory="/companion")
+
+    assert endpoints.setups == [(HarnessKind.CLAUDE, "/companion")]
+    assert outcome is not None
+    assert outcome.working_directory == "/companion"
+    # The sandbox it runs in must mount the harness's whole workspace.
+    assert endpoints.required_paths == ("/work", "/companion")
 
 
 async def test_probe_refuses_a_tier_the_model_does_not_offer() -> None:

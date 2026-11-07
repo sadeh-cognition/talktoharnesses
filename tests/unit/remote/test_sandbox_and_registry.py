@@ -1375,6 +1375,17 @@ def test_from_env_reads_workspace_setup_settings() -> None:
     assert tuned.workspace_setup_timeout == 120.0
 
 
+def _with_setup_script(directory: Path) -> Path:
+    """``directory``, created with an empty ``.tth/setup.sh`` for the runner to find."""
+    (directory / ".tth").mkdir(parents=True)
+    (directory / ".tth" / "setup.sh").write_text("")
+    return directory
+
+
+def _unexpected_setup_run(*args: Any, **kwargs: Any) -> WorkspaceSetupOutcome:
+    raise AssertionError("the sandbox must not be asked to run setup")
+
+
 async def test_prepare_workspace_rejects_unmounted_paths_before_docker(tmp_path: Path) -> None:
     manager = SandboxManager(SandboxConfig(mount_roots=(str(tmp_path),)))
 
@@ -1432,7 +1443,7 @@ async def test_prepare_workspace_serializes_per_kind_and_directory(
         return WorkspaceSetupOutcome(status="succeeded", working_directory=working_directory)
 
     monkeypatch.setattr(manager, "_run_workspace_setup", run)
-    directory = str(tmp_path / "p")
+    directory = str(_with_setup_script(tmp_path / "p"))
 
     outcomes = await asyncio.gather(
         manager.prepare_workspace(
@@ -1473,6 +1484,7 @@ async def test_prepare_workspace_maps_proxy_side_timeout(
         return WorkspaceSetupOutcome(status="absent", working_directory="x")
 
     monkeypatch.setattr(manager, "_run_workspace_setup", hang)
+    _with_setup_script(tmp_path / "p")
 
     with pytest.raises(DomainError) as excinfo:
         await manager.prepare_workspace(HarnessKind.CODEX, str(tmp_path / "p"))
@@ -1499,6 +1511,7 @@ async def test_prepare_workspace_drops_progress_reported_after_it_returned(
         return WorkspaceSetupOutcome(status="succeeded", working_directory="x")
 
     monkeypatch.setattr(manager, "_run_workspace_setup", late_start)
+    _with_setup_script(tmp_path / "p")
 
     with pytest.raises(DomainError) as excinfo:
         await manager.prepare_workspace(
@@ -1509,3 +1522,129 @@ async def test_prepare_workspace_drops_progress_reported_after_it_returned(
     await asyncio.to_thread(finished.wait, 2)
     await asyncio.sleep(0.05)
     assert started_events == []
+
+
+async def test_prepare_workspace_keys_every_spelling_of_a_directory_alike(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A trailing slash or a symbolic link names the same tree: one lock, one stamp."""
+    manager = SandboxManager(SandboxConfig(mount_roots=(str(tmp_path),)))
+    project = _with_setup_script(tmp_path / "p")
+    link = tmp_path / "link"
+    link.symlink_to(project)
+    active = 0
+    peak = 0
+    ran_in: list[str] = []
+
+    def run(kind: HarnessKind, working_directory: str, **kwargs: Any) -> WorkspaceSetupOutcome:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        ran_in.append(working_directory)
+        time.sleep(0.05)
+        active -= 1
+        return WorkspaceSetupOutcome(status="succeeded", working_directory=working_directory)
+
+    monkeypatch.setattr(manager, "_run_workspace_setup", run)
+
+    await asyncio.gather(
+        *(
+            manager.prepare_workspace(HarnessKind.CODEX, spelling)
+            for spelling in (str(project), f"{project}/", str(link))
+        )
+    )
+
+    assert peak == 1
+    assert ran_in == [str(project.resolve())] * 3
+
+
+async def test_prepare_workspace_rejects_a_link_out_of_the_mount_roots(tmp_path: Path) -> None:
+    mounted = tmp_path / "mounted"
+    mounted.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (mounted / "escape").symlink_to(outside)
+    manager = SandboxManager(SandboxConfig(mount_roots=(str(mounted),)))
+
+    with pytest.raises(DomainError) as excinfo:
+        await manager.prepare_workspace(HarnessKind.CODEX, str(mounted / "escape"))
+
+    assert excinfo.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED
+
+
+async def test_prepare_workspace_keeps_a_linked_mount_root_spelled_as_bound(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A mount root that is a link (``~/dev`` on another drive) is bound at the
+    link's path, so setup runs there, whichever spelling the caller used."""
+    real = tmp_path / "real"
+    _with_setup_script(real / "p")
+    dev = tmp_path / "dev"
+    dev.symlink_to(real)
+    manager = SandboxManager(SandboxConfig(mount_roots=(str(dev),)))
+    ran_in: list[str] = []
+
+    def run(kind: HarnessKind, working_directory: str, **kwargs: Any) -> WorkspaceSetupOutcome:
+        ran_in.append(working_directory)
+        return WorkspaceSetupOutcome(status="succeeded", working_directory=working_directory)
+
+    monkeypatch.setattr(manager, "_run_workspace_setup", run)
+
+    for spelling in (str(dev / "p"), str(real / "p")):
+        outcome = await manager.prepare_workspace(HarnessKind.CODEX, spelling)
+        assert outcome is not None and outcome.working_directory == str(dev / "p")
+
+    assert ran_in == [str(dev / "p")] * 2
+
+
+@pytest.mark.parametrize("name", ["missing", "loop", "dangling"])
+async def test_prepare_workspace_skips_a_mounted_directory_it_cannot_resolve(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    """A configured root that does not exist (yet) has nothing to set up, so
+    the session still starts, as it did before roots were provisioned."""
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    (tmp_path / "dangling").symlink_to(tmp_path / "removed-worktree")
+    manager = SandboxManager(SandboxConfig(mount_roots=(str(tmp_path),)))
+    monkeypatch.setattr(manager, "_run_workspace_setup", _unexpected_setup_run)
+
+    outcome = await manager.prepare_workspace(HarnessKind.CODEX, str(tmp_path / name))
+
+    assert outcome is not None and outcome.status == "absent"
+    assert outcome.working_directory == str(tmp_path / name)
+
+
+async def test_prepare_workspace_asks_no_sandbox_without_a_setup_script(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Most roots declare no setup, so they cost no docker exec per session."""
+    project = tmp_path / "p"
+    project.mkdir()
+    manager = SandboxManager(SandboxConfig(mount_roots=(str(tmp_path),)))
+    monkeypatch.setattr(manager, "_run_workspace_setup", _unexpected_setup_run)
+
+    outcome = await manager.prepare_workspace(HarnessKind.CODEX, str(project))
+
+    assert outcome is not None and outcome.status == "absent"
+
+
+async def test_prepare_workspace_refuses_a_missing_directory_outside_the_mount_roots(
+    tmp_path: Path,
+) -> None:
+    manager = SandboxManager(SandboxConfig(mount_roots=(str(tmp_path / "mounted"),)))
+
+    with pytest.raises(DomainError) as excinfo:
+        await manager.prepare_workspace(HarnessKind.CODEX, str(tmp_path / "missing"))
+
+    assert excinfo.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED
+    assert excinfo.value.details["path"] == str(tmp_path / "missing")
+
+
+async def test_disabled_workspace_setup_checks_nothing(tmp_path: Path) -> None:
+    """``TTH_WORKSPACE_SETUP=0`` stays a way out of every setup failure."""
+    manager = SandboxManager(
+        SandboxConfig(mount_roots=(str(tmp_path / "mounted"),), workspace_setup_enabled=False)
+    )
+
+    assert await manager.prepare_workspace(HarnessKind.CODEX, str(tmp_path / "elsewhere")) is None

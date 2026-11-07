@@ -28,6 +28,7 @@ from talktoharnesses.remote.sandbox import (
     SandboxConfig,
     SandboxManager,
     SplitEndpoint,
+    WorkspaceSetupOutcome,
     credentialed_kinds,
 )
 
@@ -1124,3 +1125,38 @@ async def test_prerequisites_are_checked_once_per_preparation(
     with pytest.raises(DomainError) as excinfo:
         manager._checked_prerequisites(HarnessKind.CODEX)
     assert excinfo.value.details["reason"] == "auth_file_missing"
+
+
+async def test_workspace_setup_runs_only_where_the_scope_binds_writable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A read-only dependency is never provisioned: its setup could not write there."""
+    project = tmp_path / "project"
+    dependency = tmp_path / "dependency"
+    for directory in (project, dependency):
+        (directory / ".tth").mkdir(parents=True)
+        (directory / ".tth" / "setup.sh").write_text("")
+    manager = IsolatedSandbox(
+        SandboxConfig(),
+        store=None,
+        revision=SandboxPolicyRevision(
+            ref=SandboxPolicyRef(id=uuid4(), revision=1),
+            policy=SandboxPolicy(project_root=str(project), read_only_roots=(str(dependency),)),
+        ),
+        name="scope",
+        mount_plan=MountPlan.for_roots((str(project),), (str(dependency),)),
+        state_root=tmp_path / "private",
+    )
+    ran_in: list[str] = []
+
+    def run(kind: HarnessKind, working_directory: str, **kwargs: Any) -> WorkspaceSetupOutcome:
+        ran_in.append(working_directory)
+        return WorkspaceSetupOutcome(status="succeeded", working_directory=working_directory)
+
+    monkeypatch.setattr(manager, "_run_workspace_setup", run)
+
+    assert await manager.prepare_workspace(HarnessKind.CODEX, str(dependency)) is None
+    outcome = await manager.prepare_workspace(HarnessKind.CODEX, str(project))
+
+    assert outcome is not None and outcome.status == "succeeded"
+    assert ran_in == [str(project)]

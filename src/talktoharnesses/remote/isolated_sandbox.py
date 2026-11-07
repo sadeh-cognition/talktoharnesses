@@ -243,6 +243,10 @@ class IsolatedSandbox(SandboxManager):
     def _mount_roots(self) -> tuple[str, ...]:
         return tuple(m.destination for m in self.mount_plan.mounts)
 
+    def _setup_writable(self, working_directory: str) -> bool:
+        # A read-only dependency or a companion's checkout is bound read-only.
+        return self.mount_plan.is_writable(Path(working_directory))
+
     def _port_for(self, kind: HarnessKind) -> int:
         return self.gateway_address[1]
 
