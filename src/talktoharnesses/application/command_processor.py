@@ -66,6 +66,24 @@ from talktoharnesses.runtime.manager import ManagedRuntime, RuntimeManager
 
 logger = logging.getLogger(__name__)
 
+
+def _with_answer_outcome_unknown(
+    state: ConversationState, command: Command
+) -> ConversationState | None:
+    current = state.commands.get(command.id, command)
+    if current.status in {CommandStatus.SETTLED, CommandStatus.OUTCOME_UNKNOWN}:
+        return None
+    failed = current.model_copy(
+        update={
+            "status": CommandStatus.OUTCOME_UNKNOWN,
+            "recovery_attempt_id": None,
+            "worker_id": None,
+            "lease_expires_at": None,
+        }
+    )
+    return state.model_copy(update={"commands": {**state.commands, failed.id: failed}})
+
+
 # Preparation and ownership/contention can recover without failing the turn.
 # Other startup failures must reach clients instead of retrying indefinitely.
 _RETRYABLE_STARTUP_ERRORS = frozenset(
@@ -635,7 +653,20 @@ class CommandProcessor:
                     interaction_id=command.payload.interaction_id,
                     submitted_at=self._clock(),
                 )
+        except BaseException:
+            await asyncio.shield(self._mark_answer_outcome_unknown(command))
+            raise
+
+        try:
             await adapter.answer_interaction(session, answer)
+        except BaseException as exc:
+            if isinstance(exc, Exception) and not _is_invalid_state(exc):
+                await asyncio.shield(self._fail_answer_delivery(command, exc))
+            else:
+                await asyncio.shield(self._mark_answer_outcome_unknown(command))
+            raise
+
+        try:
             await checkpoint(self._fault_callback, FaultPoint.AFTER_NATIVE_ACK)
 
             if self._draining:
@@ -676,39 +707,55 @@ class CommandProcessor:
 
             await retry_on_conflict(_settle)
             await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERED)
-        except BaseException as exc:
-            await asyncio.shield(self._mark_answer_outcome_unknown(command, exc))
+        except BaseException:
+            await asyncio.shield(self._mark_answer_outcome_unknown(command))
             raise
+
+    async def _fail_answer_delivery(self, command: Command, exc: Exception) -> None:
+        """Save the failed answer and the waiting turn's outcome atomically."""
+        assert isinstance(command.payload, AnswerInteractionPayload)
+        interaction_id = command.payload.interaction_id
+        now = self._clock()
+        message = (
+            "the answer to an approval or question may not have reached the harness: "
+            + _public_failure_message(exc, ErrorCode.PROTOCOL_ERROR)
+        )
+
+        def transition(
+            state: ConversationState,
+        ) -> tuple[ConversationState, Sequence[ConversationEvent]] | None:
+            failed_state = _with_answer_outcome_unknown(state, command)
+            if failed_state is None:
+                return
+            events: Sequence[ConversationEvent] = ()
+            interaction = state.interactions.get(interaction_id)
+            if (
+                state.active_turn is not None
+                and interaction is not None
+                and interaction.turn_id == state.active_turn.id
+            ):
+                result = apply_outcome_unknown(
+                    failed_state,
+                    now=now,
+                    delivery_phase="answer_delivery",
+                    message=message,
+                )
+                failed_state, events = result.state, result.events
+            return failed_state, events
+
+        await self._commit_outcome_unknown(command.conversation_id, transition)
 
     async def _mark_answer_outcome_unknown(
         self,
         command: Command,
-        exc: BaseException,
     ) -> None:
-        _ = exc
-        state = await self._persistence.get_worker_snapshot(command.conversation_id)
-        current = state.commands.get(command.id, command)
-        if current.status in {CommandStatus.SETTLED, CommandStatus.OUTCOME_UNKNOWN}:
-            return
-        failed = current.model_copy(
-            update={
-                "status": CommandStatus.OUTCOME_UNKNOWN,
-                "recovery_attempt_id": None,
-                "worker_id": None,
-                "lease_expires_at": None,
-            }
-        )
-        commands = dict(state.commands)
-        commands[failed.id] = failed
-        failed_state = state.model_copy(update={"commands": commands})
-        await self._persistence.commit_turn_batch(
-            command.conversation_id,
-            state.conversation.version,
-            failed_state,
-            (),
-            (failed,),
-            **self._fence_kwargs(command.conversation_id),
-        )
+        def transition(
+            state: ConversationState,
+        ) -> tuple[ConversationState, Sequence[ConversationEvent]] | None:
+            failed_state = _with_answer_outcome_unknown(state, command)
+            return (failed_state, ()) if failed_state is not None else None
+
+        await self._commit_outcome_unknown(command.conversation_id, transition)
 
     async def _fallback_failed_steer(self, command: Command) -> None:
         """Queue the steer prompt and release the command for later submit."""
@@ -939,7 +986,7 @@ class CommandProcessor:
         err = exc.code if isinstance(exc, DomainError) else ErrorCode.INVALID_STATE
         logger.warning("harness switch failed code=%s", err.value, exc_info=exc)
         code = err.value
-        message = public_message(err, details=exc.details if isinstance(exc, DomainError) else None)
+        message = _public_failure_message(exc, ErrorCode.INVALID_STATE)
         get_observability().record_command(kind=command.kind, outcome="failed")
 
         async def _settle() -> tuple[Sequence[ConversationEvent], ConversationState]:
@@ -1240,29 +1287,56 @@ class CommandProcessor:
         delivery_phase: str,
         message: str,
     ) -> None:
-        state = await self._persistence.get_worker_snapshot(conversation_id)
-        if state.active_turn is None:
-            return
-        result = apply_outcome_unknown(
-            state,
-            now=self._clock(),
-            delivery_phase=delivery_phase,
-            message=message,
-        )
-        committed = await self._persistence.commit_turn_batch(
-            conversation_id,
-            state.conversation.version,
-            result.state,
-            result.events,
-            tuple(
-                command
-                for command in result.state.commands.values()
-                if command.status is CommandStatus.OUTCOME_UNKNOWN
-            ),
-            **self._fence_kwargs(conversation_id),
-        )
-        await self._safe_publish(committed, state=result.state)
-        await self._wake_queued_submit(conversation_id)
+        """End the active turn as outcome_unknown."""
+        now = self._clock()
+
+        def transition(
+            state: ConversationState,
+        ) -> tuple[ConversationState, Sequence[ConversationEvent]] | None:
+            if state.active_turn is None:
+                return None
+            result = apply_outcome_unknown(
+                state,
+                now=now,
+                delivery_phase=delivery_phase,
+                message=message,
+            )
+            return result.state, result.events
+
+        await self._commit_outcome_unknown(conversation_id, transition)
+
+    async def _commit_outcome_unknown(
+        self,
+        conversation_id: UUID,
+        transition: Callable[
+            [ConversationState], tuple[ConversationState, Sequence[ConversationEvent]] | None
+        ],
+    ) -> None:
+        async def commit() -> tuple[ConversationState, Sequence[ConversationEvent]] | None:
+            state = await self._persistence.get_worker_snapshot(conversation_id)
+            result = transition(state)
+            if result is None:
+                return None
+            next_state, events = result
+            committed = await self._persistence.commit_turn_batch(
+                conversation_id,
+                state.conversation.version,
+                next_state,
+                events,
+                tuple(
+                    command
+                    for command in next_state.commands.values()
+                    if command.status is CommandStatus.OUTCOME_UNKNOWN
+                ),
+                **self._fence_kwargs(conversation_id),
+            )
+            return next_state, committed
+
+        result = await retry_on_conflict(commit)
+        if result is not None:
+            state, committed = result
+            await self._safe_publish(committed, state=state)
+            await self._wake_queued_submit(conversation_id)
 
     async def _on_harness_event(
         self,
@@ -1380,38 +1454,42 @@ class CommandProcessor:
 
     async def _wake_queued_submit(self, conversation_id: UUID) -> None:
         """Re-accept a deferred queued submit so claim can start the next turn."""
-        state = await self._persistence.get_worker_snapshot(conversation_id)
-        if state.active_turn is not None or state.queued_turn is None:
-            return
-        command_id = state.queued_turn.command_id
-        if command_id is None:
-            return
-        command = state.commands.get(command_id)
-        if (
-            command is None
-            or command.kind != CommandKind.SUBMIT_TURN
-            or command.status != CommandStatus.CLAIMED
-            or command.delivery_started_at is not None
-        ):
-            return
-        released = command.model_copy(
-            update={
-                "status": CommandStatus.ACCEPTED,
-                "worker_id": None,
-                "lease_expires_at": None,
-            }
-        )
-        commands = dict(state.commands)
-        commands[released.id] = released
-        next_state = state.model_copy(update={"commands": commands})
-        await self._persistence.commit_turn_batch(
-            conversation_id,
-            state.conversation.version,
-            next_state,
-            (),
-            (released,),
-            **self._fence_kwargs(conversation_id),
-        )
+
+        async def wake() -> None:
+            state = await self._persistence.get_worker_snapshot(conversation_id)
+            if state.active_turn is not None or state.queued_turn is None:
+                return
+            command_id = state.queued_turn.command_id
+            if command_id is None:
+                return
+            command = state.commands.get(command_id)
+            if (
+                command is None
+                or command.kind != CommandKind.SUBMIT_TURN
+                or command.status != CommandStatus.CLAIMED
+                or command.delivery_started_at is not None
+            ):
+                return
+            released = command.model_copy(
+                update={
+                    "status": CommandStatus.ACCEPTED,
+                    "worker_id": None,
+                    "lease_expires_at": None,
+                }
+            )
+            commands = dict(state.commands)
+            commands[released.id] = released
+            next_state = state.model_copy(update={"commands": commands})
+            await self._persistence.commit_turn_batch(
+                conversation_id,
+                state.conversation.version,
+                next_state,
+                (),
+                (released,),
+                **self._fence_kwargs(conversation_id),
+            )
+
+        await retry_on_conflict(wake)
 
     async def _renew_lease(self, command: Command) -> None:
         if self._worker_id is None:
@@ -1475,3 +1553,14 @@ class CommandProcessor:
             await checkpoint(self._fault_callback, FaultPoint.AFTER_PUBLICATION)
         except Exception:
             logger.exception("publisher failed after commit; events remain durable")
+
+
+def _is_invalid_state(exc: Exception) -> bool:
+    return isinstance(exc, DomainError) and exc.code is ErrorCode.INVALID_STATE
+
+
+def _public_failure_message(exc: BaseException, default_code: ErrorCode) -> str:
+    return public_message(
+        exc.code if isinstance(exc, DomainError) else default_code,
+        details=exc.details if isinstance(exc, DomainError) else None,
+    )

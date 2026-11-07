@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/interactions
   - status/partially-implemented
-last_verified: 2026-11-05
-verified_against_commit: 7e5e995c5b22f0348111d3ea6d7d037d3fcb428e
+last_verified: 2026-11-07
+verified_against_commit: 618aa28dfe2f6bae8b916ff949a1a92ede06ac52
 ---
 
 # Resolve Approvals and Structured Questions
@@ -101,6 +101,25 @@ Decision delivery is deduplicated before IO; repeated answers share the original
 outcome. SDK-style retries retain the command identity and apply only to explicit
 overload/backpressure errors. Internal errors remain visible.
 
+A harness waits on an answer for as long as it takes, so an answer lost between
+the proxy and its split would stall the turn for good. The proxy sends an answer
+again after an attempt that may not have reached the split: any transport
+failure (including a connection error or timeout), or a 502, 503 or 504 without
+the split's error body, which the scope's gateway returns when it cannot get the
+split's response. Up to six attempts have delays of 0.2, 0.5, 1, 2 and 4 seconds
+between them; each attempt also takes its own request time (90-second read/write
+timeouts and a 10-second connect timeout). Every split refuses a second answer to one interaction with
+`invalid_state`; after an uncertain attempt that refusal means an earlier
+attempt got through, so delivery is done. When delivery still fails, the answer
+command's outcome is unknown. The interaction's turn ends as `outcome_unknown`
+(delivery phase `answer_delivery`) only while it is still the active turn, and
+not after an `invalid_state` refusal or a cancellation. The public message says
+the answer may not have reached the harness, since delivery is uncertain. The first answer stays the interaction's resolution. On
+2026-11-05 an Agentbahn Strict Code Review run hung: the gateway answered an
+auto-approved `allow_once` with a 502 about five seconds after the previous
+answer, likely the split's 5-second keep-alive closing the connection the
+gateway reused, and the proxy neither retried nor ended the turn.
+
 ## Gap
 
 A turn Grok ends because its tool was denied is reported as `turn_interrupted`,
@@ -146,6 +165,12 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 
 - `src/talktoharnesses/application/service.py` (`list_pending_interactions`, `update_interaction_draft`, `resolve_interaction`)
 - `src/talktoharnesses/application/interaction_broker.py`
+- `src/talktoharnesses/remote/adapter.py` (`answer_interaction` retries on
+  `SplitDeliveryUncertain`) and `src/talktoharnesses/application/command_processor.py`
+  (`_fail_answer_delivery`, which commits the command and its waiting turn
+  together; `_with_answer_outcome_unknown` shares the command transition, and
+  `_commit_outcome_unknown` owns state-commit retries before publication and
+  the independently retried queued-submit wake).
 - `src/talktoharnesses/domain/questions.py`
 - `src/talktoharnesses/django/api/routes.py`
 
@@ -171,6 +196,16 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 
 - `tests/e2e/test_phase6_approvals_gate.py`
 - `tests/property/test_interaction_resolution.py`
+- `tests/unit/remote/test_remote_adapter.py` (`test_an_answer_the_gateway_failed_to_forward_is_sent_again`,
+  `test_an_answer_an_earlier_attempt_delivered_is_not_refused` and the other
+  `test_an_answer_*` tests) and `tests/unit/application/test_command_processor_interactions.py`
+  (`test_an_answer_the_harness_never_got_ends_its_turn_as_outcome_unknown`,
+  `test_an_answer_the_harness_no_longer_waits_for_leaves_its_turn_running`,
+  `test_cancelled_answer_leaves_the_waiting_turn_active`,
+  `test_failed_answer_does_not_end_an_unrelated_turn`,
+  `test_checkpoint_failure_after_answer_delivery_leaves_turn_active` (with and
+  without a conflicting failure commit), and
+  `test_failed_answer_wakes_queued_submit_after_wake_conflict`).
 - `tests/unit/domain/test_questions.py`
 - `tests/unit/django/test_approval_api.py`
 

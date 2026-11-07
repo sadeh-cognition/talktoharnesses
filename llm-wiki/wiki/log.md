@@ -1919,3 +1919,36 @@ Against baseline `1de4fd6` plus the service tier feature and this working tree:
   and `docs/http-client.md` describe it; `tests/unit/application/test_switch_harness.py`,
   `tests/runtime/test_workspace_setup.py` and
   `tests/unit/remote/test_sandbox_and_registry.py` cover it.
+
+## [2026-11-05] fix | An answer the gateway failed to forward is sent again
+
+- Agentbahn run 37 (Strict Code Review) hung in its validation step: the
+  proxy auto-approved a Claude Code `grep`, and the scope's gateway answered
+  the delivery with a 502 that never reached the split. The proxy marked the
+  answer command's outcome unknown and kept the interaction resolved, so the
+  CLI waited for good and the turn never ended.
+- The proxy sends an answer again after a connection error or a gateway 502,
+  503 or 504, five times over about eight seconds, and takes the split's
+  `invalid_state` refusal after such an attempt as delivered.
+- An answer that still cannot be delivered ends its turn as `outcome_unknown`.
+- Updated [Resolve Approvals and Structured Questions](requirements/resolve-approvals-and-structured-questions.md).
+
+## [2026-11-06] maintenance | Correct answer-failure ownership and test evidence
+
+- At baseline `9c333bfeffad0c3060968d87a2ac0eb20a207abc`, corrected
+  [Resolve Approvals and Structured Questions](requirements/resolve-approvals-and-structured-questions.md)
+  to name `_fail_answer_delivery` and the cancellation, unrelated-turn and
+  post-delivery checkpoint regressions.
+- Answer failure now shares its pure command transition and the turn-failure
+  commit/publish/wake path; interaction tests share their existing setup.
+
+## [2026-11-07] correction | Answer retry timing and uncertain delivery
+
+Corrected [Resolve Approvals and Structured Questions](requirements/resolve-approvals-and-structured-questions.md)
+against `618aa28dfe2f6bae8b916ff949a1a92ede06ac52` plus the working tree:
+transport failures include timeouts, and the five retry delays (0.2, 0.5, 1, 2 and
+4 seconds) are in addition to request time. Only the interaction's still-active
+turn ends, excluding invalid_state refusals and cancellations. The public failure
+message now preserves delivery uncertainty. The shared outcome-unknown writer
+retries only the state commit before publishing once and waking queued work;
+wake conflicts retry independently. The dated November 5 entry is historical.
