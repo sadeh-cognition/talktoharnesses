@@ -611,7 +611,7 @@ async def test_an_answer_the_harness_never_got_ends_its_turn_as_outcome_unknown(
     assert payload.turn_id == turn_id
     assert payload.delivery_phase == "answer_delivery"
     assert payload.message is not None
-    assert "was not delivered: protocol error" in payload.message
+    assert "may not have reached the harness: protocol error" in payload.message
     assert len(p.failure_batches) == 1
     batch_state, batch_events, batch_commands = p.failure_batches[0]
     assert batch_state.active_turn is None
@@ -811,7 +811,10 @@ async def test_failed_answer_does_not_end_an_unrelated_turn(interaction: str) ->
 
 
 @pytest.mark.asyncio
-async def test_checkpoint_failure_after_answer_delivery_leaves_turn_active() -> None:
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_checkpoint_failure_after_answer_delivery_leaves_turn_active(
+    conflict: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     p = _AnswerFailurePersistence()
     cid, turn_id, command = await _seed_answered_interaction(p)
     # Lease renewal requires the command to be claimed by this worker.
@@ -821,9 +824,24 @@ async def test_checkpoint_failure_after_answer_delivery_leaves_turn_active() -> 
     runtime = _Runtime(adapter, p)
     session = await runtime.start(conversation_id=cid, owner_id="owner")
 
+    checkpoint_error = RuntimeError("checkpoint failed")
+    commit = p.commit_turn_batch
+    failure_attempts = 0
+
+    async def racing_commit(*args: Any, **kwargs: Any) -> Any:
+        nonlocal failure_attempts
+        commands = args[4] if len(args) > 4 else kwargs.get("commands", ())
+        if any(c.id == command.id and c.status is CommandStatus.OUTCOME_UNKNOWN for c in commands):
+            failure_attempts += 1
+            if conflict and failure_attempts == 1:
+                raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "concurrent turn event")
+        return await commit(*args, **kwargs)
+
+    monkeypatch.setattr(p, "commit_turn_batch", racing_commit)
+
     async def fail_after_delivery(point: FaultPoint) -> None:
         if point is FaultPoint.AFTER_NATIVE_ACK:
-            raise RuntimeError("checkpoint failed")
+            raise checkpoint_error
 
     publisher = _Publisher()
     processor = CommandProcessor(
@@ -831,13 +849,80 @@ async def test_checkpoint_failure_after_answer_delivery_leaves_turn_active() -> 
     )
     processor._worker_id = "w1"
     state = await p.get_worker_snapshot(cid)
-    with pytest.raises(RuntimeError, match="checkpoint failed"):
+    with pytest.raises(RuntimeError, match="checkpoint failed") as excinfo:
         await processor._execute_answer_delivery(
             command, state, cast(HarnessAdapter, adapter), session
         )
+    assert excinfo.value is checkpoint_error
+    assert failure_attempts == (2 if conflict else 1)
     state = await p.get_worker_snapshot(cid)
     assert len(adapter.answers) == 1
     assert state.active_turn is not None and state.active_turn.id == turn_id
     assert p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
     assert len(p.failure_batches) == 1
     assert not publisher.events
+
+
+@pytest.mark.asyncio
+async def test_failed_answer_wakes_queued_submit_after_wake_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p = MemoryPersistence()
+    cid, _turn_id, command = await _seed_answered_interaction(p)
+    state = await p.get_worker_snapshot(cid)
+    queued = submit_turn(state, prompt="next", idempotency_key="next", now=_now())
+    assert queued.command is not None
+    queued_command = queued.command.model_copy(
+        update={"status": CommandStatus.CLAIMED, "worker_id": "w1"}
+    )
+    await p.commit_turn_batch(
+        cid,
+        state.conversation.version,
+        queued.state.model_copy(
+            update={"commands": {**queued.state.commands, queued_command.id: queued_command}}
+        ),
+        queued.events,
+        (queued_command,),
+    )
+    adapter = _InteractionAdapter()
+    delivery_error = RuntimeError("answer failed")
+    adapter.answer_error = delivery_error
+    runtime = _Runtime(adapter, p)
+    session = await runtime.start(conversation_id=cid, owner_id="owner")
+    publisher = _Publisher()
+    processor = CommandProcessor(p, publisher, cast(RuntimeManager, runtime), clock=_now)
+    state = await p.get_worker_snapshot(cid)
+    commit = p.commit_turn_batch
+    wake_attempts = 0
+    failure_commits = 0
+
+    async def racing_commit(*args: Any, **kwargs: Any) -> Any:
+        nonlocal wake_attempts, failure_commits
+        commands = args[4] if len(args) > 4 else kwargs.get("commands", ())
+        if any(c.id == queued_command.id and c.status is CommandStatus.ACCEPTED for c in commands):
+            wake_attempts += 1
+            if wake_attempts == 1:
+                raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "concurrent queued edit")
+        if any(c.id == command.id and c.status is CommandStatus.OUTCOME_UNKNOWN for c in commands):
+            failure_commits += 1
+        return await commit(*args, **kwargs)
+
+    monkeypatch.setattr(p, "commit_turn_batch", racing_commit)
+    snapshots = AsyncMock(wraps=p.get_worker_snapshot)
+    monkeypatch.setattr(p, "get_worker_snapshot", snapshots)
+    with pytest.raises(RuntimeError) as excinfo:
+        await processor._execute_answer_delivery(
+            command, state, cast(HarnessAdapter, adapter), session
+        )
+
+    assert excinfo.value is delivery_error
+    # One failure snapshot and two wake snapshots; no second answer handler.
+    assert snapshots.await_count == 3
+    assert wake_attempts == 2
+    assert failure_commits == 1
+    state = await p.get_worker_snapshot(cid)
+    assert state.active_turn is None
+    assert state.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
+    assert state.commands[queued_command.id].status is CommandStatus.ACCEPTED
+    assert p.commands[queued_command.id].status is CommandStatus.ACCEPTED
+    assert [event.type for event in publisher.events] == ["turn_outcome_unknown"]

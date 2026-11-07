@@ -1831,3 +1831,14 @@ Against baseline `1de4fd6` plus the service tier feature and this working tree:
   post-delivery checkpoint regressions.
 - Answer failure now shares its pure command transition and the turn-failure
   commit/publish/wake path; interaction tests share their existing setup.
+
+## [2026-11-07] correction | Answer retry timing and uncertain delivery
+
+Corrected [Resolve Approvals and Structured Questions](requirements/resolve-approvals-and-structured-questions.md)
+against `618aa28dfe2f6bae8b916ff949a1a92ede06ac52` plus the working tree:
+transport failures include timeouts, and the five retry delays (0.2, 0.5, 1, 2 and
+4 seconds) are in addition to request time. Only the interaction's still-active
+turn ends, excluding invalid_state refusals and cancellations. The public failure
+message now preserves delivery uncertainty. The shared outcome-unknown writer
+retries only the state commit before publishing once and waking queued work;
+wake conflicts retry independently. The dated November 5 entry is historical.

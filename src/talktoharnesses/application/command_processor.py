@@ -653,12 +653,20 @@ class CommandProcessor:
                     interaction_id=command.payload.interaction_id,
                     submitted_at=self._clock(),
                 )
-            try:
-                await adapter.answer_interaction(session, answer)
-            except Exception as exc:
-                if not _is_invalid_state(exc):
-                    await asyncio.shield(self._fail_answer_delivery(command, exc))
-                raise
+        except BaseException:
+            await asyncio.shield(self._mark_answer_outcome_unknown(command))
+            raise
+
+        try:
+            await adapter.answer_interaction(session, answer)
+        except BaseException as exc:
+            if isinstance(exc, Exception) and not _is_invalid_state(exc):
+                await asyncio.shield(self._fail_answer_delivery(command, exc))
+            else:
+                await asyncio.shield(self._mark_answer_outcome_unknown(command))
+            raise
+
+        try:
             await checkpoint(self._fault_callback, FaultPoint.AFTER_NATIVE_ACK)
 
             if self._draining:
@@ -707,9 +715,15 @@ class CommandProcessor:
         """Save the failed answer and the waiting turn's outcome atomically."""
         assert isinstance(command.payload, AnswerInteractionPayload)
         interaction_id = command.payload.interaction_id
+        now = self._clock()
+        message = (
+            "the answer to an approval or question may not have reached the harness: "
+            + _public_failure_message(exc, ErrorCode.PROTOCOL_ERROR)
+        )
 
-        async def _fail() -> None:
-            state = await self._persistence.get_worker_snapshot(command.conversation_id)
+        def transition(
+            state: ConversationState,
+        ) -> tuple[ConversationState, Sequence[ConversationEvent]] | None:
             failed_state = _with_answer_outcome_unknown(state, command)
             if failed_state is None:
                 return
@@ -722,39 +736,26 @@ class CommandProcessor:
             ):
                 result = apply_outcome_unknown(
                     failed_state,
-                    now=self._clock(),
+                    now=now,
                     delivery_phase="answer_delivery",
-                    message=(
-                        "the answer to an approval or question was not delivered: "
-                        + _public_failure_message(exc, ErrorCode.PROTOCOL_ERROR)
-                    ),
+                    message=message,
                 )
                 failed_state, events = result.state, result.events
-            await self._commit_outcome_unknown(
-                command.conversation_id,
-                state.conversation.version,
-                failed_state,
-                events,
-            )
+            return failed_state, events
 
-        await retry_on_conflict(_fail)
+        await self._commit_outcome_unknown(command.conversation_id, transition)
 
     async def _mark_answer_outcome_unknown(
         self,
         command: Command,
     ) -> None:
-        state = await self._persistence.get_worker_snapshot(command.conversation_id)
-        failed_state = _with_answer_outcome_unknown(state, command)
-        if failed_state is None:
-            return
-        await self._persistence.commit_turn_batch(
-            command.conversation_id,
-            state.conversation.version,
-            failed_state,
-            (),
-            (failed_state.commands[command.id],),
-            **self._fence_kwargs(command.conversation_id),
-        )
+        def transition(
+            state: ConversationState,
+        ) -> tuple[ConversationState, Sequence[ConversationEvent]] | None:
+            failed_state = _with_answer_outcome_unknown(state, command)
+            return (failed_state, ()) if failed_state is not None else None
+
+        await self._commit_outcome_unknown(command.conversation_id, transition)
 
     async def _fallback_failed_steer(self, command: Command) -> None:
         """Queue the steer prompt and release the command for later submit."""
@@ -1278,40 +1279,55 @@ class CommandProcessor:
         message: str,
     ) -> None:
         """End the active turn as outcome_unknown."""
-        state = await self._persistence.get_worker_snapshot(conversation_id)
-        if state.active_turn is None:
-            return
-        result = apply_outcome_unknown(
-            state,
-            now=self._clock(),
-            delivery_phase=delivery_phase,
-            message=message,
-        )
-        await self._commit_outcome_unknown(
-            conversation_id, state.conversation.version, result.state, result.events
-        )
+        now = self._clock()
+
+        def transition(
+            state: ConversationState,
+        ) -> tuple[ConversationState, Sequence[ConversationEvent]] | None:
+            if state.active_turn is None:
+                return None
+            result = apply_outcome_unknown(
+                state,
+                now=now,
+                delivery_phase=delivery_phase,
+                message=message,
+            )
+            return result.state, result.events
+
+        await self._commit_outcome_unknown(conversation_id, transition)
 
     async def _commit_outcome_unknown(
         self,
         conversation_id: UUID,
-        base_version: int,
-        state: ConversationState,
-        events: Sequence[ConversationEvent],
+        transition: Callable[
+            [ConversationState], tuple[ConversationState, Sequence[ConversationEvent]] | None
+        ],
     ) -> None:
-        committed = await self._persistence.commit_turn_batch(
-            conversation_id,
-            base_version,
-            state,
-            events,
-            tuple(
-                command
-                for command in state.commands.values()
-                if command.status is CommandStatus.OUTCOME_UNKNOWN
-            ),
-            **self._fence_kwargs(conversation_id),
-        )
-        await self._safe_publish(committed, state=state)
-        await self._wake_queued_submit(conversation_id)
+        async def commit() -> tuple[ConversationState, Sequence[ConversationEvent]] | None:
+            state = await self._persistence.get_worker_snapshot(conversation_id)
+            result = transition(state)
+            if result is None:
+                return None
+            next_state, events = result
+            committed = await self._persistence.commit_turn_batch(
+                conversation_id,
+                state.conversation.version,
+                next_state,
+                events,
+                tuple(
+                    command
+                    for command in next_state.commands.values()
+                    if command.status is CommandStatus.OUTCOME_UNKNOWN
+                ),
+                **self._fence_kwargs(conversation_id),
+            )
+            return next_state, committed
+
+        result = await retry_on_conflict(commit)
+        if result is not None:
+            state, committed = result
+            await self._safe_publish(committed, state=state)
+            await self._wake_queued_submit(conversation_id)
 
     async def _on_harness_event(
         self,
@@ -1429,38 +1445,42 @@ class CommandProcessor:
 
     async def _wake_queued_submit(self, conversation_id: UUID) -> None:
         """Re-accept a deferred queued submit so claim can start the next turn."""
-        state = await self._persistence.get_worker_snapshot(conversation_id)
-        if state.active_turn is not None or state.queued_turn is None:
-            return
-        command_id = state.queued_turn.command_id
-        if command_id is None:
-            return
-        command = state.commands.get(command_id)
-        if (
-            command is None
-            or command.kind != CommandKind.SUBMIT_TURN
-            or command.status != CommandStatus.CLAIMED
-            or command.delivery_started_at is not None
-        ):
-            return
-        released = command.model_copy(
-            update={
-                "status": CommandStatus.ACCEPTED,
-                "worker_id": None,
-                "lease_expires_at": None,
-            }
-        )
-        commands = dict(state.commands)
-        commands[released.id] = released
-        next_state = state.model_copy(update={"commands": commands})
-        await self._persistence.commit_turn_batch(
-            conversation_id,
-            state.conversation.version,
-            next_state,
-            (),
-            (released,),
-            **self._fence_kwargs(conversation_id),
-        )
+
+        async def wake() -> None:
+            state = await self._persistence.get_worker_snapshot(conversation_id)
+            if state.active_turn is not None or state.queued_turn is None:
+                return
+            command_id = state.queued_turn.command_id
+            if command_id is None:
+                return
+            command = state.commands.get(command_id)
+            if (
+                command is None
+                or command.kind != CommandKind.SUBMIT_TURN
+                or command.status != CommandStatus.CLAIMED
+                or command.delivery_started_at is not None
+            ):
+                return
+            released = command.model_copy(
+                update={
+                    "status": CommandStatus.ACCEPTED,
+                    "worker_id": None,
+                    "lease_expires_at": None,
+                }
+            )
+            commands = dict(state.commands)
+            commands[released.id] = released
+            next_state = state.model_copy(update={"commands": commands})
+            await self._persistence.commit_turn_batch(
+                conversation_id,
+                state.conversation.version,
+                next_state,
+                (),
+                (released,),
+                **self._fence_kwargs(conversation_id),
+            )
+
+        await retry_on_conflict(wake)
 
     async def _renew_lease(self, command: Command) -> None:
         if self._worker_id is None:

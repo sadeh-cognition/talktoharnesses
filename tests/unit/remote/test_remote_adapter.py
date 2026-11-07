@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import typing
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from uuid import uuid4
 
@@ -186,7 +186,9 @@ class _Endpoints:
         return SplitEndpoint(base_url="http://split.test", token="tok-1")
 
 
-def _adapter(split: FakeSplit) -> RemoteHarnessAdapter:
+def _adapter(
+    split: FakeSplit, *, sleep: Callable[[float], Awaitable[None]] | None = None
+) -> RemoteHarnessAdapter:
     transport = httpx.MockTransport(split.handler)
 
     class _Client(httpx.AsyncClient):
@@ -199,6 +201,7 @@ def _adapter(split: FakeSplit) -> RemoteHarnessAdapter:
         _Endpoints(),
         adapter_version="proxy-1",
         client_factory=_Client,
+        sleep=asyncio.sleep if sleep is None else sleep,
     )
 
 
@@ -700,19 +703,19 @@ async def test_non_json_split_error_is_generic_protocol_error() -> None:
     assert excinfo.value.details == {"status": 502}
 
 
-class _AnswerSplit:
+class _AnswerSplit(FakeSplit):
     """A split session behind a gateway that answers ``/answers`` with the
     scripted responses, one per attempt; other requests succeed."""
 
     def __init__(self, *responses: httpx.Response | Exception) -> None:
-        self.split = FakeSplit()
+        super().__init__()
         self.responses = list(responses)
         self.answer_attempts = 0
         self.sleeps: list[float] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if not request.url.path.endswith("/answers"):
-            return self.split.handler(request)
+            return super().handler(request)
         self.answer_attempts += 1
         response = self.responses.pop(0)
         if isinstance(response, Exception):
@@ -723,16 +726,7 @@ class _AnswerSplit:
         self.sleeps.append(seconds)
 
     async def answer(self) -> None:
-        transport = httpx.MockTransport(self.handler)
-
-        class _Client(httpx.AsyncClient):
-            def __init__(self, **kwargs: Any) -> None:
-                kwargs["transport"] = transport
-                super().__init__(**kwargs)
-
-        adapter = RemoteHarnessAdapter(
-            HarnessKind.CLAUDE, _Endpoints(), client_factory=_Client, sleep=self.sleep
-        )
+        adapter = _adapter(self, sleep=self.sleep)
         session = await adapter.start(_start_request())
         await adapter.answer_interaction(session, InteractionAnswer(interaction_id=uuid4()))
 
