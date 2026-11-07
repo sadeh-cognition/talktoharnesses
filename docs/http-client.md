@@ -118,12 +118,21 @@ harness switches while the command worker cannot take commands (for example
 while it reacquires its lease after the host slept), with the worker's lease
 renewal interval as the delay; retry with the same idempotency key after it.
 
-The idempotent commands, `submit_turn`, `steer`, and `switch_harness`, are the
+The idempotent commands, `submit_turn`, `steer`, `switch_harness` and
+`refresh_sandbox_policy`, are the
 one exception, opt-in through the constructor's `command_retry_seconds`
 (default `0`, no retry): they retry `503 worker_unavailable` with the same
 idempotency key after each `Retry-After` (1 s when absent, never under 0.1 s)
 until that budget is spent, then raise the last refusal. Every other error is
 raised at once. `interrupt` carries no idempotency key and is never retried.
+
+While an accepted `switch_harness` or `refresh_sandbox_policy` has not settled,
+a new turn (submitted, or steered into an idle conversation), another switch
+and another refresh are refused with
+`conversation_busy` (409); retrying the same idempotency key still returns the
+accepted command. Wait for the conversation's `harness_switched` or
+`harness_switch_failed` event before submitting the next turn, so it runs on
+the binding the switch leaves.
 
 ```python
 client = AsyncTalkToHarnessesClient(base_url, token=token, command_retry_seconds=30)

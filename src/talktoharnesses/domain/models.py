@@ -7,7 +7,15 @@ from decimal import Decimal
 from typing import Annotated, Any, Generic, Literal, TypedDict, TypeVar, cast
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    SerializerFunctionWrapHandler,
+    TypeAdapter,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from tth_types.harness import CANONICAL_TOOL_TAIL_BYTES as CANONICAL_TOOL_TAIL_BYTES
 from tth_types.harness import MAX_TOOL_NAME_CHARS as MAX_TOOL_NAME_CHARS
 from tth_types.harness import ApprovalAction as ApprovalAction
@@ -265,6 +273,19 @@ class SwitchHarnessPayload(BaseModel):
     # Resolved target harness instance ID, when the switch targets an owned
     # HarnessRecord rather than an ad hoc configuration.
     harness_instance_id: UUID | None = None
+    # Whether the owner asked for the binding's sandbox policy refresh rather
+    # than a harness; an Idempotency-Key replay must match the request kind.
+    sandbox_policy_refresh: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_plain_switch_flag(self, handler: SerializerFunctionWrapHandler) -> Any:
+        # The model forbids extra fields, so a build that predates the refresh
+        # flag cannot load a row that carries it. Only a refresh writes it,
+        # which keeps plain switch rows readable across a rollback.
+        data = handler(self)
+        if not self.sandbox_policy_refresh and isinstance(data, dict):
+            data.pop("sandbox_policy_refresh", None)
+        return data
 
 
 CommandPayload = Annotated[

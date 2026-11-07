@@ -13,6 +13,7 @@ from django.contrib.auth import get_user_model
 from django.test import Client
 from pydantic import ValidationError
 from tests.worker_fixtures import mark_worker_ready
+from tth_types.sandbox import SandboxPolicy, SaveSandboxPolicy
 
 from talktoharnesses.application.broker import InProcessCommittedEventBroker
 from talktoharnesses.application.service import TalkToHarnessesService
@@ -29,6 +30,7 @@ from talktoharnesses.django.auth import (
 )
 from talktoharnesses.django.models import ConversationAggregate
 from talktoharnesses.django.persistence import DjangoPersistence
+from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.domain import (
     ApprovalRuleDecision,
     ApprovalRuleInput,
@@ -669,6 +671,56 @@ def test_switch_harness_accepts_command(service: TalkToHarnessesService, auth_he
     body = ok.json()
     assert body["kind"] == "switch_harness"
     assert body["status"] == "accepted"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_refresh_sandbox_policy_route(
+    service: TalkToHarnessesService, auth_header: str, tmp_path: Path
+) -> None:
+    client = Client()
+    owner = owner_id_for_user(authenticate_bearer_sync(auth_header))
+    service._sandbox_policies = DjangoSandboxPolicyStore()  # type: ignore[attr-defined]
+
+    import asyncio
+
+    async def setup() -> tuple[UUID, UUID]:
+        first = await service.save_sandbox_policy(
+            owner,
+            uuid4(),
+            SaveSandboxPolicy(
+                policy=SandboxPolicy(project_root=str(tmp_path)), expected_revision=0
+            ),
+        )
+        harness = await service.create_harness(
+            owner,
+            name="h",
+            configuration=HarnessConfiguration(
+                kind=HarnessKind.GROK, working_directory=str(tmp_path), sandbox_policy=first.ref
+            ),
+        )
+        snap = await service.create_conversation(owner, harness.id)
+        return snap.detail.conversation.id, first.ref.id
+
+    cid, policy_id = asyncio.run(setup())
+    path = f"/api/v1/conversations/{cid}/sandbox-policy/refresh"
+
+    current = client.post(path, HTTP_AUTHORIZATION=auth_header, HTTP_IDEMPOTENCY_KEY="r-1")
+    assert current.status_code == 204, current.content
+
+    asyncio.run(
+        service.save_sandbox_policy(
+            owner,
+            policy_id,
+            SaveSandboxPolicy(
+                policy=SandboxPolicy(project_root=str(tmp_path), read_only_roots=(str(tmp_path),)),
+                expected_revision=1,
+            ),
+        )
+    )
+    accepted = client.post(path, HTTP_AUTHORIZATION=auth_header, HTTP_IDEMPOTENCY_KEY="r-2")
+    assert accepted.status_code == 202, accepted.content
+    assert accepted.json()["kind"] == "switch_harness"
+    assert accepted.json()["status"] == "accepted"
 
 
 @pytest.mark.django_db(transaction=True)

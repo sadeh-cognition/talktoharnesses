@@ -8,8 +8,8 @@ audiences:
 tags:
   - type/requirement
   - status/implemented
-last_verified: 2026-11-06
-verified_against_commit: f63b3bc52669c9f4b451e2728db9a682c9f5e54e
+last_verified: 2026-11-07
+verified_against_commit: 629ec4fcecc3970d405d6b8b4a5b78d205b108ec
 ---
 
 # Project sandbox policies
@@ -198,7 +198,10 @@ requests splits receive, so split images built before it still accept every
 configuration; elsewhere, such as API responses, an unset key reads as null. A gateway joins that network and a public
 network. It has no forwarding capability. Only the public interception certificate
 enters the sandbox. Split control uses a separate host token. Existing sessions
-resume with their original policy revision. MCP servers reach the agent only
+resume with their original policy revision, unless the owner refreshes the
+conversation (`POST /conversations/{id}/sandbox-policy/refresh`, since
+2026-11-07), which switches it onto the latest revision; see
+[Steer, interrupt, and switch harness](steer-interrupt-and-switch-harness.md). MCP servers reach the agent only
 as opaque gateway URLs without headers. The gateway strips agent-supplied
 credentials and forwards those URLs over a Unix socket in its private state
 directory to a relay in the proxy process. The relay restores the stored URL
@@ -310,7 +313,7 @@ invalid bind-mount sources that a Docker Desktop restart can leave behind.
 
 - Deny network access except admitted HTTPS requests and the exact split control route.
 - Keep usable provider secrets and the gateway CA private key outside agent containers.
-- Preserve session policy revisions across resume and reject stale settings writes.
+- Preserve session policy revisions across resume and reject stale settings writes; only an owner's explicit refresh moves a conversation onto a later revision.
 - Publish only the assigned branch and recorded commit to the saved repository.
 - Report command interception coverage accurately and enforce denials before approvals.
 - Keep harnesses with different isolation keys in separate sandboxes.

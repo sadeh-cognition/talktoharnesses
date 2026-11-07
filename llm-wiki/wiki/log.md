@@ -1832,3 +1832,90 @@ Against baseline `1de4fd6` plus the service tier feature and this working tree:
   migration: deleting or renaming one fails, and a new migration is appended
   to the list. The packaging tests check every migration ships in the wheel
   and sdist, not only `0001`.
+
+## [2026-11-07] update | Workspace roots get their setup too
+
+- Ingested the [workspace root provisioning amendment](../raw/product/workspace-root-provisioning-amendment.md):
+  before a session opens, TTH now runs `.tth/setup.sh` in each workspace root
+  after the working directory, so a companion repository's worktree has its
+  environment in the sandbox. Agentbahn run 70 had failed to commit in an
+  Agentbahn companion worktree whose pre-commit hook runs `uv run`.
+- `runtime/workspace_setup.py` sets up the working directory and then each
+  root once, in order, with a recorder per run; the adapter hook takes the
+  directory to set up. The first failure fails the session and skips the
+  roots after it. [Provision sandbox workspaces](requirements/provision-sandbox-workspaces.md)
+  and `deploy/README.md` describe it; `tests/runtime/test_workspace_setup.py`
+  and `tests/unit/remote/test_remote_adapter.py` cover it.
+- Review follow-up: a root the policy binds read-only is skipped, since its
+  setup could not write there (`IsolatedSandbox._setup_writable`), and
+  `SandboxManager.prepare_workspace` resolves each directory before its lock
+  and stamp, so two spellings of one directory no longer run concurrently.
+  `tests/unit/remote/test_isolated_sandbox.py` and
+  `tests/unit/remote/test_sandbox_and_registry.py` cover both.
+
+## [2026-11-07] update | A conversation can move to its policy's latest revision
+
+- Ingested the [conversation sandbox policy refresh amendment](../raw/product/conversation-policy-refresh-amendment.md):
+  `POST /conversations/{id}/sandbox-policy/refresh` accepts a switch to the
+  binding's own configuration on its sandbox policy's latest revision, or
+  answers 204 when the binding already runs it. Agentbahn calls it before a
+  resumed step's turn, so a Project policy fix reaches a resumed run.
+- `TalkToHarnessesService.refresh_sandbox_policy` shares `_accept_switch` with
+  `switch_harness`; the client's `_command` now takes the accepted statuses.
+  [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md) and the
+  [HTTP API map](maps/http-api.md) describe it.
+
+## [2026-11-07] update | Workspace setup spells directories as the sandbox mounts them
+
+- Review fix: `SandboxManager.prepare_workspace` resolved a directory to its
+  real path, which a mount root that is itself a symbolic link (`~/dev` on
+  another drive) does not bind, so every non-policy session failed with
+  `sandbox_path_not_mounted`, even with `TTH_WORKSPACE_SETUP=0`. It now keeps
+  the mount root's bound spelling, resolves strictly (a missing directory or a
+  link loop is refused as not mounted), and checks the kill switch first.
+- The skipping of read-only roots and the single setup per spelling were moved
+  out of the acceptance criteria of
+  [Provision sandbox workspaces](requirements/provision-sandbox-workspaces.md):
+  the amendment does not approve them, so they await approval.
+
+## [2026-11-07] update | Nothing is accepted while a switch is in flight
+
+- Review fix: accepting a harness switch or a sandbox policy refresh checked only
+  `conversation_busy`, so a second one could be accepted before the first ran
+  and undo or repeat it, and `submit_turn` accepted a turn the worker could run
+  on the outgoing binding, the egress failure the refresh exists to fix. Both
+  accept paths (`TalkToHarnessesService._require_switchable`) and the domain
+  `submit_turn` now refuse with `conversation_busy` while `switch_in_flight`;
+  an Idempotency-Key replay still returns the accepted command.
+- A refresh replay compared the stored payload with the conversation's current
+  binding, so a retry after a later switch conflicted and a switch's key could
+  replay as a refresh. `SwitchHarnessPayload.sandbox_policy_refresh` marks the
+  request kind, and each entry point replays only its own kind.
+- [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md)
+  and `docs/http-client.md` describe it; `tests/unit/application/test_switch_harness.py`
+  covers it. Acceptance criteria are unchanged.
+
+## [2026-11-07] update | Review follow-ups for switches and workspace roots
+
+- Steering an idle conversation queues a new turn, so `apply_steer` now refuses
+  it with `conversation_busy` while a switch is in flight, as `submit_turn`
+  does (both through `_refuse_prompt_during_switch`).
+- `CommandProcessor._fail_switch` retries its commit over an optimistic
+  conflict, so a failed switch is settled instead of staying in flight and
+  refusing every turn until the worker restarts.
+- A sandbox policy refresh with nothing to adopt answers 204 before checking
+  that the conversation is idle and the worker ready, so resuming a busy
+  conversation does not fail. Switch and refresh replays share
+  `TalkToHarnessesService._replay_switch`.
+- `SwitchHarnessPayload` writes `sandbox_policy_refresh` only when it is true,
+  so plain switch rows stay readable by earlier builds during a rollback.
+- Workspace setup no longer refuses a missing directory inside a mount root (it
+  was refused as not mounted since earlier on this date): such a directory, or one without
+  `.tth/setup.sh`, is reported `absent` from the proxy host without a
+  `docker exec`. Setup events name each directory as configured, not as the
+  sandbox binds it. [Provision sandbox workspaces](requirements/provision-sandbox-workspaces.md),
+  [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md)
+  and `docs/http-client.md` describe it; `tests/unit/application/test_switch_harness.py`,
+  `tests/runtime/test_workspace_setup.py` and
+  `tests/unit/remote/test_sandbox_and_registry.py` cover it.

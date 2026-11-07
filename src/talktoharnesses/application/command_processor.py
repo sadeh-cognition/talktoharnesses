@@ -940,25 +940,34 @@ class CommandProcessor:
         logger.warning("harness switch failed code=%s", err.value, exc_info=exc)
         code = err.value
         message = public_message(err, details=exc.details if isinstance(exc, DomainError) else None)
-        state = await self._persistence.get_worker_snapshot(command.conversation_id)
-        now = self._clock()
-        result = fail_switch(state, now=now, message=message, error_code=code)
         get_observability().record_command(kind=command.kind, outcome="failed")
-        settled = self._settled(
-            state.commands.get(command.id, command),
-            now=now,
-        )
-        commands = dict(result.state.commands)
-        commands[settled.id] = settled
-        committed = await self._persistence.commit_harness_switch_failure(
-            command.conversation_id,
-            state.conversation.version,
-            result.state.model_copy(update={"commands": commands}),
-            result.events,
-            command=settled,
-            **self._fence_kwargs(command.conversation_id),
-        )
-        await self._safe_publish(committed, state=result.state)
+
+        async def _settle() -> tuple[Sequence[ConversationEvent], ConversationState]:
+            # The outgoing runtime keeps committing until the pump is quiesced
+            # (a silence warning, say), so the failure reruns from a fresh
+            # snapshot. Left unsettled, the switch stays in flight and refuses
+            # every turn and switch until the worker restarts.
+            state = await self._persistence.get_worker_snapshot(command.conversation_id)
+            now = self._clock()
+            result = fail_switch(state, now=now, message=message, error_code=code)
+            settled = self._settled(
+                state.commands.get(command.id, command),
+                now=now,
+            )
+            commands = dict(result.state.commands)
+            commands[settled.id] = settled
+            committed = await self._persistence.commit_harness_switch_failure(
+                command.conversation_id,
+                state.conversation.version,
+                result.state.model_copy(update={"commands": commands}),
+                result.events,
+                command=settled,
+                **self._fence_kwargs(command.conversation_id),
+            )
+            return committed, result.state
+
+        committed, failed_state = await retry_on_conflict(_settle)
+        await self._safe_publish(committed, state=failed_state)
 
     async def _fail_undeliverable_command(self, command: Command, exc: DomainError) -> None:
         """Settle a command whose runtime can never start.

@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/adapters
   - status/implemented
-last_verified: 2026-11-05
-verified_against_commit: 9ce489146fc00e4259c039a2fe3297b826e88c22
+last_verified: 2026-11-07
+verified_against_commit: 629ec4fcecc3970d405d6b8b4a5b78d205b108ec
 ---
 
 # Steer, Interrupt, and Switch Harness
@@ -29,6 +29,10 @@ Since 2026-10-23 Claude Code and OpenCode publish steer too. Claude Code sends a
 
 A switch commits against the conversation version it was prepared at. The outgoing runtime can commit meanwhile (a `provider_silence` warning while the candidate is seeded), so on a version conflict the switch reads the conversation again and commits on the new version, three commits in all (at most two retries), only when nothing changed but what committing events moves (the version, the event sequence, the update time, and the outgoing session's dedupe state, which the switch resets) and the retained handoff is still the one seeded; any other change, such as an archive or another accepted switch, still fails the switch. The handoff is compared by its message and tool counts and its highest turn and item indexes (`read_retained_handoff_mark`), which change whenever a turn adds rows or retention deletes them, so a retry does not reload the whole transcript under the row lock. Accepting a switch, running it, and archiving or deleting a conversation all wait on one idle check, `conversation_busy` in `src/talktoharnesses/domain/transitions.py`. Before 2026-10-25 such a warning failed a Cursor gate's switch with `optimistic_conflict`.
 
+Since 2026-11-07 ([conversation sandbox policy refresh amendment](../../raw/product/conversation-policy-refresh-amendment.md)), `POST .../sandbox-policy/refresh` (`TalkToHarnessesService.refresh_sandbox_policy`, client `refresh_sandbox_policy`) accepts a switch whose target is the binding's own configuration on its sandbox policy's latest revision, keeping its source harness id, which may since have been deleted. It needs an idle conversation and an Idempotency-Key like a switch, and answers 204 with no command when the binding already runs the latest revision; that answer needs neither an idle conversation nor a ready worker, since callers such as Agentbahn refresh before every resumed turn. The command's payload is marked `sandbox_policy_refresh`, so a key replays only as the request it was accepted for: a refresh key returns its refresh whatever the binding has become since, and a key reused across a refresh and a harness switch is an idempotency conflict. The worker runs it as any switch: candidate under the new revision, handoff seed, then `harness_switched` or `harness_switch_failed`.
+
+Since 2026-11-07, while an accepted switch or refresh has not settled (`switch_in_flight`), accepting another switch, another refresh or a new turn is refused with `conversation_busy`, whether the turn is submitted or steered into an idle conversation (which queues it). The worker retries a switch failure's commit over a concurrent commit (a silence warning from the outgoing runtime, say), so a failed switch does not stay in flight and refuse every turn until the worker restarts. The refresh flag is written only on a refresh's command, so a plain switch's row stays readable by builds from before it. A switch copies the binding when it is accepted and the worker claims commands in no set order, so a second switch could undo or repeat the first, and a turn could run on the outgoing binding (the egress failure the refresh exists to fix). Callers wait for `harness_switched` or `harness_switch_failed` before the next turn. The worker still defers a claimed switch while a turn runs, for turns accepted before this guard.
+
 OpenCode 1.18 reports an abort that lands before any output as `session.error` with `MessageAbortedError`. The OpenCode normalizer ends the root session's turn on it, as `turn_interrupted` for an abort and `turn_failed` (carrying the error name and message) for any other error; a subagent session's error stays in that subagent. Before, the event was rejected as unsupported, the split's event stream reconnected, and the interrupted turn never reached a terminal event.
 
 ## Gap
@@ -43,12 +47,14 @@ When the OpenCode adapter's event stream drops on an event it cannot normalize, 
 - Interrupt stops the in-flight turn through the adapter and records command settlement.
 - Switch keeps one conversation id, one active binding, and continues event sequence.
 - Unsupported operations fail closed rather than no-op success.
+- A refresh moves an idle conversation onto its sandbox policy's latest revision through a switch that keeps the rest of the binding, and does nothing when the binding already runs that revision.
 
 ## Implementation evidence
 
 - `tth-muse/src/tth_muse/harness/` (Muse Code MSP integration)
 
-- `src/talktoharnesses/application/service.py` (`steer`, `interrupt`, `switch_harness`)
+- `src/talktoharnesses/application/service.py` (`steer`, `interrupt`, `switch_harness`, `refresh_sandbox_policy`, `_accept_switch`)
+- `src/talktoharnesses/django/api/routes.py` (`refresh_sandbox_policy`) and `src/talktoharnesses/client.py` (`refresh_sandbox_policy`)
 - `src/talktoharnesses/application/command_processor.py` (`_execute_switch`, `_reprepare_switch`)
 - `src/talktoharnesses/remote/adapter.py`
 - `tth-*/src/tth_*/harness/adapter.py`
@@ -65,11 +71,12 @@ When the OpenCode adapter's event stream drops on an event it cannot normalize, 
 - `tests/live/test_muse_sandbox_live.py`
 
 - `tests/e2e/test_phase8_switch_gate.py`
-- `tests/unit/application/test_switch_harness.py` (`test_switch_commits_over_a_warning_committed_while_seeding`, `test_switch_fails_over_any_other_change_committed_while_seeding`, `test_switch_rejects_candidate_when_prepared_version_changes`); `tests/test_phase8_persistence.py` checks the persisted handoff mark against the handoff it stands for
+- `tests/unit/application/test_switch_harness.py` (`test_refresh_is_nothing_to_do_on_the_latest_revision`, `test_refresh_with_nothing_to_adopt_does_not_wait_for_an_idle_conversation`, `test_only_a_refresh_persists_the_refresh_flag`, `test_switch_failure_settles_over_a_commit_that_raced_it`, `test_refresh_accepts_a_switch_to_the_latest_revision_idempotently`, `test_refresh_requires_an_idle_conversation`, `test_nothing_else_is_accepted_while_a_refresh_is_in_flight`, `test_refresh_replay_matches_the_request_not_the_binding`, `test_worker_moves_the_binding_onto_the_latest_revision`, `test_switch_commits_over_a_warning_committed_while_seeding`, `test_switch_fails_over_any_other_change_committed_while_seeding`, `test_switch_rejects_candidate_when_prepared_version_changes`); `tests/test_phase8_persistence.py` checks the persisted handoff mark against the handoff it stands for
 - `tests/live/test_split_switch_sandbox_echo.py` (Claude Code to OpenCode across sandbox scopes and images, echo adapters)
 - `tests/live/gate.py` (`exercise_switch` and `exercise_import`: a real provider takes the handoff seed and recalls the conversation; `exercise_steer`: the steered turn's reply must carry the steer's token)
 - `tests/unit/live/test_gate.py` (`test_steer_fails_when_the_turn_only_completed`, `test_steer_fails_when_it_was_queued_as_a_new_turn`)
 - `tests/unit/remote/test_remote_adapter.py`
+- `tests/unit/django/test_api.py` (`test_refresh_sandbox_policy_route`) and `tests/unit/test_client.py` (`test_commands_wait_out_a_recovering_worker`, `test_refresh_sandbox_policy_on_the_latest_revision_returns_none`)
 - `tth-*/tests/test_adapter_conformance.py`
 - `tests/live/test_*_live.py`
 - `tth-opencode/tests/harness/test_normalizer.py` (`test_session_error_ends_the_turn_an_abort_as_interrupted`)
@@ -79,6 +86,9 @@ When the OpenCode adapter's event stream drops on an event it cannot normalize, 
 - `tth-opencode/tests/harness/test_normalizer.py` (`test_a_steer_posted_as_the_session_idles_runs_in_the_turn`)
 
 ## Related
+
+- [Conversation sandbox policy refresh amendment](../../raw/product/conversation-policy-refresh-amendment.md)
+- [Project sandbox policies](project-sandbox-policies.md)
 
 - [Unified harness adapters](../capabilities/unified-harness-adapters.md)
 - [Turn and command](../domain/turn-and-command.md)

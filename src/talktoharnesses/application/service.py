@@ -95,6 +95,7 @@ from talktoharnesses.domain.transitions import (
     snooze_conversation,
     soft_delete_conversation,
     submit_turn,
+    switch_in_flight,
     unarchive_conversation,
     unpin_conversation,
     unsnooze_conversation,
@@ -1268,6 +1269,73 @@ class TalkToHarnessesService:
         await self._publish(events)
         return CommandProjection.from_command(command)
 
+    async def refresh_sandbox_policy(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        *,
+        idempotency_key: str,
+    ) -> CommandProjection | None:
+        """Accept a durable switch that moves an idle conversation onto the
+        latest revision of its sandbox policy.
+
+        A binding keeps the revision it was created under, so a later revision
+        never changes a running conversation by itself; this is the owner's
+        explicit request to adopt it. The switch keeps the rest of the
+        binding's configuration and its source harness, which may since have
+        been deleted, and seeds the new session with the retained transcript
+        like any switch. Returns ``None`` when the binding already runs the
+        latest revision.
+        """
+        if not idempotency_key or not idempotency_key.strip():
+            raise DomainError(ErrorCode.INVALID_STATE, "Idempotency-Key is required")
+        events, command = await retry_on_conflict(
+            lambda: self._refresh_sandbox_policy_once(
+                owner_id, conversation_id, idempotency_key=idempotency_key
+            )
+        )
+        await self._publish(events)
+        return None if command is None else CommandProjection.from_command(command)
+
+    async def _refresh_sandbox_policy_once(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        *,
+        idempotency_key: str,
+    ) -> tuple[Sequence[ConversationEvent], Command | None]:
+        state = await self._persistence.get_snapshot(conversation_id, owner_id)
+        # The request carries nothing but the key, so a replay is any refresh
+        # accepted under it, whatever the binding has become since.
+        existing = self._replay_switch(
+            state, idempotency_key, lambda payload: payload.sandbox_policy_refresh
+        )
+        if existing is not None:
+            return (), existing
+
+        binding = state.binding
+        if binding is None:
+            raise DomainError(ErrorCode.INVALID_STATE, "conversation has no binding")
+        configuration = await self._sandbox_configuration(
+            owner_id, binding.configuration, latest=True
+        )
+        # Nothing to adopt is not a switch, so it needs neither a ready worker
+        # nor an idle conversation: callers refresh on every resume.
+        if configuration.sandbox_policy == binding.configuration.sandbox_policy:
+            return (), None
+        self._require_worker_ready()
+        self._require_switchable(state, "conversation must be idle to refresh its sandbox policy")
+        return await self._accept_switch(
+            owner_id,
+            state,
+            SwitchHarnessPayload(
+                configuration=configuration,
+                harness_instance_id=binding.harness_instance_id,
+                sandbox_policy_refresh=True,
+            ),
+            idempotency_key=idempotency_key,
+        )
+
     async def _switch_harness_once(
         self,
         owner_id: str,
@@ -1277,44 +1345,86 @@ class TalkToHarnessesService:
         idempotency_key: str,
     ) -> tuple[Sequence[ConversationEvent], Command]:
         state = await self._persistence.get_snapshot(conversation_id, owner_id)
-
-        for existing in state.commands.values():
-            if existing.idempotency_key != idempotency_key:
-                continue
-            if (
-                not isinstance(existing.payload, SwitchHarnessPayload)
-                or existing.payload.harness_instance_id != harness_id
-            ):
-                raise DomainError(
-                    ErrorCode.IDEMPOTENCY_CONFLICT,
-                    "idempotency key reused with a different payload",
-                    details={"idempotency_key": idempotency_key},
-                )
+        existing = self._replay_switch(
+            state,
+            idempotency_key,
+            lambda payload: (
+                not payload.sandbox_policy_refresh and payload.harness_instance_id == harness_id
+            ),
+        )
+        if existing is not None:
             return (), existing
 
         self._require_worker_ready()
         harness = await self._persistence.get_harness(harness_id, owner_id)
-        if conversation_busy(state):
-            raise DomainError(
-                ErrorCode.CONVERSATION_BUSY,
-                "conversation must be idle to switch harness",
-                details={"conversation_id": str(conversation_id)},
-            )
+        self._require_switchable(state, "conversation must be idle to switch harness")
         await self._validate_switch_target(owner_id, harness)
         configuration = await self._sandbox_configuration(
             owner_id, harness.configuration, latest=True
         )
+        return await self._accept_switch(
+            owner_id,
+            state,
+            SwitchHarnessPayload(configuration=configuration, harness_instance_id=harness.id),
+            idempotency_key=idempotency_key,
+        )
 
+    @staticmethod
+    def _replay_switch(
+        state: ConversationState,
+        idempotency_key: str,
+        matches: Callable[[SwitchHarnessPayload], bool],
+    ) -> Command | None:
+        """The switch already accepted under ``idempotency_key``, if any.
+
+        A command under the key that is not a switch ``matches`` accepts is a
+        different request reusing it.
+        """
+        existing = next(
+            (c for c in state.commands.values() if c.idempotency_key == idempotency_key),
+            None,
+        )
+        if existing is None:
+            return None
+        if not isinstance(existing.payload, SwitchHarnessPayload) or not matches(existing.payload):
+            raise DomainError(
+                ErrorCode.IDEMPOTENCY_CONFLICT,
+                "idempotency key reused with a different payload",
+                details={"idempotency_key": idempotency_key},
+            )
+        return existing
+
+    @staticmethod
+    def _require_switchable(state: ConversationState, message: str) -> None:
+        """Accept a switch only on an idle conversation with none in flight.
+
+        A switch copies the binding when it is accepted, so a second one
+        accepted before the first runs would undo or repeat it.
+        """
+        if conversation_busy(state) or switch_in_flight(state):
+            raise DomainError(
+                ErrorCode.CONVERSATION_BUSY,
+                message,
+                details={"conversation_id": str(state.conversation.id)},
+            )
+
+    async def _accept_switch(
+        self,
+        owner_id: str,
+        state: ConversationState,
+        payload: SwitchHarnessPayload,
+        *,
+        idempotency_key: str,
+    ) -> tuple[Sequence[ConversationEvent], Command]:
+        """Commit an accepted switch command for the command worker to run."""
+        conversation_id = state.conversation.id
         now = self._clock()
         command = Command(
             conversation_id=conversation_id,
             kind=CommandKind.SWITCH_HARNESS,
             status=CommandStatus.ACCEPTED,
             idempotency_key=idempotency_key,
-            payload=SwitchHarnessPayload(
-                configuration=configuration,
-                harness_instance_id=harness.id,
-            ),
+            payload=payload,
             created_at=now,
         )
         commands = dict(state.commands)
