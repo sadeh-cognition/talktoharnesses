@@ -511,6 +511,10 @@ _COMMANDS: dict[str, tuple[Callable[[AsyncTalkToHarnessesClient], Any], BaseMode
         ),
         _command(),
     ),
+    "refresh": (
+        lambda client: client.refresh_sandbox_policy(_CONV_ID, idempotency_key="idem-1"),
+        _command(),
+    ),
 }
 
 
@@ -529,6 +533,20 @@ async def test_commands_wait_out_a_recovering_worker(
     assert frozen_retry_clock == [2.0, 1.0, 0.1]
     assert {request.url.path.rsplit("/", 1)[-1] for request in handler.requests} == {path}
     assert [request.headers["Idempotency-Key"] for request in handler.requests] == ["idem-1"] * 4
+
+
+async def test_refresh_sandbox_policy_on_the_latest_revision_returns_none(
+    handler: RecordingHandler,
+) -> None:
+    handler.respond(204)
+    async with _mock_client(handler) as client:
+        assert await client.refresh_sandbox_policy(_CONV_ID, idempotency_key="idem-1") is None
+
+    (request,) = handler.requests
+    assert request.method == "POST"
+    assert request.url.path.endswith(f"/conversations/{_CONV_ID}/sandbox-policy/refresh")
+    assert request.headers["Idempotency-Key"] == "idem-1"
+    assert request.content == b""
 
 
 async def test_submit_turn_raises_the_last_refusal_once_the_budget_is_spent(
