@@ -7,8 +7,8 @@ audiences:
   - developer
 tags:
   - type/index
-last_verified: 2026-09-23
-verified_against_commit: 81457b75e19d83c6f6840b9f1790fd52ac5cce33
+last_verified: 2026-11-08
+verified_against_commit: 02ae68c43ab0ae65745b953f794f966db7ba0a83
 ---
 
 # Wiki Index
@@ -41,7 +41,7 @@ Use this catalog to route into the maintained knowledge graph. Obsidian users sh
 - [Create and manage conversations](requirements/create-and-manage-conversations.md)
 - [Submit turns and stream events](requirements/submit-turns-and-stream-events.md)
 - [Report harness token usage](requirements/report-harness-token-usage.md)
-- [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md)
+- [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md): answer delivery replays the original success or failure and rejects changed duplicates.
 - [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md)
 - [Queue and edit prompts](requirements/queue-and-edit-prompts.md)
 - [Apply approval rules](requirements/apply-approval-rules.md)

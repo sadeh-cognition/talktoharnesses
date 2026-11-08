@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/interactions
   - status/partially-implemented
-last_verified: 2026-11-07
-verified_against_commit: 618aa28dfe2f6bae8b916ff949a1a92ede06ac52
+last_verified: 2026-11-08
+verified_against_commit: 02ae68c43ab0ae65745b953f794f966db7ba0a83
 ---
 
 # Resolve Approvals and Structured Questions
@@ -108,9 +108,12 @@ failure (including a connection error or timeout), or a 502, 503 or 504 without
 the split's error body, which the scope's gateway returns when it cannot get the
 split's response. Up to six attempts have delays of 0.2, 0.5, 1, 2 and 4 seconds
 between them; each attempt also takes its own request time (90-second read/write
-timeouts and a 10-second connect timeout). Every split refuses a second answer to one interaction with
-`invalid_state`; after an uncertain attempt that refusal means an earlier
-attempt got through, so delivery is done. When delivery still fails, the answer
+timeouts and a 10-second connect timeout). Every split shares the original
+delivery task for identical answers to an interaction and replays its success
+or failure, including when an HTTP caller disconnects while native delivery
+continues. A changed duplicate answer is rejected with `idempotency_conflict`.
+An `invalid_state` refusal remains a failure, including after an uncertain
+transport attempt; it never acknowledges an earlier answer. When delivery still fails, the answer
 command's outcome is unknown. The interaction's turn ends as `outcome_unknown`
 (delivery phase `answer_delivery`) only while it is still the active turn, and
 not after an `invalid_state` refusal or a cancellation. The public message says
@@ -168,9 +171,11 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 - `src/talktoharnesses/remote/adapter.py` (`answer_interaction` retries on
   `SplitDeliveryUncertain`) and `src/talktoharnesses/application/command_processor.py`
   (`_fail_answer_delivery`, which commits the command and its waiting turn
-  together; `_with_answer_outcome_unknown` shares the command transition, and
-  `_commit_outcome_unknown` owns state-commit retries before publication and
-  the independently retried queued-submit wake).
+  together after retiring the runtime; `_with_answer_outcome_unknown` shares
+  the command transition, and `_commit_outcome_unknown` includes eligible
+  queued-submit release in the same commit and retries before publication).
+- Every split's `sessions.py` (`SessionEntry.answer_interaction`) owns replay
+  of the original delivery task; `api.py` delegates answer requests to it.
 - `src/talktoharnesses/domain/questions.py`
 - `src/talktoharnesses/django/api/routes.py`
 
@@ -197,15 +202,30 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 - `tests/e2e/test_phase6_approvals_gate.py`
 - `tests/property/test_interaction_resolution.py`
 - `tests/unit/remote/test_remote_adapter.py` (`test_an_answer_the_gateway_failed_to_forward_is_sent_again`,
-  `test_an_answer_an_earlier_attempt_delivered_is_not_refused` and the other
-  `test_an_answer_*` tests) and `tests/unit/application/test_command_processor_interactions.py`
+  `test_an_answer_an_earlier_attempt_delivered_is_not_refused`,
+  `test_invalid_state_after_transport_uncertainty_is_still_a_failure`,
+  `test_an_answer_the_split_refuses_first_time_is_not_sent_again`, and the other
+  `test_an_answer_*` tests) and `tests/unit/application/test_command_processor_answers.py`
   (`test_an_answer_the_harness_never_got_ends_its_turn_as_outcome_unknown`,
   `test_an_answer_the_harness_no_longer_waits_for_leaves_its_turn_running`,
   `test_cancelled_answer_leaves_the_waiting_turn_active`,
   `test_failed_answer_does_not_end_an_unrelated_turn`,
   `test_checkpoint_failure_after_answer_delivery_leaves_turn_active` (with and
   without a conflicting failure commit), and
-  `test_failed_answer_wakes_queued_submit_after_wake_conflict`).
+  `test_terminal_settlement_and_queued_release_are_atomic`,
+  `test_terminal_settlement_preserves_queued_release_eligibility`, and
+  `test_failed_answer_retires_busy_runtime_before_next_submit`).
+- All seven split-session suites contain
+  `test_duplicate_answer_replays_original_outcome` (success and failure),
+  `test_answer_delivery_survives_a_lost_http_caller`, and
+  `test_changed_duplicate_answer_is_refused`:
+  `tth-claude/tests/test_split_sessions.py`,
+  `tth-codex/tests/test_split_sessions.py`,
+  `tth-cursor/tests/test_split_sessions.py`,
+  `tth-grok/tests/test_split_sessions.py`,
+  `tth-muse/tests/test_split_sessions.py`,
+  `tth-opencode/tests/test_split_sessions.py`, and
+  `tth-prime-agent/tests/test_split_sessions.py`.
 - `tests/unit/domain/test_questions.py`
 - `tests/unit/django/test_approval_api.py`
 

@@ -84,6 +84,27 @@ def _with_answer_outcome_unknown(
     return state.model_copy(update={"commands": {**state.commands, failed.id: failed}})
 
 
+def _release_queued_submit(state: ConversationState) -> tuple[ConversationState, Command | None]:
+    """Re-accept an undelivered queued submit once the conversation is idle."""
+    if state.active_turn is not None or state.queued_turn is None:
+        return state, None
+    command_id = state.queued_turn.command_id
+    command = state.commands.get(command_id) if command_id is not None else None
+    if (
+        command is None
+        or command.kind != CommandKind.SUBMIT_TURN
+        or command.status != CommandStatus.CLAIMED
+        or command.delivery_started_at is not None
+    ):
+        return state, None
+    released = command.model_copy(
+        update={"status": CommandStatus.ACCEPTED, "worker_id": None, "lease_expires_at": None}
+    )
+    return state.model_copy(
+        update={"commands": {**state.commands, released.id: released}}
+    ), released
+
+
 # Preparation and ownership/contention can recover without failing the turn.
 # Other startup failures must reach clients instead of retrying indefinitely.
 _RETRYABLE_STARTUP_ERRORS = frozenset(
@@ -1330,6 +1351,7 @@ class CommandProcessor:
             if result is None:
                 return None
             next_state, events = result
+            next_state, _ = _release_queued_submit(next_state)
             committed = await self._persistence.commit_turn_batch(
                 conversation_id,
                 state.conversation.version,
@@ -1338,7 +1360,7 @@ class CommandProcessor:
                 tuple(
                     command
                     for command in next_state.commands.values()
-                    if command.status is CommandStatus.OUTCOME_UNKNOWN
+                    if command != state.commands.get(command.id)
                 ),
                 **self._fence_kwargs(conversation_id),
             )
@@ -1348,7 +1370,6 @@ class CommandProcessor:
         if result is not None:
             state, committed = result
             await self._safe_publish(committed, state=state)
-            await self._wake_queued_submit(conversation_id)
 
     async def _on_harness_event(
         self,
@@ -1469,29 +1490,9 @@ class CommandProcessor:
 
         async def wake() -> None:
             state = await self._persistence.get_worker_snapshot(conversation_id)
-            if state.active_turn is not None or state.queued_turn is None:
+            next_state, released = _release_queued_submit(state)
+            if released is None:
                 return
-            command_id = state.queued_turn.command_id
-            if command_id is None:
-                return
-            command = state.commands.get(command_id)
-            if (
-                command is None
-                or command.kind != CommandKind.SUBMIT_TURN
-                or command.status != CommandStatus.CLAIMED
-                or command.delivery_started_at is not None
-            ):
-                return
-            released = command.model_copy(
-                update={
-                    "status": CommandStatus.ACCEPTED,
-                    "worker_id": None,
-                    "lease_expires_at": None,
-                }
-            )
-            commands = dict(state.commands)
-            commands[released.id] = released
-            next_state = state.model_copy(update={"commands": commands})
             await self._persistence.commit_turn_batch(
                 conversation_id,
                 state.conversation.version,

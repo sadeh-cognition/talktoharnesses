@@ -44,8 +44,7 @@ class WorkspacePreparation:
     def _lock_for(self, kind: HarnessKind, directory: str) -> asyncio.Lock:
         return self._locks.setdefault((kind, directory), asyncio.Lock())
 
-    def _target(self, kind: HarnessKind, directory: str) -> str | None:
-        mounted = self.resolve(kind, directory)
+    def _target(self, kind: HarnessKind, directory: str, mounted: MountedPath) -> str | None:
         if mounted.host is None:
             return None
         try:
@@ -71,22 +70,23 @@ class WorkspacePreparation:
         redaction_patterns: tuple[str, ...] = (),
         on_started: Callable[[WorkspaceSetupStarted], None] | None = None,
     ) -> WorkspaceSetupOutcome | None:
-        target = await asyncio.to_thread(self._target, kind, working_directory)
-        if target is None:
-            return sandbox_workspace.WorkspaceSetupOutcome(
-                status="absent", working_directory=working_directory
-            )
-        working_directory = target
-        if not self.writable(working_directory):
+        mounted = await asyncio.to_thread(self.resolve, kind, working_directory)
+        if not self.writable(mounted.sandbox):
             # Setup writes into the tree it provisions (.venv, node_modules),
             # which a read-only bind refuses: a dependency the policy shares
             # read-only is provisioned by whoever owns it.
             logger.info(
                 "workspace setup skipped for %s: the %s sandbox binds it read-only",
-                working_directory,
+                mounted.sandbox,
                 kind.value,
             )
             return None
+        target = await asyncio.to_thread(self._target, kind, working_directory, mounted)
+        if target is None:
+            return sandbox_workspace.WorkspaceSetupOutcome(
+                status="absent", working_directory=working_directory
+            )
+        working_directory = target
         timeout = self.timeout
         loop = asyncio.get_running_loop()
         # Contract with the caller: ``on_started`` never fires after this

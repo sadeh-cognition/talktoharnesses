@@ -1952,3 +1952,15 @@ turn ends, excluding invalid_state refusals and cancellations. The public failur
 message now preserves delivery uncertainty. The shared outcome-unknown writer
 retries only the state commit before publishing once and waking queued work;
 wake conflicts retry independently. The dated November 5 entry is historical.
+
+## [2026-11-08] repair | Align answer delivery requirements with outcome replay
+
+- Corrected [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md)
+  against baseline `02ae68c43ab0ae65745b953f794f966db7ba0a83` plus this working
+  tree: identical answers share the original success or failure, changed
+  duplicates are rejected, and `invalid_state` remains a failure after transport
+  uncertainty. Intent and acceptance criteria are unchanged.
+- Added all seven split replay suites and remote refusal tests as evidence,
+  updated the answer-delivery test location, and recorded atomic terminal
+  settlement and queued-submit release after runtime retirement.
+- Updated the product map and wiki index to surface the replay contract.
