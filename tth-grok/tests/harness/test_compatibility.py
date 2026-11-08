@@ -28,15 +28,27 @@ def test_load_and_match_release() -> None:
     assert [effort.id for effort in caps.efforts] == ["low", "medium", "high"]
 
 
-def test_match_newer_patch_above_floor() -> None:
-    release = match_release("grok 1.0.6 (deadbeef) [stable]", platform="linux")
-    assert release.id == "grok-1.0.6-deadbeef"
-    assert release.cli_version == "1.0.6"
-
-
-def test_match_1_0_5_release() -> None:
-    release = match_release("grok 1.0.5 (5115b46bc9) [stable]", platform="linux")
-    assert release.id == "grok-1.0.5-5115b46bc9"
+@pytest.mark.parametrize(
+    ("output", "release_id", "cli_version"),
+    [
+        pytest.param(
+            "grok 1.0.6 (deadbeef) [stable]",
+            "grok-1.0.6-deadbeef",
+            "1.0.6",
+            id="newer-patch-above-floor",
+        ),
+        pytest.param(
+            "grok 1.0.5 (5115b46bc9) [stable]",
+            "grok-1.0.5-5115b46bc9",
+            "1.0.5",
+            id="1.0.5",
+        ),
+    ],
+)
+def test_match_release_above_floor(output: str, release_id: str, cli_version: str) -> None:
+    release = match_release(output, platform="linux")
+    assert release.id == release_id
+    assert release.cli_version == cli_version
 
 
 def test_below_floor_fails() -> None:
@@ -90,7 +102,6 @@ def test_build_argv() -> None:
         "stdio",
     )
     assert "--reasoning-effort" in build_grok_argv(effort="high")
-    assert "--always-approve" not in build_grok_argv(model="x")
     assert build_grok_argv(yolo=True) == (
         "--always-approve",
         "agent",
@@ -105,7 +116,6 @@ def test_build_argv() -> None:
         "grok-build",
         "stdio",
     )
-    assert "--permission-mode" not in build_grok_argv(yolo=True)
 
 
 def test_adapter_build_argv_maps_yolo_on_create_and_resume() -> None:

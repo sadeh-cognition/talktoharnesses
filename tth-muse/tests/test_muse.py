@@ -518,47 +518,6 @@ async def test_turn_model_is_undone_without_a_configured_model(
         await adapter.close(session)
 
 
-async def test_resume_keeps_the_configured_model_over_a_leftover_override(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The previous runtime ended with an override in place.
-    host = Host()
-    host.model = "leftover"
-    adapter, session, host = await start(monkeypatch, resume=True, host=host)
-    try:
-        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hello"))
-        changes = [
-            frame["params"]["model"]["modelId"]
-            for frame in host.commands
-            if frame["method"] == "session/setModel"
-        ]
-        assert changes == ["default"]
-    finally:
-        await adapter.close(session)
-
-
-async def test_resume_switches_back_from_a_leftover_override_to_the_recorded_model(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # No configured model: the recorded one is what the session started on.
-    host = Host()
-    host.model = "leftover"
-    adapter, session, host = await start(
-        monkeypatch, resume=True, host=host, model=None, session_model="default"
-    )
-    try:
-        assert session.session_model == "default"
-        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hello"))
-        changes = [
-            frame["params"]["model"]["modelId"]
-            for frame in host.commands
-            if frame["method"] == "session/setModel"
-        ]
-        assert changes == ["default"]
-    finally:
-        await adapter.close(session)
-
-
 def _model_changes(host: Host) -> list[str]:
     return [
         frame["params"]["model"]["modelId"]
@@ -567,31 +526,38 @@ def _model_changes(host: Host) -> list[str]:
     ]
 
 
-async def test_resume_switches_back_to_the_recorded_model_over_the_configured_alias(
+@pytest.mark.parametrize(
+    ("model", "session_model", "resumed_model", "changes"),
+    [
+        # A configured model is switched back to and never recorded.
+        ("default", None, None, ["default"]),
+        ("spark", None, None, ["spark"]),
+        # No configured model: the recorded one is what the session started on.
+        (None, "default", "default", ["default"]),
+        # The start recorded the model the alias resolved to; the alias is never recorded.
+        ("spark", "muse-spark-1.3", "muse-spark-1.3", ["muse-spark-1.3"]),
+    ],
+    ids=["configured", "configured-alias", "recorded", "recorded-over-configured-alias"],
+)
+async def test_resume_switches_back_from_a_leftover_override(
     monkeypatch: pytest.MonkeyPatch,
+    model: str | None,
+    session_model: str | None,
+    resumed_model: str | None,
+    changes: list[str],
 ) -> None:
-    # The start recorded the model the alias resolved to; the alias is never recorded.
+    # The previous runtime ended with an override in place.
     host = Host()
     host.model = "leftover"
     adapter, session, host = await start(
-        monkeypatch, resume=True, host=host, model="spark", session_model="muse-spark-1.3"
+        monkeypatch, resume=True, host=host, model=model, session_model=session_model
     )
     try:
-        assert session.session_model == "muse-spark-1.3"
-        assert _model_changes(host) == ["muse-spark-1.3"]
-    finally:
-        await adapter.close(session)
-
-
-async def test_resume_takes_the_configured_model_without_recording_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    host = Host()
-    host.model = "leftover"
-    adapter, session, host = await start(monkeypatch, resume=True, host=host, model="spark")
-    try:
-        assert session.session_model is None
-        assert _model_changes(host) == ["spark"]
+        assert session.session_model == resumed_model
+        assert _model_changes(host) == changes
+        # The resume switched back; the next turn has nothing to undo.
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hello"))
+        assert _model_changes(host) == changes
     finally:
         await adapter.close(session)
 
@@ -615,37 +581,36 @@ async def test_resume_keeps_the_reported_model_when_muse_refuses_the_recorded_on
         await adapter.close(session)
 
 
-async def test_close_switches_back_to_a_configured_model_the_proxy_did_not_record(
+@pytest.mark.parametrize(
+    ("model", "host_model", "session_model", "changes"),
+    [
+        # Muse named no model, so the proxy recorded none for a resume to
+        # switch back to: close switches back to the configured model.
+        ("default", None, None, ["other", "default"]),
+        # A recorded model is one a resume switches back to: close leaves the override.
+        (None, "default", "default", ["other"]),
+    ],
+    ids=["configured-unrecorded", "recorded"],
+)
+async def test_close_switches_back_only_from_an_override_no_resume_undoes(
     monkeypatch: pytest.MonkeyPatch,
+    model: str | None,
+    host_model: str | None,
+    session_model: str | None,
+    changes: list[str],
 ) -> None:
-    # Muse named no model, so the proxy recorded none for a resume to switch back to.
     host = Host()
-    host.model = None
-    adapter, session, host = await start(monkeypatch, model="default", host=host)
+    host.model = host_model
+    adapter, session, host = await start(monkeypatch, model=model, host=host)
     try:
-        assert session.session_model is None
+        assert session.session_model == session_model
         await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hello", model="other"))
         await host.emit("turn/completed", sessionId=host.session_id, terminal="completed")
         event = await asyncio.wait_for(anext(adapter.events(session)), 1)
         assert getattr(event, "type", None) == "turn_completed"
     finally:
         await adapter.close(session)
-    assert _model_changes(host) == ["other", "default"]
-
-
-async def test_close_leaves_an_override_a_resume_switches_back_from(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    adapter, session, host = await start(monkeypatch, model=None)
-    try:
-        assert session.session_model == "default"
-        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hello", model="other"))
-        await host.emit("turn/completed", sessionId=host.session_id, terminal="completed")
-        event = await asyncio.wait_for(anext(adapter.events(session)), 1)
-        assert getattr(event, "type", None) == "turn_completed"
-    finally:
-        await adapter.close(session)
-    assert _model_changes(host) == ["other"]
+    assert _model_changes(host) == changes
 
 
 async def test_start_reports_the_model_the_session_runs_on(

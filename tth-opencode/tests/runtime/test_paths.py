@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -11,6 +13,7 @@ from pydantic import ValidationError
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 
+from tth_opencode.shared import paths as paths_mod
 from tth_opencode.shared.paths import (
     resolve_directory,
     resolve_executable,
@@ -84,8 +87,6 @@ def test_executable_owner_mismatch(owned_python: Path) -> None:
 
 
 def test_effective_access_fallback_and_stat_failure(tmp_path: Path, owned_python: Path) -> None:
-    from tth_opencode.shared import paths as paths_mod
-
     def _access_raises(*_a: object, **_k: object) -> bool:
         raise TypeError("no effective_ids")
 
@@ -131,6 +132,139 @@ def test_effective_access_fallback_and_stat_failure(tmp_path: Path, owned_python
     ):
         paths_mod._check_ownership_windows(owned_python)
     assert mismatch.value.code is ErrorCode.EXECUTABLE_OWNER_MISMATCH
+
+
+def test_effective_access_on_windows_skips_effective_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Not executable for the POSIX fallback, so only the Windows branch passes.
+    exe = tmp_path / "tool"
+    exe.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(paths_mod.sys, "platform", "win32")
+
+    def access_ok(path: object, mode: object) -> bool:
+        del path, mode
+        return True
+
+    monkeypatch.setattr(paths_mod.os, "access", access_ok)
+    assert paths_mod._effective_access(exe) is True
+
+
+def test_effective_access_group_and_other_bits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exe = tmp_path / "tool"
+    exe.write_text("x", encoding="utf-8")
+
+    class Stat:
+        def __init__(self, mode: int, uid: int, gid: int) -> None:
+            self.st_mode = mode
+            self.st_uid = uid
+            self.st_gid = gid
+
+    def boom(*_a: object, **_k: object) -> bool:
+        raise TypeError("no effective_ids")
+
+    def stat_group(_self: Path) -> Stat:
+        return Stat(0o010, uid=2, gid=20)
+
+    def stat_other(_self: Path) -> Stat:
+        return Stat(0o001, uid=2, gid=30)
+
+    def empty_groups() -> list[int]:
+        return []
+
+    monkeypatch.setattr(paths_mod.os, "access", boom)
+    monkeypatch.setattr(paths_mod.os, "geteuid", lambda: 1)
+    monkeypatch.setattr(paths_mod.os, "getegid", lambda: 20)
+    monkeypatch.setattr(paths_mod.os, "getgroups", lambda: [20])
+    monkeypatch.setattr(Path, "stat", stat_group)
+    assert paths_mod._effective_access(exe) is True
+    monkeypatch.setattr(Path, "stat", stat_other)
+    monkeypatch.setattr(paths_mod.os, "getgroups", empty_groups)
+    assert paths_mod._effective_access(exe) is True
+
+
+def test_windows_ownership_reads_sids_through_pywin32(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exe = tmp_path / "tool"
+    exe.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(paths_mod.sys, "platform", "win32")
+
+    class FakeSec:
+        OWNER_SECURITY_INFORMATION = 1
+        TOKEN_QUERY = 8
+        TokenUser = 1
+
+        @staticmethod
+        def GetFileSecurity(_path: str, _info: object) -> object:
+            return SimpleNamespace(
+                GetSecurityDescriptorOwner=lambda: "owner-sid",
+            )
+
+        @staticmethod
+        def OpenProcessToken(_proc: object, _access: object) -> object:
+            return "token"
+
+        @staticmethod
+        def GetTokenInformation(_token: object, _cls: object) -> tuple[str]:
+            return ("owner-sid",)
+
+    class FakeApi:
+        @staticmethod
+        def GetCurrentProcess() -> object:
+            return "proc"
+
+        @staticmethod
+        def CloseHandle(_handle: object) -> None:
+            return None
+
+    monkeypatch.setitem(sys.modules, "win32security", FakeSec)
+    monkeypatch.setitem(sys.modules, "win32api", FakeApi)
+    owner, user = paths_mod._windows_file_and_token_sids(exe)
+    assert owner == user == "owner-sid"
+    paths_mod._check_ownership_windows(exe)
+
+
+def test_check_ownership_dispatches_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exe = tmp_path / "tool"
+    exe.write_text("x", encoding="utf-8")
+    called: list[Path] = []
+    monkeypatch.setattr(paths_mod.sys, "platform", "win32")
+
+    def record_windows(path: Path) -> None:
+        called.append(path)
+
+    monkeypatch.setattr(
+        paths_mod,
+        "_check_ownership_windows",
+        record_windows,
+    )
+    paths_mod._check_ownership(exe)
+    assert called == [exe]
+
+
+def test_ownership_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    exe = tmp_path / "tool"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    class Stat:
+        st_uid = 0
+        st_mode = 0o100755
+        st_gid = 0
+
+    def stat_mismatch(self: Path) -> Stat:
+        return Stat()
+
+    monkeypatch.setattr(Path, "stat", stat_mismatch)
+    monkeypatch.setattr(paths_mod.os, "geteuid", lambda: 1)
+    with pytest.raises(DomainError) as exc:
+        paths_mod._check_ownership(exe)
+    assert exc.value.code is ErrorCode.EXECUTABLE_OWNER_MISMATCH
 
 
 def test_resolve_launch_paths_ok(workdir: Path, owned_python: Path) -> None:

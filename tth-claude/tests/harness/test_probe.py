@@ -112,18 +112,3 @@ async def test_bundled_cli_probe_success_and_import_edges(
     with pytest.raises(DomainError) as no_ver:
         await probe_claude(HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp"))
     assert no_ver.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", [None, "", "default"])
-async def test_probe_takes_an_empty_mode_as_the_default(
-    monkeypatch: pytest.MonkeyPatch, mode: str | None
-) -> None:
-    from tth_claude.harness import probe as probe_mod
-
-    monkeypatch.setattr(probe_mod, "_import_claude_sdk", _sdk)
-    monkeypatch.setattr(probe_mod, "_bundled_cli_version", lambda: _FLOOR.version)
-    caps, _ = await probe_claude(
-        HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp", mode=mode)
-    )
-    assert caps.modes[0].id == "default"

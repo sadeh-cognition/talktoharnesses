@@ -16,7 +16,7 @@ from tth_types.adapter import (
     StartSessionRequest,
     TurnRequest,
 )
-from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.events import (
     AssistantMessageCompletedPayload,
@@ -120,6 +120,14 @@ def _launch() -> LaunchSnapshot:
     )
 
 
+async def _probe_opencode(config: HarnessConfiguration):
+    del config
+    from tth_opencode.harness.compatibility import match_release
+
+    release = match_release("1.2.27", platform="linux")
+    return release.to_harness_capabilities(), release
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "session_metadata",
@@ -135,13 +143,7 @@ def _launch() -> LaunchSnapshot:
 async def test_start_and_complete_turn(
     monkeypatch: pytest.MonkeyPatch, session_metadata: dict[str, Any]
 ) -> None:
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_opencode.harness.compatibility import match_release
-
-        release = match_release("1.2.27", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", fake_probe)
+    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", _probe_opencode)
     clients: list[FakeHttpClient] = []
 
     def factory(base_url: str) -> FakeHttpClient:
@@ -226,12 +228,6 @@ async def test_start_and_complete_turn(
 async def test_stalled_health_request_is_retried(
     monkeypatch: pytest.MonkeyPatch, recovers: bool
 ) -> None:
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_opencode.harness.compatibility import match_release
-
-        release = match_release("1.2.27", platform="linux")
-        return release.to_harness_capabilities(), release
-
     class StalledHealthClient(FakeHttpClient):
         health_calls = 0
         cancelled = False
@@ -248,7 +244,7 @@ async def test_stalled_health_request_is_retried(
                     raise TimeoutError
             return await super().get(path)
 
-    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", fake_probe)
+    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", _probe_opencode)
     client = StalledHealthClient("http://127.0.0.1:19501")
     adapter = OpenCodeAdapter(http_client_factory=lambda _: client)
     adapter.prepare_port(19501)
@@ -278,13 +274,7 @@ async def test_stalled_health_request_is_retried(
 async def test_permission_events_are_filtered_by_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_opencode.harness.compatibility import match_release
-
-        release = match_release("1.2.27", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", fake_probe)
+    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", _probe_opencode)
     adapter = OpenCodeAdapter(http_client_factory=FakeHttpClient)
     adapter.prepare_port(19502)
     await adapter.probe(_config())
@@ -345,13 +335,7 @@ class _ReconnectingHttpClient(FakeHttpClient):
 
 @pytest.mark.asyncio
 async def test_sse_disconnect_replaces_stream_task(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_opencode.harness.compatibility import match_release
-
-        release = match_release("1.2.27", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", fake_probe)
+    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", _probe_opencode)
     clients: list[_ReconnectingHttpClient] = []
 
     def factory(base_url: str) -> _ReconnectingHttpClient:
@@ -380,79 +364,11 @@ async def test_sse_disconnect_replaces_stream_task(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.asyncio
-async def test_answer_interaction_pending_permission(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tth_types.enums import ApprovalDecision, ErrorCode
-    from tth_types.errors import DomainError
-    from tth_types.harness import InteractionAnswer
-
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_opencode.harness.compatibility import match_release
-
-        release = match_release("1.2.27", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", fake_probe)
-    client = FakeHttpClient("http://127.0.0.1")
-    adapter = OpenCodeAdapter(http_client_factory=lambda base_url: client)
-    adapter.prepare_port(19504)
-    await adapter.probe(_config())
-    session = await adapter.start(
-        StartSessionRequest(
-            conversation_id=uuid4(),
-            binding_id=uuid4(),
-            configuration=_config(),
-            launch=_launch(),
-        )
-    )
-    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
-    await adapter._dispatch_sse(
-        None,
-        json.dumps(
-            {
-                "type": "permission.asked",
-                "properties": {
-                    "sessionID": "sess-1",
-                    "permissionID": "perm-42",
-                    "tool": "shell",
-                    "title": "Run shell",
-                },
-            }
-        ),
-    )
-    event = await asyncio.wait_for(anext(adapter.events(session)), timeout=1.0)
-    assert isinstance(event, HarnessInteractionRequest)
-    interaction_id = event.payload.interaction_id
-
-    await adapter.answer_interaction(
-        session,
-        InteractionAnswer(interaction_id=interaction_id, decision=ApprovalDecision.ALLOW_ONCE),
-    )
-    assert any(
-        path.endswith("/permissions/perm-42") and body == {"response": "once"}
-        for path, body in client.posts
-    )
-
-    with pytest.raises(DomainError) as exc:
-        await adapter.answer_interaction(
-            session,
-            InteractionAnswer(interaction_id=uuid4(), decision=ApprovalDecision.DENY),
-        )
-    assert exc.value.code is ErrorCode.INVALID_STATE
-    await adapter.close(session)
-
-
-@pytest.mark.asyncio
 async def test_retry_startup_and_close_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
     from tth_types.enums import ErrorCode
     from tth_types.errors import DomainError
 
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_opencode.harness.compatibility import match_release
-
-        release = match_release("1.2.27", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", fake_probe)
+    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", _probe_opencode)
     client = FakeHttpClient("http://127.0.0.1")
     adapter = OpenCodeAdapter(http_client_factory=lambda base_url: client)
     adapter.prepare_port(19505)
@@ -500,9 +416,25 @@ def test_bind_process_redaction_seen_and_build_argv() -> None:
     adapter.import_seen(frozenset({"n"}), frozenset({"o"}))
     native, offsets = adapter.export_seen()
     assert "n" in native and "o" in offsets
+    adapter._normalizer.set_session("sess-1")
+    adapter._normalizer.begin_turn(uuid4())
+    events = adapter._normalizer.on_server_event(
+        {
+            "type": "message.part.delta",
+            "properties": {
+                "sessionID": "sess-1",
+                "messageID": "m1",
+                "partID": "p1",
+                "field": "text",
+                "delta": "hello SECRET",
+            },
+        }
+    )
+    assert [e.text for e in events if isinstance(e, AssistantMessageDeltaPayload)] == ["hello ***"]
+    # Without a prepared port, build_argv allocates one and serves on it.
     argv = adapter.build_argv(_config())
-    assert any(part.isdigit() or part.startswith("--") for part in argv)
     assert adapter._port is not None
+    assert argv == ("serve", "--hostname", "127.0.0.1", "--port", str(adapter._port))
 
 
 def test_only_root_session_is_success_terminal() -> None:
@@ -660,13 +592,7 @@ async def test_dispatch_sse_and_reconnect_edges(monkeypatch: pytest.MonkeyPatch)
     from tth_types.errors import DomainError
     from tth_types.events import TurnOutcomeUnknownPayload
 
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_opencode.harness.compatibility import match_release
-
-        release = match_release("1.2.27", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", fake_probe)
+    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", _probe_opencode)
     client = FakeHttpClient("http://127.0.0.1")
     adapter = OpenCodeAdapter(http_client_factory=lambda base_url: client)
     adapter.prepare_port(19506)
@@ -769,13 +695,7 @@ async def test_question_asked_and_submit_model_ref(monkeypatch: pytest.MonkeyPat
     from tth_types.errors import DomainError
     from tth_types.harness import InteractionAnswer
 
-    from tth_opencode.harness.compatibility import match_release
-
-    async def fake_probe(config: HarnessConfiguration):
-        release = match_release("1.2.27", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", fake_probe)
+    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", _probe_opencode)
     client = FakeHttpClient("http://127.0.0.1")
     adapter = OpenCodeAdapter(http_client_factory=lambda base_url: client)
     adapter.prepare_port(19507)
@@ -849,14 +769,6 @@ async def test_question_asked_and_submit_model_ref(monkeypatch: pytest.MonkeyPat
         await adapter._handle_question({})
     assert missing_id.value.code is ErrorCode.PROTOCOL_ERROR
     await adapter.close(session)
-
-
-async def _probe_opencode(config: HarnessConfiguration):
-    del config
-    from tth_opencode.harness.compatibility import match_release
-
-    release = match_release("1.2.27", platform="linux")
-    return release.to_harness_capabilities(), release
 
 
 @pytest.mark.asyncio
@@ -1168,64 +1080,72 @@ async def test_permission_request_carries_structured_command_action(
     await adapter.close(session)
 
 
+_PERMISSION_PATH = "/session/sess-1/permissions/per_1"
+
+
 @pytest.mark.asyncio
-async def test_cancel_aborts_turn_and_rejects_permission(
+@pytest.mark.parametrize(
+    ("decision", "expected_posts"),
+    [
+        pytest.param(
+            ApprovalDecision.ALLOW_ONCE,
+            [(_PERMISSION_PATH, {"response": "once"})],
+            id="allow-once",
+        ),
+        pytest.param(
+            ApprovalDecision.DENY,
+            [(_PERMISSION_PATH, {"response": "reject"})],
+            id="deny-keeps-turn",
+        ),
+        # Abort first, so the model cannot finish the turn after the reject.
+        pytest.param(
+            ApprovalDecision.CANCEL,
+            [("/session/sess-1/abort", None), (_PERMISSION_PATH, {"response": "reject"})],
+            id="cancel-aborts-turn",
+        ),
+    ],
+)
+async def test_answer_permission_posts_the_decision(
     monkeypatch: pytest.MonkeyPatch,
+    decision: ApprovalDecision,
+    expected_posts: list[tuple[str, dict[str, Any] | None]],
 ) -> None:
-    from tth_types.enums import ApprovalDecision
     from tth_types.events import TurnInterruptedPayload
     from tth_types.harness import InteractionAnswer
 
     monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", _probe_opencode)
     client = FakeHttpClient("http://127.0.0.1")
     adapter, session, event = await _started_with_permission(client, 19521)
+    posted = len(client.posts)
+
+    with pytest.raises(DomainError) as unknown:
+        await adapter.answer_interaction(
+            session,
+            InteractionAnswer(interaction_id=uuid4(), decision=decision),
+        )
+    assert unknown.value.code is ErrorCode.INVALID_STATE
+
     await adapter.answer_interaction(
         session,
-        InteractionAnswer(
-            interaction_id=event.payload.interaction_id, decision=ApprovalDecision.CANCEL
-        ),
+        InteractionAnswer(interaction_id=event.payload.interaction_id, decision=decision),
     )
-    tail = [(path, body) for path, body in client.posts if not path.endswith("/prompt_async")]
-    # Abort first, so the model cannot finish the turn after the reject.
-    assert tail[-2:] == [
-        ("/session/sess-1/abort", None),
-        ("/session/sess-1/permissions/per_1", {"response": "reject"}),
-    ]
-    await adapter._dispatch_sse(
-        None,
-        json.dumps(
-            {
-                "type": "session.error",
-                "properties": {
-                    "sessionID": "sess-1",
-                    "error": {"name": "MessageAbortedError", "data": {"message": "aborted"}},
-                },
-            }
-        ),
-    )
-    interrupted = await asyncio.wait_for(anext(adapter.events(session)), timeout=1.0)
-    assert isinstance(interrupted, TurnInterruptedPayload)
-    await adapter.close(session)
+    assert client.posts[posted:] == expected_posts
 
-
-@pytest.mark.asyncio
-async def test_deny_rejects_permission_without_ending_turn(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from tth_types.enums import ApprovalDecision
-    from tth_types.harness import InteractionAnswer
-
-    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", _probe_opencode)
-    client = FakeHttpClient("http://127.0.0.1")
-    adapter, session, event = await _started_with_permission(client, 19522)
-    await adapter.answer_interaction(
-        session,
-        InteractionAnswer(
-            interaction_id=event.payload.interaction_id, decision=ApprovalDecision.DENY
-        ),
-    )
-    assert client.posts[-1] == ("/session/sess-1/permissions/per_1", {"response": "reject"})
-    assert not any(path.endswith("/abort") for path, _ in client.posts)
+    if decision is ApprovalDecision.CANCEL:
+        await adapter._dispatch_sse(
+            None,
+            json.dumps(
+                {
+                    "type": "session.error",
+                    "properties": {
+                        "sessionID": "sess-1",
+                        "error": {"name": "MessageAbortedError", "data": {"message": "aborted"}},
+                    },
+                }
+            ),
+        )
+        interrupted = await asyncio.wait_for(anext(adapter.events(session)), timeout=1.0)
+        assert isinstance(interrupted, TurnInterruptedPayload)
     await adapter.close(session)
 
 

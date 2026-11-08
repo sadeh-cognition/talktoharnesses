@@ -58,7 +58,9 @@ def test_error_codes_round_trip() -> None:
         details=error.details,
     )
     decoded = SplitError.model_validate_json(wire.model_dump_json())
+    assert decoded == wire
     assert ErrorCode(decoded.code) is ErrorCode.NOT_FOUND
+    assert decoded.message == "not found"
 
 
 def test_capabilities_list_every_provider_their_models_name() -> None:

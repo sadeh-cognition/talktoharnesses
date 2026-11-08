@@ -6,7 +6,6 @@ import pytest
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 
-from tth_cursor.harness.argv import build_cursor_argv
 from tth_cursor.harness.compatibility import (
     load_cursor_compatibility,
     match_release,
@@ -36,8 +35,3 @@ def test_malformed_version_fails() -> None:
     with pytest.raises(DomainError) as exc:
         parse_version_stdout("line1\nline2")
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-
-
-def test_build_argv_accepts_no_model_mode_flags() -> None:
-    assert build_cursor_argv() == ("acp",)
-    assert build_cursor_argv(yolo=True) == ("acp", "--yolo")

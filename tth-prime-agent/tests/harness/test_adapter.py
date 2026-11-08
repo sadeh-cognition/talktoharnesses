@@ -129,34 +129,51 @@ def _config() -> HarnessConfiguration:
     )
 
 
+async def _session(
+    monkeypatch: pytest.MonkeyPatch,
+    process: _FakePrimeProcess,
+    configured: str | None,
+    *,
+    resume: bool = False,
+    native_session_id: str | None = None,
+    session_model: str | None = None,
+) -> tuple[PrimeAgentAdapter, HarnessSession]:
+    monkeypatch.setattr("tth_prime_agent.harness.adapter.probe_prime_agent", compatible_probe)
+    adapter = PrimeAgentAdapter()
+    adapter.bind_process(process)  # type: ignore[arg-type]
+    configuration = _config().model_copy(update={"model": configured})
+    await adapter.probe(configuration)
+    ids = {"conversation_id": uuid4(), "binding_id": uuid4(), "launch": launch_snapshot()}
+    if resume:
+        session = await adapter.resume(
+            ResumeSessionRequest(
+                configuration=configuration,
+                native_session_id=native_session_id or process.session_file,
+                session_model=session_model,
+                **ids,
+            )
+        )
+    else:
+        session = await adapter.start(StartSessionRequest(configuration=configuration, **ids))
+    return adapter, session
+
+
 def test_build_argv_uses_effort_and_rejects_legacy_mode() -> None:
     adapter = PrimeAgentAdapter()
     argv = adapter.build_argv(_config())
     # Prime Agent 0.10 loads no extensions: RPC mode, model and thinking only.
     assert argv[:2] == ("--mode", "rpc")
     assert "--extension" not in argv
+    # Prime Agent has no permission prompts, so yolo adds no flag.
+    assert adapter.build_argv(_config().model_copy(update={"yolo": True})) == argv
     with pytest.raises(DomainError, match="mode no longer represents thinking"):
         adapter.build_argv(_config().model_copy(update={"mode": "high", "effort": None}))
 
 
 @pytest.mark.asyncio
 async def test_start_submit_steer_and_close(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "tth_prime_agent.harness.adapter.probe_prime_agent",
-        compatible_probe,
-    )
     process = _FakePrimeProcess()
-    adapter = PrimeAgentAdapter()
-    adapter.bind_process(process)  # type: ignore[arg-type]
-    await adapter.probe(_config())
-    session = await adapter.start(
-        StartSessionRequest(
-            conversation_id=uuid4(),
-            binding_id=uuid4(),
-            configuration=_config(),
-            launch=launch_snapshot(),
-        )
-    )
+    adapter, session = await _session(monkeypatch, process, _config().model)
     assert session.native_session_id == process.session_file
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="finish"))
@@ -199,75 +216,15 @@ async def test_extension_ui_dialogs_are_cancelled_and_notices_ignored(
 
 @pytest.mark.asyncio
 async def test_resume_switches_to_persisted_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "tth_prime_agent.harness.adapter.probe_prime_agent",
-        compatible_probe,
-    )
     original = "/tmp/existing-prime-session.jsonl"
     process = _FakePrimeProcess()
-    adapter = PrimeAgentAdapter()
-    adapter.bind_process(process)  # type: ignore[arg-type]
-    await adapter.probe(_config())
-    session = await adapter.resume(
-        ResumeSessionRequest(
-            conversation_id=uuid4(),
-            binding_id=uuid4(),
-            configuration=_config(),
-            native_session_id=original,
-            launch=launch_snapshot(),
-        )
+    adapter, session = await _session(
+        monkeypatch, process, _config().model, resume=True, native_session_id=original
     )
     assert session.native_session_id == original
     assert process.commands[0]["type"] == "switch_session"
     assert process.commands[0]["sessionPath"] == original
     await adapter.close(session)
-
-
-@pytest.mark.asyncio
-async def test_yolo_is_accepted_on_create_and_resume_without_argv_change(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "tth_prime_agent.harness.adapter.probe_prime_agent",
-        compatible_probe,
-    )
-    yolo = HarnessConfiguration(
-        kind=HarnessKind.PRIME_AGENT,
-        working_directory="/tmp",
-        model="anthropic/claude-sonnet-4-5",
-        effort="high",
-        yolo=True,
-    )
-    process = _FakePrimeProcess()
-    adapter = PrimeAgentAdapter()
-    adapter.bind_process(process)  # type: ignore[arg-type]
-    await adapter.probe(yolo)
-    assert adapter.build_argv(yolo) == adapter.build_argv(_config())
-    session = await adapter.start(
-        StartSessionRequest(
-            conversation_id=uuid4(),
-            binding_id=uuid4(),
-            configuration=yolo,
-            launch=launch_snapshot(),
-        )
-    )
-    await adapter.close(session)
-
-    resume_process = _FakePrimeProcess()
-    resume_adapter = PrimeAgentAdapter()
-    resume_adapter.bind_process(resume_process)  # type: ignore[arg-type]
-    await resume_adapter.probe(yolo)
-    resumed = await resume_adapter.resume(
-        ResumeSessionRequest(
-            conversation_id=uuid4(),
-            binding_id=uuid4(),
-            configuration=yolo,
-            native_session_id="/tmp/existing-prime-session.jsonl",
-            launch=launch_snapshot(),
-        )
-    )
-    assert resume_process.commands[0]["type"] == "switch_session"
-    await resume_adapter.close(resumed)
 
 
 @pytest.mark.asyncio
@@ -326,34 +283,6 @@ async def test_turn_model_override_is_restored(
         baseline,
     ]
     await adapter.close(session)
-
-
-async def _session(
-    monkeypatch: pytest.MonkeyPatch,
-    process: _FakePrimeProcess,
-    configured: str | None,
-    *,
-    resume: bool = False,
-    session_model: str | None = None,
-) -> tuple[PrimeAgentAdapter, HarnessSession]:
-    monkeypatch.setattr("tth_prime_agent.harness.adapter.probe_prime_agent", compatible_probe)
-    adapter = PrimeAgentAdapter()
-    adapter.bind_process(process)  # type: ignore[arg-type]
-    configuration = _config().model_copy(update={"model": configured})
-    await adapter.probe(configuration)
-    ids = {"conversation_id": uuid4(), "binding_id": uuid4(), "launch": launch_snapshot()}
-    if resume:
-        session = await adapter.resume(
-            ResumeSessionRequest(
-                configuration=configuration,
-                native_session_id=process.session_file,
-                session_model=session_model,
-                **ids,
-            )
-        )
-    else:
-        session = await adapter.start(StartSessionRequest(configuration=configuration, **ids))
-    return adapter, session
 
 
 async def _turn(adapter: PrimeAgentAdapter, session: HarnessSession, model: str | None) -> None:
