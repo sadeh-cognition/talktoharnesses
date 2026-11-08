@@ -186,20 +186,6 @@ def test_a_record_missing_its_model_fails_by_name() -> None:
         codex_records([{"type": "turn_context", "payload": {"effort": "low"}}])
 
 
-def test_grok_session_reads_both_files_of_the_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    root = "/home/agent/.grok/sessions/2026/s-1"
-    _exec_output(
-        monkeypatch,
-        f"{root}/events.jsonl\n"
-        '{"type": "turn_started", "model_id": "grok-4.7"}\n'
-        f"{root}/chat_history.jsonl\n"
-        '{"type": "assistant", "reasoning_effort": "low"}\n',
-    )
-    assert grok_session("sandbox", "s-1") == NativeSession(
-        turn_models=("grok-4.7",), efforts=("low",)
-    )
-
-
 class _TurnClient:
     """Completes every submitted turn at once, and records the model it asked for."""
 

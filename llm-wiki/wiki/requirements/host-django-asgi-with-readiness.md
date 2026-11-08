@@ -58,7 +58,6 @@ disappearing gateways after restart without entering preparation.
 - `tests/test_docs_ops.py::test_readme_django_setup_snippet_executes`
 - `tests/unit/django/test_asgi.py`
 - `tests/e2e/test_phase9_recovery_gate.py`
-- `tests/test_django_init.py`
 
 ## Related
 

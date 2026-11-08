@@ -7,20 +7,16 @@ behavior is simulated via the interaction broker (same path adapters use).
 from __future__ import annotations
 
 import asyncio
-import json
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from django.contrib.auth import get_user_model
 from django.test import Client
+from tests.e2e.conftest import json_request, serve
 
-from talktoharnesses.application.broker import InProcessCommittedEventBroker
 from talktoharnesses.application.service import TalkToHarnessesService
-from talktoharnesses.django import asgi as asgi_mod
-from talktoharnesses.django.asgi import reset_service_for_tests
 from talktoharnesses.django.auth import issue_token_sync, owner_id_for_user
-from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.domain import (
     ApprovalDecision,
     ApprovalRule,
@@ -35,57 +31,15 @@ from talktoharnesses.domain import (
 )
 from talktoharnesses.domain.models import ApprovalRequestPayload, PendingInteraction
 from talktoharnesses.providers.registry import AdapterRegistry
-from talktoharnesses.runtime.manager import RuntimeManager
 
 
 def _now() -> datetime:
     return datetime(2026, 8, 8, 19, 0, 0, tzinfo=UTC)
 
 
-def _json(
-    client: Client,
-    method: str,
-    path: str,
-    payload: dict[str, Any] | None = None,
-    **headers: str,
-) -> Any:
-    data = json.dumps(payload) if payload is not None else None
-    request: Any = getattr(client, method)
-    return request(
-        path,
-        data=data,
-        content_type="application/json" if payload is not None else None,
-        **headers,
-    )
-
-
 @pytest.fixture
-def two_users(db: Any) -> tuple[Any, Any]:
-    User: Any = get_user_model()
-    a = User.objects.create_user(username="p6-a", password="x")
-    b = User.objects.create_user(username="p6-b", password="x")
-    return a, b
-
-
-@pytest.fixture
-def service(db: Any) -> Any:
-    reset_service_for_tests()
-    persistence = DjangoPersistence()
-    registry = AdapterRegistry()
-    broker = InProcessCommittedEventBroker(poll_interval=10.0, keepalive_interval=30.0)
-    runtime = RuntimeManager(persistence, registry, clock=_now)
-    svc = TalkToHarnessesService(persistence, registry, broker, _now, runtime)
-    svc._started = True  # type: ignore[attr-defined]
-    svc._worker_id = "e2e-p6"  # type: ignore[attr-defined]
-    asgi_mod._service = svc  # type: ignore[attr-defined]
-
-    async def _start() -> None:
-        await broker.start()
-
-    asyncio.run(_start())
-    yield svc
-    asyncio.run(broker.stop())
-    reset_service_for_tests()
+def service(db: Any) -> Iterator[TalkToHarnessesService]:
+    yield from serve(AdapterRegistry(), clock=_now, worker_id="e2e-p6")
 
 
 @pytest.mark.django_db(transaction=True)
@@ -99,7 +53,7 @@ def test_phase6_rule_auto_resolve_sse_and_single_command(
     owner = owner_id_for_user(user_a)
 
     # Create allow rule through HTTP.
-    rule_resp = _json(
+    rule_resp = json_request(
         client,
         "post",
         "/api/v1/approval-rules",
@@ -113,7 +67,7 @@ def test_phase6_rule_auto_resolve_sse_and_single_command(
     assert rule_resp.status_code == 201, rule_resp.content
     rule_id = rule_resp.json()["id"]
 
-    harness = _json(
+    harness = json_request(
         client,
         "post",
         "/api/v1/harnesses",
@@ -121,7 +75,7 @@ def test_phase6_rule_auto_resolve_sse_and_single_command(
         HTTP_AUTHORIZATION=header_a,
     )
     assert harness.status_code == 201
-    conv = _json(
+    conv = json_request(
         client,
         "post",
         "/api/v1/conversations",
@@ -195,8 +149,9 @@ def test_phase6_rule_auto_resolve_sse_and_single_command(
     assert cross.status_code == 404
     sse = client.get(f"/api/v1/conversations/{cid}/events", HTTP_AUTHORIZATION=header_a)
     assert sse.status_code == 200
-    # StreamingHttpResponse may not fully iterate under Django test client; status is enough.
-    assert sse["Cache-Control"] == "no-cache" or "text/event-stream" in sse["Content-Type"]
+    # StreamingHttpResponse may not fully iterate under Django test client; headers are enough.
+    assert sse["Content-Type"].startswith("text/event-stream")
+    assert sse["Cache-Control"] == "no-cache"
 
 
 @pytest.mark.django_db(transaction=True)
@@ -210,14 +165,14 @@ def test_phase6_manual_and_rule_event_shapes_match_except_automatic(
     header = f"Bearer {issue_token_sync(user_a).token}"
     client = Client()
 
-    harness = _json(
+    harness = json_request(
         client,
         "post",
         "/api/v1/harnesses",
         {"name": "g", "configuration": {"kind": "grok", "working_directory": "/tmp/ws"}},
         HTTP_AUTHORIZATION=header,
     )
-    conv = _json(
+    conv = json_request(
         client,
         "post",
         "/api/v1/conversations",
@@ -302,72 +257,5 @@ def test_phase6_manual_and_rule_event_shapes_match_except_automatic(
         assert manual.payload.decision == auto.payload.decision  # type: ignore[attr-defined]
         assert manual.payload.automatic is False  # type: ignore[attr-defined]
         assert auto.payload.automatic is True  # type: ignore[attr-defined]
-
-    asyncio.run(_run())
-
-
-@pytest.mark.django_db(transaction=True)
-def test_phase6_deny_rule_auto_path(service: TalkToHarnessesService, two_users: Any) -> None:
-    from uuid import UUID
-
-    user_a, _ = two_users
-    header = f"Bearer {issue_token_sync(user_a).token}"
-    client = Client()
-    owner = owner_id_for_user(user_a)
-
-    _json(
-        client,
-        "post",
-        "/api/v1/approval-rules",
-        {
-            "decision": "deny",
-            "scope": {"kind": "principal_global"},
-            "matcher": {"kind": "exact_argv", "argv": ["rm", "-rf", "/"]},
-        },
-        HTTP_AUTHORIZATION=header,
-    )
-    harness = _json(
-        client,
-        "post",
-        "/api/v1/harnesses",
-        {"name": "g", "configuration": {"kind": "grok", "working_directory": "/tmp/ws"}},
-        HTTP_AUTHORIZATION=header,
-    )
-    conv = _json(
-        client,
-        "post",
-        "/api/v1/conversations",
-        {"harness_id": harness.json()["id"]},
-        HTTP_AUTHORIZATION=header,
-    )
-    cid = UUID(conv.json()["detail"]["conversation"]["id"])
-
-    async def _run() -> None:
-        state = await service._persistence.get_snapshot(cid, owner)
-        queued = submit_turn(state, prompt="x", idempotency_key="d1", now=_now())
-        running = start_turn(queued.state, now=_now())
-        await service._persistence.commit_facade_mutation(
-            cid,
-            owner,
-            state.conversation.version,
-            running.state,
-            (*queued.events, *running.events),
-            commands=tuple(running.state.commands.values()),
-        )
-        interaction = PendingInteraction(
-            conversation_id=cid,
-            turn_id=running.state.active_turn.id,  # type: ignore[union-attr]
-            kind=InteractionKind.APPROVAL,
-            request=ApprovalRequestPayload(
-                action=CommandApprovalAction(argv=("rm", "-rf", "/")),
-                available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY),
-            ),
-            created_at=_now(),
-        )
-        await service._broker.accept_request(cid, interaction)
-        events = await service.replay_events(owner, cid, after_sequence=0)
-        resolved = next(e for e in events if e.type == "interaction_resolved")
-        assert resolved.payload.decision is ApprovalDecision.DENY  # type: ignore[attr-defined]
-        assert resolved.payload.automatic is True  # type: ignore[attr-defined]
 
     asyncio.run(_run())

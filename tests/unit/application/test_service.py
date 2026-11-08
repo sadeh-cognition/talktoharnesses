@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -11,6 +11,11 @@ from uuid import uuid4
 import pytest
 from tests.runtime.conftest import FakeAdapter
 from tests.runtime.memory_persistence import MemoryPersistence
+from tests.unit.application.conftest import (
+    GrokProbeAdapter,
+    RecordingPublisher,
+    grok_service,
+)
 from tth_types.sandbox import SandboxPolicyRef, SandboxStatus
 
 from talktoharnesses.application.service import TalkToHarnessesService
@@ -40,6 +45,7 @@ from talktoharnesses.domain.models import (
     SwitchHarnessPayload,
 )
 from talktoharnesses.domain.transitions import (
+    ConversationState,
     complete_turn,
     register_activity,
     request_interaction,
@@ -55,23 +61,7 @@ def _now() -> datetime:
     return datetime(2026, 8, 8, 15, 0, 0, tzinfo=UTC)
 
 
-class _Publisher:
-    def __init__(self) -> None:
-        self.events: list[ConversationEvent] = []
-        self.started = False
-        self.stopped = False
-
-    async def publish(self, events: Sequence[ConversationEvent]) -> None:
-        self.events.extend(events)
-
-    async def start(self) -> None:
-        self.started = True
-
-    async def stop(self) -> None:
-        self.stopped = True
-
-
-class _FailResolutionOncePublisher(_Publisher):
+class _FailResolutionOncePublisher(RecordingPublisher):
     def __init__(self) -> None:
         super().__init__()
         self._failed = False
@@ -83,34 +73,9 @@ class _FailResolutionOncePublisher(_Publisher):
         await super().publish(events)
 
 
-class _ProbeAdapter:
-    kind = HarnessKind.GROK
-
-    async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
-        return HarnessCapabilities(
-            kind=HarnessKind.GROK,
-            version="1.0.0",
-            supports_steer=True,
-            models=(),
-            modes=(),
-        )
-
-
-def _service(
-    persistence: MemoryPersistence | None = None,
-) -> tuple[TalkToHarnessesService, MemoryPersistence, _Publisher]:
-    p = persistence or MemoryPersistence()
-    registry = AdapterRegistry()
-    registry.register(HarnessKind.GROK, lambda: _ProbeAdapter())  # type: ignore[arg-type, return-value]
-    publisher = _Publisher()
-    runtime = RuntimeManager(p, registry, clock=_now)
-    service = TalkToHarnessesService(p, registry, publisher, _now, runtime)
-    return service, p, publisher
-
-
 @pytest.mark.asyncio
 async def test_start_stop_idempotent() -> None:
-    service, _p, publisher = _service()
+    service, _p, publisher = grok_service(_now)
     await service.start("worker-1")
     await service.start("worker-1")
     assert publisher.started is True
@@ -121,7 +86,7 @@ async def test_start_stop_idempotent() -> None:
 
 @pytest.mark.asyncio
 async def test_harness_create_probe_and_owner_isolation() -> None:
-    service, _p, _pub = _service()
+    service, _p, _pub = grok_service(_now)
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
     h = await service.create_harness("owner-a", name="local", configuration=config)
     assert h.owner_id == "owner-a"
@@ -136,7 +101,7 @@ async def test_harness_create_probe_and_owner_isolation() -> None:
 
 @pytest.mark.asyncio
 async def test_harness_sandbox_reads_and_prepares_through_the_sandbox_layer() -> None:
-    service, _p, _pub = _service()
+    service, _p, _pub = grok_service(_now)
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
     h = await service.create_harness("owner-a", name="local", configuration=config)
     # Without a sandbox layer the harness runs where the proxy does.
@@ -166,7 +131,7 @@ async def test_harness_sandbox_reads_and_prepares_through_the_sandbox_layer() ->
 @pytest.mark.asyncio
 async def test_harness_create_refuses_an_isolation_key_without_policy_sandboxes() -> None:
     """Without a policy store every harness of a kind shares one endpoint."""
-    service, _p, _pub = _service()
+    service, _p, _pub = grok_service(_now)
     config = HarnessConfiguration(
         kind=HarnessKind.GROK,
         working_directory="/tmp/ws",
@@ -180,7 +145,7 @@ async def test_harness_create_refuses_an_isolation_key_without_policy_sandboxes(
 
 @pytest.mark.asyncio
 async def test_conversation_create_metadata_and_soft_delete() -> None:
-    service, _p, publisher = _service()
+    service, _p, publisher = grok_service(_now)
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
     h = await service.create_harness("owner", name="h", configuration=config)
     snap = await service.create_conversation("owner", h.id, title="Hello")
@@ -205,7 +170,7 @@ async def test_conversation_detail_reports_the_binding_harness_and_policy() -> N
     one cannot read the harness for its identity or its approval policy. Both
     live on the binding, and the detail is where they are published.
     """
-    service, _p, _publisher = _service()
+    service, _p, _publisher = grok_service(_now)
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws", yolo=True)
     h = await service.create_harness("owner", name="h", configuration=config)
     snap = await service.create_conversation("owner", h.id)
@@ -224,7 +189,7 @@ async def test_conversation_detail_reports_the_binding_harness_and_policy() -> N
 
 @pytest.mark.asyncio
 async def test_submit_turn_idempotency() -> None:
-    service, _p, publisher = _service()
+    service, _p, publisher = grok_service(_now)
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
     h = await service.create_harness("owner", name="h", configuration=config)
     snap = await service.create_conversation("owner", h.id)
@@ -247,43 +212,8 @@ async def test_submit_turn_idempotency() -> None:
 
 
 @pytest.mark.asyncio
-async def test_prompt_mutations_rerun_after_a_racing_worker_commit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service, p, _pub = _service()
-    config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
-    h = await service.create_harness("owner", name="h", configuration=config)
-    cid = (await service.create_conversation("owner", h.id)).detail.conversation.id
-    commit = p.commit_facade_mutation
-    conflicts = 0
-
-    async def racing_commit(*args: Any, **kwargs: Any) -> Any:
-        nonlocal conflicts
-        if conflicts % 2 == 0:
-            conflicts += 1
-            raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "optimistic conflict")
-        conflicts += 1
-        return await commit(*args, **kwargs)
-
-    monkeypatch.setattr(p, "commit_facade_mutation", racing_commit)
-    submitted = await service.submit_turn("owner", cid, prompt="hello", idempotency_key="k1")
-    assert submitted.turn.status is TurnStatus.QUEUED
-    await service.edit_queued_prompt("owner", cid, prompt="edited")
-    assert await service.cancel_queued_prompt("owner", cid) is not None
-    assert conflicts == 6
-
-    async def always_conflicts(*args: Any, **kwargs: Any) -> Any:
-        raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "optimistic conflict")
-
-    monkeypatch.setattr(p, "commit_facade_mutation", always_conflicts)
-    with pytest.raises(DomainError) as exc:
-        await service.submit_turn("owner", cid, prompt="again", idempotency_key="k2")
-    assert exc.value.code is ErrorCode.OPTIMISTIC_CONFLICT
-
-
-@pytest.mark.asyncio
 async def test_new_commands_are_refused_while_worker_lease_is_lost() -> None:
-    service, p, _pub = _service()
+    service, p, _pub = grok_service(_now)
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
     h = await service.create_harness("owner", name="h", configuration=config)
     cid = (await service.create_conversation("owner", h.id)).detail.conversation.id
@@ -317,7 +247,7 @@ async def test_new_commands_are_refused_while_worker_lease_is_lost() -> None:
 
 @pytest.mark.asyncio
 async def test_interrupt_persists_command() -> None:
-    service, p, _pub = _service()
+    service, p, _pub = grok_service(_now)
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
     h = await service.create_harness("owner", name="h", configuration=config)
     snap = await service.create_conversation("owner", h.id)
@@ -336,52 +266,8 @@ async def test_interrupt_persists_command() -> None:
 
 
 @pytest.mark.asyncio
-async def test_interaction_resolve_creates_answer_command() -> None:
-    service, p, publisher = _service()
-    config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
-    h = await service.create_harness("owner", name="h", configuration=config)
-    snap = await service.create_conversation("owner", h.id)
-    cid = snap.detail.conversation.id
-    state = await p.get_snapshot(cid, "owner")
-    r = submit_turn(state, prompt="x", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
-    turn_id = r.state.active_turn.id  # type: ignore[union-attr]
-    interaction = PendingInteraction(
-        conversation_id=cid,
-        turn_id=turn_id,
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(summary="ok", available_decisions=tuple(ApprovalDecision)),
-        created_at=_now(),
-    )
-    r = request_interaction(r.state, interaction, now=_now())
-    await p.commit_facade_mutation(
-        cid,
-        "owner",
-        state.conversation.version,
-        r.state,
-        r.events,
-        commands=tuple(r.state.commands.values()),
-    )
-
-    cmd = await service.resolve_interaction(
-        "owner",
-        cid,
-        interaction.id,
-        decision=ApprovalDecision.ALLOW_ONCE,
-    )
-    assert cmd.kind.value == "answer_interaction"
-    assert any(e.type == "interaction_resolved" for e in publisher.events)
-    assert p.interaction_answers[interaction.id].decision is ApprovalDecision.ALLOW_ONCE
-
-
-@pytest.mark.asyncio
 async def test_resolution_retry_republishes_before_releasing_command() -> None:
-    p = MemoryPersistence()
-    registry = AdapterRegistry()
-    registry.register(HarnessKind.GROK, lambda: _ProbeAdapter())  # type: ignore[arg-type, return-value]
-    publisher = _FailResolutionOncePublisher()
-    runtime = RuntimeManager(p, registry, clock=_now)
-    service = TalkToHarnessesService(p, registry, publisher, _now, runtime)
+    service, p, publisher = grok_service(_now, publisher=_FailResolutionOncePublisher())
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
     harness = await service.create_harness("owner", name="h", configuration=config)
     snapshot = await service.create_conversation("owner", harness.id)
@@ -429,7 +315,7 @@ async def test_resolution_retry_republishes_before_releasing_command() -> None:
 
 @pytest.mark.asyncio
 async def test_interrupt_cancellations_are_audited_without_answer_commands() -> None:
-    service, p, publisher = _service()
+    service, p, publisher = grok_service(_now)
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
     harness = await service.create_harness("owner", name="h", configuration=config)
     snapshot = await service.create_conversation("owner", harness.id)
@@ -471,7 +357,7 @@ async def test_interrupt_cancellations_are_audited_without_answer_commands() -> 
 
 @pytest.mark.asyncio
 async def test_list_search_and_history_pages() -> None:
-    service, p, _pub = _service()
+    service, p, _pub = grok_service(_now)
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
     h = await service.create_harness("owner", name="h", configuration=config)
     snap = await service.create_conversation("owner", h.id, title="Searchable Title")
@@ -503,7 +389,7 @@ async def test_list_search_and_history_pages() -> None:
 async def test_rule_facade_projection_matches_persistence_projection() -> None:
     from talktoharnesses.domain import PrincipalGlobalRuleScope
 
-    service, _p, _pub = _service()
+    service, _p, _pub = grok_service(_now)
     rule = ApprovalRule(
         principal_id="owner",
         decision=ApprovalRuleDecision.ALLOW,
@@ -525,7 +411,7 @@ async def test_rule_facade_projection_matches_persistence_projection() -> None:
 async def test_rule_scopes_are_owner_scoped_before_create_and_replace() -> None:
     from talktoharnesses.domain import PrincipalGlobalRuleScope
 
-    service, _p, _pub = _service()
+    service, _p, _pub = grok_service(_now)
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
     owned_harness = await service.create_harness("owner", name="owned", configuration=config)
     foreign_harness = await service.create_harness("foreign", name="foreign", configuration=config)
@@ -578,7 +464,7 @@ async def test_rule_scopes_are_owner_scoped_before_create_and_replace() -> None:
 
 @pytest.mark.asyncio
 async def test_executable_rule_scope_is_strictly_resolved(tmp_path: Path) -> None:
-    service, _p, _pub = _service()
+    service, _p, _pub = grok_service(_now)
     executable = tmp_path / "tool"
     executable.write_text("#!/bin/sh\nexit 0\n")
     executable.chmod(0o700)
@@ -601,7 +487,7 @@ async def test_executable_rule_scope_is_strictly_resolved(tmp_path: Path) -> Non
 
 @pytest.mark.asyncio
 async def test_cross_owner_uuid_is_not_found() -> None:
-    service, _p, _pub = _service()
+    service, _p, _pub = grok_service(_now)
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
     h = await service.create_harness("owner-a", name="h", configuration=config)
     snap = await service.create_conversation("owner-a", h.id)
@@ -617,7 +503,7 @@ async def test_cross_owner_uuid_is_not_found() -> None:
 
 @pytest.mark.asyncio
 async def test_queued_prompt_steer_readiness_and_history_pages() -> None:
-    service, _p, _pub = _service()
+    service, _p, _pub = grok_service(_now)
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
     h = await service.create_harness("owner", name="h", configuration=config)
     snap = await service.create_conversation("owner", h.id)
@@ -662,7 +548,7 @@ async def test_queued_prompt_steer_readiness_and_history_pages() -> None:
 
 @pytest.mark.asyncio
 async def test_conversation_metadata_retention_and_probe_views() -> None:
-    service, _p, _pub = _service()
+    service, _p, _pub = grok_service(_now)
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
     h = await service.create_harness("owner", name="h", configuration=config)
     snap = await service.create_conversation("owner", h.id)
@@ -712,7 +598,7 @@ async def test_start_failure_rolls_back_and_shutdown_timeouts() -> None:
     import asyncio
     import time
 
-    service, _p, publisher = _service()
+    service, _p, publisher = grok_service(_now)
 
     async def fail_acquire(_worker_id: str) -> None:
         raise RuntimeError("lease unavailable")
@@ -745,12 +631,12 @@ async def test_start_failure_rolls_back_and_shutdown_timeouts() -> None:
 
 @pytest.mark.asyncio
 async def test_probe_harness_releases_adapter_after_success_and_failure() -> None:
-    service, _p, _pub = _service()
+    service, _p, _pub = grok_service(_now)
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
     h = await service.create_harness("owner", name="h", configuration=config)
     released: list[str] = []
 
-    class _ClosableProbe(_ProbeAdapter):
+    class _ClosableProbe(GrokProbeAdapter):
         async def aclose(self) -> None:
             released.append("ok")
 
@@ -794,7 +680,7 @@ async def _live_runtime_service(
         policy=RuntimePolicy(start_resume_timeout=2.0, graceful_close_timeout=0.3),
         clock=_now,
     )
-    service = TalkToHarnessesService(persistence, registry, _Publisher(), _now, runtime)
+    service = TalkToHarnessesService(persistence, registry, RecordingPublisher(), _now, runtime)
     config = HarnessConfiguration(kind=HarnessKind.OPENCODE, working_directory=str(tmp_path))
     harness = await service.create_harness("owner", name="h", configuration=config)
     cid = (await service.create_conversation("owner", harness.id)).detail.conversation.id
@@ -883,15 +769,66 @@ async def test_close_runtime_survives_a_failed_sandbox_stop(tmp_path: Path) -> N
     assert len(stopper.configurations) == 1
 
 
-@pytest.mark.asyncio
-async def test_close_runtime_refuses_while_turn_is_active(tmp_path: Path) -> None:
-    service, persistence, runtime, _adapter, cid = await _live_runtime_service(tmp_path)
-    state = await persistence.get_snapshot(cid, "owner")
+def _switch_command(conversation_id: Any, workdir: Path, status: CommandStatus) -> Command:
+    return Command(
+        conversation_id=conversation_id,
+        kind=CommandKind.SWITCH_HARNESS,
+        status=status,
+        idempotency_key=f"sw-{status.value}",
+        payload=SwitchHarnessPayload(
+            configuration=HarnessConfiguration(
+                kind=HarnessKind.OPENCODE, working_directory=str(workdir)
+            )
+        ),
+        created_at=_now(),
+    )
+
+
+_BusyState = tuple[ConversationState, tuple[ConversationEvent, ...], tuple[Command, ...]]
+
+
+def _with_active_turn(state: ConversationState, workdir: Path) -> _BusyState:
+    del workdir
     running = start_turn(
         submit_turn(state, prompt="go", idempotency_key="s1", now=_now()).state, now=_now()
     )
+    return running.state, tuple(running.events), ()
+
+
+def _with_background_activity(state: ConversationState, workdir: Path) -> _BusyState:
+    """BACKGROUND_ACTIVE is busy: the harness is still working after the turn."""
+    running, running_events, _commands = _with_active_turn(state, workdir)
+    assert running.active_turn is not None
+    with_activity = register_activity(
+        running, parent_turn_id=running.active_turn.id, now=_now(), title="bg"
+    )
+    finished = complete_turn(with_activity.state, now=_now())
+    assert finished.state.active_turn is None
+    assert finished.state.idle_reap_eligible is False
+    return finished.state, (*running_events, *with_activity.events, *finished.events), ()
+
+
+def _with_switch_in_flight(state: ConversationState, workdir: Path) -> _BusyState:
+    """An accepted switch replaces the binding; the current runtime stays until it settles."""
+    switch = _switch_command(state.conversation.id, workdir, CommandStatus.ACCEPTED)
+    pending = state.model_copy(update={"commands": {**state.commands, switch.id: switch}})
+    return pending, (), (switch,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "busy",
+    [_with_active_turn, _with_background_activity, _with_switch_in_flight],
+    ids=["active-turn", "background-activity", "switch-in-flight"],
+)
+async def test_close_runtime_refuses_while_the_conversation_is_busy(
+    tmp_path: Path, busy: Callable[[ConversationState, Path], _BusyState]
+) -> None:
+    service, persistence, runtime, adapter, cid = await _live_runtime_service(tmp_path)
+    state = await persistence.get_snapshot(cid, "owner")
+    busy_state, events, commands = busy(state, tmp_path)
     await persistence.commit_facade_mutation(
-        cid, "owner", state.conversation.version, running.state, running.events, commands=()
+        cid, "owner", state.conversation.version, busy_state, events, commands=commands
     )
 
     with pytest.raises(DomainError) as exc:
@@ -899,6 +836,7 @@ async def test_close_runtime_refuses_while_turn_is_active(tmp_path: Path) -> Non
 
     assert exc.value.code is ErrorCode.CONVERSATION_BUSY
     assert runtime.get_runtime(cid) is not None
+    assert adapter.closed is False
 
 
 @pytest.mark.asyncio
@@ -928,18 +866,7 @@ async def test_soft_delete_refuses_while_switch_is_in_flight(tmp_path: Path) -> 
     """Delete releases the runtime, so it must not race a switch that replaces it."""
     service, persistence, runtime, adapter, cid = await _live_runtime_service(tmp_path)
     state = await persistence.get_snapshot(cid, "owner")
-    switch = Command(
-        conversation_id=cid,
-        kind=CommandKind.SWITCH_HARNESS,
-        status=CommandStatus.DELIVERED,
-        idempotency_key="sw-delete",
-        payload=SwitchHarnessPayload(
-            configuration=HarnessConfiguration(
-                kind=HarnessKind.OPENCODE, working_directory=str(tmp_path)
-            )
-        ),
-        created_at=_now(),
-    )
+    switch = _switch_command(cid, tmp_path, CommandStatus.DELIVERED)
     pending = state.model_copy(update={"commands": {**state.commands, switch.id: switch}})
     await persistence.commit_facade_mutation(
         cid, "owner", state.conversation.version, pending, (), commands=(switch,)
@@ -995,68 +922,6 @@ async def test_soft_delete_loses_to_turn_queued_after_validation(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-async def test_close_runtime_refuses_while_background_activity_runs(tmp_path: Path) -> None:
-    """BACKGROUND_ACTIVE is busy: the harness is still working after the turn."""
-    service, persistence, runtime, adapter, cid = await _live_runtime_service(tmp_path)
-    state = await persistence.get_snapshot(cid, "owner")
-    running = start_turn(
-        submit_turn(state, prompt="go", idempotency_key="s1", now=_now()).state, now=_now()
-    )
-    assert running.state.active_turn is not None
-    with_activity = register_activity(
-        running.state, parent_turn_id=running.state.active_turn.id, now=_now(), title="bg"
-    )
-    finished = complete_turn(with_activity.state, now=_now())
-    assert finished.state.active_turn is None
-    assert finished.state.idle_reap_eligible is False
-    await persistence.commit_facade_mutation(
-        cid,
-        "owner",
-        state.conversation.version,
-        finished.state,
-        running.events + with_activity.events + finished.events,
-        commands=(),
-    )
-
-    with pytest.raises(DomainError) as exc:
-        await service.close_runtime("owner", cid)
-
-    assert exc.value.code is ErrorCode.CONVERSATION_BUSY
-    assert runtime.get_runtime(cid) is not None
-    assert adapter.closed is False
-
-
-@pytest.mark.asyncio
-async def test_close_runtime_refuses_while_switch_is_in_flight(tmp_path: Path) -> None:
-    """An accepted switch replaces the binding; the current runtime stays until it settles."""
-    service, persistence, runtime, adapter, cid = await _live_runtime_service(tmp_path)
-    state = await persistence.get_snapshot(cid, "owner")
-    switch = Command(
-        conversation_id=cid,
-        kind=CommandKind.SWITCH_HARNESS,
-        status=CommandStatus.ACCEPTED,
-        idempotency_key="sw1",
-        payload=SwitchHarnessPayload(
-            configuration=HarnessConfiguration(
-                kind=HarnessKind.OPENCODE, working_directory=str(tmp_path)
-            )
-        ),
-        created_at=_now(),
-    )
-    pending = state.model_copy(update={"commands": {**state.commands, switch.id: switch}})
-    await persistence.commit_facade_mutation(
-        cid, "owner", state.conversation.version, pending, (), commands=(switch,)
-    )
-
-    with pytest.raises(DomainError) as exc:
-        await service.close_runtime("owner", cid)
-
-    assert exc.value.code is ErrorCode.CONVERSATION_BUSY
-    assert runtime.get_runtime(cid) is not None
-    assert adapter.closed is False
-
-
-@pytest.mark.asyncio
 async def test_close_runtime_on_non_owning_worker_refuses(tmp_path: Path) -> None:
     """Runtimes are per worker: a close landing elsewhere must not report success."""
     service_a, persistence, runtime_a, adapter, cid = await _live_runtime_service(tmp_path)
@@ -1065,7 +930,7 @@ async def test_close_runtime_on_non_owning_worker_refuses(tmp_path: Path) -> Non
     registry = AdapterRegistry()
     registry.register(HarnessKind.OPENCODE, FakeAdapter)
     runtime_b = RuntimeManager(persistence, registry, clock=_now)
-    service_b = TalkToHarnessesService(persistence, registry, _Publisher(), _now, runtime_b)
+    service_b = TalkToHarnessesService(persistence, registry, RecordingPublisher(), _now, runtime_b)
     service_b._worker_id = "worker-b"
 
     with pytest.raises(DomainError) as exc:
@@ -1087,18 +952,19 @@ async def test_close_runtime_on_non_owning_worker_refuses(tmp_path: Path) -> Non
 @pytest.mark.asyncio
 async def test_close_runtime_ignores_expired_lease_of_other_worker(tmp_path: Path) -> None:
     """A dead worker's stale lease holds no runtime; closing is an idempotent no-op."""
-    persistence = MemoryPersistence()
+    _service_a, persistence, _runtime_a, _adapter, cid = await _live_runtime_service(tmp_path)
+    # worker-a's process row is still live, but its lease has expired.
+    assert await persistence.has_live_process(cid)
+    persistence.ownership[cid] = ("worker-a", 1, _now() - timedelta(seconds=1))
     registry = AdapterRegistry()
     registry.register(HarnessKind.OPENCODE, FakeAdapter)
-    runtime = RuntimeManager(persistence, registry, clock=_now)
-    service = TalkToHarnessesService(persistence, registry, _Publisher(), _now, runtime)
-    service._worker_id = "worker-b"
-    config = HarnessConfiguration(kind=HarnessKind.OPENCODE, working_directory=str(tmp_path))
-    harness = await service.create_harness("owner", name="h", configuration=config)
-    cid = (await service.create_conversation("owner", harness.id)).detail.conversation.id
-    persistence.ownership[cid] = ("worker-a", 1, _now() - timedelta(seconds=1))
+    runtime_b = RuntimeManager(persistence, registry, clock=_now)
+    service_b = TalkToHarnessesService(persistence, registry, RecordingPublisher(), _now, runtime_b)
+    service_b._worker_id = "worker-b"
 
-    await service.close_runtime("owner", cid)
+    await service_b.close_runtime("owner", cid)
+
+    assert "session_closed" not in {event.type for event in persistence.events[cid]}
 
 
 @pytest.mark.asyncio
@@ -1106,7 +972,7 @@ async def test_switch_validation_accepts_the_default_mode_but_not_an_unadvertise
     from talktoharnesses.domain import HarnessCapabilities
     from talktoharnesses.domain.models import HarnessModeInfo
 
-    service, p, _pub = _service()
+    service, p, _pub = grok_service(_now)
     capabilities = HarnessCapabilities(
         kind=HarnessKind.CODEX, version="1", modes=(HarnessModeInfo(id="read_only"),)
     )
@@ -1127,7 +993,7 @@ async def test_switch_validation_matches_a_cursor_selector_by_its_model_id() -> 
     from talktoharnesses.domain import HarnessCapabilities
     from talktoharnesses.domain.models import HarnessModelInfo
 
-    service, p, _pub = _service()
+    service, p, _pub = grok_service(_now)
     for kind, model, accepted in (
         (HarnessKind.CURSOR, "composer-2.5[fast=false]", True),
         (HarnessKind.CURSOR, "composer-3[fast=false]", False),
@@ -1149,10 +1015,24 @@ async def test_switch_validation_matches_a_cursor_selector_by_its_model_id() -> 
 
 
 @pytest.mark.asyncio
-async def test_create_harness_stores_an_empty_mode_as_no_mode() -> None:
-    service, p, _pub = _service()
-    for mode, stored in (("", None), ("default", "default"), (None, None)):
-        config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/ws", mode=mode)
-        harness = await service.create_harness("owner", name=str(mode), configuration=config)
-        assert harness.configuration.mode == stored
-        assert (await p.get_harness(harness.id, "owner")).configuration.mode == stored
+@pytest.mark.parametrize(
+    ("kind", "field", "value", "stored"),
+    [
+        (HarnessKind.GROK, "mode", "", None),
+        (HarnessKind.GROK, "mode", "default", "default"),
+        (HarnessKind.GROK, "mode", None, None),
+        # A client that sends an empty tier for "none" gets the default tier.
+        (HarnessKind.CODEX, "service_tier", "", None),
+    ],
+    ids=["empty-mode", "default-mode", "no-mode", "empty-service-tier"],
+)
+async def test_create_harness_stores_an_empty_mode_or_tier_as_none(
+    kind: HarnessKind, field: str, value: str | None, stored: str | None
+) -> None:
+    service, p, _pub = grok_service(_now)
+    config = HarnessConfiguration.model_validate(
+        {"kind": kind, "working_directory": "/ws", field: value}
+    )
+    harness = await service.create_harness("owner", name=str(value), configuration=config)
+    assert getattr(harness.configuration, field) == stored
+    assert getattr((await p.get_harness(harness.id, "owner")).configuration, field) == stored

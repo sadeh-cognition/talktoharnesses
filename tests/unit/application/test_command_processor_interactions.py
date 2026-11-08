@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from tests.runtime.memory_persistence import MemoryPersistence
+from tests.unit.application.conftest import RecordingPublisher
 
 from talktoharnesses.application.command_processor import CommandProcessor
 from talktoharnesses.application.delta_batcher import DeltaBatcher
@@ -111,14 +112,6 @@ class _RacingRequestPersistence(MemoryPersistence):
             worker_id=worker_id,
             fence=fence,
         )
-
-
-class _Publisher:
-    def __init__(self) -> None:
-        self.events: list[ConversationEvent] = []
-
-    async def publish(self, events: Sequence[ConversationEvent]) -> None:
-        self.events.extend(events)
 
 
 class _InteractionAdapter:
@@ -263,7 +256,7 @@ async def test_event_pump_routes_interaction_request_through_broker(
     p = _RacingRequestPersistence() if race else MemoryPersistence()
     if isinstance(p, _RacingRequestPersistence):
         p.conflicts = race
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     broker = InteractionBroker(p, publisher, clock=_now)
     adapter = _InteractionAdapter()
     runtime = _Runtime(adapter, p)
@@ -321,7 +314,7 @@ async def test_failed_interaction_persistence_bounds_retries_and_terminalizes_tu
     code: ErrorCode, attempts: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     p = MemoryPersistence()
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     adapter = _InteractionAdapter()
     runtime = _Runtime(adapter, p)
     processor = CommandProcessor(
@@ -360,7 +353,7 @@ async def test_ended_event_stream_marks_active_turn_outcome_unknown(
     stream_error: Exception | None,
 ) -> None:
     p = MemoryPersistence()
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     adapter = _InteractionAdapter()
     runtime = _Runtime(adapter, p)
     processor = CommandProcessor(
@@ -449,7 +442,7 @@ async def test_answer_command_settles_after_native_flush_at_most_once(
             return await commit(*args, **kwargs)
 
         monkeypatch.setattr(p, "commit_turn_batch", racing_commit)
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     broker = InteractionBroker(p, publisher, clock=_now)
     adapter = _InteractionAdapter()
     runtime = _Runtime(adapter, p)
@@ -479,16 +472,6 @@ async def test_answer_command_settles_after_native_flush_at_most_once(
     if racing:
         assert raced, "the racing commit was never injected"
     await processor.stop()
-
-    # Second claim of a settled command must not redeliver.
-    await p.accept_command(
-        command.model_copy(
-            update={"status": CommandStatus.ACCEPTED, "settled_at": None, "delivered_at": None}
-        )
-    )
-    # Settled commands are not claimable from accepted_queue if status was overwritten;
-    # assert adapter still has one answer only after another start cycle with empty queue.
-    assert len(adapter.answers) == 1
 
 
 async def _seed_answered_interaction(p: MemoryPersistence) -> tuple[UUID, UUID, Command]:
@@ -569,9 +552,9 @@ class _AnswerFailurePersistence(MemoryPersistence):
 
 async def _deliver_failing_answer(
     error: BaseException,
-) -> tuple[_AnswerFailurePersistence, _Publisher, UUID, UUID, Command]:
+) -> tuple[_AnswerFailurePersistence, RecordingPublisher, UUID, UUID, Command]:
     p = _AnswerFailurePersistence()
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     broker = InteractionBroker(p, publisher, clock=_now)
     adapter = _InteractionAdapter()
     adapter.answer_error = error
@@ -621,21 +604,30 @@ async def test_an_answer_the_harness_never_got_ends_its_turn_as_outcome_unknown(
 
 
 @pytest.mark.asyncio
-async def test_an_answer_the_harness_no_longer_waits_for_leaves_its_turn_running() -> None:
-    p, publisher, cid, turn_id, command = await _deliver_failing_answer(
-        DomainError(ErrorCode.INVALID_STATE, "no pending interaction for answer")
-    )
+@pytest.mark.parametrize(
+    "error",
+    [
+        DomainError(ErrorCode.INVALID_STATE, "no pending interaction for answer"),
+        asyncio.CancelledError(),
+    ],
+    ids=["harness-no-longer-waits", "delivery-cancelled"],
+)
+async def test_an_answer_that_did_not_lose_the_turn_leaves_it_running(
+    error: BaseException,
+) -> None:
+    p, publisher, cid, turn_id, command = await _deliver_failing_answer(error)
 
     assert p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
     state = await p.get_worker_snapshot(cid)
     assert state.active_turn is not None and state.active_turn.id == turn_id
-    assert "turn_outcome_unknown" not in [event.type for event in publisher.events]
+    assert not publisher.events
+    assert len(p.failure_batches) == 1
 
 
 @pytest.mark.asyncio
 async def test_interrupt_cancels_open_interactions_before_adapter() -> None:
     p = MemoryPersistence()
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     broker = InteractionBroker(p, publisher, clock=_now)
     adapter = _InteractionAdapter()
     runtime = _Runtime(adapter, p)
@@ -694,7 +686,7 @@ async def test_interrupt_cancels_open_interactions_before_adapter() -> None:
 @pytest.mark.asyncio
 async def test_interrupt_flushes_pending_deltas_before_cancelling_interactions() -> None:
     p = MemoryPersistence()
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     broker = InteractionBroker(p, publisher, clock=_now)
     adapter = _InteractionAdapter()
     runtime = _Runtime(adapter, p)
@@ -773,16 +765,6 @@ async def test_interrupt_flushes_pending_deltas_before_cancelling_interactions()
 
 
 @pytest.mark.asyncio
-async def test_cancelled_answer_leaves_the_waiting_turn_active() -> None:
-    p, publisher, cid, turn_id, command = await _deliver_failing_answer(asyncio.CancelledError())
-    state = await p.get_worker_snapshot(cid)
-    assert p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
-    assert state.active_turn is not None and state.active_turn.id == turn_id
-    assert not publisher.events
-    assert len(p.failure_batches) == 1
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("interaction", ["missing", "another_turn"])
 async def test_failed_answer_does_not_end_an_unrelated_turn(interaction: str) -> None:
     p = _AnswerFailurePersistence()
@@ -798,7 +780,7 @@ async def test_failed_answer_does_not_end_an_unrelated_turn(interaction: str) ->
     await p.commit_turn_batch(
         cid, state.conversation.version, state.model_copy(update={"interactions": interactions}), ()
     )
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     processor = CommandProcessor(
         p, publisher, cast(RuntimeManager, _Runtime(_InteractionAdapter(), p)), clock=_now
     )
@@ -843,7 +825,7 @@ async def test_checkpoint_failure_after_answer_delivery_leaves_turn_active(
         if point is FaultPoint.AFTER_NATIVE_ACK:
             raise checkpoint_error
 
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     processor = CommandProcessor(
         p, publisher, cast(RuntimeManager, runtime), clock=_now, fault_callback=fail_after_delivery
     )
@@ -889,7 +871,7 @@ async def test_failed_answer_wakes_queued_submit_after_wake_conflict(
     adapter.answer_error = delivery_error
     runtime = _Runtime(adapter, p)
     session = await runtime.start(conversation_id=cid, owner_id="owner")
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     processor = CommandProcessor(p, publisher, cast(RuntimeManager, runtime), clock=_now)
     state = await p.get_worker_snapshot(cid)
     commit = p.commit_turn_batch

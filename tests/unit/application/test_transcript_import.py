@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -12,6 +11,7 @@ from uuid import UUID, uuid4
 import pytest
 from tests.runtime.conftest import FakeAdapter, SeedReply
 from tests.runtime.memory_persistence import MemoryPersistence
+from tests.unit.application.conftest import RecordingPublisher
 
 from talktoharnesses.application.handoff import (
     HANDOFF_BEGIN,
@@ -40,7 +40,6 @@ from talktoharnesses.domain import (
     dump_transcript_document,
     load_transcript_document,
 )
-from talktoharnesses.domain.events import ConversationEvent
 from talktoharnesses.domain.models import MAX_TOOL_NAME_CHARS, ConversationSnapshot, Message, Turn
 from talktoharnesses.domain.transcripts import (
     TranscriptDocument,
@@ -65,17 +64,6 @@ class _ImportAdapter(FakeAdapter):
         self.kind = kind
 
 
-class _Publisher:
-    def __init__(self) -> None:
-        self.events: list[ConversationEvent] = []
-        self.fail = False
-
-    async def publish(self, events: Sequence[ConversationEvent]) -> None:
-        if self.fail:
-            raise RuntimeError("publisher failed")
-        self.events.extend(events)
-
-
 def _config(kind: HarnessKind, workdir: Path) -> HarnessConfiguration:
     return HarnessConfiguration(kind=kind, working_directory=str(workdir))
 
@@ -84,7 +72,7 @@ def _service(
     workdir: Path,
     *,
     seed_reply: SeedReply = "completed",
-) -> tuple[TalkToHarnessesService, MemoryPersistence, _Publisher, list[_ImportAdapter]]:
+) -> tuple[TalkToHarnessesService, MemoryPersistence, RecordingPublisher, list[_ImportAdapter]]:
     persistence = MemoryPersistence()
     adapters: list[_ImportAdapter] = []
 
@@ -96,7 +84,7 @@ def _service(
     registry = AdapterRegistry()
     registry.register(HarnessKind.GROK, lambda: factory(HarnessKind.GROK))  # type: ignore[arg-type]
     registry.register(HarnessKind.CODEX, lambda: factory(HarnessKind.CODEX))  # type: ignore[arg-type]
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     runtime = RuntimeManager(
         persistence,
         registry,

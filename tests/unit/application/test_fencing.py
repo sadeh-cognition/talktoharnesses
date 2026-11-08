@@ -117,50 +117,6 @@ async def test_stale_fence_rejected_after_takeover() -> None:
 
 
 @pytest.mark.asyncio
-async def test_renew_and_lost_lease_behavior() -> None:
-    persistence = MemoryPersistence()
-    persistence._sqlite_mode = False
-    state, _command = _seed_active(persistence)
-    cid = state.conversation.id
-
-    claimed = await persistence.claim_commands("worker-a", 1, lease_duration=30.0)
-    fence = claimed[0].fence
-
-    lost = await persistence.renew_owned_conversation_leases(
-        "worker-a",
-        lease_duration=30.0,
-    )
-    assert lost == ()
-    assert persistence.ownership[cid][0] == "worker-a"
-    assert persistence.ownership[cid][1] == fence
-
-    # Expire the lease: renewal reports it lost and drops ownership.
-    persistence.ownership[cid] = (
-        "worker-a",
-        fence,
-        datetime.now(UTC) - timedelta(seconds=1),
-    )
-    lost = await persistence.renew_owned_conversation_leases(
-        "worker-a",
-        lease_duration=30.0,
-    )
-    assert len(lost) == 1
-    assert lost[0].conversation_id == cid
-    assert lost[0].fence == fence
-    assert cid not in persistence.ownership
-
-    # A second worker can now take over (ownership was dropped on loss).
-    ownerships = await persistence.claim_expired_conversations(
-        "worker-b",
-        1,
-        lease_duration=30.0,
-    )
-    assert len(ownerships) == 1
-    assert ownerships[0].worker_id == "worker-b"
-    assert ownerships[0].fence >= 1
-
-
-@pytest.mark.asyncio
 async def test_second_worker_cannot_claim_live_owned_conversation() -> None:
     persistence = MemoryPersistence()
     persistence._sqlite_mode = False

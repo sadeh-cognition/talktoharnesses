@@ -9,7 +9,6 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
-from tests.runtime.helpers import child_modes_path, copy_owned_executable
 from tests.runtime.memory_persistence import MemoryPersistence
 
 from talktoharnesses.domain import (
@@ -18,7 +17,6 @@ from talktoharnesses.domain import (
     HarnessKind,
     InteractionAnswer,
     InteractionKind,
-    LaunchSnapshot,
     new_conversation_state,
 )
 from talktoharnesses.domain.events import (
@@ -68,43 +66,6 @@ def workdir(tmp_path: Path) -> Path:
     d = tmp_path / "ws"
     d.mkdir()
     return d
-
-
-@pytest.fixture
-def owned_python(tmp_path: Path) -> Path:
-    return copy_owned_executable(tmp_path / "bin")
-
-
-@pytest.fixture(autouse=True)
-def process_bound_executable_env(owned_python: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("TALKTOHARNESSES_OPENCODE_EXECUTABLE", str(owned_python))
-    monkeypatch.setenv("TALKTOHARNESSES_GROK_EXECUTABLE", str(owned_python))
-    monkeypatch.setenv("TALKTOHARNESSES_CURSOR_EXECUTABLE", str(owned_python))
-    monkeypatch.setenv("TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE", str(owned_python))
-
-
-@pytest.fixture
-def child_script() -> Path:
-    return child_modes_path()
-
-
-def make_launch(
-    *,
-    executable: Path,
-    workdir: Path,
-    version: str = "test-1",
-) -> LaunchSnapshot:
-    caps = HarnessCapabilities(kind=HarnessKind.OPENCODE, version=version)
-    return LaunchSnapshot(
-        resolved_executable=str(executable.resolve()),
-        harness_version=version,
-        working_directory=str(workdir.resolve()),
-        workspace_roots=(str(workdir.resolve()),),
-        model="m",
-        mode="default",
-        adapter_version="0",
-        capabilities=caps,
-    )
 
 
 def make_state(
@@ -292,7 +253,7 @@ def registry(fake_adapter_factory: type[FakeAdapter]) -> AdapterRegistry:
 
 
 @pytest.fixture
-def persistence(now: datetime, workdir: Path, owned_python: Path) -> MemoryPersistence:
+def persistence(now: datetime, workdir: Path) -> MemoryPersistence:
     store = MemoryPersistence()
     state = make_state(now=now, workdir=workdir)
     store.seed(state)

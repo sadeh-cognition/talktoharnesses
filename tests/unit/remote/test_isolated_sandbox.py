@@ -571,9 +571,24 @@ def test_derived_image_is_built_before_the_scope_lock_is_taken(
     assert json.loads(manager.layout.image_file.read_text())["base_image"] == "tth-codex:latest"
 
 
-@pytest.mark.parametrize("labels", [None, {}, {docker_ops.COMMAND_GUARD_LABEL: "other"}])
-def test_policy_scope_refuses_a_grok_image_built_before_its_command_guard_hook(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, labels: dict[str, str] | None
+@pytest.mark.parametrize(
+    ("labels", "admitted"),
+    [
+        pytest.param(None, False, id="no-labels"),
+        pytest.param({}, False, id="empty-labels"),
+        pytest.param({docker_ops.COMMAND_GUARD_LABEL: "other"}, False, id="other-hook"),
+        pytest.param(
+            {docker_ops.COMMAND_GUARD_LABEL: docker_ops.COMMAND_GUARD_HOOK},
+            True,
+            id="declares-its-hook",
+        ),
+    ],
+)
+def test_policy_scope_admits_only_a_grok_image_that_declares_its_command_guard_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    labels: dict[str, str] | None,
+    admitted: bool,
 ) -> None:
     """Images are never rebuilt; a stale one would run Grok's commands unguarded."""
     manager = _scope(tmp_path)
@@ -582,26 +597,14 @@ def test_policy_scope_refuses_a_grok_image_built_before_its_command_guard_hook(
     monkeypatch.setattr(manager, "_docker_client", _returning(client))
     monkeypatch.setattr(SandboxManager, "_ensure_image", _base_image_present)
 
-    with pytest.raises(DomainError) as refused:
+    if admitted:
         manager._ensure_image(HarnessKind.GROK)
-
-    assert refused.value.code is ErrorCode.SANDBOX_UNAVAILABLE
-    assert refused.value.details == {"kind": "grok", "reason": "image_outdated"}
-    assert "rebuild" in public_message(refused.value.code, details=refused.value.details)
-    client.images.get.assert_called_once_with("tth-grok:latest")
-
-
-def test_policy_scope_admits_a_grok_image_that_declares_its_hook(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manager = _scope(tmp_path)
-    client = Mock()
-    labels = {docker_ops.COMMAND_GUARD_LABEL: docker_ops.COMMAND_GUARD_HOOK}
-    client.images.get.return_value.attrs = {"Config": {"Labels": labels}}
-    monkeypatch.setattr(manager, "_docker_client", _returning(client))
-    monkeypatch.setattr(SandboxManager, "_ensure_image", _base_image_present)
-
-    manager._ensure_image(HarnessKind.GROK)
+    else:
+        with pytest.raises(DomainError) as refused:
+            manager._ensure_image(HarnessKind.GROK)
+        assert refused.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+        assert refused.value.details == {"kind": "grok", "reason": "image_outdated"}
+        assert "rebuild" in public_message(refused.value.code, details=refused.value.details)
     # Kinds without an image hook are not inspected.
     manager._ensure_image(HarnessKind.CODEX)
 
@@ -981,7 +984,11 @@ async def test_an_endpoint_recorded_under_another_gateway_network_is_not_running
 async def test_reattaching_to_a_running_sandbox_serves_its_local_services(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A restarted proxy reattaches without preparing; the gateway still needs its relay."""
+    """A restarted proxy reattaches without preparing; the gateway still needs its relay.
+
+    Reattaching does not wait for the scope lock: a preparation holding the
+    scope starts the relay itself, and a removal ends the gateway.
+    """
     manager = _scope(tmp_path)
     manager.state.mkdir(parents=True)
     started: list[tuple[Path, SandboxPolicyRevision]] = []
@@ -1000,37 +1007,11 @@ async def test_reattaching_to_a_running_sandbox_serves_its_local_services(
     assert await manager.running_endpoint(HarnessKind.CODEX) is None
     assert started == []
     containers["scope-gateway"] = True
-    assert await manager.running_endpoint(HarnessKind.CODEX) is not None
-    assert started == [(manager.state, manager.revision)]
-
-
-async def test_reattaching_does_not_wait_for_the_scope_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A preparation holding the scope starts the relay itself; a removal ends the gateway."""
-    manager = _scope(tmp_path)
-    manager.state.mkdir(parents=True)
-    started: list[Path] = []
-
-    def service_relay(state: Path, revision: SandboxPolicyRevision) -> None:
-        started.append(state)
-
-    monkeypatch.setattr(
-        "talktoharnesses.remote.isolated_sandbox.ensure_service_relay", service_relay
-    )
-
-    def running(name: str) -> bool:
-        return True
-
-    monkeypatch.setattr(manager, "_container_running", running)
-    manager._endpoints[HarnessKind.CODEX] = SplitEndpoint(
-        base_url="http://127.0.0.1:19234/split", token="t"
-    )
     with manager.layout.locked():
         assert await manager.running_endpoint(HarnessKind.CODEX) is not None
     assert started == []
     assert await manager.running_endpoint(HarnessKind.CODEX) is not None
-    assert started == [manager.state]
+    assert started == [(manager.state, manager.revision)]
 
 
 async def test_a_gateway_recording_denials_otherwise_than_configured_is_still_reattached(

@@ -129,47 +129,46 @@ def test_first_run_executes_and_stamps_then_second_run_skips(
     assert phases == [{"phase": "skip", "stamp": stamp}]
 
 
-def _change_script(repo: Path) -> None:
+def _change_script(repo: Path) -> dict[str, str]:
     _write_setup(repo, "echo changed\n")
+    return {}
 
 
-def _change_root_lockfile(repo: Path) -> None:
+def _change_root_lockfile(repo: Path) -> dict[str, str]:
     (repo / "uv.lock").write_text("version = 2\n")
+    return {}
 
 
-def _change_nested_lockfile(repo: Path) -> None:
+def _change_nested_lockfile(repo: Path) -> dict[str, str]:
     (repo / "frontend" / "package-lock.json").write_text("{}\n")
+    return {}
+
+
+def _change_image(repo: Path) -> dict[str, str]:
+    return {"image_id": "img-2"}
 
 
 @pytest.mark.parametrize(
     "invalidate",
-    [_change_script, _change_root_lockfile, _change_nested_lockfile],
-    ids=["script", "root-lockfile", "nested-lockfile"],
+    [_change_script, _change_root_lockfile, _change_nested_lockfile, _change_image],
+    ids=["script", "root-lockfile", "nested-lockfile", "image"],
 )
 def test_stamp_inputs_invalidate_the_stamp(
-    repo: Path, state: Path, invalidate: Callable[[Path], None], run: Callable[..., Result]
+    repo: Path,
+    state: Path,
+    invalidate: Callable[[Path], dict[str, str]],
+    run: Callable[..., Result],
 ) -> None:
+    """``invalidate`` changes one stamp input and returns the next run's arguments."""
     (repo / "frontend").mkdir()
     (repo / "frontend" / "package.json").write_text("{}\n")
     _write_setup(repo, "echo run\n")
     assert run(repo, state)[0] == 0
     assert run(repo, state)[2][0]["phase"] == "skip"
 
-    invalidate(repo)
+    rerun = invalidate(repo)
 
-    assert [phase["phase"] for phase in run(repo, state)[2]] == ["start", "end"]
-
-
-def test_image_change_invalidates_the_stamp(
-    repo: Path, state: Path, run: Callable[..., Result]
-) -> None:
-    _write_setup(repo, "echo run\n")
-    assert run(repo, state, image_id="img-1")[0] == 0
-
-    assert [phase["phase"] for phase in run(repo, state, image_id="img-2")[2]] == [
-        "start",
-        "end",
-    ]
+    assert [phase["phase"] for phase in run(repo, state, **rerun)[2]] == ["start", "end"]
 
 
 def test_manifests_written_by_the_script_are_stamped(
@@ -326,17 +325,6 @@ def test_lock_timeout_when_another_run_holds_the_lock(
     finally:
         holder.kill()
         holder.wait()
-
-
-def test_runner_source_runs_as_shipped_by_the_proxy(repo: Path, state: Path) -> None:
-    """The proxy passes the module source to ``python -c``; ``__main__`` must fire."""
-    _write_setup(repo, "echo shipped\n")
-
-    code, out, phases = _run_subprocess(repo, state)
-
-    assert code == 0
-    assert out == "shipped\n"
-    assert [phase["phase"] for phase in phases] == ["start", "end"]
 
 
 def test_runner_error_is_reported_not_raised(

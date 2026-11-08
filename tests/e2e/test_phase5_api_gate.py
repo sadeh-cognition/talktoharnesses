@@ -9,76 +9,34 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
-from django.contrib.auth import get_user_model
 from django.test import Client
+from tests.e2e.conftest import json_request, serve
 from tests.worker_fixtures import mark_worker_ready
 
-from talktoharnesses.application.broker import InProcessCommittedEventBroker
 from talktoharnesses.application.service import TalkToHarnessesService
-from talktoharnesses.django import asgi as asgi_mod
-from talktoharnesses.django.asgi import reset_service_for_tests
 from talktoharnesses.django.auth import issue_token_sync, owner_id_for_user
-from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.providers.registry import AdapterRegistry
-from talktoharnesses.runtime.manager import RuntimeManager
 
 
 def _now() -> datetime:
     return datetime(2026, 8, 8, 18, 0, 0, tzinfo=UTC)
 
 
-def _json(
-    client: Client,
-    method: str,
-    path: str,
-    payload: dict[str, Any] | None = None,
-    **headers: str,
-) -> Any:
-    data = json.dumps(payload) if payload is not None else None
-    request: Any = getattr(client, method)
-    return request(
-        path,
-        data=data,
-        content_type="application/json" if payload is not None else None,
-        **headers,
-    )
-
-
-@pytest.fixture
-def two_users(db: Any) -> tuple[Any, Any]:
-    User: Any = get_user_model()
-    a = User.objects.create_user(username="owner-a", password="x")
-    b = User.objects.create_user(username="owner-b", password="x")
-    return a, b
-
-
-@pytest.fixture
-def service(db: Any) -> Any:
-    reset_service_for_tests()
-    persistence = DjangoPersistence()
-    registry = AdapterRegistry()
-    broker = InProcessCommittedEventBroker(poll_interval=10.0, keepalive_interval=30.0)
-    runtime = RuntimeManager(persistence, registry, clock=_now)
-    svc = TalkToHarnessesService(persistence, registry, broker, _now, runtime)
-    svc._started = True  # type: ignore[attr-defined]
-    svc._worker_id = "e2e"  # type: ignore[attr-defined]
+def _ready(svc: TalkToHarnessesService) -> None:
     # Phase 5 gate exercises the authenticated API surface without a full
     # worker recovery/probe cycle; mark readiness healthy for /ready.
     mark_worker_ready(svc)
     svc._readiness.notify_success(_now())  # type: ignore[attr-defined]
-    asgi_mod._service = svc  # type: ignore[attr-defined]
 
-    async def _start_broker() -> None:
-        await broker.start()
 
-    asyncio.run(_start_broker())
-    yield svc
-    asyncio.run(broker.stop())
-    reset_service_for_tests()
+@pytest.fixture
+def service(db: Any) -> Iterator[TalkToHarnessesService]:
+    yield from serve(AdapterRegistry(), clock=_now, worker_id="e2e", prepare=_ready)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -99,7 +57,7 @@ def test_phase5_authenticated_conversation_gate(
     assert ready.json() == {"ready": True, "reason": "ready"}
 
     # Create harness + conversation for A.
-    harness = _json(
+    harness = json_request(
         client,
         "post",
         "/api/v1/harnesses",
@@ -112,7 +70,7 @@ def test_phase5_authenticated_conversation_gate(
     assert harness.status_code == 201, harness.content
     harness_id = harness.json()["id"]
 
-    conv = _json(
+    conv = json_request(
         client,
         "post",
         "/api/v1/conversations",

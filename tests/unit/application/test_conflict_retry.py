@@ -9,6 +9,7 @@ from uuid import UUID
 
 import pytest
 from tests.runtime.memory_persistence import MemoryPersistence
+from tests.unit.application.conftest import grok_service
 
 from talktoharnesses.application import conflict_retry
 from talktoharnesses.application.conflict_retry import (
@@ -20,47 +21,16 @@ from talktoharnesses.application.service import TalkToHarnessesService
 from talktoharnesses.domain import (
     DomainError,
     ErrorCode,
-    HarnessCapabilities,
     HarnessConfiguration,
     HarnessKind,
 )
-from talktoharnesses.domain.enums import CommandKind
+from talktoharnesses.domain.enums import CommandKind, TurnStatus
 from talktoharnesses.domain.events import ConversationEvent
 from talktoharnesses.domain.transitions import start_turn, submit_turn
-from talktoharnesses.providers.registry import AdapterRegistry
-from talktoharnesses.runtime.manager import RuntimeManager
 
 
 def _now() -> datetime:
     return datetime(2026, 8, 8, 15, 0, 0, tzinfo=UTC)
-
-
-class _Publisher:
-    def __init__(self) -> None:
-        self.events: list[ConversationEvent] = []
-
-    async def publish(self, events: Sequence[ConversationEvent]) -> None:
-        self.events.extend(events)
-
-
-class _ProbeAdapter:
-    kind = HarnessKind.GROK
-
-    async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
-        return HarnessCapabilities(kind=HarnessKind.GROK, version="1.0.0", supports_steer=True)
-
-
-def _service() -> tuple[TalkToHarnessesService, MemoryPersistence, _Publisher]:
-    persistence = MemoryPersistence()
-    registry = AdapterRegistry()
-    registry.register(HarnessKind.GROK, lambda: _ProbeAdapter())  # type: ignore[arg-type, return-value]
-    publisher = _Publisher()
-    runtime = RuntimeManager(persistence, registry, clock=_now)
-    return (
-        TalkToHarnessesService(persistence, registry, publisher, _now, runtime),
-        persistence,
-        publisher,
-    )
 
 
 async def _conversation(
@@ -110,7 +80,7 @@ def _race_worker_commits(
 async def test_interrupt_reruns_after_a_racing_worker_commit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service, persistence, _publisher = _service()
+    service, persistence, _publisher = grok_service(_now)
     cid = await _conversation(service, persistence, running=True)
     expected_versions = _race_worker_commits(monkeypatch, persistence)
 
@@ -128,7 +98,7 @@ async def test_interrupt_reruns_after_a_racing_worker_commit(
 async def test_steer_reruns_after_a_racing_worker_commit_and_publishes_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service, persistence, publisher = _service()
+    service, persistence, publisher = grok_service(_now)
     cid = await _conversation(service, persistence, running=True)
     published_before = len(publisher.events)
     expected_versions = _race_worker_commits(monkeypatch, persistence, races=2)
@@ -155,7 +125,7 @@ async def test_steer_reruns_after_a_racing_worker_commit_and_publishes_once(
 async def test_switch_harness_and_metadata_mutations_rerun_after_a_racing_worker_commit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    service, persistence, _publisher = _service()
+    service, persistence, _publisher = grok_service(_now)
     cid = await _conversation(service, persistence, running=False)
     target = await service.create_harness(
         "owner",
@@ -176,8 +146,41 @@ async def test_switch_harness_and_metadata_mutations_rerun_after_a_racing_worker
 
 
 @pytest.mark.asyncio
+async def test_prompt_mutations_rerun_after_a_racing_worker_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, p, _pub = grok_service(_now)
+    cid = await _conversation(service, p, running=False)
+    commit = p.commit_facade_mutation
+    conflicts = 0
+
+    async def racing_commit(*args: Any, **kwargs: Any) -> Any:
+        nonlocal conflicts
+        if conflicts % 2 == 0:
+            conflicts += 1
+            raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "optimistic conflict")
+        conflicts += 1
+        return await commit(*args, **kwargs)
+
+    monkeypatch.setattr(p, "commit_facade_mutation", racing_commit)
+    submitted = await service.submit_turn("owner", cid, prompt="hello", idempotency_key="k1")
+    assert submitted.turn.status is TurnStatus.QUEUED
+    await service.edit_queued_prompt("owner", cid, prompt="edited")
+    assert await service.cancel_queued_prompt("owner", cid) is not None
+    assert conflicts == 6
+
+    async def always_conflicts(*args: Any, **kwargs: Any) -> Any:
+        raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "optimistic conflict")
+
+    monkeypatch.setattr(p, "commit_facade_mutation", always_conflicts)
+    with pytest.raises(DomainError) as exc:
+        await service.submit_turn("owner", cid, prompt="again", idempotency_key="k2")
+    assert exc.value.code is ErrorCode.OPTIMISTIC_CONFLICT
+
+
+@pytest.mark.asyncio
 async def test_interrupt_gives_up_after_the_retry_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    service, persistence, _publisher = _service()
+    service, persistence, _publisher = grok_service(_now)
     cid = await _conversation(service, persistence, running=True)
     expected_versions = _race_worker_commits(monkeypatch, persistence, races=CONFLICT_ATTEMPTS)
 

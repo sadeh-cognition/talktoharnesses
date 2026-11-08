@@ -55,11 +55,6 @@ def months_before(now: datetime, months: int) -> datetime:
     return ts.replace(year=year, month=month, day=day)
 
 
-def six_months_before(now: datetime) -> datetime:
-    """Return ``now`` shifted back six calendar months (default policy)."""
-    return months_before(now, DEFAULT_RETENTION_MONTHS)
-
-
 def soft_delete_purge_eligible(deleted_at: datetime | None, cutoff: datetime) -> bool:
     """True when a soft-deleted conversation is past the owner's cutoff."""
     return deleted_at is not None and deleted_at <= cutoff

@@ -9,24 +9,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from django.contrib.auth import get_user_model
 from django.test import Client
+from tests.e2e.conftest import json_request, serve
 from tests.runtime.conftest import FakeAdapter
 from tests.worker_fixtures import mark_worker_ready
 
-from talktoharnesses.application.broker import InProcessCommittedEventBroker
 from talktoharnesses.application.service import TalkToHarnessesService
-from talktoharnesses.django import asgi as asgi_mod
-from talktoharnesses.django.asgi import reset_service_for_tests
 from talktoharnesses.django.auth import issue_token_sync, owner_id_for_user
-from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.domain import CommandKind, HarnessKind
 from talktoharnesses.providers.registry import AdapterRegistry
-from talktoharnesses.runtime.manager import RuntimeManager
 
 
 def _now() -> datetime:
@@ -41,22 +38,6 @@ class _SwitchAdapter(FakeAdapter):
         self.kind = kind
 
 
-def _json(
-    client: Client,
-    method: str,
-    path: str,
-    payload: dict[str, Any] | None = None,
-    **headers: str,
-) -> Any:
-    request: Any = getattr(client, method)
-    return request(
-        path,
-        data=json.dumps(payload) if payload is not None else None,
-        content_type="application/json" if payload is not None else None,
-        **headers,
-    )
-
-
 @pytest.fixture
 def user(db: Any) -> Any:
     User: Any = get_user_model()
@@ -64,28 +45,15 @@ def user(db: Any) -> Any:
 
 
 @pytest.fixture
-def service(db: Any) -> Any:
-    reset_service_for_tests()
-    persistence = DjangoPersistence()
+def service(db: Any) -> Iterator[TalkToHarnessesService]:
     registry = AdapterRegistry()
     registry.register(HarnessKind.GROK, lambda: _SwitchAdapter(HarnessKind.GROK))  # type: ignore[arg-type]
     registry.register(HarnessKind.CODEX, lambda: _SwitchAdapter(HarnessKind.CODEX))  # type: ignore[arg-type]
-    broker = InProcessCommittedEventBroker(poll_interval=10.0, keepalive_interval=30.0)
-    runtime = RuntimeManager(persistence, registry, clock=_now)
-    svc = TalkToHarnessesService(persistence, registry, broker, _now, runtime)
-    svc._started = True  # type: ignore[attr-defined]
-    svc._worker_id = "e2e-p8"  # type: ignore[attr-defined]
-    mark_worker_ready(svc)
-    asgi_mod._service = svc  # type: ignore[attr-defined]
-
-    asyncio.run(broker.start())
-    yield svc
-    asyncio.run(broker.stop())
-    reset_service_for_tests()
+    yield from serve(registry, clock=_now, worker_id="e2e-p8", prepare=mark_worker_ready)
 
 
 def _create_probed_harness(client: Client, header: str, name: str, kind: str) -> str:
-    created = _json(
+    created = json_request(
         client,
         "post",
         "/api/v1/harnesses",
@@ -122,7 +90,7 @@ def test_phase8_switch_a_to_b_and_back_keeps_one_conversation(
 
     harness_a = _create_probed_harness(client, header, "a", "grok")
     harness_b = _create_probed_harness(client, header, "b", "codex")
-    conv = _json(
+    conv = json_request(
         client,
         "post",
         "/api/v1/conversations",
@@ -152,7 +120,7 @@ def test_phase8_switch_a_to_b_and_back_keeps_one_conversation(
     assert switch.status_code == 202, switch.content
     _run_switch_worker(service)
 
-    detail = _json(client, "get", f"/api/v1/conversations/{cid}", HTTP_AUTHORIZATION=header)
+    detail = json_request(client, "get", f"/api/v1/conversations/{cid}", HTTP_AUTHORIZATION=header)
     assert detail.status_code == 200, detail.content
     assert detail.json()["detail"]["harness_kind"] == "codex"
     b_binding, b_native = _binding()
@@ -174,11 +142,11 @@ def test_phase8_switch_a_to_b_and_back_keeps_one_conversation(
     assert second_a_native is not None
     assert second_a_native != b_native
 
-    listed = _json(client, "get", "/api/v1/conversations", HTTP_AUTHORIZATION=header)
+    listed = json_request(client, "get", "/api/v1/conversations", HTTP_AUTHORIZATION=header)
     assert [item["id"] for item in listed.json()["items"]] == [cid]
     assert owner
 
-    events = _json(
+    events = json_request(
         client,
         "get",
         f"/api/v1/conversations/{cid}/turns",

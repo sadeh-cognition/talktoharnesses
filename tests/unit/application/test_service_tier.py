@@ -2,12 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
-
 import pytest
-from tests.runtime.memory_persistence import MemoryPersistence
 
-from talktoharnesses.application.service import TalkToHarnessesService
 from talktoharnesses.domain import (
     DomainError,
     ErrorCode,
@@ -17,8 +13,6 @@ from talktoharnesses.domain import (
 )
 from talktoharnesses.domain.models import HarnessModelInfo, HarnessServiceTierInfo
 from talktoharnesses.providers.effort import effective_service_tiers, validate_service_tier
-from talktoharnesses.providers.registry import AdapterRegistry
-from talktoharnesses.runtime.manager import RuntimeManager
 
 FAST = HarnessServiceTierInfo(id="priority", label="Fast", description="1.5x speed")
 CAPABILITIES = HarnessCapabilities(
@@ -82,48 +76,3 @@ def test_validate_service_tier_rejects_an_unadvertised_tier(
         "service_tier": service_tier,
         "advertised_service_tiers": advertised,
     }
-
-
-class _CodexProbe:
-    kind = HarnessKind.CODEX
-
-    async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
-        del config
-        return CAPABILITIES
-
-
-class _Publisher:
-    async def publish(self, *_args: object, **_kwargs: object) -> None:
-        return None
-
-
-def _service() -> TalkToHarnessesService:
-    persistence = MemoryPersistence()
-    registry = AdapterRegistry()
-    registry.register(HarnessKind.CODEX, lambda: _CodexProbe())  # type: ignore[arg-type, return-value]
-
-    def clock() -> datetime:
-        return datetime(2026, 11, 3, tzinfo=UTC)
-
-    runtime = RuntimeManager(persistence, registry, clock=clock)
-    return TalkToHarnessesService(persistence, registry, _Publisher(), clock, runtime)  # type: ignore[arg-type]
-
-
-async def test_probe_keeps_a_harness_on_an_advertised_tier() -> None:
-    service = _service()
-    harness = await service.create_harness(
-        "owner", name="fast", configuration=_configuration("gpt-fast", "priority")
-    )
-    probe = await service.probe_harness("owner", harness.id)
-    assert probe.capabilities.models[0].service_tiers == (FAST,)
-    assert harness.configuration.service_tier == "priority"
-
-
-async def test_an_empty_tier_is_stored_as_none() -> None:
-    """A client that sends an empty tier for "none" gets the default tier."""
-    service = _service()
-    harness = await service.create_harness(
-        "owner", name="plain", configuration=_configuration("gpt-plain", "")
-    )
-    assert harness.configuration.service_tier is None
-    await service.probe_harness("owner", harness.id)

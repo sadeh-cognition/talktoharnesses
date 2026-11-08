@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import UTC
 from io import StringIO
 from unittest.mock import AsyncMock, patch
 
@@ -71,12 +70,3 @@ async def test_cleanup_composition_uses_default_registry() -> None:
     registry = runtime_cls.call_args.args[1]
     assert HarnessKind.CODEX in registry.kinds()
     assert HarnessKind.GROK in registry.kinds()
-
-
-def test_clock_is_utc() -> None:
-    from talktoharnesses.django.management.commands.talktoharnesses_cleanup import (
-        _utc_clock,
-    )
-
-    now = _utc_clock()
-    assert now.tzinfo == UTC

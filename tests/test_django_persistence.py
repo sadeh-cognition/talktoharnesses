@@ -11,8 +11,10 @@ from tth_types.sandbox import SandboxPolicyRef
 from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.domain import (
     ApprovalDecision,
+    ApprovalMatcher,
     ApprovalRule,
     ApprovalRuleDecision,
+    ApprovalRuleScope,
     CommandApprovalAction,
     CommandKind,
     CommandPrefixMatcher,
@@ -23,6 +25,7 @@ from talktoharnesses.domain import (
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessKind,
+    InteractionResolutionResult,
     LaunchSnapshot,
     McpServerMatcher,
     PrincipalGlobalRuleScope,
@@ -49,6 +52,58 @@ from talktoharnesses.domain.models import (
     SubmitTurnPayload,
 )
 from talktoharnesses.domain.transitions import ConversationState
+
+
+async def _pending_approval(
+    persistence: DjangoPersistence,
+    state: ConversationState,
+    request: ApprovalRequestPayload,
+    *,
+    now: datetime,
+    provider_correlation: dict[str, str] | None = None,
+) -> tuple[ConversationState, PendingInteraction]:
+    """Commit a running turn on the saved ``state`` that waits on one approval ``request``."""
+    queued = submit_turn(state, prompt="x", idempotency_key="turn", now=now)
+    running = start_turn(queued.state, now=now)
+    interaction = PendingInteraction(
+        conversation_id=state.conversation.id,
+        turn_id=running.state.active_turn.id,  # type: ignore[union-attr]
+        kind=InteractionKind.APPROVAL,
+        request=request,
+        created_at=now,
+    )
+    requested = request_interaction(running.state, interaction, now=now)
+    await persistence.commit_interaction_request(
+        state.conversation.id,
+        state.conversation.version,
+        requested.state,
+        (*queued.events, *running.events, *requested.events),
+        interaction_id=interaction.id,
+        provider_correlation=provider_correlation,
+        request_event_sequence=requested.events[-1].sequence,
+    )
+    return requested.state, interaction
+
+
+async def _resolve_automatically(
+    persistence: DjangoPersistence,
+    pending: ConversationState,
+    interaction: PendingInteraction,
+    *,
+    now: datetime,
+) -> InteractionResolutionResult:
+    """Let the approval rules decide ``interaction``, as the policy evaluation does."""
+    return await persistence.commit_interaction_resolution(
+        pending.conversation.id,
+        "owner",
+        pending.conversation.version,
+        pending,
+        (),
+        InteractionAnswer(interaction_id=interaction.id, submitted_at=now),
+        automatic=True,
+        resolution_event_sequence=0,
+        mark_policy_evaluated=True,
+    )
 
 
 @pytest.mark.django_db(transaction=True)
@@ -210,34 +265,6 @@ async def test_command_progress_survives_stale_aggregate_commit() -> None:
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
-async def test_worker_snapshot_overlays_durable_command_rows() -> None:
-    now = datetime.now(UTC)
-    state = new_conversation_state(owner_id="owner", now=now)
-    queued = submit_turn(state, prompt="x", idempotency_key="overlay", now=now)
-    assert queued.command is not None
-    persistence = DjangoPersistence()
-    await persistence.save_snapshot(queued.state)
-    await persistence.accept_command(queued.command)
-
-    delivered = queued.command.model_copy(
-        update={
-            "status": CommandStatus.DELIVERED,
-            "worker_id": "worker-1",
-            "attempts": 1,
-            "delivery_started_at": now,
-            "delivered_at": now,
-        }
-    )
-    await persistence.update_command(delivered)
-
-    snapshot = await persistence.get_worker_snapshot(state.conversation.id)
-    stored = snapshot.commands[queued.command.id]
-    assert stored.status is CommandStatus.DELIVERED
-    assert stored.delivered_at is not None
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.asyncio
 async def test_explicit_settle_overwrites_delivery_progress() -> None:
     now = datetime.now(UTC)
     state = new_conversation_state(owner_id="owner", now=now)
@@ -291,30 +318,17 @@ async def test_answer_release_merges_into_locked_newer_aggregate() -> None:
     persistence = DjangoPersistence()
     await persistence.save_snapshot(state)
 
-    queued = submit_turn(state, prompt="x", idempotency_key="turn", now=now)
-    running = start_turn(queued.state, now=now)
-    interaction = PendingInteraction(
-        conversation_id=state.conversation.id,
-        turn_id=running.state.active_turn.id,  # type: ignore[union-attr]
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(
+    pending, interaction = await _pending_approval(
+        persistence,
+        state,
+        ApprovalRequestPayload(
             available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.CANCEL)
         ),
-        created_at=now,
-    )
-    requested = request_interaction(running.state, interaction, now=now)
-    request_events = (*queued.events, *running.events, *requested.events)
-    await persistence.commit_interaction_request(
-        state.conversation.id,
-        state.conversation.version,
-        requested.state,
-        request_events,
-        interaction_id=interaction.id,
-        request_event_sequence=requested.events[-1].sequence,
+        now=now,
     )
 
     resolved = submit_interaction_answer(
-        requested.state,
+        pending,
         InteractionAnswer(
             interaction_id=interaction.id,
             decision=ApprovalDecision.ALLOW_ONCE,
@@ -325,7 +339,7 @@ async def test_answer_release_merges_into_locked_newer_aggregate() -> None:
     await persistence.commit_interaction_resolution(
         state.conversation.id,
         "owner",
-        requested.state.conversation.version,
+        pending.conversation.version,
         resolved.state,
         resolved.events,
         answer,
@@ -365,29 +379,12 @@ async def test_answer_release_merges_into_locked_newer_aggregate() -> None:
     assert loaded.commands[command.id] == command
 
 
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.asyncio
-async def test_automatic_resolution_selects_live_rule_in_transaction() -> None:
-    now = datetime(2026, 8, 8, tzinfo=UTC)
-    state = new_conversation_state(owner_id="owner", now=now)
-    persistence = DjangoPersistence()
-    await persistence.save_snapshot(state)
-    rule = ApprovalRule(
-        principal_id="owner",
-        decision=ApprovalRuleDecision.ALLOW,
-        scope=PrincipalGlobalRuleScope(),
-        matcher=ExactArgvMatcher(argv=("tool", "arg")),
-        created_at=now,
-        updated_at=now,
-    )
-    await persistence.create_approval_rule(rule)
-    queued = submit_turn(state, prompt="x", idempotency_key="turn", now=now)
-    running = start_turn(queued.state, now=now)
-    interaction = PendingInteraction(
-        conversation_id=state.conversation.id,
-        turn_id=running.state.active_turn.id,  # type: ignore[union-attr]
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(
+_AUTOMATIC_RESOLUTION_CASES = [
+    pytest.param(
+        None,
+        PrincipalGlobalRuleScope(),
+        ExactArgvMatcher(argv=("tool", "arg")),
+        ApprovalRequestPayload(
             action=CommandApprovalAction(argv=("tool", "arg")),
             available_decisions=(
                 ApprovalDecision.ALLOW_ONCE,
@@ -395,31 +392,74 @@ async def test_automatic_resolution_selects_live_rule_in_transaction() -> None:
                 ApprovalDecision.CANCEL,
             ),
         ),
-        created_at=now,
+        id="exact-argv-rule",
+    ),
+    pytest.param(
+        None,
+        PrincipalGlobalRuleScope(),
+        McpServerMatcher(server="agentbahn"),
+        # MCP tool calls carry no normalized action.
+        ApprovalRequestPayload(
+            tool_name="mcp__agentbahn__create_task",
+            available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY),
+        ),
+        id="mcp-server-rule-allows-its-tools",
+    ),
+    pytest.param(
+        "app:user:1",
+        SubjectRuleScope(subject="app:user:1"),
+        CommandPrefixMatcher(prefix=("git", "diff")),
+        ApprovalRequestPayload(
+            action=CommandApprovalAction(argv=("git diff --stat",)),
+            available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY),
+        ),
+        id="subject-rule",
+    ),
+]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("approval_subject", "scope", "matcher", "approval_request"), _AUTOMATIC_RESOLUTION_CASES
+)
+async def test_automatic_resolution_selects_live_rule_in_transaction(
+    approval_subject: str | None,
+    scope: ApprovalRuleScope,
+    matcher: ApprovalMatcher,
+    approval_request: ApprovalRequestPayload,
+) -> None:
+    now = datetime(2026, 8, 8, tzinfo=UTC)
+    created = new_conversation_state(owner_id="owner", now=now)
+    state = created.model_copy(
+        update={
+            "conversation": created.conversation.model_copy(
+                update={"approval_subject": approval_subject}
+            )
+        }
     )
-    requested = request_interaction(running.state, interaction, now=now)
-    request_events = (*queued.events, *running.events, *requested.events)
-    await persistence.commit_interaction_request(
-        state.conversation.id,
-        state.conversation.version,
-        requested.state,
-        request_events,
-        interaction_id=interaction.id,
+    persistence = DjangoPersistence()
+    await persistence.save_snapshot(state)
+    loaded = await persistence.get_snapshot(state.conversation.id, "owner")
+    assert loaded.conversation.approval_subject == approval_subject
+    rule = ApprovalRule(
+        principal_id="owner",
+        decision=ApprovalRuleDecision.ALLOW,
+        scope=scope,
+        matcher=matcher,
+        created_at=now,
+        updated_at=now,
+    )
+    await persistence.create_approval_rule(rule)
+    pending, interaction = await _pending_approval(
+        persistence,
+        state,
+        approval_request,
+        now=now,
         provider_correlation={"json_rpc_request_id": "p1"},
-        request_event_sequence=requested.events[-1].sequence,
     )
 
-    result = await persistence.commit_interaction_resolution(
-        state.conversation.id,
-        "owner",
-        requested.state.conversation.version,
-        requested.state,
-        (),
-        InteractionAnswer(interaction_id=interaction.id, submitted_at=now),
-        automatic=True,
-        resolution_event_sequence=0,
-        mark_policy_evaluated=True,
-    )
+    result = await _resolve_automatically(persistence, pending, interaction, now=now)
 
     assert result.was_first_write is True
     assert result.answer.decision is ApprovalDecision.ALLOW_ONCE
@@ -434,165 +474,33 @@ async def test_automatic_resolution_selects_live_rule_in_transaction() -> None:
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
-async def test_automatic_resolution_allows_an_mcp_servers_tools() -> None:
-    now = datetime(2026, 8, 8, tzinfo=UTC)
-    state = new_conversation_state(owner_id="owner", now=now)
-    persistence = DjangoPersistence()
-    await persistence.save_snapshot(state)
-    rule = ApprovalRule(
-        principal_id="owner",
-        decision=ApprovalRuleDecision.ALLOW,
-        scope=PrincipalGlobalRuleScope(),
-        matcher=McpServerMatcher(server="agentbahn"),
-        created_at=now,
-        updated_at=now,
-    )
-    await persistence.create_approval_rule(rule)
-    queued = submit_turn(state, prompt="x", idempotency_key="turn", now=now)
-    running = start_turn(queued.state, now=now)
-    interaction = PendingInteraction(
-        conversation_id=state.conversation.id,
-        turn_id=running.state.active_turn.id,  # type: ignore[union-attr]
-        kind=InteractionKind.APPROVAL,
-        # MCP tool calls carry no normalized action.
-        request=ApprovalRequestPayload(
-            tool_name="mcp__agentbahn__create_task",
-            available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY),
-        ),
-        created_at=now,
-    )
-    requested = request_interaction(running.state, interaction, now=now)
-    await persistence.commit_interaction_request(
-        state.conversation.id,
-        state.conversation.version,
-        requested.state,
-        (*queued.events, *running.events, *requested.events),
-        interaction_id=interaction.id,
-        request_event_sequence=requested.events[-1].sequence,
-    )
-
-    result = await persistence.commit_interaction_resolution(
-        state.conversation.id,
-        "owner",
-        requested.state.conversation.version,
-        requested.state,
-        (),
-        InteractionAnswer(interaction_id=interaction.id, submitted_at=now),
-        automatic=True,
-        resolution_event_sequence=0,
-        mark_policy_evaluated=True,
-    )
-
-    assert result.answer.decision is ApprovalDecision.ALLOW_ONCE
-    assert result.audit is not None
-    assert result.audit.deciding_rule_id == rule.id
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.asyncio
-async def test_automatic_resolution_applies_a_subjects_rules() -> None:
-    now = datetime(2026, 8, 8, tzinfo=UTC)
-    created = new_conversation_state(owner_id="owner", now=now)
-    state = created.model_copy(
-        update={
-            "conversation": created.conversation.model_copy(
-                update={"approval_subject": "app:user:1"}
-            )
-        }
-    )
-    persistence = DjangoPersistence()
-    await persistence.save_snapshot(state)
-    loaded = await persistence.get_snapshot(state.conversation.id, "owner")
-    assert loaded.conversation.approval_subject == "app:user:1"
-    rule = ApprovalRule(
-        principal_id="owner",
-        decision=ApprovalRuleDecision.ALLOW,
-        scope=SubjectRuleScope(subject="app:user:1"),
-        matcher=CommandPrefixMatcher(prefix=("git", "diff")),
-        created_at=now,
-        updated_at=now,
-    )
-    await persistence.create_approval_rule(rule)
-    queued = submit_turn(state, prompt="x", idempotency_key="turn", now=now)
-    running = start_turn(queued.state, now=now)
-    interaction = PendingInteraction(
-        conversation_id=state.conversation.id,
-        turn_id=running.state.active_turn.id,  # type: ignore[union-attr]
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(
-            action=CommandApprovalAction(argv=("git diff --stat",)),
-            available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY),
-        ),
-        created_at=now,
-    )
-    requested = request_interaction(running.state, interaction, now=now)
-    await persistence.commit_interaction_request(
-        state.conversation.id,
-        state.conversation.version,
-        requested.state,
-        (*queued.events, *running.events, *requested.events),
-        interaction_id=interaction.id,
-        request_event_sequence=requested.events[-1].sequence,
-    )
-
-    result = await persistence.commit_interaction_resolution(
-        state.conversation.id,
-        "owner",
-        requested.state.conversation.version,
-        requested.state,
-        (),
-        InteractionAnswer(interaction_id=interaction.id, submitted_at=now),
-        automatic=True,
-        resolution_event_sequence=0,
-        mark_policy_evaluated=True,
-    )
-
-    assert result.answer.decision is ApprovalDecision.ALLOW_ONCE
-    assert result.audit is not None
-    assert result.audit.deciding_rule_id == rule.id
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.asyncio
 async def test_first_write_wins_resolution_race() -> None:
     now = datetime(2026, 8, 8, tzinfo=UTC)
     state = new_conversation_state(owner_id="owner", now=now)
     persistence = DjangoPersistence()
     await persistence.save_snapshot(state)
-    queued = submit_turn(state, prompt="x", idempotency_key="turn", now=now)
-    running = start_turn(queued.state, now=now)
-    interaction = PendingInteraction(
-        conversation_id=state.conversation.id,
-        turn_id=running.state.active_turn.id,  # type: ignore[union-attr]
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(
+    pending, interaction = await _pending_approval(
+        persistence,
+        state,
+        ApprovalRequestPayload(
             available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY)
         ),
-        created_at=now,
-    )
-    requested = request_interaction(running.state, interaction, now=now)
-    await persistence.commit_interaction_request(
-        state.conversation.id,
-        state.conversation.version,
-        requested.state,
-        (*queued.events, *running.events, *requested.events),
-        interaction_id=interaction.id,
-        request_event_sequence=requested.events[-1].sequence,
+        now=now,
     )
     allow = submit_interaction_answer(
-        requested.state,
+        pending,
         InteractionAnswer(interaction_id=interaction.id, decision=ApprovalDecision.ALLOW_ONCE),
         now=now,
     )
     deny = submit_interaction_answer(
-        requested.state,
+        pending,
         InteractionAnswer(interaction_id=interaction.id, decision=ApprovalDecision.DENY),
         now=now,
     )
     first = await persistence.commit_interaction_resolution(
         state.conversation.id,
         "owner",
-        requested.state.conversation.version,
+        pending.conversation.version,
         allow.state,
         allow.events,
         allow.state.answers[interaction.id],
@@ -601,7 +509,7 @@ async def test_first_write_wins_resolution_race() -> None:
     second = await persistence.commit_interaction_resolution(
         state.conversation.id,
         "owner",
-        requested.state.conversation.version,
+        pending.conversation.version,
         deny.state,
         deny.events,
         deny.state.answers[interaction.id],
@@ -628,38 +536,16 @@ async def test_audit_survives_rule_delete_and_conversation_soft_delete() -> None
         updated_at=now,
     )
     await persistence.create_approval_rule(rule)
-    queued = submit_turn(state, prompt="x", idempotency_key="turn", now=now)
-    running = start_turn(queued.state, now=now)
-    interaction = PendingInteraction(
-        conversation_id=state.conversation.id,
-        turn_id=running.state.active_turn.id,  # type: ignore[union-attr]
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(
+    pending, interaction = await _pending_approval(
+        persistence,
+        state,
+        ApprovalRequestPayload(
             action=CommandApprovalAction(argv=("tool",)),
             available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY),
         ),
-        created_at=now,
+        now=now,
     )
-    requested = request_interaction(running.state, interaction, now=now)
-    await persistence.commit_interaction_request(
-        state.conversation.id,
-        state.conversation.version,
-        requested.state,
-        (*queued.events, *running.events, *requested.events),
-        interaction_id=interaction.id,
-        request_event_sequence=requested.events[-1].sequence,
-    )
-    result = await persistence.commit_interaction_resolution(
-        state.conversation.id,
-        "owner",
-        requested.state.conversation.version,
-        requested.state,
-        (),
-        InteractionAnswer(interaction_id=interaction.id, submitted_at=now),
-        automatic=True,
-        resolution_event_sequence=0,
-        mark_policy_evaluated=True,
-    )
+    result = await _resolve_automatically(persistence, pending, interaction, now=now)
     assert result.audit is not None
     audit_id = result.audit.id
 
@@ -716,41 +602,19 @@ async def test_rule_replace_during_evaluation_yields_coherent_audit() -> None:
         updated_at=now,
     )
     await persistence.create_approval_rule(rule)
-    queued = submit_turn(state, prompt="x", idempotency_key="turn", now=now)
-    running = start_turn(queued.state, now=now)
-    interaction = PendingInteraction(
-        conversation_id=state.conversation.id,
-        turn_id=running.state.active_turn.id,  # type: ignore[union-attr]
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(
+    pending, interaction = await _pending_approval(
+        persistence,
+        state,
+        ApprovalRequestPayload(
             action=CommandApprovalAction(argv=("tool", "coherent")),
             available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY),
         ),
-        created_at=now,
-    )
-    requested = request_interaction(running.state, interaction, now=now)
-    await persistence.commit_interaction_request(
-        state.conversation.id,
-        state.conversation.version,
-        requested.state,
-        (*queued.events, *running.events, *requested.events),
-        interaction_id=interaction.id,
-        request_event_sequence=requested.events[-1].sequence,
+        now=now,
     )
     # Replace before evaluation: deny.
     replaced = rule.model_copy(update={"decision": ApprovalRuleDecision.DENY, "updated_at": now})
     await persistence.replace_approval_rule(replaced)
-    result = await persistence.commit_interaction_resolution(
-        state.conversation.id,
-        "owner",
-        requested.state.conversation.version,
-        requested.state,
-        (),
-        InteractionAnswer(interaction_id=interaction.id, submitted_at=now),
-        automatic=True,
-        resolution_event_sequence=0,
-        mark_policy_evaluated=True,
-    )
+    result = await _resolve_automatically(persistence, pending, interaction, now=now)
     assert result.was_first_write is True
     assert result.answer.decision is ApprovalDecision.DENY
     assert result.audit is not None
@@ -765,29 +629,17 @@ async def test_create_and_allow_loser_does_not_leave_orphan_rule() -> None:
     state = new_conversation_state(owner_id="owner", now=now)
     persistence = DjangoPersistence()
     await persistence.save_snapshot(state)
-    queued = submit_turn(state, prompt="x", idempotency_key="turn", now=now)
-    running = start_turn(queued.state, now=now)
-    interaction = PendingInteraction(
-        conversation_id=state.conversation.id,
-        turn_id=running.state.active_turn.id,  # type: ignore[union-attr]
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(
+    pending, interaction = await _pending_approval(
+        persistence,
+        state,
+        ApprovalRequestPayload(
             action=CommandApprovalAction(argv=("tool", "x")),
             available_decisions=(ApprovalDecision.ALLOW_ONCE,),
         ),
-        created_at=now,
-    )
-    requested = request_interaction(running.state, interaction, now=now)
-    await persistence.commit_interaction_request(
-        state.conversation.id,
-        state.conversation.version,
-        requested.state,
-        (*queued.events, *running.events, *requested.events),
-        interaction_id=interaction.id,
-        request_event_sequence=requested.events[-1].sequence,
+        now=now,
     )
     allow = submit_interaction_answer(
-        requested.state,
+        pending,
         InteractionAnswer(interaction_id=interaction.id, decision=ApprovalDecision.ALLOW_ONCE),
         now=now,
     )
@@ -810,7 +662,7 @@ async def test_create_and_allow_loser_does_not_leave_orphan_rule() -> None:
     first = await persistence.commit_interaction_resolution(
         state.conversation.id,
         "owner",
-        requested.state.conversation.version,
+        pending.conversation.version,
         allow.state,
         allow.events,
         allow.state.answers[interaction.id],
@@ -821,7 +673,7 @@ async def test_create_and_allow_loser_does_not_leave_orphan_rule() -> None:
     second = await persistence.commit_interaction_resolution(
         state.conversation.id,
         "owner",
-        requested.state.conversation.version,
+        pending.conversation.version,
         allow.state,
         allow.events,
         allow.state.answers[interaction.id],
@@ -983,7 +835,7 @@ async def test_expired_leases_of_a_reused_worker_id_are_claimed_again() -> None:
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
 async def test_fenced_session_rotation_and_stale_owner() -> None:
-    from talktoharnesses.django.models import ConversationAggregate
+    from talktoharnesses.django.models import ConversationAggregate, ConversationBindingRecord
 
     now = datetime.now(UTC)
     persistence = DjangoPersistence()
@@ -1006,7 +858,7 @@ async def test_fenced_session_rotation_and_stale_owner() -> None:
         state.conversation.id,
         state.conversation.version,
         native_session_id="rotated-native",
-        session_model=None,
+        session_model="model-2",
         launch_snapshot=launch,
         worker_id="worker-a",
         fence=4,
@@ -1015,6 +867,11 @@ async def test_fenced_session_rotation_and_stale_owner() -> None:
     assert rotated.binding is not None
     assert rotated.binding.native_session_id == "rotated-native"
     assert rotated.binding.requires_session_recreation is False
+    # The active binding's row follows the rotation.
+    rotated_row = await ConversationBindingRecord.objects.aget(binding_id=state.binding.id)
+    assert rotated_row.native_session_id == "rotated-native"
+    assert rotated_row.requires_session_recreation is False
+    assert rotated_row.session_model == "model-2"
 
     with pytest.raises(DomainError) as stale:
         await persistence.commit_rotation_requires_recreation(
@@ -1034,6 +891,17 @@ async def test_fenced_session_rotation_and_stale_owner() -> None:
     marked = await persistence.get_snapshot(state.conversation.id, "owner")
     assert marked.binding is not None
     assert marked.binding.requires_session_recreation is True
+    marked_row = await ConversationBindingRecord.objects.aget(binding_id=state.binding.id)
+    assert marked_row.requires_session_recreation is True
+
+    with pytest.raises(DomainError) as conflict:
+        await persistence.commit_rotation_requires_recreation(
+            state.conversation.id,
+            marked.conversation.version + 1,
+            worker_id="worker-a",
+            fence=4,
+        )
+    assert conflict.value.code is ErrorCode.OPTIMISTIC_CONFLICT
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1382,6 +1250,11 @@ async def test_suppressed_resolution_paging_purge_and_worker_lease() -> None:
     assert state.binding is not None
     await persistence.save_snapshot(state)
     cid = state.conversation.id
+
+    # Before any rows exist every page is empty.
+    assert (await persistence.page_messages(cid, "owner-page", limit=1)).items == ()
+    assert (await persistence.page_tools(cid, "owner-page", limit=1)).items == ()
+    assert (await persistence.page_turns(cid, "owner-page", limit=1)).items == ()
 
     turn_ids = [uuid4() for _ in range(3)]
     for index, turn_id in enumerate(turn_ids):

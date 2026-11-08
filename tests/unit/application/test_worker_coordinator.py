@@ -6,12 +6,13 @@ import asyncio
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
 from tests.runtime.memory_persistence import MemoryPersistence
+from tests.unit.application.conftest import RecordingPublisher
 
 from talktoharnesses.application.command_processor import CommandProcessor
 from talktoharnesses.application.persistence import RecoveryAttempt
@@ -31,7 +32,6 @@ from talktoharnesses.domain.enums import (
     TurnStatus,
 )
 from talktoharnesses.domain.errors import DomainError
-from talktoharnesses.domain.events import ConversationEvent
 from talktoharnesses.domain.models import (
     Command,
     ConversationHarnessBinding,
@@ -52,17 +52,6 @@ def _now() -> datetime:
     return datetime(2026, 8, 9, 12, 0, tzinfo=UTC)
 
 
-class _Publisher:
-    async def publish(self, events: Sequence[ConversationEvent]) -> None:
-        return None
-
-    async def start(self) -> None:
-        return None
-
-    async def stop(self) -> None:
-        return None
-
-
 def _coordinator(
     persistence: MemoryPersistence | None = None,
     *,
@@ -71,7 +60,7 @@ def _coordinator(
     p = persistence or MemoryPersistence()
     policy = policy or RuntimePolicy()
     registry = AdapterRegistry()
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     runtime = RuntimeManager(p, registry, clock=_now, policy=policy)
     processor = CommandProcessor(p, publisher, runtime, clock=_now)  # type: ignore[arg-type]
     coordinator = WorkerCoordinator(
@@ -86,7 +75,7 @@ def _coordinator(
     return coordinator, p, runtime
 
 
-def _launch() -> LaunchSnapshot:
+def _launch(*, supports_resume: bool = True) -> LaunchSnapshot:
     return LaunchSnapshot(
         resolved_executable="/bin/true",
         harness_version="1.0.0",
@@ -95,7 +84,7 @@ def _launch() -> LaunchSnapshot:
         capabilities=HarnessCapabilities(
             kind=HarnessKind.GROK,
             version="1.0.0",
-            supports_resume=True,
+            supports_resume=supports_resume,
         ),
     )
 
@@ -455,17 +444,46 @@ async def test_a_turn_that_cannot_be_reattached_is_settled_as_lost(
 
 
 @pytest.mark.asyncio
-async def test_native_resume_failure_falls_through_to_handoff() -> None:
+@pytest.mark.parametrize(
+    ("seed", "probe", "resume_error", "session_model"),
+    [
+        (
+            {"turn_in_flight": False},
+            _launch(),
+            DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "resume rejected"),
+            "model-2",
+        ),
+        ({"turn_in_flight": False}, _launch(), RuntimeError("resume boom"), None),
+        ({"requires_recreation": True}, _launch(supports_resume=False), None, None),
+        # supports_resume=False after a probe failure.
+        ({}, RuntimeError("probe boom"), None, None),
+        ({"native_session_id": None}, _launch(), None, None),
+    ],
+    ids=[
+        "native-resume-rejected",
+        "native-resume-raised",
+        "binding-requires-recreation",
+        "probe-failed",
+        "no-native-session",
+    ],
+)
+async def test_recovery_falls_through_to_handoff(
+    seed: dict[str, Any],
+    probe: LaunchSnapshot | BaseException,
+    resume_error: BaseException | None,
+    session_model: str | None,
+) -> None:
     persistence = MemoryPersistence()
-    cid, _, _ = _seed_live_state(persistence, turn_in_flight=False)
+    cid, _, _ = _seed_live_state(persistence, **seed)
     coordinator, _, runtime = _coordinator(persistence)
     fence = _own(coordinator, persistence, cid)
-    runtime.prepare_launch_snapshot = AsyncMock(return_value=_launch())  # type: ignore[method-assign]
-    runtime.resume_for_recovery = AsyncMock(  # type: ignore[method-assign]
-        side_effect=DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "resume rejected")
-    )
+    if isinstance(probe, BaseException):
+        runtime.prepare_launch_snapshot = AsyncMock(side_effect=probe)  # type: ignore[method-assign]
+    else:
+        runtime.prepare_launch_snapshot = AsyncMock(return_value=probe)  # type: ignore[method-assign]
+    runtime.resume_for_recovery = AsyncMock(side_effect=resume_error)  # type: ignore[method-assign]
     candidate = SimpleNamespace(
-        session=SimpleNamespace(native_session_id="rotated-native", session_model="model-2"),
+        session=SimpleNamespace(native_session_id="rotated-native", session_model=session_model),
         launch=_launch(),
     )
     runtime.recovery_handoff_fallback = AsyncMock(return_value=candidate)  # type: ignore[method-assign]
@@ -478,13 +496,15 @@ async def test_native_resume_failure_falls_through_to_handoff() -> None:
         attempt_id=None,
         trigger=RecoveryTrigger.STARTUP,
     )
+
+    assert runtime.resume_for_recovery.await_count == (1 if resume_error is not None else 0)
     runtime.recovery_handoff_fallback.assert_awaited_once()
-    # Live work is terminalized before handoff, then session rotates.
+    # Live work is terminalized before handoff, then the session rotates.
     binding = persistence.states[cid].binding
     assert binding is not None
     assert binding.native_session_id == "rotated-native"
     # The rotated session's own model replaces the old session's.
-    assert binding.session_model == "model-2"
+    assert binding.session_model == session_model
 
 
 @pytest.mark.asyncio
@@ -550,45 +570,6 @@ async def test_handoff_fallback_without_binding_fails_attempt() -> None:
     )
     assert persistence.recovery_attempts[attempt_id].result == RecoveryResultCode.FAILED.value
     runtime.recovery_handoff_fallback.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_handoff_fallback_with_binding_rotates_session() -> None:
-    persistence = MemoryPersistence()
-    cid, _, _ = _seed_live_state(persistence, requires_recreation=True)
-    coordinator, _, runtime = _coordinator(persistence)
-    fence = _own(coordinator, persistence, cid)
-    runtime.prepare_launch_snapshot = AsyncMock(  # type: ignore[method-assign]
-        return_value=LaunchSnapshot(
-            resolved_executable="/bin/true",
-            harness_version="1.0.0",
-            working_directory="/tmp/ws",
-            adapter_version="0",
-            capabilities=HarnessCapabilities(
-                kind=HarnessKind.GROK,
-                version="1.0.0",
-                supports_resume=False,
-            ),
-        )
-    )
-    candidate = SimpleNamespace(
-        session=SimpleNamespace(native_session_id="handoff-native", session_model=None),
-        launch=_launch(),
-    )
-    runtime.recovery_handoff_fallback = AsyncMock(return_value=candidate)  # type: ignore[method-assign]
-    runtime.close_candidate = AsyncMock()  # type: ignore[method-assign]
-    runtime.promote_candidate = AsyncMock()  # type: ignore[method-assign]
-
-    await coordinator._recover_owned(
-        cid,
-        fence,
-        attempt_id=None,
-        trigger=RecoveryTrigger.STARTUP,
-    )
-    runtime.recovery_handoff_fallback.assert_awaited_once()
-    binding = persistence.states[cid].binding
-    assert binding is not None
-    assert binding.native_session_id == "handoff-native"
 
 
 @pytest.mark.asyncio
@@ -677,19 +658,7 @@ async def test_handoff_fallback_failure_when_candidate_rejected() -> None:
     cid, _, _ = _seed_live_state(persistence, requires_recreation=True)
     coordinator, _, runtime = _coordinator(persistence)
     fence = _own(coordinator, persistence, cid)
-    runtime.prepare_launch_snapshot = AsyncMock(  # type: ignore[method-assign]
-        return_value=LaunchSnapshot(
-            resolved_executable="/bin/true",
-            harness_version="1.0.0",
-            working_directory="/tmp/ws",
-            adapter_version="0",
-            capabilities=HarnessCapabilities(
-                kind=HarnessKind.GROK,
-                version="1.0.0",
-                supports_resume=False,
-            ),
-        )
-    )
+    runtime.prepare_launch_snapshot = AsyncMock(return_value=_launch(supports_resume=False))  # type: ignore[method-assign]
     runtime.recovery_handoff_fallback = AsyncMock(return_value=None)  # type: ignore[method-assign]
     attempt_id = uuid4()
     binding_id = persistence.states[cid].binding.id  # type: ignore[union-attr]
@@ -736,47 +705,6 @@ async def test_begin_shutdown_terminalizes_inflight_delivery() -> None:
 
 
 @pytest.mark.asyncio
-async def test_probe_failure_and_resume_generic_exception_fall_to_handoff() -> None:
-    persistence = MemoryPersistence()
-    cid, _, _ = _seed_live_state(persistence)
-    coordinator, _, runtime = _coordinator(persistence)
-    fence = _own(coordinator, persistence, cid)
-    runtime.prepare_launch_snapshot = AsyncMock(side_effect=RuntimeError("probe boom"))  # type: ignore[method-assign]
-    candidate = SimpleNamespace(
-        session=SimpleNamespace(native_session_id="after-probe-fail", session_model=None),
-        launch=_launch(),
-    )
-    runtime.recovery_handoff_fallback = AsyncMock(return_value=candidate)  # type: ignore[method-assign]
-    runtime.close_candidate = AsyncMock()  # type: ignore[method-assign]
-    runtime.promote_candidate = AsyncMock()  # type: ignore[method-assign]
-    await coordinator._recover_owned(
-        cid,
-        fence,
-        attempt_id=None,
-        trigger=RecoveryTrigger.STARTUP,
-    )
-    # supports_resume=False after probe failure → handoff fallback.
-    runtime.recovery_handoff_fallback.assert_awaited_once()
-
-    persistence2 = MemoryPersistence()
-    cid2, _, _ = _seed_live_state(persistence2, turn_in_flight=False)
-    coordinator2, _, runtime2 = _coordinator(persistence2)
-    fence2 = _own(coordinator2, persistence2, cid2)
-    runtime2.prepare_launch_snapshot = AsyncMock(return_value=_launch())  # type: ignore[method-assign]
-    runtime2.resume_for_recovery = AsyncMock(side_effect=RuntimeError("resume boom"))  # type: ignore[method-assign]
-    runtime2.recovery_handoff_fallback = AsyncMock(return_value=candidate)  # type: ignore[method-assign]
-    runtime2.close_candidate = AsyncMock()  # type: ignore[method-assign]
-    runtime2.promote_candidate = AsyncMock()  # type: ignore[method-assign]
-    await coordinator2._recover_owned(
-        cid2,
-        fence2,
-        attempt_id=None,
-        trigger=RecoveryTrigger.STARTUP,
-    )
-    runtime2.recovery_handoff_fallback.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_release_undelivered_claims_and_worker_lease_lost() -> None:
     persistence = MemoryPersistence()
     cid, command_id, _ = _seed_live_state(
@@ -809,29 +737,6 @@ async def test_release_undelivered_claims_and_worker_lease_lost() -> None:
     assert cid not in coordinator._fences
     runtime.close.assert_awaited()
     runtime.close_all.assert_awaited()
-
-
-@pytest.mark.asyncio
-async def test_native_resume_without_native_session_returns_false_path() -> None:
-    persistence = MemoryPersistence()
-    cid, _, _ = _seed_live_state(persistence, native_session_id=None)
-    coordinator, _, runtime = _coordinator(persistence)
-    fence = _own(coordinator, persistence, cid)
-    runtime.prepare_launch_snapshot = AsyncMock(return_value=_launch())  # type: ignore[method-assign]
-    candidate = SimpleNamespace(
-        session=SimpleNamespace(native_session_id="handoff-after-empty-native", session_model=None),
-        launch=_launch(),
-    )
-    runtime.recovery_handoff_fallback = AsyncMock(return_value=candidate)  # type: ignore[method-assign]
-    runtime.close_candidate = AsyncMock()  # type: ignore[method-assign]
-    runtime.promote_candidate = AsyncMock()  # type: ignore[method-assign]
-    await coordinator._recover_owned(
-        cid,
-        fence,
-        attempt_id=None,
-        trigger=RecoveryTrigger.STARTUP,
-    )
-    runtime.recovery_handoff_fallback.assert_awaited_once()
 
 
 @pytest.mark.asyncio

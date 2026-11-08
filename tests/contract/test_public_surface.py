@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import subprocess
 import sys
+
+import pytest
 
 APPROVED: dict[str, frozenset[str]] = {
     "talktoharnesses": frozenset({"__version__"}),
@@ -218,6 +221,11 @@ APPROVED: dict[str, frozenset[str]] = {
         }
     ),
 }
+
+
+@pytest.mark.parametrize("module", sorted(APPROVED))
+def test_public_all_matches_the_approved_surface(module: str) -> None:
+    assert frozenset(importlib.import_module(module).__all__) == APPROVED[module]
 
 
 def test_core_public_imports_in_fresh_interpreter() -> None:

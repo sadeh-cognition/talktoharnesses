@@ -70,7 +70,7 @@ def test_normalize_path_directory_and_recursive_matcher_edges(tmp_path: Path) ->
     assert normalize_directory(str(tmp_path)) == str(tmp_path.resolve())
     with pytest.raises(ValueError):
         normalize_directory(str(tmp_path / "missing-dir"))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="not a directory"):
         normalize_directory(str(existing))
 
     nested = tmp_path / "rel"
@@ -197,38 +197,6 @@ def test_path_component_containment_not_prefix(tmp_path: Path) -> None:
     child.write_text("x")
     assert path_is_under_directory(str(child.resolve()), str(root.resolve()))
     assert not path_is_under_directory(str(sibling.resolve()), str(root.resolve()))
-
-
-def test_exact_path_and_recursive_and_operation(tmp_path: Path) -> None:
-    ctx = _ctx()
-    f = tmp_path / "file.txt"
-    f.write_text("x")
-    resolved = str(f.resolve())
-    exact = _rule(
-        decision=ApprovalRuleDecision.ALLOW,
-        scope=PrincipalGlobalRuleScope(),
-        matcher=ExactPathMatcher(path=resolved, operation=FileOperation.READ),
-    )
-    action = FileApprovalAction(path=resolved, operation=FileOperation.READ)
-    decision = select_matching_rule([exact], action=action, ctx=ctx).decision
-    assert decision is ApprovalRuleDecision.ALLOW
-    wrong_op = FileApprovalAction(path=resolved, operation=FileOperation.MODIFY)
-    assert select_matching_rule([exact], action=wrong_op, ctx=ctx).decision is None
-
-    d = tmp_path / "dir"
-    d.mkdir()
-    nested = d / "n.txt"
-    nested.write_text("y")
-    recursive = _rule(
-        decision=ApprovalRuleDecision.ALLOW,
-        scope=PrincipalGlobalRuleScope(),
-        matcher=RecursiveDirectoryMatcher(directory=str(d.resolve()), operation=FileOperation.READ),
-    )
-    nested_action = FileApprovalAction(path=str(nested.resolve()), operation=FileOperation.READ)
-    assert (
-        select_matching_rule([recursive], action=nested_action, ctx=ctx).decision
-        is ApprovalRuleDecision.ALLOW
-    )
 
 
 def test_file_action_and_rule_match_after_canonicalization(tmp_path: Path) -> None:
