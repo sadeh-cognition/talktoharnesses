@@ -1322,6 +1322,27 @@ def test_environment_injects_toolchain_caches_and_passthrough_cannot_override_th
     assert "UV_PYTHON_DOWNLOADS" not in environment
 
 
+def test_codex_grants_every_toolchain_directory() -> None:
+    """Codex's workspace-write profile makes the directories these variables
+    name writable (tth_codex.harness.permissions); a path-valued variable
+    missing there would leave its tool failing on a read-only ``/data``."""
+    import ast
+
+    source = (
+        Path(__file__).parents[3] / "tth-codex/src/tth_codex/harness/permissions.py"
+    ).read_text(encoding="utf-8")
+    granted = next(
+        ast.literal_eval(node.value)
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "TOOLCHAIN_CACHE_VARIABLES"
+            for target in node.targets
+        )
+    )
+    assert set(granted) == {name for name, value in TOOLCHAIN_ENV.items() if value.startswith("/")}
+
+
 def test_container_without_toolchain_env_is_recreated(tmp_path: Path) -> None:
     config = SandboxConfig(mount_roots=(str(tmp_path),))
     manager = SandboxManager(config)

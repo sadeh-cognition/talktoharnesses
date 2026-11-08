@@ -102,6 +102,17 @@ read-only. The Git lookup runs off the event loop, and one that fails fails
 the session start. See
 [Project sandbox policies](../requirements/project-sandbox-policies.md) for how
 the grant is derived.
+With or without a policy, the profile also makes the toolchain caches writable
+(2026-11-08): the directories `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`,
+`npm_config_cache`, `COREPACK_HOME`, `npm_config_store_dir` and
+`YARN_CACHE_FOLDER` name in the split's environment, which the sandbox
+manager sets from `TOOLCHAIN_ENV` on the `/data` volume and a passthrough
+cannot override. The split creates each one before granting it, because Codex
+cannot create a granted directory under a read-only parent. The rest of
+`/data`, including TTH's workspace setup state, stays read-only. Before, a
+workspace-write session's `uv run` or `npm install` failed with a read-only
+file system on `/data` (Agentbahn run 84), or asked for an escalation when the
+session was not yolo.
 Implementation evidence: `tth-codex/src/tth_codex/harness/permissions.py` and
 `adapter.py`. Test evidence: `tth-codex/tests/harness/test_permissions.py` uses
 real Git and the pinned Codex sandbox for ordinary and linked repositories,
@@ -112,7 +123,13 @@ namespace and, in it, commits in a companion worktree under `$HOME` (outside
 `:workspace`'s writable `/tmp`) while refused the companion's hooks,
 configuration, `HEAD` and another worktree's `commondir`; it fails without the
 `worktrees` bind;
-`test_a_grant_is_applied_as_given` shows nothing discovered is added; and
+`test_a_grant_is_applied_as_given` shows nothing discovered is added;
+`test_toolchain_caches_are_created_and_granted` and
+`test_a_toolchain_cache_is_writable_in_the_codex_sandbox` show the caches
+created, granted with and without a grant, writable in the pinned Codex
+sandbox, and the volume's other directories refused;
+`tests/unit/remote/test_sandbox_and_registry.py::test_codex_grants_every_toolchain_directory`
+keeps the split's variable list in step with `TOOLCHAIN_ENV`; and
 `tth-codex/tests/harness/test_adapter.py::test_start_and_every_resume_attempt_carry_the_workspace_grant`
 covers start and both resume attempts.
 

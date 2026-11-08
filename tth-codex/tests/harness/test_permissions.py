@@ -13,7 +13,14 @@ from codex_cli_bin import bundled_codex_path
 from tth_types.harness import WorkspaceGrant
 
 from tth_codex.harness.adapter import _codex_sandbox_params
-from tth_codex.harness.permissions import git_workspace_config
+from tth_codex.harness.permissions import TOOLCHAIN_CACHE_VARIABLES, git_workspace_config
+
+
+@pytest.fixture(autouse=True)
+def _no_toolchain_caches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Profiles built from ``os.environ`` add only what each test sets."""
+    for variable in TOOLCHAIN_CACHE_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
 
 
 def git(root: Path, *args: str) -> str:
@@ -183,6 +190,99 @@ def test_a_grant_is_applied_as_given(tmp_path: Path, repository: Path) -> None:
     }
     # A grant that adds nothing keeps Codex's plain workspace-write sandbox.
     assert git_workspace_config(str(tmp_path), WorkspaceGrant(writable=(str(tmp_path),))) is None
+
+
+def test_toolchain_caches_are_created_and_granted(tmp_path: Path, repository: Path) -> None:
+    """The sandbox manager points uv and the package managers at ``/data``;
+    those directories, and nothing else of it, join the profile with or
+    without a grant, and exist before Codex applies it."""
+    data = tmp_path / "data"
+    environ = {
+        "UV_CACHE_DIR": str(data / "uv" / "cache"),
+        "npm_config_cache": str(data / "npm" / "cache"),
+        "YARN_CACHE_FOLDER": "relative/yarn",
+        "HOME": str(tmp_path / "home"),
+    }
+    caches = {str(data / "uv" / "cache"): "write", str(data / "npm" / "cache"): "write"}
+    # No repository and no grant: the caches alone still select the profile.
+    config = git_workspace_config(str(tmp_path), environ=environ)
+    assert config is not None
+    assert config["permissions"]["tth-git-workspace"]["filesystem"] == caches
+    assert (data / "uv" / "cache").is_dir()
+    assert (data / "npm" / "cache").is_dir()
+    assert not (tmp_path / "home").exists()
+    grant = WorkspaceGrant(writable=(str(repository),), git_directories=("/r/.git",))
+    config = git_workspace_config(str(repository), grant, environ)
+    assert config is not None
+    assert config["permissions"]["tth-git-workspace"]["filesystem"] == {
+        "/r/.git": "write",
+        **caches,
+    }
+
+
+def test_a_toolchain_cache_is_writable_in_the_codex_sandbox(
+    repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bundled Codex sandbox, as the adapter configures workspace write:
+    uv-style writes into a granted cache directory, including ones it creates
+    below it, succeed, while the cache volume's other directories stay
+    read-only."""
+    # Outside /tmp: that directory is deliberately writable in :workspace.
+    with TemporaryDirectory(prefix="tth-codex-data-", dir=Path.home()) as data:
+        cache = Path(data) / "uv" / "cache"
+        monkeypatch.setenv("UV_CACHE_DIR", str(cache))
+        config = _codex_sandbox_params("workspace-write", str(repository))["config"]
+        metadata = config["permissions"]["tth-git-workspace"]["filesystem"]
+        assert metadata[str(cache)] == "write"
+        overrides = [
+            "-c",
+            'permissions.tth-git-workspace.extends=":workspace"',
+            "-c",
+            "permissions.tth-git-workspace.filesystem={"
+            + ",".join(
+                f"{json.dumps(path)} = {json.dumps(access)}" for path, access in metadata.items()
+            )
+            + "}",
+        ]
+        script = """
+import errno, pathlib, sys
+cache, data = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+(cache / 'sdists-v9' / '.lock').parent.mkdir(parents=True)
+(cache / 'sdists-v9' / '.lock').write_text('')
+for path in [data / 'tth' / 'state', data / 'uv' / 'other']:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('planted')
+    except OSError as exc:
+        assert exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM), exc
+    else:
+        raise AssertionError(f'write allowed: {path}')
+"""
+        result = subprocess.run(
+            [
+                str(bundled_codex_path()),
+                "sandbox",
+                "-C",
+                str(repository),
+                "-P",
+                "tth-git-workspace",
+                *overrides,
+                "--",
+                "python3",
+                "-c",
+                script,
+                str(cache),
+                data,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert (cache / "sdists-v9" / ".lock").exists()
+        assert not (Path(data) / "tth").exists()
+        assert not (Path(data) / "uv" / "other").exists()
 
 
 # What the proxy's mount plan binds read-only in a companion's writable Git
