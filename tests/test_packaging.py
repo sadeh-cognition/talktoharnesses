@@ -24,13 +24,17 @@ REQUIRED_EXTRAS = (
 # isolated installs resolve it from the dist dir via --find-links.
 TTH_TYPES_ROOT = ROOT / "tth-types"
 
+# Local packages keep their version across changes, so refresh each one to
+# prevent uv from reusing a cached wheel instead of the one just built.
+LOCAL_PACKAGES: dict[str, Path] = {"talktoharnesses": ROOT, "tth-types": TTH_TYPES_ROOT}
+
 
 # Session scope: the build is order-independent, so interleaving these tests
 # with other modules (see tests/conftest.py) must not rebuild the dist dir.
 @pytest.fixture(scope="session")
 def dist_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     out = tmp_path_factory.mktemp("dist")
-    for project_root in (ROOT, TTH_TYPES_ROOT):
+    for project_root in LOCAL_PACKAGES.values():
         result = subprocess.run(
             ["uv", "build", "--no-sources", "--out-dir", str(out)],
             cwd=project_root,
@@ -65,13 +69,7 @@ def _run_isolated(
             "--no-project",
             "--find-links",
             str(find_links),
-            # Both local packages keep their version across changes, so uv
-            # would reuse a wheel it cached for that version from an earlier
-            # build instead of the one just built.
-            "--refresh-package",
-            "tth-types",
-            "--refresh-package",
-            "talktoharnesses",
+            *(arg for name in LOCAL_PACKAGES for arg in ("--refresh-package", name)),
             "--with",
             requirement,
             "--",
