@@ -916,8 +916,8 @@ async def test_failed_answer_wakes_queued_submit_after_wake_conflict(
         )
 
     assert excinfo.value is delivery_error
-    # One failure snapshot and two wake snapshots; no second answer handler.
-    assert snapshots.await_count == 3
+    # Check retirement, close, settlement, then the two wake attempts.
+    assert snapshots.await_count == 5
     assert wake_attempts == 2
     assert failure_commits == 1
     state = await p.get_worker_snapshot(cid)
@@ -926,3 +926,115 @@ async def test_failed_answer_wakes_queued_submit_after_wake_conflict(
     assert state.commands[queued_command.id].status is CommandStatus.ACCEPTED
     assert p.commands[queued_command.id].status is CommandStatus.ACCEPTED
     assert [event.type for event in publisher.events] == ["turn_outcome_unknown"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_failed_answer_retires_busy_runtime_before_next_submit(conflict: bool) -> None:
+    from tests.runtime.conftest import FakeAdapter
+
+    from talktoharnesses.providers import AdapterRegistry
+    from talktoharnesses.providers.adapter import TurnRequest
+
+    class BusyAdapter(FakeAdapter):
+        kind = HarnessKind.GROK
+
+        def __init__(self, waiting: bool) -> None:
+            super().__init__()
+            self.waiting = waiting
+            self.streaming = asyncio.Event()
+            self.queue: asyncio.Queue[Any] = asyncio.Queue()
+
+        async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
+            if self.waiting:
+                raise DomainError(ErrorCode.INVALID_STATE, "native turn still waiting")
+            await super().submit(session, request)
+
+        async def answer_interaction(
+            self, session: HarnessSession, answer: InteractionAnswer
+        ) -> None:
+            raise DomainError(ErrorCode.PROTOCOL_ERROR, "answer retries exhausted")
+
+        def events(self, session: HarnessSession) -> AsyncIterator[Any]:
+            async def generate() -> AsyncIterator[Any]:
+                self.streaming.set()
+                while True:
+                    yield await self.queue.get()
+
+            return generate()
+
+    adapters: list[BusyAdapter] = []
+
+    class RetirementPersistence(MemoryPersistence):
+        conflicts = int(conflict)
+
+        async def commit_turn_batch(self, *args: Any, **kwargs: Any) -> Any:
+            if any(event.type == "turn_outcome_unknown" for event in args[3]):
+                assert adapters[0].closed
+                assert cid not in processor._pumps
+                if self.conflicts:
+                    self.conflicts -= 1
+                    raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "concurrent write")
+            return await super().commit_turn_batch(*args, **kwargs)
+
+    p = RetirementPersistence()
+    cid, old_turn, command = await _seed_answered_interaction(p)
+    state = await p.get_worker_snapshot(cid)
+    queued = submit_turn(state, prompt="next", idempotency_key="next", now=_now())
+    assert queued.command is not None
+    queued_command = queued.command.model_copy(update={"status": CommandStatus.CLAIMED})
+    await p.commit_turn_batch(
+        cid,
+        state.conversation.version,
+        queued.state.model_copy(
+            update={"commands": {**queued.state.commands, queued_command.id: queued_command}}
+        ),
+        queued.events,
+        (queued_command,),
+    )
+
+    def factory() -> BusyAdapter:
+        adapter = BusyAdapter(waiting=not adapters)
+        adapters.append(adapter)
+        return adapter
+
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.GROK, factory)
+    runtime = RuntimeManager(p, registry, clock=_now)
+    publisher = _Publisher()
+    processor = CommandProcessor(p, publisher, runtime, clock=_now)
+    state = await p.get_worker_snapshot(cid)
+    assert state.binding is not None
+    await runtime.start(
+        conversation_id=cid, owner_id="owner", configuration=state.binding.configuration
+    )
+    processor._running = True
+    processor.ensure_pump(cid)
+    await asyncio.wait_for(adapters[0].streaming.wait(), 1)
+    try:
+        # This is the terminal result of the remote adapter's bounded retries;
+        # the native provider still waits on the old interaction.
+        managed = runtime.get_runtime(cid)
+        assert managed is not None
+        with pytest.raises(DomainError, match="answer retries exhausted"):
+            await processor._execute_answer_delivery(
+                command, state, managed.adapter, managed.session
+            )
+        assert adapters[0].closed
+        assert runtime.get_runtime(cid) is None
+        state = await p.get_worker_snapshot(cid)
+        assert state.active_turn is None
+        assert state.commands[queued_command.id].status is CommandStatus.ACCEPTED
+        await processor._execute_command(state.commands[queued_command.id])
+        assert len(adapters) == 2
+        assert [request.prompt for request in adapters[1].submissions] == ["next"]
+        # Even a late event from the closed session cannot settle the next turn.
+        adapters[0].queue.put_nowait(TurnCompletedPayload(turn_id=old_turn))
+        await asyncio.sleep(0)
+        state = await p.get_worker_snapshot(cid)
+        assert state.active_turn is not None and state.active_turn.id != old_turn
+        assert state.commands[queued_command.id].status is CommandStatus.DELIVERED
+        assert sum(event.type == "turn_outcome_unknown" for event in publisher.events) == 1
+    finally:
+        await processor.stop()
+        await runtime.shutdown()

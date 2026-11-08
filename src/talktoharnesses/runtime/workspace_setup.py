@@ -5,14 +5,13 @@ start or resume, recovery resume, candidate runtime) calls
 :func:`prepare_workspace`. It provisions the working directory and then each
 workspace root, such as a companion repository's worktree the harness also
 writes to. Paths that write lifecycle rows hand it a
-:class:`WorkspaceSetupRecorder`; candidates pass none and record nothing.
+recorder factory; candidates pass none and record nothing.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime
@@ -77,15 +76,13 @@ class WorkspaceSetupRecorder:
     Conflicting commits are retried so a concurrent client write never
     replaces the setup outcome with a persistence error.
 
-    The recorder a session-opening path builds is a template: each
-    directory's run records through its own :meth:`new_run` copy, which
-    reports the directory as the configuration spells it. The sandbox runs
-    setup at the path it binds, which can differ (a resolved link), and a
-    client matches the events against its configured directories.
+    Each directory gets a fresh recorder whose required reporting directory
+    retains the configuration's spelling, even when the sandbox uses an alias.
     """
 
     def __init__(
         self,
+        directory: str,
         persistence: Persistence,
         clock: Callable[[], datetime],
         *,
@@ -106,18 +103,7 @@ class WorkspaceSetupRecorder:
         self._refresh = refresh
         self._started: asyncio.Task[None] | None = None
         self._finished = False
-        self._directory: str | None = None
-
-    def new_run(self, directory: str) -> WorkspaceSetupRecorder:
-        """A recorder for ``directory``'s run, writing to the same conversation."""
-        run = copy.copy(self)
-        run._started = None
-        run._finished = False
-        run._directory = directory
-        return run
-
-    def _reported(self, working_directory: str) -> str:
-        return self._directory if self._directory is not None else working_directory
+        self._directory = directory
 
     def on_started(self, event: WorkspaceSetupStarted) -> None:
         if self._finished or self._started is not None:
@@ -126,7 +112,7 @@ class WorkspaceSetupRecorder:
             self._commit(
                 WorkspaceSetupStartedPayload(
                     binding_id=self._binding_id,
-                    working_directory=self._reported(event.working_directory),
+                    working_directory=self._directory,
                     setup_file=event.setup_file,
                     stamp=event.stamp,
                 )
@@ -164,7 +150,7 @@ class WorkspaceSetupRecorder:
             await self._commit(
                 WorkspaceSetupCompletedPayload(
                     binding_id=self._binding_id,
-                    working_directory=self._reported(exc.working_directory),
+                    working_directory=self._directory,
                     status=exc.completed_status,
                     exit_code=exc.exit_code,
                     output_tail=exc.output_tail,
@@ -181,7 +167,7 @@ class WorkspaceSetupRecorder:
         await self._commit(
             WorkspaceSetupCompletedPayload(
                 binding_id=self._binding_id,
-                working_directory=self._reported(outcome.working_directory),
+                working_directory=self._directory,
                 status="succeeded",
                 exit_code=outcome.exit_code,
                 duration_ms=outcome.duration_ms,
@@ -216,7 +202,7 @@ async def prepare_workspace(
     adapter: HarnessAdapter,
     configuration: HarnessConfiguration,
     *,
-    recorder: WorkspaceSetupRecorder | None,
+    recorder_factory: Callable[[str], WorkspaceSetupRecorder] | None,
 ) -> None:
     """Run the adapter's setup hook in every setup directory, in order,
     bracketing each real run with lifecycle events.
@@ -234,7 +220,7 @@ async def prepare_workspace(
             preparer,
             configuration,
             directory,
-            recorder=None if recorder is None else recorder.new_run(directory),
+            recorder=None if recorder_factory is None else recorder_factory(directory),
         )
 
 

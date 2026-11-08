@@ -788,10 +788,23 @@ async def test_an_answer_the_gateway_failed_to_forward_is_sent_again() -> None:
 
 
 async def test_an_answer_an_earlier_attempt_delivered_is_not_refused() -> None:
-    split = _AnswerSplit(httpx.ReadError("connection reset"), _no_pending_interaction())
+    split = _AnswerSplit(httpx.ReadError("connection reset"), httpx.Response(204))
 
     await split.answer()
 
+    assert split.answer_attempts == 2
+
+
+@pytest.mark.parametrize("message", ["Muse approval decision is unavailable", "invalid session"])
+async def test_invalid_state_after_transport_uncertainty_is_still_a_failure(message: str) -> None:
+    error = SplitError(code=ErrorCode.INVALID_STATE.value, message=message)
+    split = _AnswerSplit(
+        httpx.ReadError("connection reset"), httpx.Response(409, content=error.model_dump_json())
+    )
+    with pytest.raises(DomainError) as excinfo:
+        await split.answer()
+    assert excinfo.value.code is ErrorCode.INVALID_STATE
+    assert excinfo.value.message == message
     assert split.answer_attempts == 2
 
 
@@ -1307,3 +1320,64 @@ async def test_a_codex_image_that_predates_grants_is_refused(
     assert failure.value.code is ErrorCode.SANDBOX_UNAVAILABLE
     assert failure.value.details == {"kind": "codex", "reason": "image_outdated"}
     assert len([path for _method, path, _body in split.requests if path == "/v1/sessions"]) == 1
+
+
+async def test_linked_mount_aliases_pass_adapter_admission_and_use_bound_session_paths(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from talktoharnesses.remote.sandbox import SandboxConfig, SandboxManager
+
+    real = tmp_path / "real"
+    for name in ("project", "companion"):
+        (real / name / ".tth").mkdir(parents=True)
+        (real / name / ".tth/setup.sh").write_text("")
+    linked = tmp_path / "linked"
+    linked.symlink_to(real)
+    split = FakeSplit()
+    manager = SandboxManager(SandboxConfig(mount_roots=(str(linked),)))
+    manager._endpoints[split.kind] = SplitEndpoint(base_url="http://split.test")
+    ran: list[str] = []
+
+    async def healthy(*args: Any) -> bool:
+        return True
+
+    def run(kind: HarnessKind, directory: str, **kwargs: Any) -> WorkspaceSetupOutcome:
+        ran.append(directory)
+        return WorkspaceSetupOutcome(status="succeeded", working_directory=directory)
+
+    monkeypatch.setattr(manager, "_endpoint_healthy", healthy)
+    monkeypatch.setattr(manager, "_run_workspace_setup", run)
+    transport = httpx.MockTransport(split.handler)
+
+    class Client(httpx.AsyncClient):
+        def __init__(self, **kwargs: Any) -> None:
+            kwargs["transport"] = transport
+            super().__init__(**kwargs)
+
+    for root in (linked, real):
+        adapter = RemoteHarnessAdapter(
+            split.kind, manager, adapter_version="test", client_factory=Client
+        )
+        config = HarnessConfiguration(
+            kind=split.kind,
+            working_directory=str(root / "project"),
+            workspace_roots=(str(root / "companion"),),
+        )
+        outcome = await adapter.prepare_workspace(
+            config, working_directory=config.working_directory
+        )
+        assert outcome is not None and outcome.working_directory == str(linked / "project")
+        await adapter.probe(config)
+        request = next(
+            body for method, path, body in reversed(split.requests) if path.endswith("/probe")
+        )
+        assert request["configuration"]["working_directory"] == str(linked / "project")
+        assert request["configuration"]["workspace_roots"] == [str(linked / "companion")]
+        session = await adapter.start(_start_request().model_copy(update={"configuration": config}))
+        request = next(
+            body for method, path, body in reversed(split.requests) if path == "/v1/sessions"
+        )
+        assert request["configuration"]["working_directory"] == str(linked / "project")
+        assert request["configuration"]["workspace_roots"] == [str(linked / "companion")]
+        await adapter.close(session)
+    assert ran == [str(linked / "project")] * 2

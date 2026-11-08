@@ -715,6 +715,18 @@ class CommandProcessor:
         """Save the failed answer and the waiting turn's outcome atomically."""
         assert isinstance(command.payload, AnswerInteractionPayload)
         interaction_id = command.payload.interaction_id
+        snapshot = await self._persistence.get_worker_snapshot(command.conversation_id)
+        interaction = snapshot.interactions.get(interaction_id)
+        if (
+            _with_answer_outcome_unknown(snapshot, command) is not None
+            and snapshot.active_turn is not None
+            and interaction is not None
+            and interaction.turn_id == snapshot.active_turn.id
+        ):
+            # Stop all old events and retire the busy native session before
+            # durable settlement can release another submit.
+            await self._quiesce_pump(command.conversation_id)
+            await self._runtime.close(command.conversation_id, reason="answer_delivery_failed")
         now = self._clock()
         message = (
             "the answer to an approval or question may not have reached the harness: "
