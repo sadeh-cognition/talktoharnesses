@@ -115,7 +115,7 @@ def test_policy_without_local_services_serializes_as_before() -> None:
         '{"host":"pypi.org","path":"/","methods":["GET","HEAD"]},'
         '{"host":"files.pythonhosted.org","path":"/","methods":["GET","HEAD"]},'
         '{"host":"registry.npmjs.org","path":"/","methods":["GET","HEAD"]}],'
-        '"providers":["grok","cursor","codex","claude","opencode","prime_agent","muse"],'
+        '"providers":["grok","cursor","codex","claude","opencode","prime_agent","muse","antigravity"],'
         '"command_rules":[]},"repository_directory":null}'
     )
     served = SandboxPolicy(

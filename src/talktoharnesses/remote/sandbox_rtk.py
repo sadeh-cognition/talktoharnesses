@@ -7,11 +7,12 @@ is written by ``rtk init`` in a one-shot container at container preparation
 (the same shape as credential seeding). Claude wires RTK as an in-process SDK
 hook instead, so it needs no seeded file; prime_agent carries no rtk.
 
-Codex, Grok, and Muse have no RTK hook and follow RTK's Codex rules file from
-their system prompt instead: Codex reads ``~/.codex/AGENTS.md``, Grok reads
-``~/.grok/AGENTS.md`` as its global rules, and Muse reads
-``~/.config/muse/AGENTS.md`` as its personal rules (verified against grok
-1.0.34 and muse 1.3.0 and 1.4.13). Seeding fails open: a broken or missing
+Codex, Grok, Muse, and Antigravity have no RTK hook and follow RTK's Codex
+rules file from their system prompt instead: Codex reads ``~/.codex/AGENTS.md``,
+Grok reads ``~/.grok/AGENTS.md`` as its global rules, Muse reads
+``~/.config/muse/AGENTS.md`` as its personal rules, and agy reads
+``~/.gemini/GEMINI.md`` as its global rules (verified against grok 1.0.34, muse
+1.3.0 and 1.4.13, and agy 1.4.12). Seeding fails open: a broken or missing
 ``rtk`` must never make a sandbox unavailable.
 """
 
@@ -95,6 +96,10 @@ RTK_INIT_SPECS: dict[HarnessKind, RtkInitSpec] = {
     # ``context.foreign_personal_rules`` on, which is now off by default.
     HarnessKind.MUSE: RtkInitSpec(
         ("--codex",), (".codex", ".config/muse"), rules_file=".config/muse/AGENTS.md"
+    ),
+    # agy reads ~/.gemini/GEMINI.md as its global rules (verified against agy 1.4.12).
+    HarnessKind.ANTIGRAVITY: RtkInitSpec(
+        ("--codex",), (".codex", ".gemini"), rules_file=".gemini/GEMINI.md"
     ),
 }
 

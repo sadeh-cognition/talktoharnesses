@@ -1,0 +1,579 @@
+"""Antigravity adapter lifecycle, configuration, approvals, questions and auth."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+from tth_types.adapter import (
+    HarnessInteractionRequest,
+    HarnessSession,
+    ResumeSessionRequest,
+    StartSessionRequest,
+    TurnRequest,
+)
+from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind, InteractionKind
+from tth_types.errors import DomainError
+from tth_types.events import (
+    AssistantMessageCompletedPayload,
+    HarnessEvent,
+    ToolCompletedPayload,
+    ToolRequestedPayload,
+    TurnCompletedPayload,
+    TurnInterruptedPayload,
+    UsageUpdatedPayload,
+)
+from tth_types.harness import (
+    ApprovalRequestPayload,
+    CommandApprovalAction,
+    HarnessCapabilities,
+    HarnessConfiguration,
+    InteractionAnswer,
+    LaunchSnapshot,
+    StructuredQuestionPayload,
+)
+
+from tests.fakes import (
+    AGY_VERSION,
+    FakeAgyProcess,
+    Finish,
+    Hang,
+    Notify,
+    color_question,
+    patch_probe,
+    permission,
+    run_command_call,
+    text,
+)
+from tth_antigravity.harness.adapter import AntigravityAdapter
+from tth_antigravity.harness.argv import build_antigravity_argv
+
+_Item = HarnessEvent | HarnessInteractionRequest
+
+
+def _config(
+    *,
+    model: str | None = "gemini-3.8-flash",
+    effort: str | None = None,
+    mode: str | None = None,
+    yolo: bool = False,
+) -> HarnessConfiguration:
+    return HarnessConfiguration(
+        kind=HarnessKind.ANTIGRAVITY,
+        working_directory="/tmp",
+        model=model,
+        effort=effort,
+        mode=mode,
+        yolo=yolo,
+    )
+
+
+def _launch() -> LaunchSnapshot:
+    return LaunchSnapshot(
+        resolved_executable="/usr/local/bin/agy",
+        harness_version=AGY_VERSION,
+        working_directory="/tmp",
+        adapter_version="test",
+        capabilities=HarnessCapabilities(kind=HarnessKind.ANTIGRAVITY, version=AGY_VERSION),
+    )
+
+
+async def _adapter(monkeypatch: pytest.MonkeyPatch, proc: FakeAgyProcess) -> AntigravityAdapter:
+    patch_probe(monkeypatch)
+    adapter = AntigravityAdapter()
+    await adapter.probe(_config())
+    adapter.bind_process(proc)  # type: ignore[arg-type]
+    return adapter
+
+
+async def _start(
+    adapter: AntigravityAdapter, config: HarnessConfiguration | None = None
+) -> HarnessSession:
+    return await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=config or _config(),
+            launch=_launch(),
+        )
+    )
+
+
+async def _next(stream: AsyncIterator[_Item]) -> _Item:
+    return await asyncio.wait_for(anext(stream), timeout=2.0)
+
+
+async def _until(stream: AsyncIterator[_Item], kind: type[Any]) -> list[_Item]:
+    seen: list[_Item] = []
+    while True:
+        item = await _next(stream)
+        seen.append(item)
+        if isinstance(item, kind):
+            return seen
+
+
+async def _interaction(stream: AsyncIterator[_Item]) -> HarnessInteractionRequest:
+    while True:
+        item = await _next(stream)
+        if isinstance(item, HarnessInteractionRequest):
+            return item
+
+
+async def _response(proc: FakeAgyProcess, rpc_id: str) -> dict[str, Any]:
+    for _ in range(200):
+        for response in proc.responses:
+            if str(response.get("id")) == rpc_id:
+                return response
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"no response to {rpc_id}")
+
+
+def test_argv_runs_the_acp_server_without_telemetry_and_maps_yolo() -> None:
+    assert build_antigravity_argv() == ("acp", "--disable-telemetry")
+    assert build_antigravity_argv(yolo=True) == (
+        "acp",
+        "--disable-telemetry",
+        "--dangerously-skip-permissions",
+    )
+    assert AntigravityAdapter().build_argv(_config(yolo=True))[-1] == (
+        "--dangerously-skip-permissions"
+    )
+
+
+async def test_start_selects_model_and_thinking_level_and_reports_the_session_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = FakeAgyProcess()
+    adapter = await _adapter(monkeypatch, proc)
+
+    session = await _start(adapter, _config(model="gemini-3.8-flash", effort="low"))
+
+    assert session.native_session_id == proc.session_id
+    assert session.session_model == "gemini-3.8-flash"
+    assert proc.config_values() == [("model", "gemini-3.8-flash"), ("thought_level", "low")]
+    initialize = next(r for r in proc.requests if r["method"] == "initialize")
+    assert initialize["params"]["clientCapabilities"]["elicitation"] == {"form": {}}
+    await adapter.close(session)
+
+
+async def test_unadvertised_model_or_effort_fails_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = await _adapter(monkeypatch, FakeAgyProcess())
+    with pytest.raises(DomainError) as exc:
+        await _start(adapter, _config(model="gemini-0"))
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+
+    adapter = await _adapter(monkeypatch, FakeAgyProcess())
+    with pytest.raises(DomainError) as exc:
+        await _start(adapter, _config(effort="extreme"))
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+
+
+async def test_a_turn_streams_text_and_reports_the_prompt_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    usage = {"inputTokens": 120, "outputTokens": 7, "cachedReadTokens": 20, "totalTokens": 127}
+    proc = FakeAgyProcess(script={"hi": [text("hel"), text("lo"), Finish(usage=usage)]})
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    stream = adapter.events(session)
+
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
+    seen = await _until(stream, TurnCompletedPayload)
+
+    message = next(item for item in seen if isinstance(item, AssistantMessageCompletedPayload))
+    assert message.text == "hello"
+    reported = next(item for item in seen if isinstance(item, UsageUpdatedPayload))
+    assert (reported.input_tokens, reported.output_tokens, reported.total_tokens) == (120, 7, 127)
+    assert reported.cached_input_tokens == 20
+    await adapter.close(session)
+
+
+async def test_a_command_permission_is_an_approval_with_a_command_action(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = FakeAgyProcess()
+    call = run_command_call("call_1", "echo hi")
+    proc.script["run"] = [
+        Notify({**call, "status": "in_progress"}),
+        permission(proc.session_id, call),
+        Notify(
+            {
+                **call,
+                "sessionUpdate": "tool_call_update",
+                "status": "completed",
+                "rawOutput": {"output": "hi\n", "exit_code": 0},
+                "content": [{"type": "content", "content": {"type": "text", "text": "hi\n"}}],
+            }
+        ),
+        Finish(),
+    ]
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    stream = adapter.events(session)
+
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="run"))
+    request = await _interaction(stream)
+
+    approval = request.payload.request
+    assert isinstance(approval, ApprovalRequestPayload)
+    assert approval.tool_name == "run_command"
+    assert approval.action == CommandApprovalAction(argv=("echo hi",))
+    assert approval.summary == "echo hi"
+    assert set(approval.available_decisions) == {
+        ApprovalDecision.ALLOW_ONCE,
+        ApprovalDecision.ALLOW_SESSION,
+        ApprovalDecision.DENY,
+        ApprovalDecision.CANCEL,
+    }
+    assert request.provider_correlation["tool_call_id"] == "call_1"
+
+    await adapter.answer_interaction(
+        session,
+        InteractionAnswer(
+            interaction_id=request.payload.interaction_id, decision=ApprovalDecision.ALLOW_ONCE
+        ),
+    )
+    seen = await _until(stream, TurnCompletedPayload)
+    response = await _response(proc, request.provider_correlation["json_rpc_request_id"])
+    assert response["result"] == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+    completed = next(item for item in seen if isinstance(item, ToolCompletedPayload))
+    assert completed.tool_name == "run_command"
+    assert completed.output_tail == "hi\n"
+    await adapter.close(session)
+
+
+async def test_allow_session_covers_the_same_command_whatever_its_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = FakeAgyProcess()
+    first = run_command_call("call_1", "echo hi", summary="first")
+    second = run_command_call("call_2", "echo hi", summary="second")
+    other = run_command_call("call_3", "echo bye", summary="third")
+    proc.script["run"] = [
+        Notify(first),
+        permission(proc.session_id, first),
+        Notify(second),
+        permission(proc.session_id, second),
+        Notify(other),
+        permission(proc.session_id, other),
+        Finish(),
+    ]
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    stream = adapter.events(session)
+
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="run"))
+    request = await _interaction(stream)
+    await adapter.answer_interaction(
+        session,
+        InteractionAnswer(
+            interaction_id=request.payload.interaction_id,
+            decision=ApprovalDecision.ALLOW_SESSION,
+        ),
+    )
+    # The repeat is answered without asking; a different command still asks.
+    asked = await _interaction(stream)
+    approval = asked.payload.request
+    assert isinstance(approval, ApprovalRequestPayload)
+    assert approval.action == CommandApprovalAction(argv=("echo bye",))
+    await adapter.answer_interaction(
+        session,
+        InteractionAnswer(
+            interaction_id=asked.payload.interaction_id, decision=ApprovalDecision.DENY
+        ),
+    )
+    await _until(stream, TurnCompletedPayload)
+    answers = [response["result"] for response in proc.responses]
+    assert answers == [
+        {"outcome": {"outcome": "selected", "optionId": "allow"}},
+        {"outcome": {"outcome": "selected", "optionId": "allow"}},
+        {"outcome": {"outcome": "selected", "optionId": "deny"}},
+    ]
+    await adapter.close(session)
+
+
+async def test_cancelling_an_approval_cancels_the_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = FakeAgyProcess()
+    call = run_command_call("call_1", "sleep 60")
+    proc.script["run"] = [Notify(call), permission(proc.session_id, call), Finish()]
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    stream = adapter.events(session)
+
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="run"))
+    request = await _interaction(stream)
+    await adapter.answer_interaction(
+        session,
+        InteractionAnswer(
+            interaction_id=request.payload.interaction_id, decision=ApprovalDecision.CANCEL
+        ),
+    )
+
+    await _until(stream, TurnInterruptedPayload)
+    assert [n["method"] for n in proc.notifications] == ["session/cancel"]
+    assert proc.responses[-1]["result"] == {"outcome": {"outcome": "cancelled"}}
+    await adapter.close(session)
+
+
+async def test_an_elicitation_form_is_a_structured_question(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = FakeAgyProcess()
+    proc.script["ask"] = [color_question(proc.session_id), text("noted"), Finish()]
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    stream = adapter.events(session)
+
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="ask"))
+    request = await _interaction(stream)
+
+    assert request.payload.kind is InteractionKind.STRUCTURED_QUESTION
+    questions = request.payload.request
+    assert isinstance(questions, StructuredQuestionPayload)
+    color, fruits = questions.questions
+    assert (color.id, color.question, color.multi_select, color.allow_other) == (
+        "q1",
+        "Pick a color",
+        False,
+        True,
+    )
+    assert [(o.label, o.value) for o in color.options] == [
+        ("(Recommended) Red", "1"),
+        ("Blue", "2"),
+    ]
+    assert (fruits.id, fruits.multi_select, fruits.allow_other) == ("q2", True, False)
+    assert request.provider_correlation["tool_call_id"] == "call_q"
+
+    await adapter.answer_interaction(
+        session,
+        InteractionAnswer(
+            interaction_id=request.payload.interaction_id,
+            answers={"q1": "something green", "q2": ["2", "3"]},
+        ),
+    )
+    await _until(stream, TurnCompletedPayload)
+    assert proc.responses[-1]["result"] == {
+        "action": "accept",
+        "content": {"q1_other": "something green", "q2": ["2", "3"]},
+    }
+    await adapter.close(session)
+
+
+async def test_a_chosen_option_answers_with_its_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = FakeAgyProcess()
+    proc.script["ask"] = [color_question(proc.session_id), Finish()]
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    stream = adapter.events(session)
+
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="ask"))
+    request = await _interaction(stream)
+    with pytest.raises(DomainError):
+        # A free-form answer for a question without an ``_other`` key.
+        await adapter.answer_interaction(
+            session,
+            InteractionAnswer(
+                interaction_id=request.payload.interaction_id,
+                answers={"q1": "2", "q2": ["kiwi"]},
+            ),
+        )
+    await adapter.answer_interaction(
+        session,
+        InteractionAnswer(
+            interaction_id=request.payload.interaction_id, answers={"q1": "2", "q2": ["1"]}
+        ),
+    )
+    await _until(stream, TurnCompletedPayload)
+    assert proc.responses[-1]["result"] == {"action": "accept", "content": {"q1": "2", "q2": ["1"]}}
+    await adapter.close(session)
+
+
+async def test_interrupt_cancels_a_pending_question_as_an_elicitation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = FakeAgyProcess()
+    proc.script["ask"] = [color_question(proc.session_id), Finish()]
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    stream = adapter.events(session)
+
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="ask"))
+    await _interaction(stream)
+    await adapter.interrupt(session)
+
+    await _until(stream, TurnInterruptedPayload)
+    assert proc.responses[-1]["result"] == {"action": "cancel"}
+    await adapter.close(session)
+
+
+async def test_interrupt_cancels_a_running_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = FakeAgyProcess(script={"wait": [Hang()]})
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    stream = adapter.events(session)
+
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="wait"))
+    await asyncio.sleep(0.05)
+    await adapter.interrupt(session)
+
+    interrupted = (await _until(stream, TurnInterruptedPayload))[-1]
+    assert isinstance(interrupted, TurnInterruptedPayload)
+    assert interrupted.reason == "cancelled"
+    await adapter.close(session)
+
+
+async def test_auth_required_authenticates_with_the_gemini_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "virtual-key")
+    proc = FakeAgyProcess(requires_auth=True)
+    adapter = await _adapter(monkeypatch, proc)
+
+    session = await _start(adapter)
+
+    assert session.native_session_id == proc.session_id
+    authenticate = next(r for r in proc.requests if r["method"] == "authenticate")
+    assert authenticate["params"] == {"methodId": "gemini-api-key"}
+    await adapter.close(session)
+
+
+async def test_auth_required_without_a_key_names_the_missing_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    adapter = await _adapter(monkeypatch, FakeAgyProcess(requires_auth=True))
+
+    with pytest.raises(DomainError) as exc:
+        await _start(adapter)
+
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert exc.value.details["reason"] == "authentication_required"
+
+
+async def test_a_turn_model_is_switched_back_before_the_next_turn_and_on_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = FakeAgyProcess()
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter, _config(model="gemini-3.8-flash", effort="low"))
+    stream = adapter.events(session)
+
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="a", model="gemini-4-argon"))
+    await _until(stream, TurnCompletedPayload)
+    assert proc.model == "gemini-4-argon"
+    # The configured thinking level is kept across the switch.
+    assert proc.thought_level == "low"
+
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="b"))
+    await _until(stream, TurnCompletedPayload)
+    assert proc.model == "gemini-3.8-flash"
+
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="c", model="gemini-4-argon"))
+    await _until(stream, TurnCompletedPayload)
+    await adapter.close(session)
+    # Recorded as the session model already, so close leaves the override for
+    # the resume's switch back; the proxy passes the recorded model back.
+    assert session.session_model == "gemini-3.8-flash"
+    assert proc.requests[-1]["method"] == "session/close"
+
+
+async def test_resume_replays_history_silently_and_switches_back_to_the_recorded_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = FakeAgyProcess(
+        model="gemini-4-argon",
+        history=[
+            {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "old"}},
+            run_command_call("call_old", "echo old"),
+            {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}},
+        ],
+    )
+    adapter = await _adapter(monkeypatch, proc)
+
+    session = await adapter.resume(
+        ResumeSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=_config(model="gemini-3.8-flash"),
+            native_session_id=proc.session_id,
+            launch=_launch(),
+            session_model="gemini-3.8-flash",
+        )
+    )
+
+    assert session.native_session_id == proc.session_id
+    assert session.session_model == "gemini-3.8-flash"
+    assert proc.model == "gemini-3.8-flash"
+    stream = adapter.events(session)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="new"))
+    seen = await _until(stream, TurnCompletedPayload)
+    # Nothing from the replayed history reaches the new turn.
+    assert not any(isinstance(item, ToolRequestedPayload) for item in seen)
+    await adapter.close(session)
+
+
+async def test_resume_requires_session_loading(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = FakeAgyProcess(load_session=False)
+    adapter = await _adapter(monkeypatch, proc)
+    with pytest.raises(DomainError) as exc:
+        await adapter.resume(
+            ResumeSessionRequest(
+                conversation_id=uuid4(),
+                binding_id=uuid4(),
+                configuration=_config(),
+                native_session_id="gone",
+                launch=_launch(),
+            )
+        )
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+
+
+async def test_a_second_turn_while_one_runs_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = FakeAgyProcess(script={"wait": [Hang()]})
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="wait"))
+    # The same turn again is a duplicate; another is refused.
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="wait"))
+    with pytest.raises(DomainError) as exc:
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="other"))
+    assert exc.value.code is ErrorCode.CONVERSATION_BUSY
+    await adapter.interrupt(session)
+    await adapter.close(session)
+
+
+async def test_steer_is_not_published(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tth_types.adapter import SteerRequest
+
+    adapter = await _adapter(monkeypatch, FakeAgyProcess())
+    session = await _start(adapter)
+    assert await adapter.steer(session, SteerRequest(turn_id=uuid4(), prompt="x")) is False
+    await adapter.close(session)
+
+
+def test_unknown_interaction_answer_is_refused() -> None:
+    adapter = AntigravityAdapter()
+    adapter._session = HarnessSession(  # pyright: ignore[reportPrivateUsage]
+        conversation_id=uuid4(), binding_id=uuid4(), kind=HarnessKind.ANTIGRAVITY
+    )
+
+    async def answer() -> None:
+        adapter._connection = object()  # type: ignore[assignment]
+        await adapter.answer_interaction(
+            adapter._session,  # type: ignore[arg-type]
+            InteractionAnswer(interaction_id=UUID(int=1), decision=ApprovalDecision.ALLOW_ONCE),
+        )
+
+    with pytest.raises(DomainError) as exc:
+        asyncio.run(answer())
+    assert exc.value.code is ErrorCode.INVALID_STATE

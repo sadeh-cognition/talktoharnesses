@@ -1,6 +1,7 @@
 import base64
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -22,6 +23,7 @@ from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.gateway.credentials import CredentialVault, UnsupportedCredential, atomic_json
 from talktoharnesses.gateway.routes import (
     META_GATEWAY_BASE,
+    TokenExchange,
     permitted_request,
     provider_route,
     public_address,
@@ -372,6 +374,150 @@ def test_prime_agent_login_keeps_only_providers_its_sandbox_may_reach(tmp_path: 
     atomic_json(path, {"cursor": {"type": "api_key", "key": "real-cursor"}})
     with pytest.raises(UnsupportedCredential):
         CredentialVault(kind=HarnessKind.PRIME_AGENT, seed="scope", auth_file=path).snapshot()
+
+
+def _agy_login(path: Path) -> None:
+    atomic_json(
+        path,
+        {
+            "token": {
+                "access_token": "real-access",
+                "token_type": "Bearer",
+                "refresh_token": "real-refresh",
+                "expiry": "2026-11-01T00:00:00.000000000+01:00",
+                "expires_in": 3599,
+            },
+            "auth_method": "consumer",
+            "id_token_email": "someone@example.com",
+        },
+    )
+
+
+def test_antigravity_login_is_virtualized_and_routed_to_google(tmp_path: Path) -> None:
+    path = tmp_path / "antigravity-oauth-token"
+    _agy_login(path)
+    vault = CredentialVault(kind=HarnessKind.ANTIGRAVITY, seed="scope", auth_file=path)
+    _, document = vault.snapshot()
+    assert document is not None
+    assert "real-" not in json.dumps(document)
+    assert document["auth_method"] == "consumer"
+    assert document["token"]["expiry"] == "2026-11-01T00:00:00.000000000+01:00"
+    handle = document["token"]["access_token"]
+    assert vault.authentication_header(f"Bearer {handle}", "google") == "Bearer real-access"
+    for host in ("cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com"):
+        route = provider_route(
+            HarnessKind.ANTIGRAVITY, host, "/v1internal:streamGenerateContent", "POST"
+        )
+        assert route is not None and route.provider == "google"
+        # Telemetry and remote-control methods stay denied.
+        for method in ("recordClientEvent", "recordTrajectoryAnalytics", "proxyCommand"):
+            assert (
+                provider_route(HarnessKind.ANTIGRAVITY, host, f"/v1internal:{method}", "POST")
+                is None
+            )
+    refresh = provider_route(HarnessKind.ANTIGRAVITY, "oauth2.googleapis.com", "/token", "POST")
+    assert refresh is not None and refresh.exchange is TokenExchange.REFRESH
+    api_key = provider_route(
+        HarnessKind.ANTIGRAVITY,
+        "generativelanguage.googleapis.com",
+        "/v1beta/models/gemini-3.8-flash:streamGenerateContent",
+        "POST",
+    )
+    assert api_key is not None and api_key.provider == "google"
+    # Google is Antigravity's alone.
+    assert (
+        provider_route(
+            HarnessKind.CODEX, "cloudcode-pa.googleapis.com", "/v1internal:generateContent", "POST"
+        )
+        is None
+    )
+
+
+def test_antigravity_refresh_keeps_the_app_secret_and_drops_the_unkept_id_token(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "antigravity-oauth-token"
+    _agy_login(path)
+    vault = CredentialVault(kind=HarnessKind.ANTIGRAVITY, seed="scope", auth_file=path)
+    _, document = vault.snapshot()
+    assert document is not None
+    # Go's oauth2 posts agy's public installed-app secret with the refresh token.
+    request = vault.refresh_request(
+        {
+            "grant_type": "refresh_token",
+            "refresh_token": document["token"]["refresh_token"],
+            "client_id": "agy-client.apps.googleusercontent.com",
+            "client_secret": "agy-public-app-secret",
+        },
+        "google",
+    )
+    assert request["refresh_token"] == "real-refresh"
+    assert request["client_secret"] == "agy-public-app-secret"
+    before = time.time()
+    response = vault.refreshed(
+        {
+            "access_token": "new-access",
+            "expires_in": 3599,
+            "scope": "https://www.googleapis.com/auth/cloud-platform",
+            "token_type": "Bearer",
+            "id_token": "header.claims.signature",
+        },
+        "google",
+    )
+    assert "id_token" not in response
+    assert "new-access" not in json.dumps(response)
+    native = json.loads(path.read_text())
+    assert native["token"]["access_token"] == "new-access"
+    assert native["token"]["refresh_token"] == "real-refresh"
+    expiry = datetime.fromisoformat(native["token"]["expiry"]).timestamp()
+    assert before + 3500 < expiry < time.time() + 3700
+    assert vault.substitute(response["access_token"], "google") == "new-access"
+
+
+def test_only_google_refreshes_rewrite_an_expiry_string(tmp_path: Path) -> None:
+    """agy's RFC 3339 ``expiry`` moves on with its refresh; another provider's is its own."""
+    path = tmp_path / "auth.json"
+    atomic_json(
+        path,
+        {
+            "tokens": {
+                "access_token": "real-access",
+                "refresh_token": "real-refresh",
+                "expiry": "in a format of its own",
+            }
+        },
+    )
+    vault = CredentialVault(kind=HarnessKind.CODEX, seed="scope", auth_file=path)
+    vault.snapshot()
+    vault.refreshed({"access_token": "new-access", "expires_in": 3599}, "openai")
+    native = json.loads(path.read_text())
+    assert native["tokens"]["access_token"] == "new-access"
+    assert native["tokens"]["expiry"] == "in a format of its own"
+
+
+def test_only_google_refreshes_pass_a_client_secret_that_is_no_handle(tmp_path: Path) -> None:
+    path = tmp_path / "auth.json"
+    atomic_json(path, {"tokens": {"access_token": "real-access", "refresh_token": "real-refresh"}})
+    vault = CredentialVault(kind=HarnessKind.CODEX, seed="scope", auth_file=path)
+    _, virtual = vault.snapshot()
+    assert virtual is not None
+    with pytest.raises(UnsupportedCredential):
+        vault.refresh_request(
+            {
+                "refresh_token": virtual["tokens"]["refresh_token"],
+                "client_secret": "sandbox-chosen-secret",
+            },
+            "openai",
+        )
+
+
+def test_antigravity_api_key_alone_is_a_credential() -> None:
+    vault = CredentialVault(
+        kind=HarnessKind.ANTIGRAVITY, seed="scope", api_keys={"GEMINI_API_KEY": "real-key"}
+    )
+    env, document = vault.snapshot()
+    assert document is None
+    assert vault.substitute(env["GEMINI_API_KEY"], "google") == "real-key"
 
 
 def test_muse_api_key_uses_fixed_private_gateway_and_rejects_custom_origins(tmp_path: Path) -> None:

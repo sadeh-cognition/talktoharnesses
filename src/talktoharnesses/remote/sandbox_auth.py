@@ -69,6 +69,14 @@ AUTH_FILE_DEFAULTS: dict[HarnessKind, AuthFileSpec] = {
         Path(".prime/agent/auth.json"),
         "/home/agent/.prime/agent",
     ),
+    # agy's Google login (`agy` then "Log in with Google"); agy acp signs in
+    # from it silently, and refreshes it through the gateway.
+    HarnessKind.ANTIGRAVITY: AuthFileSpec(
+        "TTH_SANDBOX_ANTIGRAVITY_AUTH_FILE",
+        Path(".gemini/antigravity-cli/antigravity-oauth-token"),
+        "/home/agent/.gemini/antigravity-cli",
+        target_filename="antigravity-oauth-token",
+    ),
 }
 
 

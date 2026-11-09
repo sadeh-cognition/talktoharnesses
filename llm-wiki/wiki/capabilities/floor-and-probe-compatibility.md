@@ -19,7 +19,7 @@ Each harness packages one floor identity, published platforms, and adapter-owned
 
 ## Product value
 
-Consumers get a hard contract without a patch grid. A new CLI patch above the floor does not require a compatibility JSON edit to run. `SUPPORTED_HARNESSES.md` is aggregated from compatibility data owned by the seven split projects. `latest_verified` is advisory (`verified`, `behind_verified`, `ahead_of_verified`, `unknown`) and never fails a probe.
+Consumers get a hard contract without a patch grid. A new CLI patch above the floor does not require a compatibility JSON edit to run. `SUPPORTED_HARNESSES.md` is aggregated from compatibility data owned by each split project. `latest_verified` is advisory (`verified`, `behind_verified`, `ahead_of_verified`, `unknown`) and never fails a probe.
 
 ## Current implementation
 

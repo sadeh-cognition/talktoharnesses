@@ -7,7 +7,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 # Directory suffixes: the split for kind ``k`` lives at ``ROOT / f"tth-{k}"``.
-KINDS: tuple[str, ...] = ("grok", "cursor", "codex", "claude", "opencode", "prime-agent", "muse")
+KINDS: tuple[str, ...] = (
+    "grok",
+    "cursor",
+    "codex",
+    "claude",
+    "opencode",
+    "prime-agent",
+    "muse",
+    "antigravity",
+)
 
 
 def package_name(kind: str) -> str:

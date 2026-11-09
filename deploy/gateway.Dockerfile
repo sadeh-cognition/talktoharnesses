@@ -16,7 +16,7 @@ RUN uv sync --frozen --no-dev --extra gateway
 USER gateway
 ENV PATH=/app/.venv/bin:$PATH
 # The proxy refuses a policy with local services, or TTH_GATEWAY_LOG_DENIED_PATHS,
-# on a gateway image without the feature (remote/isolated_sandbox.py
-# GATEWAY_FEATURES_LABEL).
-LABEL io.talktoharnesses.gateway-features="local-services,denied-paths"
+# or a policy listing a kind added since the label (kind-<kind>), on a gateway
+# image without the feature (remote/isolated_sandbox.py GATEWAY_FEATURES_LABEL).
+LABEL io.talktoharnesses.gateway-features="local-services,denied-paths,kind-antigravity"
 ENTRYPOINT ["python", "-m", "talktoharnesses.gateway.server", "/state/config.json"]

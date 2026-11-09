@@ -190,6 +190,44 @@ PROVIDER_ROUTES = (
     *_routes("meta", META_API_HOST, ("/v1/responses", "/v1/chat/completions", "/v1/models")),
     ProviderRoute("meta", EgressRule(host=META_API_HOST, path="/muse-code/models")),
     *_routes("meta", "api.llama.com", ("/v1/chat/completions", "/v1/models")),
+    # Antigravity (agy) on a Google login: Gemini Code Assist's internal API. The
+    # ACP server uses the daily endpoint, the interactive CLI the stable one.
+    # Each method is its own path (``/v1internal:<method>``), so each is listed;
+    # telemetry, remote-control and sharing methods stay denied.
+    *(
+        _route
+        for host in ("cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com")
+        for _route in _routes(
+            "google",
+            host,
+            tuple(
+                f"/v1internal:{method}"
+                for method in (
+                    "loadCodeAssist",
+                    "onboardUser",
+                    "fetchAvailableModels",
+                    "fetchAdminControls",
+                    "fetchUserInfo",
+                    "listExperiments",
+                    "retrieveUserQuota",
+                    "retrieveUserQuotaSummary",
+                    "streamGenerateContent",
+                    "generateContent",
+                    "countTokens",
+                )
+            ),
+        )
+    ),
+    *_routes("google", "aicode.googleapis.com", ("/v1alpha:fetchConfig",)),
+    # The signed-in account's email, which agy's silent sign-in reads.
+    ProviderRoute("google", EgressRule(host="www.googleapis.com", path="/oauth2/v2/userinfo")),
+    ProviderRoute(
+        "google",
+        EgressRule(host="oauth2.googleapis.com", path="/token", methods=("POST",)),
+        TokenExchange.REFRESH,
+    ),
+    # Antigravity on a Gemini API key (GEMINI_API_KEY): the Gemini Developer API.
+    *_routes("google", "generativelanguage.googleapis.com", ("/v1beta/models", "/v1/models")),
 )
 
 KIND_PROVIDERS: dict[HarnessKind, frozenset[str]] = {
@@ -202,6 +240,7 @@ KIND_PROVIDERS: dict[HarnessKind, frozenset[str]] = {
         {"opencode", "opencode-go", "openai", "anthropic", "xai", "prime", "meta"}
     ),
     HarnessKind.PRIME_AGENT: frozenset({"openai", "anthropic", "xai", "prime"}),
+    HarnessKind.ANTIGRAVITY: frozenset({"google"}),
 }
 
 

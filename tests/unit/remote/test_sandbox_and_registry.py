@@ -785,6 +785,11 @@ def test_container_match_checks_managed_runtime_configuration(tmp_path: Path) ->
         (HarnessKind.OPENCODE, "/home/agent/.local/share/opencode", "auth.json"),
         (HarnessKind.PRIME_AGENT, "/home/agent/.prime/agent", "auth.json"),
         (HarnessKind.MUSE, "/home/agent/.config/muse", "auth.json"),
+        (
+            HarnessKind.ANTIGRAVITY,
+            "/home/agent/.gemini/antigravity-cli",
+            "antigravity-oauth-token",
+        ),
     ],
 )
 def test_seed_provider_auth_copies_only_auth_file(
@@ -862,6 +867,7 @@ def test_seed_provider_auth_rejects_missing_configured_file(tmp_path: Path) -> N
         (HarnessKind.CODEX, [".codex"], ["--codex"], ".codex/AGENTS.md"),
         (HarnessKind.GROK, [".codex", ".grok"], ["--codex"], ".grok/AGENTS.md"),
         (HarnessKind.MUSE, [".codex", ".config/muse"], ["--codex"], ".config/muse/AGENTS.md"),
+        (HarnessKind.ANTIGRAVITY, [".codex", ".gemini"], ["--codex"], ".gemini/GEMINI.md"),
         (HarnessKind.CURSOR, [".claude", ".cursor"], ["--agent", "cursor", "--auto-patch"], None),
         (
             HarnessKind.OPENCODE,
@@ -950,6 +956,7 @@ def rtk_home(tmp_path: Path) -> tuple[Path, Callable[[HarnessKind], None]]:
         (HarnessKind.CODEX, ".codex/AGENTS.md"),
         (HarnessKind.GROK, ".grok/AGENTS.md"),
         (HarnessKind.MUSE, ".config/muse/AGENTS.md"),
+        (HarnessKind.ANTIGRAVITY, ".gemini/GEMINI.md"),
     ],
 )
 def test_rtk_init_script_inlines_codex_rules_once(
