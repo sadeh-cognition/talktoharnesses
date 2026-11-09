@@ -484,9 +484,6 @@ async def test_docker_failures_become_sandbox_unavailable_reasons(
 ) -> None:
     manager = _scope(tmp_path)
     client: Any = Mock()
-    client.images.get.return_value.attrs = {
-        "Config": {"Labels": {GATEWAY_FEATURES_LABEL: "kind-antigravity"}}
-    }
     client.networks.get.side_effect = NotFound("scope-network")
     client.networks.create.side_effect = APIError(error_message)
     monkeypatch.setattr(manager, "_docker_client", _returning(client))

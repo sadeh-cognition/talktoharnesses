@@ -1705,3 +1705,21 @@ Against baseline `bc3e7f5` plus this working tree:
 - Updated [Deployment](operations/deployment.md),
   [Project sandbox policies](requirements/project-sandbox-policies.md) and
   [Report harness token usage](requirements/report-harness-token-usage.md).
+
+## [2026-11-09] maintain | Correct Antigravity capability and gateway documentation
+
+- Corrected the split Dockerfile wording in [Deployment](operations/deployment.md)
+  and the compatibility aggregation wording in
+  [Floor-and-probe compatibility](capabilities/floor-and-probe-compatibility.md)
+  to avoid fixed counts.
+- Corrected OpenCode MCP support in
+  [Unified harness adapters](capabilities/unified-harness-adapters.md) and
+  included Antigravity in the RTK rules cleanup described by
+  [Isolated harness runtimes](capabilities/isolated-harness-runtimes.md).
+  Usage-provider counts and historical live-gate statements remain unchanged.
+- Consolidated the Google gateway route description in
+  [Project sandbox policies](requirements/project-sandbox-policies.md),
+  covering every admitted route family from
+  `src/talktoharnesses/gateway/routes.py`; Deployment now points there.
+- Checked against repository baseline
+  `a1a6257366139aabf2ed323b3a19d7e5dfe16af6`.

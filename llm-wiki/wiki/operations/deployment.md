@@ -23,7 +23,7 @@ auth/contenttypes, `TALKTOHARNESSES_JWT_SIGNING_KEY` of at least 32 bytes not
 equal to `SECRET_KEY`, and SQLite FTS5 or PostgreSQL.
 
 Wrap ASGI with `talktoharnesses_lifespan`. The image's `serve` runs the
-migrations once before it serves; the package itself never auto-migrates. The repository provides seven split Dockerfiles and a build script, but no systemd units, Helm charts, or reverse-proxy templates.
+migrations once before it serves; the package itself never auto-migrates. The repository provides a split Dockerfile per harness kind (`tth-*/Dockerfile`, rendered by `scripts/render_dockerfiles.py`) and a build script, but no systemd units, Helm charts, or reverse-proxy templates.
 
 Initial client tokens are issued inside the trusted host. A host using the
 standard Django admin can enable `/admin/` and generate a token for an active
@@ -56,10 +56,11 @@ take the latest release, and the adapter validates agy's ACP messages
 strictly). The proxy seeds the agy Google login
 `~/.gemini/antigravity-cli/antigravity-oauth-token` when present
 (`TTH_SANDBOX_ANTIGRAVITY_AUTH_FILE` overrides the source) and forwards
-`GEMINI_API_KEY` as the fallback. The gateway admits Gemini Code Assist's model
-methods on `cloudcode-pa.googleapis.com` and `daily-cloudcode-pa.googleapis.com`,
-the token refresh on `oauth2.googleapis.com`, and the Gemini API for a key;
-agy's telemetry stays off. Deployment evidence: `src/talktoharnesses/gateway/routes.py`
+`GEMINI_API_KEY` as the fallback. The gateway's `google` provider admits only
+agy's model, sign-in and refresh routes, listed in
+[Project sandbox policies](../requirements/project-sandbox-policies.md) and
+defined in `src/talktoharnesses/gateway/routes.py`; agy's telemetry stays off.
+Deployment evidence: `src/talktoharnesses/gateway/routes.py`
 and `tth-antigravity/Dockerfile`.
 
 Sandboxes provision project environments themselves: a working directory's
