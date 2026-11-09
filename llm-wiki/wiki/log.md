@@ -1953,6 +1953,30 @@ message now preserves delivery uncertainty. The shared outcome-unknown writer
 retries only the state commit before publishing once and waking queued work;
 wake conflicts retry independently. The dated November 5 entry is historical.
 
+## [2026-11-08] ingest | Codex yolo runs with full access
+
+- Added [Codex yolo full access amendment](../raw/product/codex-yolo-full-access-amendment.md),
+  approved by the user after Agentbahn run 84, whose yolo Codex step could not
+  write uv's cache under workspace write.
+- Updated [Probe and Configure Harnesses](requirements/probe-and-configure-harnesses.md)
+  against `004358fdcff6d0c82b05bd49506bb8e8e79f9620` plus the working tree:
+  `canonical_codex_mode` selects `full_access` for a yolo harness without a
+  mode; a configured mode still decides.
+
+## [2026-11-08] ingest | Codex workspace write grants toolchain caches
+
+- Updated [Provider Adapters](architecture/provider-adapters.md) against
+  `004358fdcff6d0c82b05bd49506bb8e8e79f9620` plus the working tree: the Codex
+  workspace-write profile grants the toolchain cache directories
+  `TOOLCHAIN_ENV` points at `/data`, so `uv run` and `npm install` work in a
+  workspace-write session; the rest of `/data` stays read-only.
+- Added [Codex yolo full access withdrawal](../raw/product/codex-yolo-full-access-withdrawal.md):
+  the user withdrew the amendment recorded in the entry above before release.
+  `canonical_codex_mode`, the Codex adapter and their tests are back to the
+  committed behaviour, a yolo Codex harness without a mode runs with workspace
+  write, and [Probe and Configure Harnesses](requirements/probe-and-configure-harnesses.md)
+  is back to its committed text.
+
 ## [2026-11-08] repair | Align answer delivery requirements with outcome replay
 
 - Corrected [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md)
