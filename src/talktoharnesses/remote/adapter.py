@@ -89,6 +89,11 @@ class SplitEndpointProvider(Protocol):
 
 
 @runtime_checkable
+class SandboxPathProvider(Protocol):
+    def sandbox_path(self, kind: HarnessKind, directory: str) -> str: ...
+
+
+@runtime_checkable
 class WorkspaceSetupProvider(Protocol):
     """Optional: runs a working directory's repo-declared setup in the split's sandbox.
 
@@ -425,6 +430,17 @@ class RemoteHarnessAdapter:
     ) -> HarnessConfiguration:
         await self._bind_policy(configuration)
         configuration = configuration_for_split(configuration, await self._resolved_endpoint())
+        if isinstance(self._endpoints, SandboxPathProvider):
+            provider = self._endpoints
+            paths = await asyncio.to_thread(
+                lambda: tuple(
+                    provider.sandbox_path(self.kind, path)
+                    for path in (configuration.working_directory, *configuration.workspace_roots)
+                )
+            )
+            configuration = configuration.model_copy(
+                update={"working_directory": paths[0], "workspace_roots": paths[1:]}
+            )
         if self._scope is not None and configuration.mcp_servers:
             configuration = configuration.model_copy(
                 update={
@@ -649,16 +665,13 @@ class RemoteHarnessAdapter:
     ) -> None:
         """Deliver the answer, retrying while attempts may not reach the split.
 
-        The harness waits on the answer for as long as it takes, so an answer
-        lost on the way would stall the turn for good. Every split refuses a
-        second answer to one interaction with ``invalid_state``; after an
-        uncertain attempt that refusal means an earlier attempt got through
-        (or the interaction is gone with its turn), so delivery is done.
+        The split replays the original outcome for duplicate answers, so a
+        lost acknowledgement can be retried without another native submission.
+        Provider refusals, including INVALID_STATE, remain failures.
         """
         sid = self._require_session_id()
         path = f"/v1/sessions/{sid}/answers"
         body = answer.model_dump_json()
-        uncertain = False
         for delay in (*_ANSWER_RETRY_DELAYS, None):
             try:
                 await self._post(path, body)
@@ -673,17 +686,7 @@ class RemoteHarnessAdapter:
                     answer.interaction_id,
                     error.message,
                 )
-                uncertain = True
                 await self._sleep(delay)
-            except DomainError as error:
-                if uncertain and error.code is ErrorCode.INVALID_STATE:
-                    logger.info(
-                        "split already has no pending interaction %s; an earlier "
-                        "attempt delivered the answer",
-                        answer.interaction_id,
-                    )
-                    return
-                raise
 
     def events(
         self,

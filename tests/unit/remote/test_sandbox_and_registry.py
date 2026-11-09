@@ -27,6 +27,7 @@ from talktoharnesses.remote.sandbox import (
     SandboxConfig,
     SandboxManager,
     SandboxRecordData,
+    WorkspaceSetupFailed,
     WorkspaceSetupOutcome,
     WorkspaceSetupStarted,
     ensure_docker_cli_available,
@@ -1496,7 +1497,9 @@ async def test_prepare_workspace_maps_proxy_side_timeout(
     manager = SandboxManager(
         SandboxConfig(mount_roots=(str(tmp_path),), workspace_setup_timeout=0.01)
     )
-    monkeypatch.setattr("talktoharnesses.remote.sandbox._WORKSPACE_SETUP_GRACE", 0.01, raising=True)
+    monkeypatch.setattr(
+        "talktoharnesses.remote.workspace_preparation._WORKSPACE_SETUP_GRACE", 0.01, raising=True
+    )
 
     def hang(*args: Any, **kwargs: Any) -> WorkspaceSetupOutcome:
         import time
@@ -1521,7 +1524,9 @@ async def test_prepare_workspace_drops_progress_reported_after_it_returned(
     manager = SandboxManager(
         SandboxConfig(mount_roots=(str(tmp_path),), workspace_setup_timeout=0.01)
     )
-    monkeypatch.setattr("talktoharnesses.remote.sandbox._WORKSPACE_SETUP_GRACE", 0.01, raising=True)
+    monkeypatch.setattr(
+        "talktoharnesses.remote.workspace_preparation._WORKSPACE_SETUP_GRACE", 0.01, raising=True
+    )
     started_events: list[WorkspaceSetupStarted] = []
     finished = threading.Event()
 
@@ -1669,3 +1674,39 @@ async def test_disabled_workspace_setup_checks_nothing(tmp_path: Path) -> None:
     )
 
     assert await manager.prepare_workspace(HarnessKind.CODEX, str(tmp_path / "elsewhere")) is None
+
+
+@pytest.mark.parametrize("target", ["directory", "mount_root"])
+@pytest.mark.parametrize("failure", [PermissionError("denied"), OSError(5, "I/O failure")])
+async def test_workspace_inspection_failure_is_not_absence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, failure: OSError
+) -> None:
+    directory = _with_setup_script(tmp_path / "project")
+    manager = SandboxManager(SandboxConfig(mount_roots=(str(tmp_path),)))
+    original = Path.resolve
+    failing_path = directory if target == "directory" else tmp_path
+
+    def inspect(path: Path, *args: Any, **kwargs: Any) -> Path:
+        if path == failing_path:
+            raise failure
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", inspect)
+    with pytest.raises(WorkspaceSetupFailed) as excinfo:
+        await manager.prepare_workspace(HarnessKind.CODEX, str(directory))
+    assert excinfo.value.code is ErrorCode.WORKSPACE_SETUP_FAILED
+    assert excinfo.value.details["reason"] == "runner_error"
+    assert excinfo.value.working_directory == str(directory)
+    assert excinfo.value.__cause__ is failure
+
+
+async def test_disabled_setup_does_not_inspect_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = SandboxManager(SandboxConfig(workspace_setup_enabled=False))
+
+    def inspect(*args: Any, **kwargs: Any) -> Path:
+        raise AssertionError("disabled setup inspected a path")
+
+    monkeypatch.setattr(Path, "resolve", inspect)
+    assert await manager.prepare_workspace(HarnessKind.CODEX, str(tmp_path)) is None

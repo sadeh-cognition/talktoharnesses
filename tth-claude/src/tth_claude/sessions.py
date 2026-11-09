@@ -20,7 +20,7 @@ from uuid import UUID, uuid4
 from tth_types.adapter import HarnessAdapter, HarnessInteractionRequest, HarnessSession
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
-from tth_types.harness import LaunchSnapshot
+from tth_types.harness import InteractionAnswer, LaunchSnapshot
 from tth_types.split_api import (
     FRAME_END,
     FRAME_HARNESS_EVENT,
@@ -58,6 +58,11 @@ def _export_seen(adapter: HarnessAdapter) -> tuple[frozenset[str], frozenset[str
     return frozenset(), frozenset()
 
 
+def _answer_finished(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        task.exception()  # Retrieve failures even if the HTTP caller disconnected.
+
+
 @dataclass
 class SessionEntry:
     session_id: UUID
@@ -77,6 +82,25 @@ class SessionEntry:
     expiry: asyncio.Task[None] | None = None
     stream_attached: bool = False
     closed: bool = False
+
+    answers: dict[UUID, tuple[InteractionAnswer, asyncio.Task[None]]] = field(default_factory=dict)
+
+    async def answer_interaction(self, answer: InteractionAnswer) -> None:
+        """Replay the original outcome, including refusals, for a duplicate answer.
+
+        Shield delivery from a lost HTTP request so retries join the same native
+        submission instead of interpreting a provider error as acknowledgement.
+        """
+        prior = self.answers.get(answer.interaction_id)
+        if prior is None:
+            task = asyncio.create_task(self.adapter.answer_interaction(self.session, answer))
+            task.add_done_callback(_answer_finished)
+            self.answers[answer.interaction_id] = answer, task
+        else:
+            original, task = prior
+            if original != answer:
+                raise DomainError(ErrorCode.IDEMPOTENCY_CONFLICT, "interaction answer changed")
+        await asyncio.shield(task)
 
     def frame(self, event_name: str, data_json: str) -> Frame:
         frame_id = self.next_frame_id
@@ -227,6 +251,10 @@ class SessionStore:
         if entry is None or entry.closed:
             return
         entry.closed = True
+        deliveries = [task for _, task in entry.answers.values()]
+        for task in deliveries:
+            task.cancel()
+        await asyncio.gather(*deliveries, return_exceptions=True)
         entry.cancel_expiry()
         try:
             await asyncio.wait_for(

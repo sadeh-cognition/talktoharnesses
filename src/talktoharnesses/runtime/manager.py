@@ -8,6 +8,7 @@ import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from typing import Literal, Protocol, cast
 from uuid import UUID, uuid4
 
@@ -577,9 +578,10 @@ class RuntimeManager:
             await prepare_workspace(
                 plan.adapter,
                 configuration,
-                recorder=WorkspaceSetupRecorder(
-                    self._persistence,
-                    self._clock,
+                recorder_factory=partial(
+                    WorkspaceSetupRecorder,
+                    persistence=self._persistence,
+                    clock=self._clock,
                     conversation_id=conversation_id,
                     binding_id=binding.id,
                     worker_id=worker_id,
@@ -834,9 +836,10 @@ class RuntimeManager:
             await prepare_workspace(
                 adapter,
                 configuration,
-                recorder=WorkspaceSetupRecorder(
-                    self._persistence,
-                    self._clock,
+                recorder_factory=partial(
+                    WorkspaceSetupRecorder,
+                    persistence=self._persistence,
+                    clock=self._clock,
                     conversation_id=conversation_id,
                     binding_id=binding.id,
                     worker_id=worker_id,
@@ -1211,7 +1214,7 @@ class RuntimeManager:
             )
             # Candidates write no lifecycle rows, so workspace setup runs
             # without its events; a failure still rejects the candidate.
-            await prepare_workspace(plan.adapter, configuration, recorder=None)
+            await prepare_workspace(plan.adapter, configuration, recorder_factory=None)
             # Candidates always create a new native session; never resume.
             session = await _await_start_resume(
                 plan.adapter,

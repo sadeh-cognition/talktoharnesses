@@ -43,10 +43,12 @@ from talktoharnesses.remote.host_paths import (
 )
 from talktoharnesses.remote.sandbox_auth import AuthFileSpec as AuthFileSpec
 from talktoharnesses.remote.sandbox_auth import HostCredentials as HostCredentials
+from talktoharnesses.remote.sandbox_mounts import MountedPath, resolve_mount
 from talktoharnesses.remote.sandbox_workspace import TOOLCHAIN_ENV as TOOLCHAIN_ENV
 from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupFailed as WorkspaceSetupFailed
 from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupOutcome as WorkspaceSetupOutcome
 from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupStarted as WorkspaceSetupStarted
+from talktoharnesses.remote.workspace_preparation import WorkspacePreparation
 
 logger = logging.getLogger(__name__)
 
@@ -91,8 +93,6 @@ _MANAGED_ENV_KEYS = frozenset(
 
 _CONTAINER_PORT = 8010
 DEFAULT_WORKSPACE_SETUP_TIMEOUT = 900.0
-# Headroom over the runner's own deadline before the proxy gives up on the exec.
-_WORKSPACE_SETUP_GRACE = 60.0
 
 
 def _split_port_env(kind: HarnessKind) -> str:
@@ -300,15 +300,6 @@ def credentialed_kinds(environ: Mapping[str, str]) -> list[HarnessKind]:
     ]
 
 
-def _resolved_strictly(path: str) -> Path | None:
-    """Blocking; ``path`` with every symbolic link resolved, or ``None`` when
-    it does not exist or cannot be resolved."""
-    try:
-        return Path(path).resolve(strict=True)
-    except (OSError, RuntimeError):  # RuntimeError: a symlink loop before Python 3.13
-        return None
-
-
 def _retrieve_outcome(task: asyncio.Task[SplitEndpoint]) -> None:
     if not task.cancelled() and (error := task.exception()) is not None:
         logger.info("sandbox preparation failed: %r", error)
@@ -378,23 +369,13 @@ class SandboxManager:
     _prepare_tasks: dict[HarnessKind, asyncio.Task[SplitEndpoint]] = field(
         default_factory=dict[HarnessKind, asyncio.Task[SplitEndpoint]]
     )
-    _workspace_locks: dict[tuple[HarnessKind, str], asyncio.Lock] = field(
-        default_factory=dict[tuple[HarnessKind, str], asyncio.Lock]
-    )
+    _workspace_preparation: WorkspacePreparation | None = field(default=None, init=False)
 
     def _lock_for(self, kind: HarnessKind) -> asyncio.Lock:
         lock = self._locks.get(kind)
         if lock is None:
             lock = asyncio.Lock()
             self._locks[kind] = lock
-        return lock
-
-    def _workspace_lock_for(self, kind: HarnessKind, working_directory: str) -> asyncio.Lock:
-        key = (kind, working_directory)
-        lock = self._workspace_locks.get(key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._workspace_locks[key] = lock
         return lock
 
     def _port_for(self, kind: HarnessKind) -> int:
@@ -433,57 +414,16 @@ class SandboxManager:
         """Host roots bind-mounted into every sandbox (patched by live gates)."""
         return self.config.mount_roots
 
+    def _resolve_mount(self, kind: HarnessKind, directory: str) -> MountedPath:
+        return resolve_mount(kind, directory, self._mount_roots())
+
+    def sandbox_path(self, kind: HarnessKind, directory: str) -> str:
+        """The admitted path spelled where the sandbox actually binds it."""
+        return self._resolve_mount(kind, directory).sandbox
+
     def _require_mounted(self, kind: HarnessKind, required_paths: tuple[str, ...]) -> None:
-        """Reject paths a sandbox cannot see before any Docker work happens."""
-        roots = tuple(Path(root) for root in self._mount_roots())
-        for raw in required_paths:
-            path = Path(raw)
-            if any(path.is_relative_to(root) for root in roots):
-                continue
-            raise self._not_mounted(kind, raw)
-
-    def _not_mounted(self, kind: HarnessKind, raw: str) -> DomainError:
-        return DomainError(
-            ErrorCode.SANDBOX_PATH_NOT_MOUNTED,
-            f"{raw} is not mounted into the {kind.value} sandbox",
-            details={
-                "kind": kind.value,
-                "path": raw,
-                "mount_roots": [str(Path(root)) for root in self._mount_roots()],
-                "reason": "path_not_mounted",
-            },
-        )
-
-    def _setup_target(self, kind: HarnessKind, directory: str) -> str | None:
-        """Blocking; ``directory`` as the sandbox sees it (below the mount root
-        that binds it, with links below that root resolved), or ``None`` when
-        there is nothing to set up there.
-
-        Every spelling of one directory (a trailing slash, a link to it, its
-        resolved path) yields the same string, so they share one lock and one
-        stamp. The root keeps the spelling the sandbox binds it at, since a
-        root that is itself a link is bound at the link's path. A directory
-        that does not exist yet (a companion worktree created later, say) or
-        has no setup script needs no run, so the sandbox is not asked. A
-        directory outside every root is refused: by its resolved path when it
-        exists, by its spelling when it does not.
-        """
-        resolved = _resolved_strictly(directory)
-        if resolved is None:
-            # Nothing there to resolve against: only its spelling can place it.
-            if any(Path(directory).is_relative_to(root) for root in self._mount_roots()):
-                return None
-            raise self._not_mounted(kind, directory)
-        for root in self._mount_roots():
-            resolved_root = _resolved_strictly(root)
-            if resolved_root is not None and resolved.is_relative_to(resolved_root):
-                spelling = Path(root) / resolved.relative_to(resolved_root)
-                break
-        else:
-            raise self._not_mounted(kind, directory)
-        if not (resolved / sandbox_workspace.SETUP_FILE).is_file():
-            return None
-        return str(spelling)
+        for directory in required_paths:
+            self.sandbox_path(kind, directory)
 
     async def endpoint(
         self,
@@ -514,7 +454,7 @@ class SandboxManager:
         self, kind: HarnessKind, required_paths: tuple[str, ...]
     ) -> SplitEndpoint | asyncio.Task[SplitEndpoint]:
         """The kind's healthy endpoint, else the task preparing it, started if none runs."""
-        self._require_mounted(kind, required_paths)
+        await asyncio.to_thread(self._require_mounted, kind, required_paths)
         async with self._lock_for(kind):
             cached = self._endpoints.get(kind)
             if cached is not None:
@@ -558,79 +498,23 @@ class SandboxManager:
         redaction_patterns: tuple[str, ...] = (),
         on_started: Callable[[WorkspaceSetupStarted], None] | None = None,
     ) -> WorkspaceSetupOutcome | None:
-        """Run the working directory's ``.tth/setup.sh`` in the kind's sandbox.
-
-        The directory is spelled as the sandbox mounts it first (see
-        :meth:`_setup_target`), so every spelling of it shares one lock and
-        one stamp. Returns ``None`` when workspace setup is disabled or the
-        sandbox binds the directory read-only, and an ``absent`` outcome
-        without entering the sandbox when the directory or its script does
-        not exist. Callers resolve the kind's endpoint first so the container
-        is running and healthy. Raises ``DomainError(SANDBOX_PATH_NOT_MOUNTED)``
-        for a directory that resolves outside the mount roots and
-        ``DomainError(WORKSPACE_SETUP_FAILED)`` on any setup failure.
-        """
+        """Delegate repo-declared setup after the caller resolves the endpoint."""
         if not self.config.workspace_setup_enabled:
             return None
-        target = await asyncio.to_thread(self._setup_target, kind, working_directory)
-        if target is None:
-            return sandbox_workspace.WorkspaceSetupOutcome(
-                status="absent", working_directory=working_directory
+        if self._workspace_preparation is None:
+            self._workspace_preparation = WorkspacePreparation(
+                resolve=self._resolve_mount,
+                writable=self._setup_writable,
+                run=self._run_workspace_setup,
+                timeout=self.config.workspace_setup_timeout,
             )
-        working_directory = target
-        if not self._setup_writable(working_directory):
-            # Setup writes into the tree it provisions (.venv, node_modules),
-            # which a read-only bind refuses: a dependency the policy shares
-            # read-only is provisioned by whoever owns it.
-            logger.info(
-                "workspace setup skipped for %s: the %s sandbox binds it read-only",
-                working_directory,
-                kind.value,
-            )
-            return None
-        timeout = self.config.workspace_setup_timeout
-        loop = asyncio.get_running_loop()
-        # Contract with the caller: ``on_started`` never fires after this
-        # coroutine has returned. The worker thread outlives a cancelled or
-        # timed-out await (a thread cannot be cancelled), so its callback is
-        # dropped here rather than left for every caller to guard against.
-        active = True
-
-        def deliver(event: WorkspaceSetupStarted) -> None:
-            if active and on_started is not None:
-                on_started(event)
-
-        def started(event: WorkspaceSetupStarted) -> None:
-            if active:
-                loop.call_soon_threadsafe(deliver, event)
-
-        try:
-            async with self._workspace_lock_for(kind, working_directory):
-                try:
-                    return await asyncio.wait_for(
-                        asyncio.to_thread(
-                            self._run_workspace_setup,
-                            kind,
-                            working_directory,
-                            timeout=timeout,
-                            redaction_patterns=redaction_patterns,
-                            on_started=started,
-                        ),
-                        timeout + _WORKSPACE_SETUP_GRACE,
-                    )
-                except TimeoutError:
-                    raise sandbox_workspace.WorkspaceSetupFailed(
-                        "timeout",
-                        kind=kind,
-                        working_directory=working_directory,
-                        message=f"workspace setup for {working_directory} did not finish in time",
-                    ) from None
-        finally:
-            active = False
+        return await self._workspace_preparation.prepare(
+            kind, working_directory, redaction_patterns=redaction_patterns, on_started=on_started
+        )
 
     def _setup_writable(self, working_directory: str) -> bool:
         """Whether this sandbox binds ``working_directory``, as
-        :meth:`_setup_target` spells it, writable; every mount root is
+        the mount resolver spells it, writable; every mount root is
         writable here."""
         del working_directory
         return True

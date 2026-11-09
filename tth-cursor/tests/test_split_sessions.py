@@ -158,3 +158,100 @@ async def test_a_new_session_for_the_same_binding_replaces_the_orphan(
     assert len(get_session_store()) == 1
     assert (await client.delete(f"/v1/sessions/{first.session_id}")).status_code == 404
     await get_session_store().close(second.session_id)
+
+
+@pytest.mark.parametrize("failure", [False, True])
+async def test_duplicate_answer_replays_original_outcome(
+    fake_adapter: FakeAdapter, tmp_path: Any, monkeypatch: pytest.MonkeyPatch, failure: bool
+) -> None:
+    from tth_types.enums import ErrorCode
+    from tth_types.errors import DomainError
+    from tth_types.harness import InteractionAnswer
+
+    calls = 0
+
+    async def answer_once(session: Any, answer: InteractionAnswer) -> None:
+        nonlocal calls
+        calls += 1
+        if failure:
+            raise DomainError(ErrorCode.INVALID_STATE, "approval decision unavailable")
+
+    monkeypatch.setattr(fake_adapter, "answer_interaction", answer_once)
+    client = AsyncClient()
+    sid = (await _create(client, _request(str(tmp_path)))).session_id
+    answer = InteractionAnswer(interaction_id=uuid4())
+    path = f"/v1/sessions/{sid}/answers"
+    for _ in range(2):
+        response = await client.post(
+            path, data=answer.model_dump_json(), content_type="application/json"
+        )
+        assert response.status_code == (422 if failure else 204)
+        if failure:
+            assert (
+                SplitError.model_validate_json(response.content).code
+                == ErrorCode.INVALID_STATE.value
+            )
+    assert calls == 1
+    await get_session_store().close(sid, reason="closed")
+
+
+async def test_answer_delivery_survives_a_lost_http_caller(
+    fake_adapter: FakeAdapter, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tth_types.harness import InteractionAnswer
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def slow_answer(session: Any, answer: InteractionAnswer) -> None:
+        nonlocal calls
+        calls += 1
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(fake_adapter, "answer_interaction", slow_answer)
+    client = AsyncClient()
+    sid = (await _create(client, _request(str(tmp_path)))).session_id
+    entry = get_session_store().get(sid)
+    answer = InteractionAnswer(interaction_id=uuid4())
+    caller = asyncio.create_task(entry.answer_interaction(answer))
+    await asyncio.wait_for(entered.wait(), 1)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    release.set()
+    response = await client.post(
+        f"/v1/sessions/{sid}/answers",
+        data=answer.model_dump_json(),
+        content_type="application/json",
+    )
+    assert response.status_code == 204
+    assert calls == 1
+    await get_session_store().close(sid, reason="closed")
+
+
+async def test_changed_duplicate_answer_is_refused(
+    fake_adapter: FakeAdapter, tmp_path: Any
+) -> None:
+    from tth_types.enums import ApprovalDecision, ErrorCode
+    from tth_types.harness import InteractionAnswer
+
+    client = AsyncClient()
+    sid = (await _create(client, _request(str(tmp_path)))).session_id
+    answer = InteractionAnswer(interaction_id=uuid4(), decision=ApprovalDecision.ALLOW_ONCE)
+    path = f"/v1/sessions/{sid}/answers"
+    response = await client.post(
+        path, data=answer.model_dump_json(), content_type="application/json"
+    )
+    assert response.status_code == 204
+    changed = answer.model_copy(update={"decision": ApprovalDecision.DENY})
+    response = await client.post(
+        path, data=changed.model_dump_json(), content_type="application/json"
+    )
+    assert response.status_code == 409
+    assert (
+        SplitError.model_validate_json(response.content).code
+        == ErrorCode.IDEMPOTENCY_CONFLICT.value
+    )
+    assert len(fake_adapter.answers) == 1
+    await get_session_store().close(sid, reason="closed")
