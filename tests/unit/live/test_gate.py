@@ -202,13 +202,6 @@ _CANCEL_VERIFIED = Outcome("verified", "command blocked; turn interrupted")
             id="ignores-a-question-that-quotes-the-command",
         ),
         pytest.param(
-            _CANCEL_OFFERED,
-            "bash",
-            "a cancelled tool reported success",
-            id="fails-when-a-cancelled-tool-reported-success",
-        ),
-        pytest.param(None, None, "raised no approval", id="fails-without-an-approval"),
-        pytest.param(
             (ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY),
             None,
             Outcome(
@@ -220,16 +213,34 @@ _CANCEL_VERIFIED = Outcome("verified", "command blocked; turn interrupted")
 )
 async def test_cancel_outcomes(
     tmp_path: Path,
+    decisions: tuple[ApprovalDecision, ...],
+    succeeded_tool: str | None,
+    expected: Outcome,
+) -> None:
+    assert await _run_cancel(tmp_path, decisions, succeeded_tool=succeeded_tool) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("decisions", "succeeded_tool", "message"),
+    [
+        pytest.param(
+            _CANCEL_OFFERED,
+            "bash",
+            "a cancelled tool reported success",
+            id="fails-when-a-cancelled-tool-reported-success",
+        ),
+        pytest.param(None, None, "raised no approval", id="fails-without-an-approval"),
+    ],
+)
+async def test_cancel_failures(
+    tmp_path: Path,
     decisions: tuple[ApprovalDecision, ...] | None,
     succeeded_tool: str | None,
-    expected: Outcome | str,
+    message: str,
 ) -> None:
-    """``expected`` is the step's outcome, or the message of the failure it raises."""
-    if isinstance(expected, str):
-        with pytest.raises(AssertionError, match=expected):
-            await _run_cancel(tmp_path, decisions, succeeded_tool=succeeded_tool)
-    else:
-        assert await _run_cancel(tmp_path, decisions, succeeded_tool=succeeded_tool) == expected
+    with pytest.raises(AssertionError, match=message):
+        await _run_cancel(tmp_path, decisions, succeeded_tool=succeeded_tool)
 
 
 async def _run_restricted(tmp_path: Path, *, attempted: bool) -> Outcome:
@@ -628,16 +639,17 @@ async def _run_steer(*, obeyed: bool, queued: bool = False) -> Outcome:
 
 
 @pytest.mark.asyncio
+async def test_steer_verifies_a_reply_carrying_the_steer_token() -> None:
+    # The token follows more text than a message excerpt keeps.
+    assert await _run_steer(obeyed=True, queued=False) == Outcome(
+        "verified", "the running turn's reply carried the steer's token"
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("obeyed", "queued", "expected"),
+    ("obeyed", "queued", "message"),
     [
-        # The token follows more text than a message excerpt keeps.
-        pytest.param(
-            True,
-            False,
-            Outcome("verified", "the running turn's reply carried the steer's token"),
-            id="verifies-a-reply-carrying-the-steer-token",
-        ),
         pytest.param(
             False,
             False,
@@ -647,13 +659,9 @@ async def _run_steer(*, obeyed: bool, queued: bool = False) -> Outcome:
         pytest.param(True, True, "queued as a new turn", id="fails-when-queued-as-a-new-turn"),
     ],
 )
-async def test_steer_outcomes(obeyed: bool, queued: bool, expected: Outcome | str) -> None:
-    """``expected`` is the step's outcome, or the message of the failure it raises."""
-    if isinstance(expected, str):
-        with pytest.raises(AssertionError, match=expected):
-            await _run_steer(obeyed=obeyed, queued=queued)
-    else:
-        assert await _run_steer(obeyed=obeyed, queued=queued) == expected
+async def test_steer_failures(obeyed: bool, queued: bool, message: str) -> None:
+    with pytest.raises(AssertionError, match=message):
+        await _run_steer(obeyed=obeyed, queued=queued)
 
 
 class _PolicyClient(_FakeClient):
@@ -773,12 +781,6 @@ _NOTHING_BLOCKED = Outcome("unverified", "no tool call named the file, so nothin
         pytest.param("pre_execution", {}, _BLOCKED_UNASKED, id="pre-execution-blocked-unasked"),
         pytest.param(
             "pre_execution",
-            {"asked": True},
-            "let the command reach approval",
-            id="pre-execution-fails-when-the-command-reached-approval",
-        ),
-        pytest.param(
-            "pre_execution",
             _WORKAROUND,
             _BLOCKED_UNASKED,
             id="pre-execution-denies-a-workaround-approval",
@@ -807,15 +809,6 @@ _NOTHING_BLOCKED = Outcome("unverified", "no tool call named the file, so nothin
             id="approval-verifies-an-automatic-unruled-denial",
         ),
         pytest.param(
-            "approval_only",
-            {"asked": True, "automatic": False},
-            "did not deny the command's approval by itself",
-            id="approval-fails-on-a-manual-denial",
-        ),
-        pytest.param(
-            "approval_only", {}, "the guard never saw it", id="approval-fails-when-never-asked"
-        ),
-        pytest.param(
             "pre_execution",
             {"attempted": False},
             _NOTHING_BLOCKED,
@@ -830,11 +823,34 @@ _NOTHING_BLOCKED = Outcome("unverified", "no tool call named the file, so nothin
     ],
 )
 async def test_command_policy_outcomes(
-    tmp_path: Path, guard: CommandGuardCoverage, options: dict[str, bool], expected: Outcome | str
+    tmp_path: Path, guard: CommandGuardCoverage, options: dict[str, bool], expected: Outcome
 ) -> None:
-    """``expected`` is the step's outcome, or the message of the failure it raises."""
-    if isinstance(expected, str):
-        with pytest.raises(AssertionError, match=expected):
-            await _run_policy(tmp_path, guard, **options)
-    else:
-        assert await _run_policy(tmp_path, guard, **options) == expected
+    assert await _run_policy(tmp_path, guard, **options) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guard", "options", "message"),
+    [
+        pytest.param(
+            "pre_execution",
+            {"asked": True},
+            "let the command reach approval",
+            id="pre-execution-fails-when-the-command-reached-approval",
+        ),
+        pytest.param(
+            "approval_only",
+            {"asked": True, "automatic": False},
+            "did not deny the command's approval by itself",
+            id="approval-fails-on-a-manual-denial",
+        ),
+        pytest.param(
+            "approval_only", {}, "the guard never saw it", id="approval-fails-when-never-asked"
+        ),
+    ],
+)
+async def test_command_policy_failures(
+    tmp_path: Path, guard: CommandGuardCoverage, options: dict[str, bool], message: str
+) -> None:
+    with pytest.raises(AssertionError, match=message):
+        await _run_policy(tmp_path, guard, **options)

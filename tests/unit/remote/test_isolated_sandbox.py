@@ -571,43 +571,52 @@ def test_derived_image_is_built_before_the_scope_lock_is_taken(
     assert json.loads(manager.layout.image_file.read_text())["base_image"] == "tth-codex:latest"
 
 
-@pytest.mark.parametrize(
-    ("labels", "admitted"),
-    [
-        pytest.param(None, False, id="no-labels"),
-        pytest.param({}, False, id="empty-labels"),
-        pytest.param({docker_ops.COMMAND_GUARD_LABEL: "other"}, False, id="other-hook"),
-        pytest.param(
-            {docker_ops.COMMAND_GUARD_LABEL: docker_ops.COMMAND_GUARD_HOOK},
-            True,
-            id="declares-its-hook",
-        ),
-    ],
-)
-def test_policy_scope_admits_only_a_grok_image_that_declares_its_command_guard_hook(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    labels: dict[str, str] | None,
-    admitted: bool,
-) -> None:
-    """Images are never rebuilt; a stale one would run Grok's commands unguarded."""
+def _grok_image_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, labels: dict[str, str] | None
+) -> tuple[SandboxManager, Mock]:
+    """A policy scope whose present Grok image carries ``labels``."""
     manager = _scope(tmp_path)
     client = Mock()
     client.images.get.return_value.attrs = {"Config": {"Labels": labels}}
     monkeypatch.setattr(manager, "_docker_client", _returning(client))
     monkeypatch.setattr(SandboxManager, "_ensure_image", _base_image_present)
+    return manager, client
 
-    if admitted:
-        manager._ensure_image(HarnessKind.GROK)
-    else:
-        with pytest.raises(DomainError) as refused:
-            manager._ensure_image(HarnessKind.GROK)
-        assert refused.value.code is ErrorCode.SANDBOX_UNAVAILABLE
-        assert refused.value.details == {"kind": "grok", "reason": "image_outdated"}
-        assert "rebuild" in public_message(refused.value.code, details=refused.value.details)
+
+def test_policy_scope_admits_a_grok_image_that_declares_its_command_guard_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, client = _grok_image_scope(
+        tmp_path, monkeypatch, {docker_ops.COMMAND_GUARD_LABEL: docker_ops.COMMAND_GUARD_HOOK}
+    )
+
+    manager._ensure_image(HarnessKind.GROK)
     # Kinds without an image hook are not inspected.
     manager._ensure_image(HarnessKind.CODEX)
 
+    client.images.get.assert_called_once_with("tth-grok:latest")
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        pytest.param(None, id="no-labels"),
+        pytest.param({}, id="empty-labels"),
+        pytest.param({docker_ops.COMMAND_GUARD_LABEL: "other"}, id="other-hook"),
+    ],
+)
+def test_policy_scope_refuses_a_grok_image_without_its_command_guard_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, labels: dict[str, str] | None
+) -> None:
+    """Images are never rebuilt; a stale one would run Grok's commands unguarded."""
+    manager, client = _grok_image_scope(tmp_path, monkeypatch, labels)
+
+    with pytest.raises(DomainError) as refused:
+        manager._ensure_image(HarnessKind.GROK)
+
+    assert refused.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+    assert refused.value.details == {"kind": "grok", "reason": "image_outdated"}
+    assert "rebuild" in public_message(refused.value.code, details=refused.value.details)
     client.images.get.assert_called_once_with("tth-grok:latest")
 
 

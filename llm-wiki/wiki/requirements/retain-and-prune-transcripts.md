@@ -47,9 +47,9 @@ No gap remains against ADR 0006.
 ## Test evidence
 
 - `tests/unit/django/test_cleanup_command.py`
-- `tests/test_docs_ops.py::test_documented_cleanup_command_is_importable`
 - `tests/unit/application/test_retention_cleanup.py`
 - `tests/unit/application/test_retention_cutoff.py`
+- `tests/test_django_persistence.py` (`test_unfenced_session_rotation_updates_the_active_binding_row`: the rotation commits retention makes without a worker fence)
 
 ## Related
 

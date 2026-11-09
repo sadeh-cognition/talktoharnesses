@@ -109,3 +109,54 @@ def test_lint_wiki_enforces_requirement_sections(tmp_path: Path) -> None:
         "missing section: Test evidence",
         "missing section: Related",
     }
+
+
+def write_cited_repository(repository: Path) -> Path:
+    tests = repository / "tests"
+    tests.mkdir(parents=True)
+    (tests / "test_kept.py").write_text(
+        "def test_kept():\n    pass\n\n\nclass TestGroup:\n    async def test_async_kept(self):\n"
+        "        pass\n"
+    )
+    # Tests under hidden and dependency directories are not the repository's.
+    (repository / ".venv").mkdir()
+    (repository / ".venv" / "test_vendored.py").write_text("def test_vendored():\n    pass\n")
+    vault = repository / "llm-wiki"
+    write_page(vault, "Home.md", title="Home", body="[Requirement](wiki/requirements/example.md)")
+    write_page(
+        vault,
+        "wiki/requirements/example.md",
+        title="Example Requirement",
+        page_type="requirement",
+        status="implemented",
+        body="\n\n".join(
+            (
+                "## Intent\n\n`test_cited_outside_the_evidence` is not checked.",
+                "## Current behavior",
+                "## Gap",
+                "## Acceptance criteria",
+                "## Implementation evidence\n\n- `src/missing.py`",
+                "## Test evidence\n\n"
+                "- `tests/test_kept.py` (`test_kept`, `test_async_kept`, `test_gone`)\n"
+                "- `tests/test_removed.py`, `test_command_check.py` in both splits\n"
+                "- `tests/test_kept.py::test_also_gone`, `test_kept[case]`, `test_vendored`",
+                "## Related\n\n[Home](../../Home.md)",
+            )
+        ),
+    )
+    return vault
+
+
+def test_lint_wiki_reports_test_evidence_the_repository_no_longer_has(tmp_path: Path) -> None:
+    vault = write_cited_repository(tmp_path)
+
+    issues = lint_wiki(vault, tmp_path)
+
+    assert [(issue.code, issue.message) for issue in issues] == [
+        ("missing-test", "test evidence names a test no file defines: test_also_gone"),
+        ("missing-test", "test evidence names a test no file defines: test_gone"),
+        ("missing-test", "test evidence names a test no file defines: test_vendored"),
+        ("missing-test-file", "test evidence names a missing file: tests/test_removed.py"),
+    ]
+    # Without a repository the vault is linted on its own.
+    assert lint_wiki(vault) == []

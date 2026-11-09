@@ -9,7 +9,7 @@ from uuid import UUID
 
 import pytest
 from tests.runtime.memory_persistence import MemoryPersistence
-from tests.unit.application.conftest import RecordingPublisher, grok_service
+from tests.unit.application.service_doubles import RecordingPublisher, grok_service
 
 from talktoharnesses.application.interaction_broker import InteractionBroker
 from talktoharnesses.application.service import TalkToHarnessesService

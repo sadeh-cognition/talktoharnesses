@@ -9,7 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from tests.runtime.conftest import FakeAdapter, ResumingSdkAdapter, make_state
+from tests.runtime.fakes import FakeAdapter, ResumingSdkAdapter, make_state
 from tests.runtime.memory_persistence import MemoryPersistence
 
 from talktoharnesses.domain import DomainError, ErrorCode, HarnessKind

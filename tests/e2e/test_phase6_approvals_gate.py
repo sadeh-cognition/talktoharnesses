@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from django.test import Client
-from tests.e2e.conftest import json_request, serve
+from tests.http_service import install_service, json_request
 
 from talktoharnesses.application.service import TalkToHarnessesService
 from talktoharnesses.django.auth import issue_token_sync, owner_id_for_user
@@ -39,7 +39,7 @@ def _now() -> datetime:
 
 @pytest.fixture
 def service(db: Any) -> Iterator[TalkToHarnessesService]:
-    yield from serve(AdapterRegistry(), clock=_now, worker_id="e2e-p6")
+    yield from install_service(AdapterRegistry(), clock=_now, worker_id="e2e-p6")
 
 
 @pytest.mark.django_db(transaction=True)

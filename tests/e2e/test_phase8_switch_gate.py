@@ -16,8 +16,8 @@ from typing import Any
 import pytest
 from django.contrib.auth import get_user_model
 from django.test import Client
-from tests.e2e.conftest import json_request, serve
-from tests.runtime.conftest import FakeAdapter
+from tests.http_service import install_service, json_request
+from tests.runtime.fakes import FakeAdapter
 from tests.worker_fixtures import mark_worker_ready
 
 from talktoharnesses.application.service import TalkToHarnessesService
@@ -49,7 +49,7 @@ def service(db: Any) -> Iterator[TalkToHarnessesService]:
     registry = AdapterRegistry()
     registry.register(HarnessKind.GROK, lambda: _SwitchAdapter(HarnessKind.GROK))  # type: ignore[arg-type]
     registry.register(HarnessKind.CODEX, lambda: _SwitchAdapter(HarnessKind.CODEX))  # type: ignore[arg-type]
-    yield from serve(registry, clock=_now, worker_id="e2e-p8", prepare=mark_worker_ready)
+    yield from install_service(registry, clock=_now, worker_id="e2e-p8", prepare=mark_worker_ready)
 
 
 def _create_probed_harness(client: Client, header: str, name: str, kind: str) -> str:

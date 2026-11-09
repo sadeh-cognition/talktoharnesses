@@ -1,4 +1,4 @@
-"""Provider-neutral adapter contract suite over a fake MSP host."""
+"""Provider-neutral adapter contract suite over fake native transports."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import asyncio
 from uuid import uuid4
 
 import pytest
-from tests.fakes import capabilities_for, config_for, make_adapter_factory
 from tth_types.adapter import (
     ResumeSessionRequest,
     StartSessionRequest,
@@ -16,6 +15,7 @@ from tth_types.adapter import (
 from tth_types.enums import HarnessKind
 from tth_types.harness import LaunchSnapshot
 
+from tests.fakes import capabilities_for, config_for, make_adapter_factory
 from tth_muse import __version__
 
 PROVIDER_KINDS = (HarnessKind.MUSE,)
@@ -23,13 +23,15 @@ PROVIDER_KINDS = (HarnessKind.MUSE,)
 
 def _launch(kind: HarnessKind) -> LaunchSnapshot:
     caps = capabilities_for(kind)
+    config = config_for(kind)
     return LaunchSnapshot(
         resolved_executable=None,
         harness_version=caps.version,
-        working_directory="/tmp",
+        working_directory=config.working_directory,
         adapter_version=__version__,
         capabilities=caps,
-        model="default",
+        model=config.model,
+        mode=config.mode,
     )
 
 
@@ -38,6 +40,7 @@ def kind(request: pytest.FixtureRequest) -> HarnessKind:
     return request.param  # type: ignore[no-any-return]
 
 
+@pytest.mark.asyncio
 async def test_probe_start_resume_submit_terminal_steer_interrupt_close_isolation(
     kind: HarnessKind,
     monkeypatch: pytest.MonkeyPatch,
@@ -82,11 +85,13 @@ async def test_probe_start_resume_submit_terminal_steer_interrupt_close_isolatio
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hello"))
     steered = await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="more"))
-    # With steer support the fake may complete before steer (False means
+    assert isinstance(steered, bool)
+    # With steer support fakes may complete before steer (False means
     # orchestration queues), so only the unsupported case is pinned.
     if not caps.supports_steer:
         assert steered is False
 
+    # Terminal without requiring a final assistant message.
     saw_terminal = False
 
     async def _drain_terminal() -> None:
@@ -133,7 +138,7 @@ async def test_probe_start_resume_submit_terminal_steer_interrupt_close_isolatio
             launch=launch,
         )
     )
-    assert s_a.binding_id != s_b.binding_id
+    assert s_a.native_session_id != s_b.native_session_id
     await a.close(s_a)
     await b.close(s_b)
     await adapter2.close(resumed)

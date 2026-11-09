@@ -117,7 +117,10 @@ uv run host/manage.py wiki_lint --root /path/to/talktoharnesses/llm-wiki
 ```
 
 The deterministic linter checks metadata, titles, links, duplicate titles,
-requirement sections, and orphan pages. A semantic review must additionally inspect:
+requirement sections, and orphan pages. When the vault sits in a git checkout,
+it also checks that every repository path and backticked `test_*` name in a
+page's `Test evidence` section still exists, so rename or remove a cited test
+together with its citations. A semantic review must additionally inspect:
 
 - stale claims after code or requirement changes;
 - contradictions across pages;

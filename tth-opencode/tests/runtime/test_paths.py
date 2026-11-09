@@ -247,26 +247,6 @@ def test_check_ownership_dispatches_windows(
     assert called == [exe]
 
 
-def test_ownership_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    exe = tmp_path / "tool"
-    exe.write_text("#!/bin/sh\n", encoding="utf-8")
-    exe.chmod(0o755)
-
-    class Stat:
-        st_uid = 0
-        st_mode = 0o100755
-        st_gid = 0
-
-    def stat_mismatch(self: Path) -> Stat:
-        return Stat()
-
-    monkeypatch.setattr(Path, "stat", stat_mismatch)
-    monkeypatch.setattr(paths_mod.os, "geteuid", lambda: 1)
-    with pytest.raises(DomainError) as exc:
-        paths_mod._check_ownership(exe)
-    assert exc.value.code is ErrorCode.EXECUTABLE_OWNER_MISMATCH
-
-
 def test_resolve_launch_paths_ok(workdir: Path, owned_python: Path) -> None:
     exe, wd, roots = resolve_launch_paths(
         executable_path=str(owned_python),

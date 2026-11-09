@@ -465,27 +465,30 @@ async def test_concurrent_endpoint_calls_share_one_prepare(
     assert prepares == 1
 
 
-@pytest.mark.parametrize(
-    ("docker", "kind", "details"),
-    [
-        ("/usr/local/bin/docker", None, None),
-        (None, None, {"reason": "docker_unavailable"}),
-        (None, HarnessKind.GROK, {"reason": "docker_unavailable", "kind": "grok"}),
-    ],
-    ids=["returns-path", "fails-closed", "fails-closed-with-kind"],
-)
-def test_ensure_docker_cli_available(
+def test_ensure_docker_cli_available_returns_the_docker_path(
     monkeypatch: pytest.MonkeyPatch,
-    docker: str | None,
-    kind: HarnessKind | None,
-    details: dict[str, str] | None,
 ) -> None:
-    monkeypatch.setattr(shutil, "which", {"docker": docker}.get)
-    if details is None:
-        assert ensure_docker_cli_available(kind) == docker
-        return
+    monkeypatch.setattr(shutil, "which", {"docker": "/usr/local/bin/docker"}.get)
+
+    assert ensure_docker_cli_available(None) == "/usr/local/bin/docker"
+
+
+@pytest.mark.parametrize(
+    ("kind", "details"),
+    [
+        (None, {"reason": "docker_unavailable"}),
+        (HarnessKind.GROK, {"reason": "docker_unavailable", "kind": "grok"}),
+    ],
+    ids=["fails-closed", "fails-closed-with-kind"],
+)
+def test_ensure_docker_cli_available_fails_closed_without_docker(
+    monkeypatch: pytest.MonkeyPatch, kind: HarnessKind | None, details: dict[str, str]
+) -> None:
+    monkeypatch.setattr(shutil, "which", {}.get)
+
     with pytest.raises(DomainError) as excinfo:
         ensure_docker_cli_available(kind)
+
     assert excinfo.value.code is ErrorCode.SANDBOX_UNAVAILABLE
     assert excinfo.value.details == details
 

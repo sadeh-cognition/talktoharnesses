@@ -127,12 +127,13 @@ def test_sdist_contains_license_readme_and_package_data(dist_dir: Path) -> None:
             assert any(n.endswith(f"django/migrations/{name}") for n in names), name
 
 
-def test_core_wheel_and_client_extra_install_without_django(dist_dir: Path) -> None:
-    # The client extra only names httpx, a core dependency (remote adapters), so
-    # one install of the extra covers the core wheel too.
+@pytest.mark.parametrize("extra", ["", "[client]"], ids=["core", "client"])
+def test_core_wheel_and_client_extra_install_without_django(dist_dir: Path, extra: str) -> None:
+    # httpx is a core dependency (remote adapters), so the client imports from the
+    # bare wheel too; installing the bare wheel on its own keeps that true.
     wheel = _wheel(dist_dir)
     _run_isolated(
-        f"talktoharnesses[client] @ {wheel.as_uri()}",
+        f"talktoharnesses{extra} @ {wheel.as_uri()}",
         """
 import asyncio
 from importlib.util import find_spec

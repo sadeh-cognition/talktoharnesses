@@ -15,7 +15,7 @@ from typing import Any, cast
 
 import pytest
 from django.test import Client
-from tests.e2e.conftest import json_request, serve
+from tests.http_service import install_service, json_request
 from tests.worker_fixtures import mark_worker_ready
 
 from talktoharnesses.application.service import TalkToHarnessesService
@@ -36,7 +36,7 @@ def _ready(svc: TalkToHarnessesService) -> None:
 
 @pytest.fixture
 def service(db: Any) -> Iterator[TalkToHarnessesService]:
-    yield from serve(AdapterRegistry(), clock=_now, worker_id="e2e", prepare=_ready)
+    yield from install_service(AdapterRegistry(), clock=_now, worker_id="e2e", prepare=_ready)
 
 
 @pytest.mark.django_db(transaction=True)

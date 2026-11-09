@@ -9,7 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from tests.runtime.conftest import (
+from tests.runtime.fakes import (
     FakeAdapter,
     MemoryPersistence,
     SeedReply,

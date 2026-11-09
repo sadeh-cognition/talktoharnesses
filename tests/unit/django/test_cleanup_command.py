@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC
 from io import StringIO
 from unittest.mock import AsyncMock, patch
 
@@ -67,6 +68,9 @@ async def test_cleanup_composition_uses_default_registry() -> None:
     ):
         await cmd._cleanup()
     assert run.await_count == 1
+    # Retention cutoffs are tz-aware, so the command's clock must be too.
+    clock = run.call_args.args[2]
+    assert clock().tzinfo is UTC
     registry = runtime_cls.call_args.args[1]
     assert HarnessKind.CODEX in registry.kinds()
     assert HarnessKind.GROK in registry.kinds()

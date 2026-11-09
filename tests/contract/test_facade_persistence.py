@@ -257,3 +257,56 @@ async def test_django_snapshot_includes_selected_turn_children_in_canonical_orde
     plan_page = await p.page_plans(state.conversation.id, "owner")
     assert [tool.id for tool in tool_page.items] == [second_tool_id, first_tool_id]
     assert [plan.id for plan in plan_page.items] == [second_plan_id, first_plan_id]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.asyncio
+async def test_django_snapshot_keeps_newest_20_user_anchored_turns_in_order() -> None:
+    from talktoharnesses.django.models import MessageRecord, TurnRecord
+    from talktoharnesses.django.persistence import DjangoPersistence
+    from talktoharnesses.domain.enums import MessageRole, TurnStatus
+
+    p = DjangoPersistence()
+    state = _idle("owner")
+    await p.save_snapshot(state)
+    cid = state.conversation.id
+    for i in range(25):
+        turn_id = uuid4()
+        message_id = uuid4()
+        created_at = _now() + timedelta(seconds=i)
+        await TurnRecord.objects.acreate(
+            turn_id=turn_id,
+            conversation_id=cid,
+            status=TurnStatus.COMPLETED.value,
+            user_message_id=message_id,
+            created_at=created_at,
+            order_index=2 * i + 1,
+        )
+        await MessageRecord.objects.acreate(
+            message_id=message_id,
+            conversation_id=cid,
+            turn_id=turn_id,
+            role=MessageRole.USER.value,
+            text=f"msg {i}",
+            completed=True,
+            created_at=created_at,
+            order_index=2 * i + 1,
+        )
+        # A tool-only turn after each user turn must not push user turns out.
+        await TurnRecord.objects.acreate(
+            turn_id=uuid4(),
+            conversation_id=cid,
+            status=TurnStatus.COMPLETED.value,
+            user_message_id=None,
+            created_at=created_at + timedelta(milliseconds=1),
+            order_index=2 * i + 2,
+        )
+
+    snapshot = await p.get_conversation_snapshot(cid, "owner")
+
+    assert len(snapshot.detail.turns) == 20
+    assert all(turn.user_message_id is not None for turn in snapshot.detail.turns)
+    texts = {message.id: message.text for message in snapshot.detail.messages}
+    assert [texts[turn.user_message_id] for turn in snapshot.detail.turns] == [  # type: ignore[index]
+        f"msg {i}" for i in range(5, 25)
+    ]

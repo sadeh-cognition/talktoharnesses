@@ -906,6 +906,39 @@ async def test_fenced_session_rotation_and_stale_owner() -> None:
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
+async def test_unfenced_session_rotation_updates_the_active_binding_row() -> None:
+    """Retention rotates sessions with no worker or fence (application/retention.py)."""
+    from talktoharnesses.django.models import ConversationBindingRecord
+
+    persistence = DjangoPersistence()
+    state = _bound_state("owner", datetime.now(UTC))
+    assert state.binding is not None
+    await persistence.save_snapshot(state)
+    version = state.conversation.version
+
+    await persistence.commit_session_rotation(
+        state.conversation.id,
+        version,
+        native_session_id="rotated-native",
+        session_model="model-2",
+        launch_snapshot=None,
+    )
+    rotated_row = await ConversationBindingRecord.objects.aget(binding_id=state.binding.id)
+    assert rotated_row.native_session_id == "rotated-native"
+    assert rotated_row.requires_session_recreation is False
+    assert rotated_row.session_model == "model-2"
+
+    await persistence.commit_rotation_requires_recreation(state.conversation.id, version)
+    marked_row = await ConversationBindingRecord.objects.aget(binding_id=state.binding.id)
+    assert marked_row.requires_session_recreation is True
+
+    with pytest.raises(DomainError) as conflict:
+        await persistence.commit_rotation_requires_recreation(state.conversation.id, version + 1)
+    assert conflict.value.code is ErrorCode.OPTIMISTIC_CONFLICT
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.asyncio
 async def test_commit_transcript_import_and_export_edges() -> None:
     from talktoharnesses.application.handoff import HandoffDocument, HandoffMessage, HandoffTool
     from talktoharnesses.django.models import MessageRecord, ToolRecord, TurnRecord

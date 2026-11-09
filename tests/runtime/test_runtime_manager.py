@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
-from tests.runtime.conftest import (
+from tests.runtime.fakes import (
     FakeAdapter,
     MemoryPersistence,
     ResumingSdkAdapter,

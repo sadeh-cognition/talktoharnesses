@@ -9,9 +9,9 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from tests.runtime.conftest import FakeAdapter, SeedReply
+from tests.runtime.fakes import FakeAdapter, SeedReply
 from tests.runtime.memory_persistence import MemoryPersistence
-from tests.unit.application.conftest import RecordingPublisher
+from tests.unit.application.service_doubles import RecordingPublisher
 
 from talktoharnesses.application.handoff import (
     HANDOFF_BEGIN,

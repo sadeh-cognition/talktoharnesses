@@ -9,9 +9,9 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from tests.runtime.conftest import FakeAdapter
+from tests.runtime.fakes import FakeAdapter
 from tests.runtime.memory_persistence import MemoryPersistence
-from tests.unit.application.conftest import (
+from tests.unit.application.service_doubles import (
     GrokProbeAdapter,
     RecordingPublisher,
     grok_service,
@@ -952,19 +952,25 @@ async def test_close_runtime_on_non_owning_worker_refuses(tmp_path: Path) -> Non
 @pytest.mark.asyncio
 async def test_close_runtime_ignores_expired_lease_of_other_worker(tmp_path: Path) -> None:
     """A dead worker's stale lease holds no runtime; closing is an idempotent no-op."""
-    _service_a, persistence, _runtime_a, _adapter, cid = await _live_runtime_service(tmp_path)
-    # worker-a's process row is still live, but its lease has expired.
-    assert await persistence.has_live_process(cid)
-    persistence.ownership[cid] = ("worker-a", 1, _now() - timedelta(seconds=1))
+    _service_a, persistence, runtime_a, _adapter, cid = await _live_runtime_service(tmp_path)
     registry = AdapterRegistry()
     registry.register(HarnessKind.OPENCODE, FakeAdapter)
     runtime_b = RuntimeManager(persistence, registry, clock=_now)
-    service_b = TalkToHarnessesService(persistence, registry, RecordingPublisher(), _now, runtime_b)
-    service_b._worker_id = "worker-b"
+    try:
+        # worker-a's process row is still live, but its lease has expired.
+        assert await persistence.has_live_process(cid)
+        persistence.ownership[cid] = ("worker-a", 1, _now() - timedelta(seconds=1))
+        service_b = TalkToHarnessesService(
+            persistence, registry, RecordingPublisher(), _now, runtime_b
+        )
+        service_b._worker_id = "worker-b"
 
-    await service_b.close_runtime("owner", cid)
+        await service_b.close_runtime("owner", cid)
 
-    assert "session_closed" not in {event.type for event in persistence.events[cid]}
+        assert "session_closed" not in {event.type for event in persistence.events[cid]}
+    finally:
+        await runtime_b.shutdown()
+        await runtime_a.shutdown()
 
 
 @pytest.mark.asyncio

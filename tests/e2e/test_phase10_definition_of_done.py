@@ -14,8 +14,8 @@ from uuid import UUID, uuid4
 
 import pytest
 from django.test import Client
-from tests.e2e.conftest import serve
-from tests.runtime.conftest import FakeAdapter
+from tests.http_service import install_service
+from tests.runtime.fakes import FakeAdapter
 
 from talktoharnesses.application.service import TalkToHarnessesService
 from talktoharnesses.application.worker_coordinator import WorkerPhase
@@ -157,7 +157,7 @@ def service(db: Any) -> Iterator[TalkToHarnessesService]:
     FakeAdapter.instances.clear()
     registry = AdapterRegistry()
     registry.register(HarnessKind.GROK, _Phase10Adapter)  # type: ignore[arg-type]
-    yield from serve(registry, clock=_now, worker_id="p10", prepare=_run_worker)
+    yield from install_service(registry, clock=_now, worker_id="p10", prepare=_run_worker)
 
 
 async def _execute_command(

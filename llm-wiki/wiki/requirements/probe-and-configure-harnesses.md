@@ -129,11 +129,11 @@ No gap remains against the documented floor-and-probe contract.
 - `tth-types/tests/test_wire_contract.py` (`test_capabilities_list_every_provider_their_models_name`)
 - `tth-*/tests/harness/test_compatibility.py`
 - `tth-*/tests/runtime/test_paths.py`
-- `tests/unit/django/test_api.py` (`test_create_harness_rejects_executable_path`)
+- `tests/unit/django/test_api.py` (`test_create_harness_rejects_an_invalid_configuration`, case `executable-path`)
 - `tests/unit/django/test_sandbox_store.py`
 - `tests/live/test_*_sandbox_live.py` (`tests/live/test_opencode_sandbox_live.py` requires a labelled `opencode` provider)
 - `tests/test_render_supported.py`
-- `tests/unit/application/test_service_tier.py`, `tests/unit/remote/test_remote_adapter.py` (`test_probe_refuses_a_tier_the_model_does_not_offer`), `tests/unit/django/test_api.py` (`test_create_harness_service_tier_round_trip`), `tth-codex/tests/harness/test_probe.py` (`test_probe_advertises_each_models_service_tiers`, `test_codex_model_discovery_skips_a_tier_without_an_id`, `test_a_non_standard_catalog_default_tier_also_offers_standard`), `tth-codex/tests/harness/test_adapter.py` (`test_start_and_resume_run_on_the_configured_service_tier`, `test_a_turn_model_without_the_threads_tier_is_refused_up_front`, `test_resume_skips_a_recorded_model_without_the_threads_tier`), `tth-codex/tests/harness/test_broker_client.py`
+- `tests/unit/application/test_service_tier.py`, `tests/unit/remote/test_remote_adapter.py` (`test_probe_refuses_a_tier_the_model_does_not_offer`), `tests/unit/django/test_api.py` (`test_create_harness_configuration_round_trip`, case `service-tier`), `tth-codex/tests/harness/test_probe.py` (`test_probe_advertises_each_models_service_tiers`, `test_codex_model_discovery_skips_a_tier_without_an_id`, `test_a_non_standard_catalog_default_tier_also_offers_standard`), `tth-codex/tests/harness/test_adapter.py` (`test_start_and_resume_run_on_the_configured_service_tier`, `test_a_turn_model_without_the_threads_tier_is_refused_up_front`, `test_resume_skips_a_recorded_model_without_the_threads_tier`), `tth-codex/tests/harness/test_broker_client.py`
 
 ## Related
 

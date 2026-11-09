@@ -9,9 +9,9 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from tests.runtime.conftest import FakeAdapter, SeedReply
+from tests.runtime.fakes import FakeAdapter, SeedReply
 from tests.runtime.memory_persistence import MemoryPersistence
-from tests.unit.application.conftest import RecordingPublisher
+from tests.unit.application.service_doubles import RecordingPublisher
 from tth_types.sandbox import (
     SandboxPolicy,
     SandboxPolicyRef,
@@ -333,38 +333,23 @@ def _with_second_switch(
     return state.model_copy(update={"commands": {**state.commands, second.id: second}})
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("change", "warning", "switched"),
-    [
-        # The retained history the candidate was seeded with is gone.
-        (
-            _prune_retained_history,
-            ProviderWarningPayload(message="concurrent retention commit"),
-            False,
-        ),
-        # The outgoing runtime can commit a silence warning while the candidate
-        # is seeded; the handoff the candidate got is still the conversation's.
-        (_keep, _SILENCE, True),
-        # Only what committing events moves is retried over; an archive or
-        # another accepted switch is a change the switch did not decide on.
-        (_archived, _SILENCE, False),
-        (_with_second_switch, _SILENCE, False),
-    ],
-    ids=["retained-history-pruned", "silence-warning", "archived", "second-switch"],
-)
-async def test_switch_over_a_commit_that_landed_while_seeding(
+async def _switch_over_a_commit_while_seeding(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     change: Callable[[MemoryPersistence, ConversationState], ConversationState],
     warning: ProviderWarningPayload,
-    switched: bool,
-) -> None:
+) -> tuple[
+    TalkToHarnessesService, MemoryPersistence, UUID, ConversationState, list[str], _SwitchAdapter
+]:
+    """Run a switch whose candidate is seeded while ``change`` and ``warning`` commit.
+
+    Returns the service, persistence, conversation, its snapshot before the
+    switch, the published switch events and the candidate adapter.
+    """
     service, persistence, publisher, adapters = _service(tmp_path)
     cid, target_id = await _conversation_on_grok(service, tmp_path)
     _seed_retained_turn(persistence, cid)
     before = await persistence.get_worker_snapshot(cid)
-    assert before.binding is not None
     original_seed = service._runtime.seed_candidate
 
     async def seed_then_change(candidate: object, handoff: str) -> None:
@@ -383,22 +368,75 @@ async def test_switch_over_a_commit_that_landed_while_seeding(
 
     await service.processor._execute_command(claimed)
 
-    after = await persistence.get_worker_snapshot(cid)
-    assert after.binding is not None
-    switch_events = [e.type for e in publisher.events if e.type.startswith("harness_switch")]
     assert persistence.commands[claimed.id].status is CommandStatus.SETTLED
+    switch_events = [e.type for e in publisher.events if e.type.startswith("harness_switch")]
     (candidate_adapter,) = adapters[created:]
-    if switched:
-        assert after.binding.kind is HarnessKind.CODEX
-        assert switch_events == ["harness_switched"]
-        assert candidate_adapter.closed is False
-        assert any(e.type == "provider_warning" for e in persistence.events[cid])
-    else:
-        assert after.binding.id == before.binding.id
-        assert switch_events == ["harness_switch_failed"]
-        assert candidate_adapter.closed is True
-    if change is _prune_retained_history:
-        assert (await persistence.read_retained_handoff(cid)).entries == ()
+    return service, persistence, cid, before, switch_events, candidate_adapter
+
+
+@pytest.mark.asyncio
+async def test_switch_commits_over_a_warning_committed_while_seeding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The outgoing runtime can commit a silence warning while the candidate is
+    # seeded; the handoff the candidate got is still the conversation's.
+    (
+        service,
+        persistence,
+        cid,
+        _before,
+        switch_events,
+        candidate,
+    ) = await _switch_over_a_commit_while_seeding(tmp_path, monkeypatch, _keep, _SILENCE)
+
+    after = await persistence.get_worker_snapshot(cid)
+    assert after.binding is not None and after.binding.kind is HarnessKind.CODEX
+    assert switch_events == ["harness_switched"]
+    assert candidate.closed is False
+    assert any(e.type == "provider_warning" for e in persistence.events[cid])
+    assert len((await persistence.read_retained_handoff(cid)).entries) == 1
+    await service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "warning", "retained_entries"),
+    [
+        # The retained history the candidate was seeded with is gone.
+        (
+            _prune_retained_history,
+            ProviderWarningPayload(message="concurrent retention commit"),
+            0,
+        ),
+        # Only what committing events moves is retried over; an archive or
+        # another accepted switch is a change the switch did not decide on.
+        (_archived, _SILENCE, 1),
+        (_with_second_switch, _SILENCE, 1),
+    ],
+    ids=["retained-history-pruned", "archived", "second-switch"],
+)
+async def test_switch_fails_over_a_change_committed_while_seeding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: Callable[[MemoryPersistence, ConversationState], ConversationState],
+    warning: ProviderWarningPayload,
+    retained_entries: int,
+) -> None:
+    (
+        service,
+        persistence,
+        cid,
+        before,
+        switch_events,
+        candidate,
+    ) = await _switch_over_a_commit_while_seeding(tmp_path, monkeypatch, change, warning)
+
+    after = await persistence.get_worker_snapshot(cid)
+    assert before.binding is not None and after.binding is not None
+    assert after.binding.id == before.binding.id
+    assert switch_events == ["harness_switch_failed"]
+    assert candidate.closed is True
+    assert len((await persistence.read_retained_handoff(cid)).entries) == retained_entries
     await service.stop()
 
 

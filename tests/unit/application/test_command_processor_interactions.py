@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from tests.runtime.memory_persistence import MemoryPersistence
-from tests.unit.application.conftest import RecordingPublisher
+from tests.unit.application.service_doubles import RecordingPublisher
 
 from talktoharnesses.application.command_processor import CommandProcessor
 from talktoharnesses.application.delta_batcher import DeltaBatcher

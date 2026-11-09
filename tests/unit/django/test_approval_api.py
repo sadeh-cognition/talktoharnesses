@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import json
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from django.contrib.auth import get_user_model
 from django.test import Client
+from tests.http_service import create_two_users, install_service, json_request
 
 from talktoharnesses.application.service import TalkToHarnessesService
 from talktoharnesses.django.auth import issue_token_sync, owner_id_for_user
@@ -28,6 +28,7 @@ from talktoharnesses.domain.models import (
     PendingInteraction,
     StructuredQuestionPayload,
 )
+from talktoharnesses.providers.registry import AdapterRegistry
 
 
 def _now() -> datetime:
@@ -35,28 +36,15 @@ def _now() -> datetime:
 
 
 @pytest.fixture
+def service(db: Any) -> Iterator[TalkToHarnessesService]:
+    # The approval routes need no ready worker, and the service clock matches
+    # the interactions these tests seed at _now().
+    yield from install_service(AdapterRegistry(), clock=_now, worker_id="test")
+
+
+@pytest.fixture
 def two_users(db: Any) -> tuple[Any, Any]:
-    User: Any = get_user_model()
-    a = User.objects.create_user(username="rule-a", password="x")
-    b = User.objects.create_user(username="rule-b", password="x")
-    return a, b
-
-
-def _json(
-    client: Client,
-    method: str,
-    path: str,
-    payload: dict[str, Any] | None = None,
-    **headers: str,
-) -> Any:
-    data = json.dumps(payload) if payload is not None else None
-    request: Any = getattr(client, method)
-    return request(
-        path,
-        data=data,
-        content_type="application/json" if payload is not None else None,
-        **headers,
-    )
+    return create_two_users("rule")
 
 
 def _auth(user: Any) -> str:
@@ -64,7 +52,7 @@ def _auth(user: Any) -> str:
 
 
 def _create_harness(client: Client, header: str) -> str:
-    harness = _json(
+    harness = json_request(
         client,
         "post",
         "/api/v1/harnesses",
@@ -76,7 +64,7 @@ def _create_harness(client: Client, header: str) -> str:
 
 
 def _create_conversation(client: Client, header: str, harness_id: str) -> UUID:
-    conv = _json(
+    conv = json_request(
         client,
         "post",
         "/api/v1/conversations",
@@ -138,7 +126,9 @@ def test_approval_rule_crud_and_cursors(service: TalkToHarnessesService, two_use
     header = _auth(user_a)
     client = Client()
 
-    created = _json(client, "post", "/api/v1/approval-rules", _RULE_BODY, HTTP_AUTHORIZATION=header)
+    created = json_request(
+        client, "post", "/api/v1/approval-rules", _RULE_BODY, HTTP_AUTHORIZATION=header
+    )
     assert created.status_code == 201, created.content
     rule_id = created.json()["id"]
     assert created.json()["decision"] == "allow"
@@ -152,7 +142,7 @@ def test_approval_rule_crud_and_cursors(service: TalkToHarnessesService, two_use
     assert listed.status_code == 200
     assert len(listed.json()["items"]) == 1
 
-    replaced = _json(
+    replaced = json_request(
         client,
         "put",
         f"/api/v1/approval-rules/{rule_id}",
@@ -181,7 +171,7 @@ def test_rule_and_audit_cross_owner_are_404(
     header_b = _auth(user_b)
     client = Client()
 
-    created = _json(
+    created = json_request(
         client, "post", "/api/v1/approval-rules", _RULE_BODY, HTTP_AUTHORIZATION=header_a
     )
     assert created.status_code == 201
@@ -226,7 +216,7 @@ def test_resolve_create_and_allow_and_audit_list(
         ),
     )
 
-    resolve = _json(
+    resolve = json_request(
         client,
         "post",
         f"/api/v1/conversations/{cid}/interactions/{interaction.id}/resolve",
@@ -244,7 +234,7 @@ def test_resolve_create_and_allow_and_audit_list(
     cmd = resolve.json()
     assert cmd["kind"] == "answer_interaction"
 
-    again = _json(
+    again = json_request(
         client,
         "post",
         f"/api/v1/conversations/{cid}/interactions/{interaction.id}/resolve",
@@ -275,7 +265,7 @@ def test_rule_validation_422(service: TalkToHarnessesService, two_users: Any) ->
     user_a, _ = two_users
     header = _auth(user_a)
     client = Client()
-    bad = _json(
+    bad = json_request(
         client,
         "post",
         "/api/v1/approval-rules",
@@ -303,7 +293,7 @@ def test_draft_update_and_all_decisions_and_structured_question(
     # Draft then resolve.
     cid = _create_conversation(client, header, harness_id)
     interaction = _seed_interaction(service, cid, owner, "draft-1", approval)
-    draft = _json(
+    draft = json_request(
         client,
         "patch",
         f"/api/v1/conversations/{cid}/interactions/{interaction.id}/draft",
@@ -313,7 +303,7 @@ def test_draft_update_and_all_decisions_and_structured_question(
     assert draft.status_code == 200, draft.content
     assert draft.json()["draft"] == {"note": "maybe"}
     assert "provider_correlation" not in draft.json()
-    resp = _json(
+    resp = json_request(
         client,
         "post",
         f"/api/v1/conversations/{cid}/interactions/{interaction.id}/resolve",
@@ -325,7 +315,7 @@ def test_draft_update_and_all_decisions_and_structured_question(
     for decision in ("allow_once", "deny", "cancel"):
         cid = _create_conversation(client, header, harness_id)
         inter = _seed_interaction(service, cid, owner, f"k-{decision}", approval)
-        resp = _json(
+        resp = json_request(
             client,
             "post",
             f"/api/v1/conversations/{cid}/interactions/{inter.id}/resolve",
@@ -344,7 +334,7 @@ def test_draft_update_and_all_decisions_and_structured_question(
         "q1",
         StructuredQuestionPayload(questions=(CanonicalQuestion(id="q1", question="ok?"),)),
     )
-    resolved = _json(
+    resolved = json_request(
         client,
         "post",
         f"/api/v1/conversations/{cid}/interactions/{q.id}/resolve",

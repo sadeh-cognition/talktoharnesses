@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from uuid import uuid4
 
 import pytest
@@ -22,14 +23,15 @@ PROVIDER_KINDS = (HarnessKind.GROK,)
 
 def _launch(kind: HarnessKind) -> LaunchSnapshot:
     caps = capabilities_for(kind)
+    config = config_for(kind)
     return LaunchSnapshot(
         resolved_executable=None,
         harness_version=caps.version,
-        working_directory="/tmp",
+        working_directory=config.working_directory,
         adapter_version=__version__,
         capabilities=caps,
-        model="default",
-        mode="default",
+        model=config.model,
+        mode=config.mode,
     )
 
 
@@ -83,6 +85,7 @@ async def test_probe_start_resume_submit_terminal_steer_interrupt_close_isolatio
     turn_id = uuid4()
     await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hello"))
     steered = await adapter.steer(session, SteerRequest(turn_id=turn_id, prompt="more"))
+    assert isinstance(steered, bool)
     # With steer support fakes may complete before steer (False means
     # orchestration queues), so only the unsupported case is pinned.
     if not caps.supports_steer:
@@ -103,8 +106,6 @@ async def test_probe_start_resume_submit_terminal_steer_interrupt_close_isolatio
             }:
                 saw_terminal = True
                 return
-
-    import asyncio
 
     await asyncio.wait_for(_drain_terminal(), timeout=2.0)
     assert saw_terminal

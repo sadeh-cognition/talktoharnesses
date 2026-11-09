@@ -1110,7 +1110,6 @@ async def test_answer_permission_posts_the_decision(
     decision: ApprovalDecision,
     expected_posts: list[tuple[str, dict[str, Any] | None]],
 ) -> None:
-    from tth_types.events import TurnInterruptedPayload
     from tth_types.harness import InteractionAnswer
 
     monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", _probe_opencode)
@@ -1130,22 +1129,41 @@ async def test_answer_permission_posts_the_decision(
         InteractionAnswer(interaction_id=event.payload.interaction_id, decision=decision),
     )
     assert client.posts[posted:] == expected_posts
+    await adapter.close(session)
 
-    if decision is ApprovalDecision.CANCEL:
-        await adapter._dispatch_sse(
-            None,
-            json.dumps(
-                {
-                    "type": "session.error",
-                    "properties": {
-                        "sessionID": "sess-1",
-                        "error": {"name": "MessageAbortedError", "data": {"message": "aborted"}},
-                    },
-                }
-            ),
-        )
-        interrupted = await asyncio.wait_for(anext(adapter.events(session)), timeout=1.0)
-        assert isinstance(interrupted, TurnInterruptedPayload)
+
+@pytest.mark.asyncio
+async def test_cancelled_permission_ends_the_aborted_turn_as_interrupted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tth_types.events import TurnInterruptedPayload
+    from tth_types.harness import InteractionAnswer
+
+    monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", _probe_opencode)
+    client = FakeHttpClient("http://127.0.0.1")
+    adapter, session, event = await _started_with_permission(client, 19521)
+    await adapter.answer_interaction(
+        session,
+        InteractionAnswer(
+            interaction_id=event.payload.interaction_id, decision=ApprovalDecision.CANCEL
+        ),
+    )
+
+    # OpenCode reports the abort the cancel sent as a session error.
+    await adapter._dispatch_sse(
+        None,
+        json.dumps(
+            {
+                "type": "session.error",
+                "properties": {
+                    "sessionID": "sess-1",
+                    "error": {"name": "MessageAbortedError", "data": {"message": "aborted"}},
+                },
+            }
+        ),
+    )
+    interrupted = await asyncio.wait_for(anext(adapter.events(session)), timeout=1.0)
+    assert isinstance(interrupted, TurnInterruptedPayload)
     await adapter.close(session)
 
 
