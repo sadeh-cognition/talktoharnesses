@@ -33,8 +33,22 @@ def _sdk() -> SimpleNamespace:
         async def get_server_info(self) -> dict[str, object]:
             return {
                 "models": [
-                    {"value": "default", "displayName": "Default (recommended)"},
-                    {"value": "sonnet", "displayName": "Sonnet"},
+                    {
+                        "value": "default",
+                        "displayName": "Default (recommended)",
+                        "description": "Opus 5.5 · Best for everyday, complex tasks",
+                    },
+                    {
+                        "value": "sonnet",
+                        "displayName": "Sonnet",
+                        "description": "Sonnet 5.5 · Efficient for routine tasks",
+                    },
+                    {
+                        "value": "claude-opus-4-8",
+                        "displayName": "Opus 4.8",
+                        "description": "Best for everyday, complex tasks",
+                    },
+                    {"value": "haiku", "displayName": "Haiku"},
                 ]
             }
 
@@ -67,8 +81,10 @@ async def test_bundled_cli_probe_success_and_import_edges(
     assert release.cli_source == "bundled"
     assert caps.kind is HarnessKind.CLAUDE
     assert [(model.id, model.label) for model in caps.models] == [
-        ("default", "Default (recommended)"),
-        ("sonnet", "Sonnet"),
+        ("default", "Default (recommended) · Opus 5.5"),
+        ("sonnet", "Sonnet 5.5"),
+        ("claude-opus-4-8", "Opus 4.8"),
+        ("haiku", "Haiku"),
     ]
     # bypassPermissions belongs to yolo and is not offered as a mode.
     assert [(mode.id, mode.label) for mode in caps.modes] == [
