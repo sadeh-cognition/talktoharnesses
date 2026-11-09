@@ -1988,3 +1988,15 @@ wake conflicts retry independently. The dated November 5 entry is historical.
   updated the answer-delivery test location, and recorded atomic terminal
   settlement and queued-submit release after runtime retirement.
 - Updated the product map and wiki index to surface the replay contract.
+
+## [2026-11-09] maintain | Serialize workspace setup across harness kinds
+
+- [Provision Sandbox Workspaces](requirements/provision-sandbox-workspaces.md),
+  inspected against `cceed02092fdad55b3a89827455cb7b62c9ae6a6` plus the working
+  tree: `workspace_runner` now also takes a `flock` on the working directory,
+  which every kind's sandbox shares through the bind mount, so two kinds no
+  longer run one directory's `.tth/setup.sh` at the same time (Agentbahn's
+  `npm ci` emptied `node_modules` under another kind's install). A filesystem
+  that cannot lock a directory runs without it. The Gap section no longer lists
+  the unserialized cross-kind setups; the lock awaits approval as an
+  implementation choice. `deploy/README.md` describes it.
