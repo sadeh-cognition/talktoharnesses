@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from datetime import UTC, datetime
 from typing import Any, TypedDict
 from uuid import UUID, uuid4
@@ -147,6 +147,23 @@ class _FenceCommitKwargs(TypedDict, total=False):
 
 
 _PendingHarnessInput = tuple[HarnessEvent, datetime, EventOrigin]
+
+
+async def _finish_answer_cleanup(cleanup: Coroutine[Any, Any, None]) -> None:
+    """Keep cleanup owned by the command, including across repeated cancellation."""
+    task = asyncio.create_task(cleanup)
+    cancellation = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+    # Propagate cleanup failures (especially STALE_OWNER) through the command's
+    # handler. The command retains its conversation lock and stays tracked by
+    # stop/ownership-loss cleanup until retirement and settlement have finished.
+    task.result()
+    if cancellation is not None:
+        raise cancellation
 
 
 # What committing events moves, which a switch does not decide on: the version
@@ -376,13 +393,13 @@ class CommandProcessor:
         self._task_conversations.pop(command_id, None)
 
     async def _on_stale_owner(self, conversation_id: UUID) -> None:
+        self.drop_fence(conversation_id)
         await self._quiesce_pump(conversation_id)
         with contextlib.suppress(Exception):
             await self._runtime.close(conversation_id, reason="stale_owner")
-        self.drop_fence(conversation_id)
-        await self._cancel_conversation_commands(conversation_id)
+        await self.cancel_conversation_commands(conversation_id)
 
-    async def _cancel_conversation_commands(self, conversation_id: UUID) -> None:
+    async def cancel_conversation_commands(self, conversation_id: UUID) -> None:
         """Stop every other in-flight delivery for a conversation we no longer own.
 
         A sibling task could otherwise observe a shutdown error from the closed
@@ -675,16 +692,16 @@ class CommandProcessor:
                     submitted_at=self._clock(),
                 )
         except BaseException:
-            await asyncio.shield(self._mark_answer_outcome_unknown(command))
+            await _finish_answer_cleanup(self._mark_answer_outcome_unknown(command))
             raise
 
         try:
             await adapter.answer_interaction(session, answer)
         except BaseException as exc:
             if isinstance(exc, Exception) and not _is_invalid_state(exc):
-                await asyncio.shield(self._fail_answer_delivery(command, exc))
+                await _finish_answer_cleanup(self._fail_answer_delivery(command, exc))
             else:
-                await asyncio.shield(self._mark_answer_outcome_unknown(command))
+                await _finish_answer_cleanup(self._mark_answer_outcome_unknown(command))
             raise
 
         try:
@@ -729,7 +746,7 @@ class CommandProcessor:
             await retry_on_conflict(_settle)
             await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERED)
         except BaseException:
-            await asyncio.shield(self._mark_answer_outcome_unknown(command))
+            await _finish_answer_cleanup(self._mark_answer_outcome_unknown(command))
             raise
 
     async def _fail_answer_delivery(self, command: Command, exc: Exception) -> None:

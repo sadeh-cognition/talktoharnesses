@@ -20,6 +20,7 @@ from tests.unit.application.interaction_support import (
 from talktoharnesses.application.command_processor import CommandProcessor
 from talktoharnesses.application.faults import FaultPoint
 from talktoharnesses.application.interaction_broker import InteractionBroker
+from talktoharnesses.application.worker_coordinator import WorkerCoordinator
 from talktoharnesses.domain import (
     ApprovalDecision,
     CommandKind,
@@ -50,6 +51,7 @@ from talktoharnesses.providers.adapter import (
     HarnessSession,
 )
 from talktoharnesses.runtime.manager import RuntimeManager
+from talktoharnesses.runtime.policy import RuntimePolicy
 
 
 @pytest.mark.asyncio
@@ -188,6 +190,217 @@ class _AnswerFailurePersistence(MemoryPersistence):
         ):
             self.failure_batches.append((state, events, commands))
         return committed
+
+
+class _BlockedSettlementPersistence(_AnswerFailurePersistence):
+    def __init__(self) -> None:
+        super().__init__()
+        self.settling = asyncio.Event()
+        self.allow_settlement = asyncio.Event()
+
+    async def commit_turn_batch(self, *args: Any, **kwargs: Any) -> Any:
+        commands = args[4] if len(args) > 4 else kwargs.get("commands", ())
+        if any(
+            command.kind is CommandKind.ANSWER_INTERACTION
+            and command.status is CommandStatus.OUTCOME_UNKNOWN
+            for command in commands
+        ):
+            self.settling.set()
+            await self.allow_settlement.wait()
+        return await super().commit_turn_batch(*args, **kwargs)
+
+
+class _BlockedRetirementRuntime(_Runtime):
+    def __init__(self, adapter: _InteractionAdapter, persistence: MemoryPersistence) -> None:
+        super().__init__(adapter, persistence)
+        self.retiring = asyncio.Event()
+        self.allow_retirement = asyncio.Event()
+        self.retired = asyncio.Event()
+
+    async def close(self, conversation_id: UUID, *, reason: str) -> None:
+        if reason == "answer_delivery_failed":
+            self.retiring.set()
+            await self.allow_retirement.wait()
+        await super().close(conversation_id, reason=reason)
+        self.retired.set()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_retirement_keeps_command_lock_and_shutdown_waits_for_settlement() -> None:
+    tasks_before = asyncio.all_tasks()
+    p = _BlockedSettlementPersistence()
+    cid, _, command = await _seed_answered_interaction(p)
+    queued = await _queue_deferred_submit(p, cid)
+    publisher = _Publisher()
+    adapter = _InteractionAdapter()
+    adapter.answer_error = DomainError(ErrorCode.PROTOCOL_ERROR, "answer retries exhausted")
+    runtime = _BlockedRetirementRuntime(adapter, p)
+    queued_entered = asyncio.Event()
+
+    class ObservedProcessor(CommandProcessor):
+        async def _execute_command(self, command: Command) -> None:
+            if command.id == queued.id:
+                queued_entered.set()
+            await super()._execute_command(command)
+
+    processor = ObservedProcessor(p, publisher, cast(RuntimeManager, runtime), clock=_now)
+    await runtime.start(conversation_id=cid, owner_id="owner")
+    await processor.start("w1")
+    shutdown = None
+    try:
+        await asyncio.wait_for(runtime.retiring.wait(), 1)
+        processor.set_claims_enabled(False)
+        answer_task = processor._command_tasks[command.id]
+        assert queued.id in processor._command_tasks
+        answer_task.cancel()
+        await asyncio.sleep(0)
+        assert not answer_task.done()
+        assert processor._command_tasks[command.id] is answer_task
+        assert processor._lock_for(cid).locked()
+        assert not queued_entered.is_set()
+        assert not publisher.events
+
+        # stop() cancels the command again. Neither cancellation may abandon
+        # retirement, release the conversation lock, or finish shutdown.
+        shutdown = asyncio.create_task(processor.stop())
+        await asyncio.sleep(0)
+        assert not shutdown.done()
+        assert not answer_task.done()
+        runtime.allow_retirement.set()
+        await asyncio.wait_for(p.settling.wait(), 1)
+        assert runtime.retired.is_set()
+        assert not shutdown.done()
+        assert processor._lock_for(cid).locked()
+        assert not publisher.events
+        assert p.commands[queued.id].status is CommandStatus.CLAIMED
+
+        p.allow_settlement.set()
+        await asyncio.wait_for(shutdown, 1)
+        assert answer_task.cancelled()
+        assert not processor._command_tasks
+        assert not processor._lock_for(cid).locked()
+        assert not queued_entered.is_set()
+        assert p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
+        assert p.commands[queued.id].status is CommandStatus.ACCEPTED
+        assert [event.type for event in publisher.events] == ["turn_outcome_unknown"]
+        settled = await p.get_worker_snapshot(cid)
+        published = list(publisher.events)
+        await asyncio.sleep(0)
+        assert await p.get_worker_snapshot(cid) == settled
+        assert publisher.events == published
+        assert asyncio.all_tasks() == tasks_before
+    finally:
+        runtime.allow_retirement.set()
+        p.allow_settlement.set()
+        if shutdown is not None:
+            await shutdown
+        await processor.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["stale_owner", "lost_lease"])
+async def test_ownership_loss_joins_blocked_retirement_without_stale_writes(source: str) -> None:
+    tasks_before = asyncio.all_tasks()
+    p = _BlockedSettlementPersistence()
+    p.allow_settlement.set()
+    cid, _, command = await _seed_answered_interaction(p)
+    publisher = _Publisher()
+    adapter = _InteractionAdapter()
+    adapter.answer_error = DomainError(ErrorCode.PROTOCOL_ERROR, "answer retries exhausted")
+    runtime = _BlockedRetirementRuntime(adapter, p)
+    processor = CommandProcessor(p, publisher, cast(RuntimeManager, runtime), clock=_now)
+    await runtime.start(conversation_id=cid, owner_id="owner")
+    await processor.start("w1")
+    cleanup = None
+    try:
+        await asyncio.wait_for(runtime.retiring.wait(), 1)
+        processor.set_claims_enabled(False)
+        answer_task = processor._command_tasks[command.id]
+        before = await p.get_worker_snapshot(cid)
+        _, fence, deadline = p.ownership[cid]
+        p.ownership[cid] = ("new-owner", fence + 1, deadline)
+        if source == "stale_owner":
+            cleanup = asyncio.create_task(processor._on_stale_owner(cid))
+        else:
+            coordinator = WorkerCoordinator(
+                p, cast(RuntimeManager, runtime), publisher, processor, _now, RuntimePolicy()
+            )
+            coordinator._fences[cid] = fence
+            cleanup = asyncio.create_task(coordinator._on_lost_lease(cid))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not cleanup.done()
+        assert not answer_task.done()
+        assert processor._command_tasks[command.id] is answer_task
+        assert processor._lock_for(cid).locked()
+        with pytest.raises(DomainError) as excinfo:
+            processor._fence_kwargs(cid)
+        assert excinfo.value.code is ErrorCode.STALE_OWNER
+
+        runtime.allow_retirement.set()
+        await asyncio.wait_for(cleanup, 1)
+        await processor.stop()
+        assert answer_task.done()
+        assert runtime.retired.is_set()
+        assert not processor._lock_for(cid).locked()
+        assert not processor._command_tasks
+        assert await p.get_worker_snapshot(cid) == before
+        assert not p.failure_batches
+        assert not publisher.events
+        assert asyncio.all_tasks() == tasks_before
+    finally:
+        runtime.allow_retirement.set()
+        if cleanup is not None:
+            await cleanup
+        await processor.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["invalid_state", "cancelled", "after_ack"])
+async def test_answer_only_settlement_is_also_joined_through_cancellation(failure: str) -> None:
+    p = _BlockedSettlementPersistence()
+    cid, turn_id, command = await _seed_answered_interaction(p)
+    adapter = _InteractionAdapter()
+    if failure == "invalid_state":
+        adapter.answer_error = DomainError(ErrorCode.INVALID_STATE, "no pending interaction")
+    elif failure == "cancelled":
+        adapter.answer_error = asyncio.CancelledError()
+
+    async def checkpoint(point: FaultPoint) -> None:
+        if failure == "after_ack" and point is FaultPoint.AFTER_NATIVE_ACK:
+            raise RuntimeError("checkpoint failed")
+
+    publisher = _Publisher()
+    processor = CommandProcessor(
+        p,
+        publisher,
+        cast(RuntimeManager, _Runtime(adapter, p)),
+        clock=_now,
+        fault_callback=checkpoint,
+    )
+    await processor.start("w1")
+    shutdown = None
+    try:
+        await asyncio.wait_for(p.settling.wait(), 1)
+        answer_task = processor._command_tasks[command.id]
+        answer_task.cancel()
+        shutdown = asyncio.create_task(processor.stop())
+        await asyncio.sleep(0)
+        assert not shutdown.done()
+        assert not answer_task.done()
+        assert processor._lock_for(cid).locked()
+        p.allow_settlement.set()
+        await asyncio.wait_for(shutdown, 1)
+        state = await p.get_worker_snapshot(cid)
+        assert state.active_turn is not None and state.active_turn.id == turn_id
+        assert p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
+        assert len(p.failure_batches) == 1
+        assert not publisher.events
+    finally:
+        p.allow_settlement.set()
+        if shutdown is not None:
+            await shutdown
+        await processor.stop()
 
 
 async def _deliver_failing_answer(

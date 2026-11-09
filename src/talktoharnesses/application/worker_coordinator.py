@@ -1075,6 +1075,7 @@ class WorkerCoordinator:
         self._processor.drop_fence(conversation_id)
         with contextlib.suppress(Exception):
             await self._processor.cancel_pump(conversation_id)
+        await self._processor.cancel_conversation_commands(conversation_id)
         with contextlib.suppress(Exception):
             await self._runtime.close(conversation_id, reason="lease_lost")
 
