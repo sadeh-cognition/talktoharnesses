@@ -2095,3 +2095,12 @@ and the command-processor answer tests keep their names in
   `src/talktoharnesses/gateway/routes.py`; Deployment now points there.
 - Checked against repository baseline
   `a1a6257366139aabf2ed323b3a19d7e5dfe16af6`.
+
+## [2026-11-09] fix | Claude Code offers the account's newer models
+
+- Sandboxed Claude probes advertised only the CLI's built-in aliases, so
+  Fable 5.2 (`claude-fable-5-2`) could not be chosen. The probe now appends
+  the Models API models the CLI does not name. A sandboxed probe listed
+  `claude-fable-5-2`, and a sandboxed turn on it completed and reported that
+  model. The sandbox policy is unchanged.
+- Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).

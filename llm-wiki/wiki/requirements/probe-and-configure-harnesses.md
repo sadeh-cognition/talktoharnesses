@@ -89,6 +89,18 @@ session that lists the `model` option's values, each with its own
 `thought_level` efforts. It advertises no modes; `default` is the only mode it
 accepts, and an unadvertised model or effort fails the probe.
 
+Claude Code advertises the models its CLI lists (`get_server_info`), each
+alias labelled with the version it resolves to, followed by the models the
+CLI's own credential may use per the Anthropic Models API (`GET /v1/models`,
+already a gateway route) that the CLI names neither by id nor through an
+alias's `resolvedModel`. In a sandbox the CLI lists only its built-in aliases
+(`default`, `opus`, `fable`, `sonnet`, `haiku`): it names an account's newer
+models, such as `claude-fable-5-2`, only from its served model catalog, which
+needs the login's organization in `~/.claude.json` and a remote feature flag
+(`POST /api/eval/sdk-*`, denied), so before 2026-11-09 such models could not be
+chosen. The Models API read is best effort; when it fails, the CLI's list
+stands. A session model the CLI does not list is passed to it as is.
+
 ## Gap
 
 No gap remains against the documented floor-and-probe contract.
@@ -103,6 +115,7 @@ No gap remains against the documented floor-and-probe contract.
 - Spawned sandboxes are recorded in the proxy database, and a restarted proxy reattaches to running containers using the persisted split token.
 - Requests during sandbox preparation fail with the retryable `sandbox_preparing`; sandbox failures surface actionable `sandbox_unavailable` messages.
 - Process-bound splits resolve their executable from the split environment override or conventional name on the split's PATH.
+- Claude Code advertises the account's Models API models its CLI does not list, after the CLI's own, and keeps the CLI's list when the Models API cannot be read.
 - Probe rejects identities older than the floor or on unpublished platforms.
 - Probe accepts newer identities and reports an advisory vs `latest_verified`.
 - Capabilities, models, and modes endpoints return the last probed or freshly probed values.
@@ -112,6 +125,7 @@ No gap remains against the documented floor-and-probe contract.
 
 - `tth-muse/src/tth_muse/harness/` (Muse Code MSP integration)
 - `tth-antigravity/src/tth_antigravity/harness/probe.py` (Antigravity version and ACP discovery)
+- `tth-claude/src/tth_claude/harness/probe.py` (`_discover_models`, `_with_account_models`, `_account_models`, `_models_api_headers`)
 
 - `src/talktoharnesses/application/service.py` (`create_harness`, `probe_harness`, `get_harness_capabilities`, `get_harness_models`, `get_harness_modes`)
 - `src/talktoharnesses/remote/registry.py` (`build_remote_adapter_registry`)
@@ -134,6 +148,7 @@ No gap remains against the documented floor-and-probe contract.
 - `tests/unit/remote/test_sandbox_and_registry.py` (`test_start_preparing_returns_at_once_and_status_follows_it`, `test_status_reports_the_latest_preparations_failure_until_one_succeeds`)
 - `tests/unit/remote/test_scoped_sandboxes.py` (`test_status_and_prepare_go_to_the_configurations_scope`), `tests/unit/application/test_service.py` (`test_harness_sandbox_reads_and_prepares_through_the_sandbox_layer`), `tests/unit/test_client.py`, `tests/e2e/test_phase5_api_gate.py`
 - `tth-*/tests/harness/test_probe.py`
+- `tth-claude/tests/harness/test_probe.py` (`test_bundled_cli_probe_success_and_import_edges`, `test_account_models_read_the_models_api_with_the_cli_login`, `test_account_models_failure_leaves_the_cli_list`)
 - `tth-opencode/tests/harness/test_probe.py` (`test_probe_lists_models_from_a_refreshed_catalog`)
 - `tth-opencode/tests/harness/test_probe.py` (`test_probe_names_each_model_provider_from_config_then_the_catalog`, `test_opencode_models_path_replaces_the_cached_catalog`, `test_a_relative_cache_home_resolves_in_the_working_directory`, `test_the_catalog_is_parsed_again_only_when_it_changes`, `test_an_unreadable_catalog_keeps_the_names_last_parsed`)
 - `tth-types/tests/test_wire_contract.py` (`test_capabilities_list_every_provider_their_models_name`)
