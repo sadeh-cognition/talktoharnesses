@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -12,6 +11,7 @@ import pytest
 from tests.live.gate import advertised_features
 from tests.live.helpers import InteractionResolver, LiveStream, StreamTimeout, rule_matcher
 from tests.live.report import GateFailures, GateReport, MissingUsage, format_reports
+from tests.unit.live.fake_streams import live_stream, make_event, replay
 
 from talktoharnesses.domain.enums import (
     ApprovalDecision,
@@ -43,33 +43,6 @@ from talktoharnesses.domain.models import (
 )
 
 
-def _event(conversation_id: UUID, sequence: int, payload: Any) -> ConversationEvent:
-    return ConversationEvent(
-        conversation_id=conversation_id,
-        sequence=sequence,
-        timestamp=datetime.now(UTC),
-        type=payload.type,
-        payload=payload,
-    )
-
-
-def _stream(items: list[ConversationEvent]) -> AsyncIterator[ConversationEvent]:
-    async def _events() -> AsyncIterator[ConversationEvent]:
-        for item in items:
-            yield item
-
-    return _events()
-
-
-def _live(
-    items: AsyncIterator[ConversationEvent],
-    on_event: Callable[[ConversationEvent], Awaitable[None]],
-    report: GateReport | None = None,
-) -> LiveStream:
-    """A stream over ``items``; a reopen reads on from where they stopped."""
-    return LiveStream(lambda _sequence: items, on_event, report)
-
-
 @pytest.mark.asyncio
 async def test_collect_turn_answers_interaction_before_waiting_for_terminal() -> None:
     conversation_id = uuid4()
@@ -84,10 +57,10 @@ async def test_collect_turn_answers_interaction_before_waiting_for_terminal() ->
             resolved.append(payload.interaction_id)
             decisions.append(ApprovalDecision.ALLOW_ONCE)
 
-    stream = _live(
-        _stream(
+    stream = live_stream(
+        replay(
             [
-                _event(
+                make_event(
                     conversation_id,
                     1,
                     InteractionRequestedPayload(
@@ -97,7 +70,7 @@ async def test_collect_turn_answers_interaction_before_waiting_for_terminal() ->
                         request=ApprovalRequestPayload(),
                     ),
                 ),
-                _event(
+                make_event(
                     conversation_id,
                     2,
                     TurnCompletedPayload(turn_id=turn_id, terminal_reason="end_turn"),
@@ -129,7 +102,7 @@ async def test_collect_turn_rejects_invalid_live_evidence(terminal: str) -> None
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
-    stream = _live(_stream([_event(conversation_id, 1, payload)]), on_event)
+    stream = live_stream(replay([make_event(conversation_id, 1, payload)]), on_event)
     with pytest.raises(AssertionError):
         await stream.collect_turn(turn_id, timeout=1.0, min_interactions=1)
 
@@ -148,10 +121,10 @@ async def test_collect_busy_turn_waits_for_target_turn_to_start() -> None:
     async def on_progress() -> None:
         progress_after.append(seen[-1])
 
-    stream = _live(
-        _stream(
+    stream = live_stream(
+        replay(
             [
-                _event(
+                make_event(
                     conversation_id,
                     1,
                     TurnQueuedPayload(
@@ -160,12 +133,12 @@ async def test_collect_busy_turn_waits_for_target_turn_to_start() -> None:
                         prompt="wait",
                     ),
                 ),
-                _event(
+                make_event(
                     conversation_id,
                     2,
                     TurnStartedPayload(turn_id=turn_id, command_id=command_id),
                 ),
-                _event(
+                make_event(
                     conversation_id,
                     3,
                     TurnCompletedPayload(turn_id=turn_id, terminal_reason="end_turn"),
@@ -188,7 +161,7 @@ async def test_collect_busy_turn_waits_for_target_turn_to_start() -> None:
 @pytest.mark.asyncio
 async def test_wait_until_keeps_the_events_it_read_when_it_times_out() -> None:
     conversation_id = uuid4()
-    started = _event(conversation_id, 1, TurnStartedPayload(turn_id=uuid4()))
+    started = make_event(conversation_id, 1, TurnStartedPayload(turn_id=uuid4()))
 
     async def _hangs() -> AsyncIterator[ConversationEvent]:
         yield started
@@ -197,7 +170,7 @@ async def test_wait_until_keeps_the_events_it_read_when_it_times_out() -> None:
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
-    stream = _live(_hangs(), on_event)
+    stream = live_stream(_hangs(), on_event)
     with pytest.raises(StreamTimeout, match=r"within 0.05s; read \['turn_started'\]") as raised:
         await stream.wait_until(lambda _event: False, timeout=0.05)
     assert raised.value.events == [started]
@@ -213,9 +186,9 @@ async def test_a_read_that_timed_out_reopens_the_stream_after_its_last_event() -
 
         async def _events() -> AsyncIterator[ConversationEvent]:
             if sequence == 0:
-                yield _event(conversation_id, 1, TurnStartedPayload(turn_id=turn_id))
+                yield make_event(conversation_id, 1, TurnStartedPayload(turn_id=turn_id))
                 await asyncio.Event().wait()
-            yield _event(conversation_id, 2, TurnCompletedPayload(turn_id=turn_id))
+            yield make_event(conversation_id, 2, TurnCompletedPayload(turn_id=turn_id))
 
         return _events()
 
@@ -245,15 +218,15 @@ async def test_collect_turn_requires_meaningful_usage_before_terminal() -> None:
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
-    stream = _live(
-        _stream(
+    stream = live_stream(
+        replay(
             [
-                _event(
+                make_event(
                     conversation_id,
                     1,
                     UsageUpdatedPayload(turn_id=turn_id, input_tokens=10, output_tokens=2),
                 ),
-                _event(
+                make_event(
                     conversation_id,
                     2,
                     TurnCompletedPayload(turn_id=turn_id, terminal_reason="end_turn"),
@@ -271,7 +244,7 @@ async def test_collect_turn_requires_meaningful_usage_before_terminal() -> None:
 @pytest.mark.parametrize(
     "case",
     [
-        "missing",
+        # A turn with no usage at all: test_collect_turn_raises_missing_usage_without_a_report.
         "zero",
         "negative",
         "wrong_turn",
@@ -292,10 +265,10 @@ async def test_collect_turn_rejects_invalid_usage(case: str) -> None:
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
-    stream = _live(
-        _stream(
+    stream = live_stream(
+        replay(
             [
-                _event(conversation_id, sequence, payload)
+                make_event(conversation_id, sequence, payload)
                 for sequence, payload in enumerate(payloads, start=1)
             ]
         ),
@@ -313,9 +286,13 @@ async def test_collect_turn_raises_missing_usage_without_a_report() -> None:
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
-    stream = _live(
-        _stream(
-            [_event(conversation_id, 1, TurnCompletedPayload(turn_id=turn_id, terminal_reason="x"))]
+    stream = live_stream(
+        replay(
+            [
+                make_event(
+                    conversation_id, 1, TurnCompletedPayload(turn_id=turn_id, terminal_reason="x")
+                )
+            ]
         ),
         on_event,
     )
@@ -332,9 +309,13 @@ async def test_collect_turn_records_missing_usage_in_the_report() -> None:
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
-    stream = _live(
-        _stream(
-            [_event(conversation_id, 1, TurnCompletedPayload(turn_id=turn_id, terminal_reason="x"))]
+    stream = live_stream(
+        replay(
+            [
+                make_event(
+                    conversation_id, 1, TurnCompletedPayload(turn_id=turn_id, terminal_reason="x")
+                )
+            ]
         ),
         on_event,
         report,
@@ -355,8 +336,8 @@ async def test_collect_turn_still_fails_other_checks_with_a_report() -> None:
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
-    stream = _live(
-        _stream([_event(conversation_id, 1, payload)]), on_event, GateReport(gate="unit")
+    stream = live_stream(
+        replay([make_event(conversation_id, 1, payload)]), on_event, GateReport(gate="unit")
     )
     with pytest.raises(AssertionError) as raised:
         await stream.collect_turn(turn_id, timeout=1.0, require_usage=True)
@@ -382,7 +363,7 @@ def _approval(
     decisions: tuple[ApprovalDecision, ...],
     action: CommandApprovalAction | None = None,
 ) -> ConversationEvent:
-    return _event(
+    return make_event(
         conversation_id,
         1,
         InteractionRequestedPayload(
@@ -531,6 +512,9 @@ def test_format_reports_lists_every_step_and_usage_gap() -> None:
 
 def test_failed_steps_raise_together_with_missing_usage() -> None:
     report = GateReport(gate="unit")
+    report.verified("create")
+    report.skipped("queue", "prompts sent mid-turn steer")
+    report.raise_for_failures()  # verified and skipped steps raise nothing
     report.failed("rtk rewrite", AssertionError("rtk did not rewrite"))
     report.verified("warm resume")
     report.failed("cold resume", TimeoutError())
@@ -545,10 +529,3 @@ def test_failed_steps_raise_together_with_missing_usage() -> None:
     assert rtk.__notes__ == ["live gate step: rtk rewrite"]
     assert isinstance(cold, TimeoutError) and cold.__notes__ == ["live gate step: cold resume"]
     assert isinstance(usage, MissingUsage) and str(usage) == "turn 1: no usage"
-
-
-def test_a_report_without_failures_raises_nothing() -> None:
-    report = GateReport(gate="unit")
-    report.verified("create")
-    report.skipped("queue", "prompts sent mid-turn steer")
-    report.raise_for_failures()

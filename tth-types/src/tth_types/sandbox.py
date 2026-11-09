@@ -183,6 +183,12 @@ class SandboxPolicy(PolicyModel):
     # TCP services of the proxy host the policy's sandboxes reach by name,
     # through their gateway; nothing else on the host or its networks is.
     local_services: tuple[LocalService, ...] = ()
+    # Other Git repositories, by the directory of their main checkout. Each
+    # listed checkout is mounted read-only, and a session may name its linked
+    # worktrees in its workspace roots: such a worktree is mounted writable
+    # together with the repository's common Git directory (<checkout>/.git,
+    # bound after the checkout that contains it).
+    companion_repositories: tuple[str, ...] = ()
 
     @field_validator("project_root")
     @classmethod
@@ -196,6 +202,14 @@ class SandboxPolicy(PolicyModel):
     @classmethod
     def dependency_paths(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(cls.workspace_path(path) for path in value)
+
+    @field_validator("companion_repositories")
+    @classmethod
+    def companion_paths(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        paths = tuple(cls.workspace_path(path) for path in value)
+        if len(set(paths)) != len(paths):
+            raise ValueError("Companion repositories must be unique.")
+        return paths
 
     @field_validator("image_dockerfile", mode="before")
     @classmethod
@@ -238,6 +252,8 @@ class SandboxPolicy(PolicyModel):
             data.pop("run_directories", None)
         if not self.local_services:
             data.pop("local_services", None)
+        if not self.companion_repositories:
+            data.pop("companion_repositories", None)
         return data
 
 

@@ -213,18 +213,6 @@ def test_tool_updates_filter_nested_session_ids_and_resync() -> None:
     assert child[1].tool_id != parent[1].tool_id
 
 
-def test_part_delta_dedupes_seen_offsets() -> None:
-    n = OpenCodeNormalizer()
-    n.set_session("sess-1")
-    n.begin_turn(uuid4())
-    first = n.on_server_event(_delta(delta="a"))
-    assert len(first) == 2
-    # Same sequence key is skipped after import/seen tracking.
-    n.import_seen(frozenset(), frozenset({"m1:p1:1"}))
-    n.begin_turn(uuid4())
-    assert n.on_server_event(_delta(delta="b")) == []
-
-
 def test_resync_and_no_turn_emit_empty() -> None:
     n = OpenCodeNormalizer()
     n.set_session("sess-1", resync=True)

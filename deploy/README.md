@@ -484,6 +484,17 @@ Contract:
   working directory as cwd, as the service user, inside the kind's running
   container, before every session start or resume in that directory. The
   script sees the same mounts, resource limits and network as the harness.
+- A harness's workspace roots (such as a companion repository's worktree the
+  harness also writes to) are set up the same way, each from its own root's
+  `.tth/setup.sh`, after the working directory and in the configured order.
+  Each has its own stamp and events, and the first failure fails the session
+  without setting up the roots after it. A root the policy binds read-only (a
+  read-only dependency) is skipped, and so is one that does not exist or has
+  no `.tth/setup.sh`, without entering the sandbox. Each directory is resolved first, so a
+  symbolic link or trailing slash shares its target's stamp and lock. The
+  script runs in the sandbox of the harness's policy, so the egress and image
+  it needs (an interpreter download, say) come from that policy, not from a
+  policy the root's own repository may have.
 - Environment: `PATH`, `HOME`, `LANG=C.UTF-8`, `TERM=dumb`, `USER=agent`,
   `TTH_WORKSPACE_SETUP=1`, `TTH_HARNESS_KIND=<kind>` and the toolchain
   variables above plus the gateway proxy and public CA settings. Provider credentials, the split token and the split's

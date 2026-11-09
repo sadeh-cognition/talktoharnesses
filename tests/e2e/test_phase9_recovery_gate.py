@@ -6,7 +6,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from tests.runtime.conftest import FakeAdapter
+from tests.runtime.fakes import FakeAdapter
 from tests.runtime.memory_persistence import MemoryPersistence
 
 from talktoharnesses.application.broker import InProcessCommittedEventBroker

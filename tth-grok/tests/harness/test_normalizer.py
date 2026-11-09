@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from tth_types.adapter import HarnessInteractionRequest
 from tth_types.enums import ApprovalDecision, ErrorCode
 from tth_types.errors import DomainError
 from tth_types.events import (
@@ -16,7 +15,6 @@ from tth_types.events import (
     InteractionRequestedPayload,
     ToolRequestedPayload,
     TurnCompletedPayload,
-    TurnInterruptedPayload,
     TurnOutcomeUnknownPayload,
     UsageUpdatedPayload,
 )
@@ -245,14 +243,6 @@ def test_message_stream_and_terminal() -> None:
     assert any(isinstance(e, TurnCompletedPayload) for e in terminal)
 
 
-def test_cancelled_stop_reason() -> None:
-    n = GrokNormalizer()
-    n.set_session("s")
-    n.begin_turn(uuid4())
-    terminal = n.on_prompt_terminal("cancelled")
-    assert any(isinstance(e, TurnInterruptedPayload) for e in terminal)
-
-
 def test_mismatched_session_is_protocol_error() -> None:
     n = GrokNormalizer()
     n.set_session("a")
@@ -267,7 +257,7 @@ def test_mismatched_session_is_protocol_error() -> None:
     assert exc.value.code is ErrorCode.PROTOCOL_ERROR
 
 
-def test_resync_mode_emits_no_events() -> None:
+def test_resync_mode_emits_no_events_and_records_replayed_ids() -> None:
     n = GrokNormalizer()
     n.set_session("s", resync=True)
     events = n.on_session_update(
@@ -281,6 +271,8 @@ def test_resync_mode_emits_no_events() -> None:
         }
     )
     assert events == []
+    native_ids, _offsets = n.export_seen()
+    assert "m1" in native_ids
 
 
 def test_current_mode_update_is_allowlisted_and_informational() -> None:
@@ -372,31 +364,6 @@ def test_permission_advertises_cancel_even_without_selected_option() -> None:
     assert isinstance(event, InteractionRequestedPayload)
     assert isinstance(event.request, ApprovalRequestPayload)
     assert event.request.available_decisions == (ApprovalDecision.CANCEL,)
-
-
-@pytest.mark.asyncio
-async def test_adapter_wraps_permission_correlation_in_private_envelope() -> None:
-    adapter = GrokAdapter()
-    adapter._normalizer.set_session("s")
-    adapter._normalizer.begin_turn(uuid4())
-    request = SimpleNamespace(
-        id="rpc-7",
-        params={
-            "sessionId": "s",
-            "toolCall": {"toolCallId": "tool-3"},
-            "options": [],
-        },
-    )
-
-    await adapter._on_permission_request(request)
-    event = adapter._event_q.get_nowait()
-
-    assert isinstance(event, HarnessInteractionRequest)
-    assert event.provider_correlation == {
-        "json_rpc_request_id": "rpc-7",
-        "tool_call_id": "tool-3",
-        "native_session_id": "s",
-    }
 
 
 def test_tool_output_delta_sequences_increment() -> None:

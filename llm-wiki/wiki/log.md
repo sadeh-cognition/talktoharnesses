@@ -1620,10 +1620,11 @@ Against baseline `bc3e7f5` plus this working tree:
   adapter reads them from the pinned SDK's raw stream with one reader per
   session, holds a native turn's result until the turn's messages end, and
   interrupts a leftover's native turn as it starts. This replaced echo text
-  matching and the 30 s and 60 s timers, and with them the review's
-  findings on slow steer turns being resent, messages dropped by a cancelled
-  read, an interrupt losing the turn's cost, and a new turn blocked by a
-  drain. Checked against the real CLI (haiku) by driving the adapter: a
+  matching, and with it the review's findings on slow steer turns being
+  resent, messages dropped by a cancelled read, an interrupt losing the
+  turn's cost, and a new turn blocked by a drain. Two bounds remain for a CLI
+  that stops reporting: a 30 s deadline for a held result and a 60 s drain
+  deadline. Checked against the real CLI (haiku) by driving the adapter: a
   plain turn, a steer run after the turn, one handed over after a tool
   result, and an interrupt with a steer queued, whose next turn started at
   once and stayed clean, also without `--replay-user-messages`, which the
@@ -1642,6 +1643,377 @@ Against baseline `bc3e7f5` plus this working tree:
   Claude Code CLI 2.1.316 newly calls `api.anthropic.com/api/directory/plugins`;
   it stays denied and is listed in the gate's expected denials.
 - Updated [Testing guidelines](operations/testing-guidelines.md).
+
+## [2026-11-01] update | Companion repositories in sandbox policies
+
+- Agentbahn Projects gained companion directories (sibling repositories such
+  as generated SDKs) whose per-run linked worktrees their workflow runs edit.
+  `SandboxPolicy.companion_repositories` lists those repositories; a session may
+  name their linked worktrees as workspace roots, mounted writable with the
+  repository's common Git directory, never the companion's own checkout.
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md).
+
+## [2026-11-01] update | Companion checkouts mounted read-only
+
+- Agentbahn's run worktree needs `../talktoharnesses` (a path dependency) while
+  talktoharnesses is a writable companion; its checkout was not mounted, so
+  workspace setup failed. A policy's companion checkouts are now mounted
+  read-only (binds ordered parents first, under the writable Git directory);
+  they are still never writable workspaces.
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md).
+
+## [2026-11-04] repair | Correct companion identity requirements and evidence
+
+Updated [Project sandbox policies](requirements/project-sandbox-policies.md) against
+`882d8cbd38efec7b170af303f941526053dc377a` and the current working tree:
+configured companions require complete recorded identities, while older policies
+without companions retain empty metadata support. Distinguished recorded-identity
+redirection tests from discovery-free metadata rejection and documented nested
+companion worktree Git mounts. Updated the HTTP API map and wiki index.
+
+## [2026-11-05] update | Claude turn ownership and native frame validation
+
+- `TurnLifecycle` now owns a Claude Code turn's messages, held result,
+  leftovers, pending interrupt and deadlines, and routes every native message;
+  the adapter only forwards messages and publishes what the lifecycle returns.
+- A drain that does not end within 60 s retires the session with
+  `protocol_error` instead of starting the next turn, so late leftover output
+  cannot land in it.
+- Raw CLI frames are validated strictly once, at `native_frames`, into typed
+  content blocks; a malformed frame or block fails the session with
+  `unsupported_native_event` instead of being defaulted.
+- Updated [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md).
+
+## [2026-11-05] update | Companion Git directories derived, not recorded
+
+- A companion's common Git directory is no longer recorded with the policy;
+  saving requires it to be `<checkout>/.git` and resolution derives it from
+  the policy without asking Git. Saving also refuses a duplicate companion and
+  the project's own repository.
+- Mount decisions for each workspace path are one classifier, whose result does
+  not depend on whether companions are configured: a nested repository under
+  the project root stays a project path.
+- Correction to the first 2026-11-01 entry: a companion's own checkout is
+  mounted read-only (since the second 2026-11-01 entry); it is only never a
+  writable workspace.
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md),
+  the [wiki index](index.md) and the [HTTP API map](maps/http-api.md).
+
+## [2026-11-05] repair | Re-verify steer, sandbox policy and deployment pages
+
+- Re-verified [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md) and
+  [Deployment](operations/deployment.md) against
+  `cd81820ec18e4b0a8653d2d3353e6c0de806ed8b`, the first commit that holds every
+  test, symbol and storage model they cite; their earlier stamps named commits
+  without them.
+- Project sandbox policies now cites `mount_plan.py` and `sandbox_paths.py`,
+  which own path classification, the overlap check, bind order and the derived
+  companion `<checkout>/.git`.
+
+## [2026-11-05] update | Claude interrupt has one owner
+
+- At `9ce489146fc00e4259c039a2fe3297b826e88c22`, `TurnLifecycle` holds a Claude
+  Code turn's only interrupt flag; the normalizer keeps none, and a cancelled
+  approval marks the turn interrupted through `TurnLifecycle.mark_interrupted`.
+- `TurnLifecycle` publishes every event itself; the adapter no longer publishes
+  what it returns. This corrects the Claude turn ownership entry above.
+- Re-verified [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md)
+  against that commit, the first where its ownership sentence holds; at
+  `cd81820ec18e4b0a8653d2d3353e6c0de806ed8b` the normalizer still held the
+  interrupt flag.
+
+## [2026-11-05] repair | Stop restating latest verified pins on testing guidelines
+
+- [Testing guidelines](operations/testing-guidelines.md) named OpenCode 1.18.19
+  as `latest_verified`, while `7e5e995c5b22f0348111d3ea6d7d037d3fcb428e`, its
+  stamped commit, pins OpenCode 1.19.5. It now points to each split's packaged
+  compatibility JSON and `SUPPORTED_HARNESSES.md` instead of restating the pins.
+
+## [2026-11-05] feature | Harness service tiers
+
+- A harness may name a provider service tier (`service_tier`); capabilities
+  advertise each model's tiers beside its efforts. Codex lists `priority`
+  (Fast) and starts and resumes threads on the named tier, so Agentbahn's
+  agent configurations can offer it. The proxy checks the tier against the
+  model's advertised tiers for every kind.
+- Added the [service tier requirements](../raw/product/harness-service-tiers-requirements.md)
+  source and updated
+  [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Harness instance](domain/harness-instance.md) and
+  [Conversation](domain/conversation.md).
+
+## [2026-11-05] review | Service tier review fixes on master
+
+Against baseline `1de4fd6` plus the service tier feature and this working tree:
+
+- Service tiers: the tier check moved into the remote adapter's probe, which
+  every harness probe and launch passes through; an empty tier is stored as
+  none; Codex skips a tier without an id, advertises a model's non-standard
+  catalog default (`default_service_tier`) with the standard tier `default`
+  beside it, refuses a per-turn model without the thread's tier before the
+  turn, and resumes on the configured model when the recorded one lacks it.
+- Claude Code: a close while an interrupt is in flight answers the interrupt
+  instead of cancelling its caller; a CLI that reports no lifecycle holds the
+  next turn at most 5 s for leftovers instead of retiring the session; an SDK
+  without its private stream is `provider_incompatible`.
+- Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md)
+  and [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md).
+
+## [2026-11-06] fix | Sessions may write their companion worktrees under a policy
+
+- Agentbahn run 14's Codex session could not write the run's companion
+  worktrees: the proxy mounted them writable, but Codex's workspace-write
+  profile granted writes only to the working directory and its Git
+  directories. The proxy now sends Codex and Claude Code policy sessions a
+  `WorkspaceGrant` derived from the scope's mount plan: their writable
+  workspace roots and, for Codex, the Git directories of those roots'
+  checkouts that the plan binds writable. Codex adds exactly that to its
+  profile. A first version had the Codex split ask Git
+  about each root; a code review reproduced how a session could rewrite a
+  worktree's `commondir` so that the next session was granted another
+  repository's Git directory, and found its test passing without the fix
+  because it ran under `/tmp`.
+- Claude Code gets the grant's writable roots, without the working directory,
+  as additional directories, so outside yolo it no longer asks before each
+  edit in a companion worktree; without a policy it gets none.
+- A scoped-sandbox test covers a workspace of side-by-side worktrees: each is
+  bound at its own path and granted with its repository's Git directories.
+- A second review found the first grant too narrow and the companion
+  protection too shallow. The grant is now derived from the mount plan alone:
+  every Git directory the plan binds writable counts, so a project root of
+  several repositories, a repository created after the policy and a
+  submodule commit again. The scope binds a companion's `hooks`, `config`,
+  `config.worktree`, `modules`, `HEAD`, `index` and `worktrees` read-only
+  inside its writable Git directory, with the session's own worktree's Git
+  directory writable, for every kind; the grant's read-only entries are gone.
+  A Codex split image that predates grants is refused under a policy instead
+  of falling back to Git discovery. Only Codex and Claude Code are sent a
+  grant, Git is asked only for Codex's, and a Git lookup that fails is a
+  `sandbox_unavailable` error on the proxy and fails the session start in the
+  Codex split, as before.
+- Updated [Provider adapters](architecture/provider-adapters.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md) and
+  [Adapter protocol](interfaces/adapter-protocol.md).
+
+## [2026-11-06] fix | The Prime Agent image build accepts the version its native build reports
+
+- Since `7e5e995` the Prime Agent image build compared the native build's
+  `--version` output with `prime-agent <pin>`, but the 0.10.2 native build
+  prints the bare version, so every build failed at that step without saying
+  why. The `/opt` layout evidence in
+  [Testing guidelines](operations/testing-guidelines.md) predates that check.
+- The build now reads the version as the split's probe does: stdout, else
+  stderr, with an optional `prime-agent ` and `v` prefix, and still requires
+  exactly the pin (`0.10.20` and `0.10.2-rc1` fail). A mismatch fails the
+  build naming the reported version and the pin. Checked against the native
+  binary in the built `tth-prime-agent` image: the 0.10.2 pin is accepted and
+  a 0.10.3 pin fails with that message.
+
+## [2026-11-06] fix | Policy saves work again on databases that applied migration 0007
+
+- `dab1de9` added migration `0007_policy_companion_directories`, a NOT NULL
+  `companion_directories` column on policy revisions. `cd81820` derived
+  companion Git directories as `<checkout>/.git` instead and deleted the
+  migration file rather than reversing it, so a database that had applied
+  0007 kept the column while the model stopped writing it. Every policy save
+  there failed with `NOT NULL constraint failed:
+  talktoharnesses_sandbox_policy_revision.companion_directories`, which
+  Agentbahn reported as a 502 on saving a Project's sandbox settings.
+- 0007 is restored unchanged and `0008_remove_policy_companion_directories`
+  drops the column, so databases that applied 0007 and new ones reach the
+  same schema; existing revisions keep their rules and repository directory.
+  `tests/unit/django/test_policy_companion_directories_migration.py`
+  reproduces the failed save at the 0007 schema and saves a policy after
+  0008. [Project sandbox policies](requirements/project-sandbox-policies.md)
+  is unchanged: what a revision stores is the same.
+- `makemigrations --check` passed when `cd81820` deleted the migration with
+  its field, so `tests/test_migration_drift.py` now pins every committed
+  migration: deleting or renaming one fails, and a new migration is appended
+  to the list. The packaging tests check every migration ships in the wheel
+  and sdist, not only `0001`.
+
+## [2026-11-07] update | Workspace roots get their setup too
+
+- Ingested the [workspace root provisioning amendment](../raw/product/workspace-root-provisioning-amendment.md):
+  before a session opens, TTH now runs `.tth/setup.sh` in each workspace root
+  after the working directory, so a companion repository's worktree has its
+  environment in the sandbox. Agentbahn run 70 had failed to commit in an
+  Agentbahn companion worktree whose pre-commit hook runs `uv run`.
+- `runtime/workspace_setup.py` sets up the working directory and then each
+  root once, in order, with a recorder per run; the adapter hook takes the
+  directory to set up. The first failure fails the session and skips the
+  roots after it. [Provision sandbox workspaces](requirements/provision-sandbox-workspaces.md)
+  and `deploy/README.md` describe it; `tests/runtime/test_workspace_setup.py`
+  and `tests/unit/remote/test_remote_adapter.py` cover it.
+- Review follow-up: a root the policy binds read-only is skipped, since its
+  setup could not write there (`IsolatedSandbox._setup_writable`), and
+  `SandboxManager.prepare_workspace` resolves each directory before its lock
+  and stamp, so two spellings of one directory no longer run concurrently.
+  `tests/unit/remote/test_isolated_sandbox.py` and
+  `tests/unit/remote/test_sandbox_and_registry.py` cover both.
+
+## [2026-11-07] update | A conversation can move to its policy's latest revision
+
+- Ingested the [conversation sandbox policy refresh amendment](../raw/product/conversation-policy-refresh-amendment.md):
+  `POST /conversations/{id}/sandbox-policy/refresh` accepts a switch to the
+  binding's own configuration on its sandbox policy's latest revision, or
+  answers 204 when the binding already runs it. Agentbahn calls it before a
+  resumed step's turn, so a Project policy fix reaches a resumed run.
+- `TalkToHarnessesService.refresh_sandbox_policy` shares `_accept_switch` with
+  `switch_harness`; the client's `_command` now takes the accepted statuses.
+  [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md) and the
+  [HTTP API map](maps/http-api.md) describe it.
+
+## [2026-11-07] update | Workspace setup spells directories as the sandbox mounts them
+
+- Review fix: `SandboxManager.prepare_workspace` resolved a directory to its
+  real path, which a mount root that is itself a symbolic link (`~/dev` on
+  another drive) does not bind, so every non-policy session failed with
+  `sandbox_path_not_mounted`, even with `TTH_WORKSPACE_SETUP=0`. It now keeps
+  the mount root's bound spelling, resolves strictly (a missing directory or a
+  link loop is refused as not mounted), and checks the kill switch first.
+- The skipping of read-only roots and the single setup per spelling were moved
+  out of the acceptance criteria of
+  [Provision sandbox workspaces](requirements/provision-sandbox-workspaces.md):
+  the amendment does not approve them, so they await approval.
+
+## [2026-11-07] update | Nothing is accepted while a switch is in flight
+
+- Review fix: accepting a harness switch or a sandbox policy refresh checked only
+  `conversation_busy`, so a second one could be accepted before the first ran
+  and undo or repeat it, and `submit_turn` accepted a turn the worker could run
+  on the outgoing binding, the egress failure the refresh exists to fix. Both
+  accept paths (`TalkToHarnessesService._require_switchable`) and the domain
+  `submit_turn` now refuse with `conversation_busy` while `switch_in_flight`;
+  an Idempotency-Key replay still returns the accepted command.
+- A refresh replay compared the stored payload with the conversation's current
+  binding, so a retry after a later switch conflicted and a switch's key could
+  replay as a refresh. `SwitchHarnessPayload.sandbox_policy_refresh` marks the
+  request kind, and each entry point replays only its own kind.
+- [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md)
+  and `docs/http-client.md` describe it; `tests/unit/application/test_switch_harness.py`
+  covers it. Acceptance criteria are unchanged.
+
+## [2026-11-07] update | Review follow-ups for switches and workspace roots
+
+- Steering an idle conversation queues a new turn, so `apply_steer` now refuses
+  it with `conversation_busy` while a switch is in flight, as `submit_turn`
+  does (both through `_refuse_prompt_during_switch`).
+- `CommandProcessor._fail_switch` retries its commit over an optimistic
+  conflict, so a failed switch is settled instead of staying in flight and
+  refusing every turn until the worker restarts.
+- A sandbox policy refresh with nothing to adopt answers 204 before checking
+  that the conversation is idle and the worker ready, so resuming a busy
+  conversation does not fail. Switch and refresh replays share
+  `TalkToHarnessesService._replay_switch`.
+- `SwitchHarnessPayload` writes `sandbox_policy_refresh` only when it is true,
+  so plain switch rows stay readable by earlier builds during a rollback.
+- Workspace setup no longer refuses a missing directory inside a mount root (it
+  was refused as not mounted since earlier on this date): such a directory, or one without
+  `.tth/setup.sh`, is reported `absent` from the proxy host without a
+  `docker exec`. Setup events name each directory as configured, not as the
+  sandbox binds it. [Provision sandbox workspaces](requirements/provision-sandbox-workspaces.md),
+  [Steer, interrupt, and switch harness](requirements/steer-interrupt-and-switch-harness.md)
+  and `docs/http-client.md` describe it; `tests/unit/application/test_switch_harness.py`,
+  `tests/runtime/test_workspace_setup.py` and
+  `tests/unit/remote/test_sandbox_and_registry.py` cover it.
+
+## [2026-11-05] fix | An answer the gateway failed to forward is sent again
+
+- Agentbahn run 37 (Strict Code Review) hung in its validation step: the
+  proxy auto-approved a Claude Code `grep`, and the scope's gateway answered
+  the delivery with a 502 that never reached the split. The proxy marked the
+  answer command's outcome unknown and kept the interaction resolved, so the
+  CLI waited for good and the turn never ended.
+- The proxy sends an answer again after a connection error or a gateway 502,
+  503 or 504, five times over about eight seconds, and takes the split's
+  `invalid_state` refusal after such an attempt as delivered.
+- An answer that still cannot be delivered ends its turn as `outcome_unknown`.
+- Updated [Resolve Approvals and Structured Questions](requirements/resolve-approvals-and-structured-questions.md).
+
+## [2026-11-06] maintenance | Correct answer-failure ownership and test evidence
+
+- At baseline `9c333bfeffad0c3060968d87a2ac0eb20a207abc`, corrected
+  [Resolve Approvals and Structured Questions](requirements/resolve-approvals-and-structured-questions.md)
+  to name `_fail_answer_delivery` and the cancellation, unrelated-turn and
+  post-delivery checkpoint regressions.
+- Answer failure now shares its pure command transition and the turn-failure
+  commit/publish/wake path; interaction tests share their existing setup.
+
+## [2026-11-07] correction | Answer retry timing and uncertain delivery
+
+Corrected [Resolve Approvals and Structured Questions](requirements/resolve-approvals-and-structured-questions.md)
+against `618aa28dfe2f6bae8b916ff949a1a92ede06ac52` plus the working tree:
+transport failures include timeouts, and the five retry delays (0.2, 0.5, 1, 2 and
+4 seconds) are in addition to request time. Only the interaction's still-active
+turn ends, excluding invalid_state refusals and cancellations. The public failure
+message now preserves delivery uncertainty. The shared outcome-unknown writer
+retries only the state commit before publishing once and waking queued work;
+wake conflicts retry independently. The dated November 5 entry is historical.
+
+## [2026-11-08] ingest | Codex yolo runs with full access
+
+- Added [Codex yolo full access amendment](../raw/product/codex-yolo-full-access-amendment.md),
+  approved by the user after Agentbahn run 84, whose yolo Codex step could not
+  write uv's cache under workspace write.
+- Updated [Probe and Configure Harnesses](requirements/probe-and-configure-harnesses.md)
+  against `004358fdcff6d0c82b05bd49506bb8e8e79f9620` plus the working tree:
+  `canonical_codex_mode` selects `full_access` for a yolo harness without a
+  mode; a configured mode still decides.
+
+## [2026-11-08] ingest | Codex workspace write grants toolchain caches
+
+- Updated [Provider Adapters](architecture/provider-adapters.md) against
+  `004358fdcff6d0c82b05bd49506bb8e8e79f9620` plus the working tree: the Codex
+  workspace-write profile grants the toolchain cache directories
+  `TOOLCHAIN_ENV` points at `/data`, so `uv run` and `npm install` work in a
+  workspace-write session; the rest of `/data` stays read-only.
+- Added [Codex yolo full access withdrawal](../raw/product/codex-yolo-full-access-withdrawal.md):
+  the user withdrew the amendment recorded in the entry above before release.
+  `canonical_codex_mode`, the Codex adapter and their tests are back to the
+  committed behaviour, a yolo Codex harness without a mode runs with workspace
+  write, and [Probe and Configure Harnesses](requirements/probe-and-configure-harnesses.md)
+  is back to its committed text.
+
+## [2026-11-08] repair | Align answer delivery requirements with outcome replay
+
+- Corrected [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md)
+  against baseline `02ae68c43ab0ae65745b953f794f966db7ba0a83` plus this working
+  tree: identical answers share the original success or failure, changed
+  duplicates are rejected, and `invalid_state` remains a failure after transport
+  uncertainty. Intent and acceptance criteria are unchanged.
+- Added all seven split replay suites and remote refusal tests as evidence,
+  updated the answer-delivery test location, and recorded atomic terminal
+  settlement and queued-submit release after runtime retirement.
+- Updated the product map and wiki index to surface the replay contract.
+
+## [2026-11-08] maintenance | Test evidence after the redundant-test prune
+
+Against `7a3ee5e` plus the working tree, repointed test evidence at the merged,
+parametrized tests that replaced removed or renamed ones in
+[Apply Approval Rules](requirements/apply-approval-rules.md),
+[Probe and Configure Harnesses](requirements/probe-and-configure-harnesses.md),
+[Project Sandbox Policies](requirements/project-sandbox-policies.md),
+[Resolve Approvals and Structured Questions](requirements/resolve-approvals-and-structured-questions.md),
+[Retain and Prune Transcripts](requirements/retain-and-prune-transcripts.md),
+[Steer, Interrupt, and Switch Harness](requirements/steer-interrupt-and-switch-harness.md)
+and [Host Django ASGI with Readiness](requirements/host-django-asgi-with-readiness.md).
+Corrected two older citations the new check found: the live token-usage tests in
+[Report Harness Token Usage](requirements/report-harness-token-usage.md) are the
+`*_sandbox_live.py` files, and the retired-model resume test in
+[Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md) is
+`test_resume_records_the_session_model_the_adapter_settled_on`.
+`wiki_lint` now refuses a backticked `test_*` name that names no test in the
+repository.
+Restored Django coverage of the unfenced rotation commits retention makes (`test_unfenced_session_rotation_updates_the_active_binding_row`), now cited from
+[Retain and Prune Transcripts](requirements/retain-and-prune-transcripts.md) and
+[Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md).
+Merged with the answer-delivery repair above: the remote adapter's retry table
+follows its rule that `invalid_state` after an uncertain attempt stays a failure,
+and the command-processor answer tests keep their names in
+`tests/unit/application/test_command_processor_answers.py`.
 
 ## [2026-11-01] ingest | Antigravity harness kind
 

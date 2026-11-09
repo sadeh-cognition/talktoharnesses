@@ -495,6 +495,23 @@ async def switch_harness(
     return 202, cmd
 
 
+@router.post(
+    "/conversations/{conversation_id}/sandbox-policy/refresh",
+    response={202: CommandProjection, 204: None},
+)
+async def refresh_sandbox_policy(
+    request: HttpRequest, conversation_id: UUID
+) -> tuple[int, CommandProjection | None]:
+    """Switch an idle conversation onto its sandbox policy's latest revision;
+    204 when it already runs that revision."""
+    cmd = await get_service().refresh_sandbox_policy(
+        _owner(request),
+        conversation_id,
+        idempotency_key=request.headers.get("Idempotency-Key") or "",
+    )
+    return (204, None) if cmd is None else (202, cmd)
+
+
 @router.post("/conversations/{conversation_id}/interrupt", response={202: CommandProjection})
 async def interrupt(request: HttpRequest, conversation_id: UUID) -> tuple[int, CommandProjection]:
     cmd = await get_service().interrupt(_owner(request), conversation_id)

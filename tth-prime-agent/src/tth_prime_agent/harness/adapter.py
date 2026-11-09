@@ -94,9 +94,7 @@ class PrimeAgentAdapter:
         # Prime Agent keeps a set model for later turns, so a per-turn override
         # is undone by setting the session's own model on the next turn.
         self._models = TurnModels("prime agent")
-        self._event_q: asyncio.Queue[HarnessEvent | HarnessInteractionRequest | None] = (
-            asyncio.Queue()
-        )
+        self._event_q: asyncio.Queue[HarnessEvent | None] = asyncio.Queue()
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._router_task: asyncio.Task[None] | None = None
         self._write_lock = asyncio.Lock()

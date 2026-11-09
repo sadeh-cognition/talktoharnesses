@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/operation
   - audience/developer
-last_verified: 2026-11-01
-verified_against_commit: bcdb67dcd446d9a4a1ad91efcbe1497d36973381
+last_verified: 2026-11-05
+verified_against_commit: cd81820ec18e4b0a8653d2d3353e6c0de806ed8b
 ---
 
 # Deployment
@@ -165,10 +165,11 @@ gates turn it on. It needs a gateway image labelled with the `denied-paths`
 feature (preparation fails with `gateway_outdated` otherwise), and a running
 gateway whose configuration disagrees with the setting is recreated. A gateway
 reads its configuration strictly, so the policy fields it never reads (the
-image text and `providers`) are left out of it, and an older gateway image
-keeps serving policies that list a later kind. A sandbox of a kind added since
-the feature label (Antigravity) needs the image's `kind-<kind>` feature, and
-its preparation fails `gateway_outdated` otherwise (`kind_feature` in
+image text, `providers` and `companion_repositories`) are left out of it,
+and an older gateway image keeps serving policies that list a later kind or
+name companions. A sandbox of a kind added since the feature label
+(Antigravity) needs the image's `kind-<kind>` feature, and its preparation
+fails `gateway_outdated` otherwise (`kind_feature` in
 `src/talktoharnesses/remote/isolated_sandbox.py`; `deploy/gateway.Dockerfile`
 must list every such kind).
 

@@ -121,7 +121,8 @@ async def _discover_models(
             )
         model = cast(dict[object, object], raw_model)
         model_id = model.get("value")
-        label = model.get("displayName")
+        display_name = model.get("displayName")
+        description = model.get("description")
         if not isinstance(model_id, str) or not model_id:
             raise DomainError(
                 ErrorCode.PROVIDER_INCOMPATIBLE,
@@ -130,7 +131,27 @@ async def _discover_models(
         models.append(
             HarnessModelInfo(
                 id=model_id,
-                label=label if isinstance(label, str) and label else None,
+                label=_model_label(
+                    display_name if isinstance(display_name, str) else None,
+                    description if isinstance(description, str) else None,
+                ),
             )
         )
     return tuple(models)
+
+
+def _model_label(display_name: str | None, description: str | None) -> str | None:
+    """A model's label with the version the CLI resolves it to.
+
+    Some CLI logins name alias models without their version ("Opus") and put
+    it before a ``·`` in the description ("Opus 5.5 · For complex work");
+    others name them with it ("Opus 5.5") and describe them plainly."""
+    if not display_name:
+        return None
+    resolved, separator, _ = (description or "").partition(" · ")
+    resolved = resolved.strip()
+    if not separator or not resolved or resolved == display_name:
+        return display_name
+    if resolved.startswith(display_name):
+        return resolved
+    return f"{display_name} · {resolved}"

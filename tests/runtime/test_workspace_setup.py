@@ -9,7 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from tests.runtime.conftest import FakeAdapter, ResumingSdkAdapter, make_state
+from tests.runtime.fakes import FakeAdapter, ResumingSdkAdapter, make_state
 from tests.runtime.memory_persistence import MemoryPersistence
 
 from talktoharnesses.domain import DomainError, ErrorCode, HarnessKind
@@ -44,35 +44,50 @@ def _exit_status_failure(workdir: Path) -> WorkspaceSetupFailed:
 
 
 class _ProvisioningAdapter(FakeAdapter):
-    """Remote-shaped adapter exposing the ``prepare_workspace`` hook."""
+    """Remote-shaped adapter exposing the ``prepare_workspace`` hook.
 
-    def __init__(self, *, outcome: Any = None, failure: WorkspaceSetupFailed | None = None) -> None:
+    ``outcome`` and ``failure`` apply to every directory unless ``outcomes``
+    or ``failures`` name the directory.
+    """
+
+    def __init__(
+        self,
+        *,
+        outcome: Any = None,
+        failure: WorkspaceSetupFailed | None = None,
+        outcomes: dict[str, WorkspaceSetupOutcome] | None = None,
+        failures: dict[str, WorkspaceSetupFailed] | None = None,
+    ) -> None:
         super().__init__()
         self.outcome = outcome
         self.failure = failure
+        self.outcomes = outcomes or {}
+        self.failures = failures or {}
         self.prepare_calls: list[HarnessConfiguration] = []
+        self.prepared_directories: list[str] = []
         self.start_calls = 0
 
     async def prepare_workspace(
-        self, configuration: HarnessConfiguration, *, on_started: Any = None
+        self, configuration: HarnessConfiguration, *, working_directory: str, on_started: Any = None
     ) -> Any:
         self.prepare_calls.append(configuration)
-        ran = self.failure is not None or (
-            self.outcome is not None and self.outcome.status == "succeeded"
-        )
+        self.prepared_directories.append(working_directory)
+        failure = self.failures.get(working_directory, self.failure)
+        outcome = self.outcomes.get(working_directory, self.outcome)
+        ran = failure is not None or (outcome is not None and outcome.status == "succeeded")
         if on_started is not None and ran:
             on_started(
                 WorkspaceSetupStarted(
-                    working_directory=configuration.working_directory,
+                    working_directory=working_directory,
                     setup_file=".tth/setup.sh",
                     stamp="stamp-1",
                 )
             )
             # Let the started event commit while "the script runs".
             await asyncio.sleep(0)
-        if self.failure is not None:
-            raise self.failure
-        return self.outcome
+        if failure is not None:
+            raise failure
+        return outcome
 
     async def start(self, request: StartSessionRequest) -> HarnessSession:
         self.start_calls += 1
@@ -96,7 +111,7 @@ def _provisioning_manager(
 
 @pytest.mark.asyncio
 async def test_workspace_setup_events_bracket_session_start(
-    short_policy: RuntimePolicy, owned_python: Path, workdir: Path, now: datetime
+    short_policy: RuntimePolicy, workdir: Path, now: datetime
 ) -> None:
     adapter = _ProvisioningAdapter(
         outcome=WorkspaceSetupOutcome(
@@ -132,11 +147,216 @@ async def test_workspace_setup_events_bracket_session_start(
     await mgr.shutdown()
 
 
+def _with_workspace_roots(
+    state: ConversationState, store: MemoryPersistence, roots: tuple[str, ...]
+) -> tuple[ConversationState, HarnessConfiguration]:
+    """``state`` with its harness writing to ``roots`` as well, reseeded in ``store``."""
+    assert state.binding is not None
+    configuration = state.binding.configuration.model_copy(update={"workspace_roots": roots})
+    state = state.model_copy(
+        update={"binding": state.binding.model_copy(update={"configuration": configuration})}
+    )
+    store.seed(state)
+    return state, configuration
+
+
+def _directories(tmp_path: Path, *names: str) -> list[Path]:
+    """Existing directories for workspace roots, which the manager resolves strictly."""
+    directories = [tmp_path / name for name in names]
+    for directory in directories:
+        directory.mkdir()
+    return directories
+
+
+def _succeeded(directory: Path) -> WorkspaceSetupOutcome:
+    return WorkspaceSetupOutcome(
+        status="succeeded", working_directory=str(directory), exit_code=0, duration_ms=1
+    )
+
+
+@pytest.mark.asyncio
+async def test_workspace_roots_are_set_up_after_the_working_directory(
+    short_policy: RuntimePolicy, workdir: Path, now: datetime, tmp_path: Path
+) -> None:
+    companion, other = _directories(tmp_path, "companion", "other")
+    adapter = _ProvisioningAdapter(
+        outcomes={str(d): _succeeded(d) for d in (workdir, companion, other)}
+    )
+    mgr, store, state = _provisioning_manager(
+        adapter, short_policy=short_policy, workdir=workdir, now=now
+    )
+    # The working directory and a repeated root are set up once each.
+    state, configuration = _with_workspace_roots(
+        state, store, (str(workdir), str(companion), str(other), str(companion))
+    )
+
+    await mgr.start(
+        conversation_id=state.conversation.id, owner_id="owner-1", configuration=configuration
+    )
+
+    assert adapter.prepared_directories == [str(workdir), str(companion), str(other)]
+    events = store.events[state.conversation.id]
+    setup = [
+        (event.type, event.payload.working_directory)  # type: ignore[union-attr]
+        for event in events
+        if event.type.startswith("workspace_setup_")
+    ]
+    assert setup == [
+        (event_type, str(directory))
+        for directory in (workdir, companion, other)
+        for event_type in ("workspace_setup_started", "workspace_setup_completed")
+    ]
+    types = [event.type for event in events]
+    assert max(i for i, t in enumerate(types) if t.startswith("workspace_setup_")) < types.index(
+        "session_started"
+    )
+    assert [e.sequence for e in events] == list(range(1, len(events) + 1))
+    await mgr.shutdown()
+
+
+class _RespellingAdapter(_ProvisioningAdapter):
+    """Reports every directory as a sandbox spelling, the way a sandbox that
+    binds a linked root at its resolved path does."""
+
+    @staticmethod
+    def sandbox_spelling(directory: str) -> str:
+        return f"/mnt/sandbox{directory}"
+
+    async def prepare_workspace(
+        self, configuration: HarnessConfiguration, *, working_directory: str, on_started: Any = None
+    ) -> Any:
+        spelled = self.sandbox_spelling(working_directory)
+
+        def respelled(event: WorkspaceSetupStarted) -> None:
+            on_started(
+                WorkspaceSetupStarted(
+                    working_directory=spelled, setup_file=event.setup_file, stamp=event.stamp
+                )
+            )
+
+        try:
+            outcome = await super().prepare_workspace(
+                configuration,
+                working_directory=working_directory,
+                on_started=None if on_started is None else respelled,
+            )
+        except WorkspaceSetupFailed as exc:
+            raise WorkspaceSetupFailed(
+                exc.reason,
+                kind=HarnessKind.OPENCODE,
+                working_directory=spelled,
+                message=str(exc),
+                exit_code=exc.exit_code,
+                output_tail=exc.output_tail,
+            ) from exc
+        if outcome is None:
+            return None
+        return WorkspaceSetupOutcome(
+            status=outcome.status,
+            working_directory=spelled,
+            exit_code=outcome.exit_code,
+            duration_ms=outcome.duration_ms,
+        )
+
+
+@pytest.mark.asyncio
+async def test_setup_events_name_directories_as_configured(
+    short_policy: RuntimePolicy, workdir: Path, now: datetime, tmp_path: Path
+) -> None:
+    """A client matches setup events against the roots it configured, not the
+    paths the sandbox binds them at."""
+    (companion,) = _directories(tmp_path, "companion")
+    adapter = _RespellingAdapter(
+        outcome=_succeeded(workdir), failures={str(companion): _exit_status_failure(companion)}
+    )
+    mgr, store, state = _provisioning_manager(
+        adapter, short_policy=short_policy, workdir=workdir, now=now
+    )
+    state, configuration = _with_workspace_roots(state, store, (str(companion),))
+
+    with pytest.raises(DomainError):
+        await mgr.start(
+            conversation_id=state.conversation.id, owner_id="owner-1", configuration=configuration
+        )
+
+    setup = [
+        (event.type, event.payload.working_directory)  # type: ignore[union-attr]
+        for event in store.events[state.conversation.id]
+        if event.type.startswith("workspace_setup_")
+    ]
+    assert setup == [
+        (event_type, str(directory))
+        for directory in (workdir, companion)
+        for event_type in ("workspace_setup_started", "workspace_setup_completed")
+    ]
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_workspace_root_setup_fails_the_session(
+    short_policy: RuntimePolicy, workdir: Path, now: datetime, tmp_path: Path
+) -> None:
+    companion, other = _directories(tmp_path, "companion", "other")
+    adapter = _ProvisioningAdapter(
+        outcome=_succeeded(workdir), failures={str(companion): _exit_status_failure(companion)}
+    )
+    mgr, store, state = _provisioning_manager(
+        adapter, short_policy=short_policy, workdir=workdir, now=now
+    )
+    state, configuration = _with_workspace_roots(state, store, (str(companion), str(other)))
+
+    with pytest.raises(DomainError) as exc_info:
+        await mgr.start(
+            conversation_id=state.conversation.id, owner_id="owner-1", configuration=configuration
+        )
+
+    assert exc_info.value.code is ErrorCode.WORKSPACE_SETUP_FAILED
+    # The roots after the failed one are not set up, and the harness never starts.
+    assert adapter.prepared_directories == [str(workdir), str(companion)]
+    assert adapter.start_calls == 0
+    events = store.events[state.conversation.id]
+    completed = [
+        (e.payload.working_directory, e.payload.status)  # type: ignore[union-attr]
+        for e in events
+        if e.type == "workspace_setup_completed"
+    ]
+    assert completed == [(str(workdir), "succeeded"), (str(companion), "failed")]
+    types = [event.type for event in events]
+    assert "session_failed" in types
+    assert "session_started" not in types
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_candidate_sets_up_workspace_roots_without_events(
+    short_policy: RuntimePolicy, workdir: Path, now: datetime, tmp_path: Path
+) -> None:
+    [companion] = _directories(tmp_path, "companion")
+    adapter = _ProvisioningAdapter(outcomes={str(d): _succeeded(d) for d in (workdir, companion)})
+    mgr, store, state = _provisioning_manager(
+        adapter, short_policy=short_policy, workdir=workdir, now=now
+    )
+    state, configuration = _with_workspace_roots(state, store, (str(companion),))
+    binding_id = uuid4()
+
+    candidate = await mgr.start_candidate(
+        conversation_id=state.conversation.id,
+        owner_id="owner-1",
+        binding_id=binding_id,
+        configuration=configuration,
+    )
+
+    assert adapter.prepare_calls == [configuration, configuration]
+    assert adapter.prepared_directories == [str(workdir), str(companion)]
+    assert not store.events.get(state.conversation.id)
+    assert mgr.get_candidate(binding_id) is candidate
+    await mgr.shutdown()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [None, "skipped", "absent"], ids=["disabled", "skip", "absent"])
 async def test_quiet_workspace_outcomes_emit_no_events(
     short_policy: RuntimePolicy,
-    owned_python: Path,
     workdir: Path,
     now: datetime,
     outcome: str | None,
@@ -169,7 +389,6 @@ async def test_quiet_workspace_outcomes_emit_no_events(
 )
 async def test_workspace_setup_failure_fails_the_session_before_the_harness_starts(
     short_policy: RuntimePolicy,
-    owned_python: Path,
     workdir: Path,
     now: datetime,
     reason: WorkspaceSetupFailureReason,
@@ -222,7 +441,7 @@ class _HangingProvisioningAdapter(_ProvisioningAdapter):
         self.entered = asyncio.Event()
 
     async def prepare_workspace(
-        self, configuration: HarnessConfiguration, *, on_started: Any = None
+        self, configuration: HarnessConfiguration, *, working_directory: str, on_started: Any = None
     ) -> Any:
         self.prepare_calls.append(configuration)
         self.captured_on_started = on_started
@@ -232,7 +451,7 @@ class _HangingProvisioningAdapter(_ProvisioningAdapter):
 
 @pytest.mark.asyncio
 async def test_setup_progress_after_cancelled_startup_cannot_revive_the_process(
-    short_policy: RuntimePolicy, owned_python: Path, workdir: Path, now: datetime
+    short_policy: RuntimePolicy, workdir: Path, now: datetime
 ) -> None:
     adapter = _HangingProvisioningAdapter()
     mgr, store, state = _provisioning_manager(
@@ -287,7 +506,7 @@ class _ConflictOnceOnCompleted(MemoryPersistence):
 
 @pytest.mark.asyncio
 async def test_setup_failure_outlives_a_conflicting_completion_commit(
-    short_policy: RuntimePolicy, owned_python: Path, workdir: Path, now: datetime
+    short_policy: RuntimePolicy, workdir: Path, now: datetime
 ) -> None:
     adapter = _ProvisioningAdapter(failure=_exit_status_failure(workdir))
     store = _ConflictOnceOnCompleted()
@@ -315,38 +534,11 @@ async def test_setup_failure_outlives_a_conflicting_completion_commit(
     await mgr.shutdown()
 
 
-@pytest.mark.asyncio
-async def test_candidate_runs_workspace_setup_without_events(
-    short_policy: RuntimePolicy, owned_python: Path, workdir: Path, now: datetime
-) -> None:
-    adapter = _ProvisioningAdapter(
-        outcome=WorkspaceSetupOutcome(
-            status="succeeded", working_directory=str(workdir), exit_code=0, duration_ms=1
-        )
-    )
-    mgr, store, state = _provisioning_manager(
-        adapter, short_policy=short_policy, workdir=workdir, now=now
-    )
-    binding_id = uuid4()
-
-    candidate = await mgr.start_candidate(
-        conversation_id=state.conversation.id,
-        owner_id="owner-1",
-        binding_id=binding_id,
-        configuration=state.binding.configuration,  # type: ignore[union-attr]
-    )
-
-    assert adapter.prepare_calls == [state.binding.configuration]  # type: ignore[union-attr]
-    assert not store.events.get(state.conversation.id)
-    assert mgr.get_candidate(binding_id) is candidate
-    await mgr.shutdown()
-
-
 class _ProvisioningResumeAdapter(_ProvisioningAdapter, ResumingSdkAdapter):
     """Resumable adapter with the ``prepare_workspace`` hook."""
 
-    def __init__(self, *, outcome: Any = None, failure: WorkspaceSetupFailed | None = None) -> None:
-        super().__init__(outcome=outcome, failure=failure)
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
         self.resume_calls = 0
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
@@ -375,7 +567,7 @@ def _recovery_fixture(
 
 @pytest.mark.asyncio
 async def test_recovery_resume_runs_workspace_setup_with_events(
-    short_policy: RuntimePolicy, owned_python: Path, workdir: Path, now: datetime
+    short_policy: RuntimePolicy, workdir: Path, now: datetime
 ) -> None:
     adapter = _ProvisioningResumeAdapter(
         outcome=WorkspaceSetupOutcome(
@@ -410,20 +602,27 @@ async def test_recovery_resume_runs_workspace_setup_with_events(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["working-directory", "workspace-root"])
 async def test_recovery_resume_fails_when_workspace_setup_fails(
-    short_policy: RuntimePolicy, owned_python: Path, workdir: Path, now: datetime
+    failing: str, short_policy: RuntimePolicy, workdir: Path, now: datetime, tmp_path: Path
 ) -> None:
-    adapter = _ProvisioningResumeAdapter(failure=_exit_status_failure(workdir))
+    companion, other = _directories(tmp_path, "companion", "other")
+    failed_directory = workdir if failing == "working-directory" else companion
+    adapter = _ProvisioningResumeAdapter(
+        outcome=_succeeded(workdir),
+        failures={str(failed_directory): _exit_status_failure(failed_directory)},
+    )
     mgr, store, state = _recovery_fixture(
         adapter, short_policy=short_policy, workdir=workdir, now=now
     )
+    state, configuration = _with_workspace_roots(state, store, (str(companion), str(other)))
     cid = state.conversation.id
 
     with pytest.raises(DomainError) as exc_info:
         await mgr.resume_for_recovery(
             cid,
             "owner-1",
-            state.binding.configuration,  # type: ignore[union-attr]
+            configuration,
             "native-resume-1",
             worker_id="worker-a",
             fence=3,
@@ -432,10 +631,20 @@ async def test_recovery_resume_fails_when_workspace_setup_fails(
         )
 
     assert exc_info.value.code is ErrorCode.WORKSPACE_SETUP_FAILED
+    # The failed directory rejects the native resume; the roots after it are not set up.
+    expected = [(str(workdir), "failed")]
+    if failing == "workspace-root":
+        expected = [(str(workdir), "succeeded"), (str(companion), "failed")]
+    assert adapter.prepared_directories == [directory for directory, _ in expected]
     assert adapter.resume_calls == 0
     assert adapter.closed is True
     assert mgr.get_runtime(cid) is None
-    types = [event.type for event in store.events[cid]]
-    assert "workspace_setup_completed" in types
-    assert "session_resumed" not in types
+    events = store.events[cid]
+    completed = [
+        (e.payload.working_directory, e.payload.status)  # type: ignore[union-attr]
+        for e in events
+        if e.type == "workspace_setup_completed"
+    ]
+    assert completed == expected
+    assert "session_resumed" not in [event.type for event in events]
     await mgr.shutdown()

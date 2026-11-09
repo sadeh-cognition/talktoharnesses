@@ -7,23 +7,19 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from django.contrib.auth import get_user_model
 from django.test import Client
-from tests.runtime.conftest import FakeAdapter
+from tests.http_service import install_service
+from tests.runtime.fakes import FakeAdapter
 
-from talktoharnesses.application.broker import InProcessCommittedEventBroker
 from talktoharnesses.application.service import TalkToHarnessesService
 from talktoharnesses.application.worker_coordinator import WorkerPhase
-from talktoharnesses.django import asgi as asgi_mod
-from talktoharnesses.django.asgi import reset_service_for_tests
 from talktoharnesses.django.auth import issue_token_sync, owner_id_for_user
-from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.domain.enums import (
     ApprovalDecision,
     ApprovalRuleDecision,
@@ -46,7 +42,6 @@ from talktoharnesses.domain.models import (
 )
 from talktoharnesses.providers.adapter import HarnessSession, TurnRequest
 from talktoharnesses.providers.registry import AdapterRegistry
-from talktoharnesses.runtime.manager import RuntimeManager
 
 
 class _Phase10Adapter(FakeAdapter):
@@ -138,26 +133,7 @@ def _now() -> datetime:
     return datetime(2026, 8, 9, 12, 0, 0, tzinfo=UTC)
 
 
-@pytest.fixture
-def two_users(db: Any) -> tuple[Any, Any]:
-    User: Any = get_user_model()
-    a = User.objects.create_user(username="p10-a", password="x")
-    b = User.objects.create_user(username="p10-b", password="x")
-    return a, b
-
-
-@pytest.fixture
-def service(db: Any) -> Any:
-    reset_service_for_tests()
-    FakeAdapter.instances.clear()
-    persistence = DjangoPersistence()
-    registry = AdapterRegistry()
-    registry.register(HarnessKind.GROK, _Phase10Adapter)  # type: ignore[arg-type]
-    broker = InProcessCommittedEventBroker(poll_interval=10.0, keepalive_interval=30.0)
-    runtime = RuntimeManager(persistence, registry, clock=_now)
-    svc = TalkToHarnessesService(persistence, registry, broker, _now, runtime)
-    svc._started = True
-    svc._worker_id = "p10"
+def _run_worker(svc: TalkToHarnessesService) -> None:
     coordinator = svc.coordinator
     coordinator._lease_healthy = True
     coordinator._heartbeat_healthy = True
@@ -174,16 +150,14 @@ def service(db: Any) -> Any:
 
     svc.processor._claim_task = _HealthyClaimTask()  # pyrefly: ignore[bad-assignment]
     svc._readiness.notify_success(_now())
-    asgi_mod._service = svc
 
-    async def _start_broker() -> None:
-        await broker.start()
 
-    asyncio.run(_start_broker())
-    yield svc
-    asyncio.run(runtime.shutdown())
-    asyncio.run(broker.stop())
-    reset_service_for_tests()
+@pytest.fixture
+def service(db: Any) -> Iterator[TalkToHarnessesService]:
+    FakeAdapter.instances.clear()
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.GROK, _Phase10Adapter)  # type: ignore[arg-type]
+    yield from install_service(registry, clock=_now, worker_id="p10", prepare=_run_worker)
 
 
 async def _execute_command(

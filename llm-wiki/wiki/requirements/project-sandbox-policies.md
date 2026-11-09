@@ -8,8 +8,8 @@ audiences:
 tags:
   - type/requirement
   - status/implemented
-last_verified: 2026-11-01
-verified_against_commit: bcdb67dcd446d9a4a1ad91efcbe1497d36973381
+last_verified: 2026-11-07
+verified_against_commit: 629ec4fcecc3970d405d6b8b4a5b78d205b108ec
 ---
 
 # Project sandbox policies
@@ -118,9 +118,67 @@ code review (2026-10-18) showed it made any Git-free `<project>-*` sibling, such
 as an unrelated `api-billing` beside `api`, writable without the policy's
 approval; `run_directories` defaults to off and is left out of the serialized
 policy when off. Each run directory is part of the mount set, so it gets a scope
-of its own. Any other path,
+of its own. A policy may also list `companion_repositories` (2026-11-01): the
+main checkouts of other Git repositories, such as a project's generated SDKs,
+whose linked worktrees a session may name as workspace roots, beside the
+checkout or inside it (such as `sdk/.worktrees/feat`). Such a worktree
+is mounted writable together with its repository's common Git directory
+(`<checkout>/.git`), as linked worktrees of the project's own repository are.
+A companion's common Git directory is derived from the saved policy as
+`<checkout>/.git`, never discovered at resolution, and a worktree is admitted
+only when Git reports that directory as its common one: a sandbox can write
+that directory, and a code review (2026-11-01) reproduced how rewriting its
+`commondir` files pointed a fresh lookup at another repository's Git
+directory, which the next sandbox then mounted writable. A redirected worktree
+beside the project is refused; one under the project root is only a project
+path, as any path under the root is whether or not companions are configured.
+Each listed checkout is itself mounted read-only, and its writable `.git` is
+bound after the checkout that contains it, so paths relative to the project
+such as a path dependency on it resolve; the checkout is never a writable
+workspace. Within that writable `.git`, what Git runs or reads in the
+companion's other checkouts, where someone else may be working, is bound
+read-only again (2026-11-06, `companion_protected`): `hooks`, `config` and
+`config.worktree` (each created empty when missing, as `git init` would leave
+it, so it can be bound and no session can create it), `modules`, `HEAD` and
+`index` when present, and `worktrees`, inside which each of the session's own
+worktrees keeps its Git directory writable. A session therefore cannot plant
+a hook, a `core.fsmonitor` or other command-running setting, or another
+worktree's `commondir` for host Git to follow, whatever its kind, while it
+still commits, branches and fetches in its worktree; Git commands that write
+the companion's configuration or add worktrees fail in the sandbox. A
+companion whose protected entries are symbolic links is refused
+(`sandbox_policy_denied`), since a bind would follow them. A companion
+worktree whose own Git directory is not in its repository's `worktrees` is
+refused too, since Git never puts it anywhere else. What is protected depends
+on what exists, so it is part of the scope's identity: a companion that gains
+`modules` resolves to a new scope with the extra bind. A Git lookup that fails
+or times out fails resolution with `sandbox_unavailable` (reason
+`git_unavailable`) instead of being taken for a path outside any repository. Saving refuses a companion that is not its repository's main
+checkout (its common Git directory must be `<checkout>/.git`), that is the
+project's own repository, that duplicates another companion (also through a
+symlink), or that overlaps the project root, a read-only root or another
+companion. The list is left out of the serialized policy when empty. Any other
+path,
 including a read-only dependency root used as the working directory, is
 rejected with `sandbox_path_not_mounted`.
+
+The proxy also sends Codex and Claude Code policy sessions a `WorkspaceGrant`
+(2026-11-06), derived from the scope's mount plan alone (`MountPlan.grant`):
+the session's workspace paths whose innermost bind is writable and, for
+Codex, whose own sandbox needs them, the Git directories Git reports for those
+paths' checkouts that the plan also binds writable. That covers a project root
+holding several repositories, one created after the policy was saved, and a
+submodule, whose Git directories lie in the writable project root. What Git
+reports may have been written by a session (a worktree's `commondir` or `.git`
+file), so nothing outside the writable binds counts, and the read-only binds
+inside them stay read-only whatever is granted. Git is asked once per Codex
+session start or resume; Claude Code's grant asks it nothing, and other kinds
+get none. A Claude Code split image built before the field drops it and starts
+the session without one; a Codex image built before it would find the Git
+directories itself, which a session can steer, so the proxy refuses it with
+`sandbox_unavailable` (reason `image_outdated`) and the image must be rebuilt.
+See [Provider adapters](../architecture/provider-adapters.md) for how each
+applies it.
 
 Each immutable policy revision, provider, and mount set gets separate home/data
 volumes and an internal Docker network. A harness's optional `isolation_key` is part of that identity too, so
@@ -140,7 +198,10 @@ requests splits receive, so split images built before it still accept every
 configuration; elsewhere, such as API responses, an unset key reads as null. A gateway joins that network and a public
 network. It has no forwarding capability. Only the public interception certificate
 enters the sandbox. Split control uses a separate host token. Existing sessions
-resume with their original policy revision. MCP servers reach the agent only
+resume with their original policy revision, unless the owner refreshes the
+conversation (`POST /conversations/{id}/sandbox-policy/refresh`, since
+2026-11-07), which switches it onto the latest revision; see
+[Steer, interrupt, and switch harness](steer-interrupt-and-switch-harness.md). MCP servers reach the agent only
 as opaque gateway URLs without headers. The gateway strips agent-supplied
 credentials and forwards those URLs over a Unix socket in its private state
 directory to a relay in the proxy process. The relay restores the stored URL
@@ -209,6 +270,15 @@ through unobserved tools. Coverage is exposed with the conversation.
 
 ## Gap
 
+The companion's protected Git entries are bound file by file. Host Git
+replaces `config` by renaming a new file over it, so a running sandbox keeps
+seeing the configuration it started with until its container is recreated.
+The binds were checked with the bundled Codex sandbox inside an equivalent
+mount namespace, not in a Docker scope by a live gate. A session's own
+linked worktree, and the project's repository, stay fully writable, so host
+tooling that later runs Git in a session's worktree still runs what the
+session left there.
+
 The initial policy implementation passed live create and resume checks for all
 seven installed providers, including verification of the requested reply.
 Native credential formats and endpoints can change; rerun this gate after provider
@@ -243,7 +313,7 @@ invalid bind-mount sources that a Docker Desktop restart can leave behind.
 
 - Deny network access except admitted HTTPS requests and the exact split control route.
 - Keep usable provider secrets and the gateway CA private key outside agent containers.
-- Preserve session policy revisions across resume and reject stale settings writes.
+- Preserve session policy revisions across resume and reject stale settings writes; only an owner's explicit refresh moves a conversation onto a later revision.
 - Publish only the assigned branch and recorded commit to the saved repository.
 - Report command interception coverage accurately and enforce denials before approvals.
 - Keep harnesses with different isolation keys in separate sandboxes.
@@ -251,8 +321,17 @@ invalid bind-mount sources that a Docker Desktop restart can leave behind.
 ## Implementation evidence
 
 `tth-types/src/tth_types/sandbox.py`, `src/talktoharnesses/gateway/`,
-`src/talktoharnesses/remote/scoped_sandboxes.py` (scope identity, with the
-isolation key), `tth-types/src/tth_types/harness.py` (`isolation_key`),
+`src/talktoharnesses/remote/scoped_sandboxes.py` (`ScopedSandboxManager`:
+policy lookup, operator, credential and private-state screening, and scope
+identity with the isolation key),
+`src/talktoharnesses/remote/mount_plan.py` (`MountRules.classify`: the rule
+order for one workspace path; `MountRules.plan`; `companion_protected`: what
+stays read-only in a companion's Git directory; `MountPlan.for_roots`: the
+read-only/writable overlap check and parent-before-child bind order;
+`MountPlan.grant`: a session's `WorkspaceGrant`),
+`src/talktoharnesses/remote/sandbox_paths.py` (`main_checkout_git_directory`:
+a companion's derived `<checkout>/.git`; `git_directories`: what Git reports
+for a requested path, `sandbox_unavailable` when Git cannot be asked), `tth-types/src/tth_types/harness.py` (`isolation_key`),
 `src/talktoharnesses/remote/adapter.py` (`configuration_for_split`),
 `src/talktoharnesses/remote/isolated_sandbox.py`,
 `src/talktoharnesses/remote/mcp_relay.py`,
@@ -263,12 +342,10 @@ read),
 `src/talktoharnesses/remote/host_paths.py` (bind sources for a proxy in a
 container, see [Deployment](../operations/deployment.md)), and
 `src/talktoharnesses/django/sandbox_policies.py`.
-The recorded commit is the inspected baseline; this page describes the associated
-uncommitted worktree changes.
 
 ## Test evidence
 
-Each provider live gate denies `touch` with a project command rule and asks the model to `touch` a fresh file (`exercise_command_policy` in `tests/live/gate.py`): the command must not run, a pre-execution guard (Claude Code, Grok) must block it with no approval raised, and on approval-only kinds the guard must deny the approval itself, with an audit naming no rule. On 2026-10-25 it verified on Claude Code CLI 2.1.88, Grok 1.0.70 (default and yolo), Codex 0.159.2, Cursor Agent 2026.08.11 and OpenCode; before, only `tests/live/test_sandbox_docker.py` called the command-check endpoint directly. Its first Grok run found that Grok 1.0.70 ran `touch` without raising an approval, so the approval-time guard never saw it; the image's hook closed that. `tth-grok/tests/test_command_guard.py` covers the hook (an isolation test plants a `json.py` and a `tth_grok` package in its working directory; the policy-sandbox deny without the URL; the cut command's reason; the managed config the Dockerfile writes, its matcher against Grok's shell tool name, and configs that only mention the module), `test_command_check.py` in both splits the shared check, its deadline and a reply cut short, `tth-grok/tests/harness/test_adapter.py` the refused policy sessions, `tests/unit/remote/test_isolated_sandbox.py` the refused unlabelled Grok image, and `tth-types/tests/test_sandbox.py` the coverage per kind. `test_claude_oauth_metadata_passes_through_and_tokens_become_handles` in `tests/unit/gateway/test_sandbox_policy.py` covers Claude Code 2.1.310's login file.
+Each provider live gate denies `touch` with a project command rule and asks the model to `touch` a fresh file (`exercise_command_policy` in `tests/live/gate.py`): the command must not run, a pre-execution guard (Claude Code, Grok) must block it with no approval raised, and on approval-only kinds the guard must deny the approval itself, with an audit naming no rule. On 2026-10-25 it verified on Claude Code CLI 2.1.88, Grok 1.0.70 (default and yolo), Codex 0.159.2, Cursor Agent 2026.08.11 and OpenCode; before, only `tests/live/test_sandbox_docker.py` called the command-check endpoint directly. Its first Grok run found that Grok 1.0.70 ran `touch` without raising an approval, so the approval-time guard never saw it; the image's hook closed that. `tth-grok/tests/test_command_guard.py` covers the hook (an isolation test plants a `json.py` and a `tth_grok` package in its working directory; the policy-sandbox deny without the URL; the cut command's reason; the managed config the Dockerfile writes, its matcher against Grok's shell tool name, and configs that only mention the module), `test_command_check.py` in both splits the shared check, its deadline and a reply cut short, `tth-grok/tests/harness/test_adapter.py` the refused policy sessions, `tests/unit/remote/test_isolated_sandbox.py` the refused unlabelled Grok image, and `tth-types/tests/test_sandbox.py` the coverage per kind. `test_login_metadata_passes_through_and_tokens_become_handles` (case `claude-oauth`) in `tests/unit/gateway/test_sandbox_policy.py` covers Claude Code 2.1.310's login file.
 `tests/unit/gateway/`, `tests/unit/remote/test_mcp_relay.py`,
 `tests/unit/test_fake_mcp_server.py` (the live gates' MCP server), `tests/live/helpers.py` (`exercise_mcp_server`),
 `tests/unit/django/test_sandbox_store.py`,
@@ -289,6 +366,53 @@ admits a Git-free run directory beside the project under a policy with
 `run_directories`, and rejects it under one without, and one inside a Git
 repository, one not named after the project, and one elsewhere; it fails
 without the run-directory admission or without the policy check.
+`test_companion_repository_worktrees_are_writable_workspaces` admits a
+companion's linked worktree with its common Git directory, mounts the
+companion's checkout read-only before that directory and its protected
+entries read-only inside it, with the worktree's own Git directory writable
+inside `worktrees`, and refuses the
+companion's checkout as a workspace, an unlisted repository's worktree, a policy without
+companions and a worktree outside the mount roots;
+`test_companion_worktrees_inside_the_checkout_are_writable_workspaces` admits a
+worktree inside the companion's checkout and refuses a directory of the
+checkout itself, and also covers a companion worktree beneath the project root,
+whose common Git directory must still be mounted writable and included in the
+scope identity; `test_a_companion_git_directory_cannot_redirect_the_next_sandbox`
+rewrites the companion's `commondir` files to another repository and finds that
+repository never mounted, both beside and beneath the project root.
+`test_resolution_never_discovers_a_companion_checkouts_git_directory` shows
+resolution never asks Git about a companion checkout, and
+`test_a_nested_foreign_repository_in_the_project_is_a_project_path` admits a
+nested repository under the project root with and without a companion.
+`tests/unit/remote/test_mount_plan.py` covers the path classifier, the
+plan's read-only/writable overlap check and bind order with the companion's
+protected entries, `companion_protected` on real directories (missing hooks
+and configuration created empty, present files left untouched, symbolic
+links refused), a companion worktree whose Git directory lies outside
+`worktrees` refused, and the grant: Git directories only where the plan binds
+them writable, a project root of several repositories and a submodule
+granted theirs, and a worktree whose `commondir` or `.git` file was rewritten
+granting nothing more.
+`test_a_workspace_of_side_by_side_worktrees_is_writable` binds a workspace of
+a project worktree and a companion worktree at their own paths and checks the
+grant against real Git, before and after the companion worktree's `commondir`
+is pointed at another repository; `test_a_project_of_several_repositories_grants_each_their_git_directories`,
+`test_git_that_cannot_be_asked_fails_resolution_as_a_domain_error` and
+`test_what_a_companion_protects_is_part_of_the_scope` cover the rest in
+`tests/unit/remote/test_scoped_sandboxes.py`. In
+`tests/unit/remote/test_remote_adapter.py`,
+`test_a_policy_session_carries_the_grant_its_kind_applies`,
+`test_a_claude_image_that_predates_grants_starts_without_one` and
+`test_a_codex_image_that_predates_grants_is_refused` cover the wire. In
+`tests/unit/django/test_sandbox_policy_store.py`,
+`test_companion_repositories_must_be_separate_repositories` refuses saving a
+companion that overlaps the project root, a read-only root or another
+companion, duplicates another, or is the project repository;
+`test_a_companion_must_be_a_main_checkout_with_its_git_directory_at_dot_git`
+refuses a non-repository, a linked worktree and a checkout whose Git directory
+is elsewhere; and
+`test_runtime_policy_resolution_queries_one_revision_and_keeps_public_projection`
+covers resolution of one revision and its public projection.
 `test_relay_in_a_container_sends_loopback_upstreams_to_the_host` covers the
 relay's loopback rewrite, and the `private_on_host` and `private_data` cases of
 `test_scope_admission_rejects_mount_and_policy_violations` a data directory in
@@ -306,7 +430,7 @@ separates keyed ones, `test_split_never_receives_the_isolation_key` in
 `tests/unit/remote/test_remote_adapter.py` the split's configuration, and
 `test_an_isolation_key_needs_a_policy_and_round_trips` in
 `tth-types/tests/test_wire_contract.py` validation and the round trip,
-`test_create_harness_rejects_an_isolation_key_it_cannot_honour` and
+`test_create_harness_rejects_an_invalid_configuration` (its `isolation-key` cases) and
 `test_create_harness_keeps_an_isolation_key_with_a_sandbox_policy` in
 `tests/unit/django/test_api.py` the API's validation errors and accepted key,
 `test_harness_create_refuses_an_isolation_key_without_policy_sandboxes` in

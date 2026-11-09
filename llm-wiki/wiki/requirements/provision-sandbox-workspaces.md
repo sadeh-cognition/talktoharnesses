@@ -9,12 +9,13 @@ tags:
   - type/requirement
   - capability/runtime
   - status/implemented
-last_verified: 2026-09-18
-verified_against_commit: f7e2c5e25226f669f969fe6ff5fbf25b8af5fa96
+last_verified: 2026-11-07
+verified_against_commit: 629ec4fcecc3970d405d6b8b4a5b78d205b108ec
 sources:
   - raw/product/sandbox-workspace-provisioning.md
   - raw/product/on-demand-sandbox-provisioning.md
   - raw/product/sandbox-image-customization-amendment.md
+  - raw/product/workspace-root-provisioning-amendment.md
 ---
 
 # Provision Sandbox Workspaces
@@ -25,6 +26,8 @@ A repository declares how its environment is prepared, and TalkToHarnesses runs 
 
 Since the [sandbox image customization amendment](../../raw/product/sandbox-image-customization-amendment.md) (2026-09-28), `.tth/setup.sh` covers workspace dependencies only, such as `uv sync` or `npm ci` in a mounted worktree. System packages and compilers come from the project policy's image instructions; see [Customize sandbox images](customize-sandbox-images.md).
 
+Since the [workspace root provisioning amendment](../../raw/product/workspace-root-provisioning-amendment.md) (2026-11-07), a harness's workspace roots are prepared like its working directory, so a companion repository's worktree the harness also writes to has its environment too.
+
 ## Current behavior
 
 Every split image is rendered from `scripts/render_dockerfiles.py` with a root-owned service venv at `/opt/tth/venv` that is off `PATH`, not writable by the service user, and referenced only by the `CMD`. The image exports no `UV_*` variable. Agents get plain `uv`, Node 22, `npm` and `corepack` in every kind. `SandboxManager` injects the toolchain cache variables (`UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`, `UV_LINK_MODE`, npm, corepack, pnpm and yarn cache locations under `/data`) into every container as managed environment: operator passthrough cannot override them and a container lacking them is recreated.
@@ -33,7 +36,9 @@ Each split moves `TTH_SPLIT_TOKEN` and `DJANGO_SETTINGS_MODULE` out of `os.envir
 
 Before `RuntimeManager` opens any split session (a client start or resume, a recovery resume after a worker crash, or a candidate runtime for a harness switch) it calls the remote adapter's `prepare_workspace` hook through one shared method. The `SandboxManager` runs `/bin/bash -e .tth/setup.sh` from the working directory inside the kind's running container through `docker exec`, as the service user, with a whitelist environment (`PATH`, `HOME`, `LANG`, `TERM`, `USER=agent`, `TTH_WORKSPACE_SETUP=1`, `TTH_HARNESS_KIND` and the toolchain variables). The in-container runner (`talktoharnesses.remote.workspace_runner`, shipped as source on the exec command line; its Unix-only lock import is deferred so the proxy package imports on Windows hosts) takes a per-directory `flock` under `/data/tth/workspaces/<key>/`, compares a stamp (script bytes, container image id, dependency manifests and lockfiles at the root and one level down) with the last successful run, streams the merged output back, on timeout (`TTH_WORKSPACE_SETUP_TIMEOUT`, default 900 s) sends SIGTERM to the process group and SIGKILLs whatever is still in it after the grace period whether or not the shell already exited, and writes the post-run stamp only on exit 0. The proxy keeps only a rolling 4 KiB tail of the output while it streams and logs it line by line; the full log is the runner's `setup.log` in the state directory. A missing script or a matching stamp runs nothing.
 
-The manager commits `workspace_setup_started` while the script runs and `workspace_setup_completed` (status `succeeded`, `failed` or `timed_out`, exit code, duration and a redacted 4 KiB output tail) before `session_started`, `session_resumed` or `session_failed`. One recorder (`runtime/workspace_setup.py`) owns those writes and commits them without a process row, so no setup event can change the process status; it retries optimistic conflicts so a concurrent client write cannot turn a setup failure into a retryable persistence error, and once the setup await is cancelled (shutdown) or has returned, a progress callback still arriving from the docker exec thread is dropped instead of reviving a failed process record. A failure raises `workspace_setup_failed` with a fixed-vocabulary reason (`exit_status`, `timeout`, `lock_timeout`, `runner_error`); the command processor settles the turn with `turn_failed` without retrying, and the HTTP layer maps the code to 409. `TTH_WORKSPACE_SETUP=0` disables the feature. Candidate runtimes for harness switches run setup without lifecycle events. A recovery resume runs setup like a client resume: a matching stamp runs nothing, and a setup failure rejects the native resume so the coordinator falls back.
+The working directory is set up first, then each workspace root (`HarnessConfiguration.workspace_roots`, deduplicated, in the configured order), each from its own root's `.tth/setup.sh` with its own lock, stamp and events. `runtime/workspace_setup.py` drives that order (`setup_directories`) and passes each directory to the adapter hook. The first failure fails the session, and the roots after it are not set up. A root that the policy's sandbox binds read-only, such as a read-only dependency, is skipped, since its setup could not write there. `SandboxManager.prepare_workspace` spells each directory as the sandbox mounts it before taking its lock and reading its stamp: links below the mount root that binds it are resolved, while the root keeps the path it is bound at, even when the root is itself a symbolic link (`~/dev` on another drive). A trailing slash, a link to the directory or its resolved path therefore share one lock and one stamp and are not set up twice, a directory outside every mount root (by its resolved path, or by its spelling when it does not exist) is refused with `sandbox_path_not_mounted`, and with `TTH_WORKSPACE_SETUP=0` no path is examined at all. A directory inside a mount root that does not exist (a worktree created later or removed, a dangling link) or has no `.tth/setup.sh` is reported `absent` from the proxy host without a `docker exec`, so the session starts as it did before roots were set up, and roots without a script cost nothing per session. The lock, stamp and run use the sandbox's spelling, while the `workspace_setup_*` events name each directory as the configuration spells it, so a client can match them to its roots. A directory configured under another spelling than the sandbox's gets a new stamp key, so its setup reruns once after this change. The skipping of read-only roots and the single setup per spelling are implementation choices that the amendment does not cover and that await approval. A root's script runs in the sandbox of the harness's policy, so the egress and image it needs come from that policy. Before 2026-11-07 only the working directory was set up, and a companion worktree had no environment in the sandbox.
+
+For each run, the manager commits `workspace_setup_started` while the script runs and `workspace_setup_completed` (status `succeeded`, `failed` or `timed_out`, exit code, duration and a redacted 4 KiB output tail) before `session_started`, `session_resumed` or `session_failed`. One recorder per run (`runtime/workspace_setup.py`) owns those writes and commits them without a process row, so no setup event can change the process status; it retries optimistic conflicts so a concurrent client write cannot turn a setup failure into a retryable persistence error, and once the setup await is cancelled (shutdown) or has returned, a progress callback still arriving from the docker exec thread is dropped instead of reviving a failed process record. A failure raises `workspace_setup_failed` with a fixed-vocabulary reason (`exit_status`, `timeout`, `lock_timeout`, `runner_error`); the command processor settles the turn with `turn_failed` without retrying, and the HTTP layer maps the code to 409. `TTH_WORKSPACE_SETUP=0` disables the feature. Candidate runtimes for harness switches run setup without lifecycle events. A recovery resume runs setup like a client resume: a matching stamp runs nothing, and a setup failure rejects the native resume so the coordinator falls back.
 
 ## Gap
 
@@ -43,6 +48,7 @@ Concurrent setups of one directory by different kinds are not serialized (the lo
 
 - An agent's `uv`, `pip` or `npm` in a mounted project cannot alter the split service's runtime; `/v1/health` stays healthy across a session that installs project dependencies.
 - A working directory with `.tth/setup.sh` is provisioned before the harness starts or resumes there, including recovery resumes and candidate runtimes; a matching stamp skips the script; a changed script, manifest or image runs it again.
+- Each workspace root with `.tth/setup.sh` is provisioned the same way before the session opens, after the working directory.
 - A non-zero exit or timeout fails the session and the turn with `workspace_setup_failed` and a reason, without retry, even when persisting the outcome hits an optimistic conflict.
 - A timed-out script leaves no process from its group running, even when the shell exited on SIGTERM before its children.
 - A setup progress event that arrives after the session was cancelled and failed is not recorded and does not change the process record.
@@ -68,8 +74,10 @@ Concurrent setups of one directory by different kinds are not serialized (the lo
 - `tests/test_render_dockerfiles.py`
 - `tests/unit/remote/test_workspace_runner.py`
 - `tests/unit/remote/test_sandbox_workspace.py`
-- `tests/unit/remote/test_sandbox_and_registry.py` (toolchain environment, `prepare_workspace`)
-- `tests/runtime/test_workspace_setup.py` (events, failure, conflict retry, cancellation, candidates, recovery)
+- `tests/unit/remote/test_sandbox_and_registry.py` (toolchain environment, `prepare_workspace`, path spellings, absent directories and scripts)
+- `tests/unit/remote/test_isolated_sandbox.py` (`test_workspace_setup_runs_only_where_the_scope_binds_writable`)
+- `tests/runtime/test_workspace_setup.py` (events, failure, conflict retry, cancellation, candidates, recovery, workspace roots)
+- `tests/unit/remote/test_remote_adapter.py` (`test_prepare_workspace_sets_up_the_directory_it_is_given`)
 - `tests/unit/application/test_command_processor.py` (`test_startup_error_settles_command_instead_of_retrying`)
 - `tth-*/tests/test_private_env.py`
 - `tests/live/test_sandbox_workspace_live.py` (`TALKTOHARNESSES_SANDBOX_WORKSPACE=1`)
@@ -83,3 +91,4 @@ Concurrent setups of one directory by different kinds are not serialized (the lo
 - [Probe and configure harnesses](probe-and-configure-harnesses.md)
 - [Deployment](../operations/deployment.md)
 - [Approved sandbox workspace provisioning](../../raw/product/sandbox-workspace-provisioning.md)
+- [Workspace root provisioning amendment](../../raw/product/workspace-root-provisioning-amendment.md)

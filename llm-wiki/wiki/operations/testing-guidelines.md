@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/operation
   - audience/developer
-last_verified: 2026-11-01
-verified_against_commit: acd543e6115fe70d96b07f66f430958820aba2ec
+last_verified: 2026-11-05
+verified_against_commit: 7e5e995c5b22f0348111d3ea6d7d037d3fcb428e
 ---
 
 # Testing Guidelines
@@ -37,7 +37,7 @@ Every provider gate ends with a gateway-denial step. The live proxies run with `
 
 Credential-free infrastructure gates need only Docker and run in CI's `live-infra` job (`.github/workflows/ci.yml`) on every push and pull request: the sandbox gateway and derived-image gates, workspace setup, the echo split journeys, a switch from the Claude Code split to OpenCode's across sandbox scopes and images (each split's echo adapter named by `TTH_SPLIT_ADAPTER_FACTORY_<KIND>`), a proxy SIGKILLed mid-turn that must reattach to the surviving split session (and settle a turn whose split lost its session as `turn_lost_on_restart`), and the proxy image, which must translate host paths, reach gateways over `TTH_GATEWAY_NETWORK`, and recover an in-flight turn after a crash restarts it under the same worker id. The two proxy gates crash the proxy container, against the splits' echo adapters: the restart gate replaces it with a new container, whose new worker id must wait out the dead one's SQLite lease, and the smoke gate restarts the same one.
 
-The provider gates run locally, on a machine with Docker and the providers' logins; no CI workflow runs them. Before 2026-10-26 a manual GitHub workflow (`.github/workflows/live.yml`) targeted self-hosted runners per provider and ran the infrastructure gates on a GitHub-hosted runner, only when started by hand. `latest_verified` names Grok 1.0.70 and OpenCode 1.18.19, the CLIs the 2026-10-25 and 2026-10-26 runs passed on. Snapshots: [Live testing: gates run locally](../../raw/engineering/live-testing-local-only.md) and [Live testing: native evidence and the CI infrastructure job](../../raw/engineering/live-testing-native-evidence.md).
+The provider gates run locally, on a machine with Docker and the providers' logins; no CI workflow runs them. Before 2026-10-26 a manual GitHub workflow (`.github/workflows/live.yml`) targeted self-hosted runners per provider and ran the infrastructure gates on a GitHub-hosted runner, only when started by hand. Each split's packaged compatibility JSON (`tth-*/src/tth_*/data/compatibility/*.json`) records as `latest_verified` the CLI its last passing gate ran on, and `SUPPORTED_HARNESSES.md` renders it. Snapshots: [Live testing: gates run locally](../../raw/engineering/live-testing-local-only.md) and [Live testing: native evidence and the CI infrastructure job](../../raw/engineering/live-testing-native-evidence.md).
 
 Performance tests measure package-owned database and event-delivery work only.
 

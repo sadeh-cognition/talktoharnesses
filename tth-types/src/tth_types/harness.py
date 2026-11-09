@@ -25,6 +25,19 @@ class HarnessEffortInfo(BaseModel):
     label: str | None = None
 
 
+class HarnessServiceTierInfo(BaseModel):
+    """A provider service tier a session can run on, such as Codex's ``priority`` (Fast).
+
+    Not choosing one leaves the provider on its own default tier.
+    """
+
+    model_config = FROZEN
+
+    id: str = Field(min_length=1)
+    label: str | None = None
+    description: str | None = None
+
+
 class HarnessProviderInfo(BaseModel):
     """A provider a harness routes its models to, such as OpenCode's ``opencode-go``."""
 
@@ -41,6 +54,11 @@ class HarnessModelInfo(BaseModel):
     label: str | None = None
     # None inherits provider-wide efforts; an empty tuple means unsupported.
     efforts: tuple[HarnessEffortInfo, ...] | None = None
+    # None inherits provider-wide service tiers; an empty tuple means none.
+    service_tiers: tuple[HarnessServiceTierInfo, ...] | None = None
+    # The tier the model runs on when a configuration names none, where that
+    # is not the provider's standard tier (Codex's catalog default).
+    default_service_tier: str | None = None
     # The id of the provider in ``HarnessCapabilities.providers`` serving the
     # model; None where the harness offers no choice of provider.
     provider: str | None = Field(default=None, min_length=1)
@@ -112,6 +130,10 @@ class HarnessConfiguration(BaseModel):
     model: str | None = None
     mode: str | None = None
     effort: str | None = None
+    # A service tier the selected model advertises; None runs on the
+    # model's default tier (``HarnessModelInfo.default_service_tier``, else
+    # the provider's standard one).
+    service_tier: str | None = None
     yolo: bool = False
     sandbox_policy: SandboxPolicyRef | None = None
     working_directory: str
@@ -151,6 +173,7 @@ class HarnessCapabilities(BaseModel):
     models: tuple[HarnessModelInfo, ...] = ()
     modes: tuple[HarnessModeInfo, ...] = ()
     efforts: tuple[HarnessEffortInfo, ...] = ()
+    service_tiers: tuple[HarnessServiceTierInfo, ...] = ()
     # The providers the models name, in the harness's order.
     providers: tuple[HarnessProviderInfo, ...] = ()
 
@@ -186,6 +209,28 @@ class VersionAdvisory(BaseModel):
     probed_version: str
     floor_version: str
     latest_verified: str | None = None
+
+
+class WorkspaceGrant(BaseModel):
+    """What a sandbox policy lets one session write, for the harness's own sandbox.
+
+    The proxy derives it from the scope's mount plan alone. A split applies it
+    as given and never widens it from what it finds in the workspace: a
+    session can rewrite a worktree's Git files, so what Git reports there may
+    name any repository. What the scope binds read-only within a granted
+    directory, such as a companion repository's hooks and configuration,
+    stays read-only.
+    """
+
+    model_config = FROZEN
+
+    # The session's workspace paths, the working directory first, that the
+    # scope mounts writable.
+    writable: tuple[str, ...] = ()
+    # The Git directories of those paths' checkouts that the scope mounts
+    # writable: a repository's common Git directory and a linked worktree's
+    # own. Only for a kind whose sandbox needs them (Codex).
+    git_directories: tuple[str, ...] = ()
 
 
 class LaunchSnapshot(BaseModel):

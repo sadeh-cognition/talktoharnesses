@@ -20,13 +20,13 @@ The Django Ninja API is mounted at `/api/v1`. Health, readiness, and OpenAPI doc
 - Auth: rotate and revoke tokens.
 - Harnesses: create, list, probe, capabilities, models, modes, delete, and their sandbox's status and preparation without waiting (`GET /harnesses/{id}/sandbox`, `POST /harnesses/{id}/sandbox/prepare`).
 - Conversations: create, list, archive, pin, snooze, soft-delete, transcript export/import.
-- Turns: submit, queue edit/cancel, steer, interrupt, switch, runtime close (`POST /conversations/{id}/runtime/close` releases an idle harness process; the next turn resumes it; `?release_sandbox=true` also stops the unused sandbox scope, keeping volumes).
+- Turns: submit, queue edit/cancel, steer, interrupt, switch, sandbox policy refresh (`POST /conversations/{id}/sandbox-policy/refresh` switches an idle conversation onto its policy's latest revision, 204 when it already runs it), runtime close (`POST /conversations/{id}/runtime/close` releases an idle harness process; the next turn resumes it; `?release_sandbox=true` also stops the unused sandbox scope, keeping volumes).
 - Interactions: list pending, draft, resolve.
 - Approval rules and interaction audits.
 - Search and retention.
 - SSE event stream with `Last-Event-ID` replay, including the `workspace_setup_started` / `workspace_setup_completed` events that bracket a sandbox's repo-declared setup; a failing setup ends the turn with `workspace_setup_failed` (409 on direct HTTP surfaces).
 
-- [Project sandbox policies](../requirements/project-sandbox-policies.md): read-only background probes and reconciled credential mounts.
+- [Project sandbox policies](../requirements/project-sandbox-policies.md): read-only background probes, reconciled credential mounts, and companion repositories whose main checkouts mount read-only and whose linked worktrees mount writable with a Git directory derived as `<checkout>/.git`, never recorded or discovered.
 
 ## Related
 

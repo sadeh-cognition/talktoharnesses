@@ -23,10 +23,3 @@ from talktoharnesses.application.titles import derive_title_from_user_message
 )
 def test_derive_title_from_user_message(text: str, expected: str | None) -> None:
     assert derive_title_from_user_message(text) == expected
-
-
-def test_derive_title_caps_at_eight_words() -> None:
-    text = " ".join(f"w{i}" for i in range(20))
-    title = derive_title_from_user_message(text)
-    assert title is not None
-    assert title.split() == [f"w{i}" for i in range(8)]

@@ -20,6 +20,7 @@ from tth_types.harness import (
     HarnessConfiguration,
     LaunchSnapshot,
     VersionAdvisory,
+    WorkspaceGrant,
 )
 from tth_types.process import ProcessEvent
 
@@ -79,6 +80,9 @@ class CreateSessionRequest(BaseModel):
     native_session_id: str | None = None
     # ResumeSessionRequest.session_model, for mode == "resume".
     session_model: str | None = None
+    # What the session's sandbox policy lets it write, for the harness's own
+    # sandbox; None without a policy.
+    workspace_grant: WorkspaceGrant | None = None
     adapter_version: str
     redaction_patterns: tuple[str, ...] = ()
     # Native dedupe state imported into the fresh adapter before streaming.

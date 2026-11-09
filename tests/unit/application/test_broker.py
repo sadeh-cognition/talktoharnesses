@@ -128,6 +128,12 @@ async def test_empty_publish_is_noop() -> None:
 async def test_start_stop_idempotent() -> None:
     broker = InProcessCommittedEventBroker()
     await broker.start()
+    poll_task = broker._poll_task
+    assert poll_task is not None
     await broker.start()
+    # A second start keeps the running poll loop instead of spawning another.
+    assert broker._poll_task is poll_task
     await broker.stop()
+    assert poll_task.done()
+    assert broker._poll_task is None
     await broker.stop()

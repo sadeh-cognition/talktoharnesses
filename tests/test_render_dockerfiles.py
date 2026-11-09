@@ -124,6 +124,66 @@ def test_rendered_dockerfiles_are_current() -> None:
         assert rendered == render_dockerfile(split), f"tth-{kind}/Dockerfile is stale"
 
 
+@pytest.mark.parametrize(
+    "stdout,stderr,status,accepted",
+    [
+        ("0.10.2", "", 0, True),
+        ("prime-agent 0.10.2", "", 0, True),
+        ("v0.10.2", "", 0, True),
+        ("prime-agent v0.10.2", "", 0, True),
+        ("", "0.10.2", 0, True),
+        ("0.10.2", "a warning", 0, True),
+        ("0.10.20", "", 0, False),
+        ("0.10.2-rc1", "", 0, False),
+        ("0.10.3", "", 0, False),
+        ("prime-agent 0.10.3", "", 0, False),
+        ("", "0.10.3", 0, False),
+        ("0.10.2", "", 42, False),
+        ("", "", 0, False),
+    ],
+)
+def test_prime_agent_build_requires_exact_version_and_success(
+    tmp_path: Path, stdout: str, stderr: str, status: int, accepted: bool
+) -> None:
+    """The build reads the native version as the split's probe does, and pins it exactly."""
+    dockerfile = render_dockerfile(SPLITS["prime-agent"])
+    instruction = next(
+        block
+        for block in re.split(r"\n(?=[A-Z]+ )", dockerfile)
+        if block.startswith("RUN UV_PYTHON_INSTALL_DIR=")
+    )
+    command = instruction.removeprefix("RUN ").replace("\\\n", " ")
+    launcher = tmp_path / "prime-agent"
+    launcher.write_text("#!/bin/sh\nexit 0\n")
+    launcher.chmod(0o755)
+    native = tmp_path / "native"
+    native.write_text(
+        "#!/bin/sh\n"
+        + (f"printf '%s\\n' '{stdout}'\n" if stdout else "")
+        + (f"printf '%s\\n' '{stderr}' >&2\n" if stderr else "")
+        + f"exit {status}\n"
+    )
+    native.chmod(0o755)
+    kernel = tmp_path / "kernel"
+    (kernel / "bin").mkdir(parents=True)
+    (kernel / "bin" / "python").touch(mode=0o755)
+    result = subprocess.run(
+        ["/bin/sh", "-c", command],
+        env={
+            "PATH": f"{tmp_path}:/usr/bin:/bin",
+            "HOME": str(tmp_path / "home"),
+            "PRIME_AGENT_VERSION": "0.10.2",
+            "TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE": str(native),
+            "PRIME_AGENT_KERNEL_VENV": str(kernel),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) is accepted, result.stderr
+    if not accepted and status == 0:
+        assert "the pin is 0.10.2" in result.stderr
+
+
 def _user_creation(dockerfile: str) -> str:
     """The shell command of the ``RUN`` instruction that creates the service user."""
     instruction = next(

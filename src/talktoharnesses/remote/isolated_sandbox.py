@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
-from tth_types.harness import HarnessMcpServer
+from tth_types.harness import HarnessMcpServer, WorkspaceGrant
 from tth_types.sandbox import SandboxPolicyRevision
 
 from talktoharnesses.gateway.credentials import CredentialVault, UnsupportedCredential, atomic_json
@@ -24,6 +24,7 @@ from talktoharnesses.gateway.routes import GATEWAY_HOST, GATEWAY_PORT
 from talktoharnesses.remote import custom_images, docker_ops, sandbox_auth, sandbox_rtk
 from talktoharnesses.remote.host_paths import HostPaths
 from talktoharnesses.remote.mcp_relay import ROUTES_FILE, ensure_mcp_relay, register_mcp_servers
+from talktoharnesses.remote.mount_plan import MountPlan, resolve_workspace_paths
 from talktoharnesses.remote.sandbox import (
     SPLIT_ADAPTER_FACTORY_ENV,
     HostCredentials,
@@ -34,6 +35,7 @@ from talktoharnesses.remote.sandbox import (
     pids_limit,
     security_options,
 )
+from talktoharnesses.remote.sandbox_paths import git_directories
 from talktoharnesses.remote.sandbox_workspace import TOOLCHAIN_ENV
 from talktoharnesses.remote.scope_layout import SCOPE_LABEL, ScopeLayout
 from talktoharnesses.remote.service_relay import ensure_service_relay
@@ -42,6 +44,7 @@ GATEWAY_IMAGE = "tth-policy-gateway"
 # The gateway's proxy for its sandbox, which reaches it as GATEWAY_HOST.
 _GATEWAY_PROXY = f"http://{GATEWAY_HOST}:{GATEWAY_PORT}"
 CA_MOUNT_PATHS = ("/etc/tth/ca.pem", "/etc/ssl/certs/ca-certificates.crt")
+
 # What a gateway image can serve beyond the policy fields every gateway reads
 # (deploy/gateway.Dockerfile sets it). Images are only built when missing, so
 # one built before local services would refuse such a policy's configuration,
@@ -65,7 +68,7 @@ _ORIGINAL_GATEWAY_KINDS = frozenset(
 )
 
 # Policy fields the gateway never reads, left out of its configuration.
-_UNREAD_POLICY_FIELDS = {"image_dockerfile", "providers"}
+_UNREAD_POLICY_FIELDS = {"image_dockerfile", "providers", "companion_repositories"}
 
 
 def kind_feature(kind: HarnessKind) -> str | None:
@@ -115,14 +118,14 @@ class IsolatedSandbox(SandboxManager):
         store: SandboxStore | None,
         revision: SandboxPolicyRevision,
         name: str,
-        roots: tuple[str, ...],
+        mount_plan: MountPlan,
         state_root: Path,
         host_paths: HostPaths | None = None,
     ) -> None:
         super().__init__(config, store=store, host_paths=host_paths)
         self.revision = revision
         self.name = name
-        self.roots = roots
+        self.mount_plan = mount_plan
         self.layout = ScopeLayout(name, state_root)
         self.state = self.layout.state
         # Where the proxy reaches the gateway, once it runs (see _gateway_address).
@@ -245,8 +248,23 @@ class IsolatedSandbox(SandboxManager):
             timeout=self.config.build_timeout,
         )
 
+    async def workspace_grant(self, paths: tuple[str, ...], *, git: bool) -> WorkspaceGrant:
+        """What a session on ``paths``, the working directory first, may write
+        here (see :meth:`MountPlan.grant`), with the Git directories of their
+        checkouts only when ``git``, since finding them asks Git."""
+        lookup = git_directories if git else None
+
+        def grant() -> WorkspaceGrant:
+            return self.mount_plan.grant(resolve_workspace_paths(paths), lookup)
+
+        return await asyncio.to_thread(grant)
+
     def _mount_roots(self) -> tuple[str, ...]:
-        return (*self.roots, *self.revision.policy.read_only_roots)
+        return tuple(m.destination for m in self.mount_plan.mounts)
+
+    def _setup_writable(self, working_directory: str) -> bool:
+        # A read-only dependency or a companion's checkout is bound read-only.
+        return self.mount_plan.is_writable(Path(working_directory))
 
     def _port_for(self, kind: HarnessKind) -> int:
         return self.gateway_address[1]
@@ -519,7 +537,8 @@ class IsolatedSandbox(SandboxManager):
             ]
             gateway_config = {
                 # Only what the gateway reads: older gateway images reject
-                # fields they predate, such as a later provider in the list.
+                # fields they predate, such as the companion repositories or
+                # a later provider in the list.
                 "revision": self.revision.model_dump(
                     mode="json", exclude={"policy": _UNREAD_POLICY_FIELDS}
                 ),
@@ -612,8 +631,7 @@ class IsolatedSandbox(SandboxManager):
         actual_env = docker_ops.image_environment(attrs["Config"])
         mounts = {mount["Destination"]: mount for mount in attrs.get("Mounts", [])}
         expected_paths = {
-            *self.roots,
-            *self.revision.policy.read_only_roots,
+            *self._mount_roots(),
             "/home/agent",
             "/data",
             *CA_MOUNT_PATHS,
@@ -630,8 +648,9 @@ class IsolatedSandbox(SandboxManager):
             and attrs["HostConfig"].get("Dns") == ["127.0.0.1"]
             and not attrs["HostConfig"].get("PortBindings")
             and all(
-                mounts[root]["Type"] == "bind" and mounts[root]["RW"] == (root in self.roots)
-                for root in (*self.roots, *self.revision.policy.read_only_roots)
+                mounts[m.destination]["Type"] == "bind"
+                and mounts[m.destination]["RW"] == (not m.read_only)
+                for m in self.mount_plan.mounts
             )
             and mounts["/home/agent"].get("Name") == self.layout.home_volume
             and mounts["/data"].get("Name") == self.layout.data_volume
@@ -658,12 +677,13 @@ class IsolatedSandbox(SandboxManager):
     def _split_binds(self) -> dict[str, tuple[Path | str, bool]]:
         """The split container's binds: target, the proxy's source, read-only."""
         certificate = self.state / "ca-public.pem"
+        # In the plan's order, parents before the binds inside them (see
+        # MountPlan), then the certificate files, which contain nothing.
         return {
-            **{target: (certificate, True) for target in CA_MOUNT_PATHS},
             # Identical container paths: harness configs and git worktrees
             # embed absolute host paths.
-            **{root: (root, False) for root in self.roots},
-            **{root: (root, True) for root in self.revision.policy.read_only_roots},
+            **{m.destination: (m.destination, m.read_only) for m in self.mount_plan.mounts},
+            **{target: (certificate, True) for target in CA_MOUNT_PATHS},
         }
 
     def _requested_sources(self) -> dict[str, str]:

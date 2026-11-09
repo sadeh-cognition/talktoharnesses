@@ -27,13 +27,17 @@ def test_from_env_reads_idle_reap_and_max_runtimes() -> None:
     assert policy.lease_duration == RuntimePolicy().lease_duration
 
 
-@pytest.mark.parametrize("raw", ["abc", "0", "-5"])
-def test_from_env_rejects_non_positive_idle_reap(raw: str) -> None:
-    with pytest.raises(ValueError, match=IDLE_REAP_ENV):
-        RuntimePolicy.from_env({IDLE_REAP_ENV: raw})
-
-
-@pytest.mark.parametrize("raw", ["2.5", "0", "many"])
-def test_from_env_rejects_invalid_max_runtimes(raw: str) -> None:
-    with pytest.raises(ValueError, match=MAX_RUNTIMES_ENV):
-        RuntimePolicy.from_env({MAX_RUNTIMES_ENV: raw})
+@pytest.mark.parametrize(
+    ("env", "raw"),
+    [
+        pytest.param(IDLE_REAP_ENV, "abc", id="idle-reap-not-a-number"),
+        pytest.param(IDLE_REAP_ENV, "0", id="idle-reap-zero"),
+        pytest.param(IDLE_REAP_ENV, "-5", id="idle-reap-negative"),
+        pytest.param(MAX_RUNTIMES_ENV, "2.5", id="max-runtimes-fractional"),
+        pytest.param(MAX_RUNTIMES_ENV, "0", id="max-runtimes-zero"),
+        pytest.param(MAX_RUNTIMES_ENV, "many", id="max-runtimes-not-a-number"),
+    ],
+)
+def test_from_env_rejects_invalid_values(env: str, raw: str) -> None:
+    with pytest.raises(ValueError, match=env):
+        RuntimePolicy.from_env({env: raw})

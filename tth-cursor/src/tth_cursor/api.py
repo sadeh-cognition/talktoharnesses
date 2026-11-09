@@ -103,7 +103,7 @@ async def interrupt_session(request: HttpRequest, session_id: UUID) -> tuple[int
 async def answer_interaction(request: HttpRequest, session_id: UUID) -> tuple[int, None]:
     body = InteractionAnswer.model_validate_json(request.body)
     entry = get_session_store().get(session_id)
-    await entry.adapter.answer_interaction(entry.session, body)
+    await entry.answer_interaction(body)
     return 204, None
 
 

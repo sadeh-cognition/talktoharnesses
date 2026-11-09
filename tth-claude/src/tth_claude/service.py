@@ -170,6 +170,7 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
                     binding_id=request.binding_id,
                     configuration=request.configuration,
                     launch=launch,
+                    workspace_grant=request.workspace_grant,
                 )
             ),
             timeout=_policy.start_resume_timeout,
@@ -188,6 +189,7 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
                     configuration=request.configuration,
                     native_session_id=request.native_session_id,
                     launch=launch,
+                    workspace_grant=request.workspace_grant,
                     session_model=request.session_model,
                 )
             ),

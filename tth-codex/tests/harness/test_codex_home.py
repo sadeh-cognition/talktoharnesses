@@ -9,7 +9,8 @@ import pytest
 from tth_types.adapter import ResumeSessionRequest, StartSessionRequest
 from tth_types.harness import HarnessConfiguration
 
-from tests.harness.fakes import FakeCodex, harness_config, launch_snapshot
+from tests.harness.fakes import FakeCodex, harness_config
+from tests.releases import compatible_release, launch_snapshot
 from tth_codex.harness.codex_home import CodexHomeGate
 
 
@@ -49,12 +50,6 @@ async def test_starts_after_success_run_concurrently() -> None:
     assert log[:3] == ["a:enter", "b:enter", "c:enter"]
 
 
-def _release():
-    from tth_codex.harness.compatibility import match_release
-
-    return match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-
-
 async def test_adapter_probes_share_the_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     from tth_codex.harness import adapter as adapter_mod
 
@@ -65,7 +60,7 @@ async def test_adapter_probes_share_the_gate(monkeypatch: pytest.MonkeyPatch) ->
         log.append("enter")
         await asyncio.sleep(0.01)
         log.append("exit")
-        release = _release()
+        release = compatible_release()
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr(adapter_mod, "probe_codex", fake_probe)
@@ -95,7 +90,7 @@ async def test_adapter_start_and_resume_share_the_gate() -> None:
     starting = CodexAdapter(client_factory=_SlowCodex, home_gate=gate)
     resuming = CodexAdapter(client_factory=_SlowCodex, home_gate=gate)
     for adapter in (starting, resuming):
-        adapter._release = _release()
+        adapter._release = compatible_release()
 
     await asyncio.gather(
         starting.start(

@@ -68,15 +68,9 @@ async def test_cleanup_composition_uses_default_registry() -> None:
     ):
         await cmd._cleanup()
     assert run.await_count == 1
+    # Retention cutoffs are tz-aware, so the command's clock must be too.
+    clock = run.call_args.args[2]
+    assert clock().tzinfo is UTC
     registry = runtime_cls.call_args.args[1]
     assert HarnessKind.CODEX in registry.kinds()
     assert HarnessKind.GROK in registry.kinds()
-
-
-def test_clock_is_utc() -> None:
-    from talktoharnesses.django.management.commands.talktoharnesses_cleanup import (
-        _utc_clock,
-    )
-
-    now = _utc_clock()
-    assert now.tzinfo == UTC

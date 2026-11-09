@@ -7,10 +7,11 @@ split service this adapter talks to.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
@@ -53,6 +54,7 @@ from tth_types.split_api import (
 from talktoharnesses._sse import SseDecoder
 from talktoharnesses.domain.events import HarnessEvent
 from talktoharnesses.domain.models import SplitStreamCursor
+from talktoharnesses.providers.effort import validate_service_tier
 from talktoharnesses.remote.handle import RemoteProcessHandle
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.sandbox import SplitEndpoint, rewrite_loopback_url
@@ -65,6 +67,13 @@ from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
 logger = logging.getLogger(__name__)
 
 _UNARY_TIMEOUT = httpx.Timeout(90.0, connect=10.0)
+# Statuses a proxy in front of the split (the scope's gateway) answers with
+# when it cannot get the split's own response, for example when the split
+# closed a kept-alive connection just as the proxy reused it.
+_PROXY_FAILURE_STATUSES = frozenset({502, 503, 504})
+# The waits between attempts to deliver an answer, after an attempt that may
+# not have reached the split.
+_ANSWER_RETRY_DELAYS = (0.2, 0.5, 1.0, 2.0, 4.0)
 _SESSION_CREATE_TIMEOUT = httpx.Timeout(None, connect=10.0)
 _STREAM_TIMEOUT = httpx.Timeout(30.0, connect=10.0, read=None)
 
@@ -77,6 +86,11 @@ class SplitEndpointProvider(Protocol):
         kind: HarnessKind,
         required_paths: tuple[str, ...] = (),
     ) -> ResolvedEndpoint: ...
+
+
+@runtime_checkable
+class SandboxPathProvider(Protocol):
+    def sandbox_path(self, kind: HarnessKind, directory: str) -> str: ...
 
 
 @runtime_checkable
@@ -134,6 +148,23 @@ def _split_wire_json(request: ProbeRequest | CreateSessionRequest) -> str:
     return request.model_dump_json(exclude={"configuration": {"isolation_key"}}, exclude_none=True)
 
 
+# Optional session fields a split image built before them refuses, with the
+# warning logged when one is dropped for such an image.
+_NEWER_SESSION_FIELDS = {
+    "session_model": "%s split image predates recorded session models; resuming without one",
+    "workspace_grant": "%s split image predates workspace grants; starting without one",
+}
+
+# The kinds whose splits apply a policy session's WorkspaceGrant: Codex adds
+# it to its own sandbox, and Claude Code accepts edits in its writable roots
+# as in the working directory. No other kind is sent one.
+_GRANT_KINDS = frozenset({HarnessKind.CODEX, HarnessKind.CLAUDE})
+# The kinds whose grant names Git directories. A split image built before
+# grants finds them by asking Git in the workspace, which a session can
+# steer, so it is refused rather than started without one.
+_GIT_GRANT_KINDS = frozenset({HarnessKind.CODEX})
+
+
 def _refused_unknown_field(exc: DomainError, field: str) -> bool:
     """Whether a split refused ``field`` as one its image does not know."""
     return (
@@ -152,6 +183,11 @@ def _without_input_values(message: str) -> str:
     return _INPUT_VALUE.sub("input_value=<redacted>", message)
 
 
+class SplitDeliveryUncertain(DomainError):
+    """A request the split may not have received: the connection failed, or a
+    proxy in front of the split answered instead of it."""
+
+
 def _raise_split_error(response: httpx.Response) -> None:
     """Re-raise a split's SplitError body as a lossless DomainError.
 
@@ -162,7 +198,14 @@ def _raise_split_error(response: httpx.Response) -> None:
     try:
         error = SplitError.model_validate_json(response.content)
     except ValueError:
-        raise DomainError(
+        # The split answers every error with a SplitError body; any other
+        # body came from something in front of it.
+        failure = (
+            SplitDeliveryUncertain
+            if response.status_code in _PROXY_FAILURE_STATUSES
+            else DomainError
+        )
+        raise failure(
             ErrorCode.PROTOCOL_ERROR,
             f"split returned HTTP {response.status_code}",
             details={"status": response.status_code},
@@ -208,8 +251,10 @@ class RemoteHarnessAdapter:
         *,
         adapter_version: str = "0",
         client_factory: type[httpx.AsyncClient] | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.kind = kind
+        self._sleep = sleep
         self._endpoints = endpoints
         self._adapter_version = adapter_version
         self._client_type = client_factory or httpx.AsyncClient
@@ -317,7 +362,7 @@ class RemoteHarnessAdapter:
                 timeout=timeout,
             )
         except httpx.HTTPError as exc:
-            raise DomainError(
+            raise SplitDeliveryUncertain(
                 ErrorCode.PROTOCOL_ERROR,
                 f"split request failed: {exc}",
                 details={"kind": self.kind.value, "path": path},
@@ -351,11 +396,14 @@ class RemoteHarnessAdapter:
         self,
         configuration: HarnessConfiguration,
         *,
+        working_directory: str,
         on_started: Callable[[WorkspaceSetupStarted], None] | None = None,
     ) -> WorkspaceSetupOutcome | None:
-        """Run ``.tth/setup.sh`` in the sandbox before a session starts there.
+        """Run ``working_directory``'s ``.tth/setup.sh`` in the sandbox before
+        a session starts with ``configuration``.
 
-        Duck-typed hook read by RuntimeManager. Returns ``None`` when the
+        Duck-typed hook read by RuntimeManager, once for the working
+        directory and once for each workspace root. Returns ``None`` when the
         endpoint provider has no sandbox to run setup in; raises
         ``DomainError(WORKSPACE_SETUP_FAILED)`` when the script fails.
         """
@@ -368,7 +416,7 @@ class RemoteHarnessAdapter:
         await self._resolved_endpoint()
         return await provider.prepare_workspace(
             self.kind,
-            configuration.working_directory,
+            working_directory,
             redaction_patterns=self._redaction_patterns,
             on_started=on_started,
         )
@@ -382,6 +430,17 @@ class RemoteHarnessAdapter:
     ) -> HarnessConfiguration:
         await self._bind_policy(configuration)
         configuration = configuration_for_split(configuration, await self._resolved_endpoint())
+        if isinstance(self._endpoints, SandboxPathProvider):
+            provider = self._endpoints
+            paths = await asyncio.to_thread(
+                lambda: tuple(
+                    provider.sandbox_path(self.kind, path)
+                    for path in (configuration.working_directory, *configuration.workspace_roots)
+                )
+            )
+            configuration = configuration.model_copy(
+                update={"working_directory": paths[0], "workspace_roots": paths[1:]}
+            )
         if self._scope is not None and configuration.mcp_servers:
             configuration = configuration.model_copy(
                 update={
@@ -405,7 +464,7 @@ class RemoteHarnessAdapter:
             else None
         )
         self._probe_advisory = probe.advisory
-        return probe.capabilities.model_copy(
+        capabilities = probe.capabilities.model_copy(
             update={
                 "command_guard": command_guard_coverage(
                     config.kind,
@@ -414,6 +473,10 @@ class RemoteHarnessAdapter:
                 )
             }
         )
+        # Splits check effort in their probes; every probe passes here, so the
+        # tier is checked once for every kind.
+        validate_service_tier(config, capabilities)
+        return capabilities
 
     async def start(self, request: StartSessionRequest) -> HarnessSession:
         return await self._create_session(
@@ -449,14 +512,24 @@ class RemoteHarnessAdapter:
             configuration.working_directory,
             *configuration.workspace_roots,
         )
+        split_configuration = await self._split_configuration(configuration)
+        # Binding the policy above chose the scope the grant comes from.
+        grant = (
+            await self._scope.workspace_grant(
+                self._required_paths, git=self.kind in _GIT_GRANT_KINDS
+            )
+            if self._scope is not None and self.kind in _GRANT_KINDS
+            else None
+        )
         body = CreateSessionRequest.model_validate(
             {
                 "mode": mode,
                 "conversation_id": conversation_id,
                 "binding_id": binding_id,
-                "configuration": await self._split_configuration(configuration),
+                "configuration": split_configuration,
                 "native_session_id": native_session_id,
                 "session_model": session_model,
+                "workspace_grant": grant,
                 "adapter_version": self._adapter_version,
                 "redaction_patterns": self._redaction_patterns,
                 "seen_native_ids": tuple(sorted(self._seen_native)),
@@ -474,16 +547,27 @@ class RemoteHarnessAdapter:
                 "/v1/sessions", _split_wire_json(body), timeout=_SESSION_CREATE_TIMEOUT
             )
         except DomainError as exc:
-            if body.session_model is None or not _refused_unknown_field(exc, "session_model"):
+            refused = [
+                field
+                for field in _NEWER_SESSION_FIELDS
+                if getattr(body, field) is not None and _refused_unknown_field(exc, field)
+            ]
+            if not refused:
                 raise
-            # A split image built before session models were recorded resumes
-            # the session on the model it reports, as it did then, rather than
-            # failing the resume over to a handoff.
-            logger.warning(
-                "%s split image predates recorded session models; resuming without one",
-                self.kind.value,
-            )
-            body = body.model_copy(update={"session_model": None})
+            if "workspace_grant" in refused and self.kind in _GIT_GRANT_KINDS:
+                raise DomainError(
+                    ErrorCode.SANDBOX_UNAVAILABLE,
+                    f"{self.kind.value} split image predates workspace grants; rebuild it",
+                    details={"kind": self.kind.value, "reason": "image_outdated"},
+                ) from exc
+            # Otherwise a split image built before a field was added starts
+            # the session as it did then rather than failing it: without a
+            # recorded model it resumes on the model it reports, and without
+            # a grant Claude Code asks before edits outside the working
+            # directory.
+            for field in refused:
+                logger.warning(_NEWER_SESSION_FIELDS[field], self.kind.value)
+            body = body.model_copy(update=dict.fromkeys(refused))
             response = await self._post(
                 "/v1/sessions", _split_wire_json(body), timeout=_SESSION_CREATE_TIMEOUT
             )
@@ -579,8 +663,30 @@ class RemoteHarnessAdapter:
         session: HarnessSession,
         answer: InteractionAnswer,
     ) -> None:
+        """Deliver the answer, retrying while attempts may not reach the split.
+
+        The split replays the original outcome for duplicate answers, so a
+        lost acknowledgement can be retried without another native submission.
+        Provider refusals, including INVALID_STATE, remain failures.
+        """
         sid = self._require_session_id()
-        await self._post(f"/v1/sessions/{sid}/answers", answer.model_dump_json())
+        path = f"/v1/sessions/{sid}/answers"
+        body = answer.model_dump_json()
+        for delay in (*_ANSWER_RETRY_DELAYS, None):
+            try:
+                await self._post(path, body)
+                return
+            except SplitDeliveryUncertain as error:
+                if delay is None:
+                    raise
+                logger.warning(
+                    "answer may not have reached the split; retrying in %ss "
+                    "interaction=%s error=%s",
+                    delay,
+                    answer.interaction_id,
+                    error.message,
+                )
+                await self._sleep(delay)
 
     def events(
         self,

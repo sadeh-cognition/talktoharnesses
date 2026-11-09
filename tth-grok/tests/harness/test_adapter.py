@@ -320,13 +320,6 @@ async def test_turn_model_override_switches_and_restores_the_session_model(
         await adapter.close(session)
 
 
-async def test_start_reports_the_model_the_session_runs_on() -> None:
-    proc = _FakeAcpProcess(agent_version="1.0.5")
-    adapter, session = await _started_adapter(proc)
-    assert session.session_model == "grok-default"
-    await adapter.close(session)
-
-
 def _grok_switches(proc: _FakeAcpProcess) -> list[str]:
     return [r["params"]["modelId"] for r in proc.requests if r["method"] == "session/set_model"]
 

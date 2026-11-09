@@ -15,6 +15,7 @@ from tth_types.harness import (
     HarnessEffortInfo,
     HarnessModeInfo,
     HarnessModelInfo,
+    HarnessServiceTierInfo,
 )
 
 from tth_codex.harness.compatibility import (
@@ -24,6 +25,9 @@ from tth_codex.harness.compatibility import (
 from tth_codex.shared.effort import validate_effort
 
 logger = logging.getLogger(__name__)
+
+# The tier Codex names standard speed.
+STANDARD_SERVICE_TIER = "default"
 
 # The canonical modes ``_codex_settings`` maps to Codex sandboxes.
 CODEX_MODES = (
@@ -101,12 +105,15 @@ async def probe_codex(
         runtime_version=runtime_version,
         platform=sys.platform,
     )
-    models, default_efforts = await _discover_models(openai_codex, config.working_directory)
+    models, default_model = await _discover_models(openai_codex, config.working_directory)
     capabilities = release.to_harness_capabilities().model_copy(
         update={
             "models": models,
             "modes": advertised_codex_modes(config.mode),
-            "efforts": default_efforts,
+            # The default model's efforts and tiers serve a harness configured
+            # with no model.
+            "efforts": (default_model.efforts or ()) if default_model else (),
+            "service_tiers": (default_model.service_tiers or ()) if default_model else (),
         }
     )
     validate_effort(config, capabilities)
@@ -115,7 +122,8 @@ async def probe_codex(
 
 async def _discover_models(
     openai_codex: Any, working_directory: str
-) -> tuple[tuple[HarnessModelInfo, ...], tuple[HarnessEffortInfo, ...]]:
+) -> tuple[tuple[HarnessModelInfo, ...], HarnessModelInfo | None]:
+    """Codex's models and, of them, its default model (None if it names none)."""
     try:
         sdk_config = openai_codex.CodexConfig(cwd=working_directory)
         async with openai_codex.AsyncCodex(sdk_config) as client:
@@ -133,7 +141,7 @@ async def _discover_models(
             "Codex advertised no models",
         )
     models: list[HarnessModelInfo] = []
-    default_efforts: tuple[HarnessEffortInfo, ...] = ()
+    default_model: HarnessModelInfo | None = None
     for model in cast(list[object], data):
         model_id = getattr(model, "model", None)
         label = getattr(model, "display_name", None)
@@ -159,14 +167,55 @@ async def _discover_models(
                     "malformed Codex reasoning effort list",
                 )
             efforts.append(HarnessEffortInfo(id=effort, label=effort.title()))
-        model_efforts = tuple(efforts)
-        models.append(
-            HarnessModelInfo(
-                id=model_id,
-                label=label if isinstance(label, str) and label else None,
-                efforts=model_efforts,
+        info = HarnessModelInfo(
+            id=model_id,
+            label=label if isinstance(label, str) and label else None,
+            efforts=tuple(efforts),
+            service_tiers=_service_tiers(model),
+            default_service_tier=_catalog_default_tier(model),
+        )
+        models.append(info)
+        if is_default:
+            default_model = info
+    return tuple(models), default_model
+
+
+def _catalog_default_tier(model: object) -> str | None:
+    """The tier Codex runs the model on when a thread names none, if not the standard one."""
+    tier = getattr(model, "default_service_tier", None)
+    return tier if isinstance(tier, str) and tier and tier != STANDARD_SERVICE_TIER else None
+
+
+def _service_tiers(model: object) -> tuple[HarnessServiceTierInfo, ...]:
+    """The tiers beyond the default one a Codex model offers, such as ``priority`` (Fast).
+
+    A tier without an id is skipped: it cannot be chosen, and one malformed
+    optional tier must not make every Codex harness unusable. A model whose
+    catalog default is another tier also offers the standard one, Codex's
+    ``default``, so a harness can still choose standard speed.
+    """
+    raw_tiers = getattr(model, "service_tiers", None) or []
+    if not isinstance(raw_tiers, list):
+        raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "malformed Codex service tier list")
+    tiers: list[HarnessServiceTierInfo] = []
+    if _catalog_default_tier(model) is not None:
+        tiers.append(HarnessServiceTierInfo(id=STANDARD_SERVICE_TIER, label="Standard"))
+    for tier in cast(list[object], raw_tiers):
+        tier_id = getattr(tier, "id", None)
+        name = getattr(tier, "name", None)
+        description = getattr(tier, "description", None)
+        if not isinstance(tier_id, str) or not tier_id:
+            logger.warning(
+                "Codex model %s lists a service tier without an id", getattr(model, "model", None)
+            )
+            continue
+        if any(listed.id == tier_id for listed in tiers):
+            continue
+        tiers.append(
+            HarnessServiceTierInfo(
+                id=tier_id,
+                label=name if isinstance(name, str) and name else None,
+                description=description if isinstance(description, str) and description else None,
             )
         )
-        if is_default:
-            default_efforts = model_efforts
-    return tuple(models), default_efforts
+    return tuple(tiers)

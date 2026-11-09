@@ -28,6 +28,7 @@ from tth_types.errors import DomainError
 from tth_types.sandbox import EgressRule, SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
 
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
+from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import DEFAULT_ENV_PASSTHROUGH, SandboxConfig, SandboxManager
 from talktoharnesses.remote.sandbox_workspace import (
     TOOLCHAIN_ENV,
@@ -91,7 +92,7 @@ def sandbox(
             policy=policy,
         ),
         name=name,
-        roots=(str(tmp_path),),
+        mount_plan=MountPlan.for_roots((str(tmp_path),), ()),
         state_root=tmp_path_factory.mktemp("workspace-gateway-private"),
     )
     try:

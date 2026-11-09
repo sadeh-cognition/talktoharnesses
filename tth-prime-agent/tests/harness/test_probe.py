@@ -7,7 +7,9 @@ from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration
 
+from tests.releases import compatible_release
 from tth_prime_agent.harness import probe as probe_mod
+from tth_prime_agent.harness.compatibility import load_prime_agent_compatibility
 from tth_prime_agent.harness.probe import probe_prime_agent
 
 
@@ -29,11 +31,12 @@ def test_prime_agent_model_list_rejects_malformed_output(output: str) -> None:
 async def test_probe_accepts_version_on_stderr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    floor = load_prime_agent_compatibility().floor.version
     executable = tmp_path / "prime-agent"
     executable.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then\n'
-        "  echo 0.10.2 >&2\n"
+        f"  echo {floor} >&2\n"
         "else\n"
         "  echo 'provider model context max-out thinking images'\n"
         "  echo 'prime-inference openai/gpt-5.6-sol 1.1M 128K yes yes'\n"
@@ -48,6 +51,6 @@ async def test_probe_accepts_version_on_stderr(
             working_directory=str(tmp_path),
         )
     )
-    assert release.id == "prime-agent-0.10.2"
-    assert capabilities.version == "0.10.2"
+    assert release.id == compatible_release().id
+    assert capabilities.version == floor
     assert capabilities.models[0].id == "prime-inference/openai/gpt-5.6-sol"

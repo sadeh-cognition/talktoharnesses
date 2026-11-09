@@ -24,10 +24,12 @@ from talktoharnesses.remote.isolated_sandbox import (
     IsolatedSandbox,
     kind_feature,
 )
+from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import (
     SandboxConfig,
     SandboxManager,
     SplitEndpoint,
+    WorkspaceSetupOutcome,
     credentialed_kinds,
 )
 
@@ -36,6 +38,7 @@ from talktoharnesses.remote.sandbox import (
     "failure",
     [
         "none",
+        "companion",
         "attachment",
         "replacement",
         "credentials",
@@ -62,6 +65,8 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
             project_root=str(root),
             read_only_roots=(str(dependency),),
             image_dockerfile="USER root\nRUN true" if failure == "custom_image" else None,
+            # Older gateway images predate the field, which the gateway never reads.
+            companion_repositories=(str(tmp_path / "sdk"),) if failure == "none" else (),
             local_services=(
                 LocalService(name="pg", host="localhost", port=5433),
                 LocalService(name="mail", host="127.0.0.1", port=25),
@@ -70,6 +75,15 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
             else (),
         ),
     )
+    writable = (str(root),)
+    companions: tuple[str, ...] = ()
+    companion = tmp_path / "sdk"
+    git_directory, nested = companion / ".git", companion / "run"
+    if failure == "companion":
+        git_directory.mkdir(parents=True)
+        nested.mkdir()
+        writable += (str(git_directory), str(nested))
+        companions = (str(companion),)
     manager = IsolatedSandbox(
         SandboxConfig(
             auth_files={HarnessKind.CODEX: str(auth)},
@@ -79,7 +93,7 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
         store=None,
         revision=revision,
         name="scope",
-        roots=(str(root),),
+        mount_plan=MountPlan.for_roots(writable, revision.policy.read_only_roots, companions),
         state_root=tmp_path / "private",
         # A proxy in a container: the daemon binds its paths from elsewhere.
         host_paths=HostPaths(
@@ -306,6 +320,7 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
     assert "local_services" not in config["revision"]["policy"]
     # The gateway never sees image text, so older gateway images accept the config.
     assert "image_dockerfile" not in config["revision"]["policy"]
+    assert "companion_repositories" not in config["revision"]["policy"]
     GatewayConfig.model_validate_json((manager.state / "config.json").read_text())
     # Only an opted-in proxy logs denied paths; other gateways keep their configuration.
     assert config.get("log_denied_paths", False) is (failure == "denied_paths")
@@ -366,6 +381,22 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
     assert len(gateways) == (2 if failure == "attachment" else 1)
     assert len([call for call in runs if call.get("name") == "scope"]) == 1
     assert network.connect.call_count == (2 if failure == "attachment" else 1)
+    if failure == "companion":
+        binds = {m["Target"]: m for m in sandbox["mounts"]}
+        assert binds[str(companion)]["ReadOnly"] is True
+        assert binds[str(git_directory)]["ReadOnly"] is False
+        assert binds[str(nested)]["ReadOnly"] is False
+        destinations = [m["Target"] for m in sandbox["mounts"]]
+        assert destinations.index(str(companion)) < destinations.index(str(git_directory))
+        assert destinations.index(str(companion)) < destinations.index(str(nested))
+        # Reconciliation must enforce the very access modes used at creation.
+        actual = next(
+            m for m in containers["scope"].attrs["Mounts"] if m["Destination"] == str(git_directory)
+        )
+        actual["RW"] = False
+        manager._ensure_container(HarnessKind.CODEX, "host-only-control")
+        assert len([call for call in runs if call.get("name") == "scope"]) == 2
+        return
     if failure == "stopped_gateway":
         # A Docker Desktop restart can leave a stopped gateway unstartable;
         # it holds no state, so it is recreated instead of restarted.
@@ -463,7 +494,7 @@ def _scope(tmp_path: Path, image_dockerfile: str | None = None) -> IsolatedSandb
         store=None,
         revision=revision,
         name="scope",
-        roots=(str(root),),
+        mount_plan=MountPlan.for_roots((str(root),), revision.policy.read_only_roots),
         state_root=tmp_path / "private",
     )
 
@@ -564,16 +595,45 @@ def test_derived_image_is_built_before_the_scope_lock_is_taken(
     assert json.loads(manager.layout.image_file.read_text())["base_image"] == "tth-codex:latest"
 
 
-@pytest.mark.parametrize("labels", [None, {}, {docker_ops.COMMAND_GUARD_LABEL: "other"}])
-def test_policy_scope_refuses_a_grok_image_built_before_its_command_guard_hook(
+def _grok_image_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, labels: dict[str, str] | None
-) -> None:
-    """Images are never rebuilt; a stale one would run Grok's commands unguarded."""
+) -> tuple[SandboxManager, Mock]:
+    """A policy scope whose present Grok image carries ``labels``."""
     manager = _scope(tmp_path)
     client = Mock()
     client.images.get.return_value.attrs = {"Config": {"Labels": labels}}
     monkeypatch.setattr(manager, "_docker_client", _returning(client))
     monkeypatch.setattr(SandboxManager, "_ensure_image", _base_image_present)
+    return manager, client
+
+
+def test_policy_scope_admits_a_grok_image_that_declares_its_command_guard_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, client = _grok_image_scope(
+        tmp_path, monkeypatch, {docker_ops.COMMAND_GUARD_LABEL: docker_ops.COMMAND_GUARD_HOOK}
+    )
+
+    manager._ensure_image(HarnessKind.GROK)
+    # Kinds without an image hook are not inspected.
+    manager._ensure_image(HarnessKind.CODEX)
+
+    client.images.get.assert_called_once_with("tth-grok:latest")
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        pytest.param(None, id="no-labels"),
+        pytest.param({}, id="empty-labels"),
+        pytest.param({docker_ops.COMMAND_GUARD_LABEL: "other"}, id="other-hook"),
+    ],
+)
+def test_policy_scope_refuses_a_grok_image_without_its_command_guard_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, labels: dict[str, str] | None
+) -> None:
+    """Images are never rebuilt; a stale one would run Grok's commands unguarded."""
+    manager, client = _grok_image_scope(tmp_path, monkeypatch, labels)
 
     with pytest.raises(DomainError) as refused:
         manager._ensure_image(HarnessKind.GROK)
@@ -581,23 +641,6 @@ def test_policy_scope_refuses_a_grok_image_built_before_its_command_guard_hook(
     assert refused.value.code is ErrorCode.SANDBOX_UNAVAILABLE
     assert refused.value.details == {"kind": "grok", "reason": "image_outdated"}
     assert "rebuild" in public_message(refused.value.code, details=refused.value.details)
-    client.images.get.assert_called_once_with("tth-grok:latest")
-
-
-def test_policy_scope_admits_a_grok_image_that_declares_its_hook(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manager = _scope(tmp_path)
-    client = Mock()
-    labels = {docker_ops.COMMAND_GUARD_LABEL: docker_ops.COMMAND_GUARD_HOOK}
-    client.images.get.return_value.attrs = {"Config": {"Labels": labels}}
-    monkeypatch.setattr(manager, "_docker_client", _returning(client))
-    monkeypatch.setattr(SandboxManager, "_ensure_image", _base_image_present)
-
-    manager._ensure_image(HarnessKind.GROK)
-    # Kinds without an image hook are not inspected.
-    manager._ensure_image(HarnessKind.CODEX)
-
     client.images.get.assert_called_once_with("tth-grok:latest")
 
 
@@ -625,7 +668,7 @@ def _credential_scope(tmp_path: Path, config: SandboxConfig) -> IsolatedSandbox:
             policy=SandboxPolicy(project_root=str(root)),
         ),
         name="scope",
-        roots=(str(root),),
+        mount_plan=MountPlan.for_roots((str(root),), ()),
         state_root=tmp_path / "private",
     )
 
@@ -974,7 +1017,11 @@ async def test_an_endpoint_recorded_under_another_gateway_network_is_not_running
 async def test_reattaching_to_a_running_sandbox_serves_its_local_services(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A restarted proxy reattaches without preparing; the gateway still needs its relay."""
+    """A restarted proxy reattaches without preparing; the gateway still needs its relay.
+
+    Reattaching does not wait for the scope lock: a preparation holding the
+    scope starts the relay itself, and a removal ends the gateway.
+    """
     manager = _scope(tmp_path)
     manager.state.mkdir(parents=True)
     started: list[tuple[Path, SandboxPolicyRevision]] = []
@@ -993,37 +1040,11 @@ async def test_reattaching_to_a_running_sandbox_serves_its_local_services(
     assert await manager.running_endpoint(HarnessKind.CODEX) is None
     assert started == []
     containers["scope-gateway"] = True
-    assert await manager.running_endpoint(HarnessKind.CODEX) is not None
-    assert started == [(manager.state, manager.revision)]
-
-
-async def test_reattaching_does_not_wait_for_the_scope_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A preparation holding the scope starts the relay itself; a removal ends the gateway."""
-    manager = _scope(tmp_path)
-    manager.state.mkdir(parents=True)
-    started: list[Path] = []
-
-    def service_relay(state: Path, revision: SandboxPolicyRevision) -> None:
-        started.append(state)
-
-    monkeypatch.setattr(
-        "talktoharnesses.remote.isolated_sandbox.ensure_service_relay", service_relay
-    )
-
-    def running(name: str) -> bool:
-        return True
-
-    monkeypatch.setattr(manager, "_container_running", running)
-    manager._endpoints[HarnessKind.CODEX] = SplitEndpoint(
-        base_url="http://127.0.0.1:19234/split", token="t"
-    )
     with manager.layout.locked():
         assert await manager.running_endpoint(HarnessKind.CODEX) is not None
     assert started == []
     assert await manager.running_endpoint(HarnessKind.CODEX) is not None
-    assert started == [manager.state]
+    assert started == [(manager.state, manager.revision)]
 
 
 async def test_a_gateway_recording_denials_otherwise_than_configured_is_still_reattached(
@@ -1063,7 +1084,7 @@ async def test_unbindable_roots_fail_before_any_image_build(
             policy=SandboxPolicy(project_root=str(root), read_only_roots=(str(dependency),)),
         ),
         name="scope",
-        roots=(str(root),),
+        mount_plan=MountPlan.for_roots((str(root),), (str(dependency),)),
         state_root=tmp_path / "private",
         host_paths=HostPaths(
             HostPathMap.from_mapping(
@@ -1129,3 +1150,38 @@ def test_the_gateway_image_offers_the_feature_of_every_kind() -> None:
     for kind in HarnessKind:
         feature = kind_feature(kind)
         assert feature is None or feature in offered, kind
+
+
+async def test_workspace_setup_runs_only_where_the_scope_binds_writable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A read-only dependency is never provisioned: its setup could not write there."""
+    project = tmp_path / "project"
+    dependency = tmp_path / "dependency"
+    for directory in (project, dependency):
+        (directory / ".tth").mkdir(parents=True)
+        (directory / ".tth" / "setup.sh").write_text("")
+    manager = IsolatedSandbox(
+        SandboxConfig(),
+        store=None,
+        revision=SandboxPolicyRevision(
+            ref=SandboxPolicyRef(id=uuid4(), revision=1),
+            policy=SandboxPolicy(project_root=str(project), read_only_roots=(str(dependency),)),
+        ),
+        name="scope",
+        mount_plan=MountPlan.for_roots((str(project),), (str(dependency),)),
+        state_root=tmp_path / "private",
+    )
+    ran_in: list[str] = []
+
+    def run(kind: HarnessKind, working_directory: str, **kwargs: Any) -> WorkspaceSetupOutcome:
+        ran_in.append(working_directory)
+        return WorkspaceSetupOutcome(status="succeeded", working_directory=working_directory)
+
+    monkeypatch.setattr(manager, "_run_workspace_setup", run)
+
+    assert await manager.prepare_workspace(HarnessKind.CODEX, str(dependency)) is None
+    outcome = await manager.prepare_workspace(HarnessKind.CODEX, str(project))
+
+    assert outcome is not None and outcome.status == "succeeded"
+    assert ran_in == [str(project)]

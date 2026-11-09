@@ -25,6 +25,7 @@ from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
     InteractionAnswer,
+    WorkspaceGrant,
 )
 from tth_types.mcp import codex_mcp_overrides
 from tth_types.turn_model import TurnModels
@@ -120,13 +121,16 @@ def _codex_approval_params(*, yolo: bool) -> dict[str, Any]:
     }
 
 
-def _codex_sandbox_params(sandbox: Any, cwd: str | None) -> dict[str, Any]:
-    """Use the Git workspace profile only for workspace-write sessions."""
+def _codex_sandbox_params(
+    sandbox: Any, cwd: str | None, grant: WorkspaceGrant | None = None
+) -> dict[str, Any]:
+    """Blocking; use the Git workspace profile only for workspace-write
+    sessions, with what the session's sandbox policy grants."""
     from openai_codex.generated.v2_all import SandboxMode
 
     mode = _sandbox_wire_value(sandbox) if sandbox is not None else None
     if mode is SandboxMode.workspace_write and cwd is not None:
-        config = git_workspace_config(cwd)
+        config = git_workspace_config(cwd, grant)
         if config is not None:
             # An explicit legacy sandbox mode would override permission profiles.
             return {"config": config}
@@ -148,6 +152,22 @@ def _build_broker_async_codex(
         ThreadStartParams,
     )
 
+    async def _thread_params(kwargs: dict[str, Any]) -> dict[str, Any]:
+        """What starting and resuming a thread both send."""
+        cwd = kwargs.get("cwd")
+        # Without a grant, Git is asked where the working directory's
+        # repository keeps its state; that must not block the event loop.
+        sandbox = await asyncio.to_thread(
+            _codex_sandbox_params, kwargs.get("sandbox"), cwd, kwargs.get("workspace_grant")
+        )
+        return {
+            **_codex_approval_params(yolo=yolo),
+            **sandbox,
+            "cwd": cwd,
+            "model": kwargs.get("model"),
+            "service_tier": kwargs.get("service_tier"),
+        }
+
     class BrokerAsyncCodexClient(AsyncCodexClient):
         def __init__(self, config: Any = None) -> None:
             # Public CodexClient accepts approval_handler; AsyncCodexClient does not forward it.
@@ -165,25 +185,14 @@ def _build_broker_async_codex(
 
         async def thread_start(self, **kwargs: Any) -> Any:
             await self._ensure_initialized()
-            params = ThreadStartParams(
-                **_codex_approval_params(yolo=yolo),
-                **_codex_sandbox_params(kwargs.get("sandbox"), kwargs.get("cwd")),
-                cwd=kwargs.get("cwd"),
-                model=kwargs.get("model"),
-            )
+            params = ThreadStartParams(**await _thread_params(kwargs))
             started = await self._client.thread_start(params)
             self.thread_models[started.thread.id] = started.model
             return AsyncThread(self, started.thread.id)
 
         async def thread_resume(self, thread_id: str, **kwargs: Any) -> Any:
             await self._ensure_initialized()
-            params = ThreadResumeParams(
-                thread_id=thread_id,
-                **_codex_approval_params(yolo=yolo),
-                **_codex_sandbox_params(kwargs.get("sandbox"), kwargs.get("cwd")),
-                cwd=kwargs.get("cwd"),
-                model=kwargs.get("model"),
-            )
+            params = ThreadResumeParams(thread_id=thread_id, **await _thread_params(kwargs))
             resumed = await self._client.thread_resume(thread_id, params)
             self.thread_models[thread_id] = resumed.model
             return AsyncThread(self, thread_id)
@@ -225,6 +234,8 @@ class CodexAdapter:
         self._release: CodexReleaseRecord | None = None
         self._capabilities: HarnessCapabilities | None = None
         self._session: HarnessSession | None = None
+        # The tier the thread runs on (Codex keeps it for every turn).
+        self._service_tier: str | None = None
         self._event_q: asyncio.Queue[HarnessEvent | HarnessInteractionRequest | None] = (
             asyncio.Queue()
         )
@@ -268,9 +279,12 @@ class CodexAdapter:
         assert self._client is not None
         cwd = request.launch.working_directory or request.configuration.working_directory
         approval_mode, sandbox = _codex_settings(request.configuration.mode)
+        self._service_tier = request.configuration.service_tier
         thread = await self._client.thread_start(
             cwd=cwd,
+            workspace_grant=request.workspace_grant,
             model=request.configuration.model,
+            service_tier=request.configuration.service_tier,
             sandbox=sandbox,
             approval_mode=approval_mode,
         )
@@ -312,11 +326,23 @@ class CodexAdapter:
         from openai_codex.errors import JsonRpcError
 
         recorded = request.session_model
+        self._service_tier = request.configuration.service_tier
+        if recorded and self._offers_tier(recorded) is False:
+            # The proxy checked the tier against the configured model only.
+            logger.warning(
+                "codex session model %s does not offer service tier %s; resuming on the "
+                "configured model",
+                recorded,
+                self._service_tier,
+            )
+            recorded = None
         try:
             thread = await self._client.thread_resume(
                 request.native_session_id,
                 cwd=cwd,
+                workspace_grant=request.workspace_grant,
                 model=recorded or request.configuration.model,
+                service_tier=request.configuration.service_tier,
                 sandbox=sandbox,
                 approval_mode=approval_mode,
             )
@@ -328,7 +354,9 @@ class CodexAdapter:
             thread = await self._client.thread_resume(
                 request.native_session_id,
                 cwd=cwd,
+                workspace_grant=request.workspace_grant,
                 model=request.configuration.model,
+                service_tier=request.configuration.service_tier,
                 sandbox=sandbox,
                 approval_mode=approval_mode,
             )
@@ -365,6 +393,14 @@ class CodexAdapter:
             raise DomainError(ErrorCode.INVALID_STATE, "codex thread not started")
         if self._stream_task is not None and not self._stream_task.done():
             raise DomainError(ErrorCode.INVALID_STATE, "codex turn already active")
+        if request.model and self._offers_tier(request.model) is False:
+            # The thread's tier applies to every turn; Codex would refuse the
+            # turn mid-flight.
+            raise DomainError(
+                ErrorCode.PROVIDER_INCOMPATIBLE,
+                "the turn's model does not offer the harness's service tier",
+                details={"model": request.model, "service_tier": self._service_tier},
+            )
         turn_options: dict[str, Any] = {}
         model = self._models.target(request.model)
         if model is not None:
@@ -382,6 +418,18 @@ class CodexAdapter:
             self._consume_stream(handle),
             name=f"codex-stream-{request.turn_id}",
         )
+
+    def _offers_tier(self, model: str) -> bool | None:
+        """Whether ``model`` offers the thread's tier; None when no tier is set
+        or the probe did not list the model."""
+        if self._service_tier is None or self._capabilities is None:
+            return None
+        caps = self._capabilities
+        info = next((item for item in caps.models if item.id == model), None)
+        if info is None:
+            return None
+        tiers = info.service_tiers if info.service_tiers is not None else caps.service_tiers
+        return any(tier.id == self._service_tier for tier in tiers)
 
     def _reported_model(self, thread_id: str) -> str | None:
         # What the thread reports is what it runs; switching back names that id.

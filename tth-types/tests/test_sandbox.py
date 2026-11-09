@@ -127,3 +127,16 @@ def test_policy_without_local_services_serializes_as_before() -> None:
     schema = SandboxPolicy.model_json_schema(mode="serialization")
     assert "local_services" in schema["properties"]
     assert "local_services" not in schema["required"]
+
+
+def test_policy_companion_repositories_are_optional_and_unique() -> None:
+    plain = SandboxPolicy(project_root="/project").model_dump(mode="json")
+    assert "companion_repositories" not in plain
+    served = SandboxPolicy(project_root="/project", companion_repositories=("/sdk",))
+    dumped = served.model_dump(mode="json")
+    assert dumped["companion_repositories"] == ["/sdk"]
+    assert SandboxPolicy.model_validate(dumped) == served
+    with pytest.raises(ValidationError, match="must be unique"):
+        SandboxPolicy(project_root="/project", companion_repositories=("/sdk", "/sdk"))
+    with pytest.raises(ValidationError, match="absolute directory"):
+        SandboxPolicy(project_root="/project", companion_repositories=("sdk",))

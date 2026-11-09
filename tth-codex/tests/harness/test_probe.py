@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
-from tth_types.harness import HarnessConfiguration
+from tth_types.harness import HarnessConfiguration, HarnessServiceTierInfo
 
+from tests.releases import compatible_release
 from tth_codex.harness import probe as probe_mod
+from tth_codex.harness.compatibility import load_codex_compatibility
+
+_FLOOR = load_codex_compatibility().floor
 
 
 class _Config:
@@ -31,7 +36,7 @@ def _sdk_with_response(data: list[object]) -> SimpleNamespace:
         async def models(self) -> SimpleNamespace:
             return SimpleNamespace(data=data)
 
-    return SimpleNamespace(__version__="0.163.0", AsyncCodex=_Client, CodexConfig=_Config)
+    return SimpleNamespace(__version__=_FLOOR.sdk_version, AsyncCodex=_Client, CodexConfig=_Config)
 
 
 def _model(
@@ -40,6 +45,7 @@ def _model(
     display_name: str | None = None,
     efforts: tuple[str, ...] = (),
     is_default: bool = False,
+    service_tiers: list[object] | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model=model,
@@ -48,7 +54,12 @@ def _model(
             SimpleNamespace(reasoning_effort=SimpleNamespace(value=effort)) for effort in efforts
         ],
         is_default=is_default,
+        service_tiers=service_tiers,
     )
+
+
+def _tier(tier_id: object, name: object = "Fast", description: object = "2x speed") -> object:
+    return SimpleNamespace(id=tier_id, name=name, description=description)
 
 
 @pytest.mark.asyncio
@@ -67,11 +78,11 @@ async def test_probe_matches_pinned_release(monkeypatch: pytest.MonkeyPatch) -> 
             ]
         ),
     )
-    monkeypatch.setattr(probe_mod, "_runtime_version", lambda: "0.163.0")
+    monkeypatch.setattr(probe_mod, "_runtime_version", lambda: _FLOOR.runtime_version)
     caps, release = await probe_mod.probe_codex(
         HarnessConfiguration(kind=HarnessKind.CODEX, working_directory="/tmp")
     )
-    assert release.id == "codex-openai-codex-0.163.0"
+    assert release.id == compatible_release().id
     assert caps.supports_resume is True
     assert [(model.id, model.label) for model in caps.models] == [("gpt-5.6-sol", "GPT-5.6-Sol")]
     assert [effort.id for effort in caps.efforts] == ["low", "medium", "high"]
@@ -109,12 +120,82 @@ async def test_probe_advertises_the_configured_mode_alias(
         "_import_openai_codex",
         lambda: _sdk_with_response([_model("gpt-5.6-sol", is_default=True)]),
     )
-    monkeypatch.setattr(probe_mod, "_runtime_version", lambda: "0.163.0")
+    monkeypatch.setattr(probe_mod, "_runtime_version", lambda: _FLOOR.runtime_version)
     caps, _release = await probe_mod.probe_codex(
         HarnessConfiguration(kind=HarnessKind.CODEX, working_directory="/tmp", mode=mode)
     )
     assert [info.id for info in caps.modes] == expected
     assert [info.label for info in caps.modes] == ["Read only", "Workspace write", "Full access"]
+
+
+@pytest.mark.asyncio
+async def test_probe_advertises_each_models_service_tiers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The default model's tiers serve a harness configured with no model."""
+    monkeypatch.setattr(
+        probe_mod,
+        "_import_openai_codex",
+        lambda: _sdk_with_response(
+            [
+                _model("gpt-legacy"),
+                _model(
+                    "gpt-5.6-sol",
+                    is_default=True,
+                    service_tiers=[_tier("priority", "Fast", "1.5x speed, increased usage")],
+                ),
+            ]
+        ),
+    )
+    monkeypatch.setattr(probe_mod, "_runtime_version", lambda: "0.163.0")
+    caps, _release = await probe_mod.probe_codex(
+        HarnessConfiguration(kind=HarnessKind.CODEX, working_directory="/tmp")
+    )
+    assert [(model.id, model.service_tiers) for model in caps.models] == [
+        ("gpt-legacy", ()),
+        (
+            "gpt-5.6-sol",
+            (
+                HarnessServiceTierInfo(
+                    id="priority", label="Fast", description="1.5x speed, increased usage"
+                ),
+            ),
+        ),
+    ]
+    assert [tier.id for tier in caps.service_tiers] == ["priority"]
+
+
+@pytest.mark.asyncio
+async def test_codex_model_discovery_rejects_a_service_tier_list_that_is_not_a_list() -> None:
+    sdk = _sdk_with_response([_model("gpt-5.6-sol", service_tiers=cast(list[object], "fast"))])
+    with pytest.raises(DomainError) as exc:
+        await probe_mod._discover_models(sdk, "/tmp")
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier_id", (None, ""))
+async def test_codex_model_discovery_skips_a_tier_without_an_id(tier_id: object) -> None:
+    """One malformed optional tier must not fail the probe of every Codex harness."""
+    sdk = _sdk_with_response(
+        [_model("gpt-5.6-sol", service_tiers=[_tier(tier_id), _tier("priority", "Fast", "")])]
+    )
+    models, _default = await probe_mod._discover_models(sdk, "/tmp")
+    assert models[0].service_tiers == (HarnessServiceTierInfo(id="priority", label="Fast"),)
+
+
+@pytest.mark.asyncio
+async def test_a_non_standard_catalog_default_tier_also_offers_standard() -> None:
+    model = _model("gpt-5.6-sol", service_tiers=[_tier("priority", "Fast", "")])
+    model.default_service_tier = "priority"
+    plain = _model("gpt-plain", service_tiers=[_tier("priority", "Fast", "")])
+    plain.default_service_tier = "default"
+    models, _default = await probe_mod._discover_models(_sdk_with_response([model, plain]), "/tmp")
+    assert models[0].default_service_tier == "priority"
+    assert [tier.id for tier in models[0].service_tiers or ()] == ["default", "priority"]
+    # A catalog default that is the standard tier changes nothing.
+    assert models[1].default_service_tier is None
+    assert [tier.id for tier in models[1].service_tiers or ()] == ["priority"]
 
 
 @pytest.mark.parametrize(
@@ -154,37 +235,19 @@ async def test_probe_missing_version_fails(monkeypatch: pytest.MonkeyPatch) -> N
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
 
 
-def test_import_and_runtime_version_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_runtime_version_falls_back_to_the_openai_codex_package(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import importlib.metadata
-
-    monkeypatch.setattr(
-        probe_mod,
-        "_import_openai_codex",
-        lambda: SimpleNamespace(__version__="0.163.0"),
-    )
-    assert probe_mod._import_openai_codex().__version__ == "0.163.0"
-
-    def _missing_import() -> object:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "openai-codex extra is not installed",
-            details={"extra": "codex"},
-        )
-
-    monkeypatch.setattr(probe_mod, "_import_openai_codex", _missing_import)
-    with pytest.raises(DomainError):
-        probe_mod._import_openai_codex()
 
     def version(name: str) -> str:
         if name == "openai-codex-cli-bin":
             raise importlib.metadata.PackageNotFoundError(name)
-        return "0.163.0"
+        assert name == "openai-codex"
+        return _FLOOR.runtime_version
 
     monkeypatch.setattr(importlib.metadata, "version", version)
-    # Restore real helper body for runtime version fallback.
-    monkeypatch.undo()
-    monkeypatch.setattr(importlib.metadata, "version", version)
-    assert probe_mod._runtime_version() == "0.163.0"
+    assert probe_mod._runtime_version() == _FLOOR.runtime_version
 
 
 @pytest.mark.asyncio
@@ -199,7 +262,9 @@ async def test_discovery_failure_reports_cause() -> None:
         async def __aexit__(self, *_args: object) -> None:
             return None
 
-    sdk = SimpleNamespace(__version__="0.163.0", AsyncCodex=_FailingClient, CodexConfig=_Config)
+    sdk = SimpleNamespace(
+        __version__=_FLOOR.sdk_version, AsyncCodex=_FailingClient, CodexConfig=_Config
+    )
 
     with pytest.raises(DomainError) as exc:
         await probe_mod._discover_models(sdk, "/tmp")

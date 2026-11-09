@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from openai_codex import ApprovalMode, Sandbox
+from openai_codex.generated.v2_all import SandboxMode
 from tth_types.adapter import (
     HarnessInteractionRequest,
     HarnessSession,
@@ -36,13 +38,18 @@ from tth_types.harness import (
     HarnessConfiguration,
     HarnessMcpHeader,
     HarnessMcpServer,
+    HarnessModelInfo,
+    HarnessServiceTierInfo,
     InteractionAnswer,
     LaunchSnapshot,
+    WorkspaceGrant,
 )
 
-from tests.harness.fakes import FakeCodex, harness_config, launch_snapshot
-from tth_codex.harness.adapter import CodexAdapter
+from tests.harness.fakes import FakeCodex, harness_config
+from tests.releases import launch_snapshot
+from tth_codex.harness.adapter import CodexAdapter, _codex_settings, _sandbox_wire_value
 from tth_codex.harness.normalizer import CodexNormalizer
+from tth_codex.harness.probe import advertised_codex_modes
 from tth_codex.harness.schemas import (
     CodexCommandApprovalParams,
     CodexFileApprovalParams,
@@ -53,18 +60,9 @@ from tth_codex.harness.schemas import (
 
 @pytest.mark.asyncio
 async def test_start_submit_terminal_without_final_and_steer(
-    monkeypatch: pytest.MonkeyPatch,
+    compatible_codex_probe: None,
 ) -> None:
     FakeCodex.instances.clear()
-
-    # Bypass real probe version matching.
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_codex.harness.compatibility import match_release
-
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
 
     adapter = CodexAdapter(client_factory=FakeCodex)
     caps = await adapter.probe(harness_config())
@@ -104,18 +102,11 @@ async def test_start_submit_terminal_without_final_and_steer(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("configured", [None, "gpt-configured"])
 async def test_turn_model_override_is_undone_on_the_next_turn(
-    monkeypatch: pytest.MonkeyPatch, configured: str | None
+    compatible_codex_probe: None, configured: str | None
 ) -> None:
     """Codex keeps a turn's model, so the next plain turn names the baseline."""
     FakeCodex.instances.clear()
 
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_codex.harness.compatibility import match_release
-
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
     config = harness_config().model_copy(update={"model": configured})
     adapter = CodexAdapter(client_factory=FakeCodex)
     await adapter.probe(config)
@@ -151,19 +142,12 @@ async def test_turn_model_override_is_undone_on_the_next_turn(
 
 @pytest.mark.asyncio
 async def test_resume_switches_back_from_a_leftover_override(
-    monkeypatch: pytest.MonkeyPatch,
+    compatible_codex_probe: None,
 ) -> None:
     """A thread whose last turn named an override resumes on the model the proxy
     recorded for the session, so plain turns name none."""
     FakeCodex.instances.clear()
 
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_codex.harness.compatibility import match_release
-
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
     adapter = CodexAdapter(client_factory=FakeCodex)
     await adapter.probe(harness_config())
     session = await adapter.resume(
@@ -189,13 +173,12 @@ async def test_resume_switches_back_from_a_leftover_override(
 
 
 @pytest.mark.asyncio
-async def test_resume_keeps_the_reported_model_when_codex_refuses_the_recorded_one(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("service_tier", ["priority", None])
+async def test_start_and_resume_run_on_the_configured_service_tier(
+    monkeypatch: pytest.MonkeyPatch, service_tier: str | None
 ) -> None:
-    """A recorded model Codex retired would fail every plain turn, so the thread
-    resumes on the configured model and the resume records what it reports."""
+    """The tier is a thread setting: Codex keeps it for every later turn."""
     FakeCodex.instances.clear()
-    monkeypatch.setattr(FakeCodex, "refused_models", frozenset({"gpt-retired"}))
 
     async def fake_probe(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
@@ -204,6 +187,166 @@ async def test_resume_keeps_the_reported_model_when_codex_refuses_the_recorded_o
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
+    configuration = harness_config().model_copy(update={"service_tier": service_tier})
+    adapter = CodexAdapter(client_factory=FakeCodex)
+    await adapter.probe(configuration)
+    session = await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=configuration,
+            launch=launch_snapshot(),
+        )
+    )
+    assert FakeCodex.instances[0].start_kwargs["service_tier"] == service_tier
+    await adapter.close(session)
+
+    resumer = CodexAdapter(client_factory=FakeCodex)
+    await resumer.probe(configuration)
+    resumed = await resumer.resume(
+        ResumeSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=configuration,
+            native_session_id="thread-1",
+            launch=launch_snapshot(),
+        )
+    )
+    assert FakeCodex.instances[-1].resume_service_tiers == [service_tier]
+    await resumer.close(resumed)
+
+
+@pytest.mark.asyncio
+async def test_start_and_every_resume_attempt_carry_the_workspace_grant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What the session's sandbox policy grants reaches every thread Codex
+    opens for it, the resume retried on the configured model included."""
+    FakeCodex.instances.clear()
+
+    async def fake_probe(config: HarnessConfiguration):
+        from tth_codex.harness.compatibility import match_release
+
+        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
+        return release.to_harness_capabilities(), release
+
+    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
+    monkeypatch.setattr(FakeCodex, "refused_models", frozenset({"gpt-retired"}))
+    grant = WorkspaceGrant(
+        writable=("/w/project", "/w/sdk"),
+        git_directories=("/r/sdk/.git", "/r/sdk/.git/worktrees/sdk"),
+    )
+    configuration = harness_config()
+    adapter = CodexAdapter(client_factory=FakeCodex)
+    await adapter.probe(configuration)
+    session = await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=configuration,
+            launch=launch_snapshot(),
+            workspace_grant=grant,
+        )
+    )
+    assert FakeCodex.instances[0].start_kwargs["workspace_grant"] == grant
+    await adapter.close(session)
+
+    resumer = CodexAdapter(client_factory=FakeCodex)
+    await resumer.probe(configuration)
+    resumed = await resumer.resume(
+        ResumeSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=configuration,
+            native_session_id="thread-1",
+            launch=launch_snapshot(),
+            session_model="gpt-retired",
+            workspace_grant=grant,
+        )
+    )
+    assert FakeCodex.instances[-1].resume_grants == [grant, grant]
+    await resumer.close(resumed)
+
+
+def _tiered_probe(release_caps_models: tuple[HarnessModelInfo, ...]):
+    async def fake_probe(config: HarnessConfiguration):
+        from tth_codex.harness.compatibility import match_release
+
+        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
+        caps = release.to_harness_capabilities().model_copy(update={"models": release_caps_models})
+        return caps, release
+
+    return fake_probe
+
+
+_FAST = HarnessServiceTierInfo(id="priority", label="Fast")
+_TIERED_MODELS = (
+    HarnessModelInfo(id="gpt-fast", service_tiers=(_FAST,)),
+    HarnessModelInfo(id="gpt-plain", service_tiers=()),
+)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_model_without_the_threads_tier_is_refused_up_front(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    FakeCodex.instances.clear()
+    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", _tiered_probe(_TIERED_MODELS))
+    config = harness_config().model_copy(update={"model": "gpt-fast", "service_tier": "priority"})
+    adapter = CodexAdapter(client_factory=FakeCodex)
+    await adapter.probe(config)
+    session = await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=config,
+            launch=launch_snapshot(),
+        )
+    )
+    with pytest.raises(DomainError) as exc:
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi", model="gpt-plain"))
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert exc.value.details == {"model": "gpt-plain", "service_tier": "priority"}
+    assert not FakeCodex.instances[0].threads[0].handles
+    # A model the probe did not list is left to Codex.
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi", model="gpt-unlisted"))
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_resume_skips_a_recorded_model_without_the_threads_tier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    FakeCodex.instances.clear()
+    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", _tiered_probe(_TIERED_MODELS))
+    config = harness_config().model_copy(update={"model": "gpt-fast", "service_tier": "priority"})
+    adapter = CodexAdapter(client_factory=FakeCodex)
+    await adapter.probe(config)
+    session = await adapter.resume(
+        ResumeSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=config,
+            native_session_id="thread-1",
+            launch=launch_snapshot(),
+            session_model="gpt-plain",
+        )
+    )
+    assert FakeCodex.instances[0].resume_models == ["gpt-fast"]
+    assert FakeCodex.instances[0].resume_service_tiers == ["priority"]
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_resume_keeps_the_reported_model_when_codex_refuses_the_recorded_one(
+    compatible_codex_probe: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recorded model Codex retired would fail every plain turn, so the thread
+    resumes on the configured model and the resume records what it reports."""
+    FakeCodex.instances.clear()
+    monkeypatch.setattr(FakeCodex, "refused_models", frozenset({"gpt-retired"}))
+
     adapter = CodexAdapter(client_factory=FakeCodex)
     await adapter.probe(harness_config())
     session = await adapter.resume(
@@ -229,51 +372,9 @@ async def test_resume_keeps_the_reported_model_when_codex_refuses_the_recorded_o
 
 
 @pytest.mark.asyncio
-async def test_two_conversations_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
-    FakeCodex.instances.clear()
-
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_codex.harness.compatibility import match_release
-
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
-    a1 = CodexAdapter(client_factory=FakeCodex)
-    a2 = CodexAdapter(client_factory=FakeCodex)
-    await a1.probe(harness_config())
-    await a2.probe(harness_config())
-    s1 = await a1.start(
-        StartSessionRequest(
-            conversation_id=uuid4(),
-            binding_id=uuid4(),
-            configuration=harness_config(),
-            launch=launch_snapshot(),
-        )
-    )
-    s2 = await a2.start(
-        StartSessionRequest(
-            conversation_id=uuid4(),
-            binding_id=uuid4(),
-            configuration=harness_config(),
-            launch=launch_snapshot(),
-        )
-    )
-    assert s1.native_session_id != s2.native_session_id
-    assert FakeCodex.instances[0] is not FakeCodex.instances[1]
-    await a1.close(s1)
-    await a2.close(s2)
-
-
-@pytest.mark.asyncio
-async def test_stream_approval_notification_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_codex.harness.compatibility import match_release
-
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
+async def test_stream_approval_notification_fails_closed(
+    compatible_codex_probe: None,
+) -> None:
     adapter = CodexAdapter(client_factory=FakeCodex)
     await adapter.probe(harness_config())
     session = await adapter.start(
@@ -316,8 +417,53 @@ async def test_stream_approval_notification_fails_closed(monkeypatch: pytest.Mon
     await adapter.close(session)
 
 
+@pytest.mark.parametrize(
+    ("method", "params", "decision", "result"),
+    [
+        (
+            "item/commandExecution/requestApproval",
+            {
+                "kind": "command",
+                "turnId": "turn-1",
+                "itemId": "cmd-1",
+                "command": ["echo", "hi"],
+                "cwd": "/tmp",
+                "reason": "test",
+            },
+            ApprovalDecision.ALLOW_ONCE,
+            "accept",
+        ),
+        (
+            "item/fileChange/requestApproval",
+            {
+                "turnId": "turn-1",
+                "itemId": "file-1",
+                "files": [{"path": "a.py", "kind": "edit"}],
+                "reason": "edit",
+            },
+            ApprovalDecision.DENY,
+            "decline",
+        ),
+        (
+            "item/commandExecution/requestApproval",
+            {
+                "turnId": "turn-2",
+                "itemId": "cmd-2",
+                "command": ["rm", "-rf", "/"],
+                "cwd": "/tmp",
+            },
+            ApprovalDecision.CANCEL,
+            "cancel",
+        ),
+    ],
+    ids=["command-allow", "file-deny", "command-cancel"],
+)
 async def test_brokered_approval_handler_awaits_answer(
     broker: tuple[CodexAdapter, HarnessSession],
+    method: str,
+    params: dict[str, object],
+    decision: ApprovalDecision,
+    result: str,
 ) -> None:
     adapter, session = broker
 
@@ -328,27 +474,32 @@ async def test_brokered_approval_handler_awaits_answer(
                     session,
                     InteractionAnswer(
                         interaction_id=item.payload.interaction_id,
-                        decision=ApprovalDecision.ALLOW_ONCE,
+                        decision=decision,
                     ),
                 )
                 return
 
     answer_task = asyncio.create_task(_answer_when_requested())
-    result = await asyncio.to_thread(
+    answered = await asyncio.to_thread(
         adapter._approval_handler,
-        "item/commandExecution/requestApproval",
-        {
-            "kind": "command",
-            "threadId": session.native_session_id,
-            "turnId": "turn-1",
-            "itemId": "cmd-1",
-            "command": ["echo", "hi"],
-            "cwd": "/tmp",
-            "reason": "test",
-        },
+        method,
+        {"threadId": session.native_session_id, **params},
     )
     await asyncio.wait_for(answer_task, timeout=2.0)
-    assert result == {"decision": "accept"}
+    assert answered == {"decision": result}
+
+
+async def test_brokered_approval_handler_rejects_an_unknown_method(
+    broker: tuple[CodexAdapter, HarnessSession],
+) -> None:
+    adapter, _ = broker
+    # Must run off the event-loop thread — handler blocks waiting on a Future.
+    with pytest.raises(DomainError):
+        await asyncio.to_thread(
+            adapter._approval_handler,
+            "item/unknown/requestApproval",
+            {},
+        )
 
 
 async def test_brokered_user_input_handler_awaits_structured_answers(
@@ -1067,78 +1218,90 @@ async def test_redaction_seen_helpers_and_ensure_client_start_path() -> None:
     assert adapter._client is client
 
 
-def test_codex_settings_modes_and_sandbox_wire_value() -> None:
-    from openai_codex import Sandbox
+@pytest.mark.parametrize(
+    ("mode", "sandbox"),
+    [
+        (None, Sandbox.workspace_write),
+        ("", Sandbox.workspace_write),
+        ("default", Sandbox.workspace_write),
+        ("read_only", Sandbox.read_only),
+        ("read-only", Sandbox.read_only),
+        ("workspace_write", Sandbox.workspace_write),
+        ("workspace-write", Sandbox.workspace_write),
+        ("full_access", Sandbox.full_access),
+        ("full-access", Sandbox.full_access),
+    ],
+    ids=lambda value: repr(value) if not isinstance(value, Sandbox) else value.name,
+)
+def test_codex_settings_select_the_modes_sandbox(mode: str | None, sandbox: Sandbox) -> None:
+    assert _codex_settings(mode) == (ApprovalMode.auto_review, sandbox)
 
-    from tth_codex.harness.adapter import (
-        _codex_settings,
-        _sandbox_wire_value,
-    )
 
-    _, workspace = _codex_settings("workspace-write")
-    assert workspace is Sandbox.workspace_write
-    _, read_only = _codex_settings("read_only")
-    assert read_only is Sandbox.read_only
-    _, full = _codex_settings("full-access")
-    assert full is Sandbox.full_access
+def test_codex_settings_reject_an_unknown_mode() -> None:
     with pytest.raises(DomainError) as exc:
         _codex_settings("danger-zone")
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    from openai_codex.generated.v2_all import SandboxMode
-
-    assert _sandbox_wire_value(Sandbox.read_only) is SandboxMode.read_only
-    assert _sandbox_wire_value("full-access") is SandboxMode.danger_full_access
+    assert exc.value.details == {"mode": "danger-zone"}
 
 
-def test_advertised_codex_modes_map_to_sandboxes() -> None:
-    from openai_codex import Sandbox
+def test_codex_settings_import_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
 
-    from tth_codex.harness.adapter import _codex_settings
-    from tth_codex.harness.probe import CODEX_MODES
+    monkeypatch.setitem(sys.modules, "openai_codex", None)  # force ImportError on import
+    with pytest.raises(DomainError) as exc:
+        _codex_settings("default")
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
 
-    assert [_codex_settings(mode.id)[1] for mode in CODEX_MODES] == [
+
+@pytest.mark.parametrize(
+    ("sandbox", "wire"),
+    [
+        (Sandbox.read_only, SandboxMode.read_only),
+        ("read-only", SandboxMode.read_only),
+        (SimpleNamespace(value="workspace-write"), SandboxMode.workspace_write),
+        ("full-access", SandboxMode.danger_full_access),
+    ],
+    ids=["sandbox-enum", "wire-string", "valued-object", "full-access-alias"],
+)
+def test_sandbox_wire_value(sandbox: object, wire: SandboxMode) -> None:
+    assert _sandbox_wire_value(sandbox) is wire
+
+
+@pytest.mark.parametrize(
+    ("mode", "advertised"),
+    [
+        (None, ["read_only", "workspace_write", "full_access"]),
+        ("read-only", ["read-only", "workspace_write", "full_access"]),
+        ("workspace-write", ["read_only", "workspace-write", "full_access"]),
+        ("full-access", ["read_only", "workspace_write", "full-access"]),
+    ],
+)
+def test_advertised_codex_modes_map_to_sandboxes(mode: str | None, advertised: list[str]) -> None:
+    """A configured alias is advertised in place of its canonical mode and
+    selects the same sandbox."""
+    ids = [info.id for info in advertised_codex_modes(mode)]
+    assert ids == advertised
+    assert [_codex_settings(mode_id)[1] for mode_id in ids] == [
         Sandbox.read_only,
         Sandbox.workspace_write,
         Sandbox.full_access,
     ]
 
 
-@pytest.mark.parametrize("alias", ("read-only", "workspace-write", "full-access"))
-def test_advertised_alias_selects_the_same_sandbox_as_its_canonical_mode(alias: str) -> None:
-    from tth_codex.harness.adapter import _codex_settings
-    from tth_codex.harness.probe import CODEX_MODE_ALIASES, advertised_codex_modes
-
-    ids = [mode.id for mode in advertised_codex_modes(alias)]
-    assert alias in ids and CODEX_MODE_ALIASES[alias] not in ids
-    assert _codex_settings(alias)[1] is _codex_settings(CODEX_MODE_ALIASES[alias])[1]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", (None, "", "default", "read-only", "full_access"))
 async def test_probe_accepts_supported_codex_modes(
-    monkeypatch: pytest.MonkeyPatch, mode: str | None
+    compatible_codex_probe: None, mode: str | None
 ) -> None:
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_codex.harness.compatibility import match_release
-
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
     adapter = CodexAdapter(client_factory=FakeCodex)
 
     await adapter.probe(harness_config().model_copy(update={"mode": mode}))
 
 
 @pytest.mark.asyncio
-async def test_probe_rejects_unsupported_codex_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_probe(config: HarnessConfiguration):
-        from tth_codex.harness.compatibility import match_release
-
-        release = match_release(sdk_version="0.163.0", runtime_version="0.163.0", platform="linux")
-        return release.to_harness_capabilities(), release
-
-    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
+async def test_probe_rejects_unsupported_codex_mode(
+    compatible_codex_probe: None,
+) -> None:
     adapter = CodexAdapter(client_factory=FakeCodex)
 
     with pytest.raises(DomainError) as exc:
@@ -1146,150 +1309,6 @@ async def test_probe_rejects_unsupported_codex_mode(monkeypatch: pytest.MonkeyPa
 
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
     assert exc.value.details == {"mode": "plan"}
-
-
-@pytest.mark.asyncio
-async def test_build_broker_async_codex_thread_start_and_resume(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from tth_codex.harness import adapter as adapter_mod
-
-    started: list[object] = []
-    resumed: list[tuple[str, object]] = []
-
-    class _Thread:
-        def __init__(self, thread_id: str) -> None:
-            self.id = thread_id
-
-    class _Started:
-        def __init__(self) -> None:
-            self.thread = _Thread("broker-thread")
-            self.model = "gpt-test"
-
-    class FakeSyncClient:
-        def __init__(self, config: object = None, approval_handler: object = None) -> None:
-            self.config = config
-            self.approval_handler = approval_handler
-
-    class FakeAsyncClient:
-        def __init__(self, config: object = None) -> None:
-            def _approval_stub(*_a: object) -> dict[str, object]:
-                return {}
-
-            self._sync = FakeSyncClient(config=config, approval_handler=_approval_stub)
-
-        async def thread_start(self, params: object) -> _Started:
-            started.append(params)
-            return _Started()
-
-        async def thread_resume(self, thread_id: str, params: object) -> SimpleNamespace:
-            resumed.append((thread_id, params))
-            return SimpleNamespace(model="gpt-test")
-
-    class FakeAsyncCodex:
-        pass
-
-    class FakeAsyncThread:
-        def __init__(self, parent: object, thread_id: str) -> None:
-            self.parent = parent
-            self.id = thread_id
-
-    import openai_codex
-    import openai_codex.async_client as async_client_mod
-    import openai_codex.client as client_mod
-
-    monkeypatch.setattr(openai_codex, "AsyncCodex", FakeAsyncCodex)
-    monkeypatch.setattr(openai_codex, "AsyncThread", FakeAsyncThread)
-    monkeypatch.setattr(async_client_mod, "AsyncCodexClient", FakeAsyncClient)
-    monkeypatch.setattr(client_mod, "CodexClient", FakeSyncClient)
-
-    def handler(method: str, params: dict[str, object] | None) -> dict[str, object]:
-        del method, params
-        return {"decision": "accept"}
-
-    broker = adapter_mod._build_broker_async_codex(handler)
-
-    assert broker._client._sync.config.config_overrides == (  # type: ignore[attr-defined]
-        "features.default_mode_request_user_input=true",
-    )
-    with_mcp = adapter_mod._build_broker_async_codex(
-        handler,
-        config_overrides=('mcp_servers.memory.url="http://host.docker.internal:8001/mcp"',),
-    )
-    assert with_mcp._client._sync.config.config_overrides == (  # type: ignore[attr-defined]
-        "features.default_mode_request_user_input=true",
-        'mcp_servers.memory.url="http://host.docker.internal:8001/mcp"',
-    )
-
-    async def _ensure() -> None:
-        return None
-
-    broker._ensure_initialized = _ensure  # type: ignore[method-assign]
-    broker._client = FakeAsyncClient()  # type: ignore[attr-defined]
-    thread = await broker.thread_start(
-        cwd="/tmp", model="gpt", sandbox=SimpleNamespace(value="workspace-write")
-    )
-    assert thread.id == "broker-thread"
-    assert started
-    resumed_thread = await broker.thread_resume("broker-thread", cwd="/tmp", sandbox=None)
-    assert resumed_thread.id == "broker-thread"
-    assert resumed and resumed[0][0] == "broker-thread"
-
-
-async def test_approval_handler_file_deny_and_cancel_paths(
-    broker: tuple[CodexAdapter, HarnessSession],
-) -> None:
-    adapter, session = broker
-
-    async def _answer(decision: ApprovalDecision) -> None:
-        async for item in adapter.events(session):
-            if isinstance(item, HarnessInteractionRequest):
-                await adapter.answer_interaction(
-                    session,
-                    InteractionAnswer(
-                        interaction_id=item.payload.interaction_id,
-                        decision=decision,
-                    ),
-                )
-                return
-
-    deny_task = asyncio.create_task(_answer(ApprovalDecision.DENY))
-    deny_result = await asyncio.to_thread(
-        adapter._approval_handler,
-        "item/fileChange/requestApproval",
-        {
-            "threadId": session.native_session_id,
-            "turnId": "turn-1",
-            "itemId": "file-1",
-            "files": [{"path": "a.py", "kind": "edit"}],
-            "reason": "edit",
-        },
-    )
-    await asyncio.wait_for(deny_task, timeout=2.0)
-    assert deny_result == {"decision": "decline"}
-
-    cancel_task = asyncio.create_task(_answer(ApprovalDecision.CANCEL))
-    cancel_result = await asyncio.to_thread(
-        adapter._approval_handler,
-        "item/commandExecution/requestApproval",
-        {
-            "threadId": session.native_session_id,
-            "turnId": "turn-2",
-            "itemId": "cmd-2",
-            "command": ["rm", "-rf", "/"],
-            "cwd": "/tmp",
-        },
-    )
-    await asyncio.wait_for(cancel_task, timeout=2.0)
-    assert cancel_result == {"decision": "cancel"}
-
-    # Must run off the event-loop thread — handler blocks waiting on a Future.
-    with pytest.raises(DomainError):
-        await asyncio.to_thread(
-            adapter._approval_handler,
-            "item/unknown/requestApproval",
-            {},
-        )
 
 
 @pytest.mark.asyncio

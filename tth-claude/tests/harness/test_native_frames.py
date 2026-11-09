@@ -1,0 +1,341 @@
+"""Raw CLI frames cross one typed boundary, ``parse_native_frame``, whatever the transport."""
+
+from collections.abc import AsyncIterator
+from typing import cast
+from uuid import uuid4
+
+import pytest
+from claude_agent_sdk import ClaudeSDKClient
+from tth_types.enums import ErrorCode, ToolOutcome
+from tth_types.errors import DomainError
+from tth_types.events import ToolCompletedPayload, ToolStartedPayload
+
+from tth_claude.harness.adapter import ClaudeAdapter
+from tth_claude.harness.native_frames import NativeMessage, native_transport, parse_native_frame
+from tth_claude.harness.normalizer import ClaudeNormalizer
+from tth_claude.harness.schemas import (
+    ClaudeAssistantMessage,
+    ClaudeCommandLifecycle,
+    ClaudeResultMessage,
+    ClaudeSystemMessage,
+    ClaudeToolResultBlock,
+    ClaudeUserMessage,
+)
+
+
+class Transport:
+    def __init__(self, frames: list[dict[str, object]]) -> None:
+        self.frames = frames
+
+    async def receive_messages(self) -> AsyncIterator[dict[str, object]]:
+        for frame in self.frames:
+            yield frame
+
+
+def parsed(frames: list[dict[str, object]]) -> list[NativeMessage]:
+    """The messages ``frames`` carry, without the frames the boundary skips."""
+    return [message for frame in frames if (message := parse_native_frame(frame)) is not None]
+
+
+@pytest.mark.asyncio
+async def test_the_adapter_reads_raw_frames_from_a_real_sdk_client() -> None:
+    command = str(uuid4())
+    client = ClaudeSDKClient.__new__(ClaudeSDKClient)
+    client._query = cast(
+        object,
+        Transport(
+            [
+                {"type": "command_lifecycle", "command_uuid": command, "state": "started"},
+                {"type": "system", "subtype": "init", "session_id": "s1"},
+            ]
+        ),
+    )
+    adapter = ClaudeAdapter()
+    adapter._client = client
+    messages = [m async for m in adapter._native_messages()]
+    assert [type(m) for m in messages] == [ClaudeCommandLifecycle, ClaudeSystemMessage]
+    assert isinstance(messages[0], ClaudeCommandLifecycle)
+    assert messages[0].command_uuid == command
+
+
+@pytest.mark.asyncio
+async def test_an_sdk_client_without_a_message_stream_is_incompatible() -> None:
+    client = ClaudeSDKClient.__new__(ClaudeSDKClient)
+    client._query = None
+    with pytest.raises(DomainError) as failure:
+        native_transport(client)
+    assert failure.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    adapter = ClaudeAdapter()
+    adapter._client = client
+    with pytest.raises(DomainError) as through_adapter:
+        _ = [m async for m in adapter._native_messages()]
+    assert through_adapter.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+
+
+def test_raw_stream_preserves_lifecycle_usage_and_unknown_frame_policy() -> None:
+    command = str(uuid4())
+    frames: list[dict[str, object]] = [
+        {"type": "command_lifecycle", "command_uuid": command, "state": "started", "uuid": "u1"},
+        {"type": "system", "subtype": "init", "session_id": "s1", "uuid": "u2"},
+        {
+            "type": "user",
+            "message": {"role": "user", "content": "hi"},
+            "uuid": command,
+            "isReplay": True,
+            "session_id": "s1",
+            "parent_tool_use_id": None,
+        },
+        {"type": "some_future_frame", "uuid": "u3"},
+        {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}},
+        {
+            "type": "assistant",
+            "session_id": "s1",
+            "message": {
+                "content": [{"type": "text", "text": "hi"}],
+                "model": "claude",
+                "id": "m1",
+                "usage": {"input_tokens": 3, "output_tokens": 1},
+            },
+        },
+        {
+            "type": "result",
+            "subtype": "success",
+            "duration_ms": 1,
+            "duration_api_ms": 1,
+            "is_error": False,
+            "num_turns": 1,
+            "session_id": "s1",
+            "uuid": "u4",
+            "usage": {"input_tokens": 3},
+            "modelUsage": {"claude": {"inputTokens": 3}},
+        },
+        {"type": "command_lifecycle", "command_uuid": command, "state": "completed", "uuid": "u5"},
+    ]
+    messages = parsed(frames)
+    assert [type(m) for m in messages] == [
+        ClaudeCommandLifecycle,
+        ClaudeSystemMessage,
+        ClaudeUserMessage,
+        ClaudeAssistantMessage,
+        ClaudeResultMessage,
+        ClaudeCommandLifecycle,
+    ]
+    assert isinstance(messages[0], ClaudeCommandLifecycle) and messages[0].state == "started"
+    assert isinstance(messages[2], ClaudeUserMessage) and messages[2].content == "hi"
+    assert isinstance(messages[3], ClaudeAssistantMessage) and messages[3].usage == {
+        "input_tokens": 3,
+        "output_tokens": 1,
+    }
+    assert isinstance(messages[4], ClaudeResultMessage)
+    assert messages[4].model_usage == {"claude": {"inputTokens": 3}}
+    assert messages[4].usage == {"input_tokens": 3}
+
+
+@pytest.mark.parametrize(
+    "frame,code",
+    [
+        (
+            {"type": "conversation_reset", "session_id": "s1", "new_conversation_id": "s2"},
+            ErrorCode.PROTOCOL_ERROR,
+        ),
+        ({"type": "command_lifecycle", "state": "started"}, ErrorCode.UNSUPPORTED_NATIVE_EVENT),
+        ({"type": "assistant", "message": {}}, ErrorCode.UNSUPPORTED_NATIVE_EVENT),
+    ],
+)
+def test_unusable_frames_are_refused_with_their_error_code(
+    frame: dict[str, object], code: ErrorCode
+) -> None:
+    with pytest.raises(DomainError) as failure:
+        parse_native_frame(frame)
+    assert failure.value.code is code
+
+
+@pytest.mark.parametrize("kind", ["assistant", "user"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        [7],
+        [{"type": "tool_use", "input": {}}],
+        [{"type": "tool_use", "id": "t", "input": {}}],
+        [{"type": "tool_use", "name": "Bash", "input": {}}],
+        [{"type": "tool_use", "id": 7, "name": "Bash", "input": {}}],
+        [{"type": "tool_use", "id": "t", "name": [], "input": {}}],
+        [{"type": "tool_use", "id": "t", "name": "Bash", "input": []}],
+        [{"type": "tool_use", "id": "t", "name": "Bash"}],
+        [{"type": "text"}],
+        [{"type": "text", "text": 7}],
+        [{"type": "thinking"}],
+        [{"type": "thinking", "thinking": {}}],
+        [{"type": "tool_result", "content": "done"}],
+        [{"type": "tool_result", "tool_use_id": 7}],
+        [{"type": "tool_result", "tool_use_id": "t", "content": 7}],
+        [{"type": "tool_result", "tool_use_id": "t", "content": [7]}],
+        [{"type": "tool_result", "tool_use_id": "t", "is_error": "false"}],
+        {"type": "text", "text": "not a list"},
+    ],
+)
+def test_malformed_content_is_rejected_before_projection(kind: str, content: object) -> None:
+    with pytest.raises(DomainError) as failure:
+        parse_native_frame({"type": kind, "message": {"content": content}})
+    assert failure.value.code is ErrorCode.UNSUPPORTED_NATIVE_EVENT
+
+
+@pytest.mark.parametrize("tool_content", ["done", None, [{"type": "text", "text": "done"}]])
+def test_supported_content_with_metadata_parses_into_typed_blocks(tool_content: object) -> None:
+    content: list[dict[str, object]] = [
+        {"type": "text", "text": "hi", "citations": []},
+        {"type": "thinking", "thinking": "hmm", "signature": "s"},
+        {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"x": 1}, "caller": {}},
+        {"type": "tool_result", "tool_use_id": "t1", "content": tool_content, "is_error": False},
+    ]
+    messages = parsed(
+        [{"type": kind, "message": {"content": content}} for kind in ("assistant", "user")]
+    )
+    assert len(messages) == 2
+    for message in messages:
+        assert isinstance(message, ClaudeAssistantMessage | ClaudeUserMessage)
+        assert isinstance(message.content, list)
+        assert [block.type for block in message.content] == [
+            "text",
+            "thinking",
+            "tool_use",
+            "tool_result",
+        ]
+        result = message.content[-1]
+        assert isinstance(result, ClaudeToolResultBlock)
+        assert (result.tool_use_id, result.is_error) == ("t1", False)
+        # Only textual output is projected; structured content has no text.
+        assert result.text == (tool_content if isinstance(tool_content, str) else None)
+
+
+@pytest.mark.parametrize("is_error", [False, True])
+def test_user_tool_result_completes_started_tool_with_utf8_tail(is_error: bool) -> None:
+    normalizer = ClaudeNormalizer()
+    normalizer.set_session("session-1")
+    turn_id = uuid4()
+    normalizer.begin_turn(turn_id)
+    start = parse_native_frame(
+        {
+            "type": "assistant",
+            "message": {
+                "content": [{"type": "tool_use", "id": "tool-1", "name": "shell", "input": {}}],
+                "model": "claude",
+            },
+        }
+    )
+    assert isinstance(start, ClaudeAssistantMessage)
+    started = next(
+        event for event in normalizer.on_message(start) if isinstance(event, ToolStartedPayload)
+    )
+    result = parse_native_frame(
+        {
+            "type": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tool-1",
+                        "content": "old-output" * 300 + "é" * 1024,
+                        "is_error": is_error,
+                    }
+                ]
+            },
+        }
+    )
+    assert isinstance(result, ClaudeUserMessage)
+    completed = next(
+        event for event in normalizer.on_message(result) if isinstance(event, ToolCompletedPayload)
+    )
+    assert completed.tool_id == started.tool_id
+    assert completed.turn_id == turn_id
+    assert completed.tool_name == "shell"
+    assert completed.outcome is (ToolOutcome.FAILURE if is_error else ToolOutcome.SUCCESS)
+    assert len(completed.output_tail.encode("utf-8")) <= 2048
+    assert completed.output_tail == "é" * 1024
+
+
+@pytest.mark.parametrize("subtype", ["task_started", "task_progress", "task_notification"])
+def test_task_messages_preserve_active_turn(subtype: str) -> None:
+    raw = {
+        "type": "system",
+        "subtype": subtype,
+        "task_id": "task-1",
+        "description": "Inspect the project",
+        "uuid": str(uuid4()),
+        "session_id": "session-1",
+        "tool_use_id": "tool-1",
+        "usage": {"total_tokens": 20, "tool_uses": 1, "duration_ms": 100},
+        "status": "completed",
+        "output_file": "/tmp/task-1.output",
+        "summary": "Inspection complete",
+    }
+    parsed = parse_native_frame(raw)
+    assert isinstance(parsed, ClaudeSystemMessage)
+    assert parsed.data == raw
+    normalizer = ClaudeNormalizer()
+    normalizer.set_session("session-1")
+    turn_id = uuid4()
+    normalizer.begin_turn(turn_id)
+    assert normalizer.on_message(parsed) == []
+    events = normalizer.finish_turn(
+        ClaudeResultMessage(subtype="success", session_id="session-1"), interrupted=False
+    )
+    assert any(event.type == "turn_completed" and event.turn_id == turn_id for event in events)
+
+
+def test_raw_content_and_result_fields_are_preserved() -> None:
+    parsed = parse_native_frame(
+        {
+            "type": "assistant",
+            "message": {
+                "model": "claude",
+                "id": "m1",
+                "content": [
+                    {"type": "text", "text": "hi"},
+                    {"type": "thinking", "thinking": "hmm", "signature": "s"},
+                    {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"x": 1}},
+                ],
+            },
+        }
+    )
+    assert isinstance(parsed, ClaudeAssistantMessage)
+    assert parsed.content[0].model_dump() == {"type": "text", "text": "hi"}
+    assert parsed.content[1].model_dump() == {"type": "thinking", "thinking": "hmm"}
+    assert parsed.content[2].type == "tool_use"
+    result = parse_native_frame(
+        {
+            "type": "result",
+            "subtype": "success",
+            "session_id": "s1",
+            "duration_ms": 10,
+            "duration_api_ms": 5,
+            "num_turns": 1,
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0.1,
+            "modelUsage": {"claude": {"inputTokens": 3, "outputTokens": 1}},
+        }
+    )
+    assert isinstance(result, ClaudeResultMessage)
+    assert result.total_cost_usd == 0.1
+    assert result.model_usage == {"claude": {"inputTokens": 3, "outputTokens": 1}}
+
+
+def test_a_conversation_reset_fails_the_session_plainly() -> None:
+    with pytest.raises(DomainError) as failure:
+        parse_native_frame(
+            {
+                "type": "conversation_reset",
+                "new_conversation_id": "c2",
+                "uuid": "u1",
+                "session_id": "s1",
+            }
+        )
+    assert failure.value.code is ErrorCode.PROTOCOL_ERROR
+    assert "reset" in failure.value.message
+
+
+def test_an_sdk_without_its_private_stream_is_incompatible() -> None:
+    client = ClaudeSDKClient.__new__(ClaudeSDKClient)
+    with pytest.raises(DomainError) as exc:
+        native_transport(client)
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE

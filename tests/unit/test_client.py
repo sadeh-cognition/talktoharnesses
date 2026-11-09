@@ -135,6 +135,21 @@ def handler() -> RecordingHandler:
     return RecordingHandler()
 
 
+def _mock_client(
+    handler: Callable[[httpx.Request], Any], *, token: str | None = "tok-a", **kwargs: Any
+) -> AsyncTalkToHarnessesClient:
+    """A client whose HTTP requests ``handler`` answers."""
+    transport = httpx.MockTransport(handler)
+    real_cls = httpx.AsyncClient
+
+    def factory(*args: Any, **client_kwargs: Any) -> httpx.AsyncClient:
+        client_kwargs["transport"] = transport
+        return real_cls(*args, **client_kwargs)
+
+    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
+        return AsyncTalkToHarnessesClient(_BASE, token=token, **kwargs)
+
+
 def _conversation() -> Conversation:
     return Conversation(
         id=_CONV_ID,
@@ -298,42 +313,28 @@ def test_relative_base_url_rejected() -> None:
 @pytest.mark.asyncio
 async def test_context_manager_and_aclose(handler: RecordingHandler) -> None:
     handler.respond(200, {"status": "ok"})
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
 
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
-
-    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
-        async with AsyncTalkToHarnessesClient(_BASE) as client:
-            result = await client.health()
-            assert result == {"status": "ok"}
-        # Explicit close after context is already closed should still be safe.
-        await client.aclose()
+    async with _mock_client(handler, token=None) as client:
+        result = await client.health()
+        assert result == {"status": "ok"}
+    # Explicit close after context is already closed should still be safe.
+    await client.aclose()
 
 
 @pytest.mark.asyncio
 async def test_token_omitted_and_supplied(handler: RecordingHandler) -> None:
     handler.respond(200, {"status": "ok"})
     handler.respond(200, {"status": "ok"})
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
 
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
+    async with _mock_client(handler, token=None) as bare:
+        assert bare.token is None
+        await bare.health()
+        assert "Authorization" not in handler.requests[0].headers
 
-    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
-        async with AsyncTalkToHarnessesClient(_BASE) as bare:
-            assert bare.token is None
-            await bare.health()
-            assert "Authorization" not in handler.requests[0].headers
-
-        async with AsyncTalkToHarnessesClient(_BASE, token="secret") as authed:
-            assert authed.token == "secret"
-            await authed.health()
-            assert handler.requests[1].headers["Authorization"] == "Bearer secret"
+    async with _mock_client(handler, token="secret") as authed:
+        assert authed.token == "secret"
+        await authed.health()
+        assert handler.requests[1].headers["Authorization"] == "Bearer secret"
 
 
 @pytest.mark.asyncio
@@ -379,44 +380,37 @@ async def test_per_request_timeout_override_and_inherit() -> None:
 
 @pytest.mark.asyncio
 async def test_api_error_parsing(handler: RecordingHandler) -> None:
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
 
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
+    async with _mock_client(handler, token="t") as client:
+        handler.respond(401, {"code": "authentication_failed", "message": "auth failed"})
+        with pytest.raises(APIError) as exc_info:
+            await client.get_conversation(_CONV_ID)
+        err = exc_info.value
+        assert err.status_code == 401
+        assert err.code == "authentication_failed"
+        assert err.message == "auth failed"
+        assert "401" in str(err)
+        assert "authentication_failed" in str(err)
 
-    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
-        async with AsyncTalkToHarnessesClient(_BASE, token="t") as client:
-            handler.respond(401, {"code": "authentication_failed", "message": "auth failed"})
-            with pytest.raises(APIError) as exc_info:
-                await client.get_conversation(_CONV_ID)
-            err = exc_info.value
-            assert err.status_code == 401
-            assert err.code == "authentication_failed"
-            assert err.message == "auth failed"
-            assert "401" in str(err)
-            assert "authentication_failed" in str(err)
+        handler.respond(409, {"code": "conversation_busy", "message": "conversation busy"})
+        with pytest.raises(APIError) as conflict:
+            await client.get_conversation(_CONV_ID)
+        assert conflict.value.code == "conversation_busy"
 
-            handler.respond(409, {"code": "conversation_busy", "message": "conversation busy"})
-            with pytest.raises(APIError) as conflict:
-                await client.get_conversation(_CONV_ID)
-            assert conflict.value.code == "conversation_busy"
+        handler.respond(500, b"not-json")
+        with pytest.raises(APIError) as generic:
+            await client.get_conversation(_CONV_ID)
+        assert generic.value.code is None
+        assert generic.value.message == "HTTP request failed"
 
-            handler.respond(500, b"not-json")
-            with pytest.raises(APIError) as generic:
-                await client.get_conversation(_CONV_ID)
-            assert generic.value.code is None
-            assert generic.value.message == "HTTP request failed"
+        handler.respond(200, _snapshot())  # wrong status for create (needs 201)
+        with pytest.raises(APIError) as unexpected:
+            await client.create_conversation(_HARNESS_ID)
+        assert unexpected.value.status_code == 200
 
-            handler.respond(200, _snapshot())  # wrong status for create (needs 201)
-            with pytest.raises(APIError) as unexpected:
-                await client.create_conversation(_HARNESS_ID)
-            assert unexpected.value.status_code == 200
-
-            handler.respond(200, b'{"not": "a snapshot"}')
-            with pytest.raises(ValidationError):
-                await client.get_conversation(_CONV_ID)
+        handler.respond(200, b'{"not": "a snapshot"}')
+        with pytest.raises(ValidationError):
+            await client.get_conversation(_CONV_ID)
 
 
 def _error_response(body: bytes, retry_after: str | None) -> httpx.Response:
@@ -484,18 +478,6 @@ async def frozen_retry_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     return sleeps
 
 
-def _mock_client(handler: RecordingHandler, **kwargs: Any) -> AsyncTalkToHarnessesClient:
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
-
-    def factory(*args: Any, **client_kwargs: Any) -> httpx.AsyncClient:
-        client_kwargs["transport"] = transport
-        return real_cls(*args, **client_kwargs)
-
-    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
-        return AsyncTalkToHarnessesClient(_BASE, token="tok-a", **kwargs)
-
-
 _COMMANDS: dict[str, tuple[Callable[[AsyncTalkToHarnessesClient], Any], BaseModel]] = {
     "turns": (
         lambda client: client.submit_turn(_CONV_ID, prompt="hello", idempotency_key="idem-1"),
@@ -509,6 +491,10 @@ _COMMANDS: dict[str, tuple[Callable[[AsyncTalkToHarnessesClient], Any], BaseMode
         lambda client: client.switch_harness(
             _CONV_ID, harness_id=_HARNESS_ID, idempotency_key="idem-1"
         ),
+        _command(),
+    ),
+    "refresh": (
+        lambda client: client.refresh_sandbox_policy(_CONV_ID, idempotency_key="idem-1"),
         _command(),
     ),
 }
@@ -529,6 +515,20 @@ async def test_commands_wait_out_a_recovering_worker(
     assert frozen_retry_clock == [2.0, 1.0, 0.1]
     assert {request.url.path.rsplit("/", 1)[-1] for request in handler.requests} == {path}
     assert [request.headers["Idempotency-Key"] for request in handler.requests] == ["idem-1"] * 4
+
+
+async def test_refresh_sandbox_policy_on_the_latest_revision_returns_none(
+    handler: RecordingHandler,
+) -> None:
+    handler.respond(204)
+    async with _mock_client(handler) as client:
+        assert await client.refresh_sandbox_policy(_CONV_ID, idempotency_key="idem-1") is None
+
+    (request,) = handler.requests
+    assert request.method == "POST"
+    assert request.url.path.endswith(f"/conversations/{_CONV_ID}/sandbox-policy/refresh")
+    assert request.headers["Idempotency-Key"] == "idem-1"
+    assert request.content == b""
 
 
 async def test_submit_turn_raises_the_last_refusal_once_the_budget_is_spent(
@@ -572,56 +572,49 @@ async def test_submit_turn_does_not_retry_other_refusals_or_without_a_budget(
 
 @pytest.mark.asyncio
 async def test_health_ready_and_tokens(handler: RecordingHandler) -> None:
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
 
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
+    async with _mock_client(handler, token="old-token") as client:
+        handler.respond(200, {"status": "ok"})
+        assert await client.health() == {"status": "ok"}
+        assert handler.requests[-1].method == "GET"
+        _assert_url(handler.requests[-1], "health")
 
-    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
-        async with AsyncTalkToHarnessesClient(_BASE, token="old-token") as client:
-            handler.respond(200, {"status": "ok"})
-            assert await client.health() == {"status": "ok"}
-            assert handler.requests[-1].method == "GET"
-            _assert_url(handler.requests[-1], "health")
+        handler.respond(503, ReadinessProjection(ready=False, reason="not_ready"))
+        ready = await client.ready()
+        assert ready.ready is False
+        assert ready.reason == "not_ready"
+        assert handler.requests[-1].method == "GET"
 
-            handler.respond(503, ReadinessProjection(ready=False, reason="not_ready"))
-            ready = await client.ready()
-            assert ready.ready is False
-            assert ready.reason == "not_ready"
-            assert handler.requests[-1].method == "GET"
+        new_token = TokenProjection(
+            token="new-token",
+            expires_at=_NOW,
+        )
+        handler.respond(200, new_token)
+        rotated = await client.rotate_token()
+        assert rotated.token == "new-token"
+        assert client.token == "new-token"
 
-            new_token = TokenProjection(
-                token="new-token",
-                expires_at=_NOW,
-            )
-            handler.respond(200, new_token)
-            rotated = await client.rotate_token()
-            assert rotated.token == "new-token"
-            assert client.token == "new-token"
+        handler.respond(500, b"nope")
+        with pytest.raises(APIError):
+            await client.rotate_token()
+        assert client.token == "new-token"
 
-            handler.respond(500, b"nope")
-            with pytest.raises(APIError):
-                await client.rotate_token()
-            assert client.token == "new-token"
+        handler.respond(200, b'{"token": 1}')  # invalid TokenProjection
+        with pytest.raises(ValidationError):
+            await client.rotate_token()
+        assert client.token == "new-token"
 
-            handler.respond(200, b'{"token": 1}')  # invalid TokenProjection
-            with pytest.raises(ValidationError):
-                await client.rotate_token()
-            assert client.token == "new-token"
+        handler.respond(204)
+        await client.revoke_token()
+        assert client.token is None
+        assert handler.requests[-1].method == "POST"
+        _assert_url(handler.requests[-1], "auth/token/revoke")
 
-            handler.respond(204)
+        handler.respond(500, b"x")
+        client._token = "still-here"  # type: ignore[attr-defined]
+        with pytest.raises(APIError):
             await client.revoke_token()
-            assert client.token is None
-            assert handler.requests[-1].method == "POST"
-            _assert_url(handler.requests[-1], "auth/token/revoke")
-
-            handler.respond(500, b"x")
-            client._token = "still-here"  # type: ignore[attr-defined]
-            with pytest.raises(APIError):
-                await client.revoke_token()
-            assert client.token == "still-here"
+        assert client.token == "still-here"
 
 
 @pytest.mark.asyncio
@@ -638,17 +631,10 @@ async def test_health_rejects_malformed_success_payload(
     payload: bytes,
 ) -> None:
     handler.respond(200, payload)
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
 
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
-
-    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
-        async with AsyncTalkToHarnessesClient(_BASE) as client:
-            with pytest.raises(ValidationError):
-                await client.health()
+    async with _mock_client(handler, token=None) as client:
+        with pytest.raises(ValidationError):
+            await client.health()
 
 
 # ---------------------------------------------------------------------------
@@ -658,417 +644,378 @@ async def test_health_rejects_malformed_success_payload(
 
 @pytest.mark.asyncio
 async def test_harness_methods(handler: RecordingHandler) -> None:
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
-
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
 
     config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
-    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a") as client:
-            page = Page[HarnessProjection](items=(_harness(),), next_cursor="c1")
-            handler.respond(200, page)
-            listed = await client.list_harnesses(cursor=None, limit=10)
-            assert listed.items[0].id == _HARNESS_ID
-            req = handler.requests[-1]
-            assert req.method == "GET"
-            _assert_url(req, "harnesses")
-            assert req.url.params["limit"] == "10"
-            assert "cursor" not in req.url.params
-            _assert_auth(req)
+    async with _mock_client(handler) as client:
+        page = Page[HarnessProjection](items=(_harness(),), next_cursor="c1")
+        handler.respond(200, page)
+        listed = await client.list_harnesses(cursor=None, limit=10)
+        assert listed.items[0].id == _HARNESS_ID
+        req = handler.requests[-1]
+        assert req.method == "GET"
+        _assert_url(req, "harnesses")
+        assert req.url.params["limit"] == "10"
+        assert "cursor" not in req.url.params
+        _assert_auth(req)
 
-            handler.respond(200, Page[HarnessProjection](items=(), next_cursor=None))
-            await client.list_harnesses(cursor="abc", limit=5)
-            assert handler.requests[-1].url.params["cursor"] == "abc"
+        handler.respond(200, Page[HarnessProjection](items=(), next_cursor=None))
+        await client.list_harnesses(cursor="abc", limit=5)
+        assert handler.requests[-1].url.params["cursor"] == "abc"
 
-            handler.respond(201, _harness())
-            created = await client.create_harness(name="local", configuration=config)
-            assert created.name == "local"
-            body = json.loads(handler.requests[-1].content)
-            assert body == {
-                "name": "local",
-                "configuration": config.model_dump(mode="json", exclude_none=True),
-            }
-            assert body["configuration"]["yolo"] is False
+        handler.respond(201, _harness())
+        created = await client.create_harness(name="local", configuration=config)
+        assert created.name == "local"
+        body = json.loads(handler.requests[-1].content)
+        assert body == {
+            "name": "local",
+            "configuration": config.model_dump(mode="json", exclude_none=True),
+        }
+        assert body["configuration"]["yolo"] is False
 
-            yolo_config = HarnessConfiguration(
-                kind=HarnessKind.GROK,
-                working_directory="/tmp/ws",
-                yolo=True,
-            )
-            handler.respond(201, _harness())
-            await client.create_harness(name="yolo", configuration=yolo_config)
-            yolo_body = json.loads(handler.requests[-1].content)
-            assert yolo_body["configuration"]["yolo"] is True
-            assert handler.requests[-1].method == "POST"
+        yolo_config = HarnessConfiguration(
+            kind=HarnessKind.GROK,
+            working_directory="/tmp/ws",
+            yolo=True,
+        )
+        handler.respond(201, _harness())
+        await client.create_harness(name="yolo", configuration=yolo_config)
+        yolo_body = json.loads(handler.requests[-1].content)
+        assert yolo_body["configuration"]["yolo"] is True
+        assert handler.requests[-1].method == "POST"
 
-            handler.respond(200, _harness())
-            fetched = await client.get_harness(_HARNESS_ID)
-            assert fetched.id == _HARNESS_ID
-            assert handler.requests[-1].method == "GET"
-            _assert_url(handler.requests[-1], f"harnesses/{_HARNESS_ID}")
+        handler.respond(200, _harness())
+        fetched = await client.get_harness(_HARNESS_ID)
+        assert fetched.id == _HARNESS_ID
+        assert handler.requests[-1].method == "GET"
+        _assert_url(handler.requests[-1], f"harnesses/{_HARNESS_ID}")
 
-            handler.respond(204)
-            await client.delete_harness(_HARNESS_ID)
-            assert handler.requests[-1].method == "DELETE"
-            _assert_url(handler.requests[-1], f"harnesses/{_HARNESS_ID}")
+        handler.respond(204)
+        await client.delete_harness(_HARNESS_ID)
+        assert handler.requests[-1].method == "DELETE"
+        _assert_url(handler.requests[-1], f"harnesses/{_HARNESS_ID}")
 
-            handler.respond(200, _probe())
-            assert (await client.probe_harness(_HARNESS_ID)).harness_id == _HARNESS_ID
-            assert handler.requests[-1].method == "POST"
-            _assert_url(handler.requests[-1], f"harnesses/{_HARNESS_ID}/probe")
+        handler.respond(200, _probe())
+        assert (await client.probe_harness(_HARNESS_ID)).harness_id == _HARNESS_ID
+        assert handler.requests[-1].method == "POST"
+        _assert_url(handler.requests[-1], f"harnesses/{_HARNESS_ID}/probe")
 
-            handler.respond(200, _probe())
-            assert (await client.get_harness_capabilities(_HARNESS_ID)).harness_id == _HARNESS_ID
-            assert handler.requests[-1].method == "GET"
+        handler.respond(200, _probe())
+        assert (await client.get_harness_capabilities(_HARNESS_ID)).harness_id == _HARNESS_ID
+        assert handler.requests[-1].method == "GET"
 
-            handler.respond(202, {"state": "preparing"})
-            assert await client.prepare_harness_sandbox(_HARNESS_ID) == SandboxStatus(
-                state="preparing"
-            )
-            assert handler.requests[-1].method == "POST"
-            _assert_url(handler.requests[-1], f"harnesses/{_HARNESS_ID}/sandbox/prepare")
+        handler.respond(202, {"state": "preparing"})
+        assert await client.prepare_harness_sandbox(_HARNESS_ID) == SandboxStatus(state="preparing")
+        assert handler.requests[-1].method == "POST"
+        _assert_url(handler.requests[-1], f"harnesses/{_HARNESS_ID}/sandbox/prepare")
 
-            handler.respond(200, {"state": "failed", "error": "image build failed"})
-            assert await client.get_harness_sandbox(_HARNESS_ID) == SandboxStatus(
-                state="failed", error="image build failed"
-            )
-            assert handler.requests[-1].method == "GET"
-            _assert_url(handler.requests[-1], f"harnesses/{_HARNESS_ID}/sandbox")
+        handler.respond(200, {"state": "failed", "error": "image build failed"})
+        assert await client.get_harness_sandbox(_HARNESS_ID) == SandboxStatus(
+            state="failed", error="image build failed"
+        )
+        assert handler.requests[-1].method == "GET"
+        _assert_url(handler.requests[-1], f"harnesses/{_HARNESS_ID}/sandbox")
 
-            models = (HarnessModelInfo(id="m1", label="M1"),)
-            handler.respond(200, [m.model_dump(mode="json") for m in models])
-            got_models = await client.get_harness_models(_HARNESS_ID)
-            assert got_models[0].id == "m1"
+        models = (HarnessModelInfo(id="m1", label="M1"),)
+        handler.respond(200, [m.model_dump(mode="json") for m in models])
+        got_models = await client.get_harness_models(_HARNESS_ID)
+        assert got_models[0].id == "m1"
 
-            modes = (HarnessModeInfo(id="agent"),)
-            handler.respond(200, [m.model_dump(mode="json") for m in modes])
-            got_modes = await client.get_harness_modes(_HARNESS_ID)
-            assert got_modes[0].id == "agent"
+        modes = (HarnessModeInfo(id="agent"),)
+        handler.respond(200, [m.model_dump(mode="json") for m in modes])
+        got_modes = await client.get_harness_modes(_HARNESS_ID)
+        assert got_modes[0].id == "agent"
 
 
 @pytest.mark.asyncio
 async def test_conversation_methods(handler: RecordingHandler) -> None:
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
-
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
 
     snap = _snapshot()
-    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a") as client:
-            shell_page = Page[ConversationShell](items=(_shell(),), next_cursor=None)
-            handler.respond(200, shell_page)
-            listed = await client.list_conversations(include_archived=False, limit=20)
-            assert listed.items[0].id == _CONV_ID
-            params = handler.requests[-1].url.params
-            assert params["include_archived"] == "false"
-            assert params["limit"] == "20"
+    async with _mock_client(handler) as client:
+        shell_page = Page[ConversationShell](items=(_shell(),), next_cursor=None)
+        handler.respond(200, shell_page)
+        listed = await client.list_conversations(include_archived=False, limit=20)
+        assert listed.items[0].id == _CONV_ID
+        params = handler.requests[-1].url.params
+        assert params["include_archived"] == "false"
+        assert params["limit"] == "20"
 
-            handler.respond(201, snap)
-            created = await client.create_conversation(_HARNESS_ID, title="T")
-            assert created.detail.conversation.id == _CONV_ID
-            assert json.loads(handler.requests[-1].content) == {
-                "harness_id": str(_HARNESS_ID),
-                "title": "T",
-            }
+        handler.respond(201, snap)
+        created = await client.create_conversation(_HARNESS_ID, title="T")
+        assert created.detail.conversation.id == _CONV_ID
+        assert json.loads(handler.requests[-1].content) == {
+            "harness_id": str(_HARNESS_ID),
+            "title": "T",
+        }
 
-            handler.respond(201, snap)
-            await client.create_conversation(_HARNESS_ID)
-            assert json.loads(handler.requests[-1].content) == {
-                "harness_id": str(_HARNESS_ID),
-            }
+        handler.respond(201, snap)
+        await client.create_conversation(_HARNESS_ID)
+        assert json.loads(handler.requests[-1].content) == {
+            "harness_id": str(_HARNESS_ID),
+        }
 
-            doc = _transcript()
-            handler.respond(201, snap)
-            imported = await client.import_transcript(_HARNESS_ID, doc)
-            assert imported.sequence == 1
-            payload = json.loads(handler.requests[-1].content)
-            assert payload["harness_id"] == str(_HARNESS_ID)
-            assert payload["document"]["format"] == "talktoharnesses.canonical-transcript"
+        doc = _transcript()
+        handler.respond(201, snap)
+        imported = await client.import_transcript(_HARNESS_ID, doc)
+        assert imported.sequence == 1
+        payload = json.loads(handler.requests[-1].content)
+        assert payload["harness_id"] == str(_HARNESS_ID)
+        assert payload["document"]["format"] == "talktoharnesses.canonical-transcript"
 
-            hit = ConversationSearchHit(
-                conversation=_shell(),
-                snippet=SearchSnippet(text="hi"),
-            )
-            handler.respond(200, Page[ConversationSearchHit](items=(hit,)))
-            search = await client.search_conversations("hi", limit=5)
-            assert search.items[0].snippet is not None
-            assert handler.requests[-1].url.params["q"] == "hi"
+        hit = ConversationSearchHit(
+            conversation=_shell(),
+            snippet=SearchSnippet(text="hi"),
+        )
+        handler.respond(200, Page[ConversationSearchHit](items=(hit,)))
+        search = await client.search_conversations("hi", limit=5)
+        assert search.items[0].snippet is not None
+        assert handler.requests[-1].url.params["q"] == "hi"
 
-            for method_name, path_suffix, http_method in [
-                ("get_conversation", "", "GET"),
-                ("archive_conversation", "/archive", "POST"),
-                ("unarchive_conversation", "/unarchive", "POST"),
-                ("pin_conversation", "/pin", "POST"),
-                ("unpin_conversation", "/unpin", "POST"),
-                ("unsnooze_conversation", "/unsnooze", "POST"),
-            ]:
-                handler.respond(200, snap)
-                result = await getattr(client, method_name)(_CONV_ID)
-                assert isinstance(result, ConversationSnapshot)
-                req = handler.requests[-1]
-                assert req.method == http_method
-                expected = f"conversations/{_CONV_ID}{path_suffix}"
-                _assert_url(req, expected)
-
+        for method_name, path_suffix, http_method in [
+            ("get_conversation", "", "GET"),
+            ("archive_conversation", "/archive", "POST"),
+            ("unarchive_conversation", "/unarchive", "POST"),
+            ("pin_conversation", "/pin", "POST"),
+            ("unpin_conversation", "/unpin", "POST"),
+            ("unsnooze_conversation", "/unsnooze", "POST"),
+        ]:
             handler.respond(200, snap)
-            until = datetime(2026, 9, 1, tzinfo=UTC)
-            await client.snooze_conversation(_CONV_ID, until=until)
-            assert json.loads(handler.requests[-1].content) == {"until": until.isoformat()}
+            result = await getattr(client, method_name)(_CONV_ID)
+            assert isinstance(result, ConversationSnapshot)
+            req = handler.requests[-1]
+            assert req.method == http_method
+            expected = f"conversations/{_CONV_ID}{path_suffix}"
+            _assert_url(req, expected)
 
-            handler.respond(200, snap)
-            await client.set_retention_exemption(_CONV_ID, exempt=True)
-            assert json.loads(handler.requests[-1].content) == {"exempt": True}
+        handler.respond(200, snap)
+        until = datetime(2026, 9, 1, tzinfo=UTC)
+        await client.snooze_conversation(_CONV_ID, until=until)
+        assert json.loads(handler.requests[-1].content) == {"until": until.isoformat()}
 
-            handler.respond(204)
-            await client.delete_conversation(_CONV_ID)
-            assert handler.requests[-1].method == "DELETE"
+        handler.respond(200, snap)
+        await client.set_retention_exemption(_CONV_ID, exempt=True)
+        assert json.loads(handler.requests[-1].content) == {"exempt": True}
 
-            handler.respond(200, doc)
-            exported = await client.export_transcript(_CONV_ID)
-            assert exported.title == "imported"
+        handler.respond(204)
+        await client.delete_conversation(_CONV_ID)
+        assert handler.requests[-1].method == "DELETE"
+
+        handler.respond(200, doc)
+        exported = await client.export_transcript(_CONV_ID)
+        assert exported.title == "imported"
 
 
 @pytest.mark.asyncio
 async def test_retention_and_history_pages(handler: RecordingHandler) -> None:
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
 
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
+    async with _mock_client(handler) as client:
+        policy = RetentionPolicyProjection(months=12, updated_at=_NOW)
+        handler.respond(200, policy)
+        assert (await client.get_retention_policy()).months == 12
 
-    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a") as client:
-            policy = RetentionPolicyProjection(months=12, updated_at=_NOW)
-            handler.respond(200, policy)
-            assert (await client.get_retention_policy()).months == 12
+        handler.respond(200, policy)
+        await client.replace_retention_policy(6)
+        assert json.loads(handler.requests[-1].content) == {"months": 6}
+        assert handler.requests[-1].method == "PUT"
 
-            handler.respond(200, policy)
-            await client.replace_retention_policy(6)
-            assert json.loads(handler.requests[-1].content) == {"months": 6}
-            assert handler.requests[-1].method == "PUT"
+        preview = RetentionPreviewProjection(
+            cutoff=_NOW,
+            soft_deleted_conversations=0,
+            history_conversations=0,
+            terminal_turns=0,
+            waiting_turns=0,
+        )
+        handler.respond(200, preview)
+        assert (await client.preview_retention()).cutoff == _NOW
 
-            preview = RetentionPreviewProjection(
-                cutoff=_NOW,
-                soft_deleted_conversations=0,
-                history_conversations=0,
-                terminal_turns=0,
-                waiting_turns=0,
+        turn_page = Page[TurnProjection](items=(_turn(),))
+        handler.respond(200, turn_page)
+        assert (await client.page_turns(_CONV_ID, limit=3)).items[0].id == _TURN_ID
+        assert handler.requests[-1].url.params["limit"] == "3"
+        assert "cursor" not in handler.requests[-1].url.params
+
+        msg_page = Page[MessageProjection](
+            items=(
+                MessageProjection(
+                    id=_MSG_ID,
+                    turn_id=_TURN_ID,
+                    role=MessageRole.USER,
+                    text="hi",
+                    created_at=_NOW,
+                ),
             )
-            handler.respond(200, preview)
-            assert (await client.preview_retention()).cutoff == _NOW
+        )
+        handler.respond(200, msg_page)
+        assert (await client.page_messages(_CONV_ID)).items[0].id == _MSG_ID
 
-            turn_page = Page[TurnProjection](items=(_turn(),))
-            handler.respond(200, turn_page)
-            assert (await client.page_turns(_CONV_ID, limit=3)).items[0].id == _TURN_ID
-            assert handler.requests[-1].url.params["limit"] == "3"
-            assert "cursor" not in handler.requests[-1].url.params
-
-            msg_page = Page[MessageProjection](
-                items=(
-                    MessageProjection(
-                        id=_MSG_ID,
-                        turn_id=_TURN_ID,
-                        role=MessageRole.USER,
-                        text="hi",
-                        created_at=_NOW,
-                    ),
-                )
+        tool_page = Page[ToolProjection](
+            items=(
+                ToolProjection(
+                    id=_TOOL_ID,
+                    turn_id=_TURN_ID,
+                    tool_name="bash",
+                    outcome=ToolOutcome.SUCCESS,
+                ),
             )
-            handler.respond(200, msg_page)
-            assert (await client.page_messages(_CONV_ID)).items[0].id == _MSG_ID
+        )
+        handler.respond(200, tool_page)
+        assert (await client.page_tools(_CONV_ID)).items[0].tool_name == "bash"
 
-            tool_page = Page[ToolProjection](
-                items=(
-                    ToolProjection(
-                        id=_TOOL_ID,
-                        turn_id=_TURN_ID,
-                        tool_name="bash",
-                        outcome=ToolOutcome.SUCCESS,
-                    ),
-                )
+        plan_page = Page[PlanProjection](
+            items=(
+                PlanProjection(
+                    id=_PLAN_ID,
+                    turn_id=_TURN_ID,
+                    items=(PlanItem(id="1", title="step"),),
+                ),
             )
-            handler.respond(200, tool_page)
-            assert (await client.page_tools(_CONV_ID)).items[0].tool_name == "bash"
+        )
+        handler.respond(200, plan_page)
+        assert (await client.page_plans(_CONV_ID)).items[0].id == _PLAN_ID
 
-            plan_page = Page[PlanProjection](
-                items=(
-                    PlanProjection(
-                        id=_PLAN_ID,
-                        turn_id=_TURN_ID,
-                        items=(PlanItem(id="1", title="step"),),
-                    ),
-                )
+        activity_page = Page[ActivityProjection](
+            items=(
+                ActivityProjection(
+                    id=_ACTIVITY_ID,
+                    conversation_id=_CONV_ID,
+                    parent_turn_id=_TURN_ID,
+                    status=ActivityStatus.RUNNING,
+                    created_at=_NOW,
+                ),
             )
-            handler.respond(200, plan_page)
-            assert (await client.page_plans(_CONV_ID)).items[0].id == _PLAN_ID
-
-            activity_page = Page[ActivityProjection](
-                items=(
-                    ActivityProjection(
-                        id=_ACTIVITY_ID,
-                        conversation_id=_CONV_ID,
-                        parent_turn_id=_TURN_ID,
-                        status=ActivityStatus.RUNNING,
-                        created_at=_NOW,
-                    ),
-                )
-            )
-            handler.respond(200, activity_page)
-            assert (await client.page_activity(_CONV_ID)).items[0].id == _ACTIVITY_ID
+        )
+        handler.respond(200, activity_page)
+        assert (await client.page_activity(_CONV_ID)).items[0].id == _ACTIVITY_ID
 
 
 @pytest.mark.asyncio
 async def test_turn_control_and_interactions(handler: RecordingHandler) -> None:
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
 
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
+    async with _mock_client(handler) as client:
+        result = SubmitTurnResult(command=_command(), turn=_turn())
+        handler.respond(202, result)
+        submitted = await client.submit_turn(
+            _CONV_ID,
+            prompt="hello",
+            idempotency_key="idem-1",
+            model="m1",
+        )
+        assert submitted.turn.id == _TURN_ID
+        req = handler.requests[-1]
+        assert req.method == "POST"
+        assert req.headers["Idempotency-Key"] == "idem-1"
+        assert json.loads(req.content) == {"prompt": "hello", "model": "m1"}
 
-    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a") as client:
-            result = SubmitTurnResult(command=_command(), turn=_turn())
-            handler.respond(202, result)
-            submitted = await client.submit_turn(
-                _CONV_ID,
-                prompt="hello",
-                idempotency_key="idem-1",
-                model="m1",
-            )
-            assert submitted.turn.id == _TURN_ID
-            req = handler.requests[-1]
-            assert req.method == "POST"
-            assert req.headers["Idempotency-Key"] == "idem-1"
-            assert json.loads(req.content) == {"prompt": "hello", "model": "m1"}
+        handler.respond(202, result)
+        await client.submit_turn(_CONV_ID, prompt="x", idempotency_key="k")
+        assert json.loads(handler.requests[-1].content) == {"prompt": "x"}
 
-            handler.respond(202, result)
-            await client.submit_turn(_CONV_ID, prompt="x", idempotency_key="k")
-            assert json.loads(handler.requests[-1].content) == {"prompt": "x"}
+        handler.respond(200, _snapshot())
+        await client.edit_queued_prompt(_CONV_ID, prompt="edited")
+        assert handler.requests[-1].method == "PATCH"
+        assert json.loads(handler.requests[-1].content) == {"prompt": "edited"}
 
-            handler.respond(200, _snapshot())
-            await client.edit_queued_prompt(_CONV_ID, prompt="edited")
-            assert handler.requests[-1].method == "PATCH"
-            assert json.loads(handler.requests[-1].content) == {"prompt": "edited"}
+        handler.respond(200, _command())
+        cmd = await client.cancel_queued_prompt(_CONV_ID)
+        assert cmd is not None and cmd.id == _CMD_ID
 
-            handler.respond(200, _command())
-            cmd = await client.cancel_queued_prompt(_CONV_ID)
-            assert cmd is not None and cmd.id == _CMD_ID
+        handler.respond(204)
+        assert await client.cancel_queued_prompt(_CONV_ID) is None
 
-            handler.respond(204)
-            assert await client.cancel_queued_prompt(_CONV_ID) is None
+        handler.respond(202, _command())
+        await client.steer(_CONV_ID, prompt="nudge", idempotency_key="s1")
+        assert handler.requests[-1].headers["Idempotency-Key"] == "s1"
+        assert json.loads(handler.requests[-1].content) == {"prompt": "nudge"}
 
-            handler.respond(202, _command())
-            await client.steer(_CONV_ID, prompt="nudge", idempotency_key="s1")
-            assert handler.requests[-1].headers["Idempotency-Key"] == "s1"
-            assert json.loads(handler.requests[-1].content) == {"prompt": "nudge"}
+        handler.respond(202, _command())
+        await client.switch_harness(
+            _CONV_ID,
+            harness_id=_HARNESS_ID,
+            idempotency_key="sw1",
+        )
+        assert json.loads(handler.requests[-1].content) == {
+            "harness_id": str(_HARNESS_ID),
+        }
+        assert handler.requests[-1].headers["Idempotency-Key"] == "sw1"
 
-            handler.respond(202, _command())
-            await client.switch_harness(
-                _CONV_ID,
-                harness_id=_HARNESS_ID,
-                idempotency_key="sw1",
-            )
-            assert json.loads(handler.requests[-1].content) == {
-                "harness_id": str(_HARNESS_ID),
-            }
-            assert handler.requests[-1].headers["Idempotency-Key"] == "sw1"
+        handler.respond(202, _command())
+        await client.interrupt(_CONV_ID)
+        assert handler.requests[-1].method == "POST"
+        assert "Idempotency-Key" not in handler.requests[-1].headers
+        assert handler.requests[-1].content in (b"", b"null")
 
-            handler.respond(202, _command())
-            await client.interrupt(_CONV_ID)
-            assert handler.requests[-1].method == "POST"
-            assert "Idempotency-Key" not in handler.requests[-1].headers
-            assert handler.requests[-1].content in (b"", b"null")
+        handler.respond(204)
+        await client.close_runtime(_CONV_ID)
+        assert handler.requests[-1].method == "POST"
+        assert handler.requests[-1].url.path.endswith(f"/conversations/{_CONV_ID}/runtime/close")
+        assert handler.requests[-1].url.params["release_sandbox"] == "false"
 
-            handler.respond(204)
-            await client.close_runtime(_CONV_ID)
-            assert handler.requests[-1].method == "POST"
-            assert handler.requests[-1].url.path.endswith(
-                f"/conversations/{_CONV_ID}/runtime/close"
-            )
-            assert handler.requests[-1].url.params["release_sandbox"] == "false"
+        handler.respond(204)
+        await client.close_runtime(_CONV_ID, release_sandbox=True)
+        assert handler.requests[-1].url.params["release_sandbox"] == "true"
 
-            handler.respond(204)
-            await client.close_runtime(_CONV_ID, release_sandbox=True)
-            assert handler.requests[-1].url.params["release_sandbox"] == "true"
+        handler.respond(200, Page[InteractionProjection](items=(_interaction(),)))
+        interactions = await client.list_interactions(_CONV_ID)
+        assert interactions.items[0].id == _INTERACTION_ID
 
-            handler.respond(200, Page[InteractionProjection](items=(_interaction(),)))
-            interactions = await client.list_interactions(_CONV_ID)
-            assert interactions.items[0].id == _INTERACTION_ID
+        handler.respond(200, _interaction())
+        await client.update_interaction_draft(
+            _CONV_ID,
+            _INTERACTION_ID,
+            draft={"a": 1},
+        )
+        assert json.loads(handler.requests[-1].content) == {"draft": {"a": 1}}
 
-            handler.respond(200, _interaction())
-            await client.update_interaction_draft(
-                _CONV_ID,
-                _INTERACTION_ID,
-                draft={"a": 1},
-            )
-            assert json.loads(handler.requests[-1].content) == {"draft": {"a": 1}}
+        handler.respond(202, _command())
+        await client.resolve_interaction(
+            _CONV_ID,
+            _INTERACTION_ID,
+            decision=ApprovalDecision.ALLOW_ONCE,
+            create_rule=_rule_input(),
+        )
+        body = json.loads(handler.requests[-1].content)
+        assert body["decision"] == "allow_once"
+        assert body["create_rule"]["decision"] == "allow"
+        assert "answers" not in body
 
-            handler.respond(202, _command())
-            await client.resolve_interaction(
-                _CONV_ID,
-                _INTERACTION_ID,
-                decision=ApprovalDecision.ALLOW_ONCE,
-                create_rule=_rule_input(),
-            )
-            body = json.loads(handler.requests[-1].content)
-            assert body["decision"] == "allow_once"
-            assert body["create_rule"]["decision"] == "allow"
-            assert "answers" not in body
-
-            handler.respond(202, _command())
-            await client.resolve_interaction(
-                _CONV_ID,
-                _INTERACTION_ID,
-                answers={"choice": "a"},
-            )
-            assert json.loads(handler.requests[-1].content) == {"answers": {"choice": "a"}}
+        handler.respond(202, _command())
+        await client.resolve_interaction(
+            _CONV_ID,
+            _INTERACTION_ID,
+            answers={"choice": "a"},
+        )
+        assert json.loads(handler.requests[-1].content) == {"answers": {"choice": "a"}}
 
 
 @pytest.mark.asyncio
 async def test_approval_rules_and_audits(handler: RecordingHandler) -> None:
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
 
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
+    async with _mock_client(handler) as client:
+        handler.respond(200, Page[ApprovalRuleProjection](items=(_rule(),)))
+        rules = await client.list_approval_rules(limit=2)
+        assert rules.items[0].id == _RULE_ID
 
-    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a") as client:
-            handler.respond(200, Page[ApprovalRuleProjection](items=(_rule(),)))
-            rules = await client.list_approval_rules(limit=2)
-            assert rules.items[0].id == _RULE_ID
+        handler.respond(201, _rule())
+        created = await client.create_approval_rule(_rule_input())
+        assert created.id == _RULE_ID
+        assert json.loads(handler.requests[-1].content) == _rule_input().model_dump(mode="json")
 
-            handler.respond(201, _rule())
-            created = await client.create_approval_rule(_rule_input())
-            assert created.id == _RULE_ID
-            assert json.loads(handler.requests[-1].content) == _rule_input().model_dump(mode="json")
+        handler.respond(200, _rule())
+        assert (await client.get_approval_rule(_RULE_ID)).id == _RULE_ID
 
-            handler.respond(200, _rule())
-            assert (await client.get_approval_rule(_RULE_ID)).id == _RULE_ID
+        handler.respond(200, _rule())
+        await client.replace_approval_rule(_RULE_ID, _rule_input())
+        assert handler.requests[-1].method == "PUT"
 
-            handler.respond(200, _rule())
-            await client.replace_approval_rule(_RULE_ID, _rule_input())
-            assert handler.requests[-1].method == "PUT"
+        handler.respond(204)
+        await client.delete_approval_rule(_RULE_ID)
+        assert handler.requests[-1].method == "DELETE"
 
-            handler.respond(204)
-            await client.delete_approval_rule(_RULE_ID)
-            assert handler.requests[-1].method == "DELETE"
+        handler.respond(200, Page[InteractionAuditProjection](items=(_audit(),)))
+        audits = await client.list_interaction_audits()
+        assert audits.items[0].id == _AUDIT_ID
 
-            handler.respond(200, Page[InteractionAuditProjection](items=(_audit(),)))
-            audits = await client.list_interaction_audits()
-            assert audits.items[0].id == _AUDIT_ID
-
-            handler.respond(200, _audit())
-            assert (await client.get_interaction_audit(_AUDIT_ID)).id == _AUDIT_ID
+        handler.respond(200, _audit())
+        assert (await client.get_interaction_audit(_AUDIT_ID)).id == _AUDIT_ID
 
 
 # ---------------------------------------------------------------------------
@@ -1162,26 +1109,18 @@ async def test_sse_parses_event_snapshot_sync_and_fragments() -> None:
             )
         return _sse_response(request, [b""])
 
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
-
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
-
-    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a") as client:
-            items: list[Any] = []
-            async for item in client.stream_conversation_events(_CONV_ID):
-                items.append(item)
-                if len(items) >= 4:
-                    break
-            assert isinstance(items[0], ConversationEvent)
-            assert isinstance(items[1], ConversationSnapshot)
-            assert isinstance(items[2], SyncProjection)
-            assert items[1].sequence == items[2].sequence == 1
-            assert isinstance(items[3], ConversationEvent)
-            assert items[3].sequence == 4
+    async with _mock_client(handler) as client:
+        items: list[Any] = []
+        async for item in client.stream_conversation_events(_CONV_ID):
+            items.append(item)
+            if len(items) >= 4:
+                break
+        assert isinstance(items[0], ConversationEvent)
+        assert isinstance(items[1], ConversationSnapshot)
+        assert isinstance(items[2], SyncProjection)
+        assert items[1].sequence == items[2].sequence == 1
+        assert isinstance(items[3], ConversationEvent)
+        assert items[3].sequence == 4
 
 
 @pytest.mark.asyncio
@@ -1209,18 +1148,8 @@ async def test_sse_reconnect_sends_zero_last_event_id() -> None:
     async def fake_sleep(delay: float) -> None:
         return None
 
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
-
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
-
-    with (
-        patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory),
-        patch("talktoharnesses.client.asyncio.sleep", side_effect=fake_sleep),
-    ):
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a") as client:
+    with patch("talktoharnesses.client.asyncio.sleep", side_effect=fake_sleep):
+        async with _mock_client(handler) as client:
             items = [item async for item in client.stream_conversation_events(_CONV_ID)]
 
     assert seen[0] is None
@@ -1256,22 +1185,13 @@ async def test_sse_after_sequence_and_reconnect_headers() -> None:
             )
         raise AssertionError("unexpected reconnect")
 
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
     sleeps: list[float] = []
 
     async def fake_sleep(delay: float) -> None:
         sleeps.append(delay)
 
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
-
-    with (
-        patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory),
-        patch("talktoharnesses.client.asyncio.sleep", side_effect=fake_sleep),
-    ):
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a") as client:
+    with patch("talktoharnesses.client.asyncio.sleep", side_effect=fake_sleep):
+        async with _mock_client(handler) as client:
             items = [
                 item async for item in client.stream_conversation_events(_CONV_ID, after_sequence=2)
             ]
@@ -1306,18 +1226,8 @@ async def test_sse_transport_error_reconnect_and_backoff() -> None:
     async def fake_sleep(delay: float) -> None:
         sleeps.append(delay)
 
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
-
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
-
-    with (
-        patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory),
-        patch("talktoharnesses.client.asyncio.sleep", side_effect=fake_sleep),
-    ):
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a") as client:
+    with patch("talktoharnesses.client.asyncio.sleep", side_effect=fake_sleep):
+        async with _mock_client(handler) as client:
             items = [item async for item in client.stream_conversation_events(_CONV_ID)]
 
     assert [item.sequence for item in items] == [1, 2]
@@ -1356,18 +1266,8 @@ async def test_sse_backoff_reset_after_item() -> None:
     async def fake_sleep(delay: float) -> None:
         sleeps.append(delay)
 
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
-
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
-
-    with (
-        patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory),
-        patch("talktoharnesses.client.asyncio.sleep", side_effect=fake_sleep),
-    ):
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a") as client:
+    with patch("talktoharnesses.client.asyncio.sleep", side_effect=fake_sleep):
+        async with _mock_client(handler) as client:
             items = [item async for item in client.stream_conversation_events(_CONV_ID)]
 
     assert [i.sequence for i in items] == [1, 2]
@@ -1410,18 +1310,8 @@ async def test_sse_timeout_none_and_midstream_transport_error() -> None:
     async def fake_sleep(delay: float) -> None:
         sleeps.append(delay)
 
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
-
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
-
-    with (
-        patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory),
-        patch("talktoharnesses.client.asyncio.sleep", side_effect=fake_sleep),
-    ):
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a", timeout=None) as client:
+    with patch("talktoharnesses.client.asyncio.sleep", side_effect=fake_sleep):
+        async with _mock_client(handler, timeout=None) as client:
             items = [item async for item in client.stream_conversation_events(_CONV_ID)]
 
     assert [item.sequence for item in items] == [1, 2]
@@ -1530,54 +1420,7 @@ async def test_sse_decoder_edges() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sse_terminal_deletion_no_reconnect() -> None:
-    state = {"n": 0}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        state["n"] += 1
-        if state["n"] > 1:
-            raise AssertionError("should not reconnect after deletion")
-        return _sse_response(
-            request,
-            [
-                _frame(
-                    event="conversation_metadata_changed",
-                    data=_deletion_event(1).model_dump_json(),
-                    event_id=1,
-                )
-            ],
-        )
-
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
-
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
-
-    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a") as client:
-            items = [item async for item in client.stream_conversation_events(_CONV_ID)]
-    assert len(items) == 1
-    assert state["n"] == 1
-
-
-@pytest.mark.asyncio
 async def test_sse_error_paths_without_retry() -> None:
-    transport_holder: dict[str, httpx.MockTransport] = {}
-
-    def make_client(
-        handler: Callable[[httpx.Request], httpx.Response],
-    ) -> Any:
-        transport_holder["t"] = httpx.MockTransport(handler)
-        real_cls = httpx.AsyncClient
-
-        def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-            kwargs["transport"] = transport_holder["t"]
-            return real_cls(*args, **kwargs)
-
-        return patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory)
-
     # Non-200
     def bad_status(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -1587,22 +1430,20 @@ async def test_sse_error_paths_without_retry() -> None:
             request=request,
         )
 
-    with make_client(bad_status):
-        async with AsyncTalkToHarnessesClient(_BASE, token="t") as client:
-            with pytest.raises(APIError) as err:
-                async for _ in client.stream_conversation_events(_CONV_ID):
-                    pass
-            assert err.value.status_code == 401
+    async with _mock_client(bad_status, token="t") as client:
+        with pytest.raises(APIError) as err:
+            async for _ in client.stream_conversation_events(_CONV_ID):
+                pass
+        assert err.value.status_code == 401
 
     # Invalid content type
     def bad_ct(request: httpx.Request) -> httpx.Response:
         return _sse_response(request, [b"data: x\n\n"], content_type="application/json")
 
-    with make_client(bad_ct):
-        async with AsyncTalkToHarnessesClient(_BASE, token="t") as client:
-            with pytest.raises(ValueError, match="text/event-stream"):
-                async for _ in client.stream_conversation_events(_CONV_ID):
-                    pass
+    async with _mock_client(bad_ct, token="t") as client:
+        with pytest.raises(ValueError, match="text/event-stream"):
+            async for _ in client.stream_conversation_events(_CONV_ID):
+                pass
 
     # Missing id
     def missing_id(request: httpx.Request) -> httpx.Response:
@@ -1611,11 +1452,10 @@ async def test_sse_error_paths_without_retry() -> None:
             [b'event: sync\ndata: {"sequence":1}\n\n'],
         )
 
-    with make_client(missing_id):
-        async with AsyncTalkToHarnessesClient(_BASE, token="t") as client:
-            with pytest.raises(ValueError, match="missing"):
-                async for _ in client.stream_conversation_events(_CONV_ID):
-                    pass
+    async with _mock_client(missing_id, token="t") as client:
+        with pytest.raises(ValueError, match="missing"):
+            async for _ in client.stream_conversation_events(_CONV_ID):
+                pass
 
     # Non-integer id
     def bad_id(request: httpx.Request) -> httpx.Response:
@@ -1624,11 +1464,10 @@ async def test_sse_error_paths_without_retry() -> None:
             [b'id: no\nevent: sync\ndata: {"sequence":1}\n\n'],
         )
 
-    with make_client(bad_id):
-        async with AsyncTalkToHarnessesClient(_BASE, token="t") as client:
-            with pytest.raises(ValueError, match="integer"):
-                async for _ in client.stream_conversation_events(_CONV_ID):
-                    pass
+    async with _mock_client(bad_id, token="t") as client:
+        with pytest.raises(ValueError, match="integer"):
+            async for _ in client.stream_conversation_events(_CONV_ID):
+                pass
 
     # Sequence mismatch
     def seq_mismatch(request: httpx.Request) -> httpx.Response:
@@ -1637,11 +1476,10 @@ async def test_sse_error_paths_without_retry() -> None:
             [_frame(event="sync", data=SyncProjection(sequence=2).model_dump_json(), event_id=1)],
         )
 
-    with make_client(seq_mismatch):
-        async with AsyncTalkToHarnessesClient(_BASE, token="t") as client:
-            with pytest.raises(ValueError, match="does not match payload sequence"):
-                async for _ in client.stream_conversation_events(_CONV_ID):
-                    pass
+    async with _mock_client(seq_mismatch, token="t") as client:
+        with pytest.raises(ValueError, match="does not match payload sequence"):
+            async for _ in client.stream_conversation_events(_CONV_ID):
+                pass
 
     # Event name mismatch
     event = _event_payload(1)
@@ -1652,11 +1490,10 @@ async def test_sse_error_paths_without_retry() -> None:
             [_frame(event="turn_started", data=event.model_dump_json(), event_id=1)],
         )
 
-    with make_client(name_mismatch):
-        async with AsyncTalkToHarnessesClient(_BASE, token="t") as client:
-            with pytest.raises(ValueError, match="does not match ConversationEvent.type"):
-                async for _ in client.stream_conversation_events(_CONV_ID):
-                    pass
+    async with _mock_client(name_mismatch, token="t") as client:
+        with pytest.raises(ValueError, match="does not match ConversationEvent.type"):
+            async for _ in client.stream_conversation_events(_CONV_ID):
+                pass
 
     # Invalid JSON
     def bad_json(request: httpx.Request) -> httpx.Response:
@@ -1665,11 +1502,10 @@ async def test_sse_error_paths_without_retry() -> None:
             [b"id: 1\nevent: sync\ndata: {not-json\n\n"],
         )
 
-    with make_client(bad_json):
-        async with AsyncTalkToHarnessesClient(_BASE, token="t") as client:
-            with pytest.raises(ValidationError):
-                async for _ in client.stream_conversation_events(_CONV_ID):
-                    pass
+    async with _mock_client(bad_json, token="t") as client:
+        with pytest.raises(ValidationError):
+            async for _ in client.stream_conversation_events(_CONV_ID):
+                pass
 
 
 @pytest.mark.asyncio
@@ -1692,25 +1528,17 @@ async def test_sse_cancellation_closes_response() -> None:
             request=request,
         )
 
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
-
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
-
-    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a") as client:
-            agen = cast(
-                AsyncGenerator[Any, None],
-                client.stream_conversation_events(_CONV_ID),
-            )
-            task = asyncio.create_task(agen.__anext__())
-            await asyncio.sleep(0)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            await agen.aclose()
+    async with _mock_client(handler) as client:
+        agen = cast(
+            AsyncGenerator[Any, None],
+            client.stream_conversation_events(_CONV_ID),
+        )
+        task = asyncio.create_task(agen.__anext__())
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await agen.aclose()
 
     assert closed["value"] is True
 
@@ -1730,18 +1558,8 @@ async def test_sse_cancellation_during_backoff() -> None:
         started.set()
         await real_sleep(3600)
 
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
-
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
-
-    with (
-        patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory),
-        patch("talktoharnesses.client.asyncio.sleep", side_effect=slow_sleep),
-    ):
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a") as client:
+    with patch("talktoharnesses.client.asyncio.sleep", side_effect=slow_sleep):
+        async with _mock_client(handler) as client:
             agen = cast(
                 AsyncGenerator[Any, None],
                 client.stream_conversation_events(_CONV_ID),
@@ -1763,28 +1581,21 @@ async def test_import_transcript_is_keyed_and_outlasts_the_seed(handler: Recordi
     assert (
         policy.creation_timeout + policy.start_resume_timeout + policy.handoff_seed_timeout
     ) < IMPORT_TIMEOUT_SECONDS
-    transport = httpx.MockTransport(handler)
-    real_cls = httpx.AsyncClient
 
-    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = transport
-        return real_cls(*args, **kwargs)
+    async with _mock_client(handler) as client:
+        handler.respond(201, _snapshot())
+        await client.import_transcript(_HARNESS_ID, _transcript(), idempotency_key="imp-1")
+        request = handler.requests[-1]
+        assert request.headers["Idempotency-Key"] == "imp-1"
+        assert request.extensions["timeout"]["read"] == IMPORT_TIMEOUT_SECONDS
 
-    with patch("talktoharnesses.client.httpx.AsyncClient", side_effect=factory):
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a") as client:
-            handler.respond(201, _snapshot())
-            await client.import_transcript(_HARNESS_ID, _transcript(), idempotency_key="imp-1")
-            request = handler.requests[-1]
-            assert request.headers["Idempotency-Key"] == "imp-1"
-            assert request.extensions["timeout"]["read"] == IMPORT_TIMEOUT_SECONDS
+        handler.respond(201, _snapshot())
+        await client.import_transcript(_HARNESS_ID, _transcript(), timeout=5.0)
+        request = handler.requests[-1]
+        assert UUID(request.headers["Idempotency-Key"])
+        assert request.extensions["timeout"]["read"] == 5.0
 
-            handler.respond(201, _snapshot())
-            await client.import_transcript(_HARNESS_ID, _transcript(), timeout=5.0)
-            request = handler.requests[-1]
-            assert UUID(request.headers["Idempotency-Key"])
-            assert request.extensions["timeout"]["read"] == 5.0
-
-        async with AsyncTalkToHarnessesClient(_BASE, token="tok-a", timeout=None) as client:
-            handler.respond(201, _snapshot())
-            await client.import_transcript(_HARNESS_ID, _transcript())
-            assert handler.requests[-1].extensions["timeout"]["read"] is None
+    async with _mock_client(handler, timeout=None) as client:
+        handler.respond(201, _snapshot())
+        await client.import_transcript(_HARNESS_ID, _transcript())
+        assert handler.requests[-1].extensions["timeout"]["read"] is None

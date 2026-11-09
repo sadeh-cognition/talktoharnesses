@@ -120,8 +120,13 @@ def make_adapter_factory(
     assert kind is HarnessKind.MUSE
     patch_probe(monkeypatch)
 
+    hosts = 0
+
     def factory() -> tuple[HarnessAdapter, Callable[[HarnessAdapter], Any]]:
-        host = FakeMuseHost()
+        nonlocal hosts
+        hosts += 1
+        # Each host is its own Muse process, so its sessions have their own ids.
+        host = FakeMuseHost(session_id=f"native-session-{hosts}")
         adapter: HarnessAdapter = MuseAdapter()
 
         def bind_process(bound: HarnessAdapter) -> None:

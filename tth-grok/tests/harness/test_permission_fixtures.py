@@ -12,6 +12,7 @@ from tth_types.adapter import HarnessInteractionRequest, HarnessSession
 from tth_types.enums import ApprovalDecision, FileOperation
 from tth_types.events import InteractionRequestedPayload
 from tth_types.harness import (
+    ApprovalAction,
     ApprovalRequestPayload,
     CommandApprovalAction,
     FileApprovalAction,
@@ -88,82 +89,70 @@ async def test_grok_ask_user_question_blocks_until_canonical_answer() -> None:
     ]
 
 
-def test_permission_command_argv_action() -> None:
-    n = GrokNormalizer()
-    n.set_session("s")
-    n.begin_turn(uuid4())
-    events = n.on_permission_request(
-        {
-            "sessionId": "s",
-            "toolCall": {
-                "title": "Bash",
-                "rawInput": {"command": ["tool", "a", "b"]},
+@pytest.mark.parametrize(
+    ("params", "action", "summary", "decisions"),
+    [
+        pytest.param(
+            {
+                "sessionId": "s",
+                "toolCall": {
+                    "title": "Bash",
+                    "rawInput": {"command": ["tool", "a", "b"]},
+                },
+                "options": _options("allow_once", "reject_once"),
             },
-            "options": _options("allow_once", "reject_once"),
-        },
-        interaction_id=uuid4(),
-    )
-    payload = events[0]
-    assert isinstance(payload, InteractionRequestedPayload)
-    assert isinstance(payload.request, ApprovalRequestPayload)
-    assert isinstance(payload.request.action, CommandApprovalAction)
-    assert payload.request.action.argv == ("tool", "a", "b")
-    assert ApprovalDecision.ALLOW_ONCE in payload.request.available_decisions
-    assert ApprovalDecision.DENY in payload.request.available_decisions
-    assert ApprovalDecision.CANCEL in payload.request.available_decisions
-
-
-def test_permission_file_action() -> None:
-    n = GrokNormalizer()
-    n.set_session("s")
-    n.begin_turn(uuid4())
-    events = n.on_permission_request(
-        {
-            "toolCall": {
-                "rawInput": {"path": "/tmp/x.py", "operation": "read"},
+            CommandApprovalAction(argv=("tool", "a", "b")),
+            None,
+            {ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY, ApprovalDecision.CANCEL},
+            id="command-argv",
+        ),
+        pytest.param(
+            {
+                "toolCall": {
+                    "rawInput": {"path": "/tmp/x.py", "operation": "read"},
+                },
+                "options": _options("allow_once", "deny_once"),
             },
-            "options": _options("allow_once", "deny_once"),
-        },
-        interaction_id=uuid4(),
-    )
-    payload = events[0]
-    assert isinstance(payload, InteractionRequestedPayload)
-    assert isinstance(payload.request, ApprovalRequestPayload)
-    request = payload.request
-    assert isinstance(request.action, FileApprovalAction)
-    assert request.action.path == "/tmp/x.py"
-    assert request.action.operation is FileOperation.READ
-
-
-def test_permission_network_top_level() -> None:
+            FileApprovalAction(path="/tmp/x.py", operation=FileOperation.READ),
+            None,
+            set(),
+            id="file",
+        ),
+        pytest.param(
+            {
+                "toolCall": {"rawInput": {"network": True}},
+                "options": _options("allow_once"),
+            },
+            NetworkApprovalAction(),
+            None,
+            set(),
+            id="network-via-raw-input",
+        ),
+        pytest.param(
+            {"description": "please approve this", "options": _options("allow_once")},
+            None,
+            "please approve this",
+            set(),
+            id="manual-only-without-typed-action",
+        ),
+    ],
+)
+def test_permission_request_maps_to_typed_action(
+    params: dict[str, object],
+    action: ApprovalAction | None,
+    summary: str | None,
+    decisions: set[ApprovalDecision],
+) -> None:
     n = GrokNormalizer()
     n.set_session("s")
     n.begin_turn(uuid4())
-    events = n.on_permission_request(
-        {"networkAccess": True, "options": _options("allow_once", "reject_once")},
-        interaction_id=uuid4(),
-    )
+    events = n.on_permission_request(params, interaction_id=uuid4())
     payload = events[0]
     assert isinstance(payload, InteractionRequestedPayload)
     assert isinstance(payload.request, ApprovalRequestPayload)
-    assert isinstance(payload.request.action, NetworkApprovalAction)
-
-
-def test_permission_network_via_raw_input() -> None:
-    n = GrokNormalizer()
-    n.set_session("s")
-    n.begin_turn(uuid4())
-    events = n.on_permission_request(
-        {
-            "toolCall": {"rawInput": {"network": True}},
-            "options": _options("allow_once"),
-        },
-        interaction_id=uuid4(),
-    )
-    payload = events[0]
-    assert isinstance(payload, InteractionRequestedPayload)
-    assert isinstance(payload.request, ApprovalRequestPayload)
-    assert isinstance(payload.request.action, NetworkApprovalAction)
+    assert payload.request.action == action
+    assert payload.request.summary == summary
+    assert decisions <= set(payload.request.available_decisions)
 
 
 def test_grok_web_fetch_permission_can_be_denied_without_protocol_failure() -> None:
@@ -211,22 +200,6 @@ def test_grok_web_fetch_permission_rejects_unrecognized_input(
     assert not is_allowlisted_grok_permission_request(
         {"sessionId": "s", "toolCall": {"rawInput": raw_input}, "options": []}
     )
-
-
-def test_manual_only_when_no_typed_action() -> None:
-    n = GrokNormalizer()
-    n.set_session("s")
-    n.begin_turn(uuid4())
-    events = n.on_permission_request(
-        {"description": "please approve this", "options": _options("allow_once")},
-        interaction_id=uuid4(),
-    )
-    payload = events[0]
-    assert isinstance(payload, InteractionRequestedPayload)
-    assert isinstance(payload.request, ApprovalRequestPayload)
-    request = payload.request
-    assert request.action is None
-    assert request.summary == "please approve this"
 
 
 def test_unknown_fields_on_permission_rejected_by_schema() -> None:
@@ -289,19 +262,29 @@ async def test_concurrent_permission_requests_keep_distinct_waiters() -> None:
     adapter = GrokAdapter()
     adapter._normalizer.set_session("s")
     adapter._normalizer.begin_turn(uuid4())
-    await adapter._on_permission_request(
-        SimpleNamespace(id="rpc-1", params={"options": [], "toolCall": {"toolCallId": "t1"}})
-    )
-    await adapter._on_permission_request(
-        SimpleNamespace(id="rpc-2", params={"options": [], "toolCall": {"toolCallId": "t2"}})
-    )
+    for rpc_id, tool_call_id in (("rpc-1", "t1"), ("rpc-2", "t2")):
+        await adapter._on_permission_request(
+            SimpleNamespace(
+                id=rpc_id,
+                params={"sessionId": "s", "options": [], "toolCall": {"toolCallId": tool_call_id}},
+            )
+        )
     assert len(adapter._pending_interactions) == 2
     e1 = adapter._event_q.get_nowait()
     e2 = adapter._event_q.get_nowait()
+    # The correlation travels in the private envelope, not the canonical payload.
     assert isinstance(e1, HarnessInteractionRequest)
     assert isinstance(e2, HarnessInteractionRequest)
-    assert e1.provider_correlation["json_rpc_request_id"] == "rpc-1"
-    assert e2.provider_correlation["json_rpc_request_id"] == "rpc-2"
+    assert e1.provider_correlation == {
+        "json_rpc_request_id": "rpc-1",
+        "tool_call_id": "t1",
+        "native_session_id": "s",
+    }
+    assert e2.provider_correlation == {
+        "json_rpc_request_id": "rpc-2",
+        "tool_call_id": "t2",
+        "native_session_id": "s",
+    }
 
 
 # --- Pinned Grok 1.0.13 (5e9a58528b76) permission fixtures ------------------

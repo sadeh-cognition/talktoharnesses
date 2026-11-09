@@ -9,6 +9,7 @@ from hypothesis import strategies as st
 
 from talktoharnesses.domain import (
     append_events,
+    complete_turn,
     new_conversation_state,
     start_turn,
     submit_turn,
@@ -35,16 +36,16 @@ def test_batch_sequences_monotonic(n: int) -> None:
 def test_submit_start_complete_sequences(prompts: list[str]) -> None:
     now = datetime(2026, 1, 1, tzinfo=UTC)
     state = new_conversation_state(owner_id="o", now=now)
+    start = state.conversation.next_event_sequence
     seen: list[int] = []
     for i, prompt in enumerate(prompts):
-        # only one active: queue then we only start if idle
-        if state.active_turn is None and state.queued_turn is None:
-            r = submit_turn(state, prompt=prompt, idempotency_key=f"k{i}", now=now)
-            r = start_turn(r.state, now=now)
-            state = r.state
+        # Each turn runs to completion, so the next prompt starts from idle.
+        submitted = submit_turn(state, prompt=prompt, idempotency_key=f"k{i}", now=now)
+        started = start_turn(submitted.state, now=now)
+        completed = complete_turn(started.state, now=now)
+        state = completed.state
+        for r in (submitted, started, completed):
             seen.extend(e.sequence for e in r.events)
-        else:
-            break
-    assert seen == sorted(seen)
-    if len(seen) >= 2:
-        assert seen == list(range(seen[0], seen[0] + len(seen)))
+    assert seen == list(range(start, start + len(seen)))
+    assert state.conversation.next_event_sequence == start + len(seen)
+    assert state.active_turn is None

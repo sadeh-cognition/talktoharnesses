@@ -8,9 +8,9 @@ from uuid import uuid4
 import pytest
 from tth_types.adapter import HarnessSession, StartSessionRequest
 
-from tests.harness.fakes import FakeCodex, harness_config, launch_snapshot
+from tests.harness.fakes import FakeCodex, harness_config
+from tests.releases import compatible_probe, compatible_release, launch_snapshot
 from tth_codex.harness.adapter import CodexAdapter
-from tth_codex.harness.compatibility import match_release
 
 
 @pytest.fixture
@@ -18,9 +18,7 @@ async def broker() -> AsyncIterator[tuple[CodexAdapter, HarnessSession]]:
     """A started adapter with an active turn, ready to broker server requests."""
     adapter = CodexAdapter(client_factory=FakeCodex)
     # Exercise the real broker with an offline compatible SDK transport.
-    adapter._release = match_release(
-        sdk_version="0.163.0", runtime_version="0.163.0", platform="linux"
-    )
+    adapter._release = compatible_release()
     session = await adapter.start(
         StartSessionRequest(
             conversation_id=uuid4(),
@@ -35,3 +33,9 @@ async def broker() -> AsyncIterator[tuple[CodexAdapter, HarnessSession]]:
         yield adapter, session
     finally:
         await adapter.close(session)
+
+
+@pytest.fixture
+def compatible_codex_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opt in only where the real executable/version probe is outside test scope."""
+    monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", compatible_probe)

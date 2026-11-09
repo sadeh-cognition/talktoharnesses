@@ -1,4 +1,4 @@
-"""Owner-scoped projection persistence contracts (Memory + Django)."""
+"""Owner-scoped projection persistence contracts (Django)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from tests.runtime.memory_persistence import MemoryPersistence
 
 from talktoharnesses.domain import (
     DomainError,
@@ -68,216 +67,6 @@ def _idle(owner: str = "owner-a") -> ConversationState:
             )
         }
     )
-
-
-async def _seed_two_owners(
-    persistence: MemoryPersistence,
-) -> tuple[ConversationState, ConversationState]:
-    a = _idle("owner-a")
-    b = _idle("owner-b")
-    b = b.model_copy(
-        update={"conversation": b.conversation.model_copy(update={"title_manual": "Beta chat"})}
-    )
-    await persistence.save_snapshot(a)
-    await persistence.save_snapshot(b)
-    return a, b
-
-
-@pytest.mark.asyncio
-async def test_memory_owner_isolation_list_and_get() -> None:
-    p = MemoryPersistence()
-    a, b = await _seed_two_owners(p)
-
-    page = await p.list_conversations("owner-a", limit=50)
-    assert {s.id for s in page.items} == {a.conversation.id}
-    assert all(s.title for s in page.items)
-
-    with pytest.raises(DomainError) as exc:
-        await p.get_conversation_snapshot(b.conversation.id, "owner-a")
-    assert exc.value.code is ErrorCode.NOT_FOUND
-
-    with pytest.raises(DomainError) as exc2:
-        await p.get_high_water_sequence(b.conversation.id, "owner-a")
-    assert exc2.value.code is ErrorCode.NOT_FOUND
-
-
-@pytest.mark.asyncio
-async def test_memory_cursor_pagination_and_invalid() -> None:
-    p = MemoryPersistence()
-    states: list[ConversationState] = []
-    for i in range(3):
-        s = _idle("owner")
-        s = s.model_copy(
-            update={
-                "conversation": s.conversation.model_copy(
-                    update={
-                        "title_manual": f"Chat {i}",
-                        "updated_at": _now() + timedelta(minutes=i),
-                    }
-                )
-            }
-        )
-        await p.save_snapshot(s)
-        states.append(s)
-
-    first = await p.list_conversations("owner", limit=2)
-    assert len(first.items) == 2
-    assert first.next_cursor is not None
-    second = await p.list_conversations("owner", cursor=first.next_cursor, limit=2)
-    assert len(second.items) == 1
-    assert second.next_cursor is None
-    # No overlap.
-    assert {i.id for i in first.items}.isdisjoint({i.id for i in second.items})
-
-    with pytest.raises(DomainError) as exc:
-        await p.list_conversations("owner", cursor="%%%")
-    assert exc.value.code is ErrorCode.INVALID_CURSOR
-
-
-@pytest.mark.asyncio
-async def test_memory_search_and_soft_delete() -> None:
-    p = MemoryPersistence()
-    a, _b = await _seed_two_owners(p)
-    # Inject searchable message via memory store.
-    from talktoharnesses.domain.enums import MessageRole
-    from talktoharnesses.domain.models import Message
-
-    turn_id = uuid4()
-    msg = Message(
-        turn_id=turn_id,
-        role=MessageRole.USER,
-        text="unique-search-token-xyz",
-        created_at=_now(),
-    )
-    p.messages[a.conversation.id] = {msg.id: msg}
-    p._refresh_search(p.states[a.conversation.id])
-
-    hits = await p.search_conversations("owner-a", "unique-search-token")
-    assert len(hits.items) == 1
-    assert hits.items[0].conversation.id == a.conversation.id
-
-    # Other owner cannot see it.
-    other = await p.search_conversations("owner-b", "unique-search-token")
-    assert other.items == ()
-
-    result = soft_delete_conversation(p.states[a.conversation.id], now=_now())
-    await p.commit_facade_mutation(
-        a.conversation.id,
-        "owner-a",
-        a.conversation.version,
-        result.state,
-        result.events,
-    )
-    listed = await p.list_conversations("owner-a")
-    assert listed.items == ()
-    with pytest.raises(DomainError) as exc:
-        await p.get_conversation_snapshot(a.conversation.id, "owner-a")
-    assert exc.value.code is ErrorCode.NOT_FOUND
-    deleted = await p.get_conversation_snapshot(
-        a.conversation.id,
-        "owner-a",
-        include_deleted=True,
-    )
-    assert deleted.detail.conversation.deleted_at is not None
-
-
-@pytest.mark.asyncio
-async def test_memory_facade_mutation_metadata_and_harness() -> None:
-    p = MemoryPersistence()
-    state = _idle("owner-a")
-    await p.save_snapshot(state)
-
-    pinned = pin_conversation(state, now=_now())
-    events = await p.commit_facade_mutation(
-        state.conversation.id,
-        "owner-a",
-        state.conversation.version,
-        pinned.state,
-        pinned.events,
-    )
-    assert events and events[0].type == "conversation_metadata_changed"
-    snap = await p.get_conversation_snapshot(state.conversation.id, "owner-a")
-    assert snap.detail.conversation.pinned_at is not None
-    assert snap.sequence >= 1
-
-    harness = HarnessInstance(
-        owner_id="owner-a",
-        name="local-grok",
-        kind=HarnessKind.GROK,
-        configuration=HarnessConfiguration(
-            kind=HarnessKind.GROK,
-            working_directory="/tmp",
-        ),
-        created_at=_now(),
-    )
-    proj = await p.create_harness(harness)
-    assert proj.name == "local-grok"
-    listed = await p.list_harnesses("owner-a")
-    assert len(listed.items) == 1
-    with pytest.raises(DomainError):
-        await p.get_harness(harness.id, "owner-b")
-
-    caps = HarnessCapabilities(kind=HarnessKind.GROK, version="1.0.0")
-    probe = await p.save_harness_probe(harness.id, "owner-a", caps, probed_at=_now())
-    assert probe.capabilities.version == "1.0.0"
-    loaded = await p.get_harness_probe(harness.id, "owner-a")
-    assert loaded.capabilities.version == "1.0.0"
-    await p.delete_harness(harness.id, "owner-a")
-    with pytest.raises(DomainError) as missing:
-        await p.get_harness(harness.id, "owner-a")
-    assert missing.value.code is ErrorCode.NOT_FOUND
-
-
-@pytest.mark.asyncio
-async def test_memory_snapshot_user_anchored_turns() -> None:
-    p = MemoryPersistence()
-    state = _idle("owner")
-    await p.save_snapshot(state)
-    # Create 25 user-anchored turns; snapshot should keep newest 20.
-    from talktoharnesses.domain.enums import MessageRole, TurnStatus
-    from talktoharnesses.domain.models import Message, Turn
-
-    for i in range(25):
-        turn_id = uuid4()
-        msg_id = uuid4()
-        turn = Turn(
-            id=turn_id,
-            conversation_id=state.conversation.id,
-            status=TurnStatus.COMPLETED,
-            user_message_id=msg_id,
-            created_at=_now() + timedelta(seconds=i),
-        )
-        msg = Message(
-            id=msg_id,
-            turn_id=turn_id,
-            role=MessageRole.USER,
-            text=f"msg {i}",
-            created_at=turn.created_at,
-        )
-        p.turns[state.conversation.id][turn_id] = turn
-        p.turn_order[state.conversation.id].append(turn_id)
-        p.messages[state.conversation.id][msg_id] = msg
-        # Tool-only turn without user message should not push out user turns.
-        tool_turn_id = uuid4()
-        p.turns[state.conversation.id][tool_turn_id] = Turn(
-            id=tool_turn_id,
-            conversation_id=state.conversation.id,
-            status=TurnStatus.COMPLETED,
-            user_message_id=None,
-            created_at=_now() + timedelta(seconds=i, milliseconds=1),
-        )
-        p.turn_order[state.conversation.id].append(tool_turn_id)
-
-    snap = await p.get_conversation_snapshot(state.conversation.id, "owner")
-    assert len(snap.detail.turns) == 20
-    assert all(t.user_message_id is not None for t in snap.detail.turns)
-    # Newest 20 user turns: indices 5..24
-    texts: list[str] = []
-    for t in snap.detail.turns:
-        m = p.messages[state.conversation.id][t.user_message_id]  # type: ignore[index]
-        texts.append(m.text)
-    assert texts[0] == "msg 5"
-    assert texts[-1] == "msg 24"
 
 
 @pytest.mark.django_db(transaction=True)
@@ -468,3 +257,56 @@ async def test_django_snapshot_includes_selected_turn_children_in_canonical_orde
     plan_page = await p.page_plans(state.conversation.id, "owner")
     assert [tool.id for tool in tool_page.items] == [second_tool_id, first_tool_id]
     assert [plan.id for plan in plan_page.items] == [second_plan_id, first_plan_id]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.asyncio
+async def test_django_snapshot_keeps_newest_20_user_anchored_turns_in_order() -> None:
+    from talktoharnesses.django.models import MessageRecord, TurnRecord
+    from talktoharnesses.django.persistence import DjangoPersistence
+    from talktoharnesses.domain.enums import MessageRole, TurnStatus
+
+    p = DjangoPersistence()
+    state = _idle("owner")
+    await p.save_snapshot(state)
+    cid = state.conversation.id
+    for i in range(25):
+        turn_id = uuid4()
+        message_id = uuid4()
+        created_at = _now() + timedelta(seconds=i)
+        await TurnRecord.objects.acreate(
+            turn_id=turn_id,
+            conversation_id=cid,
+            status=TurnStatus.COMPLETED.value,
+            user_message_id=message_id,
+            created_at=created_at,
+            order_index=2 * i + 1,
+        )
+        await MessageRecord.objects.acreate(
+            message_id=message_id,
+            conversation_id=cid,
+            turn_id=turn_id,
+            role=MessageRole.USER.value,
+            text=f"msg {i}",
+            completed=True,
+            created_at=created_at,
+            order_index=2 * i + 1,
+        )
+        # A tool-only turn after each user turn must not push user turns out.
+        await TurnRecord.objects.acreate(
+            turn_id=uuid4(),
+            conversation_id=cid,
+            status=TurnStatus.COMPLETED.value,
+            user_message_id=None,
+            created_at=created_at + timedelta(milliseconds=1),
+            order_index=2 * i + 2,
+        )
+
+    snapshot = await p.get_conversation_snapshot(cid, "owner")
+
+    assert len(snapshot.detail.turns) == 20
+    assert all(turn.user_message_id is not None for turn in snapshot.detail.turns)
+    texts = {message.id: message.text for message in snapshot.detail.messages}
+    assert [texts[turn.user_message_id] for turn in snapshot.detail.turns] == [  # type: ignore[index]
+        f"msg {i}" for i in range(5, 25)
+    ]

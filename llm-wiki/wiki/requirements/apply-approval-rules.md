@@ -92,7 +92,7 @@ manual too. Muse offers no `deny` choice on shell approvals, so a deny rule cann
 - `tests/live/gate.py` (`exercise_rule`: an allow and a deny rule resolve a real provider's second request automatically, and the audit names the rule)
 - `tests/unit/django/test_approval_api.py`
 - `tests/unit/domain/test_approval_matching.py` (`test_mcp_server_matches_its_tools_by_name`)
-- `tests/test_django_persistence.py` (`test_automatic_resolution_allows_an_mcp_servers_tools`, `test_automatic_resolution_applies_a_subjects_rules`)
+- `tests/test_django_persistence.py` (`test_automatic_resolution_selects_live_rule_in_transaction`, cases `mcp-server-rule-allows-its-tools` and `subject-rule`)
 - `tests/unit/domain/test_approval_matching.py` (`test_command_prefix_matches_one_command_by_its_leading_words`, `test_any_matcher_matches_every_request_and_deny_still_wins`, `test_subject_scope_applies_only_to_conversations_with_that_subject`)
 - `tth-cursor/tests/acp/test_normalizer.py` (`test_permission_action_comes_from_the_tool_calls_own_input`)
 

@@ -1,9 +1,11 @@
-"""Run a repo-declared ``.tth/setup.sh`` before a session opens, recording its events.
+"""Run repo-declared ``.tth/setup.sh`` scripts before a session opens, recording their events.
 
 Every session-opening path in :mod:`talktoharnesses.runtime.manager` (client
 start or resume, recovery resume, candidate runtime) calls
-:func:`prepare_workspace`. Paths that write lifecycle rows hand it a
-:class:`WorkspaceSetupRecorder`; candidates pass none and record nothing.
+:func:`prepare_workspace`. It provisions the working directory and then each
+workspace root, such as a companion repository's worktree the harness also
+writes to. Paths that write lifecycle rows hand it a
+recorder factory; candidates pass none and record nothing.
 """
 
 from __future__ import annotations
@@ -39,12 +41,14 @@ logger = logging.getLogger(__name__)
 
 
 class WorkspacePreparer(Protocol):
-    """Duck-typed adapter hook: run a repo-declared setup script before a session."""
+    """Duck-typed adapter hook: run one directory's repo-declared setup script
+    before a session."""
 
     async def prepare_workspace(
         self,
         configuration: HarnessConfiguration,
         *,
+        working_directory: str,
         on_started: Callable[[WorkspaceSetupStarted], None] | None = None,
     ) -> WorkspaceSetupOutcome | None: ...
 
@@ -53,6 +57,12 @@ def workspace_preparer(adapter: HarnessAdapter) -> WorkspacePreparer | None:
     if callable(getattr(adapter, "prepare_workspace", None)):
         return cast(WorkspacePreparer, adapter)
     return None
+
+
+def setup_directories(configuration: HarnessConfiguration) -> tuple[str, ...]:
+    """The directories whose setup runs before a session: the working
+    directory first, then each workspace root once, in the configured order."""
+    return tuple(dict.fromkeys((configuration.working_directory, *configuration.workspace_roots)))
 
 
 class WorkspaceSetupRecorder:
@@ -65,10 +75,14 @@ class WorkspaceSetupRecorder:
     started commit still in flight is cancelled when the run was abandoned.
     Conflicting commits are retried so a concurrent client write never
     replaces the setup outcome with a persistence error.
+
+    Each directory gets a fresh recorder whose required reporting directory
+    retains the configuration's spelling, even when the sandbox uses an alias.
     """
 
     def __init__(
         self,
+        directory: str,
         persistence: Persistence,
         clock: Callable[[], datetime],
         *,
@@ -89,6 +103,7 @@ class WorkspaceSetupRecorder:
         self._refresh = refresh
         self._started: asyncio.Task[None] | None = None
         self._finished = False
+        self._directory = directory
 
     def on_started(self, event: WorkspaceSetupStarted) -> None:
         if self._finished or self._started is not None:
@@ -97,7 +112,7 @@ class WorkspaceSetupRecorder:
             self._commit(
                 WorkspaceSetupStartedPayload(
                     binding_id=self._binding_id,
-                    working_directory=event.working_directory,
+                    working_directory=self._directory,
                     setup_file=event.setup_file,
                     stamp=event.stamp,
                 )
@@ -135,7 +150,7 @@ class WorkspaceSetupRecorder:
             await self._commit(
                 WorkspaceSetupCompletedPayload(
                     binding_id=self._binding_id,
-                    working_directory=exc.working_directory,
+                    working_directory=self._directory,
                     status=exc.completed_status,
                     exit_code=exc.exit_code,
                     output_tail=exc.output_tail,
@@ -152,7 +167,7 @@ class WorkspaceSetupRecorder:
         await self._commit(
             WorkspaceSetupCompletedPayload(
                 binding_id=self._binding_id,
-                working_directory=outcome.working_directory,
+                working_directory=self._directory,
                 status="succeeded",
                 exit_code=outcome.exit_code,
                 duration_ms=outcome.duration_ms,
@@ -187,22 +202,42 @@ async def prepare_workspace(
     adapter: HarnessAdapter,
     configuration: HarnessConfiguration,
     *,
-    recorder: WorkspaceSetupRecorder | None,
+    recorder_factory: Callable[[str], WorkspaceSetupRecorder] | None,
 ) -> None:
-    """Run the adapter's setup hook, bracketing a real run with lifecycle events.
+    """Run the adapter's setup hook in every setup directory, in order,
+    bracketing each real run with lifecycle events.
 
     Adapters without the hook, disabled setup, a missing script or a
-    matching stamp leave no events behind. A setup failure propagates as
-    :class:`WorkspaceSetupFailed` after its completion event is recorded.
+    matching stamp leave no events behind. The first setup failure
+    propagates as :class:`WorkspaceSetupFailed` after its completion event is
+    recorded; the directories after it are not set up.
     """
     preparer = workspace_preparer(adapter)
     if preparer is None:
         return
+    for directory in setup_directories(configuration):
+        await _prepare_directory(
+            preparer,
+            configuration,
+            directory,
+            recorder=None if recorder_factory is None else recorder_factory(directory),
+        )
+
+
+async def _prepare_directory(
+    preparer: WorkspacePreparer,
+    configuration: HarnessConfiguration,
+    directory: str,
+    *,
+    recorder: WorkspaceSetupRecorder | None,
+) -> None:
     if recorder is None:
-        await preparer.prepare_workspace(configuration)
+        await preparer.prepare_workspace(configuration, working_directory=directory)
         return
     try:
-        outcome = await preparer.prepare_workspace(configuration, on_started=recorder.on_started)
+        outcome = await preparer.prepare_workspace(
+            configuration, working_directory=directory, on_started=recorder.on_started
+        )
     except WorkspaceSetupFailed as exc:
         await recorder.finish()
         await recorder.record_failure(exc)

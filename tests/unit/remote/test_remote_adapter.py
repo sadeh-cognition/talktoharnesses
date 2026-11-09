@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import typing
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from uuid import uuid4
 
@@ -50,12 +50,15 @@ from talktoharnesses.providers.adapter import (
 )
 from talktoharnesses.remote.adapter import (
     RemoteHarnessAdapter,
+    SplitDeliveryUncertain,
     _raise_split_error,
     _split_wire_json,
 )
 from talktoharnesses.remote.handle import RemoteProcessHandle
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
+from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import SplitEndpoint
+from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupOutcome
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
 
 
@@ -170,9 +173,10 @@ class FakeSplit:
 
 
 class _Endpoints:
-    def __init__(self) -> None:
+    def __init__(self, *, loopback_alias: str | None = None) -> None:
         self.calls = 0
         self.required_paths: tuple[str, ...] | None = None
+        self.loopback_alias = loopback_alias
 
     async def endpoint(
         self,
@@ -181,22 +185,35 @@ class _Endpoints:
     ) -> SplitEndpoint:
         self.calls += 1
         self.required_paths = required_paths
-        return SplitEndpoint(base_url="http://split.test", token="tok-1")
+        return SplitEndpoint(
+            base_url="http://split.test", token="tok-1", loopback_alias=self.loopback_alias
+        )
 
 
-def _adapter(split: FakeSplit) -> RemoteHarnessAdapter:
-    transport = httpx.MockTransport(split.handler)
+def _client_factory(handler: Callable[[httpx.Request], Any]) -> type[httpx.AsyncClient]:
+    """An httpx client type whose requests ``handler`` answers in process."""
+    transport = httpx.MockTransport(handler)
 
     class _Client(httpx.AsyncClient):
         def __init__(self, **kwargs: Any) -> None:
             kwargs["transport"] = transport
             super().__init__(**kwargs)
 
+    return _Client
+
+
+def _adapter(
+    split: FakeSplit,
+    *,
+    endpoints: _Endpoints | ScopedSandboxManager | None = None,
+    sleep: Callable[[float], Awaitable[None]] | None = None,
+) -> RemoteHarnessAdapter:
     return RemoteHarnessAdapter(
         split.kind,
-        _Endpoints(),
+        _Endpoints() if endpoints is None else endpoints,
         adapter_version="proxy-1",
-        client_factory=_Client,
+        client_factory=_client_factory(split.handler),
+        sleep=asyncio.sleep if sleep is None else sleep,
     )
 
 
@@ -220,22 +237,22 @@ def _start_request() -> StartSessionRequest:
     )
 
 
-async def test_probe_passes_workspace_paths_to_endpoint_provider() -> None:
-    split = FakeSplit()
-    transport = httpx.MockTransport(split.handler)
-
-    class _Client(httpx.AsyncClient):
-        def __init__(self, **kwargs: Any) -> None:
-            kwargs["transport"] = transport
-            super().__init__(**kwargs)
-
-    endpoints = _Endpoints()
-    adapter = RemoteHarnessAdapter(
-        split.kind,
-        endpoints,
-        adapter_version="proxy-1",
-        client_factory=_Client,
+def _resume_request(request: StartSessionRequest | None = None) -> ResumeSessionRequest:
+    """Resume ``native-9`` on ``model-1``, from ``request``'s start."""
+    request = _start_request() if request is None else request
+    return ResumeSessionRequest(
+        conversation_id=request.conversation_id,
+        binding_id=request.binding_id,
+        configuration=request.configuration,
+        native_session_id="native-9",
+        launch=request.launch,
+        session_model="model-1",
     )
+
+
+async def test_probe_passes_workspace_paths_to_endpoint_provider() -> None:
+    endpoints = _Endpoints()
+    adapter = _adapter(FakeSplit(), endpoints=endpoints)
     await adapter.probe(
         HarnessConfiguration(
             kind=HarnessKind.CLAUDE,
@@ -244,6 +261,55 @@ async def test_probe_passes_workspace_paths_to_endpoint_provider() -> None:
         )
     )
     assert endpoints.required_paths == ("/work", "/work-extra")
+
+
+class _ProvisioningEndpoints(_Endpoints):
+    """An endpoint provider with a sandbox to run workspace setup in."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setups: list[tuple[HarnessKind, str]] = []
+
+    async def prepare_workspace(
+        self,
+        kind: HarnessKind,
+        working_directory: str,
+        *,
+        redaction_patterns: tuple[str, ...] = (),
+        on_started: Any = None,
+    ) -> WorkspaceSetupOutcome:
+        self.setups.append((kind, working_directory))
+        return WorkspaceSetupOutcome(status="absent", working_directory=working_directory)
+
+
+async def test_prepare_workspace_sets_up_the_directory_it_is_given() -> None:
+    endpoints = _ProvisioningEndpoints()
+    adapter = RemoteHarnessAdapter(HarnessKind.CLAUDE, endpoints, adapter_version="proxy-1")
+    configuration = HarnessConfiguration(
+        kind=HarnessKind.CLAUDE, working_directory="/work", workspace_roots=("/companion",)
+    )
+
+    outcome = await adapter.prepare_workspace(configuration, working_directory="/companion")
+
+    assert endpoints.setups == [(HarnessKind.CLAUDE, "/companion")]
+    assert outcome is not None
+    assert outcome.working_directory == "/companion"
+    # The sandbox it runs in must mount the harness's whole workspace.
+    assert endpoints.required_paths == ("/work", "/companion")
+
+
+async def test_probe_refuses_a_tier_the_model_does_not_offer() -> None:
+    """Every probe, the harness's and each launch's, passes through here."""
+    split = FakeSplit(kind=HarnessKind.CODEX)
+    adapter = _adapter(split)
+    with pytest.raises(DomainError) as exc:
+        await adapter.probe(
+            HarnessConfiguration(
+                kind=HarnessKind.CODEX, working_directory="/work", service_tier="priority"
+            )
+        )
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert exc.value.details == {"service_tier": "priority", "advertised_service_tiers": []}
 
 
 async def test_probe_caches_launch_and_advisory() -> None:
@@ -289,17 +355,7 @@ async def test_sdk_managed_split_has_no_handle() -> None:
 async def test_resume_sends_the_native_session_and_its_model_in_body() -> None:
     split = FakeSplit()
     adapter = _adapter(split)
-    request = _start_request()
-    await adapter.resume(
-        ResumeSessionRequest(
-            conversation_id=request.conversation_id,
-            binding_id=request.binding_id,
-            configuration=request.configuration,
-            native_session_id="native-9",
-            launch=request.launch,
-            session_model="model-1",
-        )
-    )
+    await adapter.resume(_resume_request())
     _, _, body = split.requests[0]
     assert body["mode"] == "resume"
     assert body["native_session_id"] == "native-9"
@@ -312,17 +368,7 @@ async def test_resume_on_a_split_image_that_predates_session_models_sends_none()
     split = FakeSplit()
     split.stale_fields = frozenset({"session_model"})
     adapter = _adapter(split)
-    request = _start_request()
-    session = await adapter.resume(
-        ResumeSessionRequest(
-            conversation_id=request.conversation_id,
-            binding_id=request.binding_id,
-            configuration=request.configuration,
-            native_session_id="native-9",
-            launch=request.launch,
-            session_model="model-1",
-        )
-    )
+    session = await adapter.resume(_resume_request())
     assert session.native_session_id == "native-1"
     sent = [body for _method, path, body in split.requests if path == "/v1/sessions"]
     assert [body.get("session_model") for body in sent] == ["model-1", None]
@@ -334,18 +380,8 @@ async def test_a_split_refusing_another_field_is_not_retried() -> None:
     split.stale_fields = frozenset({"seen_native_ids"})
     adapter = _adapter(split)
     adapter.import_seen(frozenset({"n1"}), frozenset())
-    request = _start_request()
     with pytest.raises(DomainError, match="extra_forbidden"):
-        await adapter.resume(
-            ResumeSessionRequest(
-                conversation_id=request.conversation_id,
-                binding_id=request.binding_id,
-                configuration=request.configuration,
-                native_session_id="native-9",
-                launch=request.launch,
-                session_model="model-1",
-            )
-        )
+        await adapter.resume(_resume_request())
     assert len([path for _method, path, _body in split.requests if path == "/v1/sessions"]) == 1
 
 
@@ -579,59 +615,60 @@ async def test_unary_operations_round_trip() -> None:
     assert len(split.requests) == count
 
 
-async def test_split_error_round_trips_to_domain_error() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        error = SplitError(
-            code=ErrorCode.PROVIDER_INCOMPATIBLE.value,
-            message="resume_unsupported",
-            details={"conversation_id": "c1"},
-        )
-        return httpx.Response(409, content=error.model_dump_json())
+def _split_error(status: int, code: str, message: str, **details: Any) -> httpx.Response:
+    error = SplitError(code=code, message=message, details=details)
+    return httpx.Response(status, content=error.model_dump_json())
 
-    transport = httpx.MockTransport(handler)
 
-    class _Client(httpx.AsyncClient):
-        def __init__(self, **kwargs: Any) -> None:
-            kwargs["transport"] = transport
-            super().__init__(**kwargs)
-
-    adapter = RemoteHarnessAdapter(HarnessKind.CLAUDE, _Endpoints(), client_factory=_Client)
+@pytest.mark.parametrize(
+    ("response", "code", "message", "details"),
+    [
+        pytest.param(
+            _split_error(
+                409,
+                ErrorCode.PROVIDER_INCOMPATIBLE.value,
+                "resume_unsupported",
+                conversation_id="c1",
+            ),
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            "resume_unsupported",
+            {"conversation_id": "c1"},
+            id="known-code-round-trips",
+        ),
+        # A split's request-validation 422 must surface its pydantic message.
+        pytest.param(
+            _split_error(
+                422,
+                "validation_error",
+                "session_id: Extra inputs are not permitted",
+                field="session_id",
+            ),
+            ErrorCode.PROTOCOL_ERROR,
+            "split returned HTTP 422 (validation_error): "
+            "session_id: Extra inputs are not permitted",
+            {"field": "session_id", "status": 422, "split_code": "validation_error"},
+            id="unknown-code-keeps-message-and-details",
+        ),
+        pytest.param(
+            httpx.Response(502, content=b"<html>bad gateway</html>"),
+            ErrorCode.PROTOCOL_ERROR,
+            "split returned HTTP 502",
+            {"status": 502},
+            id="non-json-body-is-generic",
+        ),
+    ],
+)
+async def test_split_error_maps_to_domain_error(
+    response: httpx.Response, code: ErrorCode, message: str, details: dict[str, Any]
+) -> None:
+    adapter = RemoteHarnessAdapter(
+        HarnessKind.CLAUDE, _Endpoints(), client_factory=_client_factory(lambda _: response)
+    )
     with pytest.raises(DomainError) as excinfo:
         await adapter.probe(_config())
-    assert excinfo.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert excinfo.value.message == "resume_unsupported"
-    assert excinfo.value.details == {"conversation_id": "c1"}
-
-
-async def test_unknown_split_error_code_keeps_message_and_details() -> None:
-    """A split's request-validation 422 must surface its pydantic message."""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        error = SplitError(
-            code="validation_error",
-            message="session_id: Extra inputs are not permitted",
-            details={"field": "session_id"},
-        )
-        return httpx.Response(422, content=error.model_dump_json())
-
-    transport = httpx.MockTransport(handler)
-
-    class _Client(httpx.AsyncClient):
-        def __init__(self, **kwargs: Any) -> None:
-            kwargs["transport"] = transport
-            super().__init__(**kwargs)
-
-    adapter = RemoteHarnessAdapter(HarnessKind.CLAUDE, _Endpoints(), client_factory=_Client)
-    with pytest.raises(DomainError) as excinfo:
-        await adapter.probe(_config())
-    assert excinfo.value.code is ErrorCode.PROTOCOL_ERROR
-    assert "session_id: Extra inputs are not permitted" in excinfo.value.message
-    assert "validation_error" in excinfo.value.message
-    assert excinfo.value.details == {
-        "field": "session_id",
-        "status": 422,
-        "split_code": "validation_error",
-    }
+    assert excinfo.value.code is code
+    assert excinfo.value.message == message
+    assert excinfo.value.details == details
 
 
 @pytest.mark.parametrize(
@@ -665,23 +702,114 @@ def test_split_errors_are_logged_without_request_text(
         assert "prompt" in text and "type=string_type" in text
 
 
-async def test_non_json_split_error_is_generic_protocol_error() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(502, content=b"<html>bad gateway</html>")
+class _AnswerSplit(FakeSplit):
+    """A split session behind a gateway that answers ``/answers`` with the
+    scripted responses, one per attempt; other requests succeed."""
 
-    transport = httpx.MockTransport(handler)
+    def __init__(self, *responses: httpx.Response | Exception) -> None:
+        super().__init__()
+        self.responses = list(responses)
+        self.answer_attempts = 0
+        self.sleeps: list[float] = []
 
-    class _Client(httpx.AsyncClient):
-        def __init__(self, **kwargs: Any) -> None:
-            kwargs["transport"] = transport
-            super().__init__(**kwargs)
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/answers"):
+            return super().handler(request)
+        self.answer_attempts += 1
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
-    adapter = RemoteHarnessAdapter(HarnessKind.CLAUDE, _Endpoints(), client_factory=_Client)
-    with pytest.raises(DomainError) as excinfo:
-        await adapter.probe(_config())
-    assert excinfo.value.code is ErrorCode.PROTOCOL_ERROR
-    assert excinfo.value.message == "split returned HTTP 502"
-    assert excinfo.value.details == {"status": 502}
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+
+    async def answer(self) -> None:
+        adapter = _adapter(self, sleep=self.sleep)
+        session = await adapter.start(_start_request())
+        await adapter.answer_interaction(session, InteractionAnswer(interaction_id=uuid4()))
+
+
+def _gateway_failure() -> httpx.Response:
+    return httpx.Response(502, content=b"<html>bad gateway</html>")
+
+
+def _no_pending_interaction() -> httpx.Response:
+    return _split_error(409, ErrorCode.INVALID_STATE.value, "no pending interaction for answer")
+
+
+@pytest.mark.parametrize(
+    ("responses", "raised", "sleeps"),
+    [
+        pytest.param(
+            [_gateway_failure(), httpx.Response(204)],
+            None,
+            [0.2],
+            id="gateway-failure-is-sent-again",
+        ),
+        # The split replays a duplicate answer's outcome, so a lost
+        # acknowledgement is retried.
+        pytest.param(
+            [httpx.ReadError("connection reset"), httpx.Response(204)],
+            None,
+            [0.2],
+            id="lost-acknowledgement-is-sent-again",
+        ),
+        # A refusal stays a failure even after an uncertain attempt.
+        *(
+            pytest.param(
+                [
+                    httpx.ReadError("connection reset"),
+                    _split_error(409, ErrorCode.INVALID_STATE.value, message),
+                ],
+                (DomainError, ErrorCode.INVALID_STATE, message),
+                [0.2],
+                id=f"refusal-after-uncertainty-fails-{slug}",
+            )
+            for message, slug in (
+                ("Muse approval decision is unavailable", "muse-decision"),
+                ("invalid session", "invalid-session"),
+            )
+        ),
+        pytest.param(
+            [_no_pending_interaction()],
+            (DomainError, ErrorCode.INVALID_STATE, "no pending interaction for answer"),
+            [],
+            id="first-refusal-is-not-sent-again",
+        ),
+        pytest.param(
+            [httpx.Response(500, content=b"internal")],
+            (DomainError, ErrorCode.PROTOCOL_ERROR, "split returned HTTP 500"),
+            [],
+            id="split-failure-is-not-sent-again",
+        ),
+        pytest.param(
+            [_gateway_failure() for _ in range(6)],
+            (SplitDeliveryUncertain, ErrorCode.PROTOCOL_ERROR, "split returned HTTP 502"),
+            [0.2, 0.5, 1.0, 2.0, 4.0],
+            id="fails-after-the-last-retry",
+        ),
+    ],
+)
+async def test_answer_delivery_retries_only_uncertain_attempts(
+    responses: list[httpx.Response | Exception],
+    raised: tuple[type[DomainError], ErrorCode, str] | None,
+    sleeps: list[float],
+) -> None:
+    split = _AnswerSplit(*responses)
+
+    if raised is None:
+        await split.answer()
+    else:
+        error, code, message = raised
+        with pytest.raises(DomainError) as excinfo:
+            await split.answer()
+        assert type(excinfo.value) is error
+        assert excinfo.value.code is code
+        assert excinfo.value.message == message
+
+    assert split.answer_attempts == len(responses)
+    assert split.sleeps == sleeps
 
 
 async def test_force_terminate_marks_forced_and_posts() -> None:
@@ -739,14 +867,9 @@ async def test_close_can_delete_session_while_create_response_is_pending() -> No
             )
         return httpx.Response(204)
 
-    transport = httpx.MockTransport(handler)
-
-    class _Client(httpx.AsyncClient):
-        def __init__(self, **kwargs: Any) -> None:
-            kwargs["transport"] = transport
-            super().__init__(**kwargs)
-
-    adapter = RemoteHarnessAdapter(HarnessKind.CLAUDE, _Endpoints(), client_factory=_Client)
+    adapter = RemoteHarnessAdapter(
+        HarnessKind.CLAUDE, _Endpoints(), client_factory=_client_factory(handler)
+    )
     request = _start_request()
     creating = asyncio.create_task(adapter.start(request))
     await create_received.wait()
@@ -826,31 +949,6 @@ def _mcp_config(url: str) -> HarnessConfiguration:
     )
 
 
-def _adapter_with_alias(split: FakeSplit, alias: str | None) -> RemoteHarnessAdapter:
-    transport = httpx.MockTransport(split.handler)
-
-    class _Client(httpx.AsyncClient):
-        def __init__(self, **kwargs: Any) -> None:
-            kwargs["transport"] = transport
-            super().__init__(**kwargs)
-
-    class _AliasEndpoints:
-        async def endpoint(
-            self,
-            kind: HarnessKind,
-            required_paths: tuple[str, ...] = (),
-        ) -> SplitEndpoint:
-            del kind, required_paths
-            return SplitEndpoint(base_url="http://split.test", token="tok-1", loopback_alias=alias)
-
-    return RemoteHarnessAdapter(
-        split.kind,
-        _AliasEndpoints(),
-        adapter_version="proxy-1",
-        client_factory=_Client,
-    )
-
-
 def _sent_mcp_urls(split: FakeSplit, path: str) -> list[str]:
     bodies = [body for _method, sent_path, body in split.requests if sent_path == path]
     assert bodies, f"no request to {path}"
@@ -858,19 +956,33 @@ def _sent_mcp_urls(split: FakeSplit, path: str) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    ("url", "expected"),
+    ("alias", "url", "expected"),
     [
         (
+            "host.docker.internal",
             "http://127.0.0.1:8001/mcp/projects/7/memory",
             "http://host.docker.internal:8001/mcp/projects/7/memory",
         ),
-        ("http://localhost/mcp?x=1", "http://host.docker.internal/mcp?x=1"),
-        ("https://memory.example.com/mcp", "https://memory.example.com/mcp"),
+        ("host.docker.internal", "http://localhost/mcp?x=1", "http://host.docker.internal/mcp?x=1"),
+        (
+            "host.docker.internal",
+            "https://memory.example.com/mcp",
+            "https://memory.example.com/mcp",
+        ),
+        # A split without a loopback alias receives the URLs verbatim.
+        (
+            None,
+            "http://127.0.0.1:8001/mcp/projects/7/memory",
+            "http://127.0.0.1:8001/mcp/projects/7/memory",
+        ),
     ],
+    ids=["loopback-ip", "localhost", "remote-host", "no-alias-verbatim"],
 )
-async def test_sandboxed_split_receives_gateway_mcp_urls(url: str, expected: str) -> None:
+async def test_sandboxed_split_receives_gateway_mcp_urls(
+    alias: str | None, url: str, expected: str
+) -> None:
     split = FakeSplit()
-    adapter = _adapter_with_alias(split, "host.docker.internal")
+    adapter = _adapter(split, endpoints=_Endpoints(loopback_alias=alias))
     config = _mcp_config(url)
 
     await adapter.probe(config)
@@ -881,16 +993,6 @@ async def test_sandboxed_split_receives_gateway_mcp_urls(url: str, expected: str
     assert _sent_mcp_urls(split, "/v1/sessions") == [expected]
     # The proxy-side configuration is untouched.
     assert config.mcp_servers[0].url == url
-
-
-async def test_split_without_loopback_alias_receives_urls_verbatim() -> None:
-    split = FakeSplit()
-    adapter = _adapter_with_alias(split, None)
-    url = "http://127.0.0.1:8001/mcp/projects/7/memory"
-
-    await adapter.probe(_mcp_config(url))
-
-    assert _sent_mcp_urls(split, "/v1/probe") == [url]
 
 
 def _keyed_config() -> HarnessConfiguration:
@@ -923,7 +1025,7 @@ def test_split_never_receives_the_isolation_key() -> None:
 async def test_a_shared_split_endpoint_refuses_an_isolation_key() -> None:
     """Every harness of a kind shares the endpoint, so the key would isolate nothing."""
     split = FakeSplit()
-    adapter = _adapter_with_alias(split, "host.docker.internal")
+    adapter = _adapter(split, endpoints=_Endpoints(loopback_alias="host.docker.internal"))
     with pytest.raises(DomainError, match="isolation is not configured") as raised:
         await adapter.probe(_keyed_config())
     assert raised.value.code is ErrorCode.INVALID_STATE
@@ -957,22 +1059,13 @@ async def test_policy_sandbox_split_receives_only_credential_free_relay_urls(
             policy=SandboxPolicy(project_root="/work"),
         ),
         name="scope",
-        roots=("/work",),
+        mount_plan=MountPlan.for_roots(("/work",), ()),
         state_root=tmp_path,
     )
     sandbox.state.mkdir()
     (sandbox.state / "identity.json").write_text('{"seed": "seed", "split_token": "t"}')
     split = FakeSplit()
-    transport = httpx.MockTransport(split.handler)
-
-    class _Client(httpx.AsyncClient):
-        def __init__(self, **kwargs: Any) -> None:
-            kwargs["transport"] = transport
-            super().__init__(**kwargs)
-
-    adapter = RemoteHarnessAdapter(
-        split.kind, _resolving_to(sandbox, tmp_path, monkeypatch), client_factory=_Client
-    )
+    adapter = _adapter(split, endpoints=_resolving_to(sandbox, tmp_path, monkeypatch))
     config = _mcp_config("http://127.0.0.1:8001/mcp/projects/7/memory")
     config = config.model_copy(
         update={
@@ -1030,7 +1123,7 @@ async def test_policy_scope_is_in_use_while_an_adapter_is_bound(
             policy=SandboxPolicy(project_root="/work"),
         ),
         name="scope",
-        roots=("/work",),
+        mount_plan=MountPlan.for_roots(("/work",), ()),
         state_root=tmp_path,
     )
 
@@ -1041,3 +1134,170 @@ async def test_policy_scope_is_in_use_while_an_adapter_is_bound(
 
     await adapter.aclose()
     assert not scope.in_use
+
+
+def _granting_adapter(
+    split: FakeSplit, tmp_path: Any, monkeypatch: pytest.MonkeyPatch, asked: list[Any]
+) -> RemoteHarnessAdapter:
+    """An adapter bound to a policy scope that grants ``/work`` and records
+    the paths each grant was asked for."""
+    from tth_types.harness import WorkspaceGrant
+    from tth_types.sandbox import SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
+
+    from talktoharnesses.remote.sandbox import SandboxConfig
+
+    class _GrantingSandbox(IsolatedSandbox):
+        async def endpoint(
+            self, kind: HarnessKind, required_paths: tuple[str, ...] = ()
+        ) -> SplitEndpoint:
+            del kind, required_paths
+            return SplitEndpoint(base_url="http://split.test", token="tok-1")
+
+        async def workspace_grant(self, paths: tuple[str, ...], *, git: bool) -> WorkspaceGrant:
+            asked.append((paths, git))
+            return WorkspaceGrant(writable=paths, git_directories=("/work/.git",) if git else ())
+
+    scope = _GrantingSandbox(
+        SandboxConfig(),
+        store=None,
+        revision=SandboxPolicyRevision(
+            ref=SandboxPolicyRef(id=uuid4(), revision=1),
+            policy=SandboxPolicy(project_root="/work"),
+        ),
+        name="scope",
+        mount_plan=MountPlan.for_roots(("/work",), ()),
+        state_root=tmp_path,
+    )
+    return _adapter(split, endpoints=_resolving_to(scope, tmp_path, monkeypatch))
+
+
+def _start_request_for(kind: HarnessKind) -> StartSessionRequest:
+    request = _start_request()
+    configuration = request.configuration.model_copy(
+        update={"kind": kind, "workspace_roots": ("/work/sdk",)}
+    )
+    return request.model_copy(update={"configuration": configuration})
+
+
+@pytest.mark.parametrize(
+    ("kind", "git", "grant"),
+    [
+        # Codex's own sandbox needs the Git directories too.
+        (
+            HarnessKind.CODEX,
+            True,
+            {"writable": ["/work", "/work/sdk"], "git_directories": ["/work/.git"]},
+        ),
+        # Claude Code only accepts edits in the writable roots; Git is not asked.
+        (HarnessKind.CLAUDE, False, {"writable": ["/work", "/work/sdk"], "git_directories": []}),
+        # No other kind applies a grant, so none is made or sent.
+        (HarnessKind.CURSOR, None, None),
+    ],
+)
+async def test_a_policy_session_carries_the_grant_its_kind_applies(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: HarnessKind,
+    git: bool | None,
+    grant: dict[str, Any] | None,
+) -> None:
+    split = FakeSplit(kind=kind)
+    asked: list[Any] = []
+    adapter = _granting_adapter(split, tmp_path, monkeypatch, asked)
+    await adapter.start(_start_request_for(kind))
+    assert asked == ([] if git is None else [(("/work", "/work/sdk"), git)])
+    (body,) = [body for _method, path, body in split.requests if path == "/v1/sessions"]
+    assert body.get("workspace_grant") == grant
+
+
+async def test_a_claude_image_that_predates_grants_starts_without_one(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the grant, Claude Code asks before edits outside the working
+    directory, as it did when the image was built."""
+    split = FakeSplit()
+    split.stale_fields = frozenset({"workspace_grant", "session_model"})
+    adapter = _granting_adapter(split, tmp_path, monkeypatch, [])
+    session = await adapter.resume(_resume_request(_start_request_for(HarnessKind.CLAUDE)))
+    assert session.native_session_id == "native-1"
+    sent = [body for _method, path, body in split.requests if path == "/v1/sessions"]
+    assert len(sent) == 2
+    assert {"workspace_grant", "session_model"} <= set(sent[0])
+    assert not {"workspace_grant", "session_model"} & set(sent[1])
+
+
+async def test_a_codex_image_that_predates_grants_is_refused(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Such an image asks Git in the workspace where the repository keeps its
+    state, which a session can steer to another repository, so it is not
+    started without the grant."""
+    split = FakeSplit(kind=HarnessKind.CODEX)
+    split.stale_fields = frozenset({"workspace_grant"})
+    adapter = _granting_adapter(split, tmp_path, monkeypatch, [])
+    with pytest.raises(DomainError, match="predates workspace grants; rebuild it") as failure:
+        await adapter.start(_start_request_for(HarnessKind.CODEX))
+    assert failure.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+    assert failure.value.details == {"kind": "codex", "reason": "image_outdated"}
+    assert len([path for _method, path, _body in split.requests if path == "/v1/sessions"]) == 1
+
+
+async def test_linked_mount_aliases_pass_adapter_admission_and_use_bound_session_paths(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from talktoharnesses.remote.sandbox import SandboxConfig, SandboxManager
+
+    real = tmp_path / "real"
+    for name in ("project", "companion"):
+        (real / name / ".tth").mkdir(parents=True)
+        (real / name / ".tth/setup.sh").write_text("")
+    linked = tmp_path / "linked"
+    linked.symlink_to(real)
+    split = FakeSplit()
+    manager = SandboxManager(SandboxConfig(mount_roots=(str(linked),)))
+    manager._endpoints[split.kind] = SplitEndpoint(base_url="http://split.test")
+    ran: list[str] = []
+
+    async def healthy(*args: Any) -> bool:
+        return True
+
+    def run(kind: HarnessKind, directory: str, **kwargs: Any) -> WorkspaceSetupOutcome:
+        ran.append(directory)
+        return WorkspaceSetupOutcome(status="succeeded", working_directory=directory)
+
+    monkeypatch.setattr(manager, "_endpoint_healthy", healthy)
+    monkeypatch.setattr(manager, "_run_workspace_setup", run)
+    transport = httpx.MockTransport(split.handler)
+
+    class Client(httpx.AsyncClient):
+        def __init__(self, **kwargs: Any) -> None:
+            kwargs["transport"] = transport
+            super().__init__(**kwargs)
+
+    for root in (linked, real):
+        adapter = RemoteHarnessAdapter(
+            split.kind, manager, adapter_version="test", client_factory=Client
+        )
+        config = HarnessConfiguration(
+            kind=split.kind,
+            working_directory=str(root / "project"),
+            workspace_roots=(str(root / "companion"),),
+        )
+        outcome = await adapter.prepare_workspace(
+            config, working_directory=config.working_directory
+        )
+        assert outcome is not None and outcome.working_directory == str(linked / "project")
+        await adapter.probe(config)
+        request = next(
+            body for method, path, body in reversed(split.requests) if path.endswith("/probe")
+        )
+        assert request["configuration"]["working_directory"] == str(linked / "project")
+        assert request["configuration"]["workspace_roots"] == [str(linked / "companion")]
+        session = await adapter.start(_start_request().model_copy(update={"configuration": config}))
+        request = next(
+            body for method, path, body in reversed(split.requests) if path == "/v1/sessions"
+        )
+        assert request["configuration"]["working_directory"] == str(linked / "project")
+        assert request["configuration"]["workspace_roots"] == [str(linked / "companion")]
+        await adapter.close(session)
+    assert ran == [str(linked / "project")] * 2

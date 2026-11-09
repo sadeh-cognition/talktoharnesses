@@ -95,13 +95,6 @@ def test_secret_files_win_over_plain_variables(tmp_path: Path) -> None:
     }
 
 
-def test_plain_variables_apply_without_files(tmp_path: Path) -> None:
-    values = _values(
-        _settings(tmp_path, TTH_SECRET_KEY="plain-secret", TALKTOHARNESSES_JWT_SIGNING_KEY="j")
-    )
-    assert values["secret"] == "plain-secret" and values["jwt"] == "j"
-
-
 def test_generated_secrets_apply_only_when_nothing_is_configured(tmp_path: Path) -> None:
     generated = tmp_path / "secrets"
     generated.mkdir()
@@ -153,7 +146,9 @@ def test_production_refuses_the_local_development_keys(tmp_path: Path) -> None:
     configured = _settings(
         tmp_path, TTH_DEBUG="0", TTH_SECRET_KEY="s", TALKTOHARNESSES_JWT_SIGNING_KEY="j"
     )
-    assert _values(configured)["secret"] == "s"
+    # Plain variables apply without files.
+    values = _values(configured)
+    assert values["secret"] == "s" and values["jwt"] == "j"
 
 
 @pytest.mark.parametrize(

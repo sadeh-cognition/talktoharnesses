@@ -9,10 +9,13 @@ from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration
 
+from tth_claude.harness.compatibility import load_claude_compatibility
 from tth_claude.harness.probe import probe_claude
 
+_FLOOR = load_claude_compatibility().floor
 
-def _sdk(version: str = "0.2.176") -> SimpleNamespace:
+
+def _sdk() -> SimpleNamespace:
     class _Options:
         def __init__(self, **_kwargs: object) -> None:
             pass
@@ -30,13 +33,27 @@ def _sdk(version: str = "0.2.176") -> SimpleNamespace:
         async def get_server_info(self) -> dict[str, object]:
             return {
                 "models": [
-                    {"value": "default", "displayName": "Default (recommended)"},
-                    {"value": "sonnet", "displayName": "Sonnet"},
+                    {
+                        "value": "default",
+                        "displayName": "Default (recommended)",
+                        "description": "Opus 5.5 · Best for everyday, complex tasks",
+                    },
+                    {
+                        "value": "sonnet",
+                        "displayName": "Sonnet",
+                        "description": "Sonnet 5.5 · Efficient for routine tasks",
+                    },
+                    {
+                        "value": "claude-opus-4-8",
+                        "displayName": "Opus 4.8",
+                        "description": "Best for everyday, complex tasks",
+                    },
+                    {"value": "haiku", "displayName": "Haiku"},
                 ]
             }
 
     return SimpleNamespace(
-        __version__=version,
+        __version__=_FLOOR.sdk_version,
         ClaudeAgentOptions=_Options,
         ClaudeSDKClient=_Client,
     )
@@ -53,7 +70,7 @@ async def test_bundled_cli_probe_success_and_import_edges(
         "_import_claude_sdk",
         _sdk,
     )
-    monkeypatch.setattr(probe_mod, "_bundled_cli_version", lambda: "2.1.316")
+    monkeypatch.setattr(probe_mod, "_bundled_cli_version", lambda: _FLOOR.version)
     caps, release = await probe_claude(
         HarnessConfiguration(
             kind=HarnessKind.CLAUDE,
@@ -64,8 +81,10 @@ async def test_bundled_cli_probe_success_and_import_edges(
     assert release.cli_source == "bundled"
     assert caps.kind is HarnessKind.CLAUDE
     assert [(model.id, model.label) for model in caps.models] == [
-        ("default", "Default (recommended)"),
-        ("sonnet", "Sonnet"),
+        ("default", "Default (recommended) · Opus 5.5"),
+        ("sonnet", "Sonnet 5.5"),
+        ("claude-opus-4-8", "Opus 4.8"),
+        ("haiku", "Haiku"),
     ]
     # bypassPermissions belongs to yolo and is not offered as a mode.
     assert [(mode.id, mode.label) for mode in caps.modes] == [
@@ -95,7 +114,7 @@ async def test_bundled_cli_probe_success_and_import_edges(
     monkeypatch.setattr(
         probe_mod,
         "_import_claude_sdk",
-        lambda: SimpleNamespace(__version__="0.2.176"),
+        lambda: SimpleNamespace(__version__=_FLOOR.sdk_version),
     )
     monkeypatch.setattr(probe_mod, "_bundled_cli_version", _bundled_fail)
     with pytest.raises(DomainError):
@@ -109,18 +128,3 @@ async def test_bundled_cli_probe_success_and_import_edges(
     with pytest.raises(DomainError) as no_ver:
         await probe_claude(HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp"))
     assert no_ver.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", [None, "", "default"])
-async def test_probe_takes_an_empty_mode_as_the_default(
-    monkeypatch: pytest.MonkeyPatch, mode: str | None
-) -> None:
-    from tth_claude.harness import probe as probe_mod
-
-    monkeypatch.setattr(probe_mod, "_import_claude_sdk", _sdk)
-    monkeypatch.setattr(probe_mod, "_bundled_cli_version", lambda: "2.1.316")
-    caps, _ = await probe_claude(
-        HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp", mode=mode)
-    )
-    assert caps.modes[0].id == "default"

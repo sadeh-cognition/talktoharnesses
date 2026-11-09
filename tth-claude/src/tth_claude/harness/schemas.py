@@ -2,48 +2,60 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 _STRICT = ConfigDict(extra="forbid", frozen=True)
 
 
+# Content blocks are parsed strictly: a malformed or unknown block is
+# rejected, never defaulted. Fields the CLI adds to a block (``citations``,
+# ``signature``, ``caller``) are not ours to consume and are ignored.
+_BLOCK = ConfigDict(extra="ignore", frozen=True, strict=True)
+
+
 class ClaudeTextBlock(BaseModel):
-    model_config = _STRICT
+    model_config = _BLOCK
 
     type: Literal["text"] = "text"
     text: str
 
 
 class ClaudeThinkingBlock(BaseModel):
-    model_config = _STRICT
+    model_config = _BLOCK
 
     type: Literal["thinking"] = "thinking"
     thinking: str
 
 
 class ClaudeToolUseBlock(BaseModel):
-    model_config = _STRICT
+    model_config = _BLOCK
 
     type: Literal["tool_use"] = "tool_use"
     id: str
     name: str
-    input: dict[str, Any] = Field(default_factory=dict)
+    input: dict[str, Any]
 
 
 class ClaudeToolResultBlock(BaseModel):
-    model_config = _STRICT
+    model_config = _BLOCK
 
     type: Literal["tool_result"] = "tool_result"
     tool_use_id: str
-    content: str | None = None
+    content: str | list[dict[str, Any]] | None = None
     is_error: bool | None = None
 
+    @property
+    def text(self) -> str | None:
+        """The textual output; structured content (such as images) has none."""
+        return self.content if isinstance(self.content, str) else None
 
-ClaudeContentBlock = (
-    ClaudeTextBlock | ClaudeThinkingBlock | ClaudeToolUseBlock | ClaudeToolResultBlock
-)
+
+ClaudeContentBlock = Annotated[
+    ClaudeTextBlock | ClaudeThinkingBlock | ClaudeToolUseBlock | ClaudeToolResultBlock,
+    Field(discriminator="type"),
+]
 
 
 class ClaudeSystemMessage(BaseModel):
@@ -121,51 +133,9 @@ def parse_claude_message(raw: dict[str, Any]) -> ClaudeMessage:
     if msg_type == "system":
         return ClaudeSystemMessage.model_validate(raw)
     if msg_type == "assistant":
-        return ClaudeAssistantMessage.model_validate(_normalize_assistant(raw))
+        return ClaudeAssistantMessage.model_validate(raw)
     if msg_type == "user":
-        return ClaudeUserMessage.model_validate(_normalize_assistant(raw))
+        return ClaudeUserMessage.model_validate(raw)
     if msg_type == "result":
         return ClaudeResultMessage.model_validate(raw)
     raise ValueError(f"unsupported claude message type: {msg_type!r}")
-
-
-def _normalize_assistant(raw: dict[str, Any]) -> dict[str, Any]:
-    content = raw.get("content")
-    if not isinstance(content, list):
-        return raw
-    normalized: list[dict[str, Any]] = []
-    for item_obj in cast(list[object], content):
-        if not isinstance(item_obj, dict):
-            continue
-        item = cast(dict[str, Any], item_obj)
-        block_type = item.get("type")
-        if block_type == "text":
-            normalized.append({"type": "text", "text": str(item.get("text", ""))})
-        elif block_type == "thinking":
-            normalized.append({"type": "thinking", "thinking": str(item.get("thinking", ""))})
-        elif block_type == "tool_use":
-            inp = item.get("input")
-            normalized.append(
-                {
-                    "type": "tool_use",
-                    "id": str(item.get("id", "")),
-                    "name": str(item.get("name", "")),
-                    "input": inp if isinstance(inp, dict) else {},
-                }
-            )
-        elif block_type == "tool_result":
-            content_val = item.get("content")
-            is_error = item.get("is_error")
-            normalized.append(
-                {
-                    "type": "tool_result",
-                    "tool_use_id": str(item.get("tool_use_id", "")),
-                    "content": content_val if isinstance(content_val, str) else None,
-                    "is_error": is_error if isinstance(is_error, bool) else None,
-                }
-            )
-        else:
-            raise ValueError(f"unsupported content block type: {block_type!r}")
-    out = dict(raw)
-    out["content"] = normalized
-    return out

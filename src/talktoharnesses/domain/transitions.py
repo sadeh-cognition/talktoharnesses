@@ -282,6 +282,23 @@ def _queue_prompt(
     return TransitionResult(state=new_state, events=events, command=command)
 
 
+def _refuse_prompt_during_switch(state: ConversationState) -> None:
+    """Refuse a new owner prompt while a harness switch is accepted but unsettled.
+
+    A switch replaces the binding the prompt would run on, and the worker
+    claims commands in no particular order, so a prompt accepted now could run
+    on the outgoing binding. Both entry points for a new prompt, submit and
+    steer (which queues when nothing is running), check it; the caller waits
+    for the switch to settle.
+    """
+    if switch_in_flight(state):
+        raise DomainError(
+            ErrorCode.CONVERSATION_BUSY,
+            "a harness switch is in progress",
+            details={"conversation_id": str(state.conversation.id)},
+        )
+
+
 def submit_turn(
     state: ConversationState,
     *,
@@ -295,6 +312,7 @@ def submit_turn(
     existing = _find_command_by_idempotency(state, idempotency_key)
     if existing is not None:
         return TransitionResult(state=state, events=(), command=existing)
+    _refuse_prompt_during_switch(state)
 
     ts = _now(now)
     command = Command(
@@ -462,6 +480,7 @@ def apply_steer(
         existing = _find_command_by_idempotency(state, idempotency_key)
         if existing is not None:
             return TransitionResult(state=state, events=(), command=existing)
+        _refuse_prompt_during_switch(state)
         command = Command(
             id=uuid4(),
             conversation_id=state.conversation.id,

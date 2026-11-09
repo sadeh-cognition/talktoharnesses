@@ -20,14 +20,14 @@ from tth_types.adapter import (
 from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.harness import (
-    HarnessCapabilities,
     HarnessConfiguration,
     InteractionAnswer,
-    LaunchSnapshot,
 )
 
+from tests.harness.helpers import begin_turn
+from tests.releases import compatible_probe, launch_snapshot
 from tth_claude.harness.adapter import ClaudeAdapter
-from tth_claude.harness.compatibility import ClaudeReleaseRecord, match_release
+from tth_claude.harness.schemas import ClaudeResultMessage
 
 
 def _turn_adapter() -> tuple[ClaudeAdapter, HarnessSession]:
@@ -40,7 +40,7 @@ def _turn_adapter() -> tuple[ClaudeAdapter, HarnessSession]:
     )
     adapter._session = session
     adapter._normalizer.set_session("claude-1")
-    adapter._normalizer.begin_turn(uuid4())
+    begin_turn(adapter)
     return adapter, session
 
 
@@ -242,26 +242,6 @@ def test_permission_result_fallback_without_the_sdk(monkeypatch: pytest.MonkeyPa
 # ---------------------------------------------------------------------------
 
 
-async def _probe(config: HarnessConfiguration) -> tuple[HarnessCapabilities, ClaudeReleaseRecord]:
-    del config
-    release = match_release(
-        sdk_version="0.2.176",
-        cli_version="2.1.316",
-        cli_source="bundled",
-        platform="linux",
-    )
-    return release.to_harness_capabilities(), release
-
-
-def _launch() -> LaunchSnapshot:
-    return LaunchSnapshot(
-        harness_version="0.2.176+cli-2.1.316",
-        working_directory="/tmp",
-        adapter_version="2026.8.5",
-        capabilities=HarnessCapabilities(kind=HarnessKind.CLAUDE, version="0.2.176+cli-2.1.316"),
-    )
-
-
 class _Client:
     def __init__(self, options: Any) -> None:
         self.options = options
@@ -285,7 +265,7 @@ async def _open(
     ``in_turn`` leaves a turn active, so the options' hook decides as it does
     inside one.
     """
-    monkeypatch.setattr("tth_claude.harness.adapter.probe_claude", _probe)
+    monkeypatch.setattr("tth_claude.harness.adapter.probe_claude", compatible_probe)
     clients: list[_Client] = []
 
     def factory(options: Any) -> _Client:
@@ -301,7 +281,7 @@ async def _open(
                 binding_id=uuid4(),
                 configuration=config,
                 native_session_id="claude-resume",
-                launch=_launch(),
+                launch=launch_snapshot(),
             )
         )
     else:
@@ -310,13 +290,13 @@ async def _open(
                 conversation_id=uuid4(),
                 binding_id=uuid4(),
                 configuration=config,
-                launch=_launch(),
+                launch=launch_snapshot(),
             )
         )
     await adapter.close(session)
     if in_turn:
         # The hook decides by mode only inside a turn; outside one it denies all.
-        adapter._normalizer.begin_turn(uuid4())  # pyright: ignore[reportPrivateUsage]
+        begin_turn(adapter)
     return clients[0].options, session
 
 
@@ -444,4 +424,9 @@ async def test_cancel_marks_the_turn_interrupted() -> None:
     result = await _ask(adapter, session, "Bash", {"command": "ls"}, ApprovalDecision.CANCEL)
     assert getattr(result, "interrupt", None) is True
     # The CLI's error result for the interrupted turn then ends it as interrupted.
-    assert adapter._normalizer._interrupt_requested is True
+    await adapter._lifecycle.on_native(
+        ClaudeResultMessage(subtype="error_during_execution", session_id="claude-1", is_error=True)
+    )
+    events = adapter.events(session)
+    terminal = await asyncio.wait_for(anext(events), timeout=1.0)
+    assert getattr(terminal, "type", None) == "turn_interrupted"
