@@ -47,11 +47,16 @@ from tth_antigravity.harness.compatibility import (
     enforce_published_operation,
 )
 from tth_antigravity.harness.control import (
+    _map_dict,
     auth_methods,
+    close_session,
     find_config_option,
     initialize_antigravity,
     request_with_authentication,
+    require_model_option,
+    require_session_id,
     set_config_option,
+    supports_load_session,
     thought_level_option,
 )
 from tth_antigravity.harness.normalizer import AntigravityNormalizer
@@ -62,14 +67,7 @@ from tth_antigravity.shared.questions import canonical_answer_values, canonical_
 logger = logging.getLogger(__name__)
 
 _OTHER_SUFFIX = "_other"
-_CLOSE_TIMEOUT = 5.0
 _RESTORE_TIMEOUT = 5.0
-
-
-def _map_dict(value: object) -> dict[str, Any]:
-    if not isinstance(value, dict):
-        return {}
-    return {str(k): v for k, v in cast(dict[object, object], value).items()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,7 +151,7 @@ class AntigravityAdapter:
             {"cwd": cwd, "mcpServers": acp_mcp_servers(request.configuration)},
             methods=auth_methods(init_result),
         )
-        session_id = _require_session_id(result)
+        session_id = require_session_id(result)
         await self._apply_session_configuration(
             session_id=session_id,
             session_result=result,
@@ -168,7 +166,7 @@ class AntigravityAdapter:
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
         self.preflight_operation("resume")
         init_result = await self._open()
-        if _map_dict(init_result.get("agentCapabilities")).get("loadSession") is not True:
+        if not supports_load_session(init_result):
             raise DomainError(
                 ErrorCode.PROVIDER_INCOMPATIBLE,
                 "initialize result does not advertise session loading",
@@ -189,7 +187,7 @@ class AntigravityAdapter:
             },
             methods=auth_methods(init_result),
         )
-        session_id = _session_id_or_none(result) or request.native_session_id
+        session_id = require_session_id(result, fallback=request.native_session_id)
         # agy keeps a loaded conversation's model; a resume switches back to
         # the baseline the proxy recorded rather than re-applying the
         # configured model over a session that already runs its own.
@@ -364,12 +362,8 @@ class AntigravityAdapter:
             if native_id and not turn_active:
                 await self._restore_model(native_id)
             if native_id:
-                # Lets agy flush the conversation before the process stops.
                 with contextlib.suppress(Exception):
-                    future, _ = await self._connection.request(
-                        "session/close", {"sessionId": native_id}
-                    )
-                    await asyncio.wait_for(future, timeout=_CLOSE_TIMEOUT)
+                    await close_session(self._connection, native_id)
             await self._connection.close()
             self._connection = None
         with contextlib.suppress(asyncio.QueueFull):
@@ -402,11 +396,7 @@ class AntigravityAdapter:
         set_model: bool,
     ) -> None:
         options = parse_antigravity_config_options(session_result)
-        if find_config_option(options, "model") is None:
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "Antigravity session did not advertise a model configuration option",
-            )
+        require_model_option(options)
         self._config_options = options
         self._effort = configuration.effort
         if set_model and configuration.model is not None:
@@ -669,20 +659,3 @@ def _cancelled(pending: _Pending) -> dict[str, Any]:
 
 def _as_list(value: object) -> list[object]:
     return cast(list[object], value) if isinstance(value, list) else []
-
-
-def _session_id_or_none(result: Any) -> str | None:
-    if not isinstance(result, dict):
-        return None
-    result_map = _map_dict(cast(object, result))
-    session_id = result_map.get("sessionId") or result_map.get("session_id")
-    if isinstance(session_id, str) and session_id:
-        return session_id
-    return None
-
-
-def _require_session_id(result: Any) -> str:
-    session_id = _session_id_or_none(result)
-    if session_id is None:
-        raise DomainError(ErrorCode.PROTOCOL_ERROR, "session result missing sessionId")
-    return session_id

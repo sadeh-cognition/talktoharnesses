@@ -119,10 +119,12 @@ Tuning environment:
   denial; the live gates turn it on to name an endpoint a provider CLI started
   calling. It needs a gateway image with the `denied-paths` feature (preparation
   fails `gateway_outdated` otherwise), and the next preparation recreates a
-  running gateway when the setting changes; reattaching keeps it. Likewise a
-  policy listing Antigravity among its providers (the default policy does)
-  needs a gateway image with the `kind-antigravity` feature: an older gateway
-  would refuse the whole policy, for every kind's sandbox.
+  running gateway when the setting changes; reattaching keeps it. Only
+  Antigravity sandboxes need a gateway image with the `kind-antigravity`
+  feature; their preparation fails with `gateway_outdated` otherwise. The
+  gateway never reads a policy's `providers`, so sandboxes of earlier kinds
+  keep working on older gateway images even when the policy lists Antigravity.
+  See [deployment guidance](../llm-wiki/wiki/operations/deployment.md).
 - `TTH_HOST_PATH_MAP`: where the Docker daemon finds the proxy's paths, for
   the bind mounts TTH asks it to create (projects, read-only roots, the
   scope state directory and CA certificate, the credential directory). A JSON

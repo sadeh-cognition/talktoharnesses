@@ -1,4 +1,4 @@
-"""Shared agy ACP initialization, authentication, and configuration operations."""
+"""Shared agy ACP session lifecycle, authentication, and configuration operations."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from tth_antigravity.acp.schemas.antigravity_ext import (
 from tth_antigravity.harness.compatibility import AntigravityReleaseRecord
 
 CLIENT_INFO = {"name": "talktoharnesses", "version": __version__}
+SESSION_CLOSE_TIMEOUT = 5.0
 
 # agy answers a session request with -32000 "Authentication required" when its
 # silent sign-in (a cached Google login) did not succeed.
@@ -36,6 +37,27 @@ def _map_dict(value: object) -> dict[str, Any]:
         return {}
     raw = cast(dict[object, object], cast(object, value))
     return {str(key): item for key, item in raw.items()}
+
+
+def supports_load_session(init_result: dict[str, Any]) -> bool:
+    return _map_dict(init_result.get("agentCapabilities")).get("loadSession") is True
+
+
+def require_session_id(result: object, *, fallback: str | None = None) -> str:
+    """Read a session id; session/load may omit it and keep the requested id."""
+    result_map = _map_dict(result)
+    session_id = result_map.get("sessionId") or result_map.get("session_id")
+    if isinstance(session_id, str) and session_id:
+        return session_id
+    if fallback:
+        return fallback
+    raise DomainError(ErrorCode.PROTOCOL_ERROR, "session result missing sessionId")
+
+
+async def close_session(connection: AcpConnection, session_id: str) -> None:
+    """Let agy flush the conversation before the process stops."""
+    future, _ = await connection.request("session/close", {"sessionId": session_id})
+    await asyncio.wait_for(future, timeout=SESSION_CLOSE_TIMEOUT)
 
 
 def auth_methods(init_result: dict[str, Any]) -> frozenset[str]:
@@ -173,6 +195,18 @@ def find_config_option(
     config_id: str,
 ) -> AntigravitySelectConfigOption | None:
     return next((option for option in options if option.id == config_id), None)
+
+
+def require_model_option(
+    options: tuple[AntigravitySelectConfigOption, ...],
+) -> AntigravitySelectConfigOption:
+    model_option = find_config_option(options, "model")
+    if model_option is None:
+        raise DomainError(
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            "Antigravity session did not advertise a model configuration option",
+        )
+    return model_option
 
 
 def thought_level_option(

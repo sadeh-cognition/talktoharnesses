@@ -34,10 +34,14 @@ from tth_antigravity.harness.compatibility import (
 )
 from tth_antigravity.harness.control import (
     auth_methods,
+    close_session,
     find_config_option,
     initialize_antigravity,
     request_with_authentication,
+    require_model_option,
+    require_session_id,
     set_config_option,
+    supports_load_session,
     thought_level_option,
 )
 from tth_antigravity.runtime.handle import ProcessHandle
@@ -204,29 +208,20 @@ async def _discover(
     try:
         await connection.start()
         init_result = await initialize_antigravity(connection, release)
-        agent_capabilities = init_result.get("agentCapabilities")
-        load_session = (
-            isinstance(agent_capabilities, dict) and agent_capabilities.get("loadSession") is True
-        )
+        load_session = supports_load_session(init_result)
         result = await request_with_authentication(
             connection,
             "session/new",
             {"cwd": launch.working_directory, "mcpServers": []},
             methods=auth_methods(init_result),
         )
-        session_id_obj = result.get("sessionId") if isinstance(result, dict) else None
-        if not isinstance(session_id_obj, str) or not session_id_obj:
-            raise DomainError(
-                ErrorCode.PROTOCOL_ERROR,
-                "Antigravity probe session result missing sessionId",
-            )
-        session_id = session_id_obj
+        session_id = require_session_id(result)
         options = parse_antigravity_config_options(result)
-        model_option = _require_model_option(options)
+        model_option = require_model_option(options)
         default_efforts = efforts_from_options(options)
         models: list[HarnessModelInfo] = []
         for item in model_option.options:
-            if _require_model_option(options).currentValue != item.value:
+            if require_model_option(options).currentValue != item.value:
                 options = await set_config_option(
                     connection,
                     session_id=session_id,
@@ -250,8 +245,7 @@ async def _discover(
     finally:
         if session_id:
             with contextlib.suppress(Exception):
-                future, _ = await connection.request("session/close", {"sessionId": session_id})
-                await asyncio.wait_for(future, timeout=5)
+                await close_session(connection, session_id)
         with contextlib.suppress(Exception):
             await connection.close()
         with contextlib.suppress(Exception):
@@ -282,18 +276,6 @@ def forget_probe_conversation(session_id: str, home: Path | None = None) -> None
 
 async def _ignore_session_update(_notification: object) -> None:
     return None
-
-
-def _require_model_option(
-    options: tuple[AntigravitySelectConfigOption, ...],
-) -> AntigravitySelectConfigOption:
-    model_option = find_config_option(options, "model")
-    if model_option is None:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Antigravity session did not advertise a model option",
-        )
-    return model_option
 
 
 def efforts_from_options(

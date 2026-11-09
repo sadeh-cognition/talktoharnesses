@@ -73,10 +73,12 @@ def _config(**overrides: object) -> HarnessConfiguration:
     return HarnessConfiguration.model_validate(values)
 
 
+@pytest.mark.parametrize("initial_model", ["gemini-4-argon", "gemini-3.8-flash"])
 async def test_probe_discovers_models_and_thinking_levels_without_a_prompt(
     monkeypatch: pytest.MonkeyPatch,
+    initial_model: str,
 ) -> None:
-    spawned = _install(monkeypatch)
+    spawned = _install(monkeypatch, make_process=lambda: FakeAgyProcess(model=initial_model))
 
     capabilities, release = await probe_mod.probe_antigravity(_config())
 
@@ -94,6 +96,9 @@ async def test_probe_discovers_models_and_thinking_levels_without_a_prompt(
     assert capabilities.modes == ()
     assert capabilities.supports_resume is True
     (process,) = spawned
+    expected_changes = [] if initial_model == "gemini-4-argon" else [("model", "gemini-4-argon")]
+    expected_changes.append(("model", "gemini-3.8-flash"))
+    assert process.config_values() == expected_changes
     assert "session/prompt" not in process.methods()
     assert process.methods()[-1] == "session/close"
     assert process.returncode == 0
