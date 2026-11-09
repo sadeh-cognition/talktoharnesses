@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from talktoharnesses.application.retention import months_before, six_months_before
+from talktoharnesses.application.retention import months_before
 
 
 @pytest.mark.parametrize(
     ("now", "months", "expected"),
     [
-        # Ordinary same-day shift (default six months).
+        # Ordinary same-day shift (default six months) keeps the time of day.
         (
-            datetime(2026, 8, 9, 1, 17, tzinfo=UTC),
+            datetime(2026, 8, 9, 13, 45, 30, tzinfo=UTC),
             6,
-            datetime(2026, 2, 9, 1, 17, tzinfo=UTC),
+            datetime(2026, 2, 9, 13, 45, 30, tzinfo=UTC),
         ),
         # Month-end clamp: Aug 31 -> Feb 28 (2026 is not a leap year).
         (datetime(2026, 8, 31, tzinfo=UTC), 6, datetime(2026, 2, 28, tzinfo=UTC)),
@@ -35,21 +35,12 @@ def test_months_before(now: datetime, months: int, expected: datetime) -> None:
     assert months_before(now, months) == expected
 
 
-def test_six_months_before_wraps_months_before() -> None:
-    now = datetime(2026, 8, 9, 1, 17, tzinfo=UTC)
-    assert six_months_before(now) == months_before(now, 6)
-
-
-def test_months_before_preserves_time_of_day() -> None:
-    now = datetime(2026, 8, 9, 13, 45, 30, tzinfo=UTC)
-    cutoff = months_before(now, 6)
-    assert (cutoff.hour, cutoff.minute, cutoff.second) == (13, 45, 30)
-
-
-def test_months_before_normalizes_to_utc() -> None:
-    tz = UTC
-    naive_offset_now = datetime(2026, 8, 9, 5, tzinfo=tz) - timedelta(hours=0)
-    cutoff = months_before(naive_offset_now, 6)
+def test_months_before_normalizes_to_utc_before_shifting() -> None:
+    # 2026-03-01 02:00+05:00 is 2026-02-28 21:00 UTC; shifting in local time
+    # would land on Jan 31 instead of Jan 28.
+    now = datetime(2026, 3, 1, 2, tzinfo=timezone(timedelta(hours=5)))
+    cutoff = months_before(now, 1)
+    assert cutoff == datetime(2026, 1, 28, 21, tzinfo=UTC)
     assert cutoff.tzinfo is UTC
 
 

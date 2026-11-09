@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any, cast
 from uuid import uuid4
@@ -231,57 +231,23 @@ def test_parse_empty_brackets() -> None:
 @pytest.mark.parametrize(
     "selector",
     [
-        "",
-        "   ",
-        "[]",
-        "  [fast=false]",
+        pytest.param("", id="empty"),
+        pytest.param("   ", id="blank"),
+        pytest.param("[]", id="brackets-only"),
+        pytest.param("  [fast=false]", id="parameters-without-model"),
+        pytest.param("composer-2.5[fast=false", id="missing-closing-bracket"),
+        pytest.param("composer-2.5[fast=false]x", id="trailing-after-bracket"),
+        pytest.param("composer-2.5[a=b][c=d]", id="repeated-brackets"),
+        pytest.param("composer-2.5[a=b[c=d]]", id="nested-brackets"),
+        pytest.param("composer-2.5[fast=false]]", id="extra-closing-bracket"),
+        pytest.param("composer-2.5[fast]", id="parameter-without-equals"),
+        pytest.param("composer-2.5[=false]", id="empty-parameter-id"),
+        pytest.param("composer-2.5[fast=]", id="empty-parameter-value"),
     ],
 )
-def test_parse_missing_model_id(selector: str) -> None:
+def test_parse_rejects_malformed_selector(selector: str) -> None:
     with pytest.raises(DomainError) as exc:
         _parse_model_selector(selector)
-    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-
-
-def test_parse_missing_closing_bracket() -> None:
-    with pytest.raises(DomainError) as exc:
-        _parse_model_selector("composer-2.5[fast=false")
-    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-
-
-def test_parse_trailing_after_bracket() -> None:
-    with pytest.raises(DomainError) as exc:
-        _parse_model_selector("composer-2.5[fast=false]x")
-    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-
-
-def test_parse_nested_or_repeated_brackets() -> None:
-    with pytest.raises(DomainError) as exc:
-        _parse_model_selector("composer-2.5[a=b][c=d]")
-    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    with pytest.raises(DomainError) as exc2:
-        _parse_model_selector("composer-2.5[a=b[c=d]]")
-    assert exc2.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    with pytest.raises(DomainError) as exc3:
-        _parse_model_selector("composer-2.5[fast=false]]")
-    assert exc3.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-
-
-def test_parse_parameter_without_equals() -> None:
-    with pytest.raises(DomainError) as exc:
-        _parse_model_selector("composer-2.5[fast]")
-    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-
-
-def test_parse_empty_parameter_id() -> None:
-    with pytest.raises(DomainError) as exc:
-        _parse_model_selector("composer-2.5[=false]")
-    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-
-
-def test_parse_empty_parameter_value() -> None:
-    with pytest.raises(DomainError) as exc:
-        _parse_model_selector("composer-2.5[fast=]")
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
 
 
@@ -532,31 +498,18 @@ async def test_setter_jsonrpc_rejection_maps_to_provider_incompatible() -> None:
     assert exc.value.details.get("remote_code") == -32000
 
 
-@pytest.mark.asyncio
-async def test_malformed_setter_response_maps_to_protocol_error() -> None:
-    adapter, proc = await _probed_adapter()
+_SetterReply = Callable[[object, object], Awaitable[None]]
 
+
+def _malformed_options_reply(proc: _FakeAcpProcess) -> _SetterReply:
     async def bad_reply(req_id: object, params: object) -> None:
         del params
         await proc._reply(req_id, {"configOptions": "nope"})
 
-    proc._respond_set_config_option = bad_reply  # type: ignore[method-assign]
-    with pytest.raises(DomainError) as exc:
-        await adapter.start(
-            StartSessionRequest(
-                conversation_id=uuid4(),
-                binding_id=uuid4(),
-                configuration=_config(model="composer-2.5", mode=None),
-                launch=_launch(),
-            )
-        )
-    assert exc.value.code is ErrorCode.PROTOCOL_ERROR
+    return bad_reply
 
 
-@pytest.mark.asyncio
-async def test_setter_wrong_current_value_maps_to_protocol_error() -> None:
-    adapter, proc = await _probed_adapter()
-
+def _stale_current_value_reply(proc: _FakeAcpProcess) -> _SetterReply:
     async def wrong_current(req_id: object, params: object) -> None:
         params_map = _as_str_dict(params)
         config_id = params_map.get("configId")
@@ -570,7 +523,22 @@ async def test_setter_wrong_current_value_maps_to_protocol_error() -> None:
                 item["currentValue"] = "stale-mismatch"
         await proc._reply(req_id, {"configOptions": options})
 
-    proc._respond_set_config_option = wrong_current  # type: ignore[method-assign]
+    return wrong_current
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_reply",
+    [
+        pytest.param(_malformed_options_reply, id="malformed-config-options"),
+        pytest.param(_stale_current_value_reply, id="stale-current-value"),
+    ],
+)
+async def test_bad_setter_response_maps_to_protocol_error(
+    make_reply: Callable[[_FakeAcpProcess], _SetterReply],
+) -> None:
+    adapter, proc = await _probed_adapter()
+    proc._respond_set_config_option = make_reply(proc)  # type: ignore[method-assign]
     with pytest.raises(DomainError) as exc:
         await adapter.start(
             StartSessionRequest(
@@ -728,12 +696,6 @@ async def test_failed_partial_override_is_restored_before_next_prompt() -> None:
     await adapter.close(session)
 
 
-@pytest.mark.asyncio
-async def test_build_argv_ignores_model_and_mode() -> None:
-    adapter = CursorAdapter()
-    assert adapter.build_argv(_config(model="composer-2.5", mode="plan")) == ("acp",)
-
-
 # ---------------------------------------------------------------------------
 # Existing permission / close coverage
 # ---------------------------------------------------------------------------
@@ -830,31 +792,21 @@ async def test_permission_request_and_answer_interaction() -> None:
 
 
 @pytest.mark.asyncio
-async def test_yolo_is_applied_to_new_and_resumed_session_argv() -> None:
-    start_adapter, _ = await _probed_adapter()
-    assert start_adapter.build_argv(_config(mode="agent", yolo=True)) == ("acp", "--yolo")
-    started = await start_adapter.start(
+async def test_start_skips_setters_for_already_current_values() -> None:
+    # The fake starts in agent mode, and composer-2.5 starts with fast=false.
+    adapter, proc = await _probed_adapter()
+    session = await adapter.start(
         StartSessionRequest(
             conversation_id=uuid4(),
             binding_id=uuid4(),
-            configuration=_config(mode="agent", yolo=True),
+            configuration=_config(mode="agent"),
             launch=_launch(),
         )
     )
-    await start_adapter.close(started)
-
-    resume_adapter, _ = await _probed_adapter()
-    assert resume_adapter.build_argv(_config(mode="agent", yolo=True)) == ("acp", "--yolo")
-    resumed = await resume_adapter.resume(
-        ResumeSessionRequest(
-            conversation_id=uuid4(),
-            binding_id=uuid4(),
-            configuration=_config(mode="agent", yolo=True),
-            native_session_id="yolo-resume",
-            launch=_launch(),
-        )
-    )
-    await resume_adapter.close(resumed)
+    assert _setter_pairs(proc) == [("model", "composer-2.5")]
+    assert session.model == "composer-2.5[fast=false]"
+    assert session.mode == "agent"
+    await adapter.close(session)
 
 
 @pytest.mark.asyncio
@@ -943,25 +895,6 @@ async def test_close_cancels_pending_and_watch_prompt_branches() -> None:
     await adapter.close(session)  # idempotent
     with pytest.raises(DomainError):
         adapter._require_session(session)
-
-
-@pytest.mark.asyncio
-async def test_initialize_capability_decoded_from_fake_process_bytes() -> None:
-    """Decode the actual initialize frame written to the fake process."""
-    adapter, proc = await _probed_adapter()
-    await adapter.start(
-        StartSessionRequest(
-            conversation_id=uuid4(),
-            binding_id=uuid4(),
-            configuration=_config(model=None, mode=None),
-            launch=_launch(),
-        )
-    )
-    # The fake records decoded JSON; also assert the serialized shape matches.
-    init = next(msg for msg in proc.requests if msg.get("method") == "initialize")
-    assert json.loads(json.dumps(init["params"]))["clientCapabilities"] == {
-        "_meta": {"parameterizedModelPicker": True}
-    }
 
 
 # ---------------------------------------------------------------------------

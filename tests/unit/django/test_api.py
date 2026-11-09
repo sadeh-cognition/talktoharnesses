@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,17 +13,13 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.test import Client
 from pydantic import ValidationError
-from tests.worker_fixtures import mark_worker_ready
 from tth_types.sandbox import SandboxPolicy, SaveSandboxPolicy
 
-from talktoharnesses.application.broker import InProcessCommittedEventBroker
 from talktoharnesses.application.service import TalkToHarnessesService
-from talktoharnesses.django import asgi as asgi_mod
 from talktoharnesses.django.api import api
 from talktoharnesses.django.api.schemas import (
     ApprovalRuleBody,
 )
-from talktoharnesses.django.asgi import reset_service_for_tests
 from talktoharnesses.django.auth import (
     authenticate_bearer_sync,
     issue_token_sync,
@@ -41,8 +38,6 @@ from talktoharnesses.domain import (
     HarnessModelInfo,
     PrincipalGlobalRuleScope,
 )
-from talktoharnesses.providers.registry import AdapterRegistry
-from talktoharnesses.runtime.manager import RuntimeManager
 
 
 def _now() -> datetime:
@@ -126,19 +121,20 @@ def auth_header(user: Any) -> str:
 
 
 @pytest.fixture
-def service(db: Any) -> Any:
-    reset_service_for_tests()
-    persistence = DjangoPersistence()
-    registry = AdapterRegistry()
-    broker = InProcessCommittedEventBroker(poll_interval=10.0, keepalive_interval=30.0)
-    runtime = RuntimeManager(persistence, registry, clock=_now)
-    svc = TalkToHarnessesService(persistence, registry, broker, _now, runtime)
-    svc._started = True  # type: ignore[attr-defined]
-    svc._worker_id = "test"  # type: ignore[attr-defined]
-    mark_worker_ready(svc)
-    asgi_mod._service = svc  # type: ignore[attr-defined]
-    yield svc
-    reset_service_for_tests()
+def conversation_id(service: TalkToHarnessesService, auth_header: str) -> UUID:
+    """A conversation the ``auth_header`` user owns on an idle Grok harness."""
+    owner = owner_id_for_user(authenticate_bearer_sync(auth_header))
+
+    async def setup() -> UUID:
+        h = await service.create_harness(
+            owner,
+            name="h",
+            configuration=HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp"),
+        )
+        snap = await service.create_conversation(owner, h.id)
+        return snap.detail.conversation.id
+
+    return asyncio.run(setup())
 
 
 def _post_json(client: Client, path: str, payload: dict[str, Any], **headers: str) -> Any:
@@ -226,9 +222,40 @@ def test_create_harness_and_conversation(service: TalkToHarnessesService, auth_h
     assert "executable_path" not in fetched.json()["configuration"]
 
 
-@pytest.mark.django_db(transaction=True)
-def test_create_harness_rejects_executable_path(
-    service: TalkToHarnessesService, auth_header: str
+_MCP_SERVERS = [
+    {
+        "name": "memory",
+        "url": "http://127.0.0.1:8001/mcp/projects/7/memory",
+        "headers": [{"name": "Authorization", "value": "Bearer tok"}],
+    }
+]
+
+
+@pytest.mark.parametrize(
+    ("configuration", "field", "expected"),
+    [
+        pytest.param({"kind": "grok", "yolo": True}, "yolo", True, id="yolo"),
+        pytest.param(
+            {"kind": "grok", "service_tier": "priority"},
+            "service_tier",
+            "priority",
+            id="service-tier",
+        ),
+        pytest.param(
+            {"kind": "claude", "mcp_servers": _MCP_SERVERS},
+            "mcp_servers",
+            _MCP_SERVERS,
+            id="mcp-servers",
+        ),
+        pytest.param({"kind": "claude"}, "isolation_key", None, id="unset-isolation-key"),
+    ],
+)
+def test_create_harness_configuration_round_trip(
+    service: TalkToHarnessesService,
+    auth_header: str,
+    configuration: dict[str, Any],
+    field: str,
+    expected: Any,
 ) -> None:
     del service
     client = Client()
@@ -236,145 +263,47 @@ def test_create_harness_rejects_executable_path(
         client,
         "/api/v1/harnesses",
         {
-            "name": "local-grok",
-            "configuration": {
-                "kind": "grok",
-                "working_directory": "/tmp/ws",
-                "executable_path": "/usr/bin/grok",
-            },
-        },
-        HTTP_AUTHORIZATION=auth_header,
-    )
-    assert create.status_code == 422
-
-
-@pytest.mark.django_db(transaction=True)
-def test_create_harness_yolo_round_trip(service: TalkToHarnessesService, auth_header: str) -> None:
-    del service
-    client = Client()
-    create = _post_json(
-        client,
-        "/api/v1/harnesses",
-        {
-            "name": "yolo-grok",
-            "configuration": {
-                "kind": "grok",
-                "working_directory": "/tmp/ws",
-                "yolo": True,
-            },
+            "name": "round-trip",
+            "configuration": {"working_directory": "/tmp/ws", **configuration},
         },
         HTTP_AUTHORIZATION=auth_header,
     )
     assert create.status_code == 201, create.content
-    body = create.json()
-    assert body["configuration"]["yolo"] is True
-    fetched = client.get(
-        f"/api/v1/harnesses/{body['id']}",
-        HTTP_AUTHORIZATION=auth_header,
-    )
+    created = create.json()["configuration"][field]
+    fetched = client.get(f"/api/v1/harnesses/{create.json()['id']}", HTTP_AUTHORIZATION=auth_header)
     assert fetched.status_code == 200
-    assert fetched.json()["configuration"]["yolo"] is True
+    stored = fetched.json()["configuration"][field]
+    for value in (created, stored):
+        assert value == expected
+        assert type(value) is type(expected)
 
 
-def test_create_harness_service_tier_round_trip(
-    service: TalkToHarnessesService, auth_header: str
-) -> None:
-    del service
-    client = Client()
-    create = _post_json(
-        client,
-        "/api/v1/harnesses",
-        {
-            "name": "fast-grok",
-            "configuration": {
-                "kind": "grok",
-                "working_directory": "/tmp/ws",
-                "service_tier": "priority",
-            },
-        },
-        HTTP_AUTHORIZATION=auth_header,
-    )
-    assert create.status_code == 201, create.content
-    body = create.json()
-    assert body["configuration"]["service_tier"] == "priority"
-    fetched = client.get(f"/api/v1/harnesses/{body['id']}", HTTP_AUTHORIZATION=auth_header)
-    assert fetched.status_code == 200
-    assert fetched.json()["configuration"]["service_tier"] == "priority"
-
-
-def test_create_harness_mcp_servers_round_trip(
-    service: TalkToHarnessesService, auth_header: str
-) -> None:
-    del service
-    client = Client()
-    servers = [
-        {
-            "name": "memory",
-            "url": "http://127.0.0.1:8001/mcp/projects/7/memory",
-            "headers": [{"name": "Authorization", "value": "Bearer tok"}],
-        }
-    ]
-    create = _post_json(
-        client,
-        "/api/v1/harnesses",
-        {
-            "name": "mcp-claude",
-            "configuration": {
-                "kind": "claude",
-                "working_directory": "/tmp/ws",
-                "mcp_servers": servers,
-            },
-        },
-        HTTP_AUTHORIZATION=auth_header,
-    )
-    assert create.status_code == 201, create.content
-    body = create.json()
-    assert body["configuration"]["mcp_servers"] == servers
-    fetched = client.get(
-        f"/api/v1/harnesses/{body['id']}",
-        HTTP_AUTHORIZATION=auth_header,
-    )
-    assert fetched.status_code == 200
-    assert fetched.json()["configuration"]["mcp_servers"] == servers
-
-
-def test_create_harness_rejects_non_http_mcp_server(
-    service: TalkToHarnessesService, auth_header: str
+@pytest.mark.parametrize(
+    "configuration",
+    [
+        pytest.param(
+            {"kind": "grok", "executable_path": "/usr/bin/grok"},
+            id="executable-path",
+        ),
+        pytest.param(
+            {"kind": "claude", "mcp_servers": [{"name": "memory", "url": "stdio://not-allowed"}]},
+            id="non-http-mcp-server",
+        ),
+        # Without a sandbox policy every harness of a kind shares one sandbox,
+        # so no isolation key can be honoured.
+        pytest.param({"kind": "claude", "isolation_key": "person-1"}, id="isolation-key"),
+        pytest.param({"kind": "claude", "isolation_key": "has space"}, id="isolation-key-space"),
+        pytest.param({"kind": "claude", "isolation_key": ""}, id="isolation-key-empty"),
+    ],
+)
+def test_create_harness_rejects_an_invalid_configuration(
+    service: TalkToHarnessesService, auth_header: str, configuration: dict[str, Any]
 ) -> None:
     del service
     response = _post_json(
         Client(),
         "/api/v1/harnesses",
-        {
-            "name": "bad-mcp",
-            "configuration": {
-                "kind": "claude",
-                "working_directory": "/tmp/ws",
-                "mcp_servers": [{"name": "memory", "url": "stdio://not-allowed"}],
-            },
-        },
-        HTTP_AUTHORIZATION=auth_header,
-    )
-    assert response.status_code == 422, response.content
-
-
-@pytest.mark.parametrize("isolation_key", ["person-1", "has space", ""])
-def test_create_harness_rejects_an_isolation_key_it_cannot_honour(
-    service: TalkToHarnessesService, auth_header: str, isolation_key: str
-) -> None:
-    # Without a sandbox policy every harness of a kind shares one sandbox.
-    del service
-    response = _post_json(
-        Client(),
-        "/api/v1/harnesses",
-        {
-            "name": "keyed-claude",
-            "configuration": {
-                "kind": "claude",
-                "working_directory": "/tmp/ws",
-                "isolation_key": isolation_key,
-            },
-        },
+        {"name": "invalid", "configuration": {"working_directory": "/tmp/ws", **configuration}},
         HTTP_AUTHORIZATION=auth_header,
     )
     assert response.status_code == 422, response.content
@@ -420,30 +349,12 @@ def test_create_harness_keeps_an_isolation_key_with_a_sandbox_policy(
     assert fetched.json()["configuration"]["isolation_key"] == "person-1"
 
 
-def test_harness_configuration_names_an_unset_isolation_key(
-    service: TalkToHarnessesService, auth_header: str
-) -> None:
-    del service
-    client = Client()
-    create = _post_json(
-        client,
-        "/api/v1/harnesses",
-        {"name": "plain", "configuration": {"kind": "claude", "working_directory": "/tmp/ws"}},
-        HTTP_AUTHORIZATION=auth_header,
-    )
-    assert create.status_code == 201, create.content
-    fetched = client.get(f"/api/v1/harnesses/{create.json()['id']}", HTTP_AUTHORIZATION=auth_header)
-    assert fetched.json()["configuration"]["isolation_key"] is None
-
-
 @pytest.mark.django_db(transaction=True)
 def test_harness_models_returns_persisted_probe_models(
     service: TalkToHarnessesService, auth_header: str
 ) -> None:
     user = authenticate_bearer_sync(auth_header)
     owner = owner_id_for_user(user)
-
-    import asyncio
 
     async def setup() -> UUID:
         harness = await service.create_harness(
@@ -550,25 +461,9 @@ def test_delete_harness_with_active_turn_returns_conflict(
 
 
 @pytest.mark.django_db(transaction=True)
-def test_submit_turn_requires_idempotency_key(
-    service: TalkToHarnessesService, auth_header: str
-) -> None:
+def test_submit_turn_requires_idempotency_key(auth_header: str, conversation_id: UUID) -> None:
     client = Client()
-    user = authenticate_bearer_sync(auth_header)
-    owner = owner_id_for_user(user)
-
-    import asyncio
-
-    async def setup() -> UUID:
-        h = await service.create_harness(
-            owner,
-            name="h",
-            configuration=HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp"),
-        )
-        snap = await service.create_conversation(owner, h.id)
-        return snap.detail.conversation.id
-
-    cid = asyncio.run(setup())
+    cid = conversation_id
     missing = _post_json(
         client,
         f"/api/v1/conversations/{cid}/turns",
@@ -591,23 +486,10 @@ def test_submit_turn_requires_idempotency_key(
 
 @pytest.mark.django_db(transaction=True)
 def test_submit_turn_is_refused_while_worker_is_not_ready(
-    service: TalkToHarnessesService, auth_header: str
+    service: TalkToHarnessesService, auth_header: str, conversation_id: UUID
 ) -> None:
     client = Client()
-    owner = owner_id_for_user(authenticate_bearer_sync(auth_header))
-
-    import asyncio
-
-    async def setup() -> UUID:
-        h = await service.create_harness(
-            owner,
-            name="h",
-            configuration=HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp"),
-        )
-        snap = await service.create_conversation(owner, h.id)
-        return snap.detail.conversation.id
-
-    cid = asyncio.run(setup())
+    cid = conversation_id
     service.coordinator._lease_healthy = False  # type: ignore[attr-defined]
 
     refused = client.post(
@@ -627,8 +509,6 @@ def test_switch_harness_accepts_command(service: TalkToHarnessesService, auth_he
     client = Client()
     user = authenticate_bearer_sync(auth_header)
     owner = owner_id_for_user(user)
-
-    import asyncio
 
     async def setup() -> tuple[UUID, UUID]:
         source = await service.create_harness(
@@ -680,8 +560,6 @@ def test_refresh_sandbox_policy_route(
     client = Client()
     owner = owner_id_for_user(authenticate_bearer_sync(auth_header))
     service._sandbox_policies = DjangoSandboxPolicyStore()  # type: ignore[attr-defined]
-
-    import asyncio
 
     async def setup() -> tuple[UUID, UUID]:
         first = await service.save_sandbox_policy(
@@ -740,23 +618,9 @@ def test_token_rotate_and_revoke(service: TalkToHarnessesService, user: Any) -> 
 
 
 @pytest.mark.django_db(transaction=True)
-def test_sse_headers_and_sync_frame(service: TalkToHarnessesService, auth_header: str) -> None:
+def test_sse_headers_and_sync_frame(auth_header: str, conversation_id: UUID) -> None:
     client = Client()
-    user = authenticate_bearer_sync(auth_header)
-    owner = owner_id_for_user(user)
-
-    import asyncio
-
-    async def setup() -> UUID:
-        h = await service.create_harness(
-            owner,
-            name="h",
-            configuration=HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp"),
-        )
-        snap = await service.create_conversation(owner, h.id)
-        return snap.detail.conversation.id
-
-    cid = asyncio.run(setup())
+    cid = conversation_id
     missing = client.get(
         f"/api/v1/conversations/{UUID(int=0)}/events",
         HTTP_AUTHORIZATION=auth_header,
@@ -775,20 +639,12 @@ def test_sse_headers_and_sync_frame(service: TalkToHarnessesService, auth_header
 
 
 @pytest.mark.django_db(transaction=True)
-def test_close_runtime_route(service: TalkToHarnessesService, auth_header: str, user: Any) -> None:
+def test_close_runtime_route(
+    service: TalkToHarnessesService, auth_header: str, user: Any, conversation_id: UUID
+) -> None:
     client = Client()
     owner = owner_id_for_user(user)
-
-    async def setup() -> UUID:
-        config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
-        h = await service.create_harness(owner, name="h", configuration=config)
-        snap = await service.create_conversation(owner, h.id)
-        return snap.detail.conversation.id
-
-    import asyncio
-
-    cid = asyncio.run(setup())
-    path = f"/api/v1/conversations/{cid}/runtime/close"
+    path = f"/api/v1/conversations/{conversation_id}/runtime/close"
 
     assert client.post(path).status_code == 401
 
@@ -802,7 +658,7 @@ def test_close_runtime_route(service: TalkToHarnessesService, auth_header: str, 
     assert invalid.status_code == 422, invalid.content
 
     # A queued turn counts as busy: the runtime is about to be needed.
-    asyncio.run(service.submit_turn(owner, cid, prompt="go", idempotency_key="s1"))
+    asyncio.run(service.submit_turn(owner, conversation_id, prompt="go", idempotency_key="s1"))
     busy = client.post(path, HTTP_AUTHORIZATION=auth_header)
     assert busy.status_code == 409, busy.content
     assert busy.json()["code"] == "conversation_busy"

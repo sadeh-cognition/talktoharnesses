@@ -1011,14 +1011,6 @@ async def test_bridge_closes_connections_from_anyone_but_the_peer(tmp_path: Path
     assert reached == []
 
 
-def test_interfaces_include_the_loopback_network() -> None:
-    import ipaddress
-
-    from talktoharnesses.gateway.server import interface_networks
-
-    assert ipaddress.IPv4Interface("127.0.0.1/8") in interface_networks()
-
-
 async def test_services_listen_where_the_split_is(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

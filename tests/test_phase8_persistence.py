@@ -238,36 +238,6 @@ async def test_prune_deletes_expired_turns_rotates_session_and_retitles() -> Non
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
-async def test_rotation_commits_update_the_active_binding_row() -> None:
-    persistence = DjangoPersistence()
-    state = idle_state()
-    assert state.binding is not None
-    await persistence.save_snapshot(state)
-    version = state.conversation.version
-
-    await persistence.commit_session_rotation(
-        state.conversation.id,
-        version,
-        native_session_id="native-2",
-        session_model="model-2",
-        launch_snapshot=None,
-    )
-    rotated = await ConversationBindingRecord.objects.aget(binding_id=state.binding.id)
-    assert rotated.native_session_id == "native-2"
-    assert rotated.requires_session_recreation is False
-    assert rotated.session_model == "model-2"
-
-    await persistence.commit_rotation_requires_recreation(state.conversation.id, version)
-    marked = await ConversationBindingRecord.objects.aget(binding_id=state.binding.id)
-    assert marked.requires_session_recreation is True
-
-    with pytest.raises(DomainError) as exc_info:
-        await persistence.commit_rotation_requires_recreation(state.conversation.id, version + 1)
-    assert exc_info.value.code is ErrorCode.OPTIMISTIC_CONFLICT
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.asyncio
 async def test_prune_cancels_expired_waiting_turn() -> None:
     persistence = DjangoPersistence()
     state = idle_state()

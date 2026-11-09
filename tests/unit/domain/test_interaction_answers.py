@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
-from uuid import UUID, uuid4
+from typing import Any
 
 import pytest
 
@@ -46,12 +47,10 @@ def _running() -> TransitionResult:
 def _approval(
     state: ConversationState,
     *,
-    id: UUID | None = None,
     request: ApprovalRequestPayload | None = None,
 ) -> PendingInteraction:
     assert state.active_turn is not None
     return PendingInteraction(
-        id=id or uuid4(),
         conversation_id=state.conversation.id,
         turn_id=state.active_turn.id,
         kind=InteractionKind.APPROVAL,
@@ -64,77 +63,86 @@ def _approval(
     )
 
 
-def test_approval_rejects_structured_answers() -> None:
-    r = _running()
-    i = _approval(r.state)
-    r = request_interaction(r.state, i, now=_now())
-    with pytest.raises(DomainError) as exc:
-        submit_interaction_answer(
-            r.state,
-            InteractionAnswer(
-                interaction_id=i.id,
-                decision=ApprovalDecision.ALLOW_ONCE,
-                answers={"q": "a"},
-            ),
-            now=_now(),
-        )
-    assert exc.value.code is ErrorCode.INVALID_STATE
-
-
-def test_approval_requires_decision() -> None:
-    r = _running()
-    i = _approval(r.state)
-    r = request_interaction(r.state, i, now=_now())
-    with pytest.raises(DomainError) as exc:
-        submit_interaction_answer(
-            r.state,
-            InteractionAnswer(interaction_id=i.id, decision=None),
-            now=_now(),
-        )
-    assert exc.value.code is ErrorCode.INVALID_STATE
-
-
-def test_structured_question_rejects_decision() -> None:
-    r = _running()
-    i = PendingInteraction(
-        conversation_id=r.state.conversation.id,
-        turn_id=r.state.active_turn.id,  # type: ignore[union-attr]
+def _question(
+    state: ConversationState,
+    *,
+    options: tuple[CanonicalQuestionOption, ...] = (),
+) -> PendingInteraction:
+    assert state.active_turn is not None
+    return PendingInteraction(
+        conversation_id=state.conversation.id,
+        turn_id=state.active_turn.id,
         kind=InteractionKind.STRUCTURED_QUESTION,
         request=StructuredQuestionPayload(
-            questions=(CanonicalQuestion(id="q1", question="Proceed?"),)
+            questions=(CanonicalQuestion(id="q1", question="Proceed?", options=options),)
         ),
         created_at=_now(),
     )
-    r = request_interaction(r.state, i, now=_now())
-    with pytest.raises(DomainError) as exc:
-        submit_interaction_answer(
-            r.state,
-            InteractionAnswer(
-                interaction_id=i.id,
-                decision=ApprovalDecision.ALLOW_ONCE,
-                answers={"q1": "yes"},
-            ),
-            now=_now(),
-        )
-    assert exc.value.code is ErrorCode.INVALID_STATE
 
 
-def test_structured_question_requires_answers() -> None:
-    r = _running()
-    i = PendingInteraction(
-        conversation_id=r.state.conversation.id,
-        turn_id=r.state.active_turn.id,  # type: ignore[union-attr]
-        kind=InteractionKind.STRUCTURED_QUESTION,
-        request=StructuredQuestionPayload(
-            questions=(CanonicalQuestion(id="q1", question="Proceed?"),)
-        ),
-        created_at=_now(),
+def _approval_offering_only_deny(state: ConversationState) -> PendingInteraction:
+    return _approval(
+        state, request=ApprovalRequestPayload(available_decisions=(ApprovalDecision.DENY,))
     )
+
+
+def _approval_advertising_no_decisions(state: ConversationState) -> PendingInteraction:
+    return _approval(state, request=ApprovalRequestPayload(summary="manual only"))
+
+
+@pytest.mark.parametrize(
+    ("build", "fields", "message"),
+    [
+        pytest.param(
+            _approval,
+            {"decision": ApprovalDecision.ALLOW_ONCE, "answers": {"q": "a"}},
+            "cannot include structured answers",
+            id="approval-with-structured-answers",
+        ),
+        pytest.param(
+            _approval,
+            {"decision": None},
+            "requires a decision",
+            id="approval-without-decision",
+        ),
+        pytest.param(
+            _question,
+            {"decision": ApprovalDecision.ALLOW_ONCE, "answers": {"q1": "yes"}},
+            "cannot include an approval decision",
+            id="question-with-decision",
+        ),
+        pytest.param(
+            _question,
+            {"answers": None},
+            "requires answers",
+            id="question-without-answers",
+        ),
+        pytest.param(
+            _approval_offering_only_deny,
+            {"decision": ApprovalDecision.ALLOW_ONCE},
+            "not available",
+            id="decision-not-offered",
+        ),
+        pytest.param(
+            _approval_advertising_no_decisions,
+            {"decision": ApprovalDecision.ALLOW_ONCE},
+            "not available",
+            id="no-decisions-advertised",
+        ),
+    ],
+)
+def test_answer_of_the_wrong_shape_is_rejected(
+    build: Callable[[ConversationState], PendingInteraction],
+    fields: dict[str, Any],
+    message: str,
+) -> None:
+    r = _running()
+    i = build(r.state)
     r = request_interaction(r.state, i, now=_now())
-    with pytest.raises(DomainError) as exc:
+    with pytest.raises(DomainError, match=message) as exc:
         submit_interaction_answer(
             r.state,
-            InteractionAnswer(interaction_id=i.id, answers=None),
+            InteractionAnswer(interaction_id=i.id, **fields),
             now=_now(),
         )
     assert exc.value.code is ErrorCode.INVALID_STATE
@@ -142,15 +150,7 @@ def test_structured_question_requires_answers() -> None:
 
 def test_structured_question_submit_succeeds() -> None:
     r = _running()
-    i = PendingInteraction(
-        conversation_id=r.state.conversation.id,
-        turn_id=r.state.active_turn.id,  # type: ignore[union-attr]
-        kind=InteractionKind.STRUCTURED_QUESTION,
-        request=StructuredQuestionPayload(
-            questions=(CanonicalQuestion(id="q1", question="Proceed?"),)
-        ),
-        created_at=_now(),
-    )
+    i = _question(r.state)
     r = request_interaction(r.state, i, now=_now())
     r = submit_interaction_answer(
         r.state,
@@ -164,21 +164,7 @@ def test_structured_question_submit_succeeds() -> None:
 
 def test_invalid_structured_answer_does_not_resolve_interaction() -> None:
     r = _running()
-    i = PendingInteraction(
-        conversation_id=r.state.conversation.id,
-        turn_id=r.state.active_turn.id,  # type: ignore[union-attr]
-        kind=InteractionKind.STRUCTURED_QUESTION,
-        request=StructuredQuestionPayload(
-            questions=(
-                CanonicalQuestion(
-                    id="q1",
-                    question="Proceed?",
-                    options=(CanonicalQuestionOption(label="Yes", value="yes"),),
-                ),
-            ),
-        ),
-        created_at=_now(),
-    )
+    i = _question(r.state, options=(CanonicalQuestionOption(label="Yes", value="yes"),))
     requested = request_interaction(r.state, i, now=_now())
 
     with pytest.raises(DomainError, match="received an invalid option"):
@@ -190,44 +176,6 @@ def test_invalid_structured_answer_does_not_resolve_interaction() -> None:
 
     assert requested.state.interactions[i.id].status is InteractionStatus.PENDING
     assert i.id not in requested.state.answers
-
-
-def test_unavailable_decision_rejected() -> None:
-    r = _running()
-    i = _approval(
-        r.state,
-        request=ApprovalRequestPayload(available_decisions=(ApprovalDecision.DENY,)),
-    )
-    r = request_interaction(r.state, i, now=_now())
-    with pytest.raises(DomainError) as exc:
-        submit_interaction_answer(
-            r.state,
-            InteractionAnswer(interaction_id=i.id, decision=ApprovalDecision.ALLOW_ONCE),
-            now=_now(),
-        )
-    assert exc.value.code is ErrorCode.INVALID_STATE
-
-
-def test_resolve_one_of_many_keeps_waiting() -> None:
-    r = _running()
-    i1 = _approval(r.state)
-    i2 = _approval(r.state, id=uuid4())
-    r = request_interaction(r.state, i1, now=_now())
-    r = request_interaction(r.state, i2, now=_now())
-    r = submit_interaction_answer(
-        r.state,
-        InteractionAnswer(interaction_id=i1.id, decision=ApprovalDecision.ALLOW_ONCE),
-        now=_now(),
-    )
-    assert r.state.active_turn is not None
-    assert r.state.active_turn.status is TurnStatus.WAITING
-    r = submit_interaction_answer(
-        r.state,
-        InteractionAnswer(interaction_id=i2.id, decision=ApprovalDecision.DENY),
-        now=_now(),
-    )
-    assert r.state.active_turn is not None
-    assert r.state.active_turn.status is TurnStatus.RUNNING
 
 
 def test_cancel_open_is_idempotent_when_none_open() -> None:

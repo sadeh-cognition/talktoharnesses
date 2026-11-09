@@ -151,9 +151,9 @@ usage requirement.
 - `tests/unit/live/test_helpers.py`
 - `tth-types/tests/test_usage.py`
 - `tests/unit/application/test_observability.py`
-- `tests/live/test_grok_live.py`, `test_cursor_live.py`, `test_codex_live.py`,
-  `test_claude_live.py`, `test_opencode_live.py`, and
-  `test_prime_agent_live.py`
+- `tests/live/test_grok_sandbox_live.py`, `test_cursor_sandbox_live.py`,
+  `test_codex_sandbox_live.py`, `test_claude_sandbox_live.py`,
+  `test_opencode_sandbox_live.py`, and `test_prime_agent_sandbox_live.py`
 - Cursor live verification on `2026.08.04-aaa8809`,
   `2026.08.11-e8db854`, and `2026.08.25-3e8eec8` fails at the shared
   pre-terminal `usage_updated` assertion.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -19,6 +20,7 @@ from talktoharnesses.domain import (
     HarnessKind,
     InteractionKind,
     LaunchSnapshot,
+    TransitionResult,
     TurnStatus,
     apply_steer,
     cancel_queued_prompt,
@@ -103,6 +105,23 @@ def _idle(*, steer: bool = False) -> ConversationState:
     )
 
 
+def _running(*, steer: bool = False) -> TransitionResult:
+    """An idle conversation whose first turn was submitted and started."""
+    r = submit_turn(_idle(steer=steer), prompt="x", idempotency_key="a", now=_now())
+    return start_turn(r.state, now=_now())
+
+
+def _approval(state: ConversationState, **request: Any) -> PendingInteraction:
+    assert state.active_turn is not None
+    return PendingInteraction(
+        conversation_id=state.conversation.id,
+        turn_id=state.active_turn.id,
+        kind=InteractionKind.APPROVAL,
+        request=ApprovalRequestPayload(**request),
+        created_at=_now(),
+    )
+
+
 def test_submit_queues_when_idle() -> None:
     state = _idle()
     result = submit_turn(state, prompt="hello", idempotency_key="k1", now=_now())
@@ -125,9 +144,7 @@ def test_idempotent_submit_returns_same_command() -> None:
 
 
 def test_start_turn_enforces_one_active() -> None:
-    state = _idle()
-    r = submit_turn(state, prompt="go", idempotency_key="k", now=_now())
-    r = start_turn(r.state, now=_now())
+    r = _running()
     assert r.state.active_turn is not None
     assert r.state.active_turn.status is TurnStatus.RUNNING
     assert r.state.conversation.status is ConversationStatus.RUNNING
@@ -137,9 +154,7 @@ def test_start_turn_enforces_one_active() -> None:
 
 
 def test_coalesce_queued_prompts() -> None:
-    state = _idle()
-    r = submit_turn(state, prompt="one", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
+    r = _running()
     # second submit while running without steer -> queue
     r = submit_turn(r.state, prompt="two", idempotency_key="b", now=_now())
     r = submit_turn(r.state, prompt="three", idempotency_key="c", now=_now())
@@ -149,9 +164,7 @@ def test_coalesce_queued_prompts() -> None:
 
 
 def test_edit_and_cancel_queued() -> None:
-    state = _idle()
-    r = submit_turn(state, prompt="old", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
+    r = _running()
     r = submit_turn(r.state, prompt="queued", idempotency_key="b", now=_now())
     r = edit_queued_prompt(r.state, prompt="edited", now=_now())
     assert r.state.queued_user_text == "edited"
@@ -167,9 +180,7 @@ def test_edit_and_cancel_queued() -> None:
 
 
 def test_steer_success_and_fallback() -> None:
-    state = _idle(steer=True)
-    r = submit_turn(state, prompt="start", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
+    r = _running(steer=True)
     r = apply_steer(
         r.state,
         prompt="steer me",
@@ -193,17 +204,13 @@ def test_steer_success_and_fallback() -> None:
 
 
 def test_submit_auto_steer_when_supported() -> None:
-    state = _idle(steer=True)
-    r = submit_turn(state, prompt="start", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
+    r = _running(steer=True)
     r = submit_turn(r.state, prompt="nudge", idempotency_key="b", now=_now())
     assert any(e.payload.type == "turn_steering" for e in r.events)
 
 
 def test_complete_without_assistant_message() -> None:
-    state = _idle()
-    r = submit_turn(state, prompt="x", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
+    r = _running()
     r = complete_turn(r.state, now=_now(), has_assistant_message=False)
     assert r.state.active_turn is None
     assert r.state.conversation.status is ConversationStatus.IDLE
@@ -212,9 +219,7 @@ def test_complete_without_assistant_message() -> None:
 
 
 def test_completed_turn_with_queued_work_is_not_reap_eligible() -> None:
-    state = _idle()
-    r = submit_turn(state, prompt="active", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
+    r = _running()
     r = submit_turn(r.state, prompt="queued", idempotency_key="b", now=_now())
     r = complete_turn(r.state, now=_now())
     assert r.state.queued_turn is not None
@@ -224,9 +229,7 @@ def test_completed_turn_with_queued_work_is_not_reap_eligible() -> None:
 
 
 def test_background_activity_after_completion() -> None:
-    state = _idle()
-    r = submit_turn(state, prompt="x", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
+    r = _running()
     turn_id = r.state.active_turn.id  # type: ignore[union-attr]
     r = register_activity(r.state, parent_turn_id=turn_id, now=_now(), title="sub")
     r = complete_turn(r.state, now=_now())
@@ -239,20 +242,12 @@ def test_background_activity_after_completion() -> None:
 
 
 def test_interaction_draft_and_first_write_wins() -> None:
-    state = _idle()
-    r = submit_turn(state, prompt="x", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
-    turn_id = r.state.active_turn.id  # type: ignore[union-attr]
-    interaction = PendingInteraction(
-        conversation_id=r.state.conversation.id,
-        turn_id=turn_id,
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(
-            tool_name="Bash",
-            command_args=("ls",),
-            available_decisions=tuple(ApprovalDecision),
-        ),
-        created_at=_now(),
+    r = _running()
+    interaction = _approval(
+        r.state,
+        tool_name="Bash",
+        command_args=("ls",),
+        available_decisions=tuple(ApprovalDecision),
     )
     r = request_interaction(r.state, interaction, now=_now())
     assert r.state.active_turn is not None
@@ -266,7 +261,9 @@ def test_interaction_draft_and_first_write_wins() -> None:
     )
     r = submit_interaction_answer(r.state, first, now=_now())
     assert interaction.id in r.state.answers
+    # The broker, not the transition, releases the answer_interaction command.
     assert r.command is None
+    assert r.events[-1].type == "interaction_resolved"
     second = InteractionAnswer(
         interaction_id=interaction.id,
         decision=ApprovalDecision.DENY,
@@ -276,52 +273,10 @@ def test_interaction_draft_and_first_write_wins() -> None:
     assert r2.state.answers[interaction.id].decision is ApprovalDecision.ALLOW_ONCE
 
 
-def test_approval_with_no_advertised_decisions_rejects_answer() -> None:
-    state = _idle()
-    r = submit_turn(state, prompt="x", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
-    interaction = PendingInteraction(
-        conversation_id=r.state.conversation.id,
-        turn_id=r.state.active_turn.id,  # type: ignore[union-attr]
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(summary="manual only"),
-        created_at=_now(),
-    )
-    r = request_interaction(r.state, interaction, now=_now())
-
-    with pytest.raises(DomainError) as exc:
-        submit_interaction_answer(
-            r.state,
-            InteractionAnswer(
-                interaction_id=interaction.id,
-                decision=ApprovalDecision.ALLOW_ONCE,
-            ),
-            now=_now(),
-        )
-
-    assert exc.value.code is ErrorCode.INVALID_STATE
-
-
 def test_multiple_interactions_keep_waiting_until_last() -> None:
-
-    state = _idle()
-    r = submit_turn(state, prompt="x", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
-    turn_id = r.state.active_turn.id  # type: ignore[union-attr]
-    i1 = PendingInteraction(
-        conversation_id=r.state.conversation.id,
-        turn_id=turn_id,
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(summary="one", available_decisions=tuple(ApprovalDecision)),
-        created_at=_now(),
-    )
-    i2 = PendingInteraction(
-        conversation_id=r.state.conversation.id,
-        turn_id=turn_id,
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(summary="two", available_decisions=tuple(ApprovalDecision)),
-        created_at=_now(),
-    )
+    r = _running()
+    i1 = _approval(r.state, summary="one", available_decisions=tuple(ApprovalDecision))
+    i2 = _approval(r.state, summary="two", available_decisions=tuple(ApprovalDecision))
     r = request_interaction(r.state, i1, now=_now())
     r = request_interaction(r.state, i2, now=_now())
     assert r.state.active_turn is not None
@@ -343,45 +298,20 @@ def test_multiple_interactions_keep_waiting_until_last() -> None:
 
 
 def test_duplicate_request_idempotent_conflict_rejected() -> None:
-    state = _idle()
-    r = submit_turn(state, prompt="x", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
-    turn_id = r.state.active_turn.id  # type: ignore[union-attr]
-    i = PendingInteraction(
-        conversation_id=r.state.conversation.id,
-        turn_id=turn_id,
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(summary="same"),
-        created_at=_now(),
-    )
+    r = _running()
+    i = _approval(r.state, summary="same")
     r = request_interaction(r.state, i, now=_now())
     again = request_interaction(r.state, i, now=_now())
     assert again.events == ()
-    conflict = PendingInteraction(
-        id=i.id,
-        conversation_id=r.state.conversation.id,
-        turn_id=turn_id,
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(summary="different"),
-        created_at=_now(),
-    )
+    conflict = i.model_copy(update={"request": ApprovalRequestPayload(summary="different")})
     with pytest.raises(DomainError) as exc:
         request_interaction(r.state, conflict, now=_now())
     assert exc.value.code is ErrorCode.INVALID_STATE
 
 
 def test_interrupt_cancels_open_interactions() -> None:
-    state = _idle()
-    r = submit_turn(state, prompt="x", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
-    turn_id = r.state.active_turn.id  # type: ignore[union-attr]
-    i = PendingInteraction(
-        conversation_id=r.state.conversation.id,
-        turn_id=turn_id,
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(summary="pending"),
-        created_at=_now(),
-    )
+    r = _running()
+    i = _approval(r.state, summary="pending")
     r = request_interaction(r.state, i, now=_now())
     r = interrupt_turn(r.state, now=_now(), reason="user")
     assert r.state.interactions[i.id].status.value == "cancelled"
@@ -391,9 +321,7 @@ def test_interrupt_cancels_open_interactions() -> None:
 
 @pytest.mark.parametrize("foreign_field", ["conversation", "turn"])
 def test_interaction_for_different_aggregate_is_rejected(foreign_field: str) -> None:
-    state = _idle()
-    r = submit_turn(state, prompt="x", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
+    r = _running()
     assert r.state.active_turn is not None
     interaction = PendingInteraction(
         conversation_id=(uuid4() if foreign_field == "conversation" else r.state.conversation.id),
@@ -410,9 +338,7 @@ def test_interaction_for_different_aggregate_is_rejected(foreign_field: str) -> 
 
 
 def test_interrupt_fail_outcome_unknown() -> None:
-    state = _idle()
-    r = submit_turn(state, prompt="x", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
+    r = _running()
     r = interrupt_turn(r.state, now=_now(), reason="user")
     assert r.events[-1].payload.type == "turn_interrupted"
 
@@ -428,18 +354,8 @@ def test_interrupt_fail_outcome_unknown() -> None:
 
 
 def test_fail_queued_turn_preserves_active_turn_and_interaction() -> None:
-    active = start_turn(
-        submit_turn(_idle(), prompt="active", idempotency_key="active", now=_now()).state,
-        now=_now(),
-    )
-    assert active.state.active_turn is not None
-    interaction = PendingInteraction(
-        conversation_id=active.state.conversation.id,
-        turn_id=active.state.active_turn.id,
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(summary="continue?"),
-        created_at=_now(),
-    )
+    active = _running()
+    interaction = _approval(active.state, summary="continue?")
     waiting = request_interaction(active.state, interaction, now=_now())
     queued = submit_turn(waiting.state, prompt="next", idempotency_key="next", now=_now())
     assert queued.state.queued_turn is not None
@@ -463,9 +379,7 @@ def test_fail_queued_turn_preserves_active_turn_and_interaction() -> None:
 
 
 def test_mode_change_while_active_rejected() -> None:
-    state = _idle()
-    r = submit_turn(state, prompt="x", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
+    r = _running()
     with pytest.raises(DomainError) as ei:
         change_mode(r.state, mode="plan", now=_now())
     assert ei.value.code is ErrorCode.MODE_CHANGE_WHILE_ACTIVE
@@ -584,18 +498,14 @@ def test_fail_session() -> None:
 
 
 def test_reap_blocked_while_active() -> None:
-    state = _idle()
-    r = submit_turn(state, prompt="x", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
+    r = _running()
     with pytest.raises(DomainError) as ei:
         reap_session(r.state, now=_now())
     assert ei.value.code is ErrorCode.INVALID_STATE
 
 
 def test_switch_blocked_while_active() -> None:
-    state = _idle()
-    r = submit_turn(state, prompt="x", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
+    r = _running()
     new_binding = ConversationHarnessBinding(
         conversation_id=r.state.conversation.id,
         kind=HarnessKind.CODEX,

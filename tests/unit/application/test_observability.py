@@ -16,6 +16,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from talktoharnesses.application.observability import (
     ALLOWED_ATTRIBUTE_KEYS,
     ATTR_COMMAND_KIND,
+    ATTR_ERROR_CODE,
     ATTR_OUTCOME,
     ATTR_RECOVERY_TRIGGER,
     HIST_TOKEN_COST,
@@ -25,7 +26,7 @@ from talktoharnesses.application.observability import (
     get_observability,
     reset_observability_for_tests,
 )
-from talktoharnesses.domain.enums import CommandKind, RecoveryAction, RecoveryTrigger
+from talktoharnesses.domain.enums import CommandKind, ErrorCode, RecoveryAction, RecoveryTrigger
 from talktoharnesses.domain.events import (
     ConversationEvent,
     CostUpdatedPayload,
@@ -83,10 +84,12 @@ def test_spans_and_attributes_are_allowlisted() -> None:
             SPAN_WORKER_RECOVERY,
             recovery_trigger=RecoveryTrigger.STARTUP,
             recovery_action=RecoveryAction.NO_ACTION,
+            error_code=ErrorCode.PROTOCOL_ERROR,
             database_system="sqlite",
             operation="recover_owned",
-        ):
-            pass
+        ) as span:
+            # Errors are recorded as their fixed code only, never a message.
+            obs.mark_span_error(span, ErrorCode.PROTOCOL_ERROR)
         with obs.start_span(
             SPAN_COMMAND_DELIVERY,
             command_kind=CommandKind.SUBMIT_TURN,
@@ -98,6 +101,7 @@ def test_spans_and_attributes_are_allowlisted() -> None:
             trigger=RecoveryTrigger.STARTUP,
             action=RecoveryAction.NO_ACTION,
             outcome="no_action",
+            error_code=ErrorCode.PROTOCOL_ERROR,
         )
 
         spans = span_exporter.get_finished_spans()
@@ -108,6 +112,8 @@ def test_spans_and_attributes_are_allowlisted() -> None:
         recovery = next(s for s in spans if s.name == SPAN_WORKER_RECOVERY)
         assert recovery.attributes is not None
         assert recovery.attributes[ATTR_RECOVERY_TRIGGER] == RecoveryTrigger.STARTUP.value
+        assert recovery.attributes[ATTR_ERROR_CODE] == ErrorCode.PROTOCOL_ERROR.value
+        assert recovery.status.description == ErrorCode.PROTOCOL_ERROR.value
         command = next(s for s in spans if s.name == SPAN_COMMAND_DELIVERY)
         assert command.attributes is not None
         assert command.attributes[ATTR_COMMAND_KIND] == CommandKind.SUBMIT_TURN.value

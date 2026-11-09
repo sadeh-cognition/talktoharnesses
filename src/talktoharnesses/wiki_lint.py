@@ -57,6 +57,15 @@ _FRONTMATTER_KEY = re.compile(r"^([a-z][a-z0-9_-]*):(?:\s*(.*))?$")
 _HEADING = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
 _LINK = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 _KEBAB_FILENAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\.md$")
+_TEST_EVIDENCE = re.compile(r"^##\s+Test evidence\s*$(.*?)(?=^##\s|\Z)", re.MULTILINE | re.DOTALL)
+_CODE_SPAN = re.compile(r"`([^`\n]+)`")
+_TEST_NAME = re.compile(r"test_[A-Za-z0-9_]+")
+# A repository-relative path to a Python file; a bare file name is not checked.
+_PY_PATH = re.compile(r"[\w.-]+(?:/[\w.-]+)+\.py")
+_TEST_DEF = re.compile(
+    r"^[ \t]*(?:async[ \t]+)?def[ \t]+(test_[A-Za-z0-9_]+)[ \t]*\(", re.MULTILINE
+)
+_UNSCANNED_DIRS = frozenset({"node_modules", "__pycache__", "build", "dist", "llm-wiki"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,6 +266,55 @@ def _metadata_issues(page: _Page) -> list[WikiLintIssue]:
     return issues
 
 
+def _repository_test_names(repository: Path) -> frozenset[str]:
+    names: set[str] = set()
+    for directory, subdirectories, filenames in os.walk(repository):
+        subdirectories[:] = [
+            name
+            for name in subdirectories
+            if name not in _UNSCANNED_DIRS and not name.startswith(".")
+        ]
+        for filename in filenames:
+            if not filename.endswith(".py"):
+                continue
+            try:
+                text = (Path(directory) / filename).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            names.update(_TEST_DEF.findall(text))
+    return frozenset(names)
+
+
+def _test_evidence_issues(
+    page: _Page, repository: Path, test_names: frozenset[str]
+) -> list[WikiLintIssue]:
+    """Report cited test files and test names the repository no longer has."""
+    issues: list[WikiLintIssue] = []
+    for section in _TEST_EVIDENCE.findall(page.body):
+        for span in _CODE_SPAN.findall(section):
+            path, _, name = span.strip().partition("::")
+            if _PY_PATH.fullmatch(path):
+                if not (repository / path).is_file():
+                    issues.append(
+                        WikiLintIssue(
+                            page.relative_path,
+                            "missing-test-file",
+                            f"test evidence names a missing file: {path}",
+                        )
+                    )
+            else:
+                name = path
+            if _TEST_NAME.fullmatch(name) and name not in test_names:
+                issues.append(
+                    WikiLintIssue(
+                        page.relative_path,
+                        "missing-test",
+                        f"test evidence names a test no file defines: {name}",
+                    )
+                )
+    return issues
+
+
 def _destination_path(page: _Page, destination: str) -> Path | None:
     destination = destination.strip()
     if destination.startswith("<") and destination.endswith(">"):
@@ -271,7 +329,12 @@ def _destination_path(page: _Page, destination: str) -> Path | None:
     return (page.path.parent / destination).resolve()
 
 
-def lint_wiki(root: Path) -> list[WikiLintIssue]:
+def lint_wiki(root: Path, repository: Path | None = None) -> list[WikiLintIssue]:
+    """Lint the vault at ``root``.
+
+    With ``repository``, also check that the code paths and test names cited in
+    each page's test evidence still exist there.
+    """
     t_start = time.perf_counter()
     root = root.resolve()
     if _VERBOSE:
@@ -290,9 +353,13 @@ def lint_wiki(root: Path) -> list[WikiLintIssue]:
     inbound_counts = {path: 0 for path in known_pages}
     titles: dict[str, str] = {}
 
+    test_names = _repository_test_names(repository) if repository is not None else None
+
     link_checks = 0
     for page in pages:
         issues.extend(_metadata_issues(page))
+        if repository is not None and test_names is not None:
+            issues.extend(_test_evidence_issues(page, repository, test_names))
 
         title = page.properties.get("title")
         if isinstance(title, str):

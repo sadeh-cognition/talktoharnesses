@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
-from tests.runtime.conftest import (
+from tests.runtime.fakes import (
     FakeAdapter,
     MemoryPersistence,
     ResumingSdkAdapter,
@@ -27,7 +27,13 @@ from tth_types.process import (
 from tth_types.split_api import ProcessFrame, ProcessSnapshot
 
 from talktoharnesses.domain import DomainError, ErrorCode, HarnessKind, append_events, submit_turn
-from talktoharnesses.domain.enums import ActivityStatus, CommandKind, CommandStatus, ProcessStatus
+from talktoharnesses.domain.enums import (
+    ActivityStatus,
+    CommandKind,
+    CommandStatus,
+    ProcessStatus,
+    RecoveryReasonCode,
+)
 from talktoharnesses.domain.events import ProviderWarningPayload
 from talktoharnesses.domain.models import (
     BackgroundActivity,
@@ -80,7 +86,6 @@ async def test_start_and_close(
     persistence: MemoryPersistence,
     registry: AdapterRegistry,
     short_policy: RuntimePolicy,
-    owned_python: Path,
     workdir: Path,
 ) -> None:
     mgr = RuntimeManager(persistence, registry, policy=short_policy)
@@ -111,7 +116,6 @@ async def test_concurrent_start_same_conversation(
     persistence: MemoryPersistence,
     registry: AdapterRegistry,
     short_policy: RuntimePolicy,
-    owned_python: Path,
 ) -> None:
     mgr = RuntimeManager(persistence, registry, policy=short_policy)
     cid = conversation_id_of(persistence)
@@ -136,7 +140,6 @@ async def test_concurrent_start_same_conversation(
 @pytest.mark.asyncio
 async def test_distinct_adapter_instances(
     short_policy: RuntimePolicy,
-    owned_python: Path,
     workdir: Path,
     now: datetime,
 ) -> None:
@@ -176,7 +179,6 @@ async def test_distinct_adapter_instances(
 async def test_idle_reap_preserves_native_id(
     persistence: MemoryPersistence,
     registry: AdapterRegistry,
-    owned_python: Path,
 ) -> None:
     policy = RuntimePolicy(
         idle_reap=0.2,
@@ -212,7 +214,6 @@ async def test_idle_reap_does_not_close_runtime_after_concurrent_prompt(
     persistence: MemoryPersistence,
     registry: AdapterRegistry,
     short_policy: RuntimePolicy,
-    owned_python: Path,
     now: datetime,
 ) -> None:
     policy = short_policy.model_copy(update={"idle_reap": 60})
@@ -267,7 +268,6 @@ async def test_background_activity_suppresses_reap(
     persistence: MemoryPersistence,
     registry: AdapterRegistry,
     short_policy: RuntimePolicy,
-    owned_python: Path,
     now: datetime,
 ) -> None:
     mgr = RuntimeManager(persistence, registry, policy=short_policy)
@@ -306,7 +306,6 @@ async def test_background_activity_suppresses_reap(
 @pytest.mark.asyncio
 async def test_interrupt_timeout_escalates(
     short_policy: RuntimePolicy,
-    owned_python: Path,
     workdir: Path,
     now: datetime,
 ) -> None:
@@ -339,40 +338,10 @@ async def test_interrupt_timeout_escalates(
 
 
 @pytest.mark.asyncio
-async def test_optimistic_conflict_on_lifecycle(
-    persistence: MemoryPersistence,
-    registry: AdapterRegistry,
-    short_policy: RuntimePolicy,
-    owned_python: Path,
-) -> None:
-    mgr = RuntimeManager(persistence, registry, policy=short_policy)
-    cid = conversation_id_of(persistence)
-    # Corrupt version to force conflict on first process STARTING commit.
-    state = persistence.states[cid]
-    persistence.states[cid] = state.model_copy(
-        update={"conversation": state.conversation.model_copy(update={"version": 99})}
-    )
-    # get_snapshot returns version 99; commit expects 99 but we'll desync mid-flight
-    # by changing version after get — simpler: commit with wrong expected.
-    with pytest.raises(DomainError) as ei:
-        await persistence.commit_runtime_lifecycle(
-            cid,
-            0,  # wrong
-            state,
-            None,
-            None,
-            (),
-        )
-    assert ei.value.code is ErrorCode.OPTIMISTIC_CONFLICT
-    await mgr.shutdown()
-
-
-@pytest.mark.asyncio
 async def test_shutdown_idempotent(
     persistence: MemoryPersistence,
     registry: AdapterRegistry,
     short_policy: RuntimePolicy,
-    owned_python: Path,
 ) -> None:
     mgr = RuntimeManager(persistence, registry, policy=short_policy)
     cid = conversation_id_of(persistence)
@@ -396,7 +365,6 @@ async def test_shutdown_idempotent(
 @pytest.mark.asyncio
 async def test_fresh_adapter_after_reap_resume(
     persistence: MemoryPersistence,
-    owned_python: Path,
 ) -> None:
     created: list[FakeAdapter] = []
 
@@ -445,35 +413,8 @@ async def test_fresh_adapter_after_reap_resume(
 
 
 @pytest.mark.asyncio
-async def test_abnormal_exit_session_failed(
-    persistence: MemoryPersistence,
-    registry: AdapterRegistry,
-    short_policy: RuntimePolicy,
-    owned_python: Path,
-) -> None:
-    mgr = RuntimeManager(persistence, registry, policy=short_policy)
-    cid = conversation_id_of(persistence)
-    config = persistence.states[cid].binding.configuration  # type: ignore[union-attr]
-    await mgr.start(
-        conversation_id=cid,
-        owner_id="owner-1",
-        configuration=config,
-    )
-    # Wait for process exit to be observed.
-    for _ in range(50):
-        types = {e.type for e in persistence.events[cid]}
-        if "process_exited" in types or "session_failed" in types:
-            break
-        await asyncio.sleep(0.05)
-    types = {e.type for e in persistence.events[cid]}
-    assert "process_exited" in types or "session_failed" in types
-    await mgr.shutdown()
-
-
-@pytest.mark.asyncio
 async def test_launch_snapshot_survives_adapter_start_timeout(
     short_policy: RuntimePolicy,
-    owned_python: Path,
     workdir: Path,
     now: datetime,
 ) -> None:
@@ -498,56 +439,19 @@ async def test_launch_snapshot_survives_adapter_start_timeout(
 
 
 @pytest.mark.asyncio
-async def test_sdk_client_is_closed_when_start_fails(
-    short_policy: RuntimePolicy,
-    owned_python: Path,
-    workdir: Path,
-    now: datetime,
-) -> None:
-    class FailingSdkAdapter(FakeAdapter):
-        sdk_managed = True
-
-        async def start(self, request: StartSessionRequest):
-            del request
-            raise DomainError(ErrorCode.PROTOCOL_ERROR, "injected SDK startup failure")
-
-    created: list[FailingSdkAdapter] = []
-
-    def factory() -> FailingSdkAdapter:
-        adapter = FailingSdkAdapter()
-        created.append(adapter)
-        return adapter
-
-    store = MemoryPersistence()
-    state = make_state(now=now, workdir=workdir)
-    store.seed(state)
-    registry = AdapterRegistry()
-    registry.register(HarnessKind.OPENCODE, factory)
-    manager = RuntimeManager(store, registry, policy=short_policy)
-    with pytest.raises(DomainError) as exc_info:
-        await manager.start(
-            conversation_id=state.conversation.id,
-            owner_id="owner-1",
-            configuration=state.binding.configuration,  # type: ignore[union-attr]
-        )
-    assert exc_info.value.code is ErrorCode.PROTOCOL_ERROR
-    assert created[0].closed is True
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("candidate", [False, True])
+@pytest.mark.parametrize("candidate", [False, True], ids=["start", "candidate"])
 @pytest.mark.parametrize(
     "failure",
     [
         RuntimeError("private startup detail"),
         DomainError(ErrorCode.PROTOCOL_ERROR, "split refused the session"),
     ],
+    ids=["unexpected", "domain-error"],
 )
 async def test_unexpected_start_failures_become_runtime_start_failed(
     candidate: bool,
     failure: Exception,
     short_policy: RuntimePolicy,
-    owned_python: Path,
     workdir: Path,
     now: datetime,
 ) -> None:
@@ -558,6 +462,7 @@ async def test_unexpected_start_failures_become_runtime_start_failed(
             del request
             raise failure
 
+    FakeAdapter.instances.clear()
     store = MemoryPersistence()
     state = make_state(now=now, workdir=workdir)
     store.seed(state)
@@ -588,13 +493,14 @@ async def test_unexpected_start_failures_become_runtime_start_failed(
     else:
         assert exc_info.value.code is ErrorCode.RUNTIME_START_FAILED
         assert exc_info.value.__cause__ is failure
+    # The SDK client that failed to start is closed, never leaked.
+    assert [adapter.closed for adapter in FakeAdapter.instances] == [True]
     await manager.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_shutdown_cancels_overlapping_start(
     short_policy: RuntimePolicy,
-    owned_python: Path,
     workdir: Path,
     now: datetime,
 ) -> None:
@@ -625,7 +531,6 @@ async def test_shutdown_cancels_overlapping_start(
 async def test_lifecycle_conflict_is_retried(
     registry: AdapterRegistry,
     short_policy: RuntimePolicy,
-    owned_python: Path,
     workdir: Path,
     now: datetime,
 ) -> None:
@@ -657,7 +562,6 @@ async def test_lifecycle_conflict_is_retried(
 
 @pytest.mark.asyncio
 async def test_shutdown_force_phase_is_concurrent_and_within_budget(
-    owned_python: Path,
     workdir: Path,
     now: datetime,
 ) -> None:
@@ -857,30 +761,54 @@ class _ResumeRejectingAdapter(ResumingSdkAdapter):
         raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "native resume rejected")
 
 
+class _ProbeFailingAdapter(ResumingSdkAdapter):
+    async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
+        del config
+        raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "probe refused")
+
+
+def _recovery_manager(
+    adapter: type[FakeAdapter],
+    policy: RuntimePolicy,
+    *,
+    workdir: Path,
+    now: datetime,
+    native_session_id: str = "n1",
+    session_model: str | None = None,
+    fence: int = 1,
+) -> tuple[RuntimeManager, MemoryPersistence, UUID, HarnessConfiguration]:
+    """A manager whose conversation ``worker-a`` owns at ``fence``, ready to resume."""
+    store = MemoryPersistence()
+    state = make_state(now=now, workdir=workdir)
+    assert state.binding is not None
+    binding = state.binding.model_copy(
+        update={"native_session_id": native_session_id, "session_model": session_model}
+    )
+    store.seed(state.model_copy(update={"binding": binding}))
+    cid = state.conversation.id
+    store.ownership[cid] = ("worker-a", fence, datetime.now(UTC) + timedelta(hours=1))
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.OPENCODE, adapter)
+    return RuntimeManager(store, registry, policy=policy), store, cid, binding.configuration
+
+
 @pytest.mark.asyncio
 async def test_resume_for_recovery_happy_path(
     short_policy: RuntimePolicy,
     workdir: Path,
     now: datetime,
 ) -> None:
-    from datetime import UTC, timedelta
-
-    from talktoharnesses.domain.enums import RecoveryReasonCode
     from talktoharnesses.domain.models import LaunchSnapshot
 
-    store = MemoryPersistence()
-    state = make_state(now=now, workdir=workdir)
-    assert state.binding is not None
-    binding = state.binding.model_copy(
-        update={"native_session_id": "native-resume-1", "session_model": "model-1"}
+    mgr, store, cid, configuration = _recovery_manager(
+        ResumingSdkAdapter,
+        short_policy,
+        workdir=workdir,
+        now=now,
+        native_session_id="native-resume-1",
+        session_model="model-1",
+        fence=3,
     )
-    store.seed(state.model_copy(update={"binding": binding}))
-    cid = state.conversation.id
-    store.ownership[cid] = ("worker-a", 3, datetime.now(UTC) + timedelta(hours=1))
-
-    registry = AdapterRegistry()
-    registry.register(HarnessKind.OPENCODE, ResumingSdkAdapter)
-    mgr = RuntimeManager(store, registry, policy=short_policy)
     previous = LaunchSnapshot(
         harness_version="test-1",
         working_directory=str(workdir),
@@ -895,7 +823,7 @@ async def test_resume_for_recovery_happy_path(
     managed, reason = await mgr.resume_for_recovery(
         cid,
         "owner-1",
-        binding.configuration,
+        configuration,
         "native-resume-1",
         worker_id="worker-a",
         fence=3,
@@ -925,25 +853,20 @@ async def test_resume_records_the_session_model_the_adapter_settled_on(
     workdir: Path,
     now: datetime,
 ) -> None:
-    from datetime import UTC, timedelta
-
-    store = MemoryPersistence()
-    state = make_state(now=now, workdir=workdir)
-    assert state.binding is not None
-    binding = state.binding.model_copy(
-        update={"native_session_id": "native-resume-1", "session_model": "retired-model"}
+    mgr, store, cid, configuration = _recovery_manager(
+        _RefusingRecordedModelAdapter,
+        short_policy,
+        workdir=workdir,
+        now=now,
+        native_session_id="native-resume-1",
+        session_model="retired-model",
+        fence=3,
     )
-    store.seed(state.model_copy(update={"binding": binding}))
-    cid = state.conversation.id
-    store.ownership[cid] = ("worker-a", 3, datetime.now(UTC) + timedelta(hours=1))
-    registry = AdapterRegistry()
-    registry.register(HarnessKind.OPENCODE, _RefusingRecordedModelAdapter)
-    mgr = RuntimeManager(store, registry, policy=short_policy)
 
     managed, _reason = await mgr.resume_for_recovery(
         cid,
         "owner-1",
-        binding.configuration,
+        configuration,
         "native-resume-1",
         worker_id="worker-a",
         fence=3,
@@ -959,129 +882,94 @@ async def test_resume_records_the_session_model_the_adapter_settled_on(
 
 
 @pytest.mark.asyncio
-async def test_resume_for_recovery_rejects_busy_and_kind_mismatch(
+@pytest.mark.parametrize(
+    ("adapter", "prepare", "expected_kind", "code", "message"),
+    [
+        pytest.param(
+            ResumingSdkAdapter,
+            "already_running",
+            HarnessKind.OPENCODE,
+            ErrorCode.CONVERSATION_BUSY,
+            "conversation already has an active runtime",
+            id="busy",
+        ),
+        pytest.param(
+            ResumingSdkAdapter,
+            None,
+            HarnessKind.GROK,
+            ErrorCode.INVALID_STATE,
+            RecoveryReasonCode.INVARIANT_FAILURE.value,
+            id="kind-mismatch",
+        ),
+        pytest.param(
+            ResumingSdkAdapter,
+            "shutting_down",
+            HarnessKind.OPENCODE,
+            ErrorCode.INVALID_STATE,
+            "runtime manager is shutting down",
+            id="shutting-down",
+        ),
+        pytest.param(
+            _NoResumeSdkAdapter,
+            None,
+            HarnessKind.OPENCODE,
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            RecoveryReasonCode.RESUME_UNSUPPORTED.value,
+            id="resume-unsupported",
+        ),
+        pytest.param(
+            _ResumeRejectingAdapter,
+            None,
+            HarnessKind.OPENCODE,
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            RecoveryReasonCode.PROVIDER_INCOMPATIBLE.value,
+            id="resume-rejected",
+        ),
+        pytest.param(
+            _ProbeFailingAdapter,
+            None,
+            HarnessKind.OPENCODE,
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            RecoveryReasonCode.PROVIDER_INCOMPATIBLE.value,
+            id="probe-failure",
+        ),
+    ],
+)
+async def test_resume_for_recovery_rejects(
+    adapter: type[FakeAdapter],
+    prepare: str | None,
+    expected_kind: HarnessKind,
+    code: ErrorCode,
+    message: str,
     short_policy: RuntimePolicy,
     workdir: Path,
     now: datetime,
 ) -> None:
-    from datetime import UTC, timedelta
-
-    store = MemoryPersistence()
-    state = make_state(now=now, workdir=workdir)
-    assert state.binding is not None
-    binding = state.binding.model_copy(update={"native_session_id": "n1"})
-    store.seed(state.model_copy(update={"binding": binding}))
-    cid = state.conversation.id
-    store.ownership[cid] = ("worker-a", 1, datetime.now(UTC) + timedelta(hours=1))
-    registry = AdapterRegistry()
-    registry.register(HarnessKind.OPENCODE, ResumingSdkAdapter)
-    mgr = RuntimeManager(store, registry, policy=short_policy)
-
-    await mgr.resume_for_recovery(
-        cid,
-        "owner-1",
-        binding.configuration,
-        "n1",
-        worker_id="worker-a",
-        fence=1,
-        expected_binding_kind=HarnessKind.OPENCODE,
-        previous_launch=None,
+    mgr, _store, cid, configuration = _recovery_manager(
+        adapter, short_policy, workdir=workdir, now=now
     )
-    with pytest.raises(DomainError) as busy:
-        await mgr.resume_for_recovery(
+
+    async def resume() -> object:
+        return await mgr.resume_for_recovery(
             cid,
             "owner-1",
-            binding.configuration,
+            configuration,
             "n1",
             worker_id="worker-a",
             fence=1,
-            expected_binding_kind=HarnessKind.OPENCODE,
+            expected_binding_kind=expected_kind,
             previous_launch=None,
         )
-    assert busy.value.code is ErrorCode.CONVERSATION_BUSY
 
-    store2 = MemoryPersistence()
-    state2 = make_state(now=now, workdir=workdir)
-    assert state2.binding is not None
-    binding2 = state2.binding.model_copy(update={"native_session_id": "n2"})
-    store2.seed(state2.model_copy(update={"binding": binding2}))
-    cid2 = state2.conversation.id
-    store2.ownership[cid2] = ("worker-a", 1, datetime.now(UTC) + timedelta(hours=1))
-    mgr2 = RuntimeManager(store2, registry, policy=short_policy)
-    with pytest.raises(DomainError) as kind_exc:
-        await mgr2.resume_for_recovery(
-            cid2,
-            "owner-1",
-            binding2.configuration,
-            "n2",
-            worker_id="worker-a",
-            fence=1,
-            expected_binding_kind=HarnessKind.GROK,
-            previous_launch=None,
-        )
-    assert kind_exc.value.code is ErrorCode.INVALID_STATE
-    await mgr.shutdown()
-    await mgr2.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_resume_for_recovery_unsupported_and_rejected(
-    short_policy: RuntimePolicy,
-    workdir: Path,
-    now: datetime,
-) -> None:
-    from datetime import UTC, timedelta
-
-    from talktoharnesses.domain.enums import RecoveryReasonCode
-
-    store = MemoryPersistence()
-    state = make_state(now=now, workdir=workdir)
-    assert state.binding is not None
-    binding = state.binding.model_copy(update={"native_session_id": "n1"})
-    store.seed(state.model_copy(update={"binding": binding}))
-    cid = state.conversation.id
-    store.ownership[cid] = ("worker-a", 1, datetime.now(UTC) + timedelta(hours=1))
-    registry = AdapterRegistry()
-    registry.register(HarnessKind.OPENCODE, _NoResumeSdkAdapter)
-    mgr = RuntimeManager(store, registry, policy=short_policy)
+    if prepare == "already_running":
+        await resume()
+    elif prepare == "shutting_down":
+        mgr._shutting_down = True
     with pytest.raises(DomainError) as exc:
-        await mgr.resume_for_recovery(
-            cid,
-            "owner-1",
-            binding.configuration,
-            "n1",
-            worker_id="worker-a",
-            fence=1,
-            expected_binding_kind=HarnessKind.OPENCODE,
-            previous_launch=None,
-        )
-    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.message == RecoveryReasonCode.RESUME_UNSUPPORTED.value
+        await resume()
+    assert exc.value.code is code
+    assert exc.value.message == message
     await mgr.shutdown()
-
-    store2 = MemoryPersistence()
-    state2 = make_state(now=now, workdir=workdir)
-    assert state2.binding is not None
-    binding2 = state2.binding.model_copy(update={"native_session_id": "n2"})
-    store2.seed(state2.model_copy(update={"binding": binding2}))
-    cid2 = state2.conversation.id
-    store2.ownership[cid2] = ("worker-a", 1, datetime.now(UTC) + timedelta(hours=1))
-    reg2 = AdapterRegistry()
-    reg2.register(HarnessKind.OPENCODE, _ResumeRejectingAdapter)
-    mgr2 = RuntimeManager(store2, reg2, policy=short_policy)
-    with pytest.raises(DomainError) as rejected:
-        await mgr2.resume_for_recovery(
-            cid2,
-            "owner-1",
-            binding2.configuration,
-            "n2",
-            worker_id="worker-a",
-            fence=1,
-            expected_binding_kind=HarnessKind.OPENCODE,
-            previous_launch=None,
-        )
-    assert rejected.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    await mgr2.shutdown()
 
 
 @pytest.mark.asyncio
@@ -1090,9 +978,6 @@ async def test_recovery_handoff_fallback_success_and_failure(
     workdir: Path,
     now: datetime,
 ) -> None:
-    from datetime import UTC, timedelta
-    from unittest.mock import AsyncMock
-
     store = MemoryPersistence()
     state = make_state(now=now, workdir=workdir)
     assert state.binding is not None
@@ -1136,7 +1021,6 @@ async def test_recovery_handoff_fallback_success_and_failure(
 
 
 def test_map_resume_reason_branches() -> None:
-    from talktoharnesses.domain.enums import RecoveryReasonCode
     from talktoharnesses.runtime.manager import (
         _map_resume_reason,
     )
@@ -1255,81 +1139,6 @@ async def test_recovery_handoff_recreation_flag_failure_is_swallowed(
     await mgr.shutdown()
 
 
-@pytest.mark.asyncio
-async def test_resume_for_recovery_rejects_when_shutting_down(
-    short_policy: RuntimePolicy,
-    workdir: Path,
-    now: datetime,
-) -> None:
-    from datetime import UTC, timedelta
-
-    store = MemoryPersistence()
-    state = make_state(now=now, workdir=workdir)
-    assert state.binding is not None
-    binding = state.binding.model_copy(update={"native_session_id": "n1"})
-    store.seed(state.model_copy(update={"binding": binding}))
-    cid = state.conversation.id
-    store.ownership[cid] = ("worker-a", 1, datetime.now(UTC) + timedelta(hours=1))
-    registry = AdapterRegistry()
-    registry.register(HarnessKind.OPENCODE, ResumingSdkAdapter)
-    mgr = RuntimeManager(store, registry, policy=short_policy)
-    mgr._shutting_down = True
-    with pytest.raises(DomainError) as exc:
-        await mgr.resume_for_recovery(
-            cid,
-            "owner-1",
-            binding.configuration,
-            "n1",
-            worker_id="worker-a",
-            fence=1,
-            expected_binding_kind=HarnessKind.OPENCODE,
-            previous_launch=None,
-        )
-    assert exc.value.code is ErrorCode.INVALID_STATE
-    await mgr.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_resume_for_recovery_probe_failure_maps_incompatible(
-    short_policy: RuntimePolicy,
-    workdir: Path,
-    now: datetime,
-) -> None:
-    from datetime import UTC, timedelta
-
-    from talktoharnesses.domain.enums import RecoveryReasonCode
-
-    class _ProbeFailSdk(ResumingSdkAdapter):
-        async def probe(self, config: HarnessConfiguration):
-            del config
-            raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "probe refused")
-
-    store = MemoryPersistence()
-    state = make_state(now=now, workdir=workdir)
-    assert state.binding is not None
-    binding = state.binding.model_copy(update={"native_session_id": "n1"})
-    store.seed(state.model_copy(update={"binding": binding}))
-    cid = state.conversation.id
-    store.ownership[cid] = ("worker-a", 1, datetime.now(UTC) + timedelta(hours=1))
-    registry = AdapterRegistry()
-    registry.register(HarnessKind.OPENCODE, _ProbeFailSdk)
-    mgr = RuntimeManager(store, registry, policy=short_policy)
-    with pytest.raises(DomainError) as exc:
-        await mgr.resume_for_recovery(
-            cid,
-            "owner-1",
-            binding.configuration,
-            "n1",
-            worker_id="worker-a",
-            fence=1,
-            expected_binding_kind=HarnessKind.OPENCODE,
-            previous_launch=None,
-        )
-    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.message == RecoveryReasonCode.PROVIDER_INCOMPATIBLE.value
-    await mgr.shutdown()
-
-
 class _RemoteFakeAdapter(FakeAdapter):
     """FakeAdapter that mirrors a split-supervised process like RemoteHarnessAdapter."""
 
@@ -1346,7 +1155,6 @@ class _RemoteFakeAdapter(FakeAdapter):
 @pytest.mark.asyncio
 async def test_idle_timer_reap_removes_remote_runtime_from_live_map(
     persistence: MemoryPersistence,
-    owned_python: Path,
 ) -> None:
     """The idle timer's reap must free the capacity slot of a runtime with a lifecycle pump.
 
@@ -1388,7 +1196,6 @@ async def test_idle_reap_frees_runtime_of_deleted_conversation(
     persistence: MemoryPersistence,
     registry: AdapterRegistry,
     short_policy: RuntimePolicy,
-    owned_python: Path,
 ) -> None:
     """A conversation deleted underneath its runtime must not pin a capacity slot."""
     mgr = RuntimeManager(
@@ -1417,7 +1224,6 @@ async def test_idle_reap_frees_runtime_of_deleted_conversation(
 async def test_close_idle_loses_to_turn_started_after_snapshot(
     registry: AdapterRegistry,
     short_policy: RuntimePolicy,
-    owned_python: Path,
     workdir: Path,
     now: datetime,
 ) -> None:
@@ -1472,7 +1278,6 @@ async def test_close_idle_and_reap_refuse_while_switch_in_flight(
     persistence: MemoryPersistence,
     registry: AdapterRegistry,
     short_policy: RuntimePolicy,
-    owned_python: Path,
     now: datetime,
 ) -> None:
     mgr = RuntimeManager(
@@ -1655,7 +1460,6 @@ async def test_remote_process_failure_stream_rebases_events_and_releases_runtime
 async def test_close_idle_frees_slot_when_terminal_persist_fails(
     registry: AdapterRegistry,
     short_policy: RuntimePolicy,
-    owned_python: Path,
     workdir: Path,
     now: datetime,
 ) -> None:
@@ -1680,7 +1484,6 @@ async def test_close_idle_frees_slot_when_terminal_persist_fails(
 async def test_close_frees_slot_when_terminal_persist_fails(
     registry: AdapterRegistry,
     short_policy: RuntimePolicy,
-    owned_python: Path,
     workdir: Path,
     now: datetime,
 ) -> None:
@@ -1711,7 +1514,6 @@ async def test_close_frees_slot_when_terminal_persist_fails(
 async def test_close_idle_forces_process_when_adapter_close_times_out(
     registry: AdapterRegistry,
     short_policy: RuntimePolicy,
-    owned_python: Path,
     workdir: Path,
     now: datetime,
 ) -> None:
@@ -1775,8 +1577,6 @@ class _ReattachingAdapter(ResumingSdkAdapter):
 def _reattach_setup(
     store: MemoryPersistence, workdir: Path, now: datetime
 ) -> tuple[UUID, HarnessConfiguration, SplitStreamCursor]:
-    from datetime import UTC, timedelta
-
     from talktoharnesses.domain.models import LaunchSnapshot
 
     state = make_state(now=now, workdir=workdir)

@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from tests.runtime.conftest import FakeAdapter, make_state
+from tests.runtime.fakes import FakeAdapter, make_state
 from tests.runtime.memory_persistence import MemoryPersistence
 
 from talktoharnesses.application.retention import (

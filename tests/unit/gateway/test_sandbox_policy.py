@@ -2,6 +2,7 @@ import base64
 import json
 import time
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -286,44 +287,59 @@ def test_unknown_secret_format_fails_closed(tmp_path: Path) -> None:
         CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path).snapshot()
 
 
-def test_claude_oauth_metadata_passes_through_and_tokens_become_handles(tmp_path: Path) -> None:
-    path = tmp_path / ".credentials.json"
-    oauth = {
-        "accessToken": "real-access",
-        "refreshToken": "real-refresh",
-        "expiresAt": 1792948223198,
-        "refreshTokenExpiresAt": 1795540223198,
-        "scopes": ["user:inference"],
-        "subscriptionType": "max",
-        "subscriptionTypeSource": "sign_in",
-        "rateLimitTier": "default_claude_max_20x",
-    }
-    atomic_json(path, {"claudeAiOauth": oauth})
-    _, document = CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path).snapshot()
+@pytest.mark.parametrize(
+    ("kind", "filename", "entry", "login", "tokens"),
+    [
+        pytest.param(
+            HarnessKind.CLAUDE,
+            ".credentials.json",
+            "claudeAiOauth",
+            {
+                "accessToken": "real-access",
+                "refreshToken": "real-refresh",
+                "expiresAt": 1792948223198,
+                "refreshTokenExpiresAt": 1795540223198,
+                "scopes": ["user:inference"],
+                "subscriptionType": "max",
+                "subscriptionTypeSource": "sign_in",
+                "rateLimitTier": "default_claude_max_20x",
+            },
+            {"accessToken", "refreshToken"},
+            id="claude-oauth",
+        ),
+        pytest.param(
+            HarnessKind.GROK,
+            "auth.json",
+            "https://auth.x.ai::client",
+            {
+                "key": "real-key",
+                "refresh_token": "real-refresh",
+                "auth_mode": "oidc",
+                "team_id": "team",
+                "team_zero_data_retention": False,
+                "coding_data_retention_opt_out": False,
+                "coding_data_team": "personal",
+                "expires_at": "2026-11-01T00:00:00Z",
+            },
+            {"key", "refresh_token"},
+            id="grok-login",
+        ),
+    ],
+)
+def test_login_metadata_passes_through_and_tokens_become_handles(
+    tmp_path: Path,
+    kind: HarnessKind,
+    filename: str,
+    entry: str,
+    login: dict[str, Any],
+    tokens: set[str],
+) -> None:
+    path = tmp_path / filename
+    atomic_json(path, {entry: login})
+    _, document = CredentialVault(kind=kind, seed="scope", auth_file=path).snapshot()
     assert document is not None
-    copied = document["claudeAiOauth"]
-    metadata = {k: v for k, v in oauth.items() if k not in {"accessToken", "refreshToken"}}
-    assert {key: copied[key] for key in metadata} == metadata
-    assert "real-" not in json.dumps(document)
-
-
-def test_grok_login_metadata_passes_through_and_tokens_become_handles(tmp_path: Path) -> None:
-    path = tmp_path / "auth.json"
-    login = {
-        "key": "real-key",
-        "refresh_token": "real-refresh",
-        "auth_mode": "oidc",
-        "team_id": "team",
-        "team_zero_data_retention": False,
-        "coding_data_retention_opt_out": False,
-        "coding_data_team": "personal",
-        "expires_at": "2026-11-01T00:00:00Z",
-    }
-    atomic_json(path, {"https://auth.x.ai::client": login})
-    _, document = CredentialVault(kind=HarnessKind.GROK, seed="scope", auth_file=path).snapshot()
-    assert document is not None
-    copied = document["https://auth.x.ai::client"]
-    metadata = {k: v for k, v in login.items() if k not in {"key", "refresh_token"}}
+    copied = document[entry]
+    metadata = {k: v for k, v in login.items() if k not in tokens}
     assert {key: copied[key] for key in metadata} == metadata
     assert "real-" not in json.dumps(document)
 

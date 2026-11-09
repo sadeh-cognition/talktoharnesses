@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from django.db.models import Q
 
-from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.django.projections import (
     apply_asc_datetime_cursor,
     apply_desc_datetime_cursor,
@@ -16,16 +16,13 @@ from talktoharnesses.django.projections import (
     interaction_from_row,
     page_desc_datetime_uuid,
 )
-from talktoharnesses.domain import HarnessConfiguration, HarnessKind
 from talktoharnesses.domain.enums import ErrorCode, InteractionKind, InteractionStatus
 from talktoharnesses.domain.errors import DomainError
 from talktoharnesses.domain.models import (
     ApprovalRequestPayload,
     CanonicalQuestion,
-    ConversationHarnessBinding,
     StructuredQuestionPayload,
 )
-from talktoharnesses.domain.transitions import new_conversation_state, soft_delete_conversation
 
 
 def test_projection_cursor_helpers() -> None:
@@ -44,12 +41,21 @@ def test_projection_cursor_helpers() -> None:
 
     from talktoharnesses.application.cursors import encode_cursor
 
+    assert qs.filters == []
+
     now = datetime(2026, 8, 9, tzinfo=UTC)
-    cursor = encode_cursor(sort=now.isoformat(), id=uuid4())
+    item_id = uuid4()
+    cursor = encode_cursor(sort=now.isoformat(), id=item_id)
     apply_desc_datetime_cursor(qs, cursor, "created_at", "message_id")
     apply_asc_datetime_cursor(qs, cursor, "created_at", "message_id")
-    int_cursor = encode_cursor(sort="3", id=uuid4())
+    int_cursor = encode_cursor(sort="3", id=item_id)
     apply_desc_int_cursor(qs, int_cursor, "order_index", "turn_id")
+    # Each page starts strictly after the cursor row, ties broken by id.
+    assert qs.filters == [
+        ((Q(created_at__lt=now) | (Q(created_at=now) & Q(message_id__lt=item_id)),), {}),
+        ((Q(created_at__gt=now) | (Q(created_at=now) & Q(message_id__gt=item_id)),), {}),
+        ((Q(order_index__lt=3) | (Q(order_index=3) & Q(turn_id__lt=item_id)),), {}),
+    ]
 
     with pytest.raises(DomainError) as bad_dt:
         apply_desc_datetime_cursor(qs, encode_cursor(sort="not-a-date", id=uuid4()), "a", "b")
@@ -102,43 +108,3 @@ def test_interaction_from_row_question_branch() -> None:
     approval = interaction_from_row(approval_row)  # type: ignore[arg-type]
     assert approval.kind is InteractionKind.APPROVAL
     assert approval.draft == {"x": 1}
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.asyncio
-async def test_page_messages_tools_and_purge_soft_deleted() -> None:
-    from talktoharnesses.django.models import ConversationAggregate
-
-    now = datetime.now(UTC)
-    cid = uuid4()
-    binding = ConversationHarnessBinding(
-        conversation_id=cid,
-        kind=HarnessKind.OPENCODE,
-        configuration=HarnessConfiguration(kind=HarnessKind.OPENCODE, working_directory="/tmp"),
-        created_at=now,
-    )
-    state = new_conversation_state(
-        owner_id="owner",
-        now=now,
-        binding=binding,
-        conversation_id=cid,
-    )
-    persistence = DjangoPersistence()
-    await persistence.save_snapshot(state)
-
-    messages = await persistence.page_messages(cid, "owner", limit=1)
-    assert messages.items == ()
-    tools = await persistence.page_tools(cid, "owner", limit=1)
-    assert tools.items == ()
-    turns = await persistence.page_turns(cid, "owner", limit=1)
-    assert turns.items == ()
-
-    # Soft-delete via transition then persist deleted_at for purge.
-    deleted = soft_delete_conversation(state, now=now - timedelta(days=400))
-    await ConversationAggregate.objects.filter(conversation_id=cid).aupdate(
-        deleted_at=now - timedelta(days=400),
-        state=deleted.state.model_dump(mode="json"),
-    )
-    await persistence.replace_retention_policy("owner", 1, now=now)
-    purged = await persistence.purge_soft_deleted(now)
-    assert purged >= 1

@@ -51,6 +51,41 @@ def _resolve_to(executable: Path) -> Callable[[HarnessKind], Path]:
     return resolve
 
 
+def _patch_supervisor(
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: HarnessCapabilities,
+    processes: list[_FakeAcpProcess],
+    *,
+    later_process_type: type[_FakeAcpProcess] = _FakeAcpProcess,
+) -> None:
+    """Replace ProcessSupervisor with one that records the fake processes it spawns.
+
+    The first spawn is a plain ``_FakeAcpProcess``; later spawns use
+    ``later_process_type``.
+    """
+
+    class _Supervisor:
+        def build_launch_snapshot(self, **_kwargs: object) -> LaunchSnapshot:
+            return LaunchSnapshot(
+                resolved_executable="/tmp/cursor-agent",
+                harness_version="2026.08.04-aaa8809",
+                working_directory="/tmp",
+                adapter_version="cursor-effort-probe",
+                capabilities=capabilities,
+            )
+
+        async def spawn(self, _spec: object) -> _FakeAcpProcess:
+            process_type = later_process_type if processes else _FakeAcpProcess
+            process = process_type(
+                agent_name="cursor",
+                agent_version="2026.08.04-aaa8809",
+            )
+            processes.append(process)
+            return process
+
+    monkeypatch.setattr(probe_mod, "ProcessSupervisor", _Supervisor)
+
+
 @pytest.fixture(autouse=True)
 def clear_effort_discovery_state() -> None:
     probe_mod._EFFORT_CACHE.clear()
@@ -173,25 +208,7 @@ async def test_cursor_effort_discovery_is_prompt_free_and_closes_process(
         version="2026.08.04-aaa8809",
     )
 
-    class _Supervisor:
-        def build_launch_snapshot(self, **_kwargs: object) -> LaunchSnapshot:
-            return LaunchSnapshot(
-                resolved_executable="/tmp/cursor-agent",
-                harness_version="2026.08.04-aaa8809",
-                working_directory="/tmp",
-                adapter_version="cursor-effort-probe",
-                capabilities=capabilities,
-            )
-
-        async def spawn(self, _spec: object) -> _FakeAcpProcess:
-            process = _FakeAcpProcess(
-                agent_name="cursor",
-                agent_version="2026.08.04-aaa8809",
-            )
-            processes.append(process)
-            return process
-
-    monkeypatch.setattr(probe_mod, "ProcessSupervisor", _Supervisor)
+    _patch_supervisor(monkeypatch, capabilities, processes)
     monkeypatch.setattr(probe_mod, "_EFFORT_WORKER_COUNT", 2)
     models = (
         HarnessModelInfo(id="auto", label="Auto"),
@@ -262,32 +279,9 @@ async def test_cursor_effort_discovery_rejects_inconsistent_worker_catalogs(
             model["options"] = values[:-1]
             return options
 
-    class _Supervisor:
-        def build_launch_snapshot(self, **_kwargs: object) -> LaunchSnapshot:
-            return LaunchSnapshot(
-                resolved_executable="/tmp/cursor-agent",
-                harness_version="2026.08.04-aaa8809",
-                working_directory="/tmp",
-                adapter_version="cursor-effort-probe",
-                capabilities=capabilities,
-            )
-
-        async def spawn(self, _spec: object) -> _FakeAcpProcess:
-            process = (
-                _FakeAcpProcess(
-                    agent_name="cursor",
-                    agent_version="2026.08.04-aaa8809",
-                )
-                if not processes
-                else _DifferentCatalogProcess(
-                    agent_name="cursor",
-                    agent_version="2026.08.04-aaa8809",
-                )
-            )
-            processes.append(process)
-            return process
-
-    monkeypatch.setattr(probe_mod, "ProcessSupervisor", _Supervisor)
+    _patch_supervisor(
+        monkeypatch, capabilities, processes, later_process_type=_DifferentCatalogProcess
+    )
     monkeypatch.setattr(probe_mod, "_EFFORT_WORKER_COUNT", 2)
 
     with pytest.raises(DomainError, match="inconsistent model options"):
@@ -316,24 +310,7 @@ async def test_cursor_effort_discovery_closes_open_workers_when_another_fails_to
         version="2026.08.04-aaa8809",
     )
 
-    class _Supervisor:
-        def build_launch_snapshot(self, **_kwargs: object) -> LaunchSnapshot:
-            return LaunchSnapshot(
-                resolved_executable="/tmp/cursor-agent",
-                harness_version="2026.08.04-aaa8809",
-                working_directory="/tmp",
-                adapter_version="cursor-effort-probe",
-                capabilities=capabilities,
-            )
-
-        async def spawn(self, _spec: object) -> _FakeAcpProcess:
-            process = _FakeAcpProcess(
-                agent_name="cursor",
-                agent_version="2026.08.04-aaa8809",
-            )
-            processes.append(process)
-            return process
-
+    _patch_supervisor(monkeypatch, capabilities, processes)
     original_open = probe_mod._open_effort_worker
     first_opened = asyncio.Event()
     open_calls = 0
@@ -349,7 +326,6 @@ async def test_cursor_effort_discovery_closes_open_workers_when_another_fails_to
         first_opened.set()
         return worker
 
-    monkeypatch.setattr(probe_mod, "ProcessSupervisor", _Supervisor)
     monkeypatch.setattr(probe_mod, "_open_effort_worker", open_worker)
     monkeypatch.setattr(probe_mod, "_EFFORT_WORKER_COUNT", 2)
 

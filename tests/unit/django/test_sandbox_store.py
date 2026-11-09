@@ -30,15 +30,9 @@ def _record(*, token: str = "token-1", status: str = "preparing") -> SandboxReco
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
-async def test_get_returns_none_for_unknown_kind() -> None:
-    store = DjangoSandboxStore()
-    assert await store.get("tth-grok") is None
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.asyncio
 async def test_upsert_then_get_round_trips() -> None:
     store = DjangoSandboxStore()
+    assert await store.get("tth-grok") is None
     record = _record()
     await store.upsert(record)
     loaded = await store.get("tth-grok")
@@ -62,22 +56,14 @@ async def test_upsert_updates_existing_row() -> None:
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
-async def test_reserve_inserts_when_kind_is_new() -> None:
-    store = DjangoSandboxStore()
-    record = _record()
-    stored = await store.reserve(record)
-    assert stored == record
-    assert await store.get("tth-grok") == record
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.asyncio
-async def test_reserve_returns_existing_row_and_keeps_its_token() -> None:
+async def test_reserve_inserts_a_new_kind_then_returns_the_existing_row() -> None:
     """Two workers preparing the same kind must both end up on one token."""
     store = DjangoSandboxStore()
-    first = await store.reserve(_record(token="token-first"))
+    record = _record(token="token-first")
+    first = await store.reserve(record)
+    assert first == record
+    assert await store.get("tth-grok") == record
     second = await store.reserve(_record(token="token-second"))
-    assert first.split_token == "token-first"
     assert second.split_token == "token-first"
     loaded = await store.get("tth-grok")
     assert loaded is not None

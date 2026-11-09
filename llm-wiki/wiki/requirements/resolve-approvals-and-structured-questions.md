@@ -186,7 +186,7 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 - `tth-codex/tests/harness/test_adapter.py` (`test_declined_item_completes_as_a_failure`,
   and the `requestUserInput` test, which sends `isBlocking`).
 - `tth-claude/tests/harness/test_adapter.py`
-  (`test_default_publishes_ask_user_question_as_a_structured_question`).
+  (`test_ask_user_question_is_published_as_a_structured_question`, default and yolo).
 - `tests/live/helpers.py` (`exercise_structured_question`, `exercise_denied_approval`).
 
 - `tth-cursor/tests/harness/test_session_grants.py` (also
@@ -201,11 +201,11 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 
 - `tests/e2e/test_phase6_approvals_gate.py`
 - `tests/property/test_interaction_resolution.py`
-- `tests/unit/remote/test_remote_adapter.py` (`test_an_answer_the_gateway_failed_to_forward_is_sent_again`,
-  `test_an_answer_an_earlier_attempt_delivered_is_not_refused`,
-  `test_invalid_state_after_transport_uncertainty_is_still_a_failure`,
-  `test_an_answer_the_split_refuses_first_time_is_not_sent_again`, and the other
-  `test_an_answer_*` tests) and `tests/unit/application/test_command_processor_answers.py`
+- `tests/unit/remote/test_remote_adapter.py` (`test_answer_delivery_retries_only_uncertain_attempts`,
+  whose cases cover an answer the gateway failed to forward, a lost
+  acknowledgement sent again, an `invalid_state` refusal after an uncertain
+  attempt that stays a failure, a first refusal and a split failure that are not
+  sent again, and the last retry) and `tests/unit/application/test_command_processor_answers.py`
   (`test_an_answer_the_harness_never_got_ends_its_turn_as_outcome_unknown`,
   `test_an_answer_the_harness_no_longer_waits_for_leaves_its_turn_running`,
   `test_cancelled_answer_leaves_the_waiting_turn_active`,

@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PosixPath
 
 import pytest
-from tests.runtime.conftest import FakeAdapter, make_state
+from tests.runtime.fakes import FakeAdapter, make_state
 from tests.runtime.memory_persistence import MemoryPersistence
 
 from talktoharnesses.domain import HarnessConfiguration, HarnessKind

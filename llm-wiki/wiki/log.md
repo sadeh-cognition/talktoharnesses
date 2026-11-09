@@ -1988,3 +1988,29 @@ wake conflicts retry independently. The dated November 5 entry is historical.
   updated the answer-delivery test location, and recorded atomic terminal
   settlement and queued-submit release after runtime retirement.
 - Updated the product map and wiki index to surface the replay contract.
+
+## [2026-11-08] maintenance | Test evidence after the redundant-test prune
+
+Against `7a3ee5e` plus the working tree, repointed test evidence at the merged,
+parametrized tests that replaced removed or renamed ones in
+[Apply Approval Rules](requirements/apply-approval-rules.md),
+[Probe and Configure Harnesses](requirements/probe-and-configure-harnesses.md),
+[Project Sandbox Policies](requirements/project-sandbox-policies.md),
+[Resolve Approvals and Structured Questions](requirements/resolve-approvals-and-structured-questions.md),
+[Retain and Prune Transcripts](requirements/retain-and-prune-transcripts.md),
+[Steer, Interrupt, and Switch Harness](requirements/steer-interrupt-and-switch-harness.md)
+and [Host Django ASGI with Readiness](requirements/host-django-asgi-with-readiness.md).
+Corrected two older citations the new check found: the live token-usage tests in
+[Report Harness Token Usage](requirements/report-harness-token-usage.md) are the
+`*_sandbox_live.py` files, and the retired-model resume test in
+[Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md) is
+`test_resume_records_the_session_model_the_adapter_settled_on`.
+`wiki_lint` now refuses a backticked `test_*` name that names no test in the
+repository.
+Restored Django coverage of the unfenced rotation commits retention makes (`test_unfenced_session_rotation_updates_the_active_binding_row`), now cited from
+[Retain and Prune Transcripts](requirements/retain-and-prune-transcripts.md) and
+[Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md).
+Merged with the answer-delivery repair above: the remote adapter's retry table
+follows its rule that `invalid_state` after an uncertain attempt stays a failure,
+and the command-processor answer tests keep their names in
+`tests/unit/application/test_command_processor_answers.py`.

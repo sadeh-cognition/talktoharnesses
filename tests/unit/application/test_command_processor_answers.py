@@ -702,7 +702,7 @@ async def test_terminal_settlement_preserves_queued_release_eligibility(ineligib
 @pytest.mark.asyncio
 @pytest.mark.parametrize("conflict", [False, True])
 async def test_failed_answer_retires_busy_runtime_before_next_submit(conflict: bool) -> None:
-    from tests.runtime.conftest import FakeAdapter
+    from tests.runtime.fakes import FakeAdapter
 
     from talktoharnesses.providers import AdapterRegistry
     from talktoharnesses.providers.adapter import TurnRequest

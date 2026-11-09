@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
 
 import pytest
 
 from talktoharnesses.domain import (
-    ApprovalDecision,
     CommandKind,
     CommandStatus,
     ConversationStatus,
@@ -17,16 +15,12 @@ from talktoharnesses.domain import (
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessKind,
-    InteractionKind,
-    TurnStatus,
     archive_conversation,
     new_conversation_state,
     pin_conversation,
-    request_interaction,
     snooze_conversation,
     soft_delete_conversation,
     start_turn,
-    submit_interaction_answer,
     submit_turn,
     unarchive_conversation,
     unpin_conversation,
@@ -34,11 +28,8 @@ from talktoharnesses.domain import (
 )
 from talktoharnesses.domain.events import ConversationMetadataChangedPayload
 from talktoharnesses.domain.models import (
-    ApprovalRequestPayload,
     Command,
     ConversationHarnessBinding,
-    InteractionAnswer,
-    PendingInteraction,
     SwitchHarnessPayload,
 )
 from talktoharnesses.domain.transitions import ConversationState
@@ -119,35 +110,6 @@ def test_soft_delete() -> None:
     with pytest.raises(DomainError) as exc:
         pin_conversation(r.state, now=_now())
     assert exc.value.code is ErrorCode.NOT_FOUND
-
-
-def test_resolve_interaction_emits_resolution_without_command() -> None:
-    """Phase 6: pure transition no longer creates answer_interaction command."""
-    state = _idle()
-    r = submit_turn(state, prompt="x", idempotency_key="a", now=_now())
-    r = start_turn(r.state, now=_now())
-    assert r.state.active_turn is not None
-    turn_id: UUID = r.state.active_turn.id
-    interaction = PendingInteraction(
-        conversation_id=r.state.conversation.id,
-        turn_id=turn_id,
-        kind=InteractionKind.APPROVAL,
-        request=ApprovalRequestPayload(summary="ok", available_decisions=tuple(ApprovalDecision)),
-        created_at=_now(),
-    )
-    r = request_interaction(r.state, interaction, now=_now())
-    assert r.state.active_turn is not None
-    assert r.state.active_turn.status is TurnStatus.WAITING
-    r = submit_interaction_answer(
-        r.state,
-        InteractionAnswer(interaction_id=interaction.id, decision=ApprovalDecision.ALLOW_ONCE),
-        now=_now(),
-    )
-    assert r.command is None
-    assert r.events[-1].type == "interaction_resolved"
-    assert interaction.id in r.state.answers
-    assert r.state.active_turn is not None
-    assert r.state.active_turn.status is TurnStatus.RUNNING
 
 
 def test_soft_delete_busy_while_switch_in_flight() -> None:
