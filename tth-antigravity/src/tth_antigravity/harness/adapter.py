@@ -70,6 +70,12 @@ _OTHER_SUFFIX = "_other"
 _RESTORE_TIMEOUT = 5.0
 
 
+def _observe_admission(task: asyncio.Task[None]) -> None:
+    # Admission outlives cancelled submit waiters; retrieve orphaned failures.
+    if not task.cancelled():
+        task.exception()
+
+
 @dataclass(frozen=True, slots=True)
 class PendingElicitation:
     """An ``elicitation/create`` form waiting for the proxy's answer.
@@ -102,6 +108,7 @@ class AntigravityAdapter:
             asyncio.Queue()
         )
         self._prompt_task: asyncio.Task[None] | None = None
+        self._admission_task: asyncio.Task[None] | None = None
         self._pending_interactions: dict[UUID, _Pending] = {}
         # ``allow_session`` grants, held here: agy offers no session-wide option.
         self._grants = SessionGrants()
@@ -227,10 +234,12 @@ class AntigravityAdapter:
         assert self._connection is not None
         if not session.native_session_id:
             raise DomainError(ErrorCode.INVALID_STATE, "session has no native_session_id")
-        if self._prompt_task is not None and not self._prompt_task.done():
+        if self._active_turn_id is not None:
             # A second session/prompt would cancel the one in flight, so a
             # duplicate for the same turn is acknowledged and others refused.
             if request.turn_id == self._active_turn_id:
+                assert self._admission_task is not None
+                await asyncio.shield(self._admission_task)
                 return
             raise DomainError(
                 ErrorCode.CONVERSATION_BUSY,
@@ -240,22 +249,45 @@ class AntigravityAdapter:
                     "requested_turn_id": str(request.turn_id),
                 },
             )
-        target = self._models.target(request.model)
-        if target is not None:
-            await self._set_model(session.native_session_id, target)
-        self._normalizer.begin_turn(request.turn_id)
         self._active_turn_id = request.turn_id
-        future, _delivered = await self._connection.request(
-            "session/prompt",
-            {
-                "sessionId": session.native_session_id,
-                "prompt": [{"type": "text", "text": request.prompt}],
-            },
+        self._admission_task = asyncio.create_task(
+            self._admit_turn(session.native_session_id, request),
+            name=f"antigravity-admission-{request.turn_id}",
         )
-        self._prompt_task = asyncio.create_task(
-            self._watch_prompt(future),
-            name=f"antigravity-prompt-{request.turn_id}",
-        )
+        self._admission_task.add_done_callback(_observe_admission)
+        await asyncio.shield(self._admission_task)
+
+    async def _admit_turn(self, session_id: str, request: TurnRequest) -> None:
+        assert self._connection is not None
+        try:
+            target = self._models.target(request.model)
+            if target is not None:
+                await self._set_model(session_id, target)
+            self._normalizer.begin_turn(request.turn_id)
+            future, _delivered = await self._connection.request(
+                "session/prompt",
+                {
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": request.prompt}],
+                },
+            )
+            self._prompt_task = asyncio.create_task(
+                self._watch_turn(future), name=f"antigravity-prompt-{request.turn_id}"
+            )
+        except BaseException:
+            self._normalizer.end_turn_context()
+            self._active_turn_id = None
+            self._admission_task = None
+            raise
+
+    async def _watch_turn(self, future: asyncio.Future[Any]) -> None:
+        try:
+            await self._watch_prompt(future)
+        finally:
+            self._normalizer.end_turn_context()
+            self._active_turn_id = None
+            self._admission_task = None
+            self._prompt_task = None
 
     async def steer(self, session: HarnessSession, request: SteerRequest) -> bool:
         self._require_session(session)
@@ -272,17 +304,29 @@ class AntigravityAdapter:
         assert self._connection is not None
         # ACP's order: session/cancel, then every pending request answered as
         # cancelled. agy answers the prompt with stopReason "cancelled".
-        if session.native_session_id:
-            await self._connection.notify(
-                "session/cancel",
-                {"sessionId": session.native_session_id},
-            )
-        for interaction_id, pending in list(self._pending_interactions.items()):
-            with contextlib.suppress(Exception):
-                await self._connection.respond(pending.rpc_id, _cancelled(pending))
-            del self._pending_interactions[interaction_id]
-            self._grants.answered(interaction_id, None)
-            self._normalizer.on_approval_answered(interaction_id, None)
+        try:
+            if session.native_session_id:
+                await self._connection.notify(
+                    "session/cancel",
+                    {"sessionId": session.native_session_id},
+                )
+        finally:
+            for interaction_id, pending in list(self._pending_interactions.items()):
+                with contextlib.suppress(Exception):
+                    await self._settle_interaction(interaction_id, _cancelled(pending), None)
+
+    async def _settle_interaction(
+        self, interaction_id: UUID, result: dict[str, Any], decision: ApprovalDecision | None
+    ) -> None:
+        # Claim and bookkeeping are synchronous: answer and interrupt have one
+        # winner even when the transport yields or fails.
+        pending = self._pending_interactions.pop(interaction_id, None)
+        if pending is None:
+            return
+        self._grants.answered(interaction_id, decision)
+        self._normalizer.on_approval_answered(interaction_id, decision)
+        assert self._connection is not None
+        await self._connection.respond(pending.rpc_id, result)
 
     async def answer_interaction(
         self,
@@ -303,8 +347,9 @@ class AntigravityAdapter:
                 await self.interrupt(session)
                 return
             content = elicitation_content(answer, pending)
-            del self._pending_interactions[answer.interaction_id]
-            await self._connection.respond(pending.rpc_id, {"action": "accept", "content": content})
+            await self._settle_interaction(
+                answer.interaction_id, {"action": "accept", "content": content}, None
+            )
             return
         result = self._normalizer.map_approval_decision(answer.decision, pending.options)
         outcome_map = _map_dict(result.get("outcome"))
@@ -324,10 +369,7 @@ class AntigravityAdapter:
             # goes on; cancel is the turn's, so cancel the prompt.
             await self.interrupt(session)
             return
-        del self._pending_interactions[answer.interaction_id]
-        self._grants.answered(answer.interaction_id, answer.decision)
-        self._normalizer.on_approval_answered(answer.interaction_id, answer.decision)
-        await self._connection.respond(pending.rpc_id, result)
+        await self._settle_interaction(answer.interaction_id, result, answer.decision)
 
     def events(
         self,
@@ -348,6 +390,10 @@ class AntigravityAdapter:
         if self._closed:
             return
         self._closed = True
+        if self._admission_task is not None and not self._admission_task.done():
+            self._admission_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._admission_task
         turn_active = self._prompt_task is not None and not self._prompt_task.done()
         if (
             self._prompt_task is not None
@@ -492,9 +538,9 @@ class AntigravityAdapter:
         params = _map_dict(cast(object, notification.params))
         update = _map_dict(params.get("update"))
         if update.get("sessionUpdate") == "config_option_update":
-            options = update.get("configOptions")
-            with contextlib.suppress(DomainError):
-                self._config_options = parse_antigravity_config_options({"configOptions": options})
+            self._config_options = cast(
+                tuple[AntigravitySelectConfigOption, ...], update["configOptions"]
+            )
         await self._emit_many(self._normalizer.on_session_update(params))
 
     async def _on_control_notification(self, notification: Any) -> None:

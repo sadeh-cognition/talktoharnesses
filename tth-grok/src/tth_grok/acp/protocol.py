@@ -32,6 +32,7 @@ class AcpProtocolConfig:
     session_update_validator: ParamsValidator
     request_validators: Mapping[str, ParamsValidator]
     control_notification_prefix: str | None = None
+    session_update_decoder: Callable[[dict[str, Any] | None], dict[str, Any]] | None = None
 
     def is_outbound_method(self, method: str) -> bool:
         return method in self.outbound_methods

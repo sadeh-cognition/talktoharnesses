@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
@@ -178,3 +180,79 @@ def test_the_probe_session_conversation_is_deleted(tmp_path: Path) -> None:
     probe_mod.forget_probe_conversation(probe_session, home=tmp_path)
     probe_mod.forget_probe_conversation("../other", home=tmp_path)
     assert sorted(path.name for path in conversations.iterdir()) == ["other.db"]
+
+
+async def test_stalled_discovery_expires_closes_process_and_can_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class StalledProcess(FakeAgyProcess):
+        async def write_stdin(self, data: bytes) -> None:
+            if json.loads(data).get("method") == "initialize":
+                return  # Leave the real ACP response future unresolved.
+            await super().write_stdin(data)
+
+    monkeypatch.setattr(probe_mod, "_DISCOVERY_TIMEOUT", 0.02)
+    spawned = _install(monkeypatch, make_process=StalledProcess)
+    with pytest.raises(TimeoutError):
+        await probe_mod.probe_antigravity(_config())
+    assert spawned[0].returncode == 0
+    assert not probe_mod._IN_FLIGHT
+    assert not probe_mod._CACHE
+    fresh = _install(monkeypatch)
+    await probe_mod.probe_antigravity(_config())
+    assert len(fresh) == 1
+
+
+async def test_discovery_cleanup_bounds_acp_close_and_escalates_process_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class StalledClose(FakeAgyProcess):
+        async def close(self) -> None:
+            await asyncio.Future()
+
+    async def close_session(_connection: object, _session: str) -> None:
+        await asyncio.Future()
+
+    monkeypatch.setattr(probe_mod, "close_session", close_session)
+    monkeypatch.setattr(probe_mod, "_CLEANUP_TIMEOUT", 0.01)
+    monkeypatch.setattr(probe_mod, "_PROCESS_CLOSE_TIMEOUT", 0.01)
+    spawned = _install(monkeypatch, make_process=StalledClose)
+    await asyncio.wait_for(probe_mod.probe_antigravity(_config()), 1)
+    assert spawned[0].forced
+    assert spawned[0].returncode == -9
+    assert not probe_mod._IN_FLIGHT
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_shared_discovery_survives_one_waiter_and_is_drained_by_shutdown(
+    monkeypatch: pytest.MonkeyPatch, shutdown: bool
+) -> None:
+    from tth_antigravity.service import shutdown as shutdown_service
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    initialize = probe_mod.initialize_antigravity
+
+    async def held_initialize(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        await release.wait()
+        return await initialize(*args, **kwargs)
+
+    monkeypatch.setattr(probe_mod, "initialize_antigravity", held_initialize)
+    spawned = _install(monkeypatch)
+    first = asyncio.create_task(probe_mod.probe_antigravity(_config()))
+    await asyncio.wait_for(entered.wait(), 1)
+    second = asyncio.create_task(probe_mod.probe_antigravity(_config()))
+    await asyncio.sleep(0)
+    first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+    assert len(probe_mod._IN_FLIGHT) == 1
+    if shutdown:
+        await shutdown_service()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+    else:
+        release.set()
+        await second
+    assert len(spawned) == 1
+    assert spawned[0].returncode == 0
+    assert not probe_mod._IN_FLIGHT

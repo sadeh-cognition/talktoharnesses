@@ -79,6 +79,12 @@ def is_allowlisted_antigravity_session_update(params: dict[str, Any] | None) -> 
         except ValidationError:
             return False
         return True
+    if kind == "config_option_update":
+        try:
+            AntigravityConfigUpdateParams.model_validate(params)
+        except ValidationError:
+            return False
+        return True
     return is_allowlisted_session_update(params)
 
 
@@ -197,6 +203,30 @@ class AntigravitySelectConfigOption(_Strict):
     @classmethod
     def _coerce_options_tuple(cls, value: object) -> object:
         return tuple(cast(list[object], value)) if isinstance(value, list) else value
+
+
+class AntigravityConfigUpdate(_Strict):
+    sessionUpdate: Literal["config_option_update"]
+    configOptions: list[AntigravitySelectConfigOption]
+    meta: Any | None = Field(default=None, alias="_meta")
+
+
+class AntigravityConfigUpdateParams(_Strict):
+    sessionId: str
+    update: AntigravityConfigUpdate
+    meta: Any | None = Field(default=None, alias="_meta")
+
+
+def decode_antigravity_session_update(params: dict[str, Any] | None) -> dict[str, Any]:
+    assert params is not None  # Admission already validated the envelope.
+    update = params.get("update")
+    if isinstance(update, dict) and update.get("sessionUpdate") == "config_option_update":
+        validated = AntigravityConfigUpdateParams.model_validate(params)
+        return {
+            **params,
+            "update": {**update, "configOptions": tuple(validated.update.configOptions)},
+        }
+    return params
 
 
 def parse_antigravity_config_options(

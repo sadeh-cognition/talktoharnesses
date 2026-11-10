@@ -22,7 +22,7 @@ from tth_grok.acp.jsonrpc import (
     encode_frame,
     parse_envelope,
 )
-from tth_grok.acp.protocol import AcpProtocolConfig, grok_acp_protocol
+from tth_grok.acp.protocol import AcpProtocolConfig
 from tth_grok.runtime.handle import ProcessHandle
 
 logger = logging.getLogger(__name__)
@@ -72,11 +72,10 @@ class AcpConnection:
     def __init__(
         self,
         process: ProcessHandle,
-        protocol: AcpProtocolConfig | None = None,
+        protocol: AcpProtocolConfig,
     ) -> None:
         self._process = process
-        # Default preserves historical Grok wiring for existing call sites/tests.
-        self._protocol = protocol if protocol is not None else grok_acp_protocol()
+        self._protocol = protocol
         self._write_lock = asyncio.Lock()
         self._next_id = 1
         self._pending: dict[str | int, asyncio.Future[Any]] = {}
@@ -351,6 +350,9 @@ class AcpConnection:
                     "session/update variant not allowlisted",
                     details={"params": notification.params},
                 )
+            decoder = self._protocol.session_update_decoder
+            if decoder is not None:
+                notification = notification.model_copy(update={"params": decoder(params)})
         elif not self._protocol.is_inbound_method(method):
             raise DomainError(
                 ErrorCode.UNSUPPORTED_NATIVE_EVENT,

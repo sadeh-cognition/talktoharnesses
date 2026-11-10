@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import ast
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from urllib.parse import unquote
@@ -59,12 +60,11 @@ _LINK = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 _KEBAB_FILENAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\.md$")
 _TEST_EVIDENCE = re.compile(r"^##\s+Test evidence\s*$(.*?)(?=^##\s|\Z)", re.MULTILINE | re.DOTALL)
 _CODE_SPAN = re.compile(r"`([^`\n]+)`")
-_TEST_NAME = re.compile(r"test_[A-Za-z0-9_]+")
-# A repository-relative path to a Python file; a bare file name is not checked.
-_PY_PATH = re.compile(r"[\w.-]+(?:/[\w.-]+)+\.py")
-_TEST_DEF = re.compile(
-    r"^[ \t]*(?:async[ \t]+)?def[ \t]+(test_[A-Za-z0-9_]+)[ \t]*\(", re.MULTILINE
+_TEST_REFERENCE = re.compile(
+    r"(?P<node>(?:[A-Za-z_][A-Za-z0-9_]*::)*test_[A-Za-z0-9_]+)(?:\[[^\n]*\])?"
 )
+# A repository-relative Python source path, optionally followed by a pytest node id.
+_PY_PATH = re.compile(r"[\w.-]+(?:/[\w.-]+)*\.py")
 _UNSCANNED_DIRS = frozenset({"node_modules", "__pycache__", "build", "dist", "llm-wiki"})
 
 
@@ -266,35 +266,68 @@ def _metadata_issues(page: _Page) -> list[WikiLintIssue]:
     return issues
 
 
-def _repository_test_names(repository: Path) -> frozenset[str]:
+def _file_test_definitions(path: Path) -> frozenset[str]:
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return frozenset()
     names: set[str] = set()
-    for directory, subdirectories, filenames in os.walk(repository):
-        subdirectories[:] = [
-            name
-            for name in subdirectories
-            if name not in _UNSCANNED_DIRS and not name.startswith(".")
-        ]
-        for filename in filenames:
-            if not filename.endswith(".py"):
-                continue
-            try:
-                text = (Path(directory) / filename).read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                continue
-            names.update(_TEST_DEF.findall(text))
+
+    def collect(body: list[ast.stmt], classes: tuple[str, ...] = ()) -> None:
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                collect(node.body, (*classes, node.name))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
+                "test_"
+            ):
+                names.add("::".join((*classes, node.name)))
+
+    collect(tree.body)
     return frozenset(names)
 
 
-def _test_evidence_issues(
-    page: _Page, repository: Path, test_names: frozenset[str]
-) -> list[WikiLintIssue]:
-    """Report cited test files and test names the repository no longer has."""
+@dataclass
+class _TestEvidence:
+    repository: Path
+    files: dict[str, frozenset[str]] = field(default_factory=dict)
+    names: frozenset[str] | None = None
+
+    def in_file(self, path: str) -> frozenset[str]:
+        if path not in self.files:
+            self.files[path] = _file_test_definitions(self.repository / path)
+        return self.files[path]
+
+    def in_repository(self) -> frozenset[str]:
+        if self.names is None:
+            names: set[str] = set()
+            for directory, subdirectories, filenames in os.walk(self.repository):
+                subdirectories[:] = [
+                    name
+                    for name in subdirectories
+                    if name not in _UNSCANNED_DIRS and not name.startswith(".")
+                ]
+                for filename in filenames:
+                    if filename.endswith(".py"):
+                        path = (Path(directory) / filename).relative_to(self.repository)
+                        definitions = self.in_file(str(path))
+                        names.update(definitions)
+                        names.update(name.rsplit("::", 1)[-1] for name in definitions)
+            self.names = frozenset(names)
+        return self.names
+
+
+def _test_evidence_issues(page: _Page, evidence: _TestEvidence) -> list[WikiLintIssue]:
+    """Validate pytest node ids against their cited source, scanning only for bare names."""
     issues: list[WikiLintIssue] = []
     for section in _TEST_EVIDENCE.findall(page.body):
         for span in _CODE_SPAN.findall(section):
-            path, _, name = span.strip().partition("::")
+            path, separator, name = span.strip().partition("::")
+            source: str | None = None
             if _PY_PATH.fullmatch(path):
-                if not (repository / path).is_file():
+                if not separator and "/" not in path:
+                    continue  # A bare file name may refer to several provider suites.
+                source = path
+                if not (evidence.repository / path).is_file():
                     issues.append(
                         WikiLintIssue(
                             page.relative_path,
@@ -302,16 +335,23 @@ def _test_evidence_issues(
                             f"test evidence names a missing file: {path}",
                         )
                     )
+                    continue
+                if not separator:
+                    continue
             else:
-                name = path
-            if _TEST_NAME.fullmatch(name) and name not in test_names:
-                issues.append(
-                    WikiLintIssue(
-                        page.relative_path,
-                        "missing-test",
-                        f"test evidence names a test no file defines: {name}",
-                    )
-                )
+                name = span.strip()
+            match = _TEST_REFERENCE.fullmatch(name)
+            if match is None:
+                continue
+            node = match.group("node")
+            definitions = (
+                evidence.in_file(source) if source is not None else evidence.in_repository()
+            )
+            if node not in definitions:
+                detail = f"test evidence names a test no file defines: {name}"
+                if source is not None:
+                    detail = f"test evidence names a test not defined in {source}: {name}"
+                issues.append(WikiLintIssue(page.relative_path, "missing-test", detail))
     return issues
 
 
@@ -353,13 +393,13 @@ def lint_wiki(root: Path, repository: Path | None = None) -> list[WikiLintIssue]
     inbound_counts = {path: 0 for path in known_pages}
     titles: dict[str, str] = {}
 
-    test_names = _repository_test_names(repository) if repository is not None else None
+    evidence = _TestEvidence(repository) if repository is not None else None
 
     link_checks = 0
     for page in pages:
         issues.extend(_metadata_issues(page))
-        if repository is not None and test_names is not None:
-            issues.extend(_test_evidence_issues(page, repository, test_names))
+        if evidence is not None:
+            issues.extend(_test_evidence_issues(page, evidence))
 
         title = page.properties.get("title")
         if isinstance(title, str):

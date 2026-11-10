@@ -344,3 +344,13 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
         launch=launch,
         pid=handle.pid if handle is not None else None,
     )
+
+
+async def shutdown() -> None:
+    """Drain discovery even when no conversation session was opened."""
+    from tth_antigravity.harness.probe import shutdown_discovery
+
+    try:
+        await shutdown_discovery()
+    finally:
+        await get_session_store().shutdown()

@@ -14,6 +14,7 @@ from tth_types.errors import DomainError
 
 from tth_antigravity.acp.connection import AcpConnection
 from tth_antigravity.acp.jsonrpc import JsonRpcRemoteError, ProtocolCloseError
+from tth_antigravity.acp.protocol import antigravity_acp_protocol
 
 
 class FakeProcess:
@@ -50,7 +51,7 @@ class FakeProcess:
 @pytest.mark.asyncio
 async def test_request_response_and_delivery() -> None:
     proc = FakeProcess()
-    conn = AcpConnection(proc)  # type: ignore[arg-type]
+    conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
     await conn.start()
     future, delivered = await conn.request("initialize", {"protocolVersion": 1})
     assert delivered is not None
@@ -61,10 +62,77 @@ async def test_request_response_and_delivery() -> None:
     await conn.close()
 
 
+@pytest.mark.parametrize("option", [None, {}, {"id": "model", "type": "select", "options": [None]}])
+async def test_configuration_notification_rejects_malformed_options(option: object) -> None:
+    proc = FakeProcess()
+    conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
+    await conn.start()
+    pending, _ = await conn.request("initialize", {"protocolVersion": 1})
+    await proc.feed(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s",
+                    "update": {"sessionUpdate": "config_option_update", "configOptions": [option]},
+                },
+            }
+        )
+    )
+    with pytest.raises(DomainError) as exc:
+        await asyncio.wait_for(pending, 1)
+    assert exc.value.code is ErrorCode.UNSUPPORTED_NATIVE_EVENT
+    await conn.close()
+
+
+async def test_configuration_notification_delivers_typed_options() -> None:
+    from tth_antigravity.acp.schemas.antigravity_ext import AntigravitySelectConfigOption
+
+    proc = FakeProcess()
+    conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
+    received: list[AntigravitySelectConfigOption] = []
+    delivered = asyncio.Event()
+
+    async def update(notification: Any) -> None:
+        received.extend(notification.params["update"]["configOptions"])
+        delivered.set()
+
+    conn.set_notification_handler("session/update", update)
+    await conn.start()
+    await proc.feed(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s",
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": [
+                            {
+                                "id": "model",
+                                "category": "model",
+                                "type": "select",
+                                "currentValue": "m",
+                                "options": [{"name": "Model", "value": "m"}],
+                            }
+                        ],
+                    },
+                },
+            }
+        )
+    )
+    await asyncio.wait_for(delivered.wait(), 1)
+    assert isinstance(received[0], AntigravitySelectConfigOption)
+    assert received[0].currentValue == "m"
+    await conn.close()
+
+
 @pytest.mark.asyncio
 async def test_jsonrpc_error_response() -> None:
     proc = FakeProcess()
-    conn = AcpConnection(proc)  # type: ignore[arg-type]
+    conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
     await conn.start()
     future, _ = await conn.request("session/prompt", {"sessionId": "s", "prompt": []})
     await proc.feed('{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"not found"}}')
@@ -85,7 +153,7 @@ async def test_unmatched_response_does_not_fail_pending_request(
     import json
 
     proc = FakeProcess()
-    conn = AcpConnection(proc)  # type: ignore[arg-type]
+    conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
     await conn.start()
     pending, _ = await conn.request("session/prompt", {"sessionId": "s", "prompt": []})
     await proc.feed('{"jsonrpc":"2.0","id":' + json.dumps(response_id) + "," + response_body + "}")
@@ -100,7 +168,7 @@ async def test_late_response_does_not_fail_next_request(
     retire: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     proc = FakeProcess()
-    conn = AcpConnection(proc)  # type: ignore[arg-type]
+    conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
     await conn.start()
     previous, _ = await conn.request("session/prompt", {"sessionId": "s", "prompt": []})
     if retire == "complete":
@@ -124,7 +192,7 @@ async def test_late_response_does_not_fail_next_request(
 @pytest.mark.asyncio
 async def test_eof_fails_pending() -> None:
     proc = FakeProcess()
-    conn = AcpConnection(proc)  # type: ignore[arg-type]
+    conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
     await conn.start()
     future, _ = await conn.request("initialize", {"protocolVersion": 1})
     await proc.eof()
@@ -136,7 +204,7 @@ async def test_eof_fails_pending() -> None:
 @pytest.mark.asyncio
 async def test_close_is_idempotent() -> None:
     proc = FakeProcess()
-    conn = AcpConnection(proc)  # type: ignore[arg-type]
+    conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
     await conn.start()
     await conn.close()
     await conn.close()
@@ -145,7 +213,7 @@ async def test_close_is_idempotent() -> None:
 @pytest.mark.asyncio
 async def test_non_allowlisted_outbound_rejected() -> None:
     proc = FakeProcess()
-    conn = AcpConnection(proc)  # type: ignore[arg-type]
+    conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
     await conn.start()
     with pytest.raises(DomainError) as exc:
         await conn.request("x.ai/fs/list", {})
@@ -156,7 +224,7 @@ async def test_non_allowlisted_outbound_rejected() -> None:
 @pytest.mark.asyncio
 async def test_inbound_permission_handler_may_respond_later() -> None:
     proc = FakeProcess()
-    conn = AcpConnection(proc)  # type: ignore[arg-type]
+    conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
     seen: list[object] = []
 
     async def handler(req: object) -> None:
@@ -177,7 +245,7 @@ async def test_inbound_permission_handler_may_respond_later() -> None:
 @pytest.mark.asyncio
 async def test_permission_request_rejects_unallowlisted_action_fields() -> None:
     proc = FakeProcess()
-    conn = AcpConnection(proc)  # type: ignore[arg-type]
+    conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
 
     async def handler(_req: object) -> None:
         return None
@@ -198,7 +266,7 @@ async def test_permission_request_rejects_unallowlisted_action_fields() -> None:
 @pytest.mark.asyncio
 async def test_session_update_is_validated_with_strict_variant_schema() -> None:
     proc = FakeProcess()
-    conn = AcpConnection(proc)  # type: ignore[arg-type]
+    conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
     await conn.start()
     pending, _ = await conn.request("initialize", {"protocolVersion": 1})
     await proc.feed(
@@ -215,7 +283,7 @@ async def test_session_update_is_validated_with_strict_variant_schema() -> None:
 @pytest.mark.asyncio
 async def test_notify_respond_error_cancel_and_frame_faults() -> None:
     proc = FakeProcess()
-    conn = AcpConnection(proc)  # type: ignore[arg-type]
+    conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
     await conn.start()
 
     with pytest.raises(DomainError):
@@ -271,8 +339,7 @@ async def test_inbound_request_without_handler_and_control_notification() -> Non
 
 
 @pytest.mark.asyncio
-async def test_antigravity_protocol_allows_config_and_close_grok_rejects() -> None:
-    from tth_antigravity.acp.protocol import antigravity_acp_protocol, grok_acp_protocol
+async def test_antigravity_protocol_allows_config_and_close() -> None:
 
     proc = FakeProcess()
     conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
@@ -287,12 +354,6 @@ async def test_antigravity_protocol_allows_config_and_close_grok_rejects() -> No
     await proc.feed('{"jsonrpc":"2.0","id":2,"result":{}}')
     assert await future == {}
     await conn.close()
-
-    grok = AcpConnection(FakeProcess(), protocol=grok_acp_protocol())  # type: ignore[arg-type]
-    await grok.start()
-    with pytest.raises(DomainError):
-        await grok.request("session/close", {"sessionId": "s"})
-    await grok.close()
 
 
 @pytest.mark.asyncio

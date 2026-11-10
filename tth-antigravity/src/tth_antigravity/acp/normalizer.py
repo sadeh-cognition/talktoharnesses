@@ -44,7 +44,7 @@ from tth_types.harness import (
 )
 from tth_types.usage import TurnUsage
 
-from tth_antigravity.shared.redaction import StreamingTextRedactor
+from tth_antigravity.acp.tool_calls import ToolCallState
 
 # Namespace for deriving stable UUIDs from native IDs within a session.
 _NS = UUID("a7c3e9f1-2b4d-4e6f-8a0c-1d2e3f4a5b6c")
@@ -93,22 +93,8 @@ class AcpSessionNormalizer:
         self._reasoning_id: UUID | None = None
         self._reasoning_text = ""
         self._plan_id: UUID | None = None
-        self._tools: dict[str, UUID] = {}
-        self._tool_names: dict[str, str] = {}
-        # Each tool call's raw input, unredacted, keyed by tool call id: the
-        # permission request's own copy may be missing or partial.
-        self._tool_inputs: dict[str, dict[str, Any]] = {}
-        # The tool call each open permission request asks about, and the tool
-        # calls an answer rejected: a rejected call may still be reported
-        # ``completed``.
+        self._tools: dict[str, ToolCallState] = {}
         self._asked_tool_calls: dict[UUID, str] = {}
-        self._rejected_tool_calls: set[str] = set()
-        # Each tool call's output so far, unredacted, and the redactor its
-        # streamed deltas pass through: a secret split across two updates is
-        # held back until it can be redacted whole.
-        self._tool_outputs: dict[str, str] = {}
-        self._tool_redactors: dict[str, StreamingTextRedactor] = {}
-        self._tool_seqs: dict[str, int] = {}
         self._seen_native_ids: set[str] = set()
         self._seen_offsets: set[str] = set()
         self._redaction_patterns: tuple[str, ...] = ()
@@ -124,6 +110,7 @@ class AcpSessionNormalizer:
     def begin_turn(self, turn_id: UUID) -> None:
         self._active_turn_id = turn_id
         self._resync_mode = False
+        self._clear_tools()
         self._close_open_streams_state_only()
         self._plan_id = None
         self._usage.reset()
@@ -146,7 +133,12 @@ class AcpSessionNormalizer:
 
     def end_turn_context(self) -> None:
         self._active_turn_id = None
+        self._clear_tools()
         self._close_open_streams_state_only()
+
+    def _clear_tools(self) -> None:
+        self._tools.clear()
+        self._asked_tool_calls.clear()
 
     def _close_open_streams_state_only(self) -> None:
         self._message_id = None
@@ -376,18 +368,18 @@ class AcpSessionNormalizer:
         tool_call_id = update.get("toolCallId")
         if not isinstance(tool_call_id, str):
             raise DomainError(ErrorCode.PROTOCOL_ERROR, "tool_call missing toolCallId")
-        if self.note_seen_native(tool_call_id) and tool_call_id in self._tools:
+        if self.note_seen_native(tool_call_id):
             return []
         tool_id = _stable_uuid(f"tool:{self._native_session_id}:{tool_call_id}")
-        self._tools[tool_call_id] = tool_id
         # agy names its tool (``run_command``, ``write_file``) next to an ACP
         # title that is a summary (the command line, "File notes.txt").
         name = str(update.get("name") or update.get("title") or update.get("kind") or "tool")
-        self._tool_names[tool_call_id] = name
+        state = self._tools.setdefault(tool_call_id, ToolCallState(tool_id, name))
+        state.name = name
         raw_input = update.get("rawInput") or update.get("arguments")
         arguments: dict[str, Any] | None = _as_dict(raw_input) if raw_input is not None else {}
         if arguments:
-            self._tool_inputs[tool_call_id] = arguments
+            state.input = arguments
         if arguments is None:
             arguments = {"value": raw_input}
         arguments = self._redact(arguments)
@@ -421,16 +413,20 @@ class AcpSessionNormalizer:
         tool_call_id = update.get("toolCallId")
         if not isinstance(tool_call_id, str):
             raise DomainError(ErrorCode.PROTOCOL_ERROR, "tool_call_update missing toolCallId")
-        tool_id = self._tools.get(tool_call_id)
-        if tool_id is None:
-            tool_id = _stable_uuid(f"tool:{self._native_session_id}:{tool_call_id}")
-            self._tools[tool_call_id] = tool_id
-        name = self._tool_names.get(
-            tool_call_id, str(update.get("name") or update.get("title") or "tool")
-        )
+        state = self._tools.get(tool_call_id)
+        if state is None:
+            if self.note_seen_native(tool_call_id):
+                return []
+            state = ToolCallState(
+                _stable_uuid(f"tool:{self._native_session_id}:{tool_call_id}"),
+                str(update.get("name") or update.get("title") or "tool"),
+            )
+            self._tools[tool_call_id] = state
+        tool_id, name = state.id, state.name
+        self.note_seen_native(tool_call_id)
         raw_input = _as_dict(update.get("rawInput"))
         if raw_input:
-            self._tool_inputs[tool_call_id] = raw_input
+            state.input = raw_input
         events: list[HarnessEvent] = []
         status = update.get("status")
         content = _tool_content_text(update.get("content"))
@@ -438,22 +434,18 @@ class AcpSessionNormalizer:
             # An ACP tool_call_update's content replaces the call's content, so
             # each one carries the whole output so far; only what extends the
             # output already reported is a delta.
-            prev = self._tool_outputs.get(tool_call_id, "")
-            self._tool_outputs[tool_call_id] = content
-            self._emit_tool_delta(
-                events, turn_id, tool_id, tool_call_id, content[_overlap(prev, content) :]
-            )
+            prev = state.output
+            state.output = content
+            self._emit_tool_delta(events, turn_id, state, content[_overlap(prev, content) :])
         terminal = status in ("completed", "success", "failed", "error")
         if terminal:
-            self._emit_tool_delta(events, turn_id, tool_id, tool_call_id, None)
-        full = self._redact(self._tool_outputs.get(tool_call_id, "")) if terminal else ""
+            self._emit_tool_delta(events, turn_id, state, None)
+        full = self._redact(state.output) if terminal else ""
         if status in ("completed", "success"):
             tail = limit_tool_output_tail(full)
             raw_output = _as_dict(update.get("rawOutput")) or {}
             # A rejected call never ran, like a declined Codex command.
-            rejected = (
-                tool_call_id in self._rejected_tool_calls or raw_output.get("rejected") is True
-            )
+            rejected = state.rejected or raw_output.get("rejected") is True
             events.append(
                 ToolCompletedPayload(
                     turn_id=turn_id,
@@ -474,34 +466,26 @@ class AcpSessionNormalizer:
             )
         elif status in ("in_progress", "running"):
             events.append(ToolStartedPayload(turn_id=turn_id, tool_id=tool_id, tool_name=name))
+        if terminal:
+            del self._tools[tool_call_id]
         return events
 
     def _emit_tool_delta(
         self,
         events: list[HarnessEvent],
         turn_id: UUID,
-        tool_id: UUID,
-        tool_call_id: str,
+        state: ToolCallState,
         delta: str | None,
     ) -> None:
         """Stream ``delta`` through the call's redactor; ``None`` flushes it."""
-        redactor = self._tool_redactors.get(tool_call_id)
-        if redactor is None:
-            if delta is None:
-                return
-            redactor = StreamingTextRedactor(self._redaction_patterns)
-            self._tool_redactors[tool_call_id] = redactor
-        if delta is None:
-            text = redactor.flush()
-            del self._tool_redactors[tool_call_id]
-        else:
-            text = redactor.feed(delta)
+        text = state.stream(delta, self._redaction_patterns)
         if not text:
             return
-        seq = self._tool_seqs.get(tool_call_id, 0) + 1
-        self._tool_seqs[tool_call_id] = seq
+        state.sequence += 1
         events.append(
-            ToolOutputDeltaPayload(turn_id=turn_id, tool_id=tool_id, sequence=seq, text=text)
+            ToolOutputDeltaPayload(
+                turn_id=turn_id, tool_id=state.id, sequence=state.sequence, text=text
+            )
         )
 
     def _failure_message(self, update: dict[str, Any], output: str) -> str:
@@ -636,7 +620,13 @@ class AcpSessionNormalizer:
         """Note how a permission request was answered; ``None`` if it never was."""
         tool_call_id = self._asked_tool_calls.pop(interaction_id, None)
         if tool_call_id is not None and decision is ApprovalDecision.DENY:
-            self._rejected_tool_calls.add(tool_call_id)
+            state = self._tools.setdefault(
+                tool_call_id,
+                ToolCallState(
+                    _stable_uuid(f"tool:{self._native_session_id}:{tool_call_id}"), "tool"
+                ),
+            )
+            state.rejected = True
 
     def _available_decisions(
         self, options: Sequence[dict[str, Any]]
@@ -655,7 +645,8 @@ class AcpSessionNormalizer:
         """The input the permission request's tool call reported before it, if any."""
         tool_call = _as_dict(params.get("toolCall"))
         tool_call_id = tool_call.get("toolCallId") if tool_call is not None else None
-        return self._tool_inputs.get(tool_call_id) if isinstance(tool_call_id, str) else None
+        state = self._tools.get(tool_call_id) if isinstance(tool_call_id, str) else None
+        return state.input if state is not None else None
 
     def _normalize_approval_action(
         self,
@@ -676,10 +667,7 @@ class AcpSessionNormalizer:
         if tool_call is not None:
             raw_input = tool_call.get("rawInput")
             input_map = _as_dict(raw_input) if raw_input is not None else None
-            tool_call_id = tool_call.get("toolCallId")
-            reported = (
-                self._tool_inputs.get(tool_call_id) if isinstance(tool_call_id, str) else None
-            )
+            reported = self.reported_input(params)
             if reported:
                 # The input the tool call itself reported, still structured,
                 # under the request's own copy, which may be missing or partial.

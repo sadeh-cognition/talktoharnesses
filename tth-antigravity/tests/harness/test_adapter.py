@@ -48,6 +48,7 @@ from tests.fakes import (
     run_command_call,
     text,
 )
+from tth_antigravity.acp.jsonrpc import JsonRpcRequest
 from tth_antigravity.harness.adapter import AntigravityAdapter
 from tth_antigravity.harness.argv import build_antigravity_argv
 
@@ -113,6 +114,147 @@ async def _until(stream: AsyncIterator[_Item], kind: type[Any]) -> list[_Item]:
         seen.append(item)
         if isinstance(item, kind):
             return seen
+
+
+@pytest.mark.parametrize("stage", ["session/set_config_option", "session/prompt"])
+@pytest.mark.parametrize("fail", [False, True])
+async def test_concurrent_submits_share_reserved_admission(
+    monkeypatch: pytest.MonkeyPatch, stage: str, fail: bool
+) -> None:
+    proc = FakeAgyProcess(script={"wait": [Hang()]})
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    connection = adapter._connection
+    assert connection is not None
+    native_request = connection.request
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def request(method: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        if method == stage:
+            entered.set()
+            await release.wait()
+            if fail:
+                raise RuntimeError("admission failed")
+        return await native_request(method, params, **kwargs)
+
+    monkeypatch.setattr(connection, "request", request)
+    turn = TurnRequest(turn_id=uuid4(), prompt="wait", model="gemini-4-argon")
+    first = asyncio.create_task(adapter.submit(session, turn))
+    await asyncio.wait_for(entered.wait(), 1)
+    duplicate = asyncio.create_task(adapter.submit(session, turn))
+    await asyncio.sleep(0)
+    with pytest.raises(DomainError) as refused:
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="another"))
+    assert refused.value.code is ErrorCode.CONVERSATION_BUSY
+    release.set()
+    results = await asyncio.gather(first, duplicate, return_exceptions=True)
+    if fail:
+        assert isinstance(results[0], RuntimeError)
+        assert results[0] is results[1]
+        assert adapter._active_turn_id is None
+        assert adapter._admission_task is None
+        assert adapter._prompt_task is None
+        monkeypatch.setattr(connection, "request", native_request)
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="wait"))
+    else:
+        assert results == [None, None]
+    assert proc.methods().count("session/prompt") == 1
+    await adapter.close(session)
+    await proc.close()
+
+
+async def test_valid_configuration_notification_updates_active_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = FakeAgyProcess(
+        script={
+            "configuration": [
+                Notify(
+                    {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": [
+                            {
+                                "id": "model",
+                                "category": "model",
+                                "type": "select",
+                                "currentValue": "new-model",
+                                "options": [{"name": "New model", "value": "new-model"}],
+                            }
+                        ],
+                    }
+                ),
+                Finish(),
+            ]
+        }
+    )
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="configuration"))
+    await _until(adapter.events(session), TurnCompletedPayload)
+    assert adapter._config_options[0].currentValue == "new-model"
+    await adapter.close(session)
+    await proc.close()
+
+
+@pytest.mark.parametrize("answer_first", [False, True])
+@pytest.mark.parametrize("kind", ["approval", "elicitation"])
+async def test_answer_and_interrupt_claim_each_native_interaction_once(
+    monkeypatch: pytest.MonkeyPatch, answer_first: bool, kind: str
+) -> None:
+    proc = FakeAgyProcess(script={"wait": [Hang()]})
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="wait"))
+    call = run_command_call("call-1", "ls")
+    adapter._normalizer.on_session_update({"sessionId": proc.session_id, "update": call})
+    native = (
+        permission(proc.session_id, call) if kind == "approval" else color_question(proc.session_id)
+    )
+    handler = (
+        adapter._on_permission_request if kind == "approval" else adapter._on_elicitation_request
+    )
+    await handler(JsonRpcRequest(id="first", method=native.method, params=native.params))
+    interaction_id = next(iter(adapter._pending_interactions))
+    # A second request must be settled even if sending the first response fails.
+    await handler(JsonRpcRequest(id="second", method=native.method, params=native.params))
+    connection = adapter._connection
+    assert connection is not None
+    entered, release = asyncio.Event(), asyncio.Event()
+    responses: list[str | int] = []
+
+    async def respond(rpc_id: str | int, _result: Any) -> None:
+        responses.append(rpc_id)
+        if rpc_id == "first":
+            entered.set()
+            await release.wait()
+            raise RuntimeError("transport failed")
+
+    monkeypatch.setattr(connection, "respond", respond)
+    answer = InteractionAnswer(
+        interaction_id=interaction_id,
+        decision=ApprovalDecision.ALLOW_SESSION if kind == "approval" else None,
+        answers={"q1": "1", "q2": ["1"]} if kind == "elicitation" else None,
+    )
+    winner = asyncio.create_task(
+        adapter.answer_interaction(session, answer) if answer_first else adapter.interrupt(session)
+    )
+    await asyncio.wait_for(entered.wait(), 1)
+    if answer_first:
+        await adapter.interrupt(session)
+    else:
+        with pytest.raises(DomainError):
+            await adapter.answer_interaction(session, answer)
+    release.set()
+    results = await asyncio.gather(winner, return_exceptions=True)
+    assert isinstance(results[0], RuntimeError) if answer_first else results == [None]
+    assert sorted(responses) == ["first", "second"]
+    assert adapter._pending_interactions == {}
+    assert adapter._normalizer._asked_tool_calls == {}
+    if kind == "approval":
+        assert bool(adapter._grants._granted) is answer_first
+        assert not adapter._grants._asked
+    await adapter.close(session)
+    await proc.close()
 
 
 async def _interaction(stream: AsyncIterator[_Item]) -> HarnessInteractionRequest:

@@ -15,7 +15,7 @@ instrument_django()
 
 from django.core.asgi import get_asgi_application  # noqa: E402
 
-from tth_opencode.sessions import get_session_store  # noqa: E402
+from tth_opencode.service import shutdown  # noqa: E402
 from tth_opencode.shared.private_env import seal  # noqa: E402
 
 Scope = MutableMapping[str, Any]
@@ -36,7 +36,7 @@ def _lifespan(app: ASGIApp) -> ASGIApp:
             if msg_type == "lifespan.startup":
                 await send({"type": "lifespan.startup.complete"})
             elif msg_type == "lifespan.shutdown":
-                await get_session_store().shutdown()
+                await shutdown()
                 await send({"type": "lifespan.shutdown.complete"})
                 return
 

@@ -48,6 +48,64 @@ def _n() -> AcpSessionNormalizer:
     return n
 
 
+def test_completed_calls_release_payloads_and_still_deduplicate_replay() -> None:
+    n = _n()
+    for index in range(3):
+        n.begin_turn(uuid4())
+        call = {
+            "sessionUpdate": "tool_call",
+            "toolCallId": f"large-{index}",
+            "name": "read",
+            "rawInput": {"value": "input" * 100_000},
+        }
+        terminal = {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": f"large-{index}",
+            "status": "completed",
+            "content": "x" * 1_000_000,
+        }
+        n.on_session_update({"sessionId": "sess-1", "update": call})
+        events = n.on_session_update({"sessionId": "sess-1", "update": terminal})
+        assert any(isinstance(event, ToolCompletedPayload) for event in events)
+        assert not n._tools
+        assert n.on_session_update({"sessionId": "sess-1", "update": call}) == []
+        assert n.on_session_update({"sessionId": "sess-1", "update": terminal}) == []
+        n.on_prompt_terminal("end_turn")
+        assert not n._tools
+    replay = _n()
+    replay.import_seen(*n.export_seen())
+    assert replay.on_session_update({"sessionId": "sess-1", "update": call}) == []
+    assert replay.on_session_update({"sessionId": "sess-1", "update": terminal}) == []
+
+
+@pytest.mark.parametrize("stop", ["end_turn", "cancelled", "error"])
+def test_turn_terminal_releases_unfinished_tool_payloads(stop: str) -> None:
+    n = _n()
+    n.on_session_update(
+        {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "unfinished",
+                "name": "read",
+                "rawInput": {"payload": "input" * 100_000},
+            },
+        }
+    )
+    n.on_session_update(
+        {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "unfinished",
+                "content": "x" * 1_000_000,
+            },
+        }
+    )
+    n.on_prompt_terminal(stop)
+    assert not n._tools
+
+
 def test_nested_content_shapes_and_thought_chunks() -> None:
     n = _n()
     nested = n.on_session_update(

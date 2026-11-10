@@ -221,3 +221,8 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
         launch=launch,
         pid=None,
     )
+
+
+async def shutdown() -> None:
+    """Close split-owned resources at ASGI shutdown."""
+    await get_session_store().shutdown()
