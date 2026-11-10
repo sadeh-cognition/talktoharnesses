@@ -21,6 +21,7 @@ from tth_types.events import (
 )
 from tth_types.harness import CommandApprovalAction, InteractionAnswer
 
+from tth_antigravity.acp.jsonrpc import JsonRpcNotification
 from tth_antigravity.acp.normalizer import AcpSessionNormalizer
 from tth_antigravity.acp.protocol import antigravity_acp_protocol
 from tth_antigravity.acp.schemas.antigravity_ext import (
@@ -57,7 +58,9 @@ def test_every_recorded_agy_frame_is_allowlisted(name: str) -> None:
         assert protocol.is_inbound_method(method), method
         params = msg.get("params")
         if method == "session/update":
-            assert protocol.session_update_validator(params), params
+            assert protocol.parse_session_update(
+                JsonRpcNotification(method="session/update", params=params)
+            )
         else:
             validator = protocol.request_validators[method]
             assert validator(params), params

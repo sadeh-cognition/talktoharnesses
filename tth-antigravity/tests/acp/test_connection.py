@@ -87,19 +87,39 @@ async def test_configuration_notification_rejects_malformed_options(option: obje
 
 
 async def test_configuration_notification_delivers_typed_options() -> None:
-    from tth_antigravity.acp.schemas.antigravity_ext import AntigravitySelectConfigOption
+    from tth_antigravity.acp.jsonrpc import JsonRpcNotification
+    from tth_antigravity.acp.schemas.antigravity_ext import (
+        AntigravityConfigUpdateParams,
+        AntigravitySelectConfigOption,
+    )
 
     proc = FakeProcess()
     conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
     received: list[AntigravitySelectConfigOption] = []
     delivered = asyncio.Event()
 
-    async def update(notification: Any) -> None:
-        received.extend(notification.params["update"]["configOptions"])
+    async def update(notification: JsonRpcNotification | AntigravityConfigUpdateParams) -> None:
+        assert isinstance(notification, AntigravityConfigUpdateParams)
+        received.extend(notification.update.configOptions)
         delivered.set()
 
-    conn.set_notification_handler("session/update", update)
+    conn.set_session_update_handler(update)
     await conn.start()
+    import sys
+
+    validations = 0
+
+    def count_validation(frame: Any, event: str, _arg: Any) -> None:
+        nonlocal validations
+        if (
+            event == "call"
+            and frame.f_code.co_name == "model_validate"
+            and frame.f_locals.get("cls") is AntigravityConfigUpdateParams
+        ):
+            validations += 1
+
+    previous_profile = sys.getprofile()
+    sys.setprofile(count_validation)
     await proc.feed(
         json.dumps(
             {
@@ -123,7 +143,11 @@ async def test_configuration_notification_delivers_typed_options() -> None:
             }
         )
     )
-    await asyncio.wait_for(delivered.wait(), 1)
+    try:
+        await asyncio.wait_for(delivered.wait(), 1)
+    finally:
+        sys.setprofile(previous_profile)
+    assert validations == 1
     assert isinstance(received[0], AntigravitySelectConfigOption)
     assert received[0].currentValue == "m"
     await conn.close()
@@ -316,7 +340,7 @@ async def test_inbound_request_without_handler_and_control_notification() -> Non
         inbound_request_methods=frozenset({"session/request_permission"}),
         control_notifications=frozenset({"_x.ai/ping"}),
         request_validators={},
-        session_update_validator=lambda params: True,
+        parse_session_update=lambda notification: notification,
     )
     conn = AcpConnection(proc, protocol=protocol)  # type: ignore[arg-type]
     seen: list[str] = []

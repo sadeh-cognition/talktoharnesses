@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Any, cast
+from typing import Any, Generic, TypeVar, cast
 
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
@@ -26,6 +26,8 @@ from tth_antigravity.acp.protocol import AcpProtocolConfig
 from tth_antigravity.runtime.handle import ProcessHandle
 
 logger = logging.getLogger(__name__)
+
+SessionUpdateT = TypeVar("SessionUpdateT")
 
 RequestHandler = Callable[[JsonRpcRequest], Awaitable[Any | None]]
 NotificationHandler = Callable[[JsonRpcNotification], Awaitable[None]]
@@ -66,13 +68,13 @@ class Delivered:
     __slots__ = ()
 
 
-class AcpConnection:
+class AcpConnection(Generic[SessionUpdateT]):
     """Single-consumer NDJSON JSON-RPC over ProcessHandle stdout/stdin."""
 
     def __init__(
         self,
         process: ProcessHandle,
-        protocol: AcpProtocolConfig,
+        protocol: AcpProtocolConfig[SessionUpdateT],
     ) -> None:
         self._process = process
         self._protocol = protocol
@@ -81,6 +83,7 @@ class AcpConnection:
         self._pending: dict[str | int, asyncio.Future[Any]] = {}
         self._request_handlers: dict[str, RequestHandler] = {}
         self._notification_handlers: dict[str, NotificationHandler] = {}
+        self._session_update_handler: Callable[[SessionUpdateT], Awaitable[None]] | None = None
         self._router_task: asyncio.Task[None] | None = None
         self._closed = False
         self._accepting_writes = True
@@ -91,6 +94,11 @@ class AcpConnection:
 
     def set_notification_handler(self, method: str, handler: NotificationHandler) -> None:
         self._notification_handlers[method] = handler
+
+    def set_session_update_handler(
+        self, handler: Callable[[SessionUpdateT], Awaitable[None]]
+    ) -> None:
+        self._session_update_handler = handler
 
     async def start(self) -> None:
         if self._started:
@@ -129,7 +137,7 @@ class AcpConnection:
             payload["params"] = params
         try:
             await self._write_frame(payload)
-        except Exception:
+        except BaseException:
             self._pending.pop(request_id, None)
             if not future.done():
                 future.cancel()
@@ -343,16 +351,13 @@ class AcpConnection:
             return
 
         if method == "session/update":
-            params = notification.params if isinstance(notification.params, dict) else None
-            if not self._protocol.session_update_validator(params):
+            update = self._protocol.parse_session_update(notification)
+            if self._session_update_handler is None:
                 raise DomainError(
-                    ErrorCode.UNSUPPORTED_NATIVE_EVENT,
-                    "session/update variant not allowlisted",
-                    details={"params": notification.params},
+                    ErrorCode.UNSUPPORTED_NATIVE_EVENT, "no handler for session/update"
                 )
-            decoder = self._protocol.session_update_decoder
-            if decoder is not None:
-                notification = notification.model_copy(update={"params": decoder(params)})
+            await self._session_update_handler(update)
+            return
         elif not self._protocol.is_inbound_method(method):
             raise DomainError(
                 ErrorCode.UNSUPPORTED_NATIVE_EVENT,

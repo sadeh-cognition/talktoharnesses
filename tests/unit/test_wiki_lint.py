@@ -221,3 +221,80 @@ def test_bare_qualified_and_parameterized_citations_validate_missing_nodes(tmp_p
         "TestMissing::test_missing",
         "test_missing[param]",
     }
+
+
+def _cite(vault: Path, citations: list[str]) -> None:
+    page = vault / "wiki/requirements/example.md"
+    content = page.read_text()
+    start, end = content.index("## Test evidence"), content.index("## Related")
+    page.write_text(
+        content[:start]
+        + "## Test evidence\n\n"
+        + "\n".join(f"- `{citation}`" for citation in citations)
+        + "\n\n"
+        + content[end:]
+    )
+
+
+@pytest.mark.parametrize("scope", ["module", "class"])
+@pytest.mark.parametrize(
+    "container",
+    [
+        "if True:",
+        "try:",
+        "with context():",
+        "for item in ():",
+        "while False:",
+        "match value:",
+    ],
+)
+def test_control_flow_preserves_cited_definition_ownership(
+    tmp_path: Path, scope: str, container: str
+) -> None:
+    from textwrap import indent
+
+    vault = write_cited_repository(tmp_path)
+    definition = "async def test_guarded():\n    pass\n"
+    if container == "match value:":
+        body = container + "\n    case _:\n" + indent(definition, "        ")
+    else:
+        body = container + "\n" + indent(definition, "    ")
+        if container == "try:":
+            body += "except Exception:\n    pass\n"
+    qualified = "test_guarded"
+    if scope == "class":
+        body = "class TestGuarded:\n" + indent(body, "    ")
+        qualified = "TestGuarded::test_guarded"
+    # A test-looking local function is never evidence for its surrounding scope.
+    body += "def helper():\n    def test_local():\n        pass\n"
+    (tmp_path / "tests/test_guarded.py").write_text(body)
+    _cite(vault, ["test_guarded", qualified, f"tests/test_guarded.py::{qualified}[case]"])
+    assert lint_wiki(vault, tmp_path) == []
+    _cite(vault, ["test_local", "tests/test_guarded.py::test_local"])
+    assert [issue.code for issue in lint_wiki(vault, tmp_path)] == ["missing-test", "missing-test"]
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "TestMissing::test_missing[case",
+        "TestMissing:::test_missing",
+        "",
+        "::test_kept",
+        "test_kept[case]tail",
+    ],
+)
+def test_explicit_malformed_test_references_are_diagnostics(tmp_path: Path, suffix: str) -> None:
+    vault = write_cited_repository(tmp_path)
+    _cite(
+        vault,
+        [
+            f"tests/test_kept.py::{suffix}",
+            "tests/test_kept.py",
+            "test_command_check.py",
+            "unrelated::span",
+        ],
+    )
+    issues = lint_wiki(vault, tmp_path)
+    assert len(issues) == 1
+    assert issues[0].code == "invalid-test-reference"

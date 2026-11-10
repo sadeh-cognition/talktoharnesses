@@ -719,3 +719,64 @@ def test_unknown_interaction_answer_is_refused() -> None:
     with pytest.raises(DomainError) as exc:
         asyncio.run(answer())
     assert exc.value.code is ErrorCode.INVALID_STATE
+
+
+@pytest.mark.parametrize("stage", ["configuration", "delivery"])
+async def test_interrupt_owns_reserved_admission_and_duplicate_waiters(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    import json
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    wire_methods: list[str] = []
+
+    class GatedProcess(FakeAgyProcess):
+        gate = False
+
+        async def write_stdin(self, data: bytes) -> None:
+            method = json.loads(data).get("method")
+            if method is not None:
+                wire_methods.append(method)
+            target = "session/set_config_option" if stage == "configuration" else "session/prompt"
+            if self.gate and method == target:
+                entered.set()
+                await release.wait()
+            await super().write_stdin(data)
+
+    proc = GatedProcess(script={"wait": [Hang()]})
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    proc.gate = True
+    turn = TurnRequest(turn_id=uuid4(), prompt="wait", model="gemini-4-argon")
+    first = asyncio.create_task(adapter.submit(session, turn))
+    await asyncio.wait_for(entered.wait(), 1)
+    duplicate = asyncio.create_task(adapter.submit(session, turn))
+    await asyncio.sleep(0)
+    interrupt = asyncio.create_task(adapter.interrupt(session))
+    if stage == "delivery":
+        await asyncio.sleep(0)
+        assert not interrupt.done()
+        release.set()
+    await asyncio.wait_for(interrupt, 1)
+    release.set()
+    results = await asyncio.gather(first, duplicate, return_exceptions=True)
+    if stage == "configuration":
+        assert all(isinstance(result, asyncio.CancelledError) for result in results)
+        assert proc.methods().count("session/prompt") == 0
+    else:
+        assert results == [None, None]
+        methods = wire_methods
+        assert methods.count("session/prompt") == 1
+        assert methods.index("session/prompt") < methods.index("session/cancel")
+    await _until(adapter.events(session), TurnInterruptedPayload)
+    # The same event loop settles the watcher before admitting the next turn.
+    await asyncio.sleep(0)
+    assert adapter._active_turn_id is None
+    assert adapter._prompt_task is None
+    assert adapter._admission_task is None
+    proc.gate = False
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="wait"))
+    await adapter.interrupt(session)
+    await adapter.close(session)
+    await proc.close()

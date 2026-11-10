@@ -10,7 +10,7 @@ import signal
 import sys
 import time
 from collections.abc import AsyncIterator, Callable
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from tth_types.process import (
@@ -59,7 +59,7 @@ class ProcessHandle:
         self._stderr_truncated = False
         self._stdout_consumer_taken = False
         self._events_consumer_taken = False
-        self._closed = False
+        self._shutdown_task: asyncio.Task[None] | None = None
         self._forced = False
         self._exit_code: int | None = None
         self._exit_event = asyncio.Event()
@@ -179,69 +179,99 @@ class ProcessHandle:
         await self._signal_group(graceful=True)
 
     async def close(self) -> None:
-        """Graceful close: interrupt, wait up to graceful_close_timeout, then escalate."""
-        if self._closed:
-            return
-        self._closed = True
-        if self._process.returncode is None:
-            await self._signal_group(graceful=True)
-            try:
-                await asyncio.wait_for(
-                    self._process.wait(),
-                    timeout=self._policy.graceful_close_timeout,
-                )
-            except TimeoutError:
-                await self.force_terminate(reason="graceful_close_timeout")
-                return
-        await self.wait()
-        await self._finalize()
+        await self.shutdown(
+            timeout=self._policy.graceful_close_timeout + 2 * self._policy.terminate_escalation + 2
+        )
 
     async def force_terminate(self, *, reason: str | None = "forced") -> None:
-        """Escalate to tree termination (process group / Job Object)."""
-        if self._closed and self._exit_event.is_set():
-            return
-        already_exited = self._process.returncode is not None
-        self._forced = not already_exited
-        self._forced_reason = reason
-        self._closed = True
-        if not already_exited:
-            await self._kill_tree()
-            try:
-                await asyncio.wait_for(
-                    self._process.wait(),
-                    timeout=self._policy.terminate_escalation,
-                )
-            except TimeoutError:
+        if self._process.returncode is None:
+            self._forced = True
+            self._forced_reason = reason
+            if self._shutdown_task is not None:
                 await self._kill_tree(hard=True)
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._process.wait(), timeout=1.0)
-        await self.wait()
-        await self._finalize()
+        await self.shutdown(timeout=self._policy.terminate_escalation + 1)
+
+    async def shutdown(self, *, timeout: float = 5.0) -> None:
+        """Bound shutdown and always finalize, even if a caller is cancelled.
+
+        All callers join one owned task. Cancellation is re-raised only after
+        its cleanup finishes, so repeated calls cannot abandon pipe resources.
+        """
+        if self._shutdown_task is None:
+            self._shutdown_task = asyncio.create_task(
+                self._shutdown(timeout), name="process-shutdown"
+            )
+        cancelled = False
+        while not self._shutdown_task.done():
+            try:
+                await asyncio.shield(self._shutdown_task)
+            except asyncio.CancelledError:
+                cancelled = True
+        self._shutdown_task.result()
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _shutdown(self, timeout: float) -> None:
+        try:
+            async with asyncio.timeout(timeout):
+                if self._process.returncode is None and self._forced:
+                    await self._kill_tree()
+                elif self._process.returncode is None:
+                    await self._signal_group(graceful=True)
+                    try:
+                        await asyncio.wait_for(
+                            self._process.wait(), timeout=self._policy.graceful_close_timeout
+                        )
+                    except TimeoutError:
+                        self._forced = True
+                        self._forced_reason = "graceful_close_timeout"
+                        await self._kill_tree()
+                await self.wait()
+        except TimeoutError:
+            if self._process.returncode is None:
+                self._forced = True
+                self._forced_reason = "shutdown_timeout"
+                await self._kill_tree(hard=True)
+        finally:
+            await self._finalize()
 
     async def _finalize(self) -> None:
-        current = asyncio.current_task()
-        pending = [task for task in self._tasks if task is not current and not task.done()]
+        pending = [task for task in self._tasks if not task.done()]
         for task in pending:
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self._tasks.clear()
-        if self._process.stdin is not None:
-            with contextlib.suppress(Exception):
-                self._process.stdin.close()
         if self._process.returncode is None:
             with contextlib.suppress(ProcessLookupError, OSError):
                 self._process.kill()
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(self._process.wait(), timeout=1.0)
+        # asyncio.Process has no public pipe-close API. Closing its transport
+        # releases stdout/stderr even when a descendant still holds their writers.
+        cast(Any, self._process)._transport.close()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._process.wait(), timeout=1.0)
         if self._job is not None:
             from tth_cursor.runtime.windows_job import close_job
 
             close_job(self._job)
             self._job = None
-        # Unblock consumers.
-        with contextlib.suppress(asyncio.QueueFull):
-            self._event_q.put_nowait(None)
+        self._publish_exit(self._process.returncode)
+
+    def _publish_exit(self, code: int | None) -> None:
+        if self._exit_event.is_set():
+            return
+        self._exit_code = code
+        if self._forced:
+            self._emit(
+                ProcessForcedTerminationEvent(
+                    process_id=self.process_id,
+                    reason=getattr(self, "_forced_reason", None),
+                )
+            )
+        else:
+            self._emit(ProcessExitedEvent(process_id=self.process_id, exit_code=code))
+        self._exit_event.set()
+        self._event_q.put_nowait(None)
 
     async def _read_stderr(self) -> None:
         assert self._process.stderr is not None
@@ -282,18 +312,7 @@ class ProcessHandle:
         # Stderr is part of the terminal process checkpoint. Drain it, including
         # the streaming redactor carry, before publishing the terminal event.
         await self._stderr_task
-        self._exit_code = code
-        if self._forced:
-            self._emit(
-                ProcessForcedTerminationEvent(
-                    process_id=self.process_id,
-                    reason=getattr(self, "_forced_reason", None),
-                )
-            )
-        else:
-            self._emit(ProcessExitedEvent(process_id=self.process_id, exit_code=code))
-        self._exit_event.set()
-        self._event_q.put_nowait(None)
+        self._publish_exit(code)
 
     async def _silence_watch(self) -> None:
         interval = min(0.05, self._policy.silence_warning / 4)

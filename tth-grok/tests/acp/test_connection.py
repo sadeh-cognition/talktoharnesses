@@ -247,7 +247,7 @@ async def test_inbound_request_without_handler_and_control_notification() -> Non
         inbound_request_methods=frozenset({"session/request_permission"}),
         control_notifications=frozenset({"_x.ai/ping"}),
         request_validators={},
-        session_update_validator=lambda params: True,
+        parse_session_update=lambda notification: notification,
     )
     conn = AcpConnection(proc, protocol=protocol)  # type: ignore[arg-type]
     seen: list[str] = []

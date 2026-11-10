@@ -107,7 +107,7 @@ async def _probe_load_session(
     async def ignore_session_update(_notification: object) -> None:
         return None
 
-    connection.set_notification_handler("session/update", ignore_session_update)
+    connection.set_session_update_handler(ignore_session_update)
     try:
         await connection.start()
         init_result = await initialize_grok(connection, release)

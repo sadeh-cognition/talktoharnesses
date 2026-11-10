@@ -8,7 +8,7 @@ import sys
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 
 from tth_types.enums import ErrorCode
@@ -77,7 +77,7 @@ _EFFORT_IN_FLIGHT: dict[
 @dataclass(slots=True)
 class _EffortWorker:
     handle: ProcessHandle
-    connection: AcpConnection
+    connection: AcpConnection[Any]
     session_id: str
     options: tuple[CursorSelectConfigOption, ...]
     load_session: bool
@@ -298,7 +298,7 @@ async def _open_effort_worker(
         )
     )
     connection = AcpConnection(handle, protocol=cursor_acp_protocol())
-    connection.set_notification_handler("session/update", _ignore_session_update)
+    connection.set_session_update_handler(_ignore_session_update)
     try:
         await connection.start()
         init_result = await initialize_cursor(connection, release)

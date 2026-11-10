@@ -273,16 +273,17 @@ def _file_test_definitions(path: Path) -> frozenset[str]:
         return frozenset()
     names: set[str] = set()
 
-    def collect(body: list[ast.stmt], classes: tuple[str, ...] = ()) -> None:
-        for node in body:
-            if isinstance(node, ast.ClassDef):
-                collect(node.body, (*classes, node.name))
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
-                "test_"
-            ):
+    def collect(node: ast.AST, classes: tuple[str, ...] = ()) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_"):
                 names.add("::".join((*classes, node.name)))
+            return  # Function bodies introduce their own local ownership.
+        if isinstance(node, ast.ClassDef):
+            classes = (*classes, node.name)
+        for child in ast.iter_child_nodes(node):
+            collect(child, classes)
 
-    collect(tree.body)
+    collect(tree)
     return frozenset(names)
 
 
@@ -342,6 +343,14 @@ def _test_evidence_issues(page: _Page, evidence: _TestEvidence) -> list[WikiLint
                 name = span.strip()
             match = _TEST_REFERENCE.fullmatch(name)
             if match is None:
+                if source is not None:
+                    issues.append(
+                        WikiLintIssue(
+                            page.relative_path,
+                            "invalid-test-reference",
+                            f"test evidence has an invalid node suffix in {source}: {name}",
+                        )
+                    )
                 continue
             node = match.group("node")
             definitions = (

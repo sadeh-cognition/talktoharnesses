@@ -33,7 +33,7 @@ def _map_dict(value: object) -> dict[str, Any]:
 
 
 async def initialize_cursor(
-    connection: AcpConnection,
+    connection: AcpConnection[Any],
     release: CursorReleaseRecord,
 ) -> dict[str, Any]:
     future, _ = await connection.request(
@@ -96,7 +96,7 @@ def find_cursor_config_option(
 
 
 async def set_cursor_config_option(
-    connection: AcpConnection,
+    connection: AcpConnection[Any],
     *,
     session_id: str,
     config_id: str,

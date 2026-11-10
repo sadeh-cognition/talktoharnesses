@@ -217,6 +217,12 @@ class FakeAgyProcess:
 
         return _iter()
 
+    async def shutdown(self, *, timeout: float = 5.0) -> None:
+        try:
+            await asyncio.wait_for(self.close(), timeout)
+        except TimeoutError:
+            await self.force_terminate(reason="shutdown_timeout")
+
     async def close(self) -> None:
         self.returncode = 0
         await self._stdout_q.put(None)
