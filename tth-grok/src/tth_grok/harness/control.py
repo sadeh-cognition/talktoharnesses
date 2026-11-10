@@ -34,7 +34,7 @@ def _map_dict(value: object) -> dict[str, Any]:
 
 
 async def initialize_grok(
-    connection: AcpConnection,
+    connection: AcpConnection[Any],
     release: GrokReleaseRecord,
     *,
     require_load_session: bool = False,
@@ -102,7 +102,7 @@ def _select_auth_method(auth_methods: frozenset[str]) -> str:
     )
 
 
-async def authenticate_grok(connection: AcpConnection, auth_methods: frozenset[str]) -> str:
+async def authenticate_grok(connection: AcpConnection[Any], auth_methods: frozenset[str]) -> str:
     """Run one headless ``authenticate`` with the best advertised method."""
     method_id = _select_auth_method(auth_methods)
     try:
@@ -124,7 +124,7 @@ async def authenticate_grok(connection: AcpConnection, auth_methods: frozenset[s
 
 
 async def request_with_authentication(
-    connection: AcpConnection,
+    connection: AcpConnection[Any],
     method: str,
     params: dict[str, Any],
     *,

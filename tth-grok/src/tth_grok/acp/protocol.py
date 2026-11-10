@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Generic, TypeVar
 
+from tth_types.enums import ErrorCode
+from tth_types.errors import DomainError
+
+from tth_grok.acp.jsonrpc import JsonRpcNotification
 from tth_grok.acp.schemas.base import (
     ALLOWED_INBOUND_METHODS,
     ALLOWED_OUTBOUND_METHODS,
@@ -19,17 +23,20 @@ CURSOR_ALLOWED_OUTBOUND_METHODS: frozenset[str] = (
     ALLOWED_OUTBOUND_METHODS | CURSOR_EXTRA_OUTBOUND_METHODS
 )
 
+
+SessionUpdateT = TypeVar("SessionUpdateT")
+
 ParamsValidator = Callable[[dict[str, Any] | None], bool]
 
 
 @dataclass(frozen=True, slots=True)
-class AcpProtocolConfig:
+class AcpProtocolConfig(Generic[SessionUpdateT]):
     """Strict per-adapter ACP surface. Not a plugin registration API."""
 
     outbound_methods: frozenset[str]
     inbound_request_methods: frozenset[str]
     control_notifications: frozenset[str]
-    session_update_validator: ParamsValidator
+    parse_session_update: Callable[[JsonRpcNotification], SessionUpdateT]
     request_validators: Mapping[str, ParamsValidator]
     control_notification_prefix: str | None = None
 
@@ -53,7 +60,23 @@ class AcpProtocolConfig:
         return self.is_control_notification(method)
 
 
-def grok_acp_protocol() -> AcpProtocolConfig:
+def _session_update_parser(
+    validator: ParamsValidator,
+) -> Callable[[JsonRpcNotification], JsonRpcNotification]:
+    def parse(notification: JsonRpcNotification) -> JsonRpcNotification:
+        params = notification.params if isinstance(notification.params, dict) else None
+        if not validator(params):
+            raise DomainError(
+                ErrorCode.UNSUPPORTED_NATIVE_EVENT,
+                "session/update variant not allowlisted",
+                details={"params": notification.params},
+            )
+        return notification
+
+    return parse
+
+
+def grok_acp_protocol() -> AcpProtocolConfig[JsonRpcNotification]:
     """Grok-pinned ACP allowlist (ACP v1 + grok_ext control notifications)."""
     from tth_grok.acp.schemas.grok_ext import (
         is_allowlisted_ask_user_question,
@@ -65,7 +88,7 @@ def grok_acp_protocol() -> AcpProtocolConfig:
         outbound_methods=ALLOWED_OUTBOUND_METHODS | {"session/set_model"},
         inbound_request_methods=ALLOWED_INBOUND_METHODS | {"_x.ai/ask_user_question"},
         control_notifications=GROK_CONTROL_NOTIFICATIONS,
-        session_update_validator=is_allowlisted_session_update,
+        parse_session_update=_session_update_parser(is_allowlisted_session_update),
         request_validators={
             "session/request_permission": is_allowlisted_grok_permission_request,
             "_x.ai/ask_user_question": is_allowlisted_ask_user_question,
@@ -75,7 +98,7 @@ def grok_acp_protocol() -> AcpProtocolConfig:
     )
 
 
-def cursor_acp_protocol() -> AcpProtocolConfig:
+def cursor_acp_protocol() -> AcpProtocolConfig[JsonRpcNotification]:
     """Cursor-pinned ACP allowlist (ACP v1 + cursor_ext control notifications)."""
     from tth_grok.acp.schemas.cursor_ext import (
         CURSOR_CONTROL_NOTIFICATIONS,
@@ -88,7 +111,7 @@ def cursor_acp_protocol() -> AcpProtocolConfig:
         outbound_methods=CURSOR_ALLOWED_OUTBOUND_METHODS,
         inbound_request_methods=ALLOWED_INBOUND_METHODS | {"cursor/ask_question"},
         control_notifications=CURSOR_CONTROL_NOTIFICATIONS,
-        session_update_validator=is_allowlisted_cursor_session_update,
+        parse_session_update=_session_update_parser(is_allowlisted_cursor_session_update),
         request_validators={
             "session/request_permission": is_allowlisted_cursor_permission_request,
             "cursor/ask_question": is_allowlisted_cursor_ask_question,

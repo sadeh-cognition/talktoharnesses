@@ -72,6 +72,11 @@ class _Discovery:
 _CacheKey = tuple[str, str, str]
 _CACHE: dict[_CacheKey, _Discovery] = {}
 _IN_FLIGHT: dict[tuple[asyncio.AbstractEventLoop, _CacheKey], asyncio.Task[_Discovery]] = {}
+_SUPERVISORS: dict[asyncio.AbstractEventLoop, ProcessSupervisor] = {}
+_SHUTDOWNS: dict[asyncio.AbstractEventLoop, asyncio.Task[None]] = {}
+_DISCOVERY_TIMEOUT = 45.0
+_CLEANUP_TIMEOUT = 2.0
+_PROCESS_CLOSE_TIMEOUT = 5.0
 
 
 async def probe_antigravity(
@@ -147,11 +152,14 @@ async def _cached_discovery(
     if cached is not None:
         return cached
     loop = asyncio.get_running_loop()
+    shutdown = _SHUTDOWNS.get(loop)
+    if shutdown is not None and not shutdown.done():
+        raise DomainError(ErrorCode.INVALID_STATE, "discovery is shutting down")
     in_flight_key = (loop, cache_key)
     task = _IN_FLIGHT.get(in_flight_key)
     if task is None:
         task = asyncio.create_task(
-            _discover(executable, config, release, capabilities),
+            _discover_with_deadline(executable, config, release, capabilities),
             name="antigravity-model-discovery",
         )
         _IN_FLIGHT[in_flight_key] = task
@@ -159,6 +167,50 @@ async def _cached_discovery(
     result = await asyncio.shield(task)
     _CACHE[cache_key] = result
     return result
+
+
+async def shutdown_discovery() -> None:
+    """The split lifespan owns and drains this event loop's shared discoveries."""
+    loop = asyncio.get_running_loop()
+    shutdown = _SHUTDOWNS.get(loop)
+    if shutdown is None:
+        shutdown = asyncio.create_task(_drain_discovery(loop), name="discovery-shutdown")
+        _SHUTDOWNS[loop] = shutdown
+    cancelled = False
+    try:
+        while not shutdown.done():
+            try:
+                await asyncio.shield(shutdown)
+            except asyncio.CancelledError:
+                cancelled = True
+        shutdown.result()
+    finally:
+        if _SHUTDOWNS.get(loop) is shutdown and shutdown.done():
+            del _SHUTDOWNS[loop]
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+async def _drain_discovery(loop: asyncio.AbstractEventLoop) -> None:
+    tasks = [task for (owner, _key), task in _IN_FLIGHT.items() if owner is loop]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    supervisor = _SUPERVISORS.get(loop)
+    if supervisor is not None:
+        await supervisor.shutdown()
+        if _SUPERVISORS.get(loop) is supervisor:
+            del _SUPERVISORS[loop]
+
+
+async def _discover_with_deadline(
+    executable: Path,
+    config: HarnessConfiguration,
+    release: AntigravityReleaseRecord,
+    capabilities: HarnessCapabilities,
+) -> _Discovery:
+    async with asyncio.timeout(_DISCOVERY_TIMEOUT):
+        return await _discover(executable, config, release, capabilities)
 
 
 def _finish_discovery(
@@ -183,7 +235,11 @@ async def _discover(
     release: AntigravityReleaseRecord,
     capabilities: HarnessCapabilities,
 ) -> _Discovery:
-    supervisor = ProcessSupervisor()
+    loop = asyncio.get_running_loop()
+    supervisor = _SUPERVISORS.get(loop)
+    if supervisor is None:
+        supervisor = ProcessSupervisor()
+        _SUPERVISORS[loop] = supervisor
     launch = supervisor.build_launch_snapshot(
         executable_path=str(executable),
         working_directory=config.working_directory,
@@ -203,7 +259,7 @@ async def _discover(
         )
     )
     connection = AcpConnection(handle, protocol=antigravity_acp_protocol())
-    connection.set_notification_handler("session/update", _ignore_session_update)
+    connection.set_session_update_handler(_ignore_session_update)
     session_id = ""
     try:
         await connection.start()
@@ -243,15 +299,24 @@ async def _discover(
             load_session=load_session,
         )
     finally:
-        if session_id:
-            with contextlib.suppress(Exception):
-                await close_session(connection, session_id)
-        with contextlib.suppress(Exception):
-            await connection.close()
-        with contextlib.suppress(Exception):
-            await handle.close()
-        if session_id:
-            forget_probe_conversation(session_id)
+        try:
+            if session_id:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(close_session(connection, session_id), _CLEANUP_TIMEOUT)
+        finally:
+            try:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(connection.close(), _CLEANUP_TIMEOUT)
+            finally:
+                try:
+                    await _close_discovery_process(handle)
+                finally:
+                    if session_id:
+                        forget_probe_conversation(session_id)
+
+
+async def _close_discovery_process(handle: ProcessHandle) -> None:
+    await handle.shutdown(timeout=_PROCESS_CLOSE_TIMEOUT)
 
 
 # agy's per-session conversation store, under the home the agy child inherits.

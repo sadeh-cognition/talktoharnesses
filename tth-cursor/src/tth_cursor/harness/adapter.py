@@ -81,7 +81,7 @@ class CursorAdapter:
 
     def __init__(self) -> None:
         self._process: ProcessHandle | None = None
-        self._connection: AcpConnection | None = None
+        self._connection: AcpConnection[Any] | None = None
         self._normalizer = CursorNormalizer()
         self._release: CursorReleaseRecord | None = None
         self._capabilities: HarnessCapabilities | None = None
@@ -374,7 +374,7 @@ class CursorAdapter:
             )
         if self._connection is None:
             conn = AcpConnection(self._process, protocol=cursor_acp_protocol())
-            conn.set_notification_handler("session/update", self._on_session_update)
+            conn.set_session_update_handler(self._on_session_update)
             for method in CURSOR_CONTROL_NOTIFICATIONS:
                 conn.set_notification_handler(method, self._on_control_notification)
             conn.set_request_handler(

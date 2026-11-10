@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-import signal
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from uuid import uuid4
 
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
@@ -33,6 +33,11 @@ class ProcessSupervisor:
     ) -> None:
         self.policy = policy or RuntimePolicy()
         self._redaction_patterns = tuple(redaction_patterns)
+        self._closing = False
+        self._shutdown_task: asyncio.Task[None] | None = None
+        self._creation_tasks: set[
+            asyncio.Task[tuple[asyncio.subprocess.Process, object | None]]
+        ] = set()
         self._late_cleanup_tasks: set[asyncio.Task[None]] = set()
 
     def build_launch_snapshot(
@@ -73,6 +78,8 @@ class ProcessSupervisor:
         redaction_patterns: Sequence[str] | None = None,
     ) -> ProcessHandle:
         """Launch ``resolved_executable + argv`` under creation timeout."""
+        if self._closing:
+            raise RuntimeError("process supervisor is shut down")
         launch = spec.launch
         if not launch.resolved_executable:
             raise DomainError(
@@ -100,6 +107,7 @@ class ProcessSupervisor:
             self._create_process(spec),
             name=f"create-process-{spec.process_id}",
         )
+        self._creation_tasks.add(creation)
         try:
             process, job = await asyncio.wait_for(
                 asyncio.shield(creation),
@@ -107,6 +115,7 @@ class ProcessSupervisor:
             )
         except TimeoutError as exc:
             self._schedule_late_cleanup(creation)
+            self._creation_tasks.discard(creation)
             raise DomainError(
                 ErrorCode.RUNTIME_TIMEOUT,
                 "process creation timed out",
@@ -114,8 +123,18 @@ class ProcessSupervisor:
             ) from exc
         except asyncio.CancelledError:
             self._schedule_late_cleanup(creation)
+            self._creation_tasks.discard(creation)
+            raise
+        except Exception:
+            self._creation_tasks.discard(creation)
             raise
 
+        if self._closing:
+            self._schedule_late_cleanup(creation)
+            self._creation_tasks.discard(creation)
+            raise RuntimeError("process supervisor shut down during creation")
+
+        self._creation_tasks.discard(creation)
         return ProcessHandle(
             process_id=spec.process_id,
             process=process,
@@ -136,30 +155,55 @@ class ProcessSupervisor:
         self._late_cleanup_tasks.add(cleanup)
         cleanup.add_done_callback(self._late_cleanup_tasks.discard)
 
+    def stop_admission(self) -> None:
+        """Reject new spawns before independent shutdown drains are scheduled."""
+        self._closing = True
+
+    async def shutdown(self) -> None:
+        """Stop admission and drain shielded creation and its late cleanup.
+
+        Creation cannot safely be abandoned: it may produce a child after the
+        caller times out. The lifecycle owner waits until that child is reaped.
+        """
+        self.stop_admission()
+        if self._shutdown_task is None:
+            self._shutdown_task = asyncio.create_task(
+                self._drain_creation(), name="supervisor-shutdown"
+            )
+        cancelled = False
+        while not self._shutdown_task.done():
+            try:
+                await asyncio.shield(self._shutdown_task)
+            except asyncio.CancelledError:
+                cancelled = True
+        self._shutdown_task.result()
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _drain_creation(self) -> None:
+        while self._creation_tasks or self._late_cleanup_tasks:
+            await asyncio.gather(
+                *self._creation_tasks, *self._late_cleanup_tasks, return_exceptions=True
+            )
+            # Spawn may still need to transfer a completed creation to cleanup.
+            await asyncio.sleep(0)
+
     async def _cleanup_late_creation(
         self,
         creation: asyncio.Task[tuple[asyncio.subprocess.Process, object | None]],
     ) -> None:
         try:
             process, job = await creation
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, Exception):
             return
-        except Exception:  # noqa: BLE001
-            return
-        if job is not None and sys.platform == "win32":
-            from tth_grok.runtime.windows_job import close_job, terminate_job
-
-            terminate_job(job, 1)
-            close_job(job)
-        elif process.returncode is None:
-            if sys.platform == "win32":
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    process.kill()
-            else:
-                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                    os.killpg(process.pid, signal.SIGKILL)
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(process.wait(), timeout=self.policy.terminate_escalation)
+        handle = ProcessHandle(
+            process_id=uuid4(),
+            process=process,
+            policy=self.policy,
+            redactor=StreamingTextRedactor(self._redaction_patterns),
+            job=job,
+        )
+        await handle.force_terminate(reason="late_creation")
 
     async def _create_process(
         self,

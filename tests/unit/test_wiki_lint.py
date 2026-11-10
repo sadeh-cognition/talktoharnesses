@@ -153,10 +153,148 @@ def test_lint_wiki_reports_test_evidence_the_repository_no_longer_has(tmp_path: 
     issues = lint_wiki(vault, tmp_path)
 
     assert [(issue.code, issue.message) for issue in issues] == [
-        ("missing-test", "test evidence names a test no file defines: test_also_gone"),
         ("missing-test", "test evidence names a test no file defines: test_gone"),
         ("missing-test", "test evidence names a test no file defines: test_vendored"),
+        (
+            "missing-test",
+            "test evidence names a test not defined in tests/test_kept.py: test_also_gone",
+        ),
         ("missing-test-file", "test evidence names a missing file: tests/test_removed.py"),
     ]
     # Without a repository the vault is linted on its own.
     assert lint_wiki(vault) == []
+
+
+def test_file_qualified_citations_preserve_class_and_source_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from talktoharnesses import wiki_lint
+
+    vault = write_cited_repository(tmp_path)
+    (tmp_path / "tests/test_elsewhere.py").write_text("def test_elsewhere():\n    pass\n")
+    page = vault / "wiki/requirements/example.md"
+    content = page.read_text()
+    start, end = content.index("## Test evidence"), content.index("## Related")
+    page.write_text(
+        content[:start]
+        + "## Test evidence\n\n"
+        + "\n".join(
+            f"- `{citation}`"
+            for citation in (
+                "tests/test_kept.py::test_kept[case]",
+                "tests/test_kept.py::TestGroup::test_async_kept[case]",
+                "tests/test_kept.py::test_elsewhere",
+                "tests/test_kept.py::TestMissing::test_async_kept",
+                "tests/test_kept.py::TestGroup::test_missing[case]",
+            )
+        )
+        + "\n\n"
+        + content[end:]
+    )
+
+    def no_repository_scan(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("file-qualified evidence must not scan the repository")
+
+    monkeypatch.setattr(wiki_lint.os, "walk", no_repository_scan)
+    issues = lint_wiki(vault, tmp_path)
+    assert len(issues) == 3
+    assert all(issue.code == "missing-test" for issue in issues)
+    assert {issue.message.rsplit(": ", 1)[1] for issue in issues} == {
+        "test_elsewhere",
+        "TestMissing::test_async_kept",
+        "TestGroup::test_missing[case]",
+    }
+
+
+def test_bare_qualified_and_parameterized_citations_validate_missing_nodes(tmp_path: Path) -> None:
+    vault = write_cited_repository(tmp_path)
+    page = vault / "wiki/requirements/example.md"
+    content = page.read_text()
+    start, end = content.index("## Test evidence"), content.index("## Related")
+    page.write_text(
+        content[:start] + "## Test evidence\n\n"
+        "`TestGroup::test_async_kept[value]`, `test_kept[case]`, "
+        "`TestMissing::test_missing`, `test_missing[param]`\n\n" + content[end:]
+    )
+    issues = lint_wiki(vault, tmp_path)
+    assert {issue.message.rsplit(": ", 1)[1] for issue in issues} == {
+        "TestMissing::test_missing",
+        "test_missing[param]",
+    }
+
+
+def _cite(vault: Path, citations: list[str]) -> None:
+    page = vault / "wiki/requirements/example.md"
+    content = page.read_text()
+    start, end = content.index("## Test evidence"), content.index("## Related")
+    page.write_text(
+        content[:start]
+        + "## Test evidence\n\n"
+        + "\n".join(f"- `{citation}`" for citation in citations)
+        + "\n\n"
+        + content[end:]
+    )
+
+
+@pytest.mark.parametrize("scope", ["module", "class"])
+@pytest.mark.parametrize(
+    "container",
+    [
+        "if True:",
+        "try:",
+        "with context():",
+        "for item in ():",
+        "while False:",
+        "match value:",
+    ],
+)
+def test_control_flow_preserves_cited_definition_ownership(
+    tmp_path: Path, scope: str, container: str
+) -> None:
+    from textwrap import indent
+
+    vault = write_cited_repository(tmp_path)
+    definition = "async def test_guarded():\n    pass\n"
+    if container == "match value:":
+        body = container + "\n    case _:\n" + indent(definition, "        ")
+    else:
+        body = container + "\n" + indent(definition, "    ")
+        if container == "try:":
+            body += "except Exception:\n    pass\n"
+    qualified = "test_guarded"
+    if scope == "class":
+        body = "class TestGuarded:\n" + indent(body, "    ")
+        qualified = "TestGuarded::test_guarded"
+    # A test-looking local function is never evidence for its surrounding scope.
+    body += "def helper():\n    def test_local():\n        pass\n"
+    (tmp_path / "tests/test_guarded.py").write_text(body)
+    _cite(vault, ["test_guarded", qualified, f"tests/test_guarded.py::{qualified}[case]"])
+    assert lint_wiki(vault, tmp_path) == []
+    _cite(vault, ["test_local", "tests/test_guarded.py::test_local"])
+    assert [issue.code for issue in lint_wiki(vault, tmp_path)] == ["missing-test", "missing-test"]
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "TestMissing::test_missing[case",
+        "TestMissing:::test_missing",
+        "",
+        "::test_kept",
+        "test_kept[case]tail",
+    ],
+)
+def test_explicit_malformed_test_references_are_diagnostics(tmp_path: Path, suffix: str) -> None:
+    vault = write_cited_repository(tmp_path)
+    _cite(
+        vault,
+        [
+            f"tests/test_kept.py::{suffix}",
+            "tests/test_kept.py",
+            "test_command_check.py",
+            "unrelated::span",
+        ],
+    )
+    issues = lint_wiki(vault, tmp_path)
+    assert len(issues) == 1
+    assert issues[0].code == "invalid-test-reference"

@@ -135,7 +135,7 @@ class GrokAdapter:
 
     def __init__(self) -> None:
         self._process: ProcessHandle | None = None
-        self._connection: AcpConnection | None = None
+        self._connection: AcpConnection[Any] | None = None
         self._normalizer = GrokNormalizer()
         self._release: GrokReleaseRecord | None = None
         self._capabilities: HarnessCapabilities | None = None
@@ -447,7 +447,7 @@ class GrokAdapter:
             )
         if self._connection is None:
             conn = AcpConnection(self._process, protocol=grok_acp_protocol())
-            conn.set_notification_handler("session/update", self._on_session_update)
+            conn.set_session_update_handler(self._on_session_update)
             conn.set_notification_handler(
                 "_x.ai/session_notification",
                 self._on_xai_session_notification,

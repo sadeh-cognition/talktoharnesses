@@ -54,7 +54,7 @@ def require_session_id(result: object, *, fallback: str | None = None) -> str:
     raise DomainError(ErrorCode.PROTOCOL_ERROR, "session result missing sessionId")
 
 
-async def close_session(connection: AcpConnection, session_id: str) -> None:
+async def close_session(connection: AcpConnection[Any], session_id: str) -> None:
     """Let agy flush the conversation before the process stops."""
     future, _ = await connection.request("session/close", {"sessionId": session_id})
     await asyncio.wait_for(future, timeout=SESSION_CLOSE_TIMEOUT)
@@ -73,7 +73,7 @@ def auth_methods(init_result: dict[str, Any]) -> frozenset[str]:
 
 
 async def initialize_antigravity(
-    connection: AcpConnection,
+    connection: AcpConnection[Any],
     release: AntigravityReleaseRecord,
 ) -> dict[str, Any]:
     future, _ = await connection.request(
@@ -139,7 +139,7 @@ def select_auth_method(methods: frozenset[str]) -> str:
     )
 
 
-async def authenticate_antigravity(connection: AcpConnection, methods: frozenset[str]) -> str:
+async def authenticate_antigravity(connection: AcpConnection[Any], methods: frozenset[str]) -> str:
     """Run one headless ``authenticate``; agy reads the key from GEMINI_API_KEY."""
     method_id = select_auth_method(methods)
     try:
@@ -159,7 +159,7 @@ async def authenticate_antigravity(connection: AcpConnection, methods: frozenset
 
 
 async def request_with_authentication(
-    connection: AcpConnection,
+    connection: AcpConnection[Any],
     method: str,
     params: dict[str, Any],
     *,
@@ -224,7 +224,7 @@ def thought_level_option(
 
 
 async def set_config_option(
-    connection: AcpConnection,
+    connection: AcpConnection[Any],
     *,
     session_id: str,
     config_id: str,

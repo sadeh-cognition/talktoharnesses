@@ -48,6 +48,7 @@ from tests.fakes import (
     run_command_call,
     text,
 )
+from tth_antigravity.acp.jsonrpc import JsonRpcRequest
 from tth_antigravity.harness.adapter import AntigravityAdapter
 from tth_antigravity.harness.argv import build_antigravity_argv
 
@@ -113,6 +114,150 @@ async def _until(stream: AsyncIterator[_Item], kind: type[Any]) -> list[_Item]:
         seen.append(item)
         if isinstance(item, kind):
             return seen
+
+
+@pytest.mark.parametrize("stage", ["session/set_config_option", "session/prompt"])
+@pytest.mark.parametrize("fail", [False, True])
+async def test_concurrent_submits_share_reserved_admission(
+    monkeypatch: pytest.MonkeyPatch, stage: str, fail: bool
+) -> None:
+    proc = FakeAgyProcess(script={"wait": [Hang()]})
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    connection = adapter._connection
+    assert connection is not None
+    native_request = connection.request
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def request(method: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        if method == stage:
+            entered.set()
+            await release.wait()
+            if fail:
+                raise RuntimeError("admission failed")
+        return await native_request(method, params, **kwargs)
+
+    monkeypatch.setattr(connection, "request", request)
+    turn = TurnRequest(turn_id=uuid4(), prompt="wait", model="gemini-4-argon")
+    first = asyncio.create_task(adapter.submit(session, turn))
+    await asyncio.wait_for(entered.wait(), 1)
+    duplicate = asyncio.create_task(adapter.submit(session, turn))
+    await asyncio.sleep(0)
+    with pytest.raises(DomainError) as refused:
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="another"))
+    assert refused.value.code is ErrorCode.CONVERSATION_BUSY
+    release.set()
+    results = await asyncio.gather(first, duplicate, return_exceptions=True)
+    if fail:
+        assert isinstance(results[0], RuntimeError)
+        assert results[0] is results[1]
+        assert adapter._turn is None
+        monkeypatch.setattr(connection, "request", native_request)
+        if stage == "session/set_config_option":
+            with pytest.raises(DomainError, match="connection is unavailable"):
+                await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="wait"))
+        else:
+            await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="wait"))
+    else:
+        assert results == [None, None]
+    expected = 0 if fail and stage == "session/set_config_option" else 1
+    assert proc.methods().count("session/prompt") == expected
+    await adapter.close(session)
+    await proc.close()
+
+
+async def test_valid_configuration_notification_updates_active_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = FakeAgyProcess(
+        script={
+            "configuration": [
+                Notify(
+                    {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": [
+                            {
+                                "id": "model",
+                                "category": "model",
+                                "type": "select",
+                                "currentValue": "new-model",
+                                "options": [{"name": "New model", "value": "new-model"}],
+                            }
+                        ],
+                    }
+                ),
+                Finish(),
+            ]
+        }
+    )
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="configuration"))
+    await _until(adapter.events(session), TurnCompletedPayload)
+    assert adapter._config_options[0].currentValue == "new-model"
+    await adapter.close(session)
+    await proc.close()
+
+
+@pytest.mark.parametrize("answer_first", [False, True])
+@pytest.mark.parametrize("kind", ["approval", "elicitation"])
+async def test_answer_and_interrupt_claim_each_native_interaction_once(
+    monkeypatch: pytest.MonkeyPatch, answer_first: bool, kind: str
+) -> None:
+    proc = FakeAgyProcess(script={"wait": [Hang()]})
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="wait"))
+    call = run_command_call("call-1", "ls")
+    adapter._normalizer.on_session_update({"sessionId": proc.session_id, "update": call})
+    native = (
+        permission(proc.session_id, call) if kind == "approval" else color_question(proc.session_id)
+    )
+    handler = (
+        adapter._on_permission_request if kind == "approval" else adapter._on_elicitation_request
+    )
+    await handler(JsonRpcRequest(id="first", method=native.method, params=native.params))
+    interaction_id = next(iter(adapter._pending_interactions))
+    # A second request must be settled even if sending the first response fails.
+    await handler(JsonRpcRequest(id="second", method=native.method, params=native.params))
+    connection = adapter._connection
+    assert connection is not None
+    entered, release = asyncio.Event(), asyncio.Event()
+    responses: list[str | int] = []
+
+    async def respond(rpc_id: str | int, _result: Any) -> None:
+        responses.append(rpc_id)
+        if rpc_id == "first":
+            entered.set()
+            await release.wait()
+            raise RuntimeError("transport failed")
+
+    monkeypatch.setattr(connection, "respond", respond)
+    answer = InteractionAnswer(
+        interaction_id=interaction_id,
+        decision=ApprovalDecision.ALLOW_SESSION if kind == "approval" else None,
+        answers={"q1": "1", "q2": ["1"]} if kind == "elicitation" else None,
+    )
+    winner = asyncio.create_task(
+        adapter.answer_interaction(session, answer) if answer_first else adapter.interrupt(session)
+    )
+    await asyncio.wait_for(entered.wait(), 1)
+    if answer_first:
+        await adapter.interrupt(session)
+    else:
+        with pytest.raises(DomainError):
+            await adapter.answer_interaction(session, answer)
+    release.set()
+    results = await asyncio.gather(winner, return_exceptions=True)
+    assert isinstance(results[0], RuntimeError) if answer_first else results == [None]
+    assert sorted(responses) == ["first", "second"]
+    assert adapter._pending_interactions == {}
+    assert adapter._normalizer._asked_tool_calls == {}
+    if kind == "approval":
+        assert bool(adapter._grants._granted) is answer_first
+        assert not adapter._grants._asked
+    await adapter.close(session)
+    await proc.close()
 
 
 async def _interaction(stream: AsyncIterator[_Item]) -> HarnessInteractionRequest:
@@ -497,6 +642,9 @@ async def test_resume_replays_history_silently_and_switches_back_to_the_recorded
             {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}},
         ],
     )
+    proc.history.append(
+        {"sessionUpdate": "config_option_update", "configOptions": proc._config_options()}
+    )
     adapter = await _adapter(monkeypatch, proc)
 
     session = await adapter.resume(
@@ -577,3 +725,272 @@ def test_unknown_interaction_answer_is_refused() -> None:
     with pytest.raises(DomainError) as exc:
         asyncio.run(answer())
     assert exc.value.code is ErrorCode.INVALID_STATE
+
+
+@pytest.mark.parametrize("stage", ["configuration", "applied", "delivery"])
+async def test_interrupt_owns_reserved_admission_and_duplicate_waiters(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    import json
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    wire_methods: list[str] = []
+
+    class GatedProcess(FakeAgyProcess):
+        gate = False
+
+        async def write_stdin(self, data: bytes) -> None:
+            method = json.loads(data).get("method")
+            if method is not None:
+                wire_methods.append(method)
+            target = "session/set_config_option" if stage == "configuration" else "session/prompt"
+            if self.gate and method == target:
+                entered.set()
+                await release.wait()
+            await super().write_stdin(data)
+
+        async def _reply(self, req_id: object, result: dict[str, Any]) -> None:
+            if self.gate and stage == "applied" and "configOptions" in result:
+                entered.set()
+                await release.wait()
+            await super()._reply(req_id, result)
+
+    proc = GatedProcess(script={"wait": [Hang()]})
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    proc.gate = True
+    turn = TurnRequest(turn_id=uuid4(), prompt="wait", model="gemini-4-argon")
+    first = asyncio.create_task(adapter.submit(session, turn))
+    await asyncio.wait_for(entered.wait(), 1)
+    duplicate = asyncio.create_task(adapter.submit(session, turn))
+    await asyncio.sleep(0)
+    interrupt = asyncio.create_task(adapter.interrupt(session))
+    await asyncio.sleep(0)
+    assert not interrupt.done()
+    release.set()
+    await asyncio.wait_for(interrupt, 1)
+    results = await asyncio.gather(first, duplicate, return_exceptions=True)
+    if stage != "delivery":
+        assert all(isinstance(result, asyncio.CancelledError) for result in results)
+        assert proc.methods().count("session/prompt") == 0
+    else:
+        assert results == [None, None]
+        methods = wire_methods
+        assert methods.count("session/prompt") == 1
+        assert methods.index("session/prompt") < methods.index("session/cancel")
+    await _until(adapter.events(session), TurnInterruptedPayload)
+    # The same event loop settles the watcher before admitting the next turn.
+    await asyncio.sleep(0)
+    assert adapter._turn is None
+    proc.gate = False
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="wait"))
+    assert proc.model == "gemini-3.8-flash"
+    await adapter.interrupt(session)
+    await adapter.close(session)
+    await proc.close()
+
+
+async def test_missing_configuration_response_retires_connection_for_all_waiters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tth_antigravity.harness import adapter as adapter_mod
+
+    applied = asyncio.Event()
+
+    class MissingResponse(FakeAgyProcess):
+        drop = False
+
+        async def _reply(self, req_id: object, result: dict[str, Any]) -> None:
+            if self.drop and "configOptions" in result:
+                applied.set()
+                return
+            await super()._reply(req_id, result)
+
+    proc = MissingResponse()
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    monkeypatch.setattr(adapter_mod, "_CONFIGURATION_TIMEOUT", 0.05)
+    proc.drop = True
+    turn = TurnRequest(turn_id=uuid4(), prompt="cancelled", model="gemini-4-argon")
+    first = asyncio.create_task(adapter.submit(session, turn))
+    await asyncio.wait_for(applied.wait(), 1)
+    duplicate = asyncio.create_task(adapter.submit(session, turn))
+    await asyncio.sleep(0)
+    await asyncio.wait_for(adapter.interrupt(session), 1)
+    results = await asyncio.gather(first, duplicate, return_exceptions=True)
+    assert isinstance(results[0], TimeoutError)
+    assert results[0] is results[1]
+    assert proc.model == "gemini-4-argon"
+    assert "session/prompt" not in proc.methods()
+    assert adapter._connection is None
+    assert adapter._turn is None
+    with pytest.raises(DomainError, match="connection is unavailable"):
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="later"))
+    await adapter.close(session)
+    await proc.close()
+
+
+async def test_idle_interrupt_cannot_claim_the_next_submission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = FakeAgyProcess(script={"wait": [Hang()]})
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    idle = asyncio.create_task(adapter.interrupt(session))
+    submission = asyncio.create_task(
+        adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="wait"))
+    )
+    await asyncio.wait_for(asyncio.gather(idle, submission), 1)
+    assert proc.methods().count("session/prompt") == 1
+    assert not proc.notifications
+    assert adapter._turn is not None and not adapter._turn.cancelled
+    await adapter.close(session)
+    await proc.close()
+
+
+async def test_close_and_interrupt_callers_keep_the_captured_cleanup_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class HeldCancel(FakeAgyProcess):
+        async def write_stdin(self, data: bytes) -> None:
+            import json
+
+            if json.loads(data).get("method") == "session/cancel":
+                entered.set()
+                await release.wait()
+            await super().write_stdin(data)
+
+    proc = HeldCancel(script={"wait": [Hang()]})
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="wait"))
+    first = asyncio.create_task(adapter.interrupt(session))
+    await asyncio.wait_for(entered.wait(), 1)
+    second = asyncio.create_task(adapter.interrupt(session))
+    closing = asyncio.create_task(adapter.close(session))
+    await asyncio.sleep(0)
+    second.cancel()
+    closing.cancel()
+    await asyncio.sleep(0)
+    assert not closing.done()
+    release.set()
+    results = await asyncio.wait_for(
+        asyncio.gather(first, second, closing, return_exceptions=True), 1
+    )
+    assert results[0] is None
+    assert all(isinstance(result, asyncio.CancelledError) for result in results[1:])
+    await adapter.close(session)
+    assert adapter._turn is None
+    assert len([n for n in proc.notifications if n["method"] == "session/cancel"]) == 1
+    await proc.close()
+
+
+@pytest.mark.parametrize("replay", [False, True])
+async def test_typed_configuration_checks_session_before_mutating_options(
+    monkeypatch: pytest.MonkeyPatch, replay: bool
+) -> None:
+    from tth_antigravity.acp.jsonrpc import JsonRpcNotification
+    from tth_antigravity.acp.protocol import antigravity_acp_protocol
+
+    proc = FakeAgyProcess()
+    adapter = await _adapter(monkeypatch, proc)
+    if replay:
+        # session/load establishes this identity before replay and before binding.
+        adapter._normalizer.set_session(proc.session_id, resync=True)
+    else:
+        await _start(adapter)
+    before = adapter._config_options
+    parser = antigravity_acp_protocol().parse_session_update
+    for session_id in ("foreign-session", proc.session_id):
+        update = parser(
+            JsonRpcNotification(
+                method="session/update",
+                params={
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "config_option_update", "configOptions": []},
+                },
+            )
+        )
+        if session_id != proc.session_id:
+            with pytest.raises(DomainError) as failure:
+                await adapter._on_session_update(update)
+            assert failure.value.code is ErrorCode.PROTOCOL_ERROR
+            assert adapter._config_options == before
+        else:
+            await adapter._on_session_update(update)
+            assert adapter._config_options == ()
+    if adapter._session is not None:
+        await adapter.close(adapter._session)
+    await proc.close()
+
+
+async def test_completed_turn_remains_owned_until_its_interrupt_cleanup_settles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class HeldCancel(FakeAgyProcess):
+        async def write_stdin(self, data: bytes) -> None:
+            import json
+
+            if json.loads(data).get("method") == "session/cancel":
+                entered.set()
+                await release.wait()
+            await super().write_stdin(data)
+
+    proc = HeldCancel(script={"wait": [Hang()]})
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="wait"))
+    interrupt = asyncio.create_task(adapter.interrupt(session))
+    await asyncio.wait_for(entered.wait(), 1)
+    # The provider completes before the delayed cancellation write settles.
+    proc._cancelled.set()
+    await _until(adapter.events(session), TurnInterruptedPayload)
+    with pytest.raises(DomainError) as failure:
+        await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="later"))
+    assert failure.value.code is ErrorCode.CONVERSATION_BUSY
+    release.set()
+    await interrupt
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="wait"))
+    await asyncio.sleep(0)
+    assert adapter._turn is not None and not adapter._turn.cancelled
+    await adapter.close(session)
+    await proc.close()
+
+
+async def test_foreign_configuration_frame_faults_connection_without_mutating_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = FakeAgyProcess(script={"wait": [Hang()]})
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter)
+    before = adapter._config_options
+    connection = adapter._connection
+    assert connection is not None
+    pending, _ = await connection.request(
+        "session/prompt",
+        {"sessionId": proc.session_id, "prompt": [{"type": "text", "text": "wait"}]},
+    )
+    await proc._put(
+        {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "foreign-session",
+                "update": {"sessionUpdate": "config_option_update", "configOptions": []},
+            },
+        }
+    )
+    with pytest.raises(DomainError) as failure:
+        await asyncio.wait_for(pending, 1)
+    assert failure.value.code is ErrorCode.PROTOCOL_ERROR
+    assert failure.value.details == {"expected": proc.session_id, "got": "foreign-session"}
+    assert adapter._config_options == before
+    # Settle the fake provider's hanging prompt before closing its transport.
+    proc._cancelled.set()
+    await adapter.close(session)
+    await proc.close()

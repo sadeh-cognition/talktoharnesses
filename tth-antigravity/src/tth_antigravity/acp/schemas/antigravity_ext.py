@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 
+from tth_antigravity.acp.jsonrpc import JsonRpcNotification
 from tth_antigravity.acp.schemas.base import is_allowlisted_session_update
 
 # Captured agy control-plane notifications. None seen on 1.4.12.
@@ -65,21 +66,6 @@ class _ToolUpdateParams(_Strict):
     sessionId: str
     update: AntigravityToolCallUpdate
     meta: Any | None = Field(default=None, alias="_meta")
-
-
-def is_allowlisted_antigravity_session_update(params: dict[str, Any] | None) -> bool:
-    """Accept ACP v1 updates, with agy's tool-call variant in place of the base one."""
-    if not params:
-        return False
-    update = params.get("update")
-    kind = cast(dict[str, Any], update).get("sessionUpdate") if isinstance(update, dict) else None
-    if kind in _TOOL_UPDATE_KINDS:
-        try:
-            _ToolUpdateParams.model_validate(params)
-        except ValidationError:
-            return False
-        return True
-    return is_allowlisted_session_update(params)
 
 
 class AntigravityPermissionOption(_Strict):
@@ -197,6 +183,42 @@ class AntigravitySelectConfigOption(_Strict):
     @classmethod
     def _coerce_options_tuple(cls, value: object) -> object:
         return tuple(cast(list[object], value)) if isinstance(value, list) else value
+
+
+class AntigravityConfigUpdate(_Strict):
+    sessionUpdate: Literal["config_option_update"]
+    configOptions: list[AntigravitySelectConfigOption]
+    meta: Any | None = Field(default=None, alias="_meta")
+
+
+class AntigravityConfigUpdateParams(_Strict):
+    sessionId: str
+    update: AntigravityConfigUpdate
+    meta: Any | None = Field(default=None, alias="_meta")
+
+
+def decode_antigravity_session_update(
+    notification: JsonRpcNotification,
+) -> JsonRpcNotification | AntigravityConfigUpdateParams:
+    """Validate once, retaining the configuration model for its owner."""
+    params = notification.params if isinstance(notification.params, dict) else None
+    update = params.get("update") if params is not None else None
+    kind = update.get("sessionUpdate") if isinstance(update, dict) else None
+    try:
+        if kind == "config_option_update":
+            return AntigravityConfigUpdateParams.model_validate(params)
+        if kind in _TOOL_UPDATE_KINDS:
+            _ToolUpdateParams.model_validate(params)
+            return notification
+        if is_allowlisted_session_update(params):
+            return notification
+    except ValidationError:
+        pass
+    raise DomainError(
+        ErrorCode.UNSUPPORTED_NATIVE_EVENT,
+        "session/update variant not allowlisted",
+        details={"params": params},
+    )
 
 
 def parse_antigravity_config_options(
