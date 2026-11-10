@@ -25,6 +25,22 @@ jobs:
       - run: make lint && uv run pytest -q
         working-directory: tth-muse
 
+  antigravity:
+    name: Antigravity split service
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --locked
+        working-directory: tth-antigravity
+      - run: make lint && uv run pytest -q
+        working-directory: tth-antigravity
+
   static:
     name: Static checks
     runs-on: ubuntu-latest
@@ -225,7 +241,7 @@ jobs:
   build:
     name: Build and install matrix
     runs-on: ubuntu-latest
-    needs: [static, coverage, providers, postgres, runtime-os, performance, muse]
+    needs: [static, coverage, providers, postgres, runtime-os, performance, muse, antigravity]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5

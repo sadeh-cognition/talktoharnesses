@@ -43,7 +43,6 @@ _EXPECTED_DENIALS = tuple(
     for path, why in (
         ("/api/event_logging/batch", "telemetry"),
         ("/api/event_logging/v2/batch", "telemetry (CLI 2.1.316)"),
-        ("/api/eval/sdk-*", "feature flags; the CLI falls back to its defaults"),
         ("/api/claude_cli/bootstrap", "startup configuration; the CLI falls back to defaults"),
         ("/api/claude_code_grove", "an account notice check"),
         ("/api/claude_code_penguin_mode", "fast mode eligibility"),
@@ -52,6 +51,10 @@ _EXPECTED_DENIALS = tuple(
         ("/api/directory/plugins", "the plugin directory (seen 2026-11-01); sandboxes load none"),
         ("/v1/mcp_servers", "claude.ai connectors; sandboxes get only configured servers"),
     )
+) + (
+    # The account's feature flags, admitted since 2026-11-10 for the model
+    # catalog, turn this log upload on.
+    ExpectedDenial("http-intake.logs.*.datadoghq.com", why="telemetry"),
 )
 
 

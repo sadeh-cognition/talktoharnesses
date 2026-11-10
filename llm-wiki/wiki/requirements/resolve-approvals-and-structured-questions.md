@@ -42,7 +42,21 @@ option, for `deny` either: Cursor saves an `allow_always` answer as a
 command-prefix entry (`Shell(python3)`) in `~/.cursor/cli-config.json`, which
 every conversation in the sandbox shares, and Grok's covers every bash command.
 Before 2026-10-14 both selected `allow_always`, so a session grant reached later
-conversations. OpenCode and Prime Agent do not offer it.
+conversations. Antigravity holds the grant the same way; agy's permission
+requests offer only one-time allow and deny, and its tool input carries the
+model's per-call `toolSummary` and `WaitMsBeforeAsync`, which the grant leaves
+out so the same command asked again is covered. OpenCode and Prime Agent do not
+offer it.
+
+Antigravity's `ask_question` arrives as an ACP `elicitation/create` form: one
+schema property per question (`q1`, `q2`, ...; a string `oneOf` for one answer,
+an array for several) and an optional `<question>_other` free-form property. The
+split publishes it as a structured question whose options are the form's
+choices and whose `allowOther` follows the free-form property, and answers
+`accept` with the chosen option values, or the written answer under the
+free-form key; a property with no choices is a free-text question, whose written
+answer is its own value. `cancel` answers the form `cancel` after
+`session/cancel`.
 
 `cancel` denies the request and ends the turn as `turn_interrupted`. Claude
 Code marks the turn interrupted when its deny interrupts the CLI (before, the
@@ -51,7 +65,8 @@ and aborts the session; Muse sends its `abort` choice, which refuses only that
 request, and then `turn/interrupt`; Codex answers `cancel`; Grok answers ACP
 `cancelled`; Cursor sends `session/cancel` and then answers every pending
 request `cancelled`, ACP's cancellation order, because Cursor reads a
-`cancelled` answer alone as a rejection and finishes the turn. Before,
+`cancelled` answer alone as a rejection and finishes the turn; Antigravity
+does the same. Before,
 OpenCode and Muse treated `cancel` like `deny` and the turn carried on, and
 so did Cursor until 2026-10-17.
 
@@ -159,6 +174,9 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
   both permission callbacks).
 
 - `tth-muse/src/tth_muse/harness/` (Muse Code MSP integration)
+- `tth-antigravity/src/tth_antigravity/harness/adapter.py` (`elicitation_questions`,
+  `elicitation_content`, `_grant_view`) and `acp/schemas/antigravity_ext.py`
+  (the permission and elicitation shapes agy 1.4.12 sends).
 - `tth-cursor/src/tth_cursor/acp/grants.py` and `tth-grok/src/tth_grok/acp/grants.py`
   (the session grants), used by each split's `harness/adapter.py`; `acp/normalizer.py`
   (`map_approval_decision` selects only one-time ACP options).
@@ -186,8 +204,11 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 - `tth-codex/tests/harness/test_adapter.py` (`test_declined_item_completes_as_a_failure`,
   and the `requestUserInput` test, which sends `isBlocking`).
 - `tth-claude/tests/harness/test_adapter.py`
-  (`test_default_publishes_ask_user_question_as_a_structured_question`).
+  (`test_ask_user_question_is_published_as_a_structured_question`, default and yolo).
 - `tests/live/helpers.py` (`exercise_structured_question`, `exercise_denied_approval`).
+- `tth-antigravity/tests/harness/test_adapter.py` (approval actions, allow-for-session
+  across `toolSummary`, cancel, elicitation answers and cancellation) and
+  `tth-antigravity/tests/acp/test_antigravity_fixtures.py` (recorded agy frames).
 
 - `tth-cursor/tests/harness/test_session_grants.py` (also
   `test_cancel_cancels_the_prompt_and_every_pending_request`,
@@ -201,11 +222,11 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 
 - `tests/e2e/test_phase6_approvals_gate.py`
 - `tests/property/test_interaction_resolution.py`
-- `tests/unit/remote/test_remote_adapter.py` (`test_an_answer_the_gateway_failed_to_forward_is_sent_again`,
-  `test_an_answer_an_earlier_attempt_delivered_is_not_refused`,
-  `test_invalid_state_after_transport_uncertainty_is_still_a_failure`,
-  `test_an_answer_the_split_refuses_first_time_is_not_sent_again`, and the other
-  `test_an_answer_*` tests) and `tests/unit/application/test_command_processor_answers.py`
+- `tests/unit/remote/test_remote_adapter.py` (`test_answer_delivery_retries_only_uncertain_attempts`,
+  whose cases cover an answer the gateway failed to forward, a lost
+  acknowledgement sent again, an `invalid_state` refusal after an uncertain
+  attempt that stays a failure, a first refusal and a split failure that are not
+  sent again, and the last retry) and `tests/unit/application/test_command_processor_answers.py`
   (`test_an_answer_the_harness_never_got_ends_its_turn_as_outcome_unknown`,
   `test_an_answer_the_harness_no_longer_waits_for_leaves_its_turn_running`,
   `test_cancelled_answer_leaves_the_waiting_turn_active`,

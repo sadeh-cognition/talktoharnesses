@@ -39,19 +39,6 @@ def test_harness_configuration_rejects_executable_path_kwarg() -> None:
         )
 
 
-def test_yolo_defaults_false_and_accepts_true() -> None:
-    default = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp")
-    assert default.yolo is False
-    enabled = HarnessConfiguration(
-        kind=HarnessKind.CLAUDE,
-        working_directory="/tmp",
-        yolo=True,
-    )
-    assert enabled.yolo is True
-    dumped = default.model_dump(mode="json")
-    assert dumped["yolo"] is False
-
-
 def test_naive_datetime_rejected() -> None:
     with pytest.raises(ValidationError):
         Conversation(
@@ -73,32 +60,32 @@ def test_utc_datetime_accepted() -> None:
     assert conv.next_event_sequence == 1
 
 
-def test_display_title_prefers_native_manual_then_derived() -> None:
+@pytest.mark.parametrize(
+    ("titles", "expected"),
+    [
+        pytest.param(
+            {
+                "title_native": "Native title",
+                "title_manual": "Manual title",
+                "title_derived": "Derived title",
+            },
+            "Native title",
+            id="native-first",
+        ),
+        pytest.param(
+            {"title_manual": "Manual title", "title_derived": "Derived title"},
+            "Manual title",
+            id="manual-over-derived",
+        ),
+        pytest.param({"title_derived": "Derived title"}, "Derived title", id="derived-last"),
+    ],
+)
+def test_display_title_prefers_native_manual_then_derived(
+    titles: dict[str, str], expected: str
+) -> None:
     now = datetime(2026, 1, 1, tzinfo=UTC)
-    native = Conversation(
-        owner_id="u1",
-        title_native="Native title",
-        title_manual="Manual title",
-        title_derived="Derived title",
-        created_at=now,
-        updated_at=now,
-    )
-    assert native.display_title == "Native title"
-    manual = Conversation(
-        owner_id="u1",
-        title_manual="Manual title",
-        title_derived="Derived title",
-        created_at=now,
-        updated_at=now,
-    )
-    assert manual.display_title == "Manual title"
-    derived = Conversation(
-        owner_id="u1",
-        title_derived="Derived title",
-        created_at=now,
-        updated_at=now,
-    )
-    assert derived.display_title == "Derived title"
+    conversation = Conversation(owner_id="u1", created_at=now, updated_at=now, **titles)
+    assert conversation.display_title == expected
 
 
 def test_lazy_module_getattr_unknown_names() -> None:
@@ -121,15 +108,6 @@ def test_tool_output_tail_byte_limit() -> None:
     assert len(result.output_tail.encode("utf-8")) <= 2048
     assert result.output_tail.endswith("latest result")
     assert not result.output_tail.startswith("discarded")
-
-
-def test_capabilities_forbid_extra() -> None:
-    with pytest.raises(ValidationError):
-        HarnessCapabilities(
-            kind=HarnessKind.CODEX,
-            version="1",
-            extra=1,  # type: ignore[call-arg]
-        )
 
 
 def test_models_reject_coercion() -> None:

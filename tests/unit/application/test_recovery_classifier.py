@@ -154,6 +154,15 @@ def _command(
             RecoveryReasonCode.DELIVERY_AMBIGUOUS,
         ),
         (
+            # A switch has no turn, but a started delivery is still ambiguous.
+            CommandStatus.DELIVERY_STARTED,
+            {"kind": CommandKind.SWITCH_HARNESS, "delivery_started_at": _now()},
+            True,
+            False,
+            RecoveryDecisionKind.OUTCOME_UNKNOWN,
+            RecoveryReasonCode.DELIVERY_AMBIGUOUS,
+        ),
+        (
             # A native resume never continues the turn in flight.
             CommandStatus.DELIVERED,
             {"delivered_at": _now()},
@@ -247,7 +256,14 @@ def test_classify_command_table(
     assert decision.command_id == command.id
 
 
-def test_classify_delivered_without_native_id_falls_back() -> None:
+@pytest.mark.parametrize(
+    "state_options",
+    [{"native_session_id": None}, {"requires_recreation": True}],
+    ids=["no-native-session", "requires-recreation"],
+)
+def test_classify_delivered_without_a_resumable_session_falls_back(
+    state_options: dict[str, Any],
+) -> None:
     turn = Turn(
         conversation_id=uuid4(),
         status=TurnStatus.RUNNING,
@@ -263,12 +279,13 @@ def test_classify_delivered_without_native_id_falls_back() -> None:
     state = _state(
         status=ConversationStatus.RUNNING,
         active_turn=turn,
-        native_session_id=None,
         commands={command.id: command},
+        **state_options,
     )
     decision = classify_command(command, state, now=_now(), supports_resume=True)
     assert decision.kind is RecoveryDecisionKind.HANDOFF_FALLBACK
     assert decision.action is RecoveryAction.HANDOFF_FALLBACK
+    assert decision.reason_code is RecoveryReasonCode.RECOVERY_FALLBACK
 
 
 def test_ambiguous_secondary_command_precedes_delivered_root() -> None:
@@ -319,42 +336,6 @@ def test_classify_background_activity_counts_as_live() -> None:
     )
     decision = classify_command(command, state, now=_now(), supports_resume=True)
     assert decision.kind is RecoveryDecisionKind.NATIVE_RESUME
-
-
-def test_classify_delivered_requires_recreation_falls_back() -> None:
-    turn = Turn(
-        conversation_id=uuid4(),
-        status=TurnStatus.RUNNING,
-        created_at=_now(),
-        started_at=_now(),
-    )
-    command = _command(
-        status=CommandStatus.DELIVERED,
-        delivered_at=_now(),
-        turn_id=turn.id,
-    )
-    turn = turn.model_copy(update={"command_id": command.id})
-    state = _state(
-        status=ConversationStatus.RUNNING,
-        active_turn=turn,
-        requires_recreation=True,
-        commands={command.id: command},
-    )
-    decision = classify_command(command, state, now=_now(), supports_resume=True)
-    assert decision.kind is RecoveryDecisionKind.HANDOFF_FALLBACK
-    assert decision.reason_code is RecoveryReasonCode.RECOVERY_FALLBACK
-
-
-def test_classify_switch_delivery_started_is_ambiguous() -> None:
-    command = _command(
-        status=CommandStatus.DELIVERY_STARTED,
-        kind=CommandKind.SWITCH_HARNESS,
-        delivery_started_at=_now(),
-    )
-    state = _state(commands={command.id: command})
-    decision = classify_command(command, state, now=_now(), supports_resume=True)
-    assert decision.kind is RecoveryDecisionKind.OUTCOME_UNKNOWN
-    assert decision.reason_code is RecoveryReasonCode.DELIVERY_AMBIGUOUS
 
 
 def test_classify_conversation_idle_is_no_action() -> None:

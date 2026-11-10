@@ -1989,6 +1989,122 @@ wake conflicts retry independently. The dated November 5 entry is historical.
   settlement and queued-submit release after runtime retirement.
 - Updated the product map and wiki index to surface the replay contract.
 
+## [2026-11-08] maintenance | Test evidence after the redundant-test prune
+
+Against `7a3ee5e` plus the working tree, repointed test evidence at the merged,
+parametrized tests that replaced removed or renamed ones in
+[Apply Approval Rules](requirements/apply-approval-rules.md),
+[Probe and Configure Harnesses](requirements/probe-and-configure-harnesses.md),
+[Project Sandbox Policies](requirements/project-sandbox-policies.md),
+[Resolve Approvals and Structured Questions](requirements/resolve-approvals-and-structured-questions.md),
+[Retain and Prune Transcripts](requirements/retain-and-prune-transcripts.md),
+[Steer, Interrupt, and Switch Harness](requirements/steer-interrupt-and-switch-harness.md)
+and [Host Django ASGI with Readiness](requirements/host-django-asgi-with-readiness.md).
+Corrected two older citations the new check found: the live token-usage tests in
+[Report Harness Token Usage](requirements/report-harness-token-usage.md) are the
+`*_sandbox_live.py` files, and the retired-model resume test in
+[Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md) is
+`test_resume_records_the_session_model_the_adapter_settled_on`.
+`wiki_lint` now refuses a backticked `test_*` name that names no test in the
+repository.
+Restored Django coverage of the unfenced rotation commits retention makes (`test_unfenced_session_rotation_updates_the_active_binding_row`), now cited from
+[Retain and Prune Transcripts](requirements/retain-and-prune-transcripts.md) and
+[Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md).
+Merged with the answer-delivery repair above: the remote adapter's retry table
+follows its rule that `invalid_state` after an uncertain attempt stays a failure,
+and the command-processor answer tests keep their names in
+`tests/unit/application/test_command_processor_answers.py`.
+
+## [2026-11-01] ingest | Antigravity harness kind
+
+- Source: [Antigravity harness support](../raw/product/antigravity-harness-support.md),
+  approved 2026-10-31: drive `agy acp` (agy's ACP stdio server) rather than
+  headless print mode or the `google-antigravity` SDK, authenticate with the
+  host's agy Google login vaulted through the gateway (`GEMINI_API_KEY` as the
+  fallback), and deliver the split with a live gate.
+- New split `tth-antigravity` (port 8118), templated on Cursor's ACP split:
+  `model`/`thought_level` configuration options, `session/request_permission`
+  approvals, `elicitation/create` questions, `session/cancel`, `session/load`,
+  usage from the prompt response; no steer, no modes. Recorded agy 1.4.12
+  frames are its test fixtures.
+- Proxy: `HarnessKind.ANTIGRAVITY`, port, auth file, `GEMINI_API_KEY`
+  passthrough, RTK rules in `~/.gemini/GEMINI.md`, a `google` gateway provider
+  (Code Assist methods, userinfo, token refresh, Gemini API), and vault support
+  for agy's login file and Google's refresh.
+- Live: the Antigravity gate passed end to end; `latest_verified` is `agy-1.4.12`.
+- Updated [Unified harness adapters](capabilities/unified-harness-adapters.md),
+  [Compatibility and adapters](maps/compatibility-and-adapters.md),
+  [Product overview](maps/product-overview.md),
+  [Provider adapters](architecture/provider-adapters.md),
+  [Technology stack](architecture/technology-stack.md),
+  [System context](architecture/system-context.md),
+  [Deployment](operations/deployment.md),
+  [Isolated harness runtimes](capabilities/isolated-harness-runtimes.md),
+  [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md),
+  [Report harness token usage](requirements/report-harness-token-usage.md),
+  [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md),
+  [Submit turns and stream events](requirements/submit-turns-and-stream-events.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md),
+  the [testing guidelines](operations/testing-guidelines.md) and the index.
+
+## [2026-11-01] update | Antigravity review fixes
+
+- Gateway images carry a `kind-<kind>` feature for each kind added since the
+  feature label; a policy listing Antigravity needs `kind-antigravity`, so an
+  older gateway fails `gateway_outdated` instead of refusing the policy.
+- The `tth-antigravity` image installs a pinned agy release archive checked
+  against its SHA-512 instead of the install script's latest release.
+- agy's public `client_secret` passes through Google refreshes only.
+- The split redacts tool output across updates, in completed tails and in
+  failure messages (tail-limited, structured errors by their message), takes a
+  replaced tool output's overlap so trimmed output is not repeated, gives a
+  partial approval input the command the tool call reported, answers
+  free-text-only questions, shares one thinking-level lookup between probe and
+  adapter, and deletes each probe session's conversation file.
+- The live gate reads agy's model names by their protobuf length.
+- Updated [Deployment](operations/deployment.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md) and
+  [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md).
+
+## [2026-11-01] fix | Code review of the Antigravity changes
+
+- The gateway's configuration leaves out `providers`, which it never reads, so
+  older gateway images keep serving a policy that lists Antigravity; only an
+  Antigravity sandbox needs the `kind-antigravity` feature.
+- The Antigravity ACP normalizer reports a token count of 0 instead of dropping
+  it. Only Google refreshes rewrite an RFC 3339 `expiry`.
+- Updated [Deployment](operations/deployment.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md) and
+  [Report harness token usage](requirements/report-harness-token-usage.md).
+
+## [2026-11-09] maintain | Correct Antigravity capability and gateway documentation
+
+- Corrected the split Dockerfile wording in [Deployment](operations/deployment.md)
+  and the compatibility aggregation wording in
+  [Floor-and-probe compatibility](capabilities/floor-and-probe-compatibility.md)
+  to avoid fixed counts.
+- Corrected OpenCode MCP support in
+  [Unified harness adapters](capabilities/unified-harness-adapters.md) and
+  included Antigravity in the RTK rules cleanup described by
+  [Isolated harness runtimes](capabilities/isolated-harness-runtimes.md).
+  Usage-provider counts and historical live-gate statements remain unchanged.
+- Consolidated the Google gateway route description in
+  [Project sandbox policies](requirements/project-sandbox-policies.md),
+  covering every admitted route family from
+  `src/talktoharnesses/gateway/routes.py`; Deployment now points there.
+- Checked against repository baseline
+  `a1a6257366139aabf2ed323b3a19d7e5dfe16af6`.
+
+## [2026-11-09] fix | Claude Code offers the account's newer models
+
+- Sandboxed Claude probes advertised only the CLI's built-in aliases, so
+  Fable 5.2 (`claude-fable-5-2`) could not be chosen. The probe now appends
+  the Models API models the CLI does not name. A sandboxed probe listed
+  `claude-fable-5-2`, and a sandboxed turn on it completed and reported that
+  model. The sandbox policy is unchanged.
+- Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).
+
 ## [2026-11-09] maintain | Serialize workspace setup across harness kinds
 
 - [Provision Sandbox Workspaces](requirements/provision-sandbox-workspaces.md),
@@ -2000,3 +2116,42 @@ wake conflicts retry independently. The dated November 5 entry is historical.
   that cannot lock a directory runs without it. The Gap section no longer lists
   the unserialized cross-kind setups; the lock awaits approval as an
   implementation choice. `deploy/README.md` describes it.
+
+## [2026-11-10] fix | Claude Code lists the account's models from its own catalog
+
+- Replaced the Models API merge of 2026-11-09 after its review: the gateway
+  now admits Claude Code's feature flags (`POST /api/eval`) and its
+  organization's model catalog (`GET /api/organizations/*/model_selector/cc`,
+  a provider route with a one-segment `*`), and the probe reports the CLI's
+  list alone. The first probe of a split process runs two sessions kept open
+  for 2 s first, which a CLI in a new home needs to read its account and flags.
+- A fresh sandbox's first probe listed 14 models, `claude-fable-5-2` among
+  them, and the Claude Code live gate passed on those images.
+- Changed the Claude Code acceptance criterion in
+  [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md)
+  to match; it and its predecessor of 2026-11-09 await human approval.
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md)
+  and [Testing guidelines](operations/testing-guidelines.md).
+- Checked against repository baseline
+  `acd10b46601b65920f854f6f127e9c25756b1c0b`, with the change uncommitted.
+
+## [2026-11-10] fix | Review fixes to Claude Code's model catalog routes and probe
+
+- After a review of the change above: the feature-flag and model-catalog routes
+  are Claude Code's alone (`ProviderRoute.kinds`), no longer every harness
+  kind's that holds an Anthropic credential (OpenCode, Prime Agent); a provider
+  route's `*` segment is one identifier of letters, digits, `-` and `_`, and
+  such a route admits nothing under it.
+- The probe's two kept-open sessions run one probe at a time (probes that
+  arrive together wait for the first one's), and again on the next probe, up to
+  three times per process, while no list names a catalog model. An API key
+  skips them and lists the Models API's models after the CLI's, as on
+  2026-11-09; a login whose flags leave the catalog off still lists the CLI's
+  built-in models alone.
+- Unit tests only; the Claude Code live gate was not rerun on these fixes.
+- Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md)
+  and [Project sandbox policies](requirements/project-sandbox-policies.md). The
+  Claude Code acceptance criterion is unchanged and still awaits human
+  approval; it does not cover the API key's list.
+- Checked against repository baseline
+  `acd10b46601b65920f854f6f127e9c25756b1c0b`, with the change uncommitted.

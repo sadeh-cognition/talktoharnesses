@@ -1,7 +1,9 @@
 import base64
 import json
 import time
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -21,6 +23,8 @@ from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.gateway.credentials import CredentialVault, UnsupportedCredential, atomic_json
 from talktoharnesses.gateway.routes import (
     META_GATEWAY_BASE,
+    TokenExchange,
+    matches,
     permitted_request,
     provider_route,
     public_address,
@@ -209,6 +213,54 @@ def test_grok_reaches_inference_but_not_its_account_settings_or_bundles() -> Non
         assert provider_route(HarnessKind.GROK, host, path, "GET") is None
 
 
+def test_claude_reaches_its_feature_flags_and_its_organizations_model_catalog() -> None:
+    host = "api.anthropic.com"
+    organization = "0b6e7f0c-4a57-4c1e-9d55-6f3c2f0a9b11"
+    catalog = f"/api/organizations/{organization}/model_selector/cc"
+    for path, method in (("/api/eval/sdk-key", "POST"), (catalog, "GET")):
+        route = provider_route(HarnessKind.CLAUDE, host, path, method)
+        assert route is not None and route.provider == "anthropic"
+    # The catalog is read-only, and the flags are only ever posted for.
+    assert provider_route(HarnessKind.CLAUDE, host, catalog, "POST") is None
+    assert provider_route(HarnessKind.CLAUDE, host, "/api/eval/sdk-key", "GET") is None
+    # The route's ``*`` is one organization id: nothing else of an organization,
+    # no other surface's catalog, and neither no segment nor two.
+    for path in (
+        f"/api/organizations/{organization}/members",
+        f"/api/organizations/{organization}/model_selector",
+        f"/api/organizations/{organization}/model_selector/ccd",
+        f"/api/organizations/{organization}/more/model_selector/cc",
+        "/api/organizations//model_selector/cc",
+        "/api/organizations/model_selector/cc",
+    ):
+        assert provider_route(HarnessKind.CLAUDE, host, path, "GET") is None
+    # An id is letters, digits, "-" and "_": nothing an upstream could read as
+    # another resource. The gateway matches the decoded path.
+    for segment in (".", "x?y", "x#", " ", "x;y=1", "*", "x.y", "x:y", "x@y", "é"):
+        path = f"/api/organizations/{segment}/model_selector/cc"
+        assert provider_route(HarnessKind.CLAUDE, host, path, "GET") is None, segment
+    assert provider_route(
+        HarnessKind.CLAUDE, host, "/api/organizations/a_B-9/model_selector/cc", "GET"
+    )
+    # The catalog is that path alone, not everything under it.
+    for suffix in ("/", "/extra", "/extra/deep"):
+        assert provider_route(HarnessKind.CLAUDE, host, catalog + suffix, "GET") is None
+    # Telemetry stays denied.
+    assert provider_route(HarnessKind.CLAUDE, host, "/api/event_logging/v2/batch", "POST") is None
+    # Both routes are Claude Code's alone. The other harnesses that hold an
+    # Anthropic credential reach inference with it, and nothing of the account.
+    for kind in (HarnessKind.OPENCODE, HarnessKind.PRIME_AGENT):
+        assert provider_route(kind, host, "/v1/messages", "POST") is not None
+        assert provider_route(kind, host, catalog, "GET") is None
+        assert provider_route(kind, host, "/api/eval/sdk-key", "POST") is None
+    # Anthropic's routes are not Codex's.
+    assert provider_route(HarnessKind.CODEX, host, catalog, "GET") is None
+    # In a policy's own egress rule ``*`` is an ordinary character.
+    rule = EgressRule(host="example.com", path="/a/*/b")
+    assert matches(rule, "example.com", "/a/*/b", "GET")
+    assert not matches(rule, "example.com", "/a/x/b", "GET")
+
+
 def test_egress_requires_exact_host_method_path_and_public_address() -> None:
     policy = SandboxPolicy(
         project_root="/repo", egress=(EgressRule(host="forge.example", path="/repo"),)
@@ -286,44 +338,59 @@ def test_unknown_secret_format_fails_closed(tmp_path: Path) -> None:
         CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path).snapshot()
 
 
-def test_claude_oauth_metadata_passes_through_and_tokens_become_handles(tmp_path: Path) -> None:
-    path = tmp_path / ".credentials.json"
-    oauth = {
-        "accessToken": "real-access",
-        "refreshToken": "real-refresh",
-        "expiresAt": 1792948223198,
-        "refreshTokenExpiresAt": 1795540223198,
-        "scopes": ["user:inference"],
-        "subscriptionType": "max",
-        "subscriptionTypeSource": "sign_in",
-        "rateLimitTier": "default_claude_max_20x",
-    }
-    atomic_json(path, {"claudeAiOauth": oauth})
-    _, document = CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path).snapshot()
+@pytest.mark.parametrize(
+    ("kind", "filename", "entry", "login", "tokens"),
+    [
+        pytest.param(
+            HarnessKind.CLAUDE,
+            ".credentials.json",
+            "claudeAiOauth",
+            {
+                "accessToken": "real-access",
+                "refreshToken": "real-refresh",
+                "expiresAt": 1792948223198,
+                "refreshTokenExpiresAt": 1795540223198,
+                "scopes": ["user:inference"],
+                "subscriptionType": "max",
+                "subscriptionTypeSource": "sign_in",
+                "rateLimitTier": "default_claude_max_20x",
+            },
+            {"accessToken", "refreshToken"},
+            id="claude-oauth",
+        ),
+        pytest.param(
+            HarnessKind.GROK,
+            "auth.json",
+            "https://auth.x.ai::client",
+            {
+                "key": "real-key",
+                "refresh_token": "real-refresh",
+                "auth_mode": "oidc",
+                "team_id": "team",
+                "team_zero_data_retention": False,
+                "coding_data_retention_opt_out": False,
+                "coding_data_team": "personal",
+                "expires_at": "2026-11-01T00:00:00Z",
+            },
+            {"key", "refresh_token"},
+            id="grok-login",
+        ),
+    ],
+)
+def test_login_metadata_passes_through_and_tokens_become_handles(
+    tmp_path: Path,
+    kind: HarnessKind,
+    filename: str,
+    entry: str,
+    login: dict[str, Any],
+    tokens: set[str],
+) -> None:
+    path = tmp_path / filename
+    atomic_json(path, {entry: login})
+    _, document = CredentialVault(kind=kind, seed="scope", auth_file=path).snapshot()
     assert document is not None
-    copied = document["claudeAiOauth"]
-    metadata = {k: v for k, v in oauth.items() if k not in {"accessToken", "refreshToken"}}
-    assert {key: copied[key] for key in metadata} == metadata
-    assert "real-" not in json.dumps(document)
-
-
-def test_grok_login_metadata_passes_through_and_tokens_become_handles(tmp_path: Path) -> None:
-    path = tmp_path / "auth.json"
-    login = {
-        "key": "real-key",
-        "refresh_token": "real-refresh",
-        "auth_mode": "oidc",
-        "team_id": "team",
-        "team_zero_data_retention": False,
-        "coding_data_retention_opt_out": False,
-        "coding_data_team": "personal",
-        "expires_at": "2026-11-01T00:00:00Z",
-    }
-    atomic_json(path, {"https://auth.x.ai::client": login})
-    _, document = CredentialVault(kind=HarnessKind.GROK, seed="scope", auth_file=path).snapshot()
-    assert document is not None
-    copied = document["https://auth.x.ai::client"]
-    metadata = {k: v for k, v in login.items() if k not in {"key", "refresh_token"}}
+    copied = document[entry]
+    metadata = {k: v for k, v in login.items() if k not in tokens}
     assert {key: copied[key] for key in metadata} == metadata
     assert "real-" not in json.dumps(document)
 
@@ -356,6 +423,150 @@ def test_prime_agent_login_keeps_only_providers_its_sandbox_may_reach(tmp_path: 
     atomic_json(path, {"cursor": {"type": "api_key", "key": "real-cursor"}})
     with pytest.raises(UnsupportedCredential):
         CredentialVault(kind=HarnessKind.PRIME_AGENT, seed="scope", auth_file=path).snapshot()
+
+
+def _agy_login(path: Path) -> None:
+    atomic_json(
+        path,
+        {
+            "token": {
+                "access_token": "real-access",
+                "token_type": "Bearer",
+                "refresh_token": "real-refresh",
+                "expiry": "2026-11-01T00:00:00.000000000+01:00",
+                "expires_in": 3599,
+            },
+            "auth_method": "consumer",
+            "id_token_email": "someone@example.com",
+        },
+    )
+
+
+def test_antigravity_login_is_virtualized_and_routed_to_google(tmp_path: Path) -> None:
+    path = tmp_path / "antigravity-oauth-token"
+    _agy_login(path)
+    vault = CredentialVault(kind=HarnessKind.ANTIGRAVITY, seed="scope", auth_file=path)
+    _, document = vault.snapshot()
+    assert document is not None
+    assert "real-" not in json.dumps(document)
+    assert document["auth_method"] == "consumer"
+    assert document["token"]["expiry"] == "2026-11-01T00:00:00.000000000+01:00"
+    handle = document["token"]["access_token"]
+    assert vault.authentication_header(f"Bearer {handle}", "google") == "Bearer real-access"
+    for host in ("cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com"):
+        route = provider_route(
+            HarnessKind.ANTIGRAVITY, host, "/v1internal:streamGenerateContent", "POST"
+        )
+        assert route is not None and route.provider == "google"
+        # Telemetry and remote-control methods stay denied.
+        for method in ("recordClientEvent", "recordTrajectoryAnalytics", "proxyCommand"):
+            assert (
+                provider_route(HarnessKind.ANTIGRAVITY, host, f"/v1internal:{method}", "POST")
+                is None
+            )
+    refresh = provider_route(HarnessKind.ANTIGRAVITY, "oauth2.googleapis.com", "/token", "POST")
+    assert refresh is not None and refresh.exchange is TokenExchange.REFRESH
+    api_key = provider_route(
+        HarnessKind.ANTIGRAVITY,
+        "generativelanguage.googleapis.com",
+        "/v1beta/models/gemini-3.8-flash:streamGenerateContent",
+        "POST",
+    )
+    assert api_key is not None and api_key.provider == "google"
+    # Google is Antigravity's alone.
+    assert (
+        provider_route(
+            HarnessKind.CODEX, "cloudcode-pa.googleapis.com", "/v1internal:generateContent", "POST"
+        )
+        is None
+    )
+
+
+def test_antigravity_refresh_keeps_the_app_secret_and_drops_the_unkept_id_token(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "antigravity-oauth-token"
+    _agy_login(path)
+    vault = CredentialVault(kind=HarnessKind.ANTIGRAVITY, seed="scope", auth_file=path)
+    _, document = vault.snapshot()
+    assert document is not None
+    # Go's oauth2 posts agy's public installed-app secret with the refresh token.
+    request = vault.refresh_request(
+        {
+            "grant_type": "refresh_token",
+            "refresh_token": document["token"]["refresh_token"],
+            "client_id": "agy-client.apps.googleusercontent.com",
+            "client_secret": "agy-public-app-secret",
+        },
+        "google",
+    )
+    assert request["refresh_token"] == "real-refresh"
+    assert request["client_secret"] == "agy-public-app-secret"
+    before = time.time()
+    response = vault.refreshed(
+        {
+            "access_token": "new-access",
+            "expires_in": 3599,
+            "scope": "https://www.googleapis.com/auth/cloud-platform",
+            "token_type": "Bearer",
+            "id_token": "header.claims.signature",
+        },
+        "google",
+    )
+    assert "id_token" not in response
+    assert "new-access" not in json.dumps(response)
+    native = json.loads(path.read_text())
+    assert native["token"]["access_token"] == "new-access"
+    assert native["token"]["refresh_token"] == "real-refresh"
+    expiry = datetime.fromisoformat(native["token"]["expiry"]).timestamp()
+    assert before + 3500 < expiry < time.time() + 3700
+    assert vault.substitute(response["access_token"], "google") == "new-access"
+
+
+def test_only_google_refreshes_rewrite_an_expiry_string(tmp_path: Path) -> None:
+    """agy's RFC 3339 ``expiry`` moves on with its refresh; another provider's is its own."""
+    path = tmp_path / "auth.json"
+    atomic_json(
+        path,
+        {
+            "tokens": {
+                "access_token": "real-access",
+                "refresh_token": "real-refresh",
+                "expiry": "in a format of its own",
+            }
+        },
+    )
+    vault = CredentialVault(kind=HarnessKind.CODEX, seed="scope", auth_file=path)
+    vault.snapshot()
+    vault.refreshed({"access_token": "new-access", "expires_in": 3599}, "openai")
+    native = json.loads(path.read_text())
+    assert native["tokens"]["access_token"] == "new-access"
+    assert native["tokens"]["expiry"] == "in a format of its own"
+
+
+def test_only_google_refreshes_pass_a_client_secret_that_is_no_handle(tmp_path: Path) -> None:
+    path = tmp_path / "auth.json"
+    atomic_json(path, {"tokens": {"access_token": "real-access", "refresh_token": "real-refresh"}})
+    vault = CredentialVault(kind=HarnessKind.CODEX, seed="scope", auth_file=path)
+    _, virtual = vault.snapshot()
+    assert virtual is not None
+    with pytest.raises(UnsupportedCredential):
+        vault.refresh_request(
+            {
+                "refresh_token": virtual["tokens"]["refresh_token"],
+                "client_secret": "sandbox-chosen-secret",
+            },
+            "openai",
+        )
+
+
+def test_antigravity_api_key_alone_is_a_credential() -> None:
+    vault = CredentialVault(
+        kind=HarnessKind.ANTIGRAVITY, seed="scope", api_keys={"GEMINI_API_KEY": "real-key"}
+    )
+    env, document = vault.snapshot()
+    assert document is None
+    assert vault.substitute(env["GEMINI_API_KEY"], "google") == "real-key"
 
 
 def test_muse_api_key_uses_fixed_private_gateway_and_rejects_custom_origins(tmp_path: Path) -> None:

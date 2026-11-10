@@ -22,6 +22,7 @@ from talktoharnesses.remote.isolated_sandbox import (
     GATEWAY_FEATURES_LABEL,
     LOCAL_SERVICES_FEATURE,
     IsolatedSandbox,
+    kind_feature,
 )
 from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import (
@@ -104,7 +105,10 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
     client: Any = Mock()
     client.images.get.return_value.attrs = {
         "Config": {
-            "Labels": {GATEWAY_FEATURES_LABEL: f"{LOCAL_SERVICES_FEATURE},{DENIED_PATHS_FEATURE}"}
+            "Labels": {
+                GATEWAY_FEATURES_LABEL: f"{LOCAL_SERVICES_FEATURE},{DENIED_PATHS_FEATURE},"
+                "kind-antigravity"
+            }
         }
     }
     network: Any = Mock()
@@ -329,6 +333,26 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
             manager._ensure_container(HarnessKind.CODEX, "host-only-control")
         assert outdated.value.details == {"kind": "codex", "reason": "gateway_outdated"}
         return
+    if failure == "none":
+        # The gateway never reads the policy's providers, so a gateway image
+        # built before Antigravity still serves the default policy, which
+        # lists it, in every earlier kind's sandbox.
+        assert "providers" not in config["revision"]["policy"]
+        labelled = client.images.get.return_value.attrs
+        client.images.get.return_value.attrs = {
+            "Config": {
+                "Labels": {
+                    GATEWAY_FEATURES_LABEL: f"{LOCAL_SERVICES_FEATURE},{DENIED_PATHS_FEATURE}"
+                }
+            }
+        }
+        manager._ensure_gateway_image(client, HarnessKind.CODEX)
+        # Only an Antigravity sandbox needs a gateway that serves the kind.
+        with pytest.raises(DomainError) as outdated:
+            manager._ensure_gateway_image(client, HarnessKind.ANTIGRAVITY)
+        assert outdated.value.details == {"kind": "antigravity", "reason": "gateway_outdated"}
+        assert "kind-antigravity" in str(outdated.value)
+        client.images.get.return_value.attrs = labelled
     split_images = {call["image"] for call in runs if call["image"] != manager.gateway_image}
     if failure == "custom_image":
         # The seeders and the split all run the derived image, built on the base.
@@ -571,16 +595,45 @@ def test_derived_image_is_built_before_the_scope_lock_is_taken(
     assert json.loads(manager.layout.image_file.read_text())["base_image"] == "tth-codex:latest"
 
 
-@pytest.mark.parametrize("labels", [None, {}, {docker_ops.COMMAND_GUARD_LABEL: "other"}])
-def test_policy_scope_refuses_a_grok_image_built_before_its_command_guard_hook(
+def _grok_image_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, labels: dict[str, str] | None
-) -> None:
-    """Images are never rebuilt; a stale one would run Grok's commands unguarded."""
+) -> tuple[SandboxManager, Mock]:
+    """A policy scope whose present Grok image carries ``labels``."""
     manager = _scope(tmp_path)
     client = Mock()
     client.images.get.return_value.attrs = {"Config": {"Labels": labels}}
     monkeypatch.setattr(manager, "_docker_client", _returning(client))
     monkeypatch.setattr(SandboxManager, "_ensure_image", _base_image_present)
+    return manager, client
+
+
+def test_policy_scope_admits_a_grok_image_that_declares_its_command_guard_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, client = _grok_image_scope(
+        tmp_path, monkeypatch, {docker_ops.COMMAND_GUARD_LABEL: docker_ops.COMMAND_GUARD_HOOK}
+    )
+
+    manager._ensure_image(HarnessKind.GROK)
+    # Kinds without an image hook are not inspected.
+    manager._ensure_image(HarnessKind.CODEX)
+
+    client.images.get.assert_called_once_with("tth-grok:latest")
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        pytest.param(None, id="no-labels"),
+        pytest.param({}, id="empty-labels"),
+        pytest.param({docker_ops.COMMAND_GUARD_LABEL: "other"}, id="other-hook"),
+    ],
+)
+def test_policy_scope_refuses_a_grok_image_without_its_command_guard_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, labels: dict[str, str] | None
+) -> None:
+    """Images are never rebuilt; a stale one would run Grok's commands unguarded."""
+    manager, client = _grok_image_scope(tmp_path, monkeypatch, labels)
 
     with pytest.raises(DomainError) as refused:
         manager._ensure_image(HarnessKind.GROK)
@@ -588,23 +641,6 @@ def test_policy_scope_refuses_a_grok_image_built_before_its_command_guard_hook(
     assert refused.value.code is ErrorCode.SANDBOX_UNAVAILABLE
     assert refused.value.details == {"kind": "grok", "reason": "image_outdated"}
     assert "rebuild" in public_message(refused.value.code, details=refused.value.details)
-    client.images.get.assert_called_once_with("tth-grok:latest")
-
-
-def test_policy_scope_admits_a_grok_image_that_declares_its_hook(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manager = _scope(tmp_path)
-    client = Mock()
-    labels = {docker_ops.COMMAND_GUARD_LABEL: docker_ops.COMMAND_GUARD_HOOK}
-    client.images.get.return_value.attrs = {"Config": {"Labels": labels}}
-    monkeypatch.setattr(manager, "_docker_client", _returning(client))
-    monkeypatch.setattr(SandboxManager, "_ensure_image", _base_image_present)
-
-    manager._ensure_image(HarnessKind.GROK)
-    # Kinds without an image hook are not inspected.
-    manager._ensure_image(HarnessKind.CODEX)
-
     client.images.get.assert_called_once_with("tth-grok:latest")
 
 
@@ -981,7 +1017,11 @@ async def test_an_endpoint_recorded_under_another_gateway_network_is_not_running
 async def test_reattaching_to_a_running_sandbox_serves_its_local_services(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A restarted proxy reattaches without preparing; the gateway still needs its relay."""
+    """A restarted proxy reattaches without preparing; the gateway still needs its relay.
+
+    Reattaching does not wait for the scope lock: a preparation holding the
+    scope starts the relay itself, and a removal ends the gateway.
+    """
     manager = _scope(tmp_path)
     manager.state.mkdir(parents=True)
     started: list[tuple[Path, SandboxPolicyRevision]] = []
@@ -1000,37 +1040,11 @@ async def test_reattaching_to_a_running_sandbox_serves_its_local_services(
     assert await manager.running_endpoint(HarnessKind.CODEX) is None
     assert started == []
     containers["scope-gateway"] = True
-    assert await manager.running_endpoint(HarnessKind.CODEX) is not None
-    assert started == [(manager.state, manager.revision)]
-
-
-async def test_reattaching_does_not_wait_for_the_scope_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A preparation holding the scope starts the relay itself; a removal ends the gateway."""
-    manager = _scope(tmp_path)
-    manager.state.mkdir(parents=True)
-    started: list[Path] = []
-
-    def service_relay(state: Path, revision: SandboxPolicyRevision) -> None:
-        started.append(state)
-
-    monkeypatch.setattr(
-        "talktoharnesses.remote.isolated_sandbox.ensure_service_relay", service_relay
-    )
-
-    def running(name: str) -> bool:
-        return True
-
-    monkeypatch.setattr(manager, "_container_running", running)
-    manager._endpoints[HarnessKind.CODEX] = SplitEndpoint(
-        base_url="http://127.0.0.1:19234/split", token="t"
-    )
     with manager.layout.locked():
         assert await manager.running_endpoint(HarnessKind.CODEX) is not None
     assert started == []
     assert await manager.running_endpoint(HarnessKind.CODEX) is not None
-    assert started == [manager.state]
+    assert started == [(manager.state, manager.revision)]
 
 
 async def test_a_gateway_recording_denials_otherwise_than_configured_is_still_reattached(
@@ -1125,6 +1139,17 @@ async def test_prerequisites_are_checked_once_per_preparation(
     with pytest.raises(DomainError) as excinfo:
         manager._checked_prerequisites(HarnessKind.CODEX)
     assert excinfo.value.details["reason"] == "auth_file_missing"
+
+
+def test_the_gateway_image_offers_the_feature_of_every_kind() -> None:
+    """A kind added later must be labelled, or its policies would need a rebuild forever."""
+    dockerfile = (Path(__file__).resolve().parents[3] / "deploy" / "gateway.Dockerfile").read_text()
+    (label,) = [line for line in dockerfile.splitlines() if GATEWAY_FEATURES_LABEL in line]
+    offered = label.partition("=")[2].strip('"').split(",")
+    assert kind_feature(HarnessKind.CODEX) is None
+    for kind in HarnessKind:
+        feature = kind_feature(kind)
+        assert feature is None or feature in offered, kind
 
 
 async def test_workspace_setup_runs_only_where_the_scope_binds_writable(

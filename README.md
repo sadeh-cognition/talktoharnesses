@@ -2,10 +2,10 @@
 
 TalkToHarnesses (TTH) is the proxy service of a split architecture: a
 persistence-backed asynchronous facade with authenticated HTTP/SSE APIs that
-drives seven harness kinds (Grok, Cursor, Codex, Claude Code, OpenCode, Prime
-Agent, Muse Code) through per-kind split services. Each split runs in a Docker
+drives eight harness kinds (Grok, Cursor, Codex, Claude Code, OpenCode, Prime
+Agent, Muse Code, Antigravity) through per-kind split services. Each split runs in a Docker
 sandbox the proxy spawns on demand and tracks in its database. Each split lives in
-its own top-level project directory (`tth-grok` … `tth-muse`); shared
+its own top-level project directory (`tth-grok` … `tth-antigravity`); shared
 wire schemas live in [`tth-types`](tth-types). See [`deploy/README.md`](deploy/README.md)
 for the canonical deployment and split-runtime guide.
 
@@ -312,8 +312,8 @@ and applies to both new and resumed sessions.
 Set `mcp_servers` on a harness to attach streamable HTTP MCP servers to every
 new and resumed session. Each entry names a short identifier, an absolute
 `http(s)` URL, and optional request headers; only HTTP transports are accepted
-because splits run in sandboxes. Claude Code, Cursor, Grok, Codex, OpenCode
-and Muse Code support the field (see `supports_mcp_servers` in each split's
+because splits run in sandboxes. Claude Code, Cursor, Grok, Codex, OpenCode,
+Muse Code and Antigravity support the field (see `supports_mcp_servers` in each split's
 compatibility data); Prime Agent fails probe, start, and resume with
 `provider_incompatible` when servers are configured. Muse Code
 reads servers from its settings file, so its split renders a private

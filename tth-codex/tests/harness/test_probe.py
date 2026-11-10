@@ -235,35 +235,17 @@ async def test_probe_missing_version_fails(monkeypatch: pytest.MonkeyPatch) -> N
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
 
 
-def test_import_and_runtime_version_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_runtime_version_falls_back_to_the_openai_codex_package(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import importlib.metadata
-
-    monkeypatch.setattr(
-        probe_mod,
-        "_import_openai_codex",
-        lambda: SimpleNamespace(__version__=_FLOOR.sdk_version),
-    )
-    assert probe_mod._import_openai_codex().__version__ == _FLOOR.sdk_version
-
-    def _missing_import() -> object:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "openai-codex extra is not installed",
-            details={"extra": "codex"},
-        )
-
-    monkeypatch.setattr(probe_mod, "_import_openai_codex", _missing_import)
-    with pytest.raises(DomainError):
-        probe_mod._import_openai_codex()
 
     def version(name: str) -> str:
         if name == "openai-codex-cli-bin":
             raise importlib.metadata.PackageNotFoundError(name)
+        assert name == "openai-codex"
         return _FLOOR.runtime_version
 
-    monkeypatch.setattr(importlib.metadata, "version", version)
-    # Restore real helper body for runtime version fallback.
-    monkeypatch.undo()
     monkeypatch.setattr(importlib.metadata, "version", version)
     assert probe_mod._runtime_version() == _FLOOR.runtime_version
 

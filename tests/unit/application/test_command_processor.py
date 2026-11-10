@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncIterator, Iterable
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -11,12 +11,14 @@ from uuid import UUID, uuid4
 
 import pytest
 from tests.runtime.memory_persistence import MemoryPersistence
+from tests.unit.application.service_doubles import RecordingPublisher
 
 from talktoharnesses.application.command_processor import (
     MAX_TRANSIENT_STARTUP_ATTEMPTS,
     TRANSIENT_STARTUP_ERRORS,
     CommandProcessor,
 )
+from talktoharnesses.application.faults import FaultPoint
 from talktoharnesses.domain import (
     CommandKind,
     CommandStatus,
@@ -35,7 +37,6 @@ from talktoharnesses.domain.enums import TurnStatus
 from talktoharnesses.domain.errors import DomainError
 from talktoharnesses.domain.events import (
     AssistantMessageDeltaPayload,
-    ConversationEvent,
     HarnessEvent,
     ProviderWarningPayload,
     TurnCompletedPayload,
@@ -48,17 +49,10 @@ from talktoharnesses.domain.models import (
     InterruptPayload,
     SplitStreamCursor,
 )
+from talktoharnesses.domain.transitions import ConversationState
 from talktoharnesses.providers.adapter import HarnessSession, SteerRequest, TurnRequest
 
 _TRANSIENT_CODES: list[ErrorCode] = sorted(TRANSIENT_STARTUP_ERRORS, key=lambda c: c.value)
-
-
-class _Publisher:
-    def __init__(self) -> None:
-        self.events: list[ConversationEvent] = []
-
-    async def publish(self, events: Sequence[ConversationEvent]) -> None:
-        self.events.extend(events)
 
 
 class _Adapter:
@@ -219,6 +213,19 @@ class _Runtime:
         if self.managed is managed:
             self.managed = None
 
+    def attach(self, state: ConversationState, *, native_session_id: str | None = None) -> None:
+        """Model a runtime this worker already started for ``state``'s binding."""
+        assert state.binding is not None
+        self.managed = SimpleNamespace(
+            adapter=self.adapter,
+            session=HarnessSession(
+                conversation_id=state.conversation.id,
+                binding_id=state.binding.id,
+                kind=HarnessKind.GROK,
+                native_session_id=native_session_id,
+            ),
+        )
+
 
 class _HangingRuntime:
     def __init__(self) -> None:
@@ -240,6 +247,31 @@ class _HangingRuntime:
 
     async def resume(self, **kwargs: Any) -> None:
         return await self.start(**kwargs)
+
+
+class _FailingStartRuntime:
+    def __init__(self, error: BaseException, *, delay: float = 0.0) -> None:
+        self.error = error
+        self.delay = delay
+        self.starts = 0
+
+    def get_runtime(self, conversation_id: UUID):
+        return None
+
+    async def ensure_binding_current(self, conversation_id: UUID, state: Any):
+        return None
+
+    async def start(self, **kwargs: Any) -> None:
+        self.starts += 1
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        raise self.error
+
+    async def resume(self, **kwargs: Any) -> None:
+        await self.start(**kwargs)
+
+    async def close(self, conversation_id: UUID, *, reason: str) -> None:
+        return None
 
 
 @pytest.mark.asyncio
@@ -280,7 +312,7 @@ async def test_lazy_start_delivers_coalesced_prompt_with_claim_and_dedupe_state(
     persistence.commands[claimed.id] = claimed
     adapter = _Adapter()
     runtime = _Runtime(persistence, adapter)
-    processor = CommandProcessor(persistence, _Publisher(), runtime)  # type: ignore[arg-type]
+    processor = CommandProcessor(persistence, RecordingPublisher(), runtime)  # type: ignore[arg-type]
     processor._worker_id = "worker-1"
 
     await processor._execute_command(claimed)
@@ -315,16 +347,8 @@ async def test_event_batch_rebases_after_concurrent_lifecycle_commit() -> None:
         started.state.active_turn.id,
     )
     runtime = _Runtime(persistence, adapter)
-    assert state.binding is not None
-    runtime.managed = SimpleNamespace(
-        adapter=adapter,
-        session=HarnessSession(
-            conversation_id=state.conversation.id,
-            binding_id=state.binding.id,
-            kind=HarnessKind.GROK,
-        ),
-    )
-    publisher = _Publisher()
+    runtime.attach(state)
+    publisher = RecordingPublisher()
     processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
 
     await processor._event_pump(state.conversation.id)
@@ -350,16 +374,8 @@ async def test_event_batch_discards_stale_runtime_after_rotation_conflict() -> N
         invalidate_runtime=True,
     )
     runtime = _Runtime(persistence, adapter)
-    assert state.binding is not None
-    runtime.managed = SimpleNamespace(
-        adapter=adapter,
-        session=HarnessSession(
-            conversation_id=state.conversation.id,
-            binding_id=state.binding.id,
-            kind=HarnessKind.GROK,
-        ),
-    )
-    publisher = _Publisher()
+    runtime.attach(state)
+    publisher = RecordingPublisher()
     processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
 
     await processor._event_pump(state.conversation.id)
@@ -390,7 +406,7 @@ async def test_stop_waits_for_in_flight_command_tasks() -> None:
     runtime = _HangingRuntime()
     processor = CommandProcessor(
         persistence,
-        _Publisher(),
+        RecordingPublisher(),
         runtime,  # type: ignore[arg-type]
         poll_interval=0.001,
     )
@@ -456,17 +472,8 @@ async def test_queued_submit_does_not_run_against_active_turn() -> None:
     persistence.commands[claimed.id] = claimed
     adapter = _Adapter()
     runtime = _Runtime(persistence, adapter)
-    assert state.binding is not None
-    runtime.managed = SimpleNamespace(
-        adapter=adapter,
-        session=HarnessSession(
-            conversation_id=state.conversation.id,
-            binding_id=state.binding.id,
-            kind=HarnessKind.GROK,
-            native_session_id="session-1",
-        ),
-    )
-    processor = CommandProcessor(persistence, _Publisher(), runtime)  # type: ignore[arg-type]
+    runtime.attach(state, native_session_id="session-1")
+    processor = CommandProcessor(persistence, RecordingPublisher(), runtime)  # type: ignore[arg-type]
     processor._worker_id = "worker-1"
 
     await processor._execute_command(claimed)
@@ -514,17 +521,8 @@ async def test_unsupported_command_is_settled() -> None:
     persistence.commands[command.id] = command
     adapter = _Adapter()
     runtime = _Runtime(persistence, adapter)
-    assert state.binding is not None
-    runtime.managed = SimpleNamespace(
-        adapter=adapter,
-        session=HarnessSession(
-            conversation_id=state.conversation.id,
-            binding_id=state.binding.id,
-            kind=HarnessKind.GROK,
-            native_session_id="session-1",
-        ),
-    )
-    processor = CommandProcessor(persistence, _Publisher(), runtime)  # type: ignore[arg-type]
+    runtime.attach(state, native_session_id="session-1")
+    processor = CommandProcessor(persistence, RecordingPublisher(), runtime)  # type: ignore[arg-type]
     processor._worker_id = "worker-1"
 
     await processor._execute_command(command)
@@ -596,7 +594,7 @@ async def test_expired_lease_during_cold_start_does_not_double_deliver() -> None
     runtime = _SlowStartRuntime(persistence, adapter, delay=0.6)
     processor = CommandProcessor(
         persistence,
-        _Publisher(),
+        RecordingPublisher(),
         runtime,  # type: ignore[arg-type]
         lease_seconds=0.2,
         poll_interval=0.02,
@@ -629,7 +627,7 @@ async def test_reclaimed_in_flight_command_is_not_delivered_twice() -> None:
     runtime = _SlowStartRuntime(persistence, adapter, delay=0.6)
     processor = CommandProcessor(
         persistence,
-        _Publisher(),
+        RecordingPublisher(),
         runtime,  # type: ignore[arg-type]
         lease_seconds=0.2,
         poll_interval=0.02,
@@ -672,7 +670,7 @@ async def test_lease_keepalive_renews_during_slow_start() -> None:
     runtime = _SlowStartRuntime(persistence, adapter, delay=0.4)
     processor = CommandProcessor(
         persistence,
-        _Publisher(),
+        RecordingPublisher(),
         runtime,  # type: ignore[arg-type]
         lease_seconds=0.15,
     )
@@ -714,17 +712,8 @@ def _guard_fixture(
     persistence.commands[durable.id] = durable
     adapter = _Adapter()
     runtime = _Runtime(persistence, adapter)
-    assert state.binding is not None
-    runtime.managed = SimpleNamespace(
-        adapter=adapter,
-        session=HarnessSession(
-            conversation_id=state.conversation.id,
-            binding_id=state.binding.id,
-            kind=HarnessKind.GROK,
-            native_session_id="session-1",
-        ),
-    )
-    processor = CommandProcessor(persistence, _Publisher(), runtime)  # type: ignore[arg-type]
+    runtime.attach(state, native_session_id="session-1")
+    processor = CommandProcessor(persistence, RecordingPublisher(), runtime)  # type: ignore[arg-type]
     processor._worker_id = "worker-1"
     claimed = durable.model_copy(
         update={"status": CommandStatus.CLAIMED, "delivery_started_at": None}
@@ -733,9 +722,14 @@ def _guard_fixture(
 
 
 @pytest.mark.asyncio
-async def test_delivered_command_is_not_redelivered() -> None:
+@pytest.mark.parametrize(
+    "status",
+    [CommandStatus.DELIVERED, CommandStatus.SETTLED],
+    ids=["delivered", "settled"],
+)
+async def test_delivered_or_settled_command_is_not_redelivered(status: CommandStatus) -> None:
     claimed, persistence, adapter, processor, _ = _guard_fixture(
-        status=CommandStatus.DELIVERED,
+        status=status,
         delivery_started=True,
         delivered=True,
     )
@@ -744,7 +738,7 @@ async def test_delivered_command_is_not_redelivered() -> None:
     await processor.stop()
 
     assert adapter.submissions == []
-    assert persistence.commands[claimed.id].status is CommandStatus.DELIVERED
+    assert persistence.commands[claimed.id].status is status
 
 
 @pytest.mark.asyncio
@@ -762,21 +756,6 @@ async def test_ambiguous_prior_delivery_marks_outcome_unknown() -> None:
     assert stored.status is CommandStatus.OUTCOME_UNKNOWN
     assert stored.worker_id is None
     assert stored.lease_expires_at is None
-
-
-@pytest.mark.asyncio
-async def test_settled_command_is_skipped() -> None:
-    claimed, persistence, adapter, processor, _ = _guard_fixture(
-        status=CommandStatus.SETTLED,
-        delivery_started=True,
-        delivered=True,
-    )
-
-    await processor._execute_command(claimed)
-    await processor.stop()
-
-    assert adapter.submissions == []
-    assert persistence.commands[claimed.id].status is CommandStatus.SETTLED
 
 
 @pytest.mark.asyncio
@@ -807,17 +786,8 @@ async def test_steer_failure_queues_instead_of_delivered() -> None:
     persistence.commands[claimed.id] = claimed
     adapter = _Adapter(steer_ok=False)
     runtime = _Runtime(persistence, adapter)
-    assert state.binding is not None
-    runtime.managed = SimpleNamespace(
-        adapter=adapter,
-        session=HarnessSession(
-            conversation_id=state.conversation.id,
-            binding_id=state.binding.id,
-            kind=HarnessKind.GROK,
-            native_session_id="session-1",
-        ),
-    )
-    processor = CommandProcessor(persistence, _Publisher(), runtime)  # type: ignore[arg-type]
+    runtime.attach(state, native_session_id="session-1")
+    processor = CommandProcessor(persistence, RecordingPublisher(), runtime)  # type: ignore[arg-type]
     processor._worker_id = "worker-1"
 
     await processor._execute_command(claimed)
@@ -895,24 +865,8 @@ async def test_startup_error_settles_command_instead_of_retrying(
     )
     persistence.commands[claimed.id] = claimed
 
-    class _SandboxlessRuntime:
-        def get_runtime(self, conversation_id: UUID):
-            return None
-
-        async def ensure_binding_current(self, conversation_id: UUID, state: Any):
-            return None
-
-        async def start(self, **kwargs: Any) -> None:
-            raise error
-
-        async def resume(self, **kwargs: Any) -> None:
-            await self.start(**kwargs)
-
-        async def close(self, conversation_id: UUID, *, reason: str) -> None:
-            return None
-
-    publisher = _Publisher()
-    processor = CommandProcessor(persistence, publisher, _SandboxlessRuntime())  # type: ignore[arg-type]
+    publisher = RecordingPublisher()
+    processor = CommandProcessor(persistence, publisher, _FailingStartRuntime(error))  # type: ignore[arg-type]
     processor._worker_id = "worker-1"
 
     await processor._handle_command(claimed)
@@ -943,102 +897,6 @@ async def test_startup_error_settles_command_instead_of_retrying(
     assert len(publisher.events) == 1
 
 
-@pytest.mark.asyncio
-async def test_sandbox_preparing_keeps_command_claimed_for_retry() -> None:
-    """Transient SANDBOX_PREPARING must keep the lease-retry behavior."""
-    from talktoharnesses.domain.enums import ErrorCode
-    from talktoharnesses.domain.errors import DomainError
-
-    now = datetime(2026, 8, 8, tzinfo=UTC)
-    state = new_conversation_state(owner_id="owner", now=now)
-    binding = ConversationHarnessBinding(
-        conversation_id=state.conversation.id,
-        kind=HarnessKind.GROK,
-        configuration=HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp"),
-        created_at=now,
-    )
-    state = state.model_copy(
-        update={
-            "binding": binding,
-            "conversation": state.conversation.model_copy(
-                update={"current_binding_id": binding.id}
-            ),
-        }
-    )
-    submitted = submit_turn(state, prompt="hello", idempotency_key="k1", now=now)
-    assert submitted.command is not None
-
-    persistence = MemoryPersistence()
-    persistence.seed(submitted.state)
-    await persistence.accept_command(submitted.command)
-    claimed = submitted.command.model_copy(
-        update={
-            "status": CommandStatus.CLAIMED,
-            "worker_id": "worker-1",
-            "attempts": 1,
-            "lease_expires_at": now + timedelta(seconds=30),
-        }
-    )
-    persistence.commands[claimed.id] = claimed
-
-    class _PreparingRuntime:
-        def get_runtime(self, conversation_id: UUID):
-            return None
-
-        async def ensure_binding_current(self, conversation_id: UUID, state: Any):
-            return None
-
-        async def start(self, **kwargs: Any) -> None:
-            raise DomainError(
-                ErrorCode.SANDBOX_PREPARING,
-                "sandbox for grok is being prepared",
-                details={"kind": "grok"},
-            )
-
-        async def resume(self, **kwargs: Any) -> None:
-            await self.start(**kwargs)
-
-        async def close(self, conversation_id: UUID, *, reason: str) -> None:
-            return None
-
-    publisher = _Publisher()
-    processor = CommandProcessor(persistence, publisher, _PreparingRuntime())  # type: ignore[arg-type]
-    processor._worker_id = "worker-1"
-
-    await processor._handle_command(claimed)
-    await processor.stop()
-
-    stored = persistence.commands[claimed.id]
-    assert stored.status is CommandStatus.CLAIMED
-    final = await persistence.get_worker_snapshot(state.conversation.id)
-    assert final.queued_turn is not None
-
-
-class _FailingStartRuntime:
-    def __init__(self, error: BaseException, *, delay: float = 0.0) -> None:
-        self.error = error
-        self.delay = delay
-        self.starts = 0
-
-    def get_runtime(self, conversation_id: UUID):
-        return None
-
-    async def ensure_binding_current(self, conversation_id: UUID, state: Any):
-        return None
-
-    async def start(self, **kwargs: Any) -> None:
-        self.starts += 1
-        if self.delay:
-            await asyncio.sleep(self.delay)
-        raise self.error
-
-    async def resume(self, **kwargs: Any) -> None:
-        await self.start(**kwargs)
-
-    async def close(self, conversation_id: UUID, *, reason: str) -> None:
-        return None
-
-
 def _claimed(command: Command, now: datetime, *, attempts: int = 1) -> Command:
     return command.model_copy(
         update={
@@ -1051,11 +909,17 @@ def _claimed(command: Command, now: datetime, *, attempts: int = 1) -> Command:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", _TRANSIENT_CODES)
-async def test_transient_startup_error_keeps_command_claimed_below_attempt_cap(
+@pytest.mark.parametrize(
+    "code",
+    # Transient codes retry below the attempt cap; SANDBOX_PREPARING always retries.
+    [*_TRANSIENT_CODES, ErrorCode.SANDBOX_PREPARING],
+    ids=lambda code: code.value,
+)
+async def test_retryable_startup_error_keeps_command_claimed_below_attempt_cap(
     code: ErrorCode,
 ) -> None:
-    """A split restarting mid-probe must be retried, not fail the user's turn."""
+    """A split restarting mid-probe or a sandbox still being prepared must be
+    retried, not fail the user's turn."""
     now, state = _bound_state()
     submitted = submit_turn(state, prompt="hello", idempotency_key="k1", now=now)
     assert submitted.command is not None
@@ -1065,7 +929,7 @@ async def test_transient_startup_error_keeps_command_claimed_below_attempt_cap(
     claimed = _claimed(submitted.command, now, attempts=MAX_TRANSIENT_STARTUP_ATTEMPTS - 1)
     persistence.commands[claimed.id] = claimed
 
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     runtime = _FailingStartRuntime(DomainError(code, "split request failed"))
     processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
     processor._worker_id = "worker-1"
@@ -1102,7 +966,7 @@ async def test_startup_failure_fails_active_turn_for_non_turn_command() -> None:
     claimed = _claimed(interrupt, now)
     persistence.commands[claimed.id] = claimed
 
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     runtime = _FailingStartRuntime(DomainError(ErrorCode.SANDBOX_UNAVAILABLE, "gone"))
     processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
     processor._worker_id = "worker-1"
@@ -1144,7 +1008,7 @@ async def test_startup_failure_fails_waiting_active_turn_and_queued_turn() -> No
     claimed = _claimed(second.command, now)
     persistence.commands[claimed.id] = claimed
 
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     runtime = _FailingStartRuntime(DomainError(ErrorCode.SANDBOX_PATH_NOT_MOUNTED, "nope"))
     processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
     processor._worker_id = "worker-1"
@@ -1178,7 +1042,7 @@ async def test_startup_failure_cancels_lease_keepalive_before_settling() -> None
     claimed = _claimed(submitted.command, now)
     persistence.commands[claimed.id] = claimed
 
-    publisher = _Publisher()
+    publisher = RecordingPublisher()
     runtime = _FailingStartRuntime(DomainError(ErrorCode.SANDBOX_UNAVAILABLE, "gone"), delay=0.05)
     processor = CommandProcessor(
         persistence,
@@ -1217,7 +1081,8 @@ async def test_stale_owner_cancels_sibling_tasks_and_refuses_unfenced_writes() -
     conversation_id = state.conversation.id
     persistence = MemoryPersistence()
     persistence.seed(state)
-    processor = CommandProcessor(persistence, _Publisher(), _Runtime(persistence, _Adapter()))  # type: ignore[arg-type]
+    runtime = _Runtime(persistence, _Adapter())
+    processor = CommandProcessor(persistence, RecordingPublisher(), runtime)  # type: ignore[arg-type]
     processor._worker_id = "worker-1"
     processor.set_fence(conversation_id, 7)
 
@@ -1247,3 +1112,44 @@ async def test_stale_owner_cancels_sibling_tasks_and_refuses_unfenced_writes() -
         "fence": 8,
     }
     await processor.stop()
+
+
+@pytest.mark.asyncio
+async def test_submit_checkpoint_order_claim_to_delivered() -> None:
+    now, _state, command, persistence = _seed_submit()
+    await persistence.accept_command(command)
+    seen: list[FaultPoint] = []
+
+    async def _cb(point: FaultPoint) -> None:
+        seen.append(point)
+
+    adapter = _Adapter()
+    processor = CommandProcessor(
+        persistence,
+        RecordingPublisher(),
+        _Runtime(persistence, adapter),  # type: ignore[arg-type]
+        clock=lambda: now,
+        poll_interval=0.001,
+        fault_callback=_cb,
+    )
+
+    await processor.start("worker-1")
+    expected = [
+        FaultPoint.AFTER_CLAIM_COMMIT,
+        FaultPoint.AFTER_DELIVERY_STARTED,
+        FaultPoint.AFTER_NATIVE_ACK,
+        FaultPoint.AFTER_DELIVERED,
+    ]
+    for _ in range(200):
+        if all(point in seen for point in expected):
+            break
+        await asyncio.sleep(0.01)
+    await processor.stop()
+
+    assert adapter.submissions
+    assert persistence.commands[command.id].status in {
+        CommandStatus.DELIVERED,
+        CommandStatus.SETTLED,
+    }
+    positions = [seen.index(point) for point in expected]
+    assert positions == sorted(positions)

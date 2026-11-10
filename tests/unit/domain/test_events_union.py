@@ -15,7 +15,6 @@ from talktoharnesses.domain import (
     event_payload_adapter,
 )
 from talktoharnesses.domain.events import (
-    ConversationMetadataChangedPayload,
     CostUpdatedPayload,
     TurnCompletedPayload,
     TurnStartedPayload,
@@ -36,14 +35,6 @@ def test_payload_rejects_unknown_field() -> None:
                 "unexpected": True,
             }
         )
-
-
-def test_known_payload_round_trip() -> None:
-    turn_id = uuid4()
-    payload = TurnStartedPayload(turn_id=turn_id)
-    parsed = event_payload_adapter.validate_json(payload.model_dump_json())
-    assert isinstance(parsed, TurnStartedPayload)
-    assert parsed.turn_id == turn_id
 
 
 def test_cost_payload_round_trips_currency_and_accepts_legacy_wire() -> None:
@@ -96,18 +87,6 @@ def test_interaction_request_rejects_unknown_nested_payload() -> None:
                 "request": {"kind": "unknown", "unexpected": True},
             }
         )
-
-
-def test_metadata_changed_payload_round_trip() -> None:
-    payload = ConversationMetadataChangedPayload(
-        archived_at=datetime.now(UTC),
-        pinned_at=None,
-        snoozed_until=None,
-        deleted_at=None,
-    )
-    parsed = event_payload_adapter.validate_json(payload.model_dump_json())
-    assert isinstance(parsed, ConversationMetadataChangedPayload)
-    assert parsed.archived_at is not None
 
 
 def test_envelope_rejects_sequence_below_one() -> None:

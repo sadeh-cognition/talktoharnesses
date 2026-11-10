@@ -39,6 +39,7 @@ container. Enable it with `TALKTOHARNESSES_LIVE_<KIND>_SANDBOX=1` and run
 | OpenCode | `TALKTOHARNESSES_LIVE_OPENCODE_SANDBOX=1` | `tests/live/test_opencode_sandbox_live.py` |
 | Prime Agent | `TALKTOHARNESSES_LIVE_PRIME_AGENT_SANDBOX=1` | `tests/live/test_prime_agent_sandbox_live.py` |
 | Muse Code | `TALKTOHARNESSES_LIVE_MUSE_SANDBOX=1` | `tests/live/test_muse_sandbox_live.py` |
+| Antigravity | `TALKTOHARNESSES_LIVE_ANTIGRAVITY_SANDBOX=1` | `tests/live/test_antigravity_sandbox_live.py` |
 
 Each gate's `proxy_environment` fixture mounts the directory of the kind's
 host login into the proxy container at its own path (override the file with
@@ -48,6 +49,11 @@ image, and the proxy, its sandboxes and their volumes are removed afterward. A m
 `deploy/build-splits.sh` to keep the gate fast. See
 [`deploy/README.md`](../deploy/README.md) for the per-kind credential file
 table.
+
+The Antigravity gate runs `TALKTOHARNESSES_ANTIGRAVITY_MODEL` (default
+`gemini-3.8-flash`) on the host's agy Google login
+(`~/.gemini/antigravity-cli/antigravity-oauth-token`, written by signing in to
+`agy` once); its turns count against that account's Antigravity quota.
 
 The OpenCode gate runs `TALKTOHARNESSES_OPENCODE_MODEL` (default
 `opencode/big-pickle`, free). Free models are rate-limited per key, and a 429
@@ -112,8 +118,8 @@ kind supports:
 | `question_tool` | the kind's native question tool (`AskUserQuestion`, `request_user_input`, `question`, ...), or None |
 | `rtk` | `"hook"` where an RTK hook or plugin rewrites commands, `"rules"` where only RTK's rules file is seeded, or None |
 | `features` | the capabilities the probe must advertise, exactly: `steer`, `interrupt`, `multi_interaction`, `nested_activity`, `mcp`, `effort`, `modes` |
-| `model_evidence` | `"message"` where the provider reports the model per message (Claude Code, OpenCode), `"native"` where it records each turn's model in its session files (Codex, Grok, Muse Code, Prime Agent; read by `tests/live/native_records.py`), else None |
-| `effort_evidence` | `"native"` where the provider records the effort it applied in its session files (Codex, Grok, Prime Agent), else None |
+| `model_evidence` | `"message"` where the provider reports the model per message (Claude Code, OpenCode), `"native"` where it records each turn's model in its session files (Codex, Grok, Muse Code, Prime Agent, Antigravity; read by `tests/live/native_records.py`), else None |
+| `effort_evidence` | `"native"` where the provider records the effort it applied in its session files (Codex, Grok, Prime Agent, Antigravity), else None |
 | `approvals`, `rules` | whether the kind raises approvals, and whether they carry a normalized action rules can match |
 | `restricted_mode` | for kinds that advertise modes: a restrictive mode and the tool (`"shell"` or `"edit"`) it must block |
 | `pinned_outcomes` | steps that cannot verify on the kind, pinned at the outcome they reach (`"unverified"` or `"skipped"`), with the reason in a comment |

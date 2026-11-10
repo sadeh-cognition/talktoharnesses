@@ -18,6 +18,7 @@ TITLES = {
     "prime-agent": "Prime Agent",
     "opencode": "OpenCode",
     "muse": "Muse Code",
+    "antigravity": "Antigravity",
 }
 assert set(TITLES) == set(KINDS)
 CAPABILITIES = (
@@ -104,6 +105,8 @@ MODES = {
     "grok": "none; any mode other than `default` is rejected.",
     "muse": "none; any mode other than `default` is rejected (MSP takes only the approval policy).",
     "prime_agent": "none; any mode is rejected (effort replaced it).",
+    "antigravity": "the values of the session's ACP `mode` config option, read at probe; "
+    "agy 1.4.12 advertises none, so any mode other than `default` is rejected.",
 }
 
 
@@ -141,7 +144,7 @@ def render(documents: list[tuple[str, str, dict[str, Any]]]) -> str:
             lines.append(f"- Latest verified: `{identity}` on {latest['platform']}")
         lines.append("- Models and efforts are discovered at probe from the installed CLI.")
         lines.append(f"- Modes: {MODES[kind]}")
-        if kind in {"grok", "cursor"}:
+        if kind in {"grok", "cursor", "antigravity"}:
             lines.append(f"- ACP: v{floor['acp_protocol_version']}")
         elif kind == "prime_agent":
             lines.append("- Transport: JSONL RPC")

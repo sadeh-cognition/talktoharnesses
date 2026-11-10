@@ -3,13 +3,12 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
 from uuid import uuid4
 
 import pytest
+from claude_agent_sdk import PermissionResultAllow
 from tth_types.adapter import (
     HarnessSession,
-    ResumeSessionRequest,
     StartSessionRequest,
     TurnRequest,
 )
@@ -110,13 +109,7 @@ async def test_response_protocol_error_fails_turn_and_ends_stream(
     await adapter.close(session)
 
 
-@pytest.mark.asyncio
-async def test_can_use_tool_and_answer_interaction() -> None:
-    from tth_types.adapter import HarnessInteractionRequest
-    from tth_types.enums import ApprovalDecision, ErrorCode
-    from tth_types.errors import DomainError
-    from tth_types.harness import InteractionAnswer
-
+def _turn_adapter() -> tuple[ClaudeAdapter, HarnessSession]:
     adapter = ClaudeAdapter()
     session = HarnessSession(
         conversation_id=uuid4(),
@@ -127,33 +120,24 @@ async def test_can_use_tool_and_answer_interaction() -> None:
     adapter._session = session
     adapter._normalizer.set_session("claude-1")
     begin_turn(adapter)
+    return adapter, session
 
-    task = asyncio.create_task(
-        adapter._can_use_tool(
-            "Bash",
-            {"command": "ls"},
-            SimpleNamespace(tool_use_id="tool-9"),
-        )
-    )
-    event = await asyncio.wait_for(adapter._event_q.get(), timeout=1.0)
-    assert isinstance(event, HarnessInteractionRequest)
-    interaction_id = event.payload.interaction_id
-    await adapter.answer_interaction(
-        session,
-        InteractionAnswer(interaction_id=interaction_id, decision=ApprovalDecision.ALLOW_ONCE),
-    )
-    result = await asyncio.wait_for(task, timeout=1.0)
-    if isinstance(result, dict):
-        assert result.get("behavior") == "allow"
-    else:
-        assert type(result).__name__ == "PermissionResultAllow"
 
+@pytest.mark.asyncio
+async def test_answer_to_an_unknown_interaction_is_invalid_state() -> None:
+    from tth_types.enums import ApprovalDecision, ErrorCode
+    from tth_types.errors import DomainError
+    from tth_types.harness import InteractionAnswer
+
+    adapter, session = _turn_adapter()
+    unknown = uuid4()
     with pytest.raises(DomainError) as exc:
         await adapter.answer_interaction(
             session,
-            InteractionAnswer(interaction_id=uuid4(), decision=ApprovalDecision.DENY),
+            InteractionAnswer(interaction_id=unknown, decision=ApprovalDecision.DENY),
         )
     assert exc.value.code is ErrorCode.INVALID_STATE
+    assert exc.value.details == {"interaction_id": str(unknown)}
 
 
 @pytest.mark.asyncio
@@ -197,7 +181,7 @@ async def test_close_cancels_pending_and_disconnect_branches() -> None:
 
 
 @pytest.mark.asyncio
-async def test_yolo_keeps_structured_question_callback_on_create_and_resume(
+async def test_yolo_keeps_structured_question_callback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
@@ -238,107 +222,35 @@ async def test_yolo_keeps_structured_question_callback_on_create_and_resume(
     assert inside == {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
     await adapter.close(session)
 
-    resume_adapter = ClaudeAdapter(client_factory=factory)
-    await resume_adapter.probe(yolo)
-    resumed = await resume_adapter.resume(
-        ResumeSessionRequest(
-            conversation_id=uuid4(),
-            binding_id=uuid4(),
-            configuration=yolo,
-            native_session_id="claude-resume",
-            launch=launch_snapshot(),
-        )
-    )
-    assert option_get(clients[1].options, "permission_mode") == "bypassPermissions"
-    assert option_get(clients[1].options, "can_use_tool") is not None
-    await resume_adapter.close(resumed)
-
 
 @pytest.mark.asyncio
-async def test_yolo_routes_ask_user_question_and_auto_allows_other_tools() -> None:
-    from tth_types.adapter import HarnessInteractionRequest
-    from tth_types.enums import InteractionKind
-    from tth_types.harness import InteractionAnswer
-
-    adapter = ClaudeAdapter()
-    session = HarnessSession(
-        conversation_id=uuid4(),
-        binding_id=uuid4(),
-        kind=HarnessKind.CLAUDE,
-        native_session_id="claude-1",
-    )
-    adapter._session = session
-    adapter._normalizer.set_session("claude-1")
-    begin_turn(adapter)
+async def test_yolo_auto_allows_tools_other_than_ask_user_question() -> None:
+    adapter, _ = _turn_adapter()
 
     allowed = await adapter._can_use_tool_yolo(
         "Bash",
         {"command": "ls"},
         SimpleNamespace(tool_use_id="tool-1"),
     )
-    allowed_input = (
-        cast(dict[str, object], allowed).get("updatedInput")
-        if isinstance(allowed, dict)
-        else getattr(allowed, "updated_input", None)
-    )
-    assert allowed_input == {"command": "ls"}
-
-    tool_input = {
-        "questions": [
-            {
-                "question": "Pick a color",
-                "header": "Color",
-                "options": [{"label": "Blue", "description": "Use blue"}],
-                "multiSelect": False,
-            }
-        ]
-    }
-    task = asyncio.create_task(
-        adapter._can_use_tool_yolo(
-            "AskUserQuestion",
-            tool_input,
-            SimpleNamespace(tool_use_id="tool-2"),
-        )
-    )
-    event = await asyncio.wait_for(adapter._event_q.get(), timeout=1.0)
-    assert isinstance(event, HarnessInteractionRequest)
-    assert event.payload.kind is InteractionKind.STRUCTURED_QUESTION
-    await adapter.answer_interaction(
-        session,
-        InteractionAnswer(
-            interaction_id=event.payload.interaction_id,
-            answers={"question-1": ["Blue"]},
-        ),
-    )
-    result = await asyncio.wait_for(task, timeout=1.0)
-    updated_input = (
-        cast(dict[str, object], result).get("updatedInput")
-        if isinstance(result, dict)
-        else getattr(result, "updated_input", None)
-    )
-    assert updated_input == {
-        **tool_input,
-        "answers": {"Pick a color": "Blue"},
-    }
+    assert isinstance(allowed, PermissionResultAllow)
+    assert allowed.updated_input == {"command": "ls"}
 
 
 @pytest.mark.asyncio
-async def test_default_publishes_ask_user_question_as_a_structured_question() -> None:
-    """Without yolo, AskUserQuestion still carries its answers, not an approval."""
+@pytest.mark.parametrize(
+    ("callback", "label"),
+    [("_can_use_tool", "Red"), ("_can_use_tool_yolo", "Blue")],
+    ids=["default", "yolo"],
+)
+async def test_ask_user_question_is_published_as_a_structured_question(
+    callback: str, label: str
+) -> None:
+    """With or without yolo, AskUserQuestion carries its answers, not an approval."""
     from tth_types.adapter import HarnessInteractionRequest
     from tth_types.enums import InteractionKind
     from tth_types.harness import InteractionAnswer
 
-    adapter = ClaudeAdapter()
-    session = HarnessSession(
-        conversation_id=uuid4(),
-        binding_id=uuid4(),
-        kind=HarnessKind.CLAUDE,
-        native_session_id="claude-1",
-    )
-    adapter._session = session
-    adapter._normalizer.set_session("claude-1")
-    begin_turn(adapter)
+    adapter, session = _turn_adapter()
     tool_input = {
         "questions": [
             {
@@ -354,7 +266,7 @@ async def test_default_publishes_ask_user_question_as_a_structured_question() ->
     }
 
     task = asyncio.create_task(
-        adapter._can_use_tool(
+        getattr(adapter, callback)(
             "AskUserQuestion",
             tool_input,
             SimpleNamespace(tool_use_id="tool-1"),
@@ -367,46 +279,12 @@ async def test_default_publishes_ask_user_question_as_a_structured_question() ->
         session,
         InteractionAnswer(
             interaction_id=event.payload.interaction_id,
-            answers={"question-1": ["Red"]},
+            answers={"question-1": [label]},
         ),
     )
     result = await asyncio.wait_for(task, timeout=1.0)
-    updated_input = (
-        cast(dict[str, object], result).get("updatedInput")
-        if isinstance(result, dict)
-        else getattr(result, "updated_input", None)
-    )
-    assert updated_input == {**tool_input, "answers": {"Pick a color": "Red"}}
-
-
-@pytest.mark.asyncio
-async def test_default_keeps_broker_permission_callback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "tth_claude.harness.adapter.probe_claude",
-        compatible_probe,
-    )
-    clients: list[FakeClaudeClient] = []
-
-    def factory(options: object) -> FakeClaudeClient:
-        client = FakeClaudeClient(options=options)
-        clients.append(client)
-        return client
-
-    adapter = ClaudeAdapter(client_factory=factory)
-    await adapter.probe(harness_config())
-    session = await adapter.start(
-        StartSessionRequest(
-            conversation_id=uuid4(),
-            binding_id=uuid4(),
-            configuration=harness_config(),
-            launch=launch_snapshot(),
-        )
-    )
-    assert option_get(clients[0].options, "permission_mode") == "default"
-    assert option_get(clients[0].options, "can_use_tool") is not None
-    await adapter.close(session)
+    assert isinstance(result, PermissionResultAllow)
+    assert result.updated_input == {**tool_input, "answers": {"Pick a color": label}}
 
 
 @pytest.mark.asyncio

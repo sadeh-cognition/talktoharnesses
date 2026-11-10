@@ -203,10 +203,6 @@ def test_permission_request_mapping() -> None:
         ("Glob", {"pattern": "/outside/*"}, ".", None),
         ("Grep", {"pattern": "foo"}, ".", FileOperation.READ),
         ("Grep", {"pattern": "foo", "path": "/repo"}, "/repo", FileOperation.READ),
-        ("Edit", {"file_path": "/repo/a.py"}, "/repo/a.py", FileOperation.MODIFY),
-        ("Write", {"file_path": "/repo/a.py"}, "/repo/a.py", FileOperation.CREATE),
-        ("MultiEdit", {"file_path": "/repo/a.py"}, "/repo/a.py", FileOperation.MODIFY),
-        ("NotebookEdit", {"notebook_path": "/repo/a.ipynb"}, "/repo/a.ipynb", FileOperation.MODIFY),
         ("Bash", {"command": "cat AGENTS.md"}, None, None),
     ],
 )

@@ -2,7 +2,7 @@
 # Build the top-level tth-<kind> split service images, in parallel, via bake.
 #
 # Usage: deploy/build-splits.sh [tag] [kind ...]
-#   tag defaults to "latest"; kinds default to all seven (see ../docker-bake.hcl).
+#   tag defaults to "latest"; kinds default to all eight (see ../docker-bake.hcl).
 #
 # UID/GID build args match the invoking user so the executable-ownership
 # check inside the container accepts the installed CLIs, and files written

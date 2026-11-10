@@ -32,4 +32,7 @@ def test_domain_error_carries_code_and_details() -> None:
     assert err.code is ErrorCode.CONVERSATION_BUSY
     assert err.message == "busy"
     assert err.details == {"conversation_id": "x"}
-    assert "CONVERSATION_BUSY" in repr(err) or "conversation_busy" in repr(err)
+    assert repr(err) == (
+        f"DomainError(code={ErrorCode.CONVERSATION_BUSY!r}, message='busy', "
+        "details={'conversation_id': 'x'})"
+    )

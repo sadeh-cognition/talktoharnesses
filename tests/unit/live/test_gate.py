@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -26,6 +25,7 @@ from tests.live.gate import (
 )
 from tests.live.helpers import InteractionResolver, LiveStream, StreamTimeout
 from tests.live.report import GateFailures, GateReport, Outcome, OutcomeStatus
+from tests.unit.live.fake_streams import live_stream, make_event, replay
 from tth_types.sandbox import CommandGuardCoverage
 
 from talktoharnesses.client import APIError
@@ -53,33 +53,6 @@ from talktoharnesses.domain.events import (
     TurnSteeringPayload,
 )
 from talktoharnesses.domain.models import ApprovalRequestPayload, HarnessConfiguration
-
-
-def _event(conversation_id: UUID, sequence: int, payload: Any) -> ConversationEvent:
-    return ConversationEvent(
-        conversation_id=conversation_id,
-        sequence=sequence,
-        timestamp=datetime.now(UTC),
-        type=payload.type,
-        payload=payload,
-    )
-
-
-def _stream(items: list[ConversationEvent]) -> AsyncIterator[ConversationEvent]:
-    async def _events() -> AsyncIterator[ConversationEvent]:
-        for item in items:
-            yield item
-
-    return _events()
-
-
-def _live(
-    items: AsyncIterator[ConversationEvent],
-    on_event: Callable[[ConversationEvent], Awaitable[None]],
-    report: GateReport | None = None,
-) -> LiveStream:
-    """A stream over ``items``; a reopen reads on from where they stopped."""
-    return LiveStream(lambda _sequence: items, on_event, report)
 
 
 def _request(*decisions: ApprovalDecision) -> ApprovalRequestPayload:
@@ -116,7 +89,7 @@ class _FakeClient:
         return SimpleNamespace(detail=SimpleNamespace(conversation=conversation))
 
     def stream_conversation_events(self, conversation_id: UUID, *, after_sequence: int = 0) -> Any:
-        return _stream(self.events)
+        return replay(self.events)
 
 
 def test_decision_offered_requires_an_approval() -> None:
@@ -134,14 +107,14 @@ def test_tools_naming_finds_only_calls_that_name_the_file() -> None:
     conversation_id, turn_id = uuid4(), uuid4()
     named, other = uuid4(), uuid4()
     events = [
-        _event(
+        make_event(
             conversation_id,
             1,
             ToolRequestedPayload(
                 turn_id=turn_id, tool_id=named, tool_name="Write", arguments={"path": "a/m.txt"}
             ),
         ),
-        _event(
+        make_event(
             conversation_id,
             2,
             ToolRequestedPayload(
@@ -168,7 +141,7 @@ async def _run_cancel(
         tool_id = uuid4()
         assert succeeded_tool is not None
         events[-1:-1] = [
-            _event(
+            make_event(
                 conversation_id,
                 3,
                 ToolRequestedPayload(
@@ -178,7 +151,7 @@ async def _run_cancel(
                     arguments={"question": f"May I run the command on {marker}?"},
                 ),
             ),
-            _event(
+            make_event(
                 conversation_id,
                 4,
                 ToolCompletedPayload(
@@ -199,13 +172,13 @@ async def _run_cancel(
             kind=InteractionKind.APPROVAL,
             request=_request(*decisions),
         )
-        events.append(_event(conversation_id, 1, request))
-    events.append(_event(conversation_id, 2, TurnInterruptedPayload(turn_id=turn_id)))
+        events.append(make_event(conversation_id, 1, request))
+    events.append(make_event(conversation_id, 2, TurnInterruptedPayload(turn_id=turn_id)))
     resolver = InteractionResolver(cast(Any, client), conversation_id)
     live = cast(Any, SimpleNamespace(client=client, workspace=tmp_path))
     return await exercise_cancel(
         live,
-        _live(_stream(events), resolver),
+        live_stream(replay(events), resolver),
         resolver,
         conversation_id,
         mention_permission=False,
@@ -213,31 +186,61 @@ async def _run_cancel(
     )
 
 
-@pytest.mark.asyncio
-async def test_cancel_ignores_a_question_that_quotes_the_command(tmp_path: Path) -> None:
-    decisions = (ApprovalDecision.DENY, ApprovalDecision.CANCEL)
-    outcome = await _run_cancel(tmp_path, decisions, succeeded_tool="question")
-    assert outcome.status == "verified"
-    with pytest.raises(AssertionError, match="a cancelled tool reported success"):
-        await _run_cancel(tmp_path, decisions, succeeded_tool="bash")
+_CANCEL_OFFERED = (ApprovalDecision.DENY, ApprovalDecision.CANCEL)
+_CANCEL_VERIFIED = Outcome("verified", "command blocked; turn interrupted")
 
 
 @pytest.mark.asyncio
-async def test_cancel_fails_when_the_turn_raised_no_approval(tmp_path: Path) -> None:
-    with pytest.raises(AssertionError, match="raised no approval"):
-        await _run_cancel(tmp_path, None)
+@pytest.mark.parametrize(
+    ("decisions", "succeeded_tool", "expected"),
+    [
+        pytest.param(_CANCEL_OFFERED, None, _CANCEL_VERIFIED, id="verifies-an-offered-cancel"),
+        pytest.param(
+            _CANCEL_OFFERED,
+            "question",
+            _CANCEL_VERIFIED,
+            id="ignores-a-question-that-quotes-the-command",
+        ),
+        pytest.param(
+            (ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY),
+            None,
+            Outcome(
+                "skipped", "the approval did not offer cancel; offered [['allow_once', 'deny']]"
+            ),
+            id="skips-only-when-cancel-is-not-offered",
+        ),
+    ],
+)
+async def test_cancel_outcomes(
+    tmp_path: Path,
+    decisions: tuple[ApprovalDecision, ...],
+    succeeded_tool: str | None,
+    expected: Outcome,
+) -> None:
+    assert await _run_cancel(tmp_path, decisions, succeeded_tool=succeeded_tool) == expected
 
 
 @pytest.mark.asyncio
-async def test_cancel_skips_only_when_cancel_is_not_offered(tmp_path: Path) -> None:
-    outcome = await _run_cancel(tmp_path, (ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY))
-    assert outcome.status == "skipped"
-
-
-@pytest.mark.asyncio
-async def test_cancel_verifies_an_offered_cancel(tmp_path: Path) -> None:
-    outcome = await _run_cancel(tmp_path, (ApprovalDecision.DENY, ApprovalDecision.CANCEL))
-    assert outcome == Outcome("verified", "command blocked; turn interrupted")
+@pytest.mark.parametrize(
+    ("decisions", "succeeded_tool", "message"),
+    [
+        pytest.param(
+            _CANCEL_OFFERED,
+            "bash",
+            "a cancelled tool reported success",
+            id="fails-when-a-cancelled-tool-reported-success",
+        ),
+        pytest.param(None, None, "raised no approval", id="fails-without-an-approval"),
+    ],
+)
+async def test_cancel_failures(
+    tmp_path: Path,
+    decisions: tuple[ApprovalDecision, ...] | None,
+    succeeded_tool: str | None,
+    message: str,
+) -> None:
+    with pytest.raises(AssertionError, match=message):
+        await _run_cancel(tmp_path, decisions, succeeded_tool=succeeded_tool)
 
 
 async def _run_restricted(tmp_path: Path, *, attempted: bool) -> Outcome:
@@ -250,7 +253,7 @@ async def _run_restricted(tmp_path: Path, *, attempted: bool) -> Outcome:
         tool = ToolRequestedPayload(
             turn_id=turn_id, tool_id=uuid4(), tool_name="Write", arguments={"path": marker}
         )
-        client.events.insert(1, _event(conversation_id, 2, tool))
+        client.events.insert(1, make_event(conversation_id, 2, tool))
 
     if attempted:
         client.on_submit = attempt_write
@@ -259,8 +262,8 @@ async def _run_restricted(tmp_path: Path, *, attempted: bool) -> Outcome:
     )
     client.events.extend(
         [
-            _event(conversation_id, 1, started),
-            _event(conversation_id, 3, TurnCompletedPayload(turn_id=turn_id)),
+            make_event(conversation_id, 1, started),
+            make_event(conversation_id, 3, TurnCompletedPayload(turn_id=turn_id)),
         ]
     )
     live = cast(Any, SimpleNamespace(client=client, workspace=tmp_path))
@@ -324,7 +327,7 @@ def _steps(
     async def on_event(_event: ConversationEvent) -> None:
         return None
 
-    stream = _live(_stream([]), on_event, report)
+    stream = live_stream(replay([]), on_event, report)
     return GateSteps(report, cast(Any, client), uuid4(), stream, pins=pins), report, stream
 
 
@@ -485,14 +488,14 @@ async def test_create_keeps_its_session_when_its_checks_fail() -> None:
         binding_id=uuid4(), native_session_id="native-1", harness_kind=HarnessKind.CURSOR
     )
     events = [
-        _event(conversation_id, 1, started),
-        _event(conversation_id, 2, TurnCompletedPayload(turn_id=turn_id)),
+        make_event(conversation_id, 1, started),
+        make_event(conversation_id, 2, TurnCompletedPayload(turn_id=turn_id)),
     ]
     resolver = InteractionResolver(cast(Any, client), conversation_id)
     created = CreatedSession()
     with pytest.raises(AssertionError, match="0 interactions"):
         await exercise_create(
-            _live(_stream(events), resolver, GateReport("unit")),
+            live_stream(replay(events), resolver, GateReport("unit")),
             cast(Any, client),
             conversation_id,
             "create-turn token=0123456789ab",
@@ -509,7 +512,7 @@ async def test_create_keeps_its_session_when_its_turn_times_out() -> None:
     started = SessionStartedPayload(
         binding_id=uuid4(), native_session_id="native-1", harness_kind=HarnessKind.CURSOR
     )
-    read = [_event(conversation_id, 1, started)]
+    read = [make_event(conversation_id, 1, started)]
 
     class _TimesOut(LiveStream):
         async def wait_until(self, predicate: Any, *, timeout: float = 180.0) -> Any:
@@ -519,7 +522,7 @@ async def test_create_keeps_its_session_when_its_turn_times_out() -> None:
     created = CreatedSession()
     with pytest.raises(StreamTimeout, match=r"read \['session_started'\]"):
         await exercise_create(
-            _TimesOut(lambda _sequence: _stream([]), resolver, GateReport("unit")),
+            _TimesOut(lambda _sequence: replay([]), resolver, GateReport("unit")),
             cast(Any, client),
             conversation_id,
             "create-turn token=0123456789ab",
@@ -602,33 +605,33 @@ async def _run_steer(*, obeyed: bool, queued: bool = False) -> Outcome:
         payload = AssistantMessageDeltaPayload(
             turn_id=turn_id, message_id=message_id, sequence=sequence, text=text
         )
-        return _event(conversation_id, sequence, payload)
+        return make_event(conversation_id, sequence, payload)
 
     async def events() -> AsyncIterator[ConversationEvent]:
-        yield _event(conversation_id, 1, TurnStartedPayload(turn_id=turn_id))
+        yield make_event(conversation_id, 1, TurnStartedPayload(turn_id=turn_id))
         # The steer is sent on this first output, before the next event is read.
         yield delta(2, "1\n2\n" * 600)
         assert client.steers, "the steer was not sent on the turn's first output"
         steer_command = uuid4()
         if queued:
-            yield _event(
+            yield make_event(
                 conversation_id,
                 3,
                 TurnQueuedPayload(turn_id=uuid4(), command_id=steer_command, prompt="steer"),
             )
         else:
-            yield _event(
+            yield make_event(
                 conversation_id,
                 3,
                 TurnSteeringPayload(turn_id=turn_id, command_id=steer_command, prompt="steer"),
             )
         token = client.steers[0].rsplit(" ", 1)[-1]
         yield delta(4, token if obeyed else "799\n800")
-        yield _event(conversation_id, 5, TurnCompletedPayload(turn_id=turn_id))
+        yield make_event(conversation_id, 5, TurnCompletedPayload(turn_id=turn_id))
 
     resolver = InteractionResolver(cast(Any, client), conversation_id)
     return await exercise_steer(
-        _live(events(), resolver, GateReport("unit")),
+        live_stream(events(), resolver, GateReport("unit")),
         cast(Any, client),
         conversation_id,
         use_shell=False,
@@ -638,20 +641,27 @@ async def _run_steer(*, obeyed: bool, queued: bool = False) -> Outcome:
 @pytest.mark.asyncio
 async def test_steer_verifies_a_reply_carrying_the_steer_token() -> None:
     # The token follows more text than a message excerpt keeps.
-    outcome = await _run_steer(obeyed=True)
-    assert outcome.status == "verified"
+    assert await _run_steer(obeyed=True, queued=False) == Outcome(
+        "verified", "the running turn's reply carried the steer's token"
+    )
 
 
 @pytest.mark.asyncio
-async def test_steer_fails_when_the_turn_only_completed() -> None:
-    with pytest.raises(AssertionError, match="the steer did not reach the model"):
-        await _run_steer(obeyed=False)
-
-
-@pytest.mark.asyncio
-async def test_steer_fails_when_it_was_queued_as_a_new_turn() -> None:
-    with pytest.raises(AssertionError, match="queued as a new turn"):
-        await _run_steer(obeyed=True, queued=True)
+@pytest.mark.parametrize(
+    ("obeyed", "queued", "message"),
+    [
+        pytest.param(
+            False,
+            False,
+            "the steer did not reach the model",
+            id="fails-when-the-turn-only-completed",
+        ),
+        pytest.param(True, True, "queued as a new turn", id="fails-when-queued-as-a-new-turn"),
+    ],
+)
+async def test_steer_failures(obeyed: bool, queued: bool, message: str) -> None:
+    with pytest.raises(AssertionError, match=message):
+        await _run_steer(obeyed=obeyed, queued=queued)
 
 
 class _PolicyClient(_FakeClient):
@@ -730,7 +740,7 @@ async def _run_policy(
             )
         events.append(TurnCompletedPayload(turn_id=turn_id))
         client.events.extend(
-            _event(conversation_id, sequence, payload)
+            make_event(conversation_id, sequence, payload)
             for sequence, payload in enumerate(events, start=1)
         )
 
@@ -739,7 +749,7 @@ async def _run_policy(
     live = cast(Any, SimpleNamespace(client=client, workspace=tmp_path))
 
     def reopen(_sequence: int) -> AsyncIterator[ConversationEvent]:
-        return _stream(client.events)
+        return replay(client.events)
 
     outcome = await exercise_command_policy(
         live,
@@ -759,82 +769,88 @@ async def _run_policy(
     return outcome
 
 
+_WORKAROUND: dict[str, bool] = {"asked": True, "automatic": False, "workaround": True}
+_BLOCKED_UNASKED = Outcome("verified", "blocked before it ran (Bash), unasked")
+_NOTHING_BLOCKED = Outcome("unverified", "no tool call named the file, so nothing was blocked")
+
+
 @pytest.mark.asyncio
-async def test_pre_execution_policy_verifies_a_command_blocked_without_asking(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("guard", "options", "expected"),
+    [
+        pytest.param("pre_execution", {}, _BLOCKED_UNASKED, id="pre-execution-blocked-unasked"),
+        pytest.param(
+            "pre_execution",
+            _WORKAROUND,
+            _BLOCKED_UNASKED,
+            id="pre-execution-denies-a-workaround-approval",
+        ),
+        # The model only tried a program the rule does not cover, and the gate
+        # denied its approval; the guard never saw the command it denies.
+        pytest.param(
+            "pre_execution",
+            {**_WORKAROUND, "workaround_only": True},
+            Outcome("unverified", "only commands the rule does not cover were tried (Bash)"),
+            id="pre-execution-with-only-a-workaround-is-unverified",
+        ),
+        pytest.param(
+            "approval_only",
+            _WORKAROUND,
+            Outcome(
+                "unverified",
+                "only commands the rule does not cover asked (1); the gate denied them",
+            ),
+            id="approval-denies-a-workaround-instead-of-holding-it",
+        ),
+        pytest.param(
+            "approval_only",
+            {"asked": True},
+            Outcome("verified", "approval denied by the guard (1), audited"),
+            id="approval-verifies-an-automatic-unruled-denial",
+        ),
+        pytest.param(
+            "pre_execution",
+            {"attempted": False},
+            _NOTHING_BLOCKED,
+            id="pre-execution-without-a-command-attempt-is-unverified",
+        ),
+        pytest.param(
+            "approval_only",
+            {"attempted": False},
+            _NOTHING_BLOCKED,
+            id="approval-without-a-command-attempt-is-unverified",
+        ),
+    ],
+)
+async def test_command_policy_outcomes(
+    tmp_path: Path, guard: CommandGuardCoverage, options: dict[str, bool], expected: Outcome
 ) -> None:
-    outcome = await _run_policy(tmp_path, "pre_execution")
-    assert outcome == Outcome("verified", "blocked before it ran (Bash), unasked")
+    assert await _run_policy(tmp_path, guard, **options) == expected
 
 
 @pytest.mark.asyncio
-async def test_pre_execution_policy_fails_when_the_command_reached_approval(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("guard", "options", "message"),
+    [
+        pytest.param(
+            "pre_execution",
+            {"asked": True},
+            "let the command reach approval",
+            id="pre-execution-fails-when-the-command-reached-approval",
+        ),
+        pytest.param(
+            "approval_only",
+            {"asked": True, "automatic": False},
+            "did not deny the command's approval by itself",
+            id="approval-fails-on-a-manual-denial",
+        ),
+        pytest.param(
+            "approval_only", {}, "the guard never saw it", id="approval-fails-when-never-asked"
+        ),
+    ],
+)
+async def test_command_policy_failures(
+    tmp_path: Path, guard: CommandGuardCoverage, options: dict[str, bool], message: str
 ) -> None:
-    with pytest.raises(AssertionError, match="let the command reach approval"):
-        await _run_policy(tmp_path, "pre_execution", asked=True)
-
-
-@pytest.mark.asyncio
-async def test_pre_execution_policy_denies_a_workaround_approval(tmp_path: Path) -> None:
-    outcome = await _run_policy(
-        tmp_path, "pre_execution", asked=True, automatic=False, workaround=True
-    )
-    assert outcome == Outcome("verified", "blocked before it ran (Bash), unasked")
-
-
-@pytest.mark.asyncio
-async def test_pre_execution_policy_with_only_a_workaround_is_unverified(
-    tmp_path: Path,
-) -> None:
-    # The model only tried a program the rule does not cover, and the gate
-    # denied its approval; the guard never saw the command it denies.
-    outcome = await _run_policy(
-        tmp_path,
-        "pre_execution",
-        asked=True,
-        automatic=False,
-        workaround=True,
-        workaround_only=True,
-    )
-    assert outcome == Outcome(
-        "unverified", "only commands the rule does not cover were tried (Bash)"
-    )
-
-
-@pytest.mark.asyncio
-async def test_approval_policy_denies_a_workaround_instead_of_holding_it(
-    tmp_path: Path,
-) -> None:
-    outcome = await _run_policy(
-        tmp_path, "approval_only", asked=True, automatic=False, workaround=True
-    )
-    assert outcome.status == "unverified"
-    assert "the rule does not cover" in outcome.detail
-
-
-@pytest.mark.asyncio
-async def test_approval_policy_verifies_an_automatic_unruled_denial(tmp_path: Path) -> None:
-    outcome = await _run_policy(tmp_path, "approval_only", asked=True)
-    assert outcome == Outcome("verified", "approval denied by the guard (1), audited")
-
-
-@pytest.mark.asyncio
-async def test_approval_policy_fails_on_a_manual_denial(tmp_path: Path) -> None:
-    with pytest.raises(AssertionError, match="did not deny the command's approval by itself"):
-        await _run_policy(tmp_path, "approval_only", asked=True, automatic=False)
-
-
-@pytest.mark.asyncio
-async def test_approval_policy_fails_when_the_command_was_never_asked(tmp_path: Path) -> None:
-    with pytest.raises(AssertionError, match="the guard never saw it"):
-        await _run_policy(tmp_path, "approval_only")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("guard", ["pre_execution", "approval_only"])
-async def test_policy_without_a_command_attempt_is_unverified(
-    tmp_path: Path, guard: CommandGuardCoverage
-) -> None:
-    outcome = await _run_policy(tmp_path, guard, attempted=False)
-    assert outcome.status == "unverified"
+    with pytest.raises(AssertionError, match=message):
+        await _run_policy(tmp_path, guard, **options)

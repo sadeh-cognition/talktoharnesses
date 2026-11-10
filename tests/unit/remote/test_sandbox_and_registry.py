@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import subprocess
+import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -318,7 +321,19 @@ async def test_endpoint_rejects_paths_outside_mount_roots(
     assert endpoint.base_url == "http://127.0.0.1:8111"
 
 
-def test_create_container_always_bind_mounts_roots(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("kind", "security_opt", "pids"),
+    [
+        # grok's multi-threaded CLI needs more pid headroom than the other kinds.
+        (HarnessKind.GROK, ["no-new-privileges:true"], 2048),
+        # Codex runs its own nested sandbox.
+        (HarnessKind.CODEX, ["no-new-privileges:true", "seccomp=unconfined"], 512),
+    ],
+    ids=["grok", "codex-nested-sandbox"],
+)
+def test_create_unscoped_container(
+    tmp_path: Path, kind: HarnessKind, security_opt: list[str], pids: int
+) -> None:
     runs: list[dict[str, Any]] = []
 
     class Containers:
@@ -333,50 +348,25 @@ def test_create_container_always_bind_mounts_roots(tmp_path: Path) -> None:
     manager._create_container(
         client,
         mount_type,
-        kind=HarnessKind.GROK,
-        name="tth-grok",
-        image="tth-grok:latest",
+        kind=kind,
+        name=f"tth-{kind.value}",
+        image=f"tth-{kind.value}:latest",
         environment={"TTH_SPLIT_TOKEN": "tok"},
     )
 
     assert len(runs) == 1
+    # Roots are always bind-mounted.
     assert {
         "target": str(tmp_path),
         "source": str(tmp_path),
         "type": "bind",
         "read_only": False,
     } in runs[0]["mounts"]
-    assert runs[0]["security_opt"] == ["no-new-privileges:true"]
-    # grok's multi-threaded CLI needs more pid headroom than the other kinds.
-    assert runs[0]["pids_limit"] == 2048
-
-
-def test_create_codex_container_allows_nested_sandbox(tmp_path: Path) -> None:
-    runs: list[dict[str, Any]] = []
-
-    class Containers:
-        def run(self, image: str, **kwargs: Any) -> None:
-            runs.append({"image": image, **kwargs})
-
-    def mount_type(**kwargs: Any) -> dict[str, Any]:
-        return kwargs
-
-    manager = SandboxManager(SandboxConfig(mount_roots=(str(tmp_path),)))
-    client: Any = SimpleNamespace(containers=Containers())
-    manager._create_container(
-        client,
-        mount_type,
-        kind=HarnessKind.CODEX,
-        name="tth-codex",
-        image="tth-codex:latest",
-        environment={"TTH_SPLIT_TOKEN": "tok"},
-    )
-
-    assert runs[0]["security_opt"] == [
-        "no-new-privileges:true",
-        "seccomp=unconfined",
-    ]
-    assert runs[0]["pids_limit"] == 512
+    assert runs[0]["security_opt"] == security_opt
+    assert runs[0]["pids_limit"] == pids
+    # An unscoped container has no network.
+    assert runs[0]["network_disabled"] is True
+    assert "extra_hosts" not in runs[0]
 
 
 async def test_two_managers_sharing_one_store_reuse_one_token(
@@ -476,33 +466,32 @@ async def test_concurrent_endpoint_calls_share_one_prepare(
     assert prepares == 1
 
 
-def _no_which(cmd: str) -> None:
-    return None
-
-
-def test_ensure_docker_cli_available_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(shutil, "which", _no_which)
-    with pytest.raises(DomainError) as excinfo:
-        ensure_docker_cli_available()
-    assert excinfo.value.code is ErrorCode.SANDBOX_UNAVAILABLE
-    assert excinfo.value.details == {"reason": "docker_unavailable"}
-
-
-def test_ensure_docker_cli_available_includes_kind_in_details(
+def test_ensure_docker_cli_available_returns_the_docker_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(shutil, "which", _no_which)
+    monkeypatch.setattr(shutil, "which", {"docker": "/usr/local/bin/docker"}.get)
+
+    assert ensure_docker_cli_available(None) == "/usr/local/bin/docker"
+
+
+@pytest.mark.parametrize(
+    ("kind", "details"),
+    [
+        (None, {"reason": "docker_unavailable"}),
+        (HarnessKind.GROK, {"reason": "docker_unavailable", "kind": "grok"}),
+    ],
+    ids=["fails-closed", "fails-closed-with-kind"],
+)
+def test_ensure_docker_cli_available_fails_closed_without_docker(
+    monkeypatch: pytest.MonkeyPatch, kind: HarnessKind | None, details: dict[str, str]
+) -> None:
+    monkeypatch.setattr(shutil, "which", {}.get)
+
     with pytest.raises(DomainError) as excinfo:
-        ensure_docker_cli_available(HarnessKind.GROK)
-    assert excinfo.value.details == {"reason": "docker_unavailable", "kind": "grok"}
+        ensure_docker_cli_available(kind)
 
-
-def test_ensure_docker_cli_available_returns_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_which(cmd: str) -> str:
-        return "/usr/local/bin/docker"
-
-    monkeypatch.setattr(shutil, "which", fake_which)
-    assert ensure_docker_cli_available() == "/usr/local/bin/docker"
+    assert excinfo.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+    assert excinfo.value.details == details
 
 
 def test_missing_build_context_raises_actionable_error(tmp_path: Path) -> None:
@@ -561,23 +550,25 @@ def test_config_from_env_reads_ports_tag_and_passthrough() -> None:
     assert config.forward_otel_headers is False
 
 
-def test_config_from_env_without_home_mounts_nothing() -> None:
-    assert SandboxConfig.from_env({}).mount_roots == ()
-
-
-def test_config_from_env_reads_explicit_mount_roots() -> None:
-    config = SandboxConfig.from_env(
-        {
-            "HOME": "/home/agent-host",
-            "TTH_SANDBOX_MOUNT_ROOTS": "/srv/projects: /home/agent-host/work :",
-        }
-    )
-    assert config.mount_roots == ("/srv/projects", "/home/agent-host/work")
-
-
-def test_config_from_env_empty_mount_roots_mounts_nothing() -> None:
-    config = SandboxConfig.from_env({"HOME": "/home/agent-host", "TTH_SANDBOX_MOUNT_ROOTS": ""})
-    assert config.mount_roots == ()
+@pytest.mark.parametrize(
+    ("environ", "mount_roots"),
+    [
+        ({}, ()),
+        (
+            {
+                "HOME": "/home/agent-host",
+                "TTH_SANDBOX_MOUNT_ROOTS": "/srv/projects: /home/agent-host/work :",
+            },
+            ("/srv/projects", "/home/agent-host/work"),
+        ),
+        ({"HOME": "/home/agent-host", "TTH_SANDBOX_MOUNT_ROOTS": ""}, ()),
+    ],
+    ids=["without-home-mounts-nothing", "explicit-roots", "empty-roots-mount-nothing"],
+)
+def test_config_from_env_reads_mount_roots(
+    environ: dict[str, str], mount_roots: tuple[str, ...]
+) -> None:
+    assert SandboxConfig.from_env(environ).mount_roots == mount_roots
 
 
 def test_config_from_env_discovers_provider_auth_files(tmp_path: Path) -> None:
@@ -674,31 +665,6 @@ def test_environment_always_manages_otel_vars(monkeypatch: pytest.MonkeyPatch) -
     assert environment["OTEL_EXPORTER_OTLP_ENDPOINT"] == "0"
 
 
-def test_unscoped_container_has_no_network(tmp_path: Path) -> None:
-    runs: list[dict[str, Any]] = []
-
-    class Containers:
-        def run(self, image: str, **kwargs: Any) -> None:
-            runs.append({"image": image, **kwargs})
-
-    def mount_type(**kwargs: Any) -> dict[str, Any]:
-        return kwargs
-
-    manager = SandboxManager(SandboxConfig(mount_roots=(str(tmp_path),)))
-    client: Any = SimpleNamespace(containers=Containers())
-    manager._create_container(
-        client,
-        mount_type,
-        kind=HarnessKind.GROK,
-        name="tth-grok",
-        image="tth-grok:latest",
-        environment={"TTH_SPLIT_TOKEN": "tok"},
-    )
-
-    assert runs[0]["network_disabled"] is True
-    assert "extra_hosts" not in runs[0]
-
-
 def test_container_match_checks_managed_runtime_configuration(tmp_path: Path) -> None:
     config = SandboxConfig(
         ports={HarnessKind.GROK: 9111},
@@ -715,6 +681,7 @@ def test_container_match_checks_managed_runtime_configuration(tmp_path: Path) ->
                     "TTH_SPLIT_TOKEN=split",
                     "XAI_API_KEY=provider",
                     "OTEL_EXPORTER_OTLP_ENDPOINT=http://host.docker.internal:4318",
+                    *(f"{name}={value}" for name, value in TOOLCHAIN_ENV.items()),
                 ]
             },
             "HostConfig": {
@@ -761,6 +728,7 @@ def test_container_match_checks_managed_runtime_configuration(tmp_path: Path) ->
                 "TTH_SPLIT_TOKEN": token,
                 "XAI_API_KEY": "provider",
                 "OTEL_EXPORTER_OTLP_ENDPOINT": otlp_endpoint,
+                **TOOLCHAIN_ENV,
             },
         )
 
@@ -795,6 +763,15 @@ def test_container_match_checks_managed_runtime_configuration(tmp_path: Path) ->
     container.attrs["HostConfig"]["ExtraHosts"] = ["host.docker.internal:host-gateway"]
     assert not matches()
     container.attrs["HostConfig"]["ExtraHosts"] = []
+
+    # A container from before the toolchain rollout carries none of the cache vars.
+    env_lines = container.attrs["Config"]["Env"]
+    assert "UV_PYTHON_INSTALL_DIR" in TOOLCHAIN_ENV
+    container.attrs["Config"]["Env"] = [
+        line for line in env_lines if not line.startswith("UV_PYTHON_INSTALL_DIR=")
+    ]
+    assert not matches()
+    container.attrs["Config"]["Env"] = env_lines
     assert matches()
 
 
@@ -808,6 +785,11 @@ def test_container_match_checks_managed_runtime_configuration(tmp_path: Path) ->
         (HarnessKind.OPENCODE, "/home/agent/.local/share/opencode", "auth.json"),
         (HarnessKind.PRIME_AGENT, "/home/agent/.prime/agent", "auth.json"),
         (HarnessKind.MUSE, "/home/agent/.config/muse", "auth.json"),
+        (
+            HarnessKind.ANTIGRAVITY,
+            "/home/agent/.gemini/antigravity-cli",
+            "antigravity-oauth-token",
+        ),
     ],
 )
 def test_seed_provider_auth_copies_only_auth_file(
@@ -861,26 +843,22 @@ def test_seed_provider_auth_copies_only_auth_file(
     assert calls[0]["remove"] is True
 
 
-@pytest.mark.parametrize("kind", list(HarnessKind))
-def test_seed_provider_auth_rejects_missing_configured_file(
-    tmp_path: Path,
-    kind: HarnessKind,
-) -> None:
+def test_seed_provider_auth_rejects_missing_configured_file(tmp_path: Path) -> None:
     missing = str(tmp_path / "missing.json")
 
     with pytest.raises(DomainError) as excinfo:
         seed_auth_file(
             SimpleNamespace(),
             SimpleNamespace(),
-            kind=kind,
-            image=f"tth-{kind.value}:latest",
+            kind=HarnessKind.GROK,
+            image="tth-grok:latest",
             auth_file=missing,
-            home_volume=f"tth-{kind.value}-home",
+            home_volume="tth-grok-home",
             daemon_source=missing,
         )
 
     assert excinfo.value.code is ErrorCode.SANDBOX_UNAVAILABLE
-    assert excinfo.value.details["reason"] == "auth_file_missing"
+    assert excinfo.value.details == {"kind": "grok", "reason": "auth_file_missing", "path": missing}
 
 
 @pytest.mark.parametrize(
@@ -889,6 +867,7 @@ def test_seed_provider_auth_rejects_missing_configured_file(
         (HarnessKind.CODEX, [".codex"], ["--codex"], ".codex/AGENTS.md"),
         (HarnessKind.GROK, [".codex", ".grok"], ["--codex"], ".grok/AGENTS.md"),
         (HarnessKind.MUSE, [".codex", ".config/muse"], ["--codex"], ".config/muse/AGENTS.md"),
+        (HarnessKind.ANTIGRAVITY, [".codex", ".gemini"], ["--codex"], ".gemini/GEMINI.md"),
         (HarnessKind.CURSOR, [".claude", ".cursor"], ["--agent", "cursor", "--auto-patch"], None),
         (
             HarnessKind.OPENCODE,
@@ -941,29 +920,16 @@ def test_seed_rtk_config_runs_rtk_init_against_home_volume(
     assert calls[0]["remove"] is True
 
 
-@pytest.mark.parametrize(
-    ("kind", "rules_file"),
-    [
-        (HarnessKind.CODEX, ".codex/AGENTS.md"),
-        (HarnessKind.GROK, ".grok/AGENTS.md"),
-        (HarnessKind.MUSE, ".config/muse/AGENTS.md"),
-    ],
-)
-def test_rtk_init_script_inlines_codex_rules_once(
-    kind: HarnessKind, rules_file: str, tmp_path: Path
-) -> None:
-    """Seeding runs on every preparation; the rules must not accumulate.
+@pytest.fixture
+def rtk_home(tmp_path: Path) -> tuple[Path, Callable[[HarnessKind], None]]:
+    """A home with ``~/.codex`` and a runner of a kind's seeding script in it.
 
-    ``rtk init --codex`` re-appends its ``@RTK.md`` reference whenever the
-    reference is missing, so a naive inline would add a copy each time.
+    The script runs against a fake ``rtk`` that, like ``rtk init --codex``,
+    writes ``~/.codex/RTK.md`` and appends its ``@RTK.md`` reference to
+    ``~/.codex/AGENTS.md``.
     """
-    import subprocess
-    import sys
-
     home = tmp_path / "home"
     (home / ".codex").mkdir(parents=True)
-    (home / rules_file).parent.mkdir(parents=True, exist_ok=True)
-    (home / rules_file).write_text("# Mine\n\nKeep it.\n")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     fake_rtk = fake_bin / "rtk"
@@ -974,11 +940,38 @@ def test_rtk_init_script_inlines_codex_rules_once(
         'printf \'@%s/.codex/RTK.md\\n\' "$HOME" >> "$HOME/.codex/AGENTS.md"\n'
     )
     fake_rtk.chmod(0o755)
-    command = rtk_init_command(kind)
-    assert command is not None
     env = {"HOME": str(home), "PATH": f"{fake_bin}:{os.environ['PATH']}"}
-    for _ in range(2):
+
+    def run(kind: HarnessKind) -> None:
+        command = rtk_init_command(kind)
+        assert command is not None
         subprocess.run([sys.executable, *command[1:]], check=True, env=env)
+
+    return home, run
+
+
+@pytest.mark.parametrize(
+    ("kind", "rules_file"),
+    [
+        (HarnessKind.CODEX, ".codex/AGENTS.md"),
+        (HarnessKind.GROK, ".grok/AGENTS.md"),
+        (HarnessKind.MUSE, ".config/muse/AGENTS.md"),
+        (HarnessKind.ANTIGRAVITY, ".gemini/GEMINI.md"),
+    ],
+)
+def test_rtk_init_script_inlines_codex_rules_once(
+    kind: HarnessKind, rules_file: str, rtk_home: tuple[Path, Callable[[HarnessKind], None]]
+) -> None:
+    """Seeding runs on every preparation; the rules must not accumulate.
+
+    ``rtk init --codex`` re-appends its ``@RTK.md`` reference whenever the
+    reference is missing, so a naive inline would add a copy each time.
+    """
+    home, run = rtk_home
+    (home / rules_file).parent.mkdir(parents=True, exist_ok=True)
+    (home / rules_file).write_text("# Mine\n\nKeep it.\n")
+    for _ in range(2):
+        run(kind)
 
     assert (home / rules_file).read_text() == (
         "# Mine\n\nKeep it.\n\n# RTK\n\nAlways prefix shell commands with `rtk`.\n"
@@ -987,30 +980,15 @@ def test_rtk_init_script_inlines_codex_rules_once(
     assert (home / ".codex" / "AGENTS.md").exists() is (kind is HarnessKind.CODEX)
 
 
-def test_rtk_init_script_takes_earlier_muse_rules_out_of_codex_rules(tmp_path: Path) -> None:
+def test_rtk_init_script_takes_earlier_muse_rules_out_of_codex_rules(
+    rtk_home: tuple[Path, Callable[[HarnessKind], None]],
+) -> None:
     """Homes seeded before Muse read its own rules file carry them inlined in
     ``~/.codex/AGENTS.md``, which Muse 1.3 reads too; only other content stays."""
-    import subprocess
-    import sys
-
-    home = tmp_path / "home"
-    (home / ".codex").mkdir(parents=True)
+    home, run = rtk_home
     rules = "# RTK\n\nAlways prefix shell commands with `rtk`.\n"
     (home / ".codex" / "AGENTS.md").write_text(f"# Mine\n\nKeep it.\n\n{rules}")
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_rtk = fake_bin / "rtk"
-    fake_rtk.write_text(
-        "#!/bin/sh\nset -e\n"
-        "printf '# RTK\\n\\nAlways prefix shell commands with `rtk`.\\n'"
-        ' > "$HOME/.codex/RTK.md"\n'
-        'printf \'@%s/.codex/RTK.md\\n\' "$HOME" >> "$HOME/.codex/AGENTS.md"\n'
-    )
-    fake_rtk.chmod(0o755)
-    command = rtk_init_command(HarnessKind.MUSE)
-    assert command is not None
-    env = {"HOME": str(home), "PATH": f"{fake_bin}:{os.environ['PATH']}"}
-    subprocess.run([sys.executable, *command[1:]], check=True, env=env)
+    run(HarnessKind.MUSE)
 
     assert (home / ".codex" / "AGENTS.md").read_text() == "# Mine\n\nKeep it.\n"
     assert (home / ".config" / "muse" / "AGENTS.md").read_text() == rules
@@ -1061,8 +1039,12 @@ def test_seed_rtk_config_fails_open_on_docker_errors(
     assert "rtk seeding for codex failed" in caplog.text
 
 
-def test_unscoped_container_seeds_rtk_without_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
-    manager = SandboxManager(SandboxConfig())
+def test_unscoped_container_seeds_rtk_but_never_host_auth(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text("rotated", encoding="utf-8")
+    manager = SandboxManager(SandboxConfig(auth_files={HarnessKind.GROK: str(auth_file)}))
     client = SimpleNamespace()
     order: list[str] = []
 
@@ -1086,54 +1068,10 @@ def test_unscoped_container_seeds_rtk_without_credentials(monkeypatch: pytest.Mo
     monkeypatch.setattr("talktoharnesses.remote.sandbox_rtk.seed_rtk_config", seed_rtk)
     monkeypatch.setattr(manager, "_reconcile_container", reconcile_container)
 
-    manager._ensure_container(HarnessKind.CURSOR, "token")
-
-    assert order == ["rtk:cursor:tth-cursor:latest:tth-cursor-home", "reconcile"]
-
-
-def _skip_rtk_seeding(monkeypatch: pytest.MonkeyPatch) -> None:
-    """For container tests whose bare fake client cannot run the RTK seeder."""
-
-    def skip(*args: Any, **kwargs: Any) -> bool:
-        return True
-
-    monkeypatch.setattr("talktoharnesses.remote.sandbox_rtk.seed_rtk_config", skip)
-
-
-def test_unscoped_container_never_seeds_host_auth(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    _skip_rtk_seeding(monkeypatch)
-    auth_file = tmp_path / "auth.json"
-    auth_file.write_text("rotated", encoding="utf-8")
-    manager = SandboxManager(SandboxConfig(auth_files={HarnessKind.GROK: str(auth_file)}))
-    client = SimpleNamespace()
-    seeded: list[HarnessKind] = []
-
-    def docker_client(kind: HarnessKind) -> Any:
-        return client
-
-    def seed_auth_file(
-        client: Any,
-        mount: Any,
-        *,
-        kind: HarnessKind,
-        image: str,
-        name: str,
-    ) -> None:
-        seeded.append(kind)
-
-    def reconcile_container(*args: Any, **kwargs: Any) -> None:
-        return None
-
-    monkeypatch.setattr(manager, "_docker_client", docker_client)
-    monkeypatch.setattr("talktoharnesses.remote.sandbox_auth.seed_auth_file", seed_auth_file)
-    monkeypatch.setattr(manager, "_reconcile_container", reconcile_container)
-
     manager._ensure_container(HarnessKind.GROK, "token")
 
-    assert seeded == []
+    # The configured login is never copied into an unscoped container.
+    assert order == ["rtk:grok:tth-grok:latest:tth-grok-home", "reconcile"]
 
 
 def test_registry_is_remote_for_every_kind() -> None:
@@ -1208,39 +1146,6 @@ def test_reconcile_recreates_container_when_start_fails(
         "remove(force=True)",
         "run:tth-grok:latest",
     ]
-
-
-@pytest.mark.parametrize(
-    ("error_message", "reason"),
-    [
-        ("driver failed: port is already allocated", "port_conflict"),
-        ("invalid mount config for type bind", "container_start_failed"),
-        ("all predefined address pools have been fully subnetted", "network_pool_exhausted"),
-    ],
-)
-async def test_preparation_maps_docker_failures_to_reasons(
-    monkeypatch: pytest.MonkeyPatch,
-    error_message: str,
-    reason: str,
-) -> None:
-    from docker.errors import APIError
-
-    manager = SandboxManager(SandboxConfig.from_env({}))
-
-    def image_present(kind: HarnessKind) -> None:
-        del kind
-
-    def failing_container(kind: HarnessKind, token: str) -> None:
-        raise APIError(error_message)
-
-    monkeypatch.setattr(manager, "_ensure_image", image_present)
-    monkeypatch.setattr(manager, "_ensure_container", failing_container)
-
-    with pytest.raises(DomainError) as excinfo:
-        await manager._prepare(HarnessKind.GROK)
-
-    assert excinfo.value.code is ErrorCode.SANDBOX_UNAVAILABLE
-    assert excinfo.value.details == {"kind": "grok", "reason": reason}
 
 
 def test_reconcile_recreates_container_whose_image_was_pruned(
@@ -1344,47 +1249,6 @@ def test_codex_grants_every_toolchain_directory() -> None:
     assert set(granted) == {name for name, value in TOOLCHAIN_ENV.items() if value.startswith("/")}
 
 
-def test_container_without_toolchain_env_is_recreated(tmp_path: Path) -> None:
-    config = SandboxConfig(mount_roots=(str(tmp_path),))
-    manager = SandboxManager(config)
-    environment = manager._environment(HarnessKind.CODEX, "split")
-    env_lines = [f"{name}={value}" for name, value in environment.items()]
-    container: Any = SimpleNamespace(
-        image=SimpleNamespace(tags=["tth-codex:latest"]),
-        attrs={
-            "Config": {"Env": list(env_lines)},
-            "HostConfig": {
-                "PortBindings": {"8010/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8113"}]},
-                "SecurityOpt": ["no-new-privileges:true", "seccomp=unconfined"],
-                "PidsLimit": 512,
-                "ExtraHosts": [],
-                "NetworkMode": "none",
-            },
-            "Mounts": [
-                {"Destination": "/home/agent", "Name": "tth-codex-home", "Type": "volume"},
-                {"Destination": "/data", "Name": "tth-codex-data", "Type": "volume"},
-                {"Destination": str(tmp_path), "Type": "bind"},
-            ],
-        },
-    )
-
-    def matches() -> bool:
-        return manager._container_matches(
-            container,
-            HarnessKind.CODEX,
-            image="tth-codex:latest",
-            name="tth-codex",
-            environment=environment,
-        )
-
-    assert matches()
-    # A container from before the toolchain rollout carries none of the cache vars.
-    container.attrs["Config"]["Env"] = [
-        line for line in env_lines if not line.startswith("UV_PYTHON_INSTALL_DIR=")
-    ]
-    assert not matches()
-
-
 def test_from_env_reads_workspace_setup_settings() -> None:
     default = SandboxConfig.from_env({})
     assert default.workspace_setup_enabled is True
@@ -1406,30 +1270,6 @@ def _with_setup_script(directory: Path) -> Path:
 
 def _unexpected_setup_run(*args: Any, **kwargs: Any) -> WorkspaceSetupOutcome:
     raise AssertionError("the sandbox must not be asked to run setup")
-
-
-async def test_prepare_workspace_rejects_unmounted_paths_before_docker(tmp_path: Path) -> None:
-    manager = SandboxManager(SandboxConfig(mount_roots=(str(tmp_path),)))
-
-    with pytest.raises(DomainError) as excinfo:
-        await manager.prepare_workspace(HarnessKind.CODEX, "/elsewhere/project")
-
-    assert excinfo.value.code is ErrorCode.SANDBOX_PATH_NOT_MOUNTED
-
-
-async def test_prepare_workspace_kill_switch_runs_nothing(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    manager = SandboxManager(
-        SandboxConfig(mount_roots=(str(tmp_path),), workspace_setup_enabled=False)
-    )
-
-    def unexpected(*args: Any, **kwargs: Any) -> WorkspaceSetupOutcome:
-        raise AssertionError("setup must not run when disabled")
-
-    monkeypatch.setattr(manager, "_run_workspace_setup", unexpected)
-
-    assert await manager.prepare_workspace(HarnessKind.CODEX, str(tmp_path / "p")) is None
 
 
 async def test_prepare_workspace_serializes_per_kind_and_directory(

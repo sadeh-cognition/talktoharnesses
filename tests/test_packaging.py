@@ -127,46 +127,28 @@ def test_sdist_contains_license_readme_and_package_data(dist_dir: Path) -> None:
             assert any(n.endswith(f"django/migrations/{name}") for n in names), name
 
 
-def test_core_wheel_installs_without_django(dist_dir: Path) -> None:
+@pytest.mark.parametrize("extra", ["", "[client]"], ids=["core", "client"])
+def test_core_wheel_and_client_extra_install_without_django(dist_dir: Path, extra: str) -> None:
+    # httpx is a core dependency (remote adapters), so the client imports from the
+    # bare wheel too; installing the bare wheel on its own keeps that true.
     wheel = _wheel(dist_dir)
     _run_isolated(
-        str(wheel),
+        f"talktoharnesses{extra} @ {wheel.as_uri()}",
         """
+import asyncio
 from importlib.util import find_spec
 import talktoharnesses
 import talktoharnesses.domain
 import talktoharnesses.application
 import talktoharnesses.providers
 import talktoharnesses.runtime
-
-assert talktoharnesses.__version__
-assert find_spec("django") is None
-assert find_spec("jwt") is None
-assert find_spec("ninja") is None
-assert find_spec("psycopg") is None
-assert find_spec("openai_codex") is None
-assert find_spec("claude_agent_sdk") is None
-
-# httpx is a core dependency now (remote adapters); the client imports cleanly.
-import talktoharnesses.client  # noqa: F401
-""",
-        find_links=dist_dir,
-    )
-
-
-def test_client_extra_installs_without_django(dist_dir: Path) -> None:
-    wheel = _wheel(dist_dir)
-    _run_isolated(
-        f"talktoharnesses[client] @ {wheel.as_uri()}",
-        """
-import asyncio
-from importlib.util import find_spec
 from talktoharnesses.client import APIError, AsyncTalkToHarnessesClient, ConversationStreamItem
 
+assert talktoharnesses.__version__
 assert find_spec("httpx") is not None
 assert find_spec("django") is None
-assert find_spec("ninja") is None
 assert find_spec("jwt") is None
+assert find_spec("ninja") is None
 assert find_spec("psycopg") is None
 assert find_spec("openai_codex") is None
 assert find_spec("claude_agent_sdk") is None

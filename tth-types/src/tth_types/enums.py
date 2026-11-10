@@ -13,6 +13,7 @@ class HarnessKind(StrEnum):
     OPENCODE = "opencode"
     PRIME_AGENT = "prime_agent"
     MUSE = "muse"
+    ANTIGRAVITY = "antigravity"
 
 
 class ConversationStatus(StrEnum):

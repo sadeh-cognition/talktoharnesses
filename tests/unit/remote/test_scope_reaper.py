@@ -406,11 +406,13 @@ async def test_disabled_reaper_marks_use_but_reclaims_nothing(
     instance = _instance(manager, project)
     instance.acquire(object())
     instance.layout.last_used_file.unlink()
+    manager.collect_images = AsyncMock()
     policy = ScopeReaperPolicy(enabled=False)
 
     assert await _reaper(manager, policy).tick() == ReapReport()
     assert len(docker.containers.items) == 2
     assert instance.layout.last_used_file.exists()
+    manager.collect_images.assert_not_awaited()
 
 
 async def test_scopes_owned_elsewhere_are_never_touched(
@@ -451,22 +453,6 @@ async def test_failed_purge_keeps_the_row_for_the_next_pass(
     docker.volumes.items[SCOPE + "-home"].remove_error = None
     assert await reaper.reap_once() == ReapReport(purged=(SCOPE,))
     assert store.rows == set() and docker.volumes.items == {}
-
-
-async def test_unreachable_docker_skips_the_pass(tmp_path: Path) -> None:
-    def unreachable() -> Any:
-        raise RuntimeError("daemon down")
-
-    manager = ScopedSandboxManager(
-        SandboxConfig(),
-        store=FakeStore(),
-        policies=Mock(),
-        state_root=tmp_path / "states",
-        client_factory=unreachable,
-    )
-    reaper = ScopeReaper(manager, ScopeReaperPolicy())
-
-    assert await reaper.reap_once() == ReapReport()
 
 
 async def test_scope_resolution_waits_until_the_row_is_gone(
@@ -577,21 +563,15 @@ async def test_pass_without_docker_skips_reaping_and_image_cleanup(
     manager = _manager(tmp_path, docker=FakeDocker())
     manager.client_factory = unreachable
     manager.collect_images = AsyncMock()
+    reaper = _reaper(manager)
 
-    assert await _reaper(manager).tick() == ReapReport()
+    assert await reaper.tick() == ReapReport()
 
     manager.collect_images.assert_not_awaited()
     [record] = caplog.records
     assert "docker is unreachable" in record.message and record.exc_info is None
-
-
-async def test_disabled_reaper_removes_no_images(tmp_path: Path) -> None:
-    manager = _manager(tmp_path, docker=FakeDocker())
-    manager.collect_images = AsyncMock()
-
-    await _reaper(manager, ScopeReaperPolicy(enabled=False)).tick()
-
-    manager.collect_images.assert_not_awaited()
+    # A pass started without a client looks one up, and skips the same way.
+    assert await reaper.reap_once() == ReapReport()
 
 
 @pytest.mark.parametrize("unmounted_first", [True, False])

@@ -30,14 +30,13 @@ from talktoharnesses.gateway.credentials import CredentialVault, UnsupportedCred
 from talktoharnesses.gateway.routes import (
     GATEWAY_HOST,
     GATEWAY_PORT,
-    KIND_PROVIDERS,
     MCP_RELAY_PORT,
     MCP_RELAY_SOCKET,
     MCP_ROUTE_PREFIX,
     META_API_HOST,
-    PROVIDER_ROUTES,
     ProviderRoute,
     TokenExchange,
+    kind_routes,
     normalized_path,
     permitted_request,
     provider_route,
@@ -97,11 +96,7 @@ class PolicyGateway:
         self.config = config
         self.admitted_hosts = frozenset(
             {rule.host for rule in config.revision.policy.egress}
-            | {
-                route.rule.host
-                for route in PROVIDER_ROUTES
-                if route.provider in KIND_PROVIDERS[config.kind]
-            }
+            | {route.rule.host for route in kind_routes(config.kind)}
         )
         self.vault = CredentialVault(
             kind=config.kind,

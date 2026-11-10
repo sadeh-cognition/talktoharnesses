@@ -16,45 +16,31 @@ from tth_codex.harness import adapter as adapter_mod
 from tth_codex.harness.adapter import CodexAdapter
 
 
-def test_build_broker_async_codex_forwards_public_approval_handler() -> None:
+def test_build_broker_async_codex_forwards_approval_handler_and_config_overrides() -> None:
     def handler(method: str, params: dict[str, object] | None) -> dict[str, str]:
         del method, params
         return {"decision": "decline"}
 
     client = adapter_mod._build_broker_async_codex(handler)
+    with_mcp = adapter_mod._build_broker_async_codex(
+        handler,
+        config_overrides=('mcp_servers.memory.url="http://host.docker.internal:8001/mcp"',),
+    )
     try:
         assert type(client).__name__ == "BrokerAsyncCodex"
         sync = client._client._sync
         assert sync._approval_handler is handler
+        assert sync.config.config_overrides == ("features.default_mode_request_user_input=true",)
+        assert with_mcp._client._sync.config.config_overrides == (
+            "features.default_mode_request_user_input=true",
+            'mcp_servers.memory.url="http://host.docker.internal:8001/mcp"',
+        )
     finally:
         # Construction must not start the process; still close transport state.
-        close = getattr(client._client._sync, "close", None)
-        if callable(close):
-            close()
-
-
-def test_sandbox_wire_value() -> None:
-    from openai_codex.generated.v2_all import SandboxMode
-
-    assert (
-        adapter_mod._sandbox_wire_value(SimpleNamespace(value="workspace-write"))
-        is SandboxMode.workspace_write
-    )
-    assert adapter_mod._sandbox_wire_value("read-only") is SandboxMode.read_only
-    assert adapter_mod._sandbox_wire_value("full-access") is SandboxMode.danger_full_access
-
-
-def test_codex_settings_modes() -> None:
-    from openai_codex import ApprovalMode, Sandbox
-    from tth_types.errors import DomainError
-
-    mode, sandbox = adapter_mod._codex_settings("read_only")
-    assert mode is ApprovalMode.auto_review
-    assert sandbox is Sandbox.read_only
-    _, full = adapter_mod._codex_settings("full-access")
-    assert full is Sandbox.full_access
-    with pytest.raises(DomainError):
-        adapter_mod._codex_settings("not-a-mode")
+        for built in (client, with_mcp):
+            close = getattr(built._client._sync, "close", None)
+            if callable(close):
+                close()
 
 
 @pytest.mark.asyncio
@@ -154,27 +140,17 @@ async def test_thread_start_and_resume_yolo_uses_never_without_reviewer(
     assert getattr(start_params, "approvals_reviewer", None) is None
     assert start_params.sandbox.value == "workspace-write"
 
-    await client.thread_resume(
+    resumed_thread = await client.thread_resume(
         "thr-yolo",
         cwd="/tmp",
         model="m",
         service_tier="priority",
         sandbox=SimpleNamespace(value="read-only"),
     )
+    assert resumed_thread.id == "thr-yolo"
     resume_params = cast(SimpleNamespace, resumed["params"])
     assert resume_params.service_tier == "priority"
     assert start_params.service_tier is None
     assert resume_params.approval_policy.root.value == "never"
     assert getattr(resume_params, "approvals_reviewer", None) is None
     assert resume_params.sandbox.value == "read-only"
-
-
-def test_codex_settings_import_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    import sys
-
-    from tth_types.errors import DomainError
-
-    monkeypatch.setitem(sys.modules, "openai_codex", None)  # force ImportError on import
-    with pytest.raises(DomainError) as exc:
-        adapter_mod._codex_settings("default")
-    assert exc.value.code.value == "provider_incompatible"

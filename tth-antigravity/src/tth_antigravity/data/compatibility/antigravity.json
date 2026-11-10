@@ -1,0 +1,35 @@
+{
+  "adapter_version": "2026.8.5",
+  "floor": {
+    "version": "1.4.12",
+    "platforms": [
+      "linux"
+    ],
+    "capabilities": {
+      "supports_resume": true,
+      "supports_interrupt": true,
+      "supports_steer": false,
+      "supports_multi_interaction": true,
+      "supports_nested_activity": false,
+      "supports_mcp_servers": true
+    },
+    "agent_name": "Antigravity ACP Server",
+    "acp_protocol_version": 1,
+    "required_agent_methods": [
+      "session/new",
+      "session/load",
+      "session/prompt",
+      "session/cancel",
+      "session/set_config_option"
+    ],
+    "allowlisted_extensions": [
+      "agentCapabilities._meta.antigravity"
+    ],
+    "notes": "Live create/resume, approvals, allow-for-session, structured questions, rules, MCP, per-turn model, effort, interrupt and multi-interaction proven on linux through agy acp, the CLI's ACP stdio server, on a Google login seeded through the gateway. Permissions arrive as session/request_permission with one-time allow and deny options; ask_question arrives as an elicitation/create form. Model and thinking level are ACP configuration options; the ACP server advertises no modes. ACP has no mid-turn message, so steer is not published."
+  },
+  "latest_verified": {
+    "version": "1.4.12",
+    "identity": "agy-1.4.12",
+    "platform": "linux"
+  }
+}

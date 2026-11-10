@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/architecture
   - audience/developer
-last_verified: 2026-09-20
-verified_against_commit: bb531a658b1e9ddbe510b3fe07ab4e7170b03fdb
+last_verified: 2026-11-01
+verified_against_commit: bcdb67dcd446d9a4a1ad91efcbe1497d36973381
 ---
 
 # System Context
@@ -19,7 +19,7 @@ TalkToHarnesses (tth-proxy) sits between HTTP clients and per-kind harness split
 
 - Host Django (or a custom persistence host) owns settings, users, database, and the ASGI/worker process.
 - `TalkToHarnessesService` is the in-process facade.
-- A generic `RemoteHarnessAdapter` per conversation drives one split service (`tth-grok` … `tth-muse`) over HTTP+SSE; `ScopedSandboxManager` resolves an immutable project policy and boots or reuses a Docker scope for its provider and mount set.
+- A generic `RemoteHarnessAdapter` per conversation drives one split service (`tth-grok` … `tth-antigravity`) over HTTP+SSE; `ScopedSandboxManager` resolves an immutable project policy and boots or reuses a Docker scope for its provider and mount set.
 - The `tth-types` package carries the shared wire schemas between proxy and splits.
 - The relational database is canonical for conversations, events, and commands.
 - Optional HTTP clients call `/api/v1` (unchanged by the split).

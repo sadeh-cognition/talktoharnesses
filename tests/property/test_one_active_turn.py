@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from uuid import UUID
 
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from talktoharnesses.domain import (
-    ConversationState,
+    DomainError,
     HarnessCapabilities,
     HarnessKind,
     complete_turn,
@@ -18,14 +19,6 @@ from talktoharnesses.domain import (
     submit_turn,
 )
 from talktoharnesses.domain.enums import TurnStatus
-
-
-def _active_count(state: ConversationState) -> int:
-    if state.active_turn is None:
-        return 0
-    if state.active_turn.status in {TurnStatus.RUNNING, TurnStatus.WAITING}:
-        return 1
-    return 0
 
 
 @settings(max_examples=40)
@@ -43,8 +36,10 @@ def test_one_active_turn_invariant(ops: list[str]) -> None:
         now=now,
         capabilities=HarnessCapabilities(kind=HarnessKind.GROK, version="1"),
     )
+    finished: set[UUID] = set()
     n = 0
     for op in ops:
+        ending = state.active_turn
         try:
             if op == "submit":
                 r = submit_turn(state, prompt=f"p{n}", idempotency_key=f"k{n}", now=now)
@@ -59,8 +54,17 @@ def test_one_active_turn_invariant(ops: list[str]) -> None:
             elif op == "interrupt":
                 r = interrupt_turn(state, now=now)
                 state = r.state
-        except Exception:
+        except DomainError:
+            # An illegal operation is refused; the previous state stands.
             continue
-        assert _active_count(state) <= 1
-        if state.active_turn is not None and state.queued_turn is not None:
-            assert state.active_turn.id != state.queued_turn.id
+        if op in {"complete", "interrupt"}:
+            assert ending is not None
+            finished.add(ending.id)
+        active, queued = state.active_turn, state.queued_turn
+        if active is not None:
+            # The single active slot only ever holds a live turn, never one that ended.
+            assert active.status in {TurnStatus.RUNNING, TurnStatus.WAITING}
+            assert active.id not in finished
+        if queued is not None:
+            assert queued.status is TurnStatus.QUEUED
+            assert active is None or active.id != queued.id

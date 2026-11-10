@@ -22,6 +22,7 @@ ci_static() {
   uv run pytest tests/test_migration_drift.py -q --tb=short
   uv run python scripts/render_supported.py ${validate:+--validate "$validate"} --check
   uv run python scripts/check_split_drift.py
+  uv run python host/manage.py wiki_lint --root llm-wiki
   uv run python scripts/render_dockerfiles.py --check
 }
 

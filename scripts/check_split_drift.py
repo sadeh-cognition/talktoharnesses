@@ -50,6 +50,7 @@ SPLITS: tuple[Split, ...] = (
     Split("opencode", "opencode"),
     Split("prime-agent", "prime-agent"),
     Split("muse", "muse"),
+    Split("antigravity", "agy"),
     Split("claude", None),
     Split("codex", None),
 )
@@ -99,6 +100,7 @@ VENDORED_SOURCE: dict[str, bool] = {
 VENDORED_TESTS: dict[str, bool] = {
     "acp/test_framing.py": False,
     "acp/test_jsonrpc.py": False,
+    "test_adapter_conformance.py": False,
     "test_command_check.py": False,
     "test_effort.py": False,
     "test_logging_config.py": False,
@@ -116,6 +118,7 @@ KIND_PARAMETERIZED: frozenset[str] = frozenset(
     {
         "shared/paths.py",
         "testing.py",
+        "test_adapter_conformance.py",
         "test_process_bound.py",
         "test_telemetry.py",
     }

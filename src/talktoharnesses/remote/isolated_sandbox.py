@@ -52,9 +52,28 @@ CA_MOUNT_PATHS = ("/etc/tth/ca.pem", "/etc/ssl/certs/ca-certificates.crt")
 GATEWAY_FEATURES_LABEL = "io.talktoharnesses.gateway-features"
 LOCAL_SERVICES_FEATURE = "local-services"
 DENIED_PATHS_FEATURE = "denied-paths"
+# The kinds every gateway image serves. A gateway parses its configuration
+# strictly, so one built before a later kind refuses a sandbox of that kind;
+# a later kind's image feature is kind_feature(kind).
+_ORIGINAL_GATEWAY_KINDS = frozenset(
+    {
+        HarnessKind.GROK,
+        HarnessKind.CURSOR,
+        HarnessKind.CODEX,
+        HarnessKind.CLAUDE,
+        HarnessKind.OPENCODE,
+        HarnessKind.PRIME_AGENT,
+        HarnessKind.MUSE,
+    }
+)
 
 # Policy fields the gateway never reads, left out of its configuration.
-_UNREAD_POLICY_FIELDS = {"image_dockerfile", "companion_repositories"}
+_UNREAD_POLICY_FIELDS = {"image_dockerfile", "providers", "companion_repositories"}
+
+
+def kind_feature(kind: HarnessKind) -> str | None:
+    """The gateway feature a sandbox of ``kind`` needs, None for the first kinds."""
+    return None if kind in _ORIGINAL_GATEWAY_KINDS else f"kind-{kind.value}"
 
 
 class SandboxMounts(BaseModel):
@@ -326,6 +345,8 @@ class IsolatedSandbox(SandboxManager):
             )
             if wanted
         ]
+        if (feature := kind_feature(kind)) is not None:
+            required.append(feature)
         if required:
             labels: dict[str, str] = (
                 client.images.get(self.gateway_image).attrs["Config"].get("Labels") or {}
@@ -516,7 +537,8 @@ class IsolatedSandbox(SandboxManager):
             ]
             gateway_config = {
                 # Only what the gateway reads: older gateway images reject
-                # fields they predate, such as the companion repositories.
+                # fields they predate, such as the companion repositories or
+                # a later provider in the list.
                 "revision": self.revision.model_dump(
                     mode="json", exclude={"policy": _UNREAD_POLICY_FIELDS}
                 ),

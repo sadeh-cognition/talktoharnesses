@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/map
   - audience/developer
-last_verified: 2026-09-23
-verified_against_commit: 81457b75e19d83c6f6840b9f1790fd52ac5cce33
+last_verified: 2026-11-01
+verified_against_commit: bcdb67dcd446d9a4a1ad91efcbe1497d36973381
 ---
 
 # Compatibility and Adapters
@@ -17,7 +17,7 @@ Compatibility is a packaged floor plus live probe. Adapters must not claim opera
 
 ## Providers
 
-Grok, Cursor, Codex, Claude Code, OpenCode, Prime Agent, and Muse Code each have a
+Grok, Cursor, Codex, Claude Code, OpenCode, Prime Agent, Muse Code, and Antigravity each have a
 split-owned adapter, packaged floor JSON, and live gate. Every live gate reaches
 the split through its on-demand Docker sandbox and requires meaningful
 token usage on every successful turn it checks. The Cursor gate is a strict
@@ -28,6 +28,11 @@ applies.
 
 Muse Code owns its MSP v1 floor in `tth-muse/src/tth_muse/data/compatibility/muse.json`.
 Its adapter uses the same HTTP/SSE contract as the existing splits.
+
+Antigravity owns its ACP v1 floor (`agy` 1.4.12, the first release whose
+`agy acp` server was verified) in
+`tth-antigravity/src/tth_antigravity/data/compatibility/antigravity.json`;
+`latest_verified` is `agy-1.4.12`, which passed its live gate end to end on 2026-11-01.
 
 Codex brokers MCP tool confirmation elicitations through its existing approval
 interactions. See [supported shapes and limitations](../requirements/resolve-approvals-and-structured-questions.md).

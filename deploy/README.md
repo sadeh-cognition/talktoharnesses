@@ -15,14 +15,15 @@ credentials stay in the gateway; the split receives scoped handles.
 | opencode | `tth-opencode` |
 | prime_agent | `tth-prime-agent` |
 | muse | `tth-muse` |
+| antigravity | `tth-antigravity` |
 
-All seven expose the identical HTTP+SSE API defined by the shared
+All eight expose the identical HTTP+SSE API defined by the shared
 [`tth-types`](../tth-types) package (`tth_types.split_api`).
 
 ## Building the split images
 
 ```sh
-deploy/build-splits.sh                 # all seven in parallel, tag "latest"
+deploy/build-splits.sh                 # all eight in parallel, tag "latest"
 deploy/build-splits.sh v1 claude muse  # some kinds, custom tag
 ```
 
@@ -118,7 +119,12 @@ Tuning environment:
   denial; the live gates turn it on to name an endpoint a provider CLI started
   calling. It needs a gateway image with the `denied-paths` feature (preparation
   fails `gateway_outdated` otherwise), and the next preparation recreates a
-  running gateway when the setting changes; reattaching keeps it.
+  running gateway when the setting changes; reattaching keeps it. Only
+  Antigravity sandboxes need a gateway image with the `kind-antigravity`
+  feature; their preparation fails with `gateway_outdated` otherwise. The
+  gateway never reads a policy's `providers`, so sandboxes of earlier kinds
+  keep working on older gateway images even when the policy lists Antigravity.
+  See [deployment guidance](../llm-wiki/wiki/operations/deployment.md).
 - `TTH_HOST_PATH_MAP`: where the Docker daemon finds the proxy's paths, for
   the bind mounts TTH asks it to create (projects, read-only roots, the
   scope state directory and CA certificate, the credential directory). A JSON
@@ -139,7 +145,9 @@ Tuning environment:
 - `TTH_SANDBOX_<KIND>_AUTH_FILE`: host native credential file. Conventional
   defaults are `.grok/auth.json`, `.config/cursor/auth.json`,
   `.codex/auth.json`, `.claude/.credentials.json`,
-  `.local/share/opencode/auth.json`, `.prime/agent/auth.json`, and `.config/muse/auth.json`.
+  `.local/share/opencode/auth.json`, `.prime/agent/auth.json`, `.config/muse/auth.json`,
+  and `.gemini/antigravity-cli/antigravity-oauth-token` (agy's Google login;
+  `GEMINI_API_KEY` is Antigravity's API key fallback).
   Log in on the host; do not log in inside agent containers. Unsupported native
   secret formats fail with `credential_proxy_unsupported`. A kind with neither
   a credential file nor one of its API key variables fails with
@@ -618,7 +626,7 @@ Project dependencies still belong in `.tth/setup.sh`.
 [RTK](https://github.com/rtk-ai/rtk) rewrites shell commands to `rtk <cmd>`
 so the harness reads a token-trimmed version of the output. The pinned
 release binary (`RTK_VERSION` build arg) is installed in the claude, codex,
-cursor, opencode, grok, and muse images. prime_agent runs shell commands
+cursor, opencode, grok, muse, and antigravity images. prime_agent runs shell commands
 inside its one tool, a Python REPL, so no RTK hook sees them; that image is
 untouched. Integration
 differs per kind:
@@ -630,8 +638,9 @@ differs per kind:
 | opencode | plugin calling `rtk rewrite` | `/home/agent/.config/opencode/plugins/rtk.ts`, seeded |
 | codex, muse | RTK's Codex rules file (prompt-level; the model follows it) | `/home/agent/.codex/AGENTS.md`, seeded with the `RTK.md` rules inlined (Codex does not expand the `@file` reference `rtk init` writes; Muse loads the file as compatible personal rules) |
 | grok | the same rules file, in Grok's global rules location | `/home/agent/.grok/AGENTS.md`, seeded with the same inlined rules |
+| antigravity | the same rules file, in agy's global rules location | `/home/agent/.gemini/GEMINI.md`, seeded with the same inlined rules |
 
-RTK has no hook for Codex, Grok, or Muse, so those kinds get RTK's own Codex
+RTK has no hook for Codex, Grok, Muse, or Antigravity, so those kinds get RTK's own Codex
 rules text in a file their system prompt already includes; the split adapters
 and the canonical TTH prompt are untouched. Muse reads `~/.codex/AGENTS.md`
 unless its `context.foreign_personal_rules` setting is off.

@@ -17,7 +17,7 @@ TalkToHarnesses (TTH) gives [library embedders, Django hosts, and remote HTTP cl
 
 ## Capabilities
 
-- [Unified harness adapters](../capabilities/unified-harness-adapters.md) cover Grok, Cursor, Codex, Claude Code, OpenCode, Prime Agent, and Muse Code.
+- [Unified harness adapters](../capabilities/unified-harness-adapters.md) cover Grok, Cursor, Codex, Claude Code, OpenCode, Prime Agent, Muse Code, and Antigravity.
 - [Persistent conversations and turns](../capabilities/persistent-conversations.md) keep canonical transcripts independent of native harness state.
 - [Approvals and structured questions](../capabilities/approvals-and-questions.md) pause turns for human or rule-based answers.
 - [Django HTTP and SSE surface](../capabilities/django-http-sse.md) exposes authenticated APIs and replayable streams.

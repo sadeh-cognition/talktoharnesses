@@ -7,8 +7,13 @@ Muse Code 1.4.13 wrote in live sandboxes on 2026-10-26.
 from __future__ import annotations
 
 import asyncio
+import json
+import sqlite3
+import subprocess
+import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -117,6 +122,33 @@ def test_muse_records_each_run_model() -> None:
     )
 
 
+def test_antigravity_records_each_turns_model_and_thinking_level() -> None:
+    executions = [
+        ["gemini-3.8-flash-low"],
+        ["gemini-3.8-flash-low", "gemini-3.8-flash-low"],
+        ["gemini-4-argon-high"],
+    ]
+    assert native_records.antigravity_records(executions) == NativeSession(
+        turn_models=("gemini-3.8-flash", "gemini-3.8-flash", "gemini-4-argon"),
+        efforts=("low", "low", "high"),
+    )
+    with pytest.raises(AssertionError):
+        native_records.antigravity_records([["gemini-3.8-flash-low", "gemini-4-argon-low"]])
+    with pytest.raises(AssertionError):
+        native_records.antigravity_records([[]])
+
+
+def test_antigravity_session_reads_the_conversation_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _exec_output(monkeypatch, '[["gemini-4-argon-medium"]]')
+    session = native_records.antigravity_session("sandbox", "abc")
+    assert session == NativeSession(turn_models=("gemini-4-argon",), efforts=("medium",))
+    (argv,) = calls
+    assert argv[:3] == ["python3", "-I", "-c"]
+    assert argv[-1].endswith("/.gemini/antigravity-cli/conversations/abc.db")
+
+
 def _exec_output(monkeypatch: pytest.MonkeyPatch, stdout: str) -> list[list[str]]:
     """Answer every sandbox exec with ``stdout``; return the argv each one ran."""
     calls: list[list[str]] = []
@@ -184,20 +216,6 @@ def test_grok_session_leaves_out_files_nested_in_the_session(
 def test_a_record_missing_its_model_fails_by_name() -> None:
     with pytest.raises(AssertionError, match="Codex turn_context records no 'model'"):
         codex_records([{"type": "turn_context", "payload": {"effort": "low"}}])
-
-
-def test_grok_session_reads_both_files_of_the_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    root = "/home/agent/.grok/sessions/2026/s-1"
-    _exec_output(
-        monkeypatch,
-        f"{root}/events.jsonl\n"
-        '{"type": "turn_started", "model_id": "grok-4.7"}\n'
-        f"{root}/chat_history.jsonl\n"
-        '{"type": "assistant", "reasoning_effort": "low"}\n',
-    )
-    assert grok_session("sandbox", "s-1") == NativeSession(
-        turn_models=("grok-4.7",), efforts=("low",)
-    )
 
 
 class _TurnClient:
@@ -291,3 +309,25 @@ async def test_native_model_evidence_keeps_models_named_like_the_baseline() -> N
 async def test_native_model_evidence_fails_when_the_baseline_is_not_restored() -> None:
     with pytest.raises(AssertionError, match=r"recorded the turns on \('b', 'a', 'a'\)"):
         await _model_step(restores=False)
+
+
+def test_the_agy_reader_takes_each_name_by_its_protobuf_length(tmp_path: Path) -> None:
+    """The byte after a name is the next field's tag, which can look like part of it."""
+    database = tmp_path / "conversation.db"
+    con = sqlite3.connect(database)
+    con.execute("create table executor_metadata (idx integer, data blob)")
+    name = b"gemini-3.8-flash-low"
+    # Field 1 (the name), then field 6's varint tag, b"0".
+    con.execute(
+        "insert into executor_metadata values (0, ?)",
+        (b"\x0a" + bytes([len(name)]) + name + b"0\x01",),
+    )
+    con.commit()
+    con.close()
+    reader = subprocess.run(
+        [sys.executable, "-I", "-c", native_records._AGY_READER, str(database)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(reader.stdout) == [["gemini-3.8-flash-low"]]

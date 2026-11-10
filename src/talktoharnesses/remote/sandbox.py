@@ -60,6 +60,7 @@ DEFAULT_PORTS: dict[HarnessKind, int] = {
     HarnessKind.OPENCODE: 8115,
     HarnessKind.PRIME_AGENT: 8116,
     HarnessKind.MUSE: 8117,
+    HarnessKind.ANTIGRAVITY: 8118,
 }
 
 # Host credential sources. Scoped sandboxes receive opaque handles, never these values.
@@ -71,6 +72,8 @@ DEFAULT_ENV_PASSTHROUGH: dict[HarnessKind, tuple[str, ...]] = {
     HarnessKind.OPENCODE: ("OPENCODE_API_KEY",),
     HarnessKind.PRIME_AGENT: (),
     HarnessKind.MUSE: ("META_API_KEY",),
+    # agy authenticates with it only when no Google login was seeded.
+    HarnessKind.ANTIGRAVITY: ("GEMINI_API_KEY",),
 }
 
 # Kinds whose sandboxes may start without any host credential. Unset, that is

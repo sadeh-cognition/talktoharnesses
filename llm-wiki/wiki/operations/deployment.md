@@ -23,7 +23,7 @@ auth/contenttypes, `TALKTOHARNESSES_JWT_SIGNING_KEY` of at least 32 bytes not
 equal to `SECRET_KEY`, and SQLite FTS5 or PostgreSQL.
 
 Wrap ASGI with `talktoharnesses_lifespan`. The image's `serve` runs the
-migrations once before it serves; the package itself never auto-migrates. The repository provides seven split Dockerfiles and a build script, but no systemd units, Helm charts, or reverse-proxy templates.
+migrations once before it serves; the package itself never auto-migrates. The repository provides a split Dockerfile per harness kind (`tth-*/Dockerfile`, rendered by `scripts/render_dockerfiles.py`) and a build script, but no systemd units, Helm charts, or reverse-proxy templates.
 
 Initial client tokens are issued inside the trusted host. A host using the
 standard Django admin can enable `/admin/` and generate a token for an active
@@ -48,6 +48,20 @@ Muse Code uses port 8117 and image `tth-muse`. The proxy forwards
 `META_API_KEY` and seeds `~/.config/muse/auth.json` when present;
 `TTH_SANDBOX_MUSE_AUTH_FILE` overrides the source. Deployment evidence:
 `src/talktoharnesses/remote/sandbox.py`, `src/talktoharnesses/remote/sandbox_auth.py`, and `tth-muse/Dockerfile`.
+
+Antigravity uses port 8118 and image `tth-antigravity`, which installs `agy`
+into `/opt/harness/antigravity` from its pinned release archive
+(`ANTIGRAVITY_VERSION`, checked against its SHA-512; agy's install script would
+take the latest release, and the adapter validates agy's ACP messages
+strictly). The proxy seeds the agy Google login
+`~/.gemini/antigravity-cli/antigravity-oauth-token` when present
+(`TTH_SANDBOX_ANTIGRAVITY_AUTH_FILE` overrides the source) and forwards
+`GEMINI_API_KEY` as the fallback. The gateway's `google` provider admits only
+agy's model, sign-in and refresh routes, listed in
+[Project sandbox policies](../requirements/project-sandbox-policies.md) and
+defined in `src/talktoharnesses/gateway/routes.py`; agy's telemetry stays off.
+Deployment evidence: `src/talktoharnesses/gateway/routes.py`
+and `tth-antigravity/Dockerfile`.
 
 Sandboxes provision project environments themselves: a working directory's
 `.tth/setup.sh` installs workspace dependencies inside the kind's container
@@ -151,8 +165,13 @@ gates turn it on. It needs a gateway image labelled with the `denied-paths`
 feature (preparation fails with `gateway_outdated` otherwise), and a running
 gateway whose configuration disagrees with the setting is recreated. A gateway
 reads its configuration strictly, so the policy fields it never reads (the
-image text and `companion_repositories`) are left out of it, and an older
-gateway image keeps serving policies that name companions.
+image text, `providers` and `companion_repositories`) are left out of it,
+and an older gateway image keeps serving policies that list a later kind or
+name companions. A sandbox of a kind added since the feature label
+(Antigravity) needs the image's `kind-<kind>` feature, and its preparation
+fails `gateway_outdated` otherwise (`kind_feature` in
+`src/talktoharnesses/remote/isolated_sandbox.py`; `deploy/gateway.Dockerfile`
+must list every such kind).
 
 Several proxies can share one Docker daemon, each with its own database and
 `TTH_SANDBOX_STATE_DIR`. A scope's name hashes its policy, kind and roots, so

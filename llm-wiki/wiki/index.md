@@ -21,7 +21,7 @@ Use this catalog to route into the maintained knowledge graph. Obsidian users sh
 - [Developer overview](maps/developer-overview.md): architecture, interfaces, decisions, operations, and evidence.
 - [Requirements by status](maps/requirements-by-status.md): plugin-free delivery view.
 - [Architecture and integrations](maps/architecture-and-integrations.md): system structure and external boundaries.
-- [Compatibility and adapters](maps/compatibility-and-adapters.md): split-owned floors, probes, and provider adapters, including Muse Code SDK alignment and its approval limitation after resume.
+- [Compatibility and adapters](maps/compatibility-and-adapters.md): split-owned floors, probes, and provider adapters, including Muse Code SDK alignment and its approval limitation after resume, and Antigravity's ACP split.
 - [HTTP API map](maps/http-api.md): authenticated HTTP/SSE clusters.
 
 ## Capabilities
@@ -32,7 +32,7 @@ Use this catalog to route into the maintained knowledge graph. Obsidian users sh
 - [Django HTTP and SSE surface](capabilities/django-http-sse.md)
 - [Floor-and-probe compatibility](capabilities/floor-and-probe-compatibility.md)
 - [Search, retention, and transcripts](capabilities/search-retention-transcripts.md)
-- [Isolated harness runtimes](capabilities/isolated-harness-runtimes.md), including seeded RTK rules for Codex, Grok, and Muse.
+- [Isolated harness runtimes](capabilities/isolated-harness-runtimes.md), including seeded RTK rules for Codex, Grok, Muse, and Antigravity.
 - [Official HTTP client](capabilities/official-http-client.md), including async token providers for shared credentials.
 
 ## Requirements and journeys
