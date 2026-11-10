@@ -159,10 +159,7 @@ def test_degraded_directory_lock_is_logged(
         if "without the shared directory lock" in record.getMessage()
     ]
     assert warnings == (
-        [
-            "workspace setup in tth-codex for /home/dev/project "
-            "ran without the shared directory lock"
-        ]
+        ["workspace setup in tth-codex for /home/dev/project ran without the shared directory lock"]
         if lock_signal
         else []
     )
