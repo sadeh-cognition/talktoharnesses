@@ -60,6 +60,7 @@ class ProcessHandle:
         self._stdout_consumer_taken = False
         self._events_consumer_taken = False
         self._shutdown_task: asyncio.Task[None] | None = None
+        self._tree_terminated = False
         self._forced = False
         self._exit_code: int | None = None
         self._exit_event = asyncio.Event()
@@ -184,9 +185,10 @@ class ProcessHandle:
         )
 
     async def force_terminate(self, *, reason: str | None = "forced") -> None:
-        if self._process.returncode is None:
-            self._forced = True
-            self._forced_reason = reason
+        if not self._tree_terminated:
+            if self._process.returncode is None:
+                self._forced = True
+                self._forced_reason = reason
             if self._shutdown_task is not None:
                 await self._kill_tree(hard=True)
         await self.shutdown(timeout=self._policy.terminate_escalation + 1)
@@ -226,6 +228,8 @@ class ProcessHandle:
                         self._forced = True
                         self._forced_reason = "graceful_close_timeout"
                         await self._kill_tree()
+                # Root exit does not establish that its process group/job is empty.
+                await self._kill_tree(hard=True)
                 await self.wait()
         except TimeoutError:
             if self._process.returncode is None:
@@ -233,7 +237,10 @@ class ProcessHandle:
                 self._forced_reason = "shutdown_timeout"
                 await self._kill_tree(hard=True)
         finally:
-            await self._finalize()
+            try:
+                await self._kill_tree(hard=True)
+            finally:
+                await self._finalize()
 
     async def _finalize(self) -> None:
         pending = [task for task in self._tasks if not task.done()]
@@ -354,7 +361,7 @@ class ProcessHandle:
             os.killpg(pid, sig)
 
     async def _kill_tree(self, *, hard: bool = False) -> None:
-        if self._process.returncode is not None:
+        if self._tree_terminated:
             return
         pid = self._process.pid
         if sys.platform == "win32":
@@ -362,19 +369,20 @@ class ProcessHandle:
                 from tth_grok.runtime.windows_job import terminate_job
 
                 terminate_job(self._job, 1)
-            with contextlib.suppress(ProcessLookupError, OSError):
-                self._process.kill()
+            if self._process.returncode is None:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    self._process.kill()
+            self._tree_terminated = True
             return
-        # Unix: SIGTERM then SIGKILL to the process group.
-        sig = signal.SIGKILL if hard else signal.SIGTERM
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(pid, sig)
+        # The session/group is owned independently of its original leader.
+        # Even if TERM reaps the leader, descendants can still ignore TERM.
         if not hard:
-            try:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(pid, signal.SIGTERM)
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(
-                    self._process.wait(),
-                    timeout=self._policy.terminate_escalation,
+                    self._process.wait(), timeout=self._policy.terminate_escalation
                 )
-            except TimeoutError:
-                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                    os.killpg(pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
+        self._tree_terminated = True

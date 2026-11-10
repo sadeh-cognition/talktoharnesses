@@ -232,7 +232,8 @@ async def test_discovery_cleanup_bounds_acp_close_and_escalates_process_close(
 async def test_shared_discovery_survives_one_waiter_and_is_drained_by_shutdown(
     monkeypatch: pytest.MonkeyPatch, shutdown: bool
 ) -> None:
-    from tth_antigravity.service import shutdown as shutdown_service
+    from tth_antigravity import service
+    from tth_antigravity.runtime.supervisor import ProcessSupervisor
 
     entered, release = asyncio.Event(), asyncio.Event()
     initialize = probe_mod.initialize_antigravity
@@ -252,7 +253,10 @@ async def test_shared_discovery_survives_one_waiter_and_is_drained_by_shutdown(
     await asyncio.gather(first, return_exceptions=True)
     assert len(probe_mod._IN_FLIGHT) == 1
     if shutdown:
-        await shutdown_service()
+        # This lifespan owns its supervisor; do not close later tests' service.
+        monkeypatch.setattr(service, "_supervisor", ProcessSupervisor())
+        monkeypatch.setattr(service, "_shutdown_task", None)
+        await service.shutdown()
         with pytest.raises(asyncio.CancelledError):
             await second
     else:

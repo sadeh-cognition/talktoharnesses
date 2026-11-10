@@ -51,6 +51,7 @@ KIND = HarnessKind.ANTIGRAVITY
 
 _policy = RuntimePolicy()
 _supervisor = ProcessSupervisor(_policy)
+_shutdown_task: asyncio.Task[None] | None = None
 
 AdapterFactory = Callable[[], HarnessAdapter]
 RetryStartup = Callable[[DomainError], Awaitable[tuple[str, ...] | None]]
@@ -347,10 +348,31 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
 
 
 async def shutdown() -> None:
-    """Drain discovery even when no conversation session was opened."""
+    """Own every independent resource drain through completion and cancellation."""
+    global _shutdown_task
+    _supervisor.stop_admission()
+    if _shutdown_task is None:
+        _shutdown_task = asyncio.create_task(_drain_shutdown(), name="service-shutdown")
+    cancelled = False
+    while not _shutdown_task.done():
+        try:
+            await asyncio.shield(_shutdown_task)
+        except asyncio.CancelledError:
+            cancelled = True
+    _shutdown_task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+async def _drain_shutdown() -> None:
     from tth_antigravity.harness.probe import shutdown_discovery
 
-    try:
-        await shutdown_discovery()
-    finally:
-        await get_session_store().shutdown()
+    results = await asyncio.gather(
+        _supervisor.shutdown(),
+        get_session_store().shutdown(),
+        shutdown_discovery(),
+        return_exceptions=True,
+    )
+    failures = [result for result in results if isinstance(result, BaseException)]
+    if failures:
+        raise BaseExceptionGroup("service shutdown failed", failures)

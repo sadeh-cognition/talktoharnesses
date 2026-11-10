@@ -47,6 +47,7 @@ KIND = HarnessKind.MUSE
 
 _policy = RuntimePolicy()
 _supervisor = ProcessSupervisor(_policy)
+_shutdown_task: asyncio.Task[None] | None = None
 
 AdapterFactory = Callable[[], HarnessAdapter]
 RetryStartup = Callable[[DomainError], Awaitable[tuple[str, ...] | None]]
@@ -371,5 +372,28 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
 
 
 async def shutdown() -> None:
-    """Close split-owned resources at ASGI shutdown."""
-    await get_session_store().shutdown()
+    """Own every independent resource drain through completion and cancellation."""
+    global _shutdown_task
+    _supervisor.stop_admission()
+    if _shutdown_task is None:
+        _shutdown_task = asyncio.create_task(_drain_shutdown(), name="service-shutdown")
+    cancelled = False
+    while not _shutdown_task.done():
+        try:
+            await asyncio.shield(_shutdown_task)
+        except asyncio.CancelledError:
+            cancelled = True
+    _shutdown_task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+async def _drain_shutdown() -> None:
+    results = await asyncio.gather(
+        _supervisor.shutdown(),
+        get_session_store().shutdown(),
+        return_exceptions=True,
+    )
+    failures = [result for result in results if isinstance(result, BaseException)]
+    if failures:
+        raise BaseExceptionGroup("service shutdown failed", failures)

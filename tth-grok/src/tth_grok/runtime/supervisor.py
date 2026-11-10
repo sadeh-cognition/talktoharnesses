@@ -155,13 +155,17 @@ class ProcessSupervisor:
         self._late_cleanup_tasks.add(cleanup)
         cleanup.add_done_callback(self._late_cleanup_tasks.discard)
 
+    def stop_admission(self) -> None:
+        """Reject new spawns before independent shutdown drains are scheduled."""
+        self._closing = True
+
     async def shutdown(self) -> None:
         """Stop admission and drain shielded creation and its late cleanup.
 
         Creation cannot safely be abandoned: it may produce a child after the
         caller times out. The lifecycle owner waits until that child is reaped.
         """
-        self._closing = True
+        self.stop_admission()
         if self._shutdown_task is None:
             self._shutdown_task = asyncio.create_task(
                 self._drain_creation(), name="supervisor-shutdown"
