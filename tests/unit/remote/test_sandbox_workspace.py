@@ -144,6 +144,30 @@ def test_absent_and_skip_phases_produce_quiet_outcomes() -> None:
     assert skipped.stamp == "abc"
 
 
+@pytest.mark.parametrize("phase", ["start", "skip"])
+@pytest.mark.parametrize("lock_signal", [{}, {"directory_lock": False}])
+def test_degraded_directory_lock_is_logged(
+    caplog: pytest.LogCaptureFixture, phase: str, lock_signal: dict[str, bool]
+) -> None:
+    chunks: list[Chunk] = [(None, _phase(phase=phase, stamp="abc", **lock_signal))]
+    if phase == "start":
+        chunks.append((None, _phase(phase="end", exit_code=0)))
+    _run(FakeDocker(chunks))
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "without the shared directory lock" in record.getMessage()
+    ]
+    assert warnings == (
+        [
+            "workspace setup in tth-codex for /home/dev/project "
+            "ran without the shared directory lock"
+        ]
+        if lock_signal
+        else []
+    )
+
+
 def test_output_is_redacted_and_tail_bounded() -> None:
     client = FakeDocker(
         [

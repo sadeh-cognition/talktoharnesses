@@ -2163,3 +2163,9 @@ and the command-processor answer tests keep their names in
   locked phases remain unchanged. EINVAL is treated as a runner error.
 - Updated deployment guidance and workspace provisioning evidence for the
   unsupported-directory-lock path and its matching-stamp skip.
+
+## [2026-11-10] maintain | Expose degraded workspace locking in proxy logs
+
+- [Provision Sandbox Workspaces](requirements/provision-sandbox-workspaces.md)
+  now names the proxy warning emitted for a runner phase with directory locking
+  disabled, including its container and working directory.

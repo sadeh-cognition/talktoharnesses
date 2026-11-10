@@ -515,6 +515,8 @@ Contract:
   waits (within the setup timeout) and then finds the dependencies installed.
   A filesystem that cannot lock a directory runs setup without that lock;
   the runner reports `directory_lock: false` on its `start` or `skip` phase.
+  The proxy logs a warning, `workspace setup in <container> for <directory>
+  ran without the shared directory lock`, naming the container and directory.
   The normal locked path omits the field. Other lock errors, including EINVAL,
   fail setup rather than silently disabling the lock.
 - Exit status 0 is success. Anything else fails the session: the turn ends
