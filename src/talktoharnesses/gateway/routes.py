@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from dataclasses import dataclass
 from enum import Enum
 from urllib.parse import unquote
@@ -39,6 +40,9 @@ class ProviderRoute:
     provider: str
     rule: EgressRule
     exchange: TokenExchange | None = None
+    # The only harness kinds the route serves, of those that use its provider;
+    # ``None`` is all of them.
+    kinds: frozenset[HarnessKind] | None = None
 
 
 def _routes(provider: str, host: str, paths: tuple[str, ...]) -> tuple[ProviderRoute, ...]:
@@ -72,6 +76,24 @@ PROVIDER_ROUTES = (
         "anthropic",
         "api.anthropic.com",
         ("/v1/messages", "/v1/models", "/api/oauth/profile", "/api/oauth/usage"),
+    ),
+    # Claude Code names an account's newer models (claude-fable-5-2) only from
+    # the model catalog its organization is served, and reads that catalog only
+    # when the account's feature flags say so. Denied either one, a sandboxed
+    # CLI lists nothing but its built-in aliases. The flags also turn on
+    # telemetry the sandbox goes on denying (Datadog, event logging). Both are
+    # Claude Code's alone: the other harnesses that hold an Anthropic
+    # credential (OpenCode, Prime Agent) reach inference and nothing of the
+    # account.
+    ProviderRoute(
+        "anthropic",
+        EgressRule(host="api.anthropic.com", path="/api/eval", methods=("POST",)),
+        kinds=frozenset({HarnessKind.CLAUDE}),
+    ),
+    ProviderRoute(
+        "anthropic",
+        EgressRule(host="api.anthropic.com", path="/api/organizations/*/model_selector/cc"),
+        kinds=frozenset({HarnessKind.CLAUDE}),
     ),
     *(
         ProviderRoute(
@@ -284,13 +306,46 @@ def matches(rule: EgressRule, host: str, path: str, method: str) -> bool:
     )
 
 
+# What a ``*`` segment of a provider route's path stands for: one identifier.
+# Nothing an upstream could read as another resource than the one matched
+# (".", an encoded "?" or "#", ";parameters", a space).
+_ID_SEGMENT = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _route_matches(rule: EgressRule, host: str, path: str, method: str) -> bool:
+    """``matches``, where a ``*`` segment of a provider route's path stands for
+    one identifier (an organization's id, say). Such a route is the path
+    itself, not a prefix: nothing may follow its last segment.
+
+    Only provider routes read ``*`` this way: in a policy's own egress rule it
+    is an ordinary character."""
+    pattern = rule.path.rstrip("/").split("/")
+    if "*" not in pattern:
+        return matches(rule, host, path, method)
+    segments = path.split("/")
+    return (
+        host.lower().rstrip(".") == rule.host
+        and method in rule.methods
+        and len(segments) == len(pattern)
+        and all(
+            _ID_SEGMENT.fullmatch(got) is not None if want == "*" else got == want
+            for want, got in zip(pattern, segments, strict=True)
+        )
+    )
+
+
+def kind_routes(kind: HarnessKind) -> tuple[ProviderRoute, ...]:
+    """The provider routes a harness kind's sandbox may use."""
+    return tuple(
+        route
+        for route in PROVIDER_ROUTES
+        if route.provider in KIND_PROVIDERS[kind] and (route.kinds is None or kind in route.kinds)
+    )
+
+
 def provider_route(kind: HarnessKind, host: str, path: str, method: str) -> ProviderRoute | None:
     return next(
-        (
-            route
-            for route in PROVIDER_ROUTES
-            if route.provider in KIND_PROVIDERS[kind] and matches(route.rule, host, path, method)
-        ),
+        (route for route in kind_routes(kind) if _route_matches(route.rule, host, path, method)),
         None,
     )
 

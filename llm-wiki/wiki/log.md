@@ -2104,3 +2104,42 @@ and the command-processor answer tests keep their names in
   `claude-fable-5-2`, and a sandboxed turn on it completed and reported that
   model. The sandbox policy is unchanged.
 - Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).
+
+## [2026-11-10] fix | Claude Code lists the account's models from its own catalog
+
+- Replaced the Models API merge of 2026-11-09 after its review: the gateway
+  now admits Claude Code's feature flags (`POST /api/eval`) and its
+  organization's model catalog (`GET /api/organizations/*/model_selector/cc`,
+  a provider route with a one-segment `*`), and the probe reports the CLI's
+  list alone. The first probe of a split process runs two sessions kept open
+  for 2 s first, which a CLI in a new home needs to read its account and flags.
+- A fresh sandbox's first probe listed 14 models, `claude-fable-5-2` among
+  them, and the Claude Code live gate passed on those images.
+- Changed the Claude Code acceptance criterion in
+  [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md)
+  to match; it and its predecessor of 2026-11-09 await human approval.
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md)
+  and [Testing guidelines](operations/testing-guidelines.md).
+- Checked against repository baseline
+  `acd10b46601b65920f854f6f127e9c25756b1c0b`, with the change uncommitted.
+
+## [2026-11-10] fix | Review fixes to Claude Code's model catalog routes and probe
+
+- After a review of the change above: the feature-flag and model-catalog routes
+  are Claude Code's alone (`ProviderRoute.kinds`), no longer every harness
+  kind's that holds an Anthropic credential (OpenCode, Prime Agent); a provider
+  route's `*` segment is one identifier of letters, digits, `-` and `_`, and
+  such a route admits nothing under it.
+- The probe's two kept-open sessions run one probe at a time (probes that
+  arrive together wait for the first one's), and again on the next probe, up to
+  three times per process, while no list names a catalog model. An API key
+  skips them and lists the Models API's models after the CLI's, as on
+  2026-11-09; a login whose flags leave the catalog off still lists the CLI's
+  built-in models alone.
+- Unit tests only; the Claude Code live gate was not rerun on these fixes.
+- Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md)
+  and [Project sandbox policies](requirements/project-sandbox-policies.md). The
+  Claude Code acceptance criterion is unchanged and still awaits human
+  approval; it does not cover the API key's list.
+- Checked against repository baseline
+  `acd10b46601b65920f854f6f127e9c25756b1c0b`, with the change uncommitted.

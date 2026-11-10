@@ -24,6 +24,7 @@ from talktoharnesses.gateway.credentials import CredentialVault, UnsupportedCred
 from talktoharnesses.gateway.routes import (
     META_GATEWAY_BASE,
     TokenExchange,
+    matches,
     permitted_request,
     provider_route,
     public_address,
@@ -210,6 +211,54 @@ def test_grok_reaches_inference_but_not_its_account_settings_or_bundles() -> Non
         "/",
     ):
         assert provider_route(HarnessKind.GROK, host, path, "GET") is None
+
+
+def test_claude_reaches_its_feature_flags_and_its_organizations_model_catalog() -> None:
+    host = "api.anthropic.com"
+    organization = "0b6e7f0c-4a57-4c1e-9d55-6f3c2f0a9b11"
+    catalog = f"/api/organizations/{organization}/model_selector/cc"
+    for path, method in (("/api/eval/sdk-key", "POST"), (catalog, "GET")):
+        route = provider_route(HarnessKind.CLAUDE, host, path, method)
+        assert route is not None and route.provider == "anthropic"
+    # The catalog is read-only, and the flags are only ever posted for.
+    assert provider_route(HarnessKind.CLAUDE, host, catalog, "POST") is None
+    assert provider_route(HarnessKind.CLAUDE, host, "/api/eval/sdk-key", "GET") is None
+    # The route's ``*`` is one organization id: nothing else of an organization,
+    # no other surface's catalog, and neither no segment nor two.
+    for path in (
+        f"/api/organizations/{organization}/members",
+        f"/api/organizations/{organization}/model_selector",
+        f"/api/organizations/{organization}/model_selector/ccd",
+        f"/api/organizations/{organization}/more/model_selector/cc",
+        "/api/organizations//model_selector/cc",
+        "/api/organizations/model_selector/cc",
+    ):
+        assert provider_route(HarnessKind.CLAUDE, host, path, "GET") is None
+    # An id is letters, digits, "-" and "_": nothing an upstream could read as
+    # another resource. The gateway matches the decoded path.
+    for segment in (".", "x?y", "x#", " ", "x;y=1", "*", "x.y", "x:y", "x@y", "é"):
+        path = f"/api/organizations/{segment}/model_selector/cc"
+        assert provider_route(HarnessKind.CLAUDE, host, path, "GET") is None, segment
+    assert provider_route(
+        HarnessKind.CLAUDE, host, "/api/organizations/a_B-9/model_selector/cc", "GET"
+    )
+    # The catalog is that path alone, not everything under it.
+    for suffix in ("/", "/extra", "/extra/deep"):
+        assert provider_route(HarnessKind.CLAUDE, host, catalog + suffix, "GET") is None
+    # Telemetry stays denied.
+    assert provider_route(HarnessKind.CLAUDE, host, "/api/event_logging/v2/batch", "POST") is None
+    # Both routes are Claude Code's alone. The other harnesses that hold an
+    # Anthropic credential reach inference with it, and nothing of the account.
+    for kind in (HarnessKind.OPENCODE, HarnessKind.PRIME_AGENT):
+        assert provider_route(kind, host, "/v1/messages", "POST") is not None
+        assert provider_route(kind, host, catalog, "GET") is None
+        assert provider_route(kind, host, "/api/eval/sdk-key", "POST") is None
+    # Anthropic's routes are not Codex's.
+    assert provider_route(HarnessKind.CODEX, host, catalog, "GET") is None
+    # In a policy's own egress rule ``*`` is an ordinary character.
+    rule = EgressRule(host="example.com", path="/a/*/b")
+    assert matches(rule, "example.com", "/a/*/b", "GET")
+    assert not matches(rule, "example.com", "/a/x/b", "GET")
 
 
 def test_egress_requires_exact_host_method_path_and_public_address() -> None:
