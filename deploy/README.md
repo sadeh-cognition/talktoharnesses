@@ -508,6 +508,17 @@ Contract:
   `Gemfile.lock` and the like) under `/data/tth/workspaces/<key>/` and skips
   the script while the stamp matches. Editing any of those, rebuilding the
   image or a failed run makes the next session run it again.
+- Each kind stamps a directory separately, so every kind that opens a session
+  there runs the script once. The runner also takes a `flock` on the
+  directory itself, which all kinds' sandboxes share through the bind mount,
+  so two kinds never run setup in one directory at the same time; the second
+  waits (within the setup timeout) and then finds the dependencies installed.
+  A filesystem that cannot lock a directory runs setup without that lock;
+  the runner reports `directory_lock: false` on its `start` or `skip` phase.
+  The proxy logs a warning, `workspace setup in <container> for <directory>
+  ran without the shared directory lock`, naming the container and directory.
+  The normal locked path omits the field. Other lock errors, including EINVAL,
+  fail setup rather than silently disabling the lock.
 - Exit status 0 is success. Anything else fails the session: the turn ends
   with `turn_failed` / `session_failed` carrying `workspace_setup_failed` and
   a reason (`exit_status`, `timeout`, `lock_timeout`, `runner_error`); the

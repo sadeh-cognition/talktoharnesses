@@ -2105,6 +2105,18 @@ and the command-processor answer tests keep their names in
   model. The sandbox policy is unchanged.
 - Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).
 
+## [2026-11-09] maintain | Serialize workspace setup across harness kinds
+
+- [Provision Sandbox Workspaces](requirements/provision-sandbox-workspaces.md),
+  inspected against `cceed02092fdad55b3a89827455cb7b62c9ae6a6` plus the working
+  tree: `workspace_runner` now also takes a `flock` on the working directory,
+  which every kind's sandbox shares through the bind mount, so two kinds no
+  longer run one directory's `.tth/setup.sh` at the same time (Agentbahn's
+  `npm ci` emptied `node_modules` under another kind's install). A filesystem
+  that cannot lock a directory runs without it. The Gap section no longer lists
+  the unserialized cross-kind setups; the lock awaits approval as an
+  implementation choice. `deploy/README.md` describes it.
+
 ## [2026-11-10] fix | Claude Code lists the account's models from its own catalog
 
 - Replaced the Models API merge of 2026-11-09 after its review: the gateway
@@ -2143,3 +2155,17 @@ and the command-processor answer tests keep their names in
   approval; it does not cover the API key's list.
 - Checked against repository baseline
   `acd10b46601b65920f854f6f127e9c25756b1c0b`, with the change uncommitted.
+
+## [2026-11-10] maintain | Expose degraded workspace directory locking
+
+- The workspace runner reports `directory_lock: false` on start and skip
+  phases when the filesystem cannot lock the working directory; normal
+  locked phases remain unchanged. EINVAL is treated as a runner error.
+- Updated deployment guidance and workspace provisioning evidence for the
+  unsupported-directory-lock path and its matching-stamp skip.
+
+## [2026-11-10] maintain | Expose degraded workspace locking in proxy logs
+
+- [Provision Sandbox Workspaces](requirements/provision-sandbox-workspaces.md)
+  now names the proxy warning emitted for a runner phase with directory locking
+  disabled, including its container and working directory.

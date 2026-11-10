@@ -13,8 +13,13 @@ Protocol with the proxy:
   ``end`` (with ``exit_code`` and ``duration_ms``), ``timeout``,
   ``lock_timeout`` or ``error``;
 * the exit status is 0 for absent/skip/success, 1 when the script exited
-  non-zero, 2 on timeout, 3 on a runner error and 4 when the per-workspace
-  lock could not be taken in time.
+  non-zero, 2 on timeout, 3 on a runner error and 4 when a lock could not be
+  taken in time.
+
+Two locks are taken: the state directory's (one kind's runs of a directory)
+and the working directory's own ``flock``, which every kind's sandbox sees on
+the same bind-mounted inode, so kinds sharing a checkout set it up one at a
+time instead of running ``npm ci`` over each other.
 
 The stamp is a digest of the script, the container image and the workspace's
 dependency manifests; it is written only after a successful run so a failed
@@ -25,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -76,6 +82,9 @@ MANIFEST_NAMES: tuple[str, ...] = (
     "Gemfile.lock",
 )
 _SKIPPED_DIRECTORIES = frozenset({"node_modules", ".venv"})
+# flock errors of a filesystem that cannot lock a directory; the run then goes
+# ahead without the cross-kind lock, as it did before there was one.
+_UNSUPPORTED_LOCK_ERRNOS = frozenset({errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP})
 
 # Environment the script sees: the inherited entries below plus every variable
 # with one of these prefixes (the toolchain caches the sandbox manager injects).
@@ -188,21 +197,41 @@ def _pump(stream: IO[bytes], tee: _Tee) -> None:
         tee.write(chunk)
 
 
-def _acquire_lock(state_dir: Path, deadline: float) -> object | None:
+class _LockTimeout(Exception):
+    pass
+
+
+def _flock_until(fd: int, deadline: float) -> None:
+    """Take an exclusive ``flock`` on ``fd``, polling until ``deadline``."""
     # Unix-only; imported here so the proxy can import this module (to ship
     # its source) on any host, including Windows.
     import fcntl
 
-    handle = (state_dir / LOCK_FILENAME).open("a+")
     while True:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return handle
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
         except BlockingIOError:
             if time.monotonic() >= deadline:
-                handle.close()
-                return None
+                raise _LockTimeout from None
             time.sleep(_LOCK_POLL_SECONDS)
+
+
+def _acquire_locks(
+    stack: contextlib.ExitStack, state_dir: Path, working_directory: Path, deadline: float
+) -> bool:
+    """Hold the locks until exit; return whether the directory lock was taken."""
+    handle = stack.enter_context((state_dir / LOCK_FILENAME).open("a+"))
+    _flock_until(handle.fileno(), deadline)
+    fd = os.open(working_directory, os.O_RDONLY)
+    stack.callback(os.close, fd)
+    try:
+        _flock_until(fd, deadline)
+    except OSError as exc:
+        if exc.errno not in _UNSUPPORTED_LOCK_ERRNOS:
+            raise
+        return False
+    return True
 
 
 def run_script(
@@ -309,17 +338,20 @@ def main(argv: list[str] | None = None) -> int:
     if not setup_path.is_file():
         _emit("absent", setup_file=SETUP_FILE)
         return 0
+    locks = contextlib.ExitStack()
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
-        lock = _acquire_lock(state_dir, deadline)
-        if lock is None:
+        try:
+            directory_lock = _acquire_locks(locks, state_dir, working_directory, deadline)
+        except _LockTimeout:
             _emit("lock_timeout")
             return EXIT_LOCK_TIMEOUT
+        lock_signal = {} if directory_lock else {"directory_lock": False}
         stamp = compute_stamp(working_directory, image_id=args.image_id)
         if read_stamp(state_dir) == stamp:
-            _emit("skip", stamp=stamp)
+            _emit("skip", stamp=stamp, **lock_signal)
             return 0
-        _emit("start", stamp=stamp, setup_file=SETUP_FILE)
+        _emit("start", stamp=stamp, setup_file=SETUP_FILE, **lock_signal)
         exit_code, duration_ms = run_script(
             working_directory,
             state_dir=state_dir,
@@ -335,6 +367,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - reported to the proxy, never raised
         _emit("error", message=f"{type(exc).__name__}: {exc}")
         return EXIT_RUNNER_ERROR
+    finally:
+        locks.close()
     if exit_code is None:
         _emit("timeout", duration_ms=duration_ms)
         return EXIT_TIMEOUT

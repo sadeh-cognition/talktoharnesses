@@ -298,6 +298,88 @@ def test_concurrent_runs_serialize_on_the_state_lock(repo: Path, state: Path) ->
     assert phases == ["end", "skip"]
 
 
+def test_kinds_sharing_a_directory_take_turns(repo: Path, tmp_path: Path) -> None:
+    """Each kind has its own state directory; the working directory's lock still
+    keeps two kinds' scripts from running in it at once."""
+    _write_setup(repo, "mkdir running || exit 9\nsleep 0.4\nrmdir running\n")
+    results: list[Result] = []
+
+    def worker(kind_state: Path) -> None:
+        results.append(_run_subprocess(repo, kind_state))
+
+    threads = [
+        threading.Thread(target=worker, args=(tmp_path / f"state-{kind}",))
+        for kind in ("codex", "claude")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    # Both kinds ran (neither has the other's stamp), one after the other.
+    assert sorted(result[0] for result in results) == [0, 0]
+    assert [str(result[2][-1]["phase"]) for result in results] == ["end", "end"]
+
+
+def test_lock_timeout_when_another_kind_holds_the_directory(
+    repo: Path, state: Path, run: Callable[..., Result]
+) -> None:
+    _write_setup(repo, "echo run\n")
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDONLY); "
+            "fcntl.flock(fd, fcntl.LOCK_EX); print('held', flush=True); time.sleep(5)",
+            str(repo),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "held"
+
+        code, _, phases = run(repo, state, timeout=0.6)
+
+        assert code == workspace_runner.EXIT_LOCK_TIMEOUT
+        assert phases == [{"phase": "lock_timeout"}]
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_directory_that_cannot_be_locked_still_runs(
+    repo: Path, state: Path, run: Callable[..., Result], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    import fcntl
+
+    _write_setup(repo, "echo run\n")
+    real_flock = fcntl.flock
+
+    def flock(fd: int, operation: int) -> None:
+        if os.path.samefile(f"/proc/self/fd/{fd}", repo):
+            raise OSError(errno.ENOLCK, "No locks available")
+        real_flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+
+    code, out, phases = run(repo, state)
+
+    assert code == 0
+    assert out == "run\n"
+    assert [phase["phase"] for phase in phases] == ["start", "end"]
+
+    assert phases[0]["directory_lock"] is False
+
+    code, out, phases = run(repo, state)
+    assert code == 0
+    assert out == ""
+    assert phases[0]["phase"] == "skip"
+    assert phases[0]["directory_lock"] is False
+
+
 def test_lock_timeout_when_another_run_holds_the_lock(
     repo: Path, state: Path, run: Callable[..., Result]
 ) -> None:

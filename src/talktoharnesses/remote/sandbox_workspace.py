@@ -303,6 +303,12 @@ def run_setup(
             if stderr_chunk:
                 for phase in phases.feed(stderr_chunk):
                     seen.append(phase)
+                    if phase.get("directory_lock") is False:
+                        logger.warning(
+                            "workspace setup in %s for %s ran without the shared directory lock",
+                            container_name,
+                            working_directory,
+                        )
                     if phase["phase"] == "start" and on_started is not None:
                         on_started(
                             WorkspaceSetupStarted(
