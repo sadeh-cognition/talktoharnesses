@@ -84,7 +84,7 @@ MANIFEST_NAMES: tuple[str, ...] = (
 _SKIPPED_DIRECTORIES = frozenset({"node_modules", ".venv"})
 # flock errors of a filesystem that cannot lock a directory; the run then goes
 # ahead without the cross-kind lock, as it did before there was one.
-_UNSUPPORTED_LOCK_ERRNOS = frozenset({errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EINVAL})
+_UNSUPPORTED_LOCK_ERRNOS = frozenset({errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP})
 
 # Environment the script sees: the inherited entries below plus every variable
 # with one of these prefixes (the toolchain caches the sandbox manager injects).
@@ -219,8 +219,8 @@ def _flock_until(fd: int, deadline: float) -> None:
 
 def _acquire_locks(
     stack: contextlib.ExitStack, state_dir: Path, working_directory: Path, deadline: float
-) -> None:
-    """The state directory's lock, then the working directory's; both until exit."""
+) -> bool:
+    """Hold the locks until exit; return whether the directory lock was taken."""
     handle = stack.enter_context((state_dir / LOCK_FILENAME).open("a+"))
     _flock_until(handle.fileno(), deadline)
     fd = os.open(working_directory, os.O_RDONLY)
@@ -230,6 +230,8 @@ def _acquire_locks(
     except OSError as exc:
         if exc.errno not in _UNSUPPORTED_LOCK_ERRNOS:
             raise
+        return False
+    return True
 
 
 def run_script(
@@ -340,15 +342,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         try:
-            _acquire_locks(locks, state_dir, working_directory, deadline)
+            directory_lock = _acquire_locks(locks, state_dir, working_directory, deadline)
         except _LockTimeout:
             _emit("lock_timeout")
             return EXIT_LOCK_TIMEOUT
+        lock_signal = {} if directory_lock else {"directory_lock": False}
         stamp = compute_stamp(working_directory, image_id=args.image_id)
         if read_stamp(state_dir) == stamp:
-            _emit("skip", stamp=stamp)
+            _emit("skip", stamp=stamp, **lock_signal)
             return 0
-        _emit("start", stamp=stamp, setup_file=SETUP_FILE)
+        _emit("start", stamp=stamp, setup_file=SETUP_FILE, **lock_signal)
         exit_code, duration_ms = run_script(
             working_directory,
             state_dir=state_dir,

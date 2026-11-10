@@ -2155,3 +2155,11 @@ and the command-processor answer tests keep their names in
   approval; it does not cover the API key's list.
 - Checked against repository baseline
   `acd10b46601b65920f854f6f127e9c25756b1c0b`, with the change uncommitted.
+
+## [2026-11-10] maintain | Expose degraded workspace directory locking
+
+- The workspace runner reports `directory_lock: false` on start and skip
+  phases when the filesystem cannot lock the working directory; normal
+  locked phases remain unchanged. EINVAL is treated as a runner error.
+- Updated deployment guidance and workspace provisioning evidence for the
+  unsupported-directory-lock path and its matching-stamp skip.

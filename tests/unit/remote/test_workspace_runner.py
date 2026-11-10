@@ -371,6 +371,14 @@ def test_directory_that_cannot_be_locked_still_runs(
     assert out == "run\n"
     assert [phase["phase"] for phase in phases] == ["start", "end"]
 
+    assert phases[0]["directory_lock"] is False
+
+    code, out, phases = run(repo, state)
+    assert code == 0
+    assert out == ""
+    assert phases[0]["phase"] == "skip"
+    assert phases[0]["directory_lock"] is False
+
 
 def test_lock_timeout_when_another_run_holds_the_lock(
     repo: Path, state: Path, run: Callable[..., Result]
