@@ -81,6 +81,11 @@ class CodexTurnCompleted(BaseModel):
     status: str
     final_response: str | None = None
     error_message: str | None = None
+    # What Codex names the failure itself (``codexErrorInfo``): a name such as
+    # ``serverOverloaded``, and the HTTP status the provider answered with
+    # where the failure carries one.
+    error_info: str | None = None
+    error_http_status: int | None = None
 
 
 class CodexTokenUsageUpdated(BaseModel):

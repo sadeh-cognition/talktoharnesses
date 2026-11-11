@@ -26,6 +26,7 @@ from tth_types.events import (
     TurnInterruptedPayload,
     TurnOutcomeUnknownPayload,
 )
+from tth_types.turn_failures import provider_failure_code
 from tth_types.usage import TurnUsage
 
 _NS = UUID("86eb9dd2-4c63-5c51-8ea4-e02f20cc742c")
@@ -246,10 +247,11 @@ class PrimeAgentNormalizer:
             if reason == "aborted":
                 self._pending_terminal = TurnInterruptedPayload(turn_id=turn_id, reason=reason)
             else:
+                message = self._redact(str(event.get("error") or "prime agent turn failed"))
                 self._pending_terminal = TurnFailedPayload(
                     turn_id=turn_id,
-                    error_code="provider_error",
-                    message=self._redact(str(event.get("error") or "prime agent turn failed")),
+                    error_code=provider_failure_code(message),
+                    message=message,
                 )
             return events
         raise DomainError(

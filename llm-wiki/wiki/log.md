@@ -2169,3 +2169,45 @@ and the command-processor answer tests keep their names in
 - [Provision Sandbox Workspaces](requirements/provision-sandbox-workspaces.md)
   now names the proxy warning emitted for a runner phase with directory locking
   disabled, including its container and working directory.
+
+## [2026-11-11] fix | A failed turn names the provider's reason
+
+- A request the provider refused (a 404 `model_not_found`, say) ends in a
+  Claude Code CLI result that is an error, lists no errors and words the
+  reason as its text. The Claude Code normalizer reported such a turn as
+  `turn_failed` with only `claude turn failed`; it now reports the listed
+  errors, else the result's text, else `claude turn failed` with a
+  non-`success` subtype after it. Blank errors and blank text name no reason.
+- The result also names the HTTP status the provider answered with
+  (`api_error_status`, which the frame parser dropped before; a value that
+  is not a number names none).
+- Every split names a provider's failure through one function,
+  `provider_failure_code` in `tth-types/src/tth_types/turn_failures.py`,
+  which also holds the codes. A status decides first: 529 is
+  `provider_overloaded`, a 404 whose reason names a model is
+  `model_unavailable`, and any other status below 500 keeps the split's code
+  whatever the words. Otherwise a reason that words an overloaded provider
+  is `provider_overloaded`: an error identifier (`overloaded_error`), a bare
+  "Overloaded", "529 Overloaded", or a sentence about the service (Codex's
+  "Selected model is at capacity. Please try a different model."). Every
+  other failure keeps the split's code: `provider_error`, or `prompt_error`
+  on Grok, Cursor and Antigravity.
+- Each split passes what its harness reports in a structured form: Claude
+  Code the result's status (also from the SDK's `ResultError` when the
+  stream fails), Codex the turn's `codexErrorInfo` and the SDK's
+  `is_retryable_error`, OpenCode an `APIError`'s `statusCode` and
+  `responseBody`, the ACP splits the `data` of the agent's JSON-RPC error,
+  Muse the error object. The text of an exception a split raised itself is
+  not read for a code.
+- Every split now redacts a failed turn's message with the session's
+  patterns, and Codex its provider warnings.
+- Agentbahn retries a turn whose model is reported unavailable after it
+  answered, and a turn whose provider is overloaded, and recognises each by
+  its code alone, imported from `tth_types`. Its run 117 failed on the
+  generic message.
+- Unit tests only; no live gate was rerun. OpenCode's `APIError` fields were
+  read from the installed CLI's bundle; no ACP agent's overload error was
+  recorded, so the shape of its `data` is not confirmed.
+- Updated [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md).
+- Checked against repository baseline
+  `15bdce2f312b532a5b3e67f9746b88fc4786b8f0`, with the change uncommitted.

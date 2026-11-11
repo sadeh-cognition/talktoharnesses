@@ -573,9 +573,7 @@ class AntigravityAdapter:
             await self._emit_prompt_outcome_unknown_and_close(exc.message)
             return
         except JsonRpcRemoteError as exc:
-            await self._emit_many(
-                self._normalizer.on_prompt_terminal("error", error_message=exc.message)
-            )
+            await self._emit_many(self._normalizer.on_prompt_terminal("error", remote_error=exc))
             return
         except DomainError as exc:
             await self._emit_prompt_outcome_unknown_and_close(exc.message)

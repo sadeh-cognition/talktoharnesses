@@ -287,13 +287,13 @@ def test_completed_message_names_the_model_that_wrote_it() -> None:
 
 
 def _session_error(
-    name: str, *, session_id: str = "sess-1", message: str = ""
+    name: str, *, session_id: str = "sess-1", message: str = "", **data: object
 ) -> dict[str, object]:
     return {
         "type": "session.error",
         "properties": {
             "sessionID": session_id,
-            "error": {"name": name, "data": {"message": message}},
+            "error": {"name": name, "data": {"message": message, **data}},
         },
     }
 
@@ -315,8 +315,67 @@ def test_session_error_ends_the_turn_an_abort_as_interrupted() -> None:
     failed = n.on_server_event(_session_error("ProviderAuthError", message="bad key"))
 
     assert [type(e).__name__ for e in aborted] == ["TurnInterruptedPayload"]
+    assert [(e.error_code, e.message) for e in failed if isinstance(e, TurnFailedPayload)] == [
+        ("provider_error", "ProviderAuthError: bad key")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        # OpenCode 1.19's APIError: the provider's status and body beside the message.
+        (
+            _session_error("APIError", message="Service unavailable", statusCode=529),
+            "provider_overloaded",
+        ),
+        (
+            _session_error(
+                "APIError", message="The model big-pickle was not found", statusCode=404
+            ),
+            "model_unavailable",
+        ),
+        (
+            _session_error(
+                "APIError",
+                message="Upstream error",
+                statusCode=503,
+                responseBody='{"type":"error","error":{"type":"overloaded_error"}}',
+            ),
+            "provider_overloaded",
+        ),
+        (_session_error("APIError", message="Overloaded"), "provider_overloaded"),
+        # A status that puts the request at fault is not overturned by the words.
+        (
+            _session_error("APIError", message="The server is overloaded", statusCode=401),
+            "provider_error",
+        ),
+        (_session_error("APIError", message="Not Found", statusCode=404), "provider_error"),
+        (_session_error("APIError", message="boom", statusCode="529"), "provider_error"),
+        (_session_error("UnknownError"), "provider_error"),
+    ],
+)
+def test_session_error_code_names_what_the_provider_answered(
+    error: dict[str, object], expected: str
+) -> None:
+    n = OpenCodeNormalizer()
+    n.set_session("sess-1")
+    n.begin_turn(uuid4())
+
+    failed = n.on_server_event(error)
+
+    assert [e.error_code for e in failed if isinstance(e, TurnFailedPayload)] == [expected]
+
+
+def test_session_error_message_is_redacted() -> None:
+    n = OpenCodeNormalizer()
+    n.set_redaction_patterns(("SECRET",))
+    n.set_session("sess-1")
+    n.begin_turn(uuid4())
+
+    failed = n.on_server_event(_session_error("APIError", message="401 for key SECRET"))
+
     assert [e.message for e in failed if isinstance(e, TurnFailedPayload)] == [
-        "ProviderAuthError: bad key"
+        "APIError: 401 for key ***"
     ]
 
 

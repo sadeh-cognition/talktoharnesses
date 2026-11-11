@@ -34,6 +34,7 @@ from tth_types.harness import (
     NetworkApprovalAction,
 )
 
+from tth_cursor.acp.jsonrpc import JsonRpcRemoteError
 from tth_cursor.acp.normalizer import (
     AcpSessionNormalizer,
     _optional_int,
@@ -338,7 +339,14 @@ def test_prompt_terminals_and_protocol_edges() -> None:
 
     n4 = _n()
     failed = n4.on_prompt_terminal("exploded", error_message="nope")
-    assert any(isinstance(e, TurnFailedPayload) and e.message == "nope" for e in failed)
+    assert [(e.error_code, e.message) for e in failed if isinstance(e, TurnFailedPayload)] == [
+        ("prompt_error", "nope")
+    ]
+
+    # Only the agent's own JSON-RPC error words a provider's failure.
+    n5 = _n()
+    unworded = n5.on_prompt_terminal("error", error_message="The model is overloaded")
+    assert [e.error_code for e in unworded if isinstance(e, TurnFailedPayload)] == ["prompt_error"]
 
     assert n4.note_seen_native("once") is False
     assert n4.note_seen_native("once") is True
@@ -591,3 +599,54 @@ def test_an_mcp_call_takes_its_name_from_the_permission_request() -> None:
     _answer(n, "mcp-1", title, ApprovalDecision.ALLOW_ONCE)
     # Cursor reports a rejected MCP call by its output.
     assert _completed(n, "mcp-1", rawOutput={"rejected": True}) == [(title, ToolOutcome.FAILURE)]
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (JsonRpcRemoteError(-32603, "The model is overloaded"), "provider_overloaded"),
+        # The reason an agent words only in the error's data.
+        (
+            JsonRpcRemoteError(
+                -32603, "Internal error", {"details": "The model is overloaded. Try again."}
+            ),
+            "provider_overloaded",
+        ),
+        (
+            JsonRpcRemoteError(-32603, "Internal error", {"error": {"type": "overloaded_error"}}),
+            "provider_overloaded",
+        ),
+        (JsonRpcRemoteError(-32603, "Internal error", {"details": "bad prompt"}), "prompt_error"),
+        (JsonRpcRemoteError(-32602, "Invalid params"), "prompt_error"),
+    ],
+)
+def test_a_prompt_the_agent_failed_names_an_overloaded_provider(
+    error: JsonRpcRemoteError, expected: str
+) -> None:
+    n = _n()
+
+    failed = n.on_prompt_terminal("error", remote_error=error)
+
+    assert [(e.error_code, e.message) for e in failed if isinstance(e, TurnFailedPayload)] == [
+        (expected, error.message)
+    ]
+
+
+def test_a_failed_prompt_message_is_redacted() -> None:
+    n = _n()
+    n.set_redaction_patterns(("SECRET",))
+    remote = n.on_prompt_terminal(
+        "error", remote_error=JsonRpcRemoteError(-32000, "401 for key SECRET")
+    )
+    n2 = _n()
+    n2.set_redaction_patterns(("SECRET",))
+    other = n2.on_prompt_terminal("error", error_message="bad header SECRET")
+    n3 = _n()
+    n3.set_redaction_patterns(("SECRET",))
+    refused = n3.on_prompt_terminal("refusal", error_message="refused SECRET")
+
+    assert [e.message for e in (*remote, *other, *refused) if isinstance(e, TurnFailedPayload)] == [
+        "401 for key [REDACTED]",
+        "bad header [REDACTED]",
+        "refused [REDACTED]",
+    ]

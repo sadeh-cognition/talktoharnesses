@@ -500,10 +500,7 @@ class GrokAdapter:
             await self._emit_prompt_outcome_unknown(exc.message)
             return
         except JsonRpcRemoteError as exc:
-            events = self._normalizer.on_prompt_terminal(
-                "error",
-                error_message=exc.message,
-            )
+            events = self._normalizer.on_prompt_terminal("error", remote_error=exc)
             await self._emit_many(events)
             return
         except DomainError as exc:

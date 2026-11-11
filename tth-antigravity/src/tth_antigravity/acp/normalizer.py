@@ -42,8 +42,10 @@ from tth_types.harness import (
     StructuredQuestionPayload,
     limit_tool_output_tail,
 )
+from tth_types.turn_failures import provider_failure_code
 from tth_types.usage import TurnUsage
 
+from tth_antigravity.acp.jsonrpc import JsonRpcRemoteError
 from tth_antigravity.acp.tool_calls import ToolCallState
 
 # Namespace for deriving stable UUIDs from native IDs within a session.
@@ -711,8 +713,17 @@ class AcpSessionNormalizer:
         stop_reason: str,
         *,
         error_message: str | None = None,
+        remote_error: JsonRpcRemoteError | None = None,
         usage: object = None,
     ) -> list[HarnessEvent]:
+        """End the turn on its prompt's outcome.
+
+        ``remote_error`` is the JSON-RPC error the agent answered the prompt
+        with, the one error that words a provider's failure; ``error_message``
+        is the text of any other.
+        """
+        if remote_error is not None:
+            error_message = remote_error.message
         turn_id = self._require_turn()
         events: list[HarnessEvent] = []
         usage_map = _as_dict(usage)
@@ -736,15 +747,22 @@ class AcpSessionNormalizer:
                 TurnFailedPayload(
                     turn_id=turn_id,
                     error_code="refusal",
-                    message=error_message or "model refused",
+                    message=str(self._redact(error_message or "model refused")),
                 )
             )
         else:
+            error_code = "prompt_error"
+            if remote_error is not None:
+                # An agent may answer "Internal error" and word the provider's
+                # reason in the error's data.
+                error_code = provider_failure_code(
+                    remote_error.message, detail=remote_error.data, otherwise=error_code
+                )
             events.append(
                 TurnFailedPayload(
                     turn_id=turn_id,
-                    error_code="prompt_error",
-                    message=error_message or stop_reason,
+                    error_code=error_code,
+                    message=str(self._redact(error_message or stop_reason)),
                 )
             )
         self.end_turn_context()

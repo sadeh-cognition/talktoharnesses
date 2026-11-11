@@ -28,6 +28,7 @@ from tth_types.harness import (
     WorkspaceGrant,
 )
 from tth_types.mcp import codex_mcp_overrides
+from tth_types.turn_failures import PROVIDER_ERROR, PROVIDER_OVERLOADED, provider_failure_code
 from tth_types.turn_model import TurnModels
 
 from tth_codex.harness.codex_home import CodexHomeGate
@@ -54,6 +55,41 @@ def _str_keyed(value: object) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
     return {str(k): v for k, v in cast(dict[object, object], value).items()}
+
+
+def _codex_error_info(info: object) -> tuple[str | None, int | None]:
+    """The name of a turn error's ``codexErrorInfo`` and the HTTP status it carries.
+
+    The SDK dumps a plain failure as its name (``serverOverloaded``) and one
+    that forwards the provider's HTTP status as that name over the status.
+    """
+    if isinstance(info, str):
+        return info, None
+    named = _str_keyed(info)
+    if named is None or len(named) != 1:
+        return None, None
+    ((name, raw_detail),) = named.items()
+    detail = _str_keyed(raw_detail) or {}
+    status = detail.get("http_status_code", detail.get("httpStatusCode"))
+    if isinstance(status, bool) or not isinstance(status, int):
+        return name, None
+    return name, status
+
+
+def _stream_failure_code(exc: Exception) -> str:
+    """The failed turn's code for a turn whose stream raised ``exc``.
+
+    The SDK names an overloaded server itself. Past that only a JSON-RPC
+    error words the provider's reason; the text of any other exception is
+    the adapter's own and names no provider failure.
+    """
+    from openai_codex.errors import JsonRpcError, is_retryable_error
+
+    if is_retryable_error(exc):
+        return PROVIDER_OVERLOADED
+    if isinstance(exc, JsonRpcError):
+        return provider_failure_code(exc.message, detail=exc.data)
+    return PROVIDER_ERROR
 
 
 def _codex_breakdown(token_usage: dict[str, Any], key: str) -> dict[str, Any]:
@@ -659,7 +695,7 @@ class CodexAdapter:
             logger.exception("codex stream failed")
             await self._emit_many(
                 self._normalizer.fail_active_turn(
-                    error_code="provider_error",
+                    error_code=_stream_failure_code(exc),
                     message=str(exc),
                 )
             )
@@ -707,6 +743,7 @@ class CodexAdapter:
                     "turn_id": str(turn.get("id") or ""),
                 }
             error = _str_keyed(turn.get("error")) or {}
+            error_info, error_http_status = _codex_error_info(error.get("codex_error_info"))
             return {
                 "method": "turnCompleted",
                 "thread_id": str(payload_dump.get("thread_id") or ""),
@@ -714,6 +751,8 @@ class CodexAdapter:
                 "status": str(turn.get("status") or "completed"),
                 "final_response": turn.get("final_response"),
                 "error_message": error.get("message"),
+                "error_info": error_info,
+                "error_http_status": error_http_status,
             }
         if method == "thread/tokenUsage/updated" and payload_dump is not None:
             token_usage = _str_keyed(payload_dump.get("token_usage")) or {}

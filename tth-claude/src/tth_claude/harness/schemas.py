@@ -105,6 +105,9 @@ class ClaudeResultMessage(BaseModel):
     model_usage: dict[str, Any] | None = None
     result: str | None = None
     errors: list[str] | None = None
+    # The HTTP status the provider answered the turn's last request with,
+    # when that answer ended the turn (404 for a model it does not serve).
+    api_error_status: int | None = None
 
 
 class ClaudeCommandLifecycle(BaseModel):

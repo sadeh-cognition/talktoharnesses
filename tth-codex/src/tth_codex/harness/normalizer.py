@@ -28,6 +28,7 @@ from tth_types.events import (
     TurnFailedPayload,
     TurnInterruptedPayload,
 )
+from tth_types.turn_failures import PROVIDER_OVERLOADED, provider_failure_code
 from tth_types.usage import TurnUsage
 
 from tth_codex.harness.schemas import (
@@ -46,6 +47,8 @@ from tth_codex.harness.schemas import (
 _NS = UUID("b8d4f0a2-3c5e-4f7a-9b1d-2e3f4a5b6c7d")
 
 _ITEM_TOOL_NAMES = {"command": "commandExecution", "file": "fileChange"}
+# What Codex names an overloaded provider in a failed turn's ``codexErrorInfo``.
+_SERVER_OVERLOADED = "serverOverloaded"
 
 
 def _difference(totals: dict[str, Any], baseline: dict[str, Any]) -> dict[str, int | None]:
@@ -58,6 +61,18 @@ def _difference(totals: dict[str, Any], baseline: dict[str, Any]) -> dict[str, i
         else:
             difference[name] = None
     return difference
+
+
+def _failed_turn_code(note: CodexTurnCompleted, reason: str) -> str:
+    """The failed turn's code: what Codex names the failure, else its words.
+
+    Codex names an overloaded provider itself and forwards the provider's
+    HTTP status where the failure carries one, so the wording is read only
+    when neither settles it.
+    """
+    if note.error_info == _SERVER_OVERLOADED:
+        return PROVIDER_OVERLOADED
+    return provider_failure_code(reason, http_status=note.error_http_status)
 
 
 def _stable_uuid(native_key: str) -> UUID:
@@ -164,7 +179,7 @@ class CodexNormalizer:
             TurnFailedPayload(
                 turn_id=self._active_turn_id,
                 error_code=error_code,
-                message=message,
+                message=self._redact(message),
             )
         )
         self._active_turn_id = None
@@ -285,7 +300,7 @@ class CodexNormalizer:
             return []
         return [
             ProviderWarningPayload(
-                message=note.message,
+                message=self._redact(note.message),
                 code="provider_retry" if note.will_retry else "provider_error",
             )
         ]
@@ -332,11 +347,12 @@ class CodexNormalizer:
                 )
             )
         elif status in {"failed", "error"}:
+            reason = note.error_message or "codex turn failed"
             events.append(
                 TurnFailedPayload(
                     turn_id=self._active_turn_id,
-                    error_code="provider_error",
-                    message=note.error_message or "codex turn failed",
+                    error_code=_failed_turn_code(note, reason),
+                    message=self._redact(reason),
                 )
             )
         else:

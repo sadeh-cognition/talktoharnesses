@@ -313,11 +313,31 @@ def test_raw_content_and_result_fields_are_preserved() -> None:
             "stop_reason": "end_turn",
             "total_cost_usd": 0.1,
             "modelUsage": {"claude": {"inputTokens": 3, "outputTokens": 1}},
+            "api_error_status": 404,
         }
     )
     assert isinstance(result, ClaudeResultMessage)
+    assert result.api_error_status == 404
     assert result.total_cost_usd == 0.1
     assert result.model_usage == {"claude": {"inputTokens": 3, "outputTokens": 1}}
+
+
+@pytest.mark.parametrize("status", ["404", 404.0, True, None, {"code": 404}])
+def test_a_result_status_that_is_no_number_names_none(status: object) -> None:
+    result = parse_native_frame(
+        {
+            "type": "result",
+            "subtype": "success",
+            "session_id": "s1",
+            "is_error": True,
+            "result": "boom",
+            "api_error_status": status,
+        }
+    )
+
+    assert isinstance(result, ClaudeResultMessage)
+    assert result.api_error_status is None
+    assert result.result == "boom"
 
 
 def test_a_conversation_reset_fails_the_session_plainly() -> None:

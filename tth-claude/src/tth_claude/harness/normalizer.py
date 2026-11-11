@@ -42,6 +42,7 @@ from tth_types.harness import (
     FileApprovalAction,
     StructuredQuestionPayload,
 )
+from tth_types.turn_failures import provider_failure_code
 from tth_types.usage import TurnUsage, UsageFields
 
 from tth_claude.harness.schemas import (
@@ -270,7 +271,7 @@ class ClaudeNormalizer:
                 TurnFailedPayload(
                     turn_id=self._active_turn_id,
                     error_code=error_code,
-                    message=message,
+                    message=self._redact(message),
                 )
             )
         self._active_turn_id = None
@@ -436,12 +437,14 @@ class ClaudeNormalizer:
                 TurnInterruptedPayload(turn_id=self._active_turn_id, reason="interrupted")
             )
         elif msg.is_error:
-            err = "; ".join(msg.errors or []) or "claude turn failed"
+            reason = _failure_reason(msg)
             events.append(
                 TurnFailedPayload(
                     turn_id=self._active_turn_id,
-                    error_code="provider_error",
-                    message=err,
+                    # The result names the provider's HTTP status when the
+                    # provider's answer ended the turn.
+                    error_code=provider_failure_code(reason, http_status=msg.api_error_status),
+                    message=self._redact(reason or _unworded_failure(msg)),
                 )
             )
         else:
@@ -496,6 +499,25 @@ class ClaudeNormalizer:
             if pattern:
                 out = out.replace(pattern, "***")
         return out
+
+
+def _failure_reason(msg: ClaudeResultMessage) -> str:
+    """What a failed result words as its reason, or nothing.
+
+    The CLI lists the prose of its own terminal errors (``error_max_turns``,
+    ``error_during_execution``) in ``errors``. A request the provider turned
+    away (a 404 for the model, say) ends in a ``success`` result that lists
+    none and words the reason as its text. Blank entries name no reason.
+    """
+    errors = [error.strip() for error in msg.errors or [] if error.strip()]
+    return "; ".join(errors) or (msg.result or "").strip()
+
+
+def _unworded_failure(msg: ClaudeResultMessage) -> str:
+    """The message of a failed result that words no reason: its subtype says why."""
+    if msg.subtype and msg.subtype != "success":
+        return f"claude turn failed: {msg.subtype}"
+    return "claude turn failed"
 
 
 def _approval_action(

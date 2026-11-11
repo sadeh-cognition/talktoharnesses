@@ -7,6 +7,7 @@ from typing import cast
 from uuid import uuid4
 
 import pytest
+from claude_agent_sdk import ResultError
 from tth_types.adapter import (
     HarnessInteractionRequest,
     HarnessSession,
@@ -532,6 +533,42 @@ async def test_a_failed_sdk_stream_fails_the_turn_and_is_read_again(
     client.result()
     events = await turn_events(adapter, session)
     assert texts(events) == ["back"]
+    await adapter.close(session)
+
+
+def _result_error(result: str, status: object) -> ResultError:
+    data = {"subtype": "success", "is_error": True, "result": result, "api_error_status": status}
+    return ResultError(result, data=data, exit_code=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        # The CLI's last error result, raised by the SDK as the CLI exits on it.
+        (_result_error("API Error: 529 Overloaded", 529), "provider_overloaded"),
+        (_result_error("API Error: Repeated 529 Overloaded errors", None), "provider_overloaded"),
+        (
+            _result_error("There's an issue with the selected model (claude-x).", 404),
+            "model_unavailable",
+        ),
+        (_result_error("API Error: 400 bad request", 400), "provider_error"),
+        # Any other exception's text is the adapter's own, not the provider's.
+        (ConnectionError("The server is overloaded"), "provider_error"),
+    ],
+)
+async def test_a_failed_sdk_stream_names_what_the_provider_turned_away(
+    failure: Exception, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, session, client = await scripted_session(monkeypatch)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
+
+    client.fail(failure)
+    events = await turn_events(adapter, session)
+
+    failed = events[-1]
+    assert isinstance(failed, TurnFailedPayload)
+    assert (failed.error_code, failed.message) == (expected, str(failure))
     await adapter.close(session)
 
 

@@ -20,7 +20,12 @@ from tth_types.adapter import (
 )
 from tth_types.enums import ApprovalDecision, ErrorCode, FileOperation, HarnessKind
 from tth_types.errors import DomainError
-from tth_types.events import AssistantMessageCompletedPayload, HarnessEvent, UsageUpdatedPayload
+from tth_types.events import (
+    AssistantMessageCompletedPayload,
+    HarnessEvent,
+    TurnFailedPayload,
+    UsageUpdatedPayload,
+)
 from tth_types.harness import (
     ApprovalRequestPayload,
     CommandApprovalAction,
@@ -95,6 +100,39 @@ def test_usage_is_per_turn_and_uses_counted_once_provider_values() -> None:
         usage = cast(UsageUpdatedPayload, events[0])
         assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (200, 20, 220)
         assert usage.cached_input_tokens == 1000
+
+
+@pytest.mark.parametrize(
+    ("params", "code", "message"),
+    [
+        ({"error": {"message": "the model returned no reply"}}, "provider_error", None),
+        ({"reason": "upstream closed"}, "provider_error", "upstream closed"),
+        ({}, "provider_error", "Muse turn failed"),
+        ({"error": {"message": "The model is overloaded"}}, "provider_overloaded", None),
+        (
+            {"error": {"message": "Internal error", "data": {"type": "overloaded_error"}}},
+            "provider_overloaded",
+            None,
+        ),
+        ({"error": {"message": "401 for key SECRET"}}, "provider_error", "401 for key [REDACTED]"),
+    ],
+)
+def test_failed_turn_names_its_reason_and_an_overloaded_provider(
+    params: dict[str, Any], code: str, message: str | None
+) -> None:
+    normalizer = MuseNormalizer()
+    normalizer.session_id = "session"
+    normalizer.patterns = ("SECRET",)
+    normalizer.begin_turn(uuid4())
+
+    terminal = normalizer.on_notification(
+        "turn/completed", {"sessionId": "session", "terminal": "failed", **params}
+    )
+
+    failed = terminal[-1]
+    assert isinstance(failed, TurnFailedPayload)
+    expected = message if message is not None else params["error"]["message"]
+    assert (failed.error_code, failed.message) == (code, expected)
 
 
 def test_terminal_aggregate_does_not_replace_counted_once_running_usage() -> None:

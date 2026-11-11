@@ -93,6 +93,11 @@ def parse_native_frame(raw: dict[str, Any]) -> NativeMessage | None:
             }
             if "modelUsage" in raw:
                 fields["model_usage"] = raw["modelUsage"]
+            status = fields.get("api_error_status")
+            if isinstance(status, bool) or not isinstance(status, int):
+                # Advisory: a status the CLI words another way names none,
+                # and must not cost the session its result.
+                fields.pop("api_error_status", None)
             return parse_claude_message(fields)
         if kind is None or kind == "stream_event":
             raise ValueError(f"unsupported claude message type: {kind!r}")

@@ -164,6 +164,136 @@ def test_thinking_tool_result_and_terminal_variants() -> None:
     assert _as_int("3") is None
 
 
+@pytest.mark.parametrize(
+    ("errors", "result", "expected"),
+    [
+        # CLI 2.1: a 404 ``model_not_found`` ends in a "success" result that
+        # is an error, lists no errors and carries the reason as its text.
+        (
+            None,
+            "There's an issue with the selected model (claude-x). It may not "
+            "exist or you may not have access to it. token SECRET",
+            "There's an issue with the selected model (claude-x). It may not "
+            "exist or you may not have access to it. token ***",
+        ),
+        (["boom", "bang"], "ignored", "boom; bang"),
+        (["boom SECRET"], None, "boom ***"),
+        (None, None, "claude turn failed"),
+        ([], "", "claude turn failed"),
+        # Blank entries and blank text name no reason.
+        (["", " "], "\n", "claude turn failed"),
+        (["", " boom "], None, "boom"),
+        ([""], " the text\n", "the text"),
+    ],
+)
+def test_failed_turn_message_names_the_reason(
+    errors: list[str] | None, result: str | None, expected: str
+) -> None:
+    n = ClaudeNormalizer()
+    n.set_redaction_patterns(("SECRET",))
+    n.set_session("sess-1")
+    n.begin_turn(uuid4())
+
+    events = n.finish_turn(
+        ClaudeResultMessage(
+            subtype="success",
+            session_id="sess-1",
+            is_error=True,
+            errors=errors,
+            result=result,
+        ),
+        interrupted=False,
+    )
+
+    failed = events[-1]
+    assert isinstance(failed, TurnFailedPayload)
+    assert failed.message == expected
+
+
+@pytest.mark.parametrize(
+    ("subtype", "errors", "expected"),
+    [
+        # A CLI error that words nothing still says which one it was.
+        ("error_max_turns", None, "claude turn failed: error_max_turns"),
+        ("error_max_budget_usd", [""], "claude turn failed: error_max_budget_usd"),
+        ("error_max_turns", ["Reached 5 turns"], "Reached 5 turns"),
+    ],
+)
+def test_failed_turn_without_a_worded_reason_names_its_subtype(
+    subtype: str, errors: list[str] | None, expected: str
+) -> None:
+    n = ClaudeNormalizer()
+    n.set_session("sess-1")
+    n.begin_turn(uuid4())
+
+    events = n.finish_turn(
+        ClaudeResultMessage(subtype=subtype, session_id="sess-1", is_error=True, errors=errors),
+        interrupted=False,
+    )
+
+    failed = events[-1]
+    assert isinstance(failed, TurnFailedPayload)
+    assert (failed.error_code, failed.message) == ("provider_error", expected)
+
+
+def test_a_turn_failed_outside_its_result_has_its_message_redacted() -> None:
+    n = ClaudeNormalizer()
+    n.set_redaction_patterns(("SECRET",))
+    n.set_session("sess-1")
+    n.begin_turn(uuid4())
+
+    events = n.fail_active_turn(
+        error_code="provider_error", message="bad header SECRET", interrupted=False
+    )
+
+    failed = events[-1]
+    assert isinstance(failed, TurnFailedPayload)
+    assert failed.message == "bad header ***"
+
+
+_MODEL_NOT_FOUND = (
+    "There's an issue with the selected model (claude-x). It may not exist or "
+    "you may not have access to it."
+)
+
+
+@pytest.mark.parametrize(
+    ("result", "api_error_status", "expected"),
+    [
+        (_MODEL_NOT_FOUND, 404, "model_unavailable"),
+        # A wrong gateway path is answered 404 too, and names no model.
+        ("API Error: 404 Not Found", 404, "provider_error"),
+        ("the provider's reason", 529, "provider_overloaded"),
+        ("the provider's reason", 500, "provider_error"),
+        ("the provider's reason", None, "provider_error"),
+        ("API Error: Repeated 529 Overloaded errors", None, "provider_overloaded"),
+        # A status that puts the request at fault is not overturned by the words.
+        ("API Error: 401 the server is overloaded", 401, "provider_error"),
+    ],
+)
+def test_failed_turn_code_names_a_request_the_provider_turned_away(
+    result: str, api_error_status: int | None, expected: str
+) -> None:
+    n = ClaudeNormalizer()
+    n.set_session("sess-1")
+    n.begin_turn(uuid4())
+
+    events = n.finish_turn(
+        ClaudeResultMessage(
+            subtype="success",
+            session_id="sess-1",
+            is_error=True,
+            result=result,
+            api_error_status=api_error_status,
+        ),
+        interrupted=False,
+    )
+
+    failed = events[-1]
+    assert isinstance(failed, TurnFailedPayload)
+    assert failed.error_code == expected
+
+
 def test_permission_request_mapping() -> None:
     n = ClaudeNormalizer()
     n.set_session("s")

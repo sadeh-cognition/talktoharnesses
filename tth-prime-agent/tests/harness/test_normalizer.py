@@ -2,7 +2,8 @@
 
 from uuid import uuid4
 
-from tth_types.events import ToolRequestedPayload, UsageUpdatedPayload
+import pytest
+from tth_types.events import ToolRequestedPayload, TurnFailedPayload, UsageUpdatedPayload
 
 from tth_prime_agent.harness.normalizer import PrimeAgentNormalizer
 
@@ -149,6 +150,35 @@ def test_errors_and_tool_arguments_are_redacted() -> None:
     assert pending == []
     assert terminal[-1].type == "turn_failed"
     assert terminal[-1].message == "assistant leaked ***"
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "message"),
+    [
+        ("rate limited", "provider_error", "rate limited"),
+        (None, "provider_error", "prime agent turn failed"),
+        ("The model is overloaded. Please try again later.", "provider_overloaded", None),
+        ('529 {"type":"error","error":{"type":"overloaded_error"}}', "provider_overloaded", None),
+    ],
+)
+def test_failed_turn_names_its_reason_and_an_overloaded_provider(
+    error: str | None, code: str, message: str | None
+) -> None:
+    normalizer = PrimeAgentNormalizer()
+    normalizer.begin_turn(uuid4())
+    normalizer.prompt_accepted()
+
+    normalizer.on_event(
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "error", "reason": "error", "error": error},
+        }
+    )
+    terminal = normalizer.on_event({"type": "agent_end"})
+
+    failed = terminal[-1]
+    assert isinstance(failed, TurnFailedPayload)
+    assert (failed.error_code, failed.message) == (code, message if message is not None else error)
 
 
 def test_auto_retry_keeps_turn_active_until_success() -> None:

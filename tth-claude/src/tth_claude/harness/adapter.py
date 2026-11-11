@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from uuid import UUID, uuid4
 
-from claude_agent_sdk import ClaudeSDKClient, PermissionUpdate
+from claude_agent_sdk import ClaudeSDKClient, PermissionUpdate, ResultError
 from claude_agent_sdk.types import PermissionRuleValue
 from tth_types.adapter import (
     HarnessInteractionRequest,
@@ -31,6 +31,7 @@ from tth_types.harness import (
     WorkspaceGrant,
 )
 from tth_types.mcp import claude_mcp_servers
+from tth_types.turn_failures import PROVIDER_ERROR, provider_failure_code
 
 from tth_claude.harness.compatibility import (
     ClaudeReleaseRecord,
@@ -61,6 +62,19 @@ _PermissionMode = Literal["default", "acceptEdits", "plan", "bypassPermissions"]
 _MODE_IDS = frozenset(mode.id for mode in CLAUDE_MODES)
 # Stream failures in a row (no message between them) the reader retries.
 _STREAM_RETRIES = 3
+
+
+def _stream_failure_code(exc: Exception) -> str:
+    """The failed turn's code for a turn whose message stream raised ``exc``.
+
+    The SDK raises the CLI's last error result as a ``ResultError`` when the
+    CLI exits on it; that one words the provider's reason and names its HTTP
+    status. The text of any other exception names no provider failure.
+    """
+    if isinstance(exc, ResultError):
+        reason = "; ".join(exc.errors) or exc.result or ""
+        return provider_failure_code(reason, http_status=exc.api_error_status)
+    return PROVIDER_ERROR
 
 
 def _claude_effort(value: str | None) -> _ClaudeEffort | None:
@@ -614,7 +628,7 @@ class ClaudeAdapter:
                 except Exception as exc:  # noqa: BLE001
                     failures += 1
                     logger.warning("claude message stream failed: %s", exc)
-                    self._lifecycle.fail("provider_error", str(exc), stop=True)
+                    self._lifecycle.fail(_stream_failure_code(exc), str(exc), stop=True)
                     if failures < _STREAM_RETRIES:
                         continue
                     raise DomainError(

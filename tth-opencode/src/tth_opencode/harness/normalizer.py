@@ -41,6 +41,7 @@ from tth_types.harness import (
     StructuredQuestionPayload,
     limit_tool_output_tail,
 )
+from tth_types.turn_failures import provider_failure_code
 from tth_types.usage import TurnUsage
 
 from tth_opencode.harness.schemas import OpenCodeStepFinishPart, parse_server_event
@@ -211,10 +212,19 @@ class OpenCodeNormalizer:
         name = str(typed.get("name") or "UnknownError")
         if name == "MessageAbortedError":
             return self._session_status({"status": "aborted"})
-        data = typed.get("data")
-        detail = cast(dict[str, object], data).get("message") if isinstance(data, dict) else None
+        # An ``APIError`` carries the provider's answer: the HTTP status and
+        # the response body beside OpenCode's own wording of it.
+        data = _mapping(typed.get("data"))
+        detail = data.get("message")
+        status = data.get("statusCode")
         return self._session_status(
-            {"status": "error"}, failure=f"{name}: {detail}" if detail else name
+            {"status": "error"},
+            failure=f"{name}: {detail}" if detail else name,
+            # The provider's words without OpenCode's error name before them.
+            failure_detail=[detail, data.get("responseBody")],
+            http_status=status
+            if isinstance(status, int) and not isinstance(status, bool)
+            else None,
         )
 
     def _record_message_model(self, props: dict[str, Any]) -> None:
@@ -483,7 +493,12 @@ class OpenCodeNormalizer:
         )
 
     def _session_status(
-        self, props: dict[str, Any], *, failure: str = "opencode session status failed"
+        self,
+        props: dict[str, Any],
+        *,
+        failure: str = "opencode session status failed",
+        failure_detail: object = None,
+        http_status: int | None = None,
     ) -> list[HarnessEvent]:
         if self._active_turn_id is None:
             return []
@@ -544,8 +559,10 @@ class OpenCodeNormalizer:
             events.append(
                 TurnFailedPayload(
                     turn_id=self._active_turn_id,
-                    error_code="provider_error",
-                    message=failure,
+                    error_code=provider_failure_code(
+                        failure, detail=failure_detail, http_status=http_status
+                    ),
+                    message=str(self._redact(failure)),
                 )
             )
             self._active_turn_id = None

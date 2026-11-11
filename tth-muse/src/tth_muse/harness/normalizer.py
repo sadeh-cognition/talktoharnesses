@@ -7,6 +7,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from tth_types import events as ev
 from tth_types.enums import ToolOutcome
+from tth_types.turn_failures import provider_failure_code
 from tth_types.usage import TurnUsage
 
 from tth_muse.shared.redaction import StreamingTextRedactor
@@ -274,17 +275,14 @@ class MuseNormalizer:
             elif terminal == "cancelled":
                 result.append(ev.TurnInterruptedPayload(turn_id=self.turn_id))
             elif terminal == "failed":
+                error = _dict(params.get("error"))
+                reason = str(error.get("message") or params.get("reason") or "Muse turn failed")
                 result.append(
                     ev.TurnFailedPayload(
                         turn_id=self.turn_id,
-                        error_code="provider_error",
-                        message=self.redact(
-                            str(
-                                _dict(params.get("error")).get("message")
-                                or params.get("reason")
-                                or "Muse turn failed"
-                            )
-                        ),
+                        # The error may word the provider's reason beside its message.
+                        error_code=provider_failure_code(reason, detail=error),
+                        message=self.redact(reason),
                     )
                 )
             else:
