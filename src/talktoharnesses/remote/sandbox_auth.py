@@ -156,6 +156,13 @@ class HostCredentials:
             )
         if self.api_keys or self.optional:
             return None
+        return self.missing()
+
+    def missing(self) -> DomainError:
+        """The kind has no credential here: names the login to create and the
+        variables to set. Also the answer for a login file that is there but
+        holds no login of the kind, which only reading it finds out."""
+        spec = AUTH_FILE_DEFAULTS[self.kind]
         default = str(self.default_auth_file) if self.default_auth_file is not None else None
         return _credential_error(
             {
@@ -166,7 +173,7 @@ class HostCredentials:
                 "auth_file_variable": spec.environment_variable,
                 "api_key_variables": list(self.api_key_variables),
             },
-            default,
+            self.auth_file or default,
         )
 
 

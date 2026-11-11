@@ -171,7 +171,11 @@ name companions. A sandbox of a kind added since the feature label
 (Antigravity) needs the image's `kind-<kind>` feature, and its preparation
 fails `gateway_outdated` otherwise (`kind_feature` in
 `src/talktoharnesses/remote/isolated_sandbox.py`; `deploy/gateway.Dockerfile`
-must list every such kind).
+must list every such kind). A Claude Code sandbox that runs on a login file
+needs the image's `claude-login-entry` feature the same way: an image built
+before the vault kept the `claudeAiOauth` entry alone refuses a login file that
+also holds the host's MCP server logins on every request, and the turn shows
+only a provider error.
 
 Several proxies can share one Docker daemon, each with its own database and
 `TTH_SANDBOX_STATE_DIR`. A scope's name hashes its policy, kind and roots, so

@@ -133,6 +133,22 @@ _UNKEPT_ID_TOKEN_PROVIDERS = frozenset({"google"})
 # agy keeps an RFC 3339 ``expiry`` next to its Google tokens; a refresh moves it
 # on. No other provider's ``expiry`` is rewritten.
 _RFC3339_EXPIRY_PROVIDERS = frozenset({"google"})
+# The entry of ``~/.claude/.credentials.json`` that holds Claude Code's own
+# Anthropic login.
+_CLAUDE_LOGIN_ENTRY = "claudeAiOauth"
+# Kinds whose login file also holds entries that are not the kind's own login,
+# with the name their errors use. The vault keeps the kind's own entries alone
+# (see ``CredentialVault._own_entries``).
+_SHARED_LOGIN_FILES = {
+    HarnessKind.PRIME_AGENT: "Prime Agent",
+    HarnessKind.CLAUDE: "Claude Code",
+}
+# How often a refresh takes the host's concurrent rewrite of the login file
+# into account before it writes regardless: the rotated tokens must be kept.
+_PERSIST_ATTEMPTS = 3
+
+# What tells one write of a file from the next: inode, mtime and size.
+FileStamp = tuple[int, int, int]
 
 
 def key_name(value: str) -> str:
@@ -141,6 +157,10 @@ def key_name(value: str) -> str:
 
 class UnsupportedCredential(ValueError):
     """The native credential format has not been admitted by the gateway."""
+
+
+class MissingLogin(UnsupportedCredential):
+    """The login file holds no login of the kind: its user has to sign in."""
 
 
 class CredentialVault:
@@ -217,22 +237,42 @@ class CredentialVault:
                 )
         return value
 
-    def _prime_agent_entries(self, document: Any) -> dict[str, Any]:
-        """Keep the providers a Prime Agent sandbox may reach from its login.
+    def _own_entry(self, name: str) -> bool:
+        if self.kind is HarnessKind.CLAUDE:
+            return name == _CLAUDE_LOGIN_ENTRY
+        return self._known_provider((name,)) is not None
+
+    def _own_entries(self, document: Any) -> Any:
+        """Keep the kind's own login from a login file it shares.
 
         ``~/.prime/agent/auth.json`` holds one entry per provider, and other
         providers' keys (Cursor's, for example) never enter the sandbox.
+        ``~/.claude/.credentials.json`` also holds ``mcpOAuth``: the host's
+        logins to its MCP servers and their OAuth discovery state (Claude Code
+        2.1.322 writes it for every plugin server, signed in or not). Those are
+        other providers' credentials, which the gateway cannot proxy, so they
+        never enter the sandbox, and their tokens never become Anthropic handles
+        a refresh could write an Anthropic token over.
+
+        A file without the kind's login is a missing login, not an unsupported
+        one. Claude Code alone runs on its API key then, with no login file in
+        the sandbox: a host that signed out keeps the file for its MCP servers.
         """
+        label = _SHARED_LOGIN_FILES.get(self.kind)
+        if label is None:
+            return document
         if not isinstance(document, dict):
-            raise UnsupportedCredential("The Prime Agent credential file is not supported.")
+            raise UnsupportedCredential(f"The {label} credential file is not supported.")
         entries = {
             str(name): entry
             for name, entry in cast(dict[str, Any], document).items()
-            if self._known_provider((str(name),)) is not None
+            if self._own_entry(str(name))
         }
-        if not entries:
-            raise UnsupportedCredential("The Prime Agent login has no supported provider.")
-        return entries
+        if entries:
+            return entries
+        if self.kind is HarnessKind.CLAUDE and self.api_keys:
+            return None
+        raise MissingLogin(f"The {label} credential file holds no {label} login.")
 
     def _known_provider(self, path: tuple[str, ...]) -> str | None:
         for part in path:
@@ -248,14 +288,28 @@ class CredentialVault:
         return None
 
     def snapshot(self) -> tuple[dict[str, str], Any | None]:
-        self._handles.clear()
+        """Read the host credentials again and hand out their handles.
+
+        The handles of the last good read stay in force when this one fails (a
+        torn read, a field not admitted yet): a token refresh in flight still
+        finds where to persist its rotated tokens. The caller is refused all
+        the same, by the raise.
+        """
+        previous = self._handles
+        self._handles = {}
+        try:
+            return self._snapshot()
+        except BaseException:
+            self._handles = previous
+            raise
+
+    def _snapshot(self) -> tuple[dict[str, str], Any | None]:
         env = {name: self._handle(value, (name,)) for name, value in self.api_keys.items()}
         document = None
         if self.auth_file is not None:
-            native = json.loads(self.auth_file.read_text())
-            if self.kind is HarnessKind.PRIME_AGENT:
-                native = self._prime_agent_entries(native)
-            document = self._virtualize(native)
+            native = self._own_entries(json.loads(self.auth_file.read_text()))
+            if native is not None:
+                document = self._virtualize(native)
         if self.cursor_login_file is not None and self.cursor_login_file.exists():
             login = CursorLoginTokens.model_validate_json(self.cursor_login_file.read_text())
             self._virtualize(login.model_dump(), ("cursor_login",))
@@ -353,7 +407,8 @@ class CredentialVault:
             return self._virtualize(login.model_dump(), ("cursor_login",))
         if not isinstance(document, dict) or self.auth_file is None:
             raise UnsupportedCredential("Unsupported token refresh response.")
-        native = json.loads(self.auth_file.read_text())
+        text, stamp = _read_stamped(self.auth_file)
+        native = json.loads(text)
         paths = {
             key_name(path[-1]): path
             for _, audience, path in self._handles.values()
@@ -419,7 +474,7 @@ class CredentialVault:
                         parent[field] = datetime.fromtimestamp(
                             time.time() + lifetime, tz=UTC
                         ).isoformat()
-        atomic_json(self.auth_file, native)
+        self._persist(native, json.loads(text), stamp)
         if rejected:
             # Field names only: values can be credentials.
             raise UnsupportedCredential(
@@ -427,13 +482,59 @@ class CredentialVault:
             )
         return output
 
+    def _persist(self, native: Any, read: Any, stamp: FileStamp) -> None:
+        """Write the refreshed login ``native`` over the file ``read`` at ``stamp``.
+
+        The refresh lock keeps other gateways out, not the host's own client,
+        which rewrites the file whenever it likes (Claude Code rotates its MCP
+        server logins there). When it did since ``stamp``, its file is taken as
+        it now stands and only the top-level entries this refresh changed are
+        written over it. What is left is the instant between the last check
+        and the rename; the host's client offers no lock to close it with.
+        """
+        assert self.auth_file is not None
+        for _ in range(_PERSIST_ATTEMPTS):
+            if atomic_write_text(self.auth_file, json.dumps(native), unchanged_since=stamp):
+                return
+            try:
+                text, stamp = _read_stamped(self.auth_file)
+                latest = json.loads(text)
+            except (OSError, ValueError):
+                # Unreadable for now: the rotated tokens still have to be kept.
+                break
+            if not isinstance(latest, dict) or not isinstance(native, dict):
+                continue
+            ours, before = cast(dict[str, Any], native), cast(dict[str, Any], read)
+            changed = {
+                name: entry
+                for name, entry in ours.items()
+                if name not in before or before[name] != entry
+            }
+            native, read = {**cast(dict[str, Any], latest), **changed}, latest
+        atomic_json(self.auth_file, native)
+
+
+def _file_stamp(status: os.stat_result) -> FileStamp:
+    return status.st_ino, status.st_mtime_ns, status.st_size
+
+
+def _read_stamped(path: Path) -> tuple[str, FileStamp]:
+    """The text of ``path`` and the stamp of the very file it was read from."""
+    with path.open(encoding="utf-8") as stream:
+        return stream.read(), _file_stamp(os.fstat(stream.fileno()))
+
 
 def atomic_json(path: Path, value: Any) -> None:
     atomic_write_text(path, json.dumps(value))
 
 
-def atomic_write_text(path: Path, text: str) -> None:
-    """Replace ``path`` with ``text`` atomically; a new file is its owner's only (0600)."""
+def atomic_write_text(path: Path, text: str, *, unchanged_since: FileStamp | None = None) -> bool:
+    """Replace ``path`` with ``text`` atomically; a new file is its owner's only (0600).
+
+    With ``unchanged_since``, the stamp ``path`` had when its content was read,
+    a file written since is left alone and the answer is False. The check comes
+    after the new text is on disk, right before the rename.
+    """
     temporary = path.with_name(path.name + "." + secrets.token_hex(8) + ".tmp")
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -441,6 +542,14 @@ def atomic_write_text(path: Path, text: str) -> None:
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
+        if unchanged_since is not None:
+            try:
+                current = _file_stamp(path.stat())
+            except OSError:
+                return False
+            if current != unchanged_since:
+                return False
         os.replace(temporary, path)
+        return True
     finally:
         temporary.unlink(missing_ok=True)

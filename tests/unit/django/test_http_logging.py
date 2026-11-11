@@ -12,6 +12,7 @@ from django.http import HttpRequest, HttpResponse
 from django.test import RequestFactory
 from loguru import logger as loguru_logger
 
+from talktoharnesses.django import http_logging
 from talktoharnesses.django.http_logging import (
     RequestResponseLoggingMiddleware,
     configure_logging,
@@ -68,6 +69,49 @@ def test_file_logging_has_bounded_rotation(
     file_options = add.call_args_list[1].kwargs
     assert file_options["rotation"] == "10 MB"
     assert file_options["retention"] == 5
+
+
+def test_logged_tracebacks_never_show_variable_values(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Loguru's default (diagnose=True) prints the value of every variable on a
+    # traceback line, so a credential held in a frame reached the logs.
+    def reject(login: dict[str, str]) -> None:
+        raise ValueError("unsupported field")
+
+    log_file = tmp_path / "tth.log"
+    sinks: list[int] = []
+    add, remove = loguru_logger.add, loguru_logger.remove
+
+    def recording_add(*args: Any, **kwargs: Any) -> int:
+        sinks.append(add(*args, **kwargs))
+        return sinks[-1]
+
+    # Keep the sinks and the stdlib logging setup other tests in this process
+    # rely on.
+    monkeypatch.setattr(loguru_logger, "remove", Mock())
+    monkeypatch.setattr(loguru_logger, "add", recording_add)
+    monkeypatch.setattr(http_logging, "intercept_stdlib_logging", Mock())
+    # Its own level: TTH_LOG_LEVEL in the environment must not filter the record.
+    configure_logging(level="DEBUG", log_file=log_file)
+    try:
+        login: dict[str, str] = {"accessToken": "-".join(["live", "access", "token"])}
+        try:
+            reject(login)
+        except ValueError:
+            loguru_logger.exception("sandbox preparation failed")
+    finally:
+        for sink in sinks:
+            remove(sink)
+
+    assert len(sinks) == 2
+    for logged in (capsys.readouterr().err, log_file.read_text()):
+        assert "sandbox preparation failed" in logged
+        assert "ValueError: unsupported field" in logged
+        assert "reject(login)" in logged
+        assert "live-access-token" not in logged
 
 
 def test_stdlib_records_reach_loguru_with_attribution_and_extras(

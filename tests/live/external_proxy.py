@@ -123,7 +123,7 @@ def provider_environment(kind: HarnessKind) -> ProxyEnvironment:
 _ECHO = {
     HarnessKind.CLAUDE: (
         ".credentials.json",
-        '{"access_token":"test-only"}',
+        '{"claudeAiOauth":{"accessToken":"test-only"}}',
         "tth_claude.testing:echo_adapter_factory",
     ),
     HarnessKind.OPENCODE: (

@@ -80,11 +80,15 @@ def configure_logging(
     resolved = (level or os.environ.get(LOG_LEVEL_ENV) or DEFAULT_LOG_LEVEL).upper()
     path = Path(log_file) if log_file is not None else Path.cwd() / LOG_FILE_NAME
     logger.remove()
-    logger.add(sys.stderr, level=resolved, format=LOG_FORMAT)
+    # ``diagnose=False`` on every sink: by default loguru annotates each
+    # traceback line with the values of the variables on it, which put a parsed
+    # login file's access token into the logs (2026-11-11).
+    logger.add(sys.stderr, level=resolved, format=LOG_FORMAT, diagnose=False)
     logger.add(
         str(path),
         level=resolved,
         format=LOG_FORMAT,
+        diagnose=False,
         enqueue=True,
         rotation="10 MB",
         retention=5,

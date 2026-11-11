@@ -121,7 +121,10 @@ Tuning environment:
   fails `gateway_outdated` otherwise), and the next preparation recreates a
   running gateway when the setting changes; reattaching keeps it. Only
   Antigravity sandboxes need a gateway image with the `kind-antigravity`
-  feature; their preparation fails with `gateway_outdated` otherwise. The
+  feature; their preparation fails with `gateway_outdated` otherwise. Claude
+  Code sandboxes that run on a login file need the `claude-login-entry`
+  feature the same way (an older gateway refuses a login file that also holds
+  the host's MCP server logins). The
   gateway never reads a policy's `providers`, so sandboxes of earlier kinds
   keep working on older gateway images even when the policy lists Antigravity.
   See [deployment guidance](../llm-wiki/wiki/operations/deployment.md).

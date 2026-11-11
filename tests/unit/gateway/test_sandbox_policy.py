@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -20,7 +21,12 @@ from tth_types.sandbox import (
 
 from talktoharnesses.command_policy import check_argv, check_command
 from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
-from talktoharnesses.gateway.credentials import CredentialVault, UnsupportedCredential, atomic_json
+from talktoharnesses.gateway.credentials import (
+    CredentialVault,
+    MissingLogin,
+    UnsupportedCredential,
+    atomic_json,
+)
 from talktoharnesses.gateway.routes import (
     META_GATEWAY_BASE,
     TokenExchange,
@@ -333,9 +339,16 @@ def test_credentials_are_scoped_and_refresh_is_persisted_without_disclosure(tmp_
 
 def test_unknown_secret_format_fails_closed(tmp_path: Path) -> None:
     path = tmp_path / "auth.json"
-    atomic_json(path, {"custom_password": "never-copy"})
-    with pytest.raises(UnsupportedCredential):
-        CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path).snapshot()
+    # Inside the login the vault keeps, and next to an API key: neither the
+    # entry filter nor another credential lets the unknown field through.
+    atomic_json(path, {"claudeAiOauth": {"accessToken": "real", "custom_password": "never-copy"}})
+    with_and_without_key: tuple[dict[str, str], ...] = ({}, {"ANTHROPIC_API_KEY": "real-key"})
+    for api_keys in with_and_without_key:
+        vault = CredentialVault(
+            kind=HarnessKind.CLAUDE, seed="scope", auth_file=path, api_keys=api_keys
+        )
+        with pytest.raises(UnsupportedCredential, match="unsupported field"):
+            vault.snapshot()
 
 
 @pytest.mark.parametrize(
@@ -395,6 +408,169 @@ def test_login_metadata_passes_through_and_tokens_become_handles(
     assert "real-" not in json.dumps(document)
 
 
+def test_claude_login_leaves_the_hosts_mcp_server_logins_out_of_the_sandbox(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / ".credentials.json"
+    # What Claude Code 2.1.322 writes for a plugin's MCP servers: discovery
+    # state for one it never signed in to, and tokens for one it did.
+    mcp_logins = {
+        "plugin:design:linear|638130d5ab3558f4": {
+            "serverName": "plugin:design:linear",
+            "serverUrl": "https://mcp.linear.app/mcp",
+            "accessToken": "",
+            "discoveryState": {
+                "authorizationServerUrl": "https://mcp.linear.app",
+                "oauthMetadataFound": True,
+                "authServerMetadataUrl": None,
+                "resourceMetadataUrl": "https://mcp.linear.app/.well-known/oauth-protected-resource",
+                "tokenlessRejectedAt": 1794431304073,
+            },
+        },
+        "plugin:design:slack|38801a7d845718b3": {
+            "serverName": "plugin:design:slack",
+            "serverUrl": "https://mcp.slack.com/mcp",
+            "accessToken": "real-slack-access",
+            "refreshToken": "real-slack-refresh",
+            "clientId": "client",
+            "issuer": "https://slack.com",
+            "redirectUri": "http://localhost:3118/callback",
+        },
+    }
+    atomic_json(
+        path,
+        {
+            "claudeAiOauth": {
+                "accessToken": "real-access",
+                "refreshToken": "real-refresh",
+                "expiresAt": 1792948223198,
+                "scopes": ["user:inference"],
+            },
+            "mcpOAuth": mcp_logins,
+        },
+    )
+    vault = CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path)
+    _, document = vault.snapshot()
+    assert document is not None
+    assert sorted(document) == ["claudeAiOauth"]
+    assert "real-" not in json.dumps(document)
+    assert vault.substitute(document["claudeAiOauth"]["accessToken"], "anthropic") == "real-access"
+
+    # A refresh rotates the Anthropic login alone: the host keeps its MCP
+    # server logins as they were.
+    response = vault.refreshed(
+        {"access_token": "rotated-access", "refresh_token": "rotated-refresh"}, "anthropic"
+    )
+    assert "rotated" not in json.dumps(response)
+    host = json.loads(path.read_text())
+    assert host["claudeAiOauth"]["accessToken"] == "rotated-access"
+    assert host["claudeAiOauth"]["refreshToken"] == "rotated-refresh"
+    assert host["mcpOAuth"] == mcp_logins
+
+    # A host that signed out keeps the file for its MCP servers: a missing
+    # login, and with an API key no login file for the sandbox at all.
+    atomic_json(path, {"mcpOAuth": mcp_logins})
+    with pytest.raises(MissingLogin, match="holds no Claude Code login"):
+        CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path).snapshot()
+    env, document = CredentialVault(
+        kind=HarnessKind.CLAUDE,
+        seed="scope",
+        auth_file=path,
+        api_keys={"ANTHROPIC_API_KEY": "real-key"},
+    ).snapshot()
+    assert document is None and list(env) == ["ANTHROPIC_API_KEY"]
+    atomic_json(path, ["claudeAiOauth"])
+    with pytest.raises(UnsupportedCredential, match="Claude Code credential file"):
+        CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path).snapshot()
+
+
+def test_a_failed_snapshot_keeps_the_handles_a_refresh_in_flight_needs(tmp_path: Path) -> None:
+    path = tmp_path / ".credentials.json"
+    login = {"claudeAiOauth": {"accessToken": "real-access", "refreshToken": "real-refresh"}}
+    atomic_json(path, login)
+    vault = CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path)
+    _, document = vault.snapshot()
+    assert document is not None
+    handle = document["claudeAiOauth"]["accessToken"]
+
+    # Another request re-reads the login while the host is rewriting it, or
+    # after it gained a field the vault does not admit: that request is refused.
+    for unreadable in ('{"claudeAiOauth": {"accessTok', json.dumps({"claudeAiOauth": {"x": "y"}})):
+        path.write_text(unreadable)
+        with pytest.raises(ValueError):
+            vault.snapshot()
+    atomic_json(path, login)
+
+    # The refresh already sent upstream still finds where its tokens belong.
+    assert vault.substitute(handle, "anthropic") == "real-access"
+    vault.refreshed(
+        {"access_token": "rotated-access", "refresh_token": "rotated-refresh"}, "anthropic"
+    )
+    assert json.loads(path.read_text())["claudeAiOauth"] == {
+        "accessToken": "rotated-access",
+        "refreshToken": "rotated-refresh",
+    }
+
+
+def test_a_refresh_keeps_what_the_host_wrote_to_the_login_file_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / ".credentials.json"
+    atomic_json(
+        path,
+        {
+            "claudeAiOauth": {
+                "accessToken": "real-access",
+                "refreshToken": "real-refresh",
+                "expiresAt": 1792948223198,
+            },
+            "mcpOAuth": {"slack": {"accessToken": "slack-access", "refreshToken": "slack-old"}},
+        },
+    )
+    vault = CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path)
+    vault.snapshot()
+    host_logins = {"slack": {"accessToken": "slack-access-2", "refreshToken": "slack-rotated"}}
+    fsync = os.fsync
+    host_writes: list[int] = []
+
+    def host_rewrites_first(descriptor: int) -> None:
+        # The host's Claude Code rotates an MCP server login, outside the
+        # refresh lock, after the gateway read the file and before it renames
+        # its own over it. The second time it writes again, to the same end.
+        fsync(descriptor)
+        if len(host_writes) < 2:
+            host_writes.append(descriptor)
+            host = json.loads(path.read_text())
+            host["mcpOAuth"] = host_logins
+            host["writes"] = len(host_writes)
+            path.write_text(json.dumps(host))
+
+    monkeypatch.setattr(os, "fsync", host_rewrites_first)
+    vault.refreshed(
+        {"access_token": "rotated-access", "refresh_token": "rotated-refresh", "expires_in": 3600},
+        "anthropic",
+    )
+
+    host = json.loads(path.read_text())
+    assert len(host_writes) == 2 and host["writes"] == 2
+    assert host["mcpOAuth"] == host_logins
+    assert host["claudeAiOauth"]["accessToken"] == "rotated-access"
+    assert host["claudeAiOauth"]["refreshToken"] == "rotated-refresh"
+    assert host["claudeAiOauth"]["expiresAt"] != 1792948223198
+    assert not list(tmp_path.glob("*.tmp"))
+
+    # A file the gateway cannot read back is no reason to lose the rotation.
+    def host_is_mid_write(descriptor: int) -> None:
+        del descriptor
+        path.write_text("{")
+
+    monkeypatch.setattr(os, "fsync", host_is_mid_write)
+    vault.refreshed(
+        {"access_token": "rotated-again", "refresh_token": "rotated-refresh-2"}, "anthropic"
+    )
+    assert json.loads(path.read_text())["claudeAiOauth"]["accessToken"] == "rotated-again"
+
+
 def test_prime_agent_login_keeps_only_providers_its_sandbox_may_reach(tmp_path: Path) -> None:
     path = tmp_path / "auth.json"
     team = {
@@ -420,9 +596,15 @@ def test_prime_agent_login_keeps_only_providers_its_sandbox_may_reach(tmp_path: 
     handle = document["prime-inference"]["key"]
     assert vault.substitute(handle, "prime") == "real-prime"
     assert "real-" not in json.dumps(document)
+    # No Prime entry is a missing login, with an API key too: Prime Agent
+    # reads its key from this file alone.
     atomic_json(path, {"cursor": {"type": "api_key", "key": "real-cursor"}})
-    with pytest.raises(UnsupportedCredential):
-        CredentialVault(kind=HarnessKind.PRIME_AGENT, seed="scope", auth_file=path).snapshot()
+    with_and_without_key: tuple[dict[str, str], ...] = ({}, {"PRIME_API_KEY": "real-key"})
+    for api_keys in with_and_without_key:
+        with pytest.raises(MissingLogin, match="holds no Prime Agent login"):
+            CredentialVault(
+                kind=HarnessKind.PRIME_AGENT, seed="scope", auth_file=path, api_keys=api_keys
+            ).snapshot()
 
 
 def _agy_login(path: Path) -> None:

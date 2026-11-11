@@ -99,6 +99,9 @@ def test_asgi_import_enables_telemetry_and_keeps_log_sinks(tmp_path: Path) -> No
         "from loguru import logger\n"
         "sinks = [repr(h) for h in logger._core.handlers.values()]\n"
         "assert any('LoggingHandler' in s for s in sinks), sinks\n"
+        # No sink, the exporter's included, prints variable values in tracebacks.
+        "handlers = logger._core.handlers.values()\n"
+        "assert not any(h._exception_formatter._diagnose for h in handlers), sinks\n"
         "import logging\n"
         "names = [type(h).__name__ for h in logging.getLogger().handlers]\n"
         "assert 'LoggingHandler' in names, names\n"

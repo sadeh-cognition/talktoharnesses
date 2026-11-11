@@ -97,12 +97,15 @@ def configure_opentelemetry(service_name: str | None = None, *, log_level: str =
     logger_provider.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter()))
     set_logger_provider(logger_provider)
     # No enqueue on this sink: the handler must capture the active span
-    # context at emit time to correlate logs with traces.
+    # context at emit time to correlate logs with traces. ``diagnose=False``
+    # as on the sinks of configure_logging(): loguru appends the traceback to
+    # the exported body, and it must not carry variable values.
     loguru_logger.add(
         LoggingHandler(logger_provider=logger_provider),
         level=log_level,
         filter=_exclude_opentelemetry_records,
         format="{message}",
+        diagnose=False,
     )
 
     # Library modules log through stdlib logging, which loguru never sees;

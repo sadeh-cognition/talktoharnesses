@@ -19,7 +19,12 @@ from tth_types.errors import DomainError
 from tth_types.harness import HarnessMcpServer, WorkspaceGrant
 from tth_types.sandbox import SandboxPolicyRevision
 
-from talktoharnesses.gateway.credentials import CredentialVault, UnsupportedCredential, atomic_json
+from talktoharnesses.gateway.credentials import (
+    CredentialVault,
+    MissingLogin,
+    UnsupportedCredential,
+    atomic_json,
+)
 from talktoharnesses.gateway.routes import GATEWAY_HOST, GATEWAY_PORT
 from talktoharnesses.remote import custom_images, docker_ops, sandbox_auth, sandbox_rtk
 from talktoharnesses.remote.host_paths import HostPaths
@@ -52,6 +57,12 @@ CA_MOUNT_PATHS = ("/etc/tth/ca.pem", "/etc/ssl/certs/ca-certificates.crt")
 GATEWAY_FEATURES_LABEL = "io.talktoharnesses.gateway-features"
 LOCAL_SERVICES_FEATURE = "local-services"
 DENIED_PATHS_FEATURE = "denied-paths"
+# Claude Code 2.1.322 keeps the host's MCP server logins next to its own in
+# ~/.claude/.credentials.json. A gateway built before the vault left them out
+# refuses the whole file on every request, with nothing but a provider error
+# in the turn. The file can gain them at any time, so every Claude Code sandbox
+# that runs on a login file needs this feature.
+CLAUDE_LOGIN_ENTRY_FEATURE = "claude-login-entry"
 # The kinds every gateway image serves. A gateway parses its configuration
 # strictly, so one built before a later kind refuses a sandbox of that kind;
 # a later kind's image feature is kind_feature(kind).
@@ -310,7 +321,9 @@ class IsolatedSandbox(SandboxManager):
             return "127.0.0.1", int(published[0]["HostPort"])
         return self.layout.gateway, GATEWAY_PORT
 
-    def _ensure_gateway_image(self, client: Any, kind: HarnessKind) -> None:
+    def _ensure_gateway_image(
+        self, client: Any, kind: HarnessKind, auth_file: str | None = None
+    ) -> None:
         from docker.errors import ImageNotFound
 
         try:
@@ -347,6 +360,8 @@ class IsolatedSandbox(SandboxManager):
         ]
         if (feature := kind_feature(kind)) is not None:
             required.append(feature)
+        if kind is HarnessKind.CLAUDE and auth_file is not None:
+            required.append(CLAUDE_LOGIN_ENTRY_FEATURE)
         if required:
             labels: dict[str, str] = (
                 client.images.get(self.gateway_image).attrs["Config"].get("Labels") or {}
@@ -406,7 +421,7 @@ class IsolatedSandbox(SandboxManager):
         with self.layout.locked():
             self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
             client = self._docker_client(kind)
-            self._ensure_gateway_image(client, kind)
+            self._ensure_gateway_image(client, kind, auth_file)
             identity_path = self.state / "identity.json"
             if not identity_path.exists():
                 atomic_json(
@@ -422,6 +437,10 @@ class IsolatedSandbox(SandboxManager):
             )
             try:
                 virtual_env, virtual_auth = vault.snapshot()
+            except MissingLogin as exc:
+                # The file is there, the kind's login in it is not: the fix is
+                # the one for a host that never signed in.
+                raise credentials.missing() from exc
             except (OSError, ValueError, UnsupportedCredential) as exc:
                 raise DomainError(
                     ErrorCode.CREDENTIAL_PROXY_UNSUPPORTED,

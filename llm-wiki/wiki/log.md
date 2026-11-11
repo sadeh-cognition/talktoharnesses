@@ -2211,3 +2211,39 @@ and the command-processor answer tests keep their names in
 - Updated [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md).
 - Checked against repository baseline
   `15bdce2f312b532a5b3e67f9746b88fc4786b8f0`, with the change uncommitted.
+
+## [2026-11-11] fix | Claude Code logins with MCP server logins, and tracebacks without values
+
+- Claude Code 2.1.322 writes `mcpOAuth` into `~/.claude/.credentials.json`:
+  the host's MCP server logins and their OAuth discovery state. The vault
+  refused the whole login on its fields (`serverName` first), so every Claude
+  Code sandbox start failed `credential_proxy_unsupported` (Agentbahn runs
+  119, 120 and 123). The vault now seeds a Claude Code sandbox with the
+  `claudeAiOauth` entry alone; a refresh keeps the host's other entries, as
+  the host last wrote them when it rewrote the file during the refresh.
+- A login file without the kind's login (Claude Code, Prime Agent) is a
+  missing login: the start fails `credential_missing` instead of
+  `credential_proxy_unsupported`, and a Claude Code sandbox with an
+  `ANTHROPIC_API_KEY` starts on the key with no login file seeded.
+- A snapshot that fails keeps the handles of the last good read, so a token
+  refresh in flight still persists its rotated tokens.
+- A Claude Code sandbox on a login file needs a gateway image with the new
+  `claude-login-entry` feature and fails `gateway_outdated` on an older one,
+  instead of a provider error on every turn.
+- The failure's traceback logged the start of the host's Claude access token:
+  loguru's default `diagnose=True` prints the values of the variables on each
+  traceback line. The host's three loguru sinks (stderr, the log file, the
+  log exporter) now pass `diagnose=False`. The two lines in the host's
+  `talktoharnesses.log` were masked in place; the token itself is only
+  retired by signing in again on the host.
+- The credential-free echo gates seeded a flat Claude login the vault no
+  longer admits; `tests/live/external_proxy.py` now seeds a `claudeAiOauth`
+  entry.
+- Unit tests only; no live gate was rerun. The scope gateway image has to be
+  rebuilt for the vault change (`deploy/build-splits.sh`), and the proxy
+  restarted for both.
+- Updated [Project sandbox policies](requirements/project-sandbox-policies.md),
+  [Deployment](operations/deployment.md) and
+  [Observability](architecture/observability.md).
+- Checked against repository baseline
+  `695e9f02909b58bdcb213a7f98235a246eb263ec`, with the change uncommitted.

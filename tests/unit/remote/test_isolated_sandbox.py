@@ -14,10 +14,12 @@ from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError, public_message
 from tth_types.sandbox import LocalService, SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
 
+from talktoharnesses.gateway.credentials import MissingLogin
 from talktoharnesses.gateway.server import GatewayConfig
 from talktoharnesses.remote import custom_images, docker_ops
 from talktoharnesses.remote.host_paths import HostPathMap, HostPaths
 from talktoharnesses.remote.isolated_sandbox import (
+    CLAUDE_LOGIN_ENTRY_FEATURE,
     DENIED_PATHS_FEATURE,
     GATEWAY_FEATURES_LABEL,
     LOCAL_SERVICES_FEATURE,
@@ -721,6 +723,54 @@ def test_kind_without_any_credential_names_the_fixes(
     assert error.message == f"{public} ({expected})"
 
 
+def test_a_claude_login_file_needs_a_gateway_that_keeps_only_the_claude_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    login = tmp_path / ".credentials.json"
+    # A host that signed out of Claude Code but not of its MCP servers.
+    login.write_text('{"mcpOAuth": {"slack": {"serverName": "slack", "accessToken": "real"}}}')
+    manager = _credential_scope(
+        tmp_path,
+        SandboxConfig(
+            auth_files={HarnessKind.CLAUDE: str(login)},
+            env_passthrough={HarnessKind.CLAUDE: ("ANTHROPIC_API_KEY",)},
+        ),
+    )
+    client: Any = Mock()
+    monkeypatch.setattr(manager, "_docker_client", _returning(client))
+    earlier = f"{LOCAL_SERVICES_FEATURE},{DENIED_PATHS_FEATURE},kind-antigravity"
+
+    # A gateway built before the vault left the other entries out refuses the
+    # whole file on every request: the start says to rebuild it instead.
+    client.images.get.return_value.attrs = {"Config": {"Labels": {GATEWAY_FEATURES_LABEL: earlier}}}
+    with pytest.raises(DomainError) as outdated:
+        manager._ensure_container(HarnessKind.CLAUDE, "control")
+    assert outdated.value.details == {"kind": "claude", "reason": "gateway_outdated"}
+    assert CLAUDE_LOGIN_ENTRY_FEATURE in str(outdated.value)
+    # Without a login file that gateway reads nothing it would refuse.
+    manager._ensure_gateway_image(client, HarnessKind.CLAUDE)
+    manager._ensure_gateway_image(client, HarnessKind.CODEX, str(login))
+
+    # The file holds no Claude Code login: the fix is to sign in, as for a
+    # host without the file, and no container was started for it.
+    client.images.get.return_value.attrs = {
+        "Config": {"Labels": {GATEWAY_FEATURES_LABEL: f"{earlier},{CLAUDE_LOGIN_ENTRY_FEATURE}"}}
+    }
+    with pytest.raises(DomainError) as missing:
+        manager._ensure_container(HarnessKind.CLAUDE, "control")
+    error = missing.value
+    assert error.code is ErrorCode.SANDBOX_UNAVAILABLE
+    assert error.details["reason"] == "credential_missing"
+    public = public_message(error.code, details=error.details)
+    assert public.startswith("no claude credentials on the TalkToHarnesses host: log in")
+    assert public.endswith("or set ANTHROPIC_API_KEY")
+    # The host log names the file that was read; clients never see its path.
+    assert error.message == f"{public} ({login})"
+    assert isinstance(error.__cause__, MissingLogin)
+    client.containers.run.assert_not_called()
+
+
 def test_api_key_alone_is_enough() -> None:
     config = SandboxConfig(
         env_passthrough={HarnessKind.CLAUDE: ("ANTHROPIC_API_KEY", "TTH_SPLIT_ADAPTER_FACTORY")}
@@ -1150,6 +1200,7 @@ def test_the_gateway_image_offers_the_feature_of_every_kind() -> None:
     for kind in HarnessKind:
         feature = kind_feature(kind)
         assert feature is None or feature in offered, kind
+    assert CLAUDE_LOGIN_ENTRY_FEATURE in offered
 
 
 async def test_workspace_setup_runs_only_where_the_scope_binds_writable(
