@@ -303,7 +303,9 @@ async def test_a_keyed_harness_reattaches_to_its_own_scope(
     configuration = codex(revision, root, isolation_key="person-1")
     asked: list[str] = []
 
-    async def running_endpoint(self: IsolatedSandbox, kind: HarnessKind) -> None:
+    async def running_endpoint(
+        self: IsolatedSandbox, kind: HarnessKind, *, require_ready: bool = True
+    ) -> None:
         asked.append(self.name)
 
     monkeypatch.setattr(IsolatedSandbox, "running_endpoint", running_endpoint)

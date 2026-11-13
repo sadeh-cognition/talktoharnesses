@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -590,6 +590,9 @@ async def test_switch_claimed_while_busy_is_released_to_accepted(tmp_path: Path)
         tuple(running.state.commands.values()),
     )
 
+    # The worker that runs the turn owns the conversation: a command's claim
+    # never takes over one with a delivery in flight.
+    persistence.ownership[cid] = ("worker-1", 1, datetime.now(UTC) + timedelta(hours=1))
     claimed = await _claim(persistence, CommandKind.SWITCH_HARNESS)
     service.processor._worker_id = "worker-1"
     created = len(adapters)

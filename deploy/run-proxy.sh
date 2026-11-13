@@ -3,7 +3,8 @@
 #
 #   deploy/run-proxy.sh [start]  build tth-proxy:$TAG from this tree and (re)start the
 #                                container when its image or its run settings changed
-#   deploy/run-proxy.sh stop     stop it gracefully: shutdown settles in-flight turns
+#   deploy/run-proxy.sh stop     stop it gracefully: turns in flight keep running in
+#                                their sandboxes for the next start to reattach to
 #   deploy/run-proxy.sh logs     follow its output
 #
 # It mounts what deploy/README.md ("Running the proxy in a container") lists: the
@@ -230,7 +231,8 @@ if [[ $current == "true $fingerprint" ]]; then
     exit 0
 fi
 if [[ -n $current ]]; then
-    # Gracefully, so shutdown settles in-flight turns and releases the worker lease.
+    # Gracefully, so shutdown releases the worker lease and leaves the turns in
+    # flight running in their sandboxes; the new container reattaches to them.
     docker stop --time 45 "$name" >/dev/null
     docker rm "$name" >/dev/null
 elif curl --fail --silent --max-time 1 "${url}health" >/dev/null; then

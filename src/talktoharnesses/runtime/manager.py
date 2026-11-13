@@ -5,18 +5,23 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
-from typing import Literal, Protocol, cast
+from typing import Literal, cast
 from uuid import UUID, uuid4
 
 from talktoharnesses.application.faults import FaultCallback, FaultPoint, checkpoint
 from talktoharnesses.application.observability import get_observability
 from talktoharnesses.application.persistence import Persistence
 from talktoharnesses.domain.enums import ErrorCode, HarnessKind, ProcessStatus, RecoveryReasonCode
-from talktoharnesses.domain.errors import DomainError, public_message
+from talktoharnesses.domain.errors import (
+    DomainError,
+    SandboxReplacementDeferred,
+    not_attempted,
+    public_message,
+)
 from talktoharnesses.domain.events import (
     ConversationEvent,
     EventPayload,
@@ -35,7 +40,6 @@ from talktoharnesses.domain.models import (
     HarnessConfiguration,
     LaunchSnapshot,
     ProcessRecord,
-    SplitStreamCursor,
 )
 from talktoharnesses.domain.transitions import (
     ConversationState,
@@ -52,11 +56,10 @@ from talktoharnesses.providers.adapter import (
     HarnessInteractionRequest,
     HarnessSession,
     ResumeSessionRequest,
-    SplitStreamAdapter,
     StartSessionRequest,
     TurnRequest,
 )
-from talktoharnesses.providers.registry import AdapterRegistry
+from talktoharnesses.providers.registry import AdapterRegistry, release_probe_adapter
 from talktoharnesses.runtime.events import (
     ProcessEvent,
     ProcessExitedEvent,
@@ -64,8 +67,11 @@ from talktoharnesses.runtime.events import (
     ProcessSilenceWarningEvent,
     ProcessStderrTruncatedEvent,
 )
+from talktoharnesses.runtime.managed_runtime import ManagedRuntime as ManagedRuntime
+from talktoharnesses.runtime.managed_runtime import SupervisedProcess as SupervisedProcess
 from talktoharnesses.runtime.paths import resolve_directory
 from talktoharnesses.runtime.policy import RuntimePolicy
+from talktoharnesses.runtime.split_sessions import SplitSessions, import_seen, with_stream_start
 from talktoharnesses.runtime.workspace_setup import WorkspaceSetupRecorder, prepare_workspace
 
 logger = logging.getLogger(__name__)
@@ -73,45 +79,6 @@ logger = logging.getLogger(__name__)
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
-
-
-def _empty_tasks() -> list[asyncio.Task[None]]:
-    return []
-
-
-class SupervisedProcess(Protocol):
-    """Surface RuntimeManager reads from a supervised process.
-
-    Satisfied by the local ``ProcessHandle`` and by ``RemoteProcessHandle``
-    (a mirror of a split-service-supervised process).
-    """
-
-    @property
-    def pid(self) -> int | None: ...
-
-    @property
-    def returncode(self) -> int | None: ...
-
-    @property
-    def redacted_stderr_tail(self) -> str: ...
-
-    @property
-    def forced(self) -> bool: ...
-
-    @property
-    def forced_reason(self) -> str | None: ...
-
-    @property
-    def stderr_truncated(self) -> bool: ...
-
-    @property
-    def retained_stderr_bytes(self) -> int: ...
-
-    def events(self) -> AsyncIterator[ProcessEvent]: ...
-
-    async def close(self) -> None: ...
-
-    async def force_terminate(self, *, reason: str | None = "forced") -> None: ...
 
 
 def _remote_process_handle(adapter: HarnessAdapter) -> SupervisedProcess | None:
@@ -147,20 +114,6 @@ def _startup_failed(conversation_id: UUID) -> DomainError:
     )
 
 
-def _import_remote_seen(
-    adapter: HarnessAdapter,
-    seen_native_ids: frozenset[str],
-    seen_stream_offsets: frozenset[str],
-) -> None:
-    """Seed a split adapter's dedupe state before session create.
-
-    The split must import seen sets before ``resume`` so replayed native events
-    are deduplicated at the source.
-    """
-    if isinstance(adapter, SplitStreamAdapter):
-        adapter.import_seen(seen_native_ids, seen_stream_offsets)
-
-
 def _map_resume_reason(exc: DomainError) -> RecoveryReasonCode:
     if exc.code is ErrorCode.PROVIDER_INCOMPATIBLE:
         message = exc.message
@@ -177,24 +130,6 @@ class _LaunchPlan:
     """Adapter prepared for a live or candidate start (remote splits own spawn)."""
 
     adapter: HarnessAdapter
-
-
-@dataclass
-class ManagedRuntime:
-    conversation_id: UUID
-    owner_id: str
-    adapter: HarnessAdapter
-    session: HarnessSession
-    process: SupervisedProcess | None
-    process_record: ProcessRecord
-    launch: LaunchSnapshot
-    worker_id: str | None = None
-    fence: int | None = None
-    tasks: list[asyncio.Task[None]] = field(default_factory=_empty_tasks)
-    closing: bool = False
-    closed: bool = False
-    terminal_persisted: bool = False
-    stderr_truncation_persisted: bool = False
 
 
 class RuntimeManager:
@@ -228,6 +163,7 @@ class RuntimeManager:
         self._shutting_down = False
         self._idle_tasks: dict[UUID, asyncio.Task[None]] = {}
         self._startup_tasks: set[asyncio.Task[object]] = set()
+        self.split_sessions = SplitSessions(self, persistence, self._policy, self._clock)
 
     def _lock_for(self, conversation_id: UUID) -> asyncio.Lock:
         lock = self._locks.get(conversation_id)
@@ -292,11 +228,13 @@ class RuntimeManager:
     ) -> LaunchSnapshot:
         """Probe and build a prospective launch snapshot without mutating bindings."""
         plan = self._plan_launch(configuration=configuration)
-        return await self._probe_and_build_launch(
-            plan,
-            configuration=configuration,
-            adapter_version=adapter_version,
-        )
+        try:
+            return await self._probe_and_build_launch(
+                plan, configuration=configuration, adapter_version=adapter_version
+            )
+        finally:
+            # No session follows; a remote adapter would keep its scope in use.
+            await release_probe_adapter(plan.adapter)
 
     async def resume_for_recovery(
         self,
@@ -316,7 +254,13 @@ class RuntimeManager:
         Never attaches to a prior PID. Commits lifecycle under the fence before
         installing the runtime into the live map.
         """
-        async with self._recovery_slot(conversation_id, configuration, expected_binding_kind):
+        if configuration.kind != expected_binding_kind:
+            raise DomainError(
+                ErrorCode.INVALID_STATE,
+                RecoveryReasonCode.INVARIANT_FAILURE.value,
+                details={"conversation_id": str(conversation_id)},
+            )
+        async with self._recovery_slot(conversation_id):
             return await self._resume_for_recovery_locked(
                 conversation_id=conversation_id,
                 owner_id=owner_id,
@@ -329,16 +273,11 @@ class RuntimeManager:
             )
 
     @contextlib.asynccontextmanager
-    async def _recovery_slot(
-        self,
-        conversation_id: UUID,
-        configuration: HarnessConfiguration,
-        expected_binding_kind: HarnessKind,
-    ) -> AsyncGenerator[None]:
+    async def _recovery_slot(self, conversation_id: UUID) -> AsyncGenerator[None]:
         """Hold a startup slot and the conversation lock for one recovery runtime.
 
-        Refuses during shutdown, at capacity, when the conversation already has
-        a runtime, or when the binding changed harness kind.
+        Refuses during shutdown, at capacity, and when the conversation
+        already has a runtime.
         """
         task = asyncio.current_task()
         assert task is not None
@@ -356,127 +295,10 @@ class RuntimeManager:
                         "conversation already has an active runtime",
                         details={"conversation_id": str(conversation_id)},
                     )
-                if configuration.kind != expected_binding_kind:
-                    raise DomainError(
-                        ErrorCode.INVALID_STATE,
-                        RecoveryReasonCode.INVARIANT_FAILURE.value,
-                        details={"conversation_id": str(conversation_id)},
-                    )
                 yield
         finally:
             async with self._global_lock:
                 self._startup_tasks.discard(task)
-
-    async def reattach_for_recovery(
-        self,
-        conversation_id: UUID,
-        owner_id: str,
-        configuration: HarnessConfiguration,
-        cursor: SplitStreamCursor,
-        *,
-        worker_id: str,
-        fence: int,
-        expected_binding_kind: HarnessKind,
-    ) -> ManagedRuntime:
-        """Take over the split session that outlived the previous proxy process.
-
-        The harness never stopped, so nothing is resumed and no session event
-        is committed: a new process row records this incarnation, and the event
-        pump replays the split frames after ``cursor``. A failure closes the
-        split session, so a following native resume starts clean.
-        """
-        async with self._recovery_slot(conversation_id, configuration, expected_binding_kind):
-            return await self._reattach_for_recovery_locked(
-                conversation_id=conversation_id,
-                owner_id=owner_id,
-                configuration=configuration,
-                cursor=cursor,
-                worker_id=worker_id,
-                fence=fence,
-            )
-
-    async def _reattach_for_recovery_locked(
-        self,
-        *,
-        conversation_id: UUID,
-        owner_id: str,
-        configuration: HarnessConfiguration,
-        cursor: SplitStreamCursor,
-        worker_id: str,
-        fence: int,
-    ) -> ManagedRuntime:
-        state = await self._persistence.get_worker_snapshot(conversation_id)
-        binding = state.binding
-        if binding is None or binding.id != cursor.binding_id:
-            raise DomainError(
-                ErrorCode.INVALID_STATE,
-                "split cursor belongs to another binding",
-                details={"conversation_id": str(conversation_id)},
-            )
-        launch = binding.launch_snapshot
-        if launch is None:
-            raise DomainError(
-                ErrorCode.INVALID_STATE,
-                "binding has no launch snapshot",
-                details={"conversation_id": str(conversation_id)},
-            )
-        plan = self._plan_launch(configuration=configuration)
-        if not isinstance(plan.adapter, SplitStreamAdapter):
-            raise DomainError(
-                ErrorCode.INVALID_STATE,
-                "adapter cannot reattach a split session",
-                details={"conversation_id": str(conversation_id)},
-            )
-        plan.adapter.import_seen(state.seen_native_ids, state.seen_stream_offsets)
-        session = HarnessSession(
-            conversation_id=conversation_id,
-            binding_id=binding.id,
-            kind=binding.kind,
-            native_session_id=binding.native_session_id,
-            model=configuration.model,
-            mode=configuration.mode,
-            effort=configuration.effort,
-            session_model=binding.session_model,
-        )
-        try:
-            await plan.adapter.reattach(session, configuration=configuration, cursor=cursor)
-            process_record = ProcessRecord(
-                conversation_id=conversation_id,
-                binding_id=binding.id,
-                status=ProcessStatus.RUNNING,
-                started_at=self._clock(),
-            )
-            await self._persistence.commit_runtime_lifecycle(
-                conversation_id,
-                state.conversation.version,
-                state,
-                process_record,
-                launch,
-                (),
-                worker_id=worker_id,
-                fence=fence,
-            )
-            return self._install_runtime(
-                ManagedRuntime(
-                    conversation_id=conversation_id,
-                    owner_id=owner_id,
-                    adapter=plan.adapter,
-                    session=session,
-                    process=None,
-                    process_record=process_record,
-                    launch=launch,
-                    worker_id=worker_id,
-                    fence=fence,
-                )
-            )
-        except BaseException:
-            await self._rollback_adapter_startup(
-                plan.adapter,
-                conversation_id=conversation_id,
-                binding_id=binding.id,
-                configuration=configuration,
-            )
-            raise
 
     async def _resume_for_recovery_locked(
         self,
@@ -495,18 +317,27 @@ class RuntimeManager:
             raise DomainError(ErrorCode.INVALID_STATE, "conversation has no binding")
         binding = state.binding
         plan = self._plan_launch(configuration=configuration)
-        _import_remote_seen(
+        import_seen(
             plan.adapter,
             state.seen_native_ids,
             state.seen_stream_offsets,
         )
         try:
-            launch = await self._probe_and_build_launch(
+            launch = await self._launch_for_session(
                 plan,
                 configuration=configuration,
                 adapter_version=adapter_version,
             )
         except DomainError as exc:
+            await self._rollback_adapter_startup(
+                plan.adapter,
+                conversation_id=conversation_id,
+                binding_id=binding.id,
+                configuration=configuration,
+            )
+            if not_attempted(exc):
+                # Says nothing about the harness: recovery tries again.
+                raise
             raise DomainError(
                 ErrorCode.PROVIDER_INCOMPATIBLE,
                 RecoveryReasonCode.PROVIDER_INCOMPATIBLE.value,
@@ -636,7 +467,7 @@ class RuntimeManager:
             await self._persistence.commit_runtime_lifecycle(
                 conversation_id,
                 state.conversation.version,
-                result.state,
+                with_stream_start(result.state, plan.adapter),
                 process_record,
                 None,
                 result.events,
@@ -686,6 +517,9 @@ class RuntimeManager:
         """Start/seed a candidate for recovery fallback; caller commits rotation.
 
         On rejection closes the candidate and marks requires_session_recreation.
+        A start that was not attempted (a sandbox that is not ready, a lost
+        lease, no free slot: :func:`not_attempted`) rejects nothing: its error
+        is raised, and recovery tries again.
         """
         try:
             candidate = await self.start_candidate(
@@ -699,9 +533,11 @@ class RuntimeManager:
             await self.seed_candidate(candidate, handoff_text)
             await checkpoint(self._fault_callback, FaultPoint.AFTER_FALLBACK_SEED)
             return candidate
-        except Exception:
+        except Exception as exc:
             with contextlib.suppress(Exception):
                 await self.close_candidate(binding_id)
+            if not_attempted(exc):
+                raise
             try:
                 state = await self._persistence.get_worker_snapshot(conversation_id)
                 await self._persistence.commit_rotation_requires_recreation(
@@ -777,7 +613,7 @@ class RuntimeManager:
         binding = state.binding
         plan = self._plan_launch(configuration=configuration)
         adapter = plan.adapter
-        _import_remote_seen(adapter, state.seen_native_ids, state.seen_stream_offsets)
+        import_seen(adapter, state.seen_native_ids, state.seen_stream_offsets)
 
         process_id = uuid4()
         process_record = ProcessRecord(
@@ -804,7 +640,7 @@ class RuntimeManager:
         handle: SupervisedProcess | None = None
         launch: LaunchSnapshot | None = None
         try:
-            launch = await self._probe_and_build_launch(
+            launch = await self._launch_for_session(
                 plan,
                 configuration=configuration,
                 adapter_version=adapter_version,
@@ -905,7 +741,7 @@ class RuntimeManager:
             await self._persistence.commit_runtime_lifecycle(
                 conversation_id,
                 state.conversation.version,
-                result.state,
+                with_stream_start(result.state, adapter),
                 process_record,
                 None,
                 result.events,
@@ -1168,6 +1004,26 @@ class RuntimeManager:
             effort=configuration.effort,
         )
 
+    async def _launch_for_session(
+        self,
+        plan: _LaunchPlan,
+        *,
+        configuration: HarnessConfiguration,
+        adapter_version: str,
+    ) -> LaunchSnapshot:
+        """The launch of a session about to start; its probe prepares the sandbox.
+
+        When an outdated sandbox waits for its split's sessions to end, this
+        proxy's idle ones there are closed: only turns in flight hold it up.
+        """
+        try:
+            return await self._probe_and_build_launch(
+                plan, configuration=configuration, adapter_version=adapter_version
+            )
+        except SandboxReplacementDeferred:
+            await self.split_sessions.close_idle_sharing_sandbox(plan.adapter)
+            raise
+
     # ------------------------------------------------------------------
     # Candidate runtimes (durable switching and post-retention rotation)
     # ------------------------------------------------------------------
@@ -1207,7 +1063,7 @@ class RuntimeManager:
         process_id = uuid4()
         handle: SupervisedProcess | None = None
         try:
-            launch = await self._probe_and_build_launch(
+            launch = await self._launch_for_session(
                 plan,
                 configuration=configuration,
                 adapter_version=adapter_version,
@@ -1930,7 +1786,11 @@ class RuntimeManager:
         managed: ManagedRuntime,
         *,
         close_adapter: bool,
+        terminate_process: bool = True,
     ) -> None:
+        """Drop ``managed``: its tasks, its slot and, unless
+        ``terminate_process`` is off (a split goes on supervising it), its
+        process."""
         if managed.closed:
             return
         managed.closed = True
@@ -1955,7 +1815,7 @@ class RuntimeManager:
                         managed.adapter.close(managed.session),
                         timeout=self._policy.graceful_close_timeout,
                     )
-            if managed.process is not None:
+            if managed.process is not None and terminate_process:
                 with contextlib.suppress(Exception):
                     if managed.process.returncode is None:
                         await managed.process.force_terminate(reason="teardown")
@@ -1967,13 +1827,15 @@ class RuntimeManager:
                 self._runtimes.pop(managed.conversation_id, None)
 
     async def shutdown(self, *, deadline: float | None = None) -> None:
-        """Idempotent shutdown: reject new runtimes, interrupt, then force-kill."""
+        """Idempotent shutdown: reject new runtimes, detach the turns that
+        continue on their split, then interrupt and force-kill the rest."""
         async with self._global_lock:
             already_shutting_down = self._shutting_down
             self._shutting_down = True
         if already_shutting_down:
             await self._force_all(self._resolve_deadline(deadline))
             return
+        await self.split_sessions.detach_continuing()
         await self.close_all(deadline=deadline)
 
     async def close_all(self, *, deadline: float | None = None) -> None:

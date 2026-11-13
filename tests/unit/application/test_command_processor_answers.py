@@ -320,7 +320,7 @@ async def test_ownership_loss_joins_blocked_retirement_without_stale_writes(sour
         _, fence, deadline = p.ownership[cid]
         p.ownership[cid] = ("new-owner", fence + 1, deadline)
         if source == "stale_owner":
-            cleanup = asyncio.create_task(processor._on_stale_owner(cid))
+            cleanup = asyncio.create_task(processor.let_go(cid, reason="stale_owner"))
         else:
             coordinator = WorkerCoordinator(
                 p, cast(RuntimeManager, runtime), publisher, processor, _now, RuntimePolicy()

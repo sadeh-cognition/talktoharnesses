@@ -34,6 +34,7 @@ from talktoharnesses.domain.enums import (
     ProcessStatus,
     RecoveryReasonCode,
 )
+from talktoharnesses.domain.errors import SandboxReplacementDeferred
 from talktoharnesses.domain.events import ProviderWarningPayload
 from talktoharnesses.domain.models import (
     BackgroundActivity,
@@ -52,9 +53,8 @@ from talktoharnesses.providers.adapter import (
 )
 from talktoharnesses.remote.handle import RemoteProcessHandle
 from talktoharnesses.runtime import RuntimeManager, RuntimePolicy
-from talktoharnesses.runtime.manager import (
-    _await_start_resume,
-)
+from talktoharnesses.runtime.manager import _await_start_resume
+from talktoharnesses.runtime.split_sessions import Reattach
 
 
 @pytest.mark.asyncio
@@ -767,6 +767,14 @@ class _ProbeFailingAdapter(ResumingSdkAdapter):
         raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "probe refused")
 
 
+class _SandboxNotReadyAdapter(ResumingSdkAdapter):
+    """The probe prepares the sandbox, which is being built or waits to be replaced."""
+
+    async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
+        del config
+        raise DomainError(ErrorCode.SANDBOX_PREPARING, "sandbox for opencode is being prepared")
+
+
 def _recovery_manager(
     adapter: type[FakeAdapter],
     policy: RuntimePolicy,
@@ -1017,6 +1025,50 @@ async def test_recovery_handoff_fallback_success_and_failure(
     binding = store.states[cid].binding
     assert binding is not None
     assert binding.requires_session_recreation is True
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_recovery_keeps_a_session_whose_sandbox_is_not_ready(
+    short_policy: RuntimePolicy, workdir: Path, now: datetime
+) -> None:
+    """Not ready says nothing about the harness or its native session.
+
+    Read as "cannot resume", it sent the conversation down the handoff path,
+    which failed in the same sandbox and marked the binding for a fresh
+    session. A sandbox waits for its replacement as long as a turn runs in it.
+    """
+    mgr, store, cid, configuration = _recovery_manager(
+        _SandboxNotReadyAdapter, short_policy, workdir=workdir, now=now
+    )
+    FakeAdapter.instances.clear()
+
+    with pytest.raises(DomainError) as resumed:
+        await mgr.resume_for_recovery(
+            cid,
+            "owner-1",
+            configuration,
+            "n1",
+            worker_id="worker-a",
+            fence=1,
+            expected_binding_kind=HarnessKind.OPENCODE,
+            previous_launch=None,
+        )
+    # Retryable, as for a command's own session start.
+    assert resumed.value.code is ErrorCode.SANDBOX_PREPARING
+    # The probing adapter is released: it would hold its sandbox in use.
+    assert FakeAdapter.instances[-1].closed
+
+    binding = store.states[cid].binding
+    assert binding is not None
+    with pytest.raises(DomainError) as handed_off:
+        await mgr.recovery_handoff_fallback(
+            cid, "owner-1", binding.id, configuration, "handoff text", worker_id="worker-a", fence=1
+        )
+    assert handed_off.value.code is ErrorCode.SANDBOX_PREPARING
+    assert mgr.get_candidate(binding.id) is None
+    binding = store.states[cid].binding
+    assert binding is not None and binding.requires_session_recreation is False
     await mgr.shutdown()
 
 
@@ -1551,7 +1603,14 @@ class _ReattachingAdapter(ResumingSdkAdapter):
     """An adapter whose split session outlived the proxy."""
 
     reattached: list[SplitStreamCursor] = []
-    fail = False
+    # What the split answers the reattach with, when it does not take it.
+    refusal: Exception | None = None
+    hang = False
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.cursor: SplitStreamCursor | None = None
+        self.detached = False
 
     def import_seen(self, native_ids: frozenset[str], stream_offsets: frozenset[str]) -> None:
         pass
@@ -1560,7 +1619,7 @@ class _ReattachingAdapter(ResumingSdkAdapter):
         return frozenset(), frozenset()
 
     def split_cursor(self) -> SplitStreamCursor | None:
-        return None
+        return self.cursor
 
     async def reattach(
         self,
@@ -1569,9 +1628,19 @@ class _ReattachingAdapter(ResumingSdkAdapter):
         configuration: HarnessConfiguration,
         cursor: SplitStreamCursor,
     ) -> None:
-        if type(self).fail:
-            raise DomainError(ErrorCode.NOT_FOUND, "split session not found")
+        if type(self).hang:
+            await asyncio.sleep(3600)
+        refusal = type(self).refusal
+        if refusal is not None:
+            raise refusal
         type(self).reattached.append(cursor)
+        self.cursor = cursor
+
+    async def detach(self) -> None:
+        self.detached = True
+
+    def shares_sandbox(self, other: object) -> bool:
+        return isinstance(other, type(self))
 
 
 def _reattach_setup(
@@ -1608,20 +1677,12 @@ async def test_reattach_for_recovery_installs_a_runtime_on_the_surviving_session
     registry = AdapterRegistry()
     registry.register(HarnessKind.OPENCODE, _ReattachingAdapter)
     _ReattachingAdapter.reattached = []
-    _ReattachingAdapter.fail = False
     mgr = RuntimeManager(store, registry, policy=short_policy)
 
-    managed = await mgr.reattach_for_recovery(
-        cid,
-        "owner-1",
-        configuration,
-        cursor,
-        worker_id="worker-a",
-        fence=3,
-        expected_binding_kind=HarnessKind.OPENCODE,
-    )
+    assert await _reattach(mgr, cid, configuration, cursor) is Reattach.ADOPTED
 
-    assert mgr.get_runtime(cid) is managed
+    managed = mgr.get_runtime(cid)
+    assert managed is not None
     assert managed.session.native_session_id == "native-1"
     # The surviving session still runs on the baseline the binding recorded.
     assert managed.session.session_model == "m1"
@@ -1632,30 +1693,569 @@ async def test_reattach_for_recovery_installs_a_runtime_on_the_surviving_session
     await mgr.close(cid, reason="test")
 
 
+async def _reattach(
+    mgr: RuntimeManager, cid: UUID, configuration: HarnessConfiguration, cursor: SplitStreamCursor
+) -> Reattach:
+    return await mgr.split_sessions.reattach(
+        cid, "owner-1", configuration, cursor, worker_id="worker-a", fence=3
+    )
+
+
+def _reattach_manager(
+    store: MemoryPersistence, policy: RuntimePolicy, workdir: Path, now: datetime
+) -> tuple[RuntimeManager, UUID, HarnessConfiguration, SplitStreamCursor]:
+    """A manager about to reattach to the split session the committed cursor names."""
+    cid, configuration, cursor = _reattach_setup(store, workdir, now)
+    store.states[cid] = store.states[cid].model_copy(update={"split_stream": cursor})
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.OPENCODE, _ReattachingAdapter)
+    FakeAdapter.instances.clear()
+    return RuntimeManager(store, registry, policy=policy), cid, configuration, cursor
+
+
 @pytest.mark.asyncio
-async def test_failed_reattach_installs_nothing_and_closes_the_adapter(
-    short_policy: RuntimePolicy, workdir: Path, now: datetime
+@pytest.mark.parametrize(
+    "verdict",
+    [
+        ErrorCode.NOT_FOUND,
+        ErrorCode.INVALID_CURSOR,
+        ErrorCode.CONVERSATION_BUSY,
+        ErrorCode.PROTOCOL_ERROR,
+        None,
+    ],
+    ids=["session-gone", "frames-gone", "still-attached", "unreachable", "split-silent"],
+)
+async def test_a_reattach_that_is_given_up_closes_the_session_and_clears_its_cursor(
+    verdict: ErrorCode | None, short_policy: RuntimePolicy, workdir: Path, now: datetime
 ) -> None:
+    """Recovery reattaches before anything else, so one silent split must not
+    hold it up for good; and what it gives up must not be reattached to again."""
     store = MemoryPersistence()
+    mgr, cid, configuration, cursor = _reattach_manager(
+        store, short_policy.model_copy(update={"start_resume_timeout": 0.05}), workdir, now
+    )
+    _ReattachingAdapter.hang = verdict is None
+    _ReattachingAdapter.refusal = DomainError(verdict, "refused") if verdict else None
+
+    try:
+        assert await _reattach(mgr, cid, configuration, cursor) is Reattach.GIVEN_UP
+    finally:
+        _ReattachingAdapter.hang, _ReattachingAdapter.refusal = False, None
+
+    adapter = FakeAdapter.instances[-1]
+    assert isinstance(adapter, _ReattachingAdapter)
+    assert adapter.closed and not adapter.detached
+    assert mgr.get_runtime(cid) is None
+    assert store.processes == {}
+    # Gone from the store, so recovery decides again as without a split session.
+    assert store.states[cid].split_stream is None
+
+
+def _left_as_it_was(
+    mgr: RuntimeManager, store: MemoryPersistence, cid: UUID, cursor: SplitStreamCursor
+) -> None:
+    """The split session was let go of, not closed, and its cursor stands."""
+    adapter = FakeAdapter.instances[-1]
+    assert isinstance(adapter, _ReattachingAdapter)
+    assert adapter.detached and not adapter.closed
+    assert mgr.get_runtime(cid) is None
+    assert store.states[cid].split_stream == cursor
+
+
+def _write_by_a_client(store: MemoryPersistence, cid: UUID) -> None:
+    """What an approval answer does to the conversation: its version moves."""
+    state = store.states[cid]
+    store.states[cid] = state.model_copy(
+        update={
+            "conversation": state.conversation.model_copy(
+                update={"version": state.conversation.version + 1}
+            )
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["while-the-split-is-asked", "under-the-commit"])
+async def test_a_client_write_during_a_reattach_does_not_cost_the_turn_its_session(
+    when: str, short_policy: RuntimePolicy, workdir: Path, now: datetime
+) -> None:
+    """A reattach waits up to 23.5 s for the split, and clients keep writing.
+
+    Until 2026-11-13 the process row was committed on the snapshot read before
+    the split was asked. An approval answered meanwhile made that commit
+    conflict, which was read as a reattach given up: the session of the very
+    turn that was answered was closed and its cursor cleared.
+    """
+    store = MemoryPersistence()
+    mgr, cid, configuration, cursor = _reattach_manager(store, short_policy, workdir, now)
+    commit = store.commit_runtime_lifecycle
+
+    class AnsweredMeanwhile(_ReattachingAdapter):
+        async def reattach(self, session: HarnessSession, **kwargs: Any) -> None:
+            await super().reattach(session, **kwargs)
+            _write_by_a_client(store, cid)
+
+    async def conflicting_once(conversation_id: UUID, *args: Any, **kwargs: Any) -> Any:
+        store.commit_runtime_lifecycle = commit  # type: ignore[method-assign]
+        _write_by_a_client(store, cid)
+        return await commit(conversation_id, *args, **kwargs)
+
+    if when == "while-the-split-is-asked":
+        mgr._registry._factories[HarnessKind.OPENCODE] = AnsweredMeanwhile
+    else:
+        store.commit_runtime_lifecycle = conflicting_once  # type: ignore[method-assign]
+
+    assert await _reattach(mgr, cid, configuration, cursor) is Reattach.ADOPTED
+
+    managed = mgr.get_runtime(cid)
+    assert managed is not None and isinstance(managed.adapter, _ReattachingAdapter)
+    assert not managed.adapter.closed and not managed.adapter.detached
+    assert store.states[cid].split_stream == cursor
+    assert [p.status for p in store.processes.values()] == [ProcessStatus.RUNNING]
+    await mgr.close(cid, reason="test")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    ["write-fails", "version-keeps-moving", "split-answers-otherwise", "cursor-is-not-cleared"],
+)
+async def test_a_reattach_that_fails_here_leaves_the_session_as_it_was(
+    failure: str, short_policy: RuntimePolicy, workdir: Path, now: datetime
+) -> None:
+    """Only the split's own verdict gives a session up.
+
+    A write that does not go through, or an answer that says nothing about
+    the session, leaves the turn on its split with its cursor: a later
+    recovery reattaches. Giving up a session whose cursor cannot be cleared
+    must not close it either, or the next recovery finds a cursor that names
+    a session that is gone.
+    """
+    store = MemoryPersistence()
+    mgr, cid, configuration, cursor = _reattach_manager(store, short_policy, workdir, now)
+
+    async def failing(*args: Any, **kwargs: Any) -> Any:
+        if failure == "version-keeps-moving":
+            raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "optimistic concurrency conflict")
+        raise RuntimeError("database is away")
+
+    if failure == "split-answers-otherwise":
+        _ReattachingAdapter.refusal = DomainError(ErrorCode.INVALID_STATE, "split is confused")
+    else:
+        store.commit_runtime_lifecycle = failing  # type: ignore[method-assign]
+        if failure == "cursor-is-not-cleared":
+            _ReattachingAdapter.refusal = DomainError(ErrorCode.NOT_FOUND, "session not found")
+
+    try:
+        assert await _reattach(mgr, cid, configuration, cursor) is Reattach.LEFT
+    finally:
+        _ReattachingAdapter.refusal = None
+
+    _left_as_it_was(mgr, store, cid, cursor)
+    assert store.processes == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["cancelled", "lease-lost"])
+async def test_an_interrupted_reattach_leaves_the_session_for_the_next_owner(
+    interruption: str, short_policy: RuntimePolicy, workdir: Path, now: datetime
+) -> None:
+    """A second restart, or a lost lease, while recovery reattaches.
+
+    The rollback of a failed reattach closes the split session. Closing it
+    here would end the very turn the next owner is about to reattach to.
+    """
+    store = MemoryPersistence()
+    mgr, cid, configuration, cursor = _reattach_manager(store, short_policy, workdir, now)
+
+    if interruption == "cancelled":
+        _ReattachingAdapter.hang = True
+        try:
+            reattaching = asyncio.create_task(_reattach(mgr, cid, configuration, cursor))
+            await asyncio.sleep(0.01)
+            reattaching.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reattaching
+        finally:
+            _ReattachingAdapter.hang = False
+    else:
+        # Another worker took the conversation over while the split answered.
+        store.ownership[cid] = ("worker-b", 4, datetime.now(UTC) + timedelta(hours=1))
+        with pytest.raises(DomainError) as exc:
+            await _reattach(mgr, cid, configuration, cursor)
+        assert exc.value.code is ErrorCode.STALE_OWNER
+
+    _left_as_it_was(mgr, store, cid, cursor)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", ["shutting-down", "no-slot", "runtime-there"])
+async def test_a_reattach_refused_before_the_split_is_asked_leaves_the_session(
+    refused: str, short_policy: RuntimePolicy, workdir: Path, now: datetime
+) -> None:
+    """Without a slot the split is not asked, so nothing is known of the turn.
+
+    A manager that is shutting down leaves it to the next process, one at
+    capacity to a later recovery. Until 2026-11-13 such a refusal failed the
+    recovery, which also closed the runtime a command had just started.
+    """
+    store = MemoryPersistence()
+    policy = short_policy.model_copy(
+        update={"idle_reap": 60, "max_runtimes": 0 if refused == "no-slot" else 4}
+    )
+    mgr, cid, configuration, cursor = _reattach_manager(store, policy, workdir, now)
+    if refused == "shutting-down":
+        mgr._shutting_down = True
+    elif refused == "runtime-there":
+        await mgr.start(conversation_id=cid, owner_id="owner-1", configuration=configuration)
+        store.states[cid] = store.states[cid].model_copy(update={"split_stream": cursor})
+    started = list(FakeAdapter.instances)
+
+    assert await _reattach(mgr, cid, configuration, cursor) is Reattach.LEFT
+
+    # No adapter was made for it, and what runs there keeps running.
+    assert FakeAdapter.instances == started
+    assert all(not adapter.closed for adapter in started)
+    assert (mgr.get_runtime(cid) is not None) is (refused == "runtime-there")
+    assert store.states[cid].split_stream == cursor
+    mgr._shutting_down = False
+    await mgr.shutdown()
+
+
+def _put_turn_in_flight(
+    store: MemoryPersistence, cid: UUID, now: datetime, cursor: SplitStreamCursor | None
+) -> UUID:
+    """Make the conversation's turn run, delivered, with ``cursor`` committed."""
+    submitted = submit_turn(store.states[cid], prompt="go", idempotency_key="turn", now=now)
+    running = start_turn(submitted.state, now=now).state
+    assert running.active_turn is not None and running.active_turn.command_id is not None
+    command_id = running.active_turn.command_id
+    delivered = running.commands[command_id].model_copy(
+        update={"status": CommandStatus.DELIVERED, "delivered_at": now}
+    )
+    store.states[cid] = running.model_copy(
+        update={"commands": {**running.commands, command_id: delivered}, "split_stream": cursor}
+    )
+    return command_id
+
+
+async def _reattached_manager(
+    store: MemoryPersistence, short_policy: RuntimePolicy, workdir: Path, now: datetime
+) -> tuple[RuntimeManager, UUID, SplitStreamCursor, _ReattachingAdapter]:
+    """A manager holding one runtime reattached to a split session."""
     cid, configuration, cursor = _reattach_setup(store, workdir, now)
     registry = AdapterRegistry()
     registry.register(HarnessKind.OPENCODE, _ReattachingAdapter)
-    _ReattachingAdapter.fail = True
-    FakeAdapter.instances.clear()
-    mgr = RuntimeManager(store, registry, policy=short_policy)
+    _ReattachingAdapter.reattached = []
+    mgr = RuntimeManager(store, registry, policy=short_policy.model_copy(update={"idle_reap": 60}))
+    assert await _reattach(mgr, cid, configuration, cursor) is Reattach.ADOPTED
+    managed = mgr.get_runtime(cid)
+    assert managed is not None and isinstance(managed.adapter, _ReattachingAdapter)
+    return mgr, cid, cursor, managed.adapter
 
-    with pytest.raises(DomainError) as exc:
-        await mgr.reattach_for_recovery(
+
+@pytest.mark.asyncio
+async def test_shutdown_leaves_a_turn_in_flight_running_on_its_split(
+    short_policy: RuntimePolicy, workdir: Path, now: datetime
+) -> None:
+    """A proxy restart must not end the turns its splits are running.
+
+    Before 2026-11-12 shutdown interrupted every runtime and closed its split
+    session, so the next process found nothing to reattach to.
+    """
+    store = MemoryPersistence()
+    mgr, cid, cursor, adapter = await _reattached_manager(store, short_policy, workdir, now)
+    command_id = _put_turn_in_flight(store, cid, now, cursor)
+    events_before = [event.type for event in store.events.get(cid, [])]
+
+    await mgr.shutdown()
+
+    assert adapter.detached
+    assert not adapter.closed
+    assert adapter.interrupt_calls == 0
+    assert mgr.get_runtime(cid) is None
+    # As a crash would leave it, which is what recovery reattaches from.
+    state = store.states[cid]
+    assert state.active_turn is not None
+    assert state.commands[command_id].status is CommandStatus.DELIVERED
+    assert state.split_stream == cursor
+    assert [event.type for event in store.events.get(cid, [])] == events_before
+    assert [process.status for process in store.processes.values()] == [ProcessStatus.RUNNING]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["idle", "no-cursor", "cursor-of-another-session"])
+async def test_shutdown_closes_a_session_nothing_would_reattach_to(
+    case: str, short_policy: RuntimePolicy, workdir: Path, now: datetime
+) -> None:
+    store = MemoryPersistence()
+    mgr, cid, cursor, adapter = await _reattached_manager(store, short_policy, workdir, now)
+    if case == "no-cursor":
+        _put_turn_in_flight(store, cid, now, None)
+    elif case == "cursor-of-another-session":
+        _put_turn_in_flight(store, cid, now, cursor.model_copy(update={"session_id": uuid4()}))
+
+    await mgr.shutdown()
+
+    assert not adapter.detached
+    assert adapter.closed
+    assert mgr.get_runtime(cid) is None
+    assert "session_closed" in [event.type for event in store.events[cid]]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_detaches_from_all_its_turns_at_once(
+    short_policy: RuntimePolicy, workdir: Path, now: datetime
+) -> None:
+    """One after the other, a few slow splits would use up the shutdown
+    budget, and what is not detached in time is interrupted and closed."""
+    both = asyncio.Barrier(2)
+
+    class Slow(_ReattachingAdapter):
+        async def detach(self) -> None:
+            # Passes only while the other runtime is being detached as well.
+            await both.wait()
+            await super().detach()
+
+    store = MemoryPersistence()
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.OPENCODE, Slow)
+    mgr = RuntimeManager(store, registry, policy=short_policy.model_copy(update={"idle_reap": 60}))
+    adapters: list[object] = []
+    for _ in range(2):
+        cid, configuration, cursor = _reattach_setup(store, workdir, now)
+        assert await _reattach(mgr, cid, configuration, cursor) is Reattach.ADOPTED
+        managed = mgr.get_runtime(cid)
+        assert managed is not None
+        adapters.append(managed.adapter)
+        _put_turn_in_flight(store, cid, now, cursor)
+
+    await mgr.shutdown()
+
+    assert all(isinstance(a, Slow) and a.detached and not a.closed for a in adapters)
+
+
+class _SplitProcessAdapter(_ReattachingAdapter):
+    """A split session with a split-supervised process, as Codex or Grok have."""
+
+    terminated: list[str | None] = []
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+        async def terminate(reason: str | None) -> None:
+            type(self).terminated.append(reason)
+
+        self.process_handle = RemoteProcessHandle(pid=4242, terminate=terminate)
+
+    async def start(self, request: StartSessionRequest) -> HarnessSession:
+        session = await super().start(request)
+        self.cursor = SplitStreamCursor(binding_id=request.binding_id, session_id=uuid4())
+        return session
+
+    async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
+        session = await super().resume(request)
+        self.cursor = SplitStreamCursor(binding_id=request.binding_id, session_id=uuid4())
+        return session
+
+
+@pytest.mark.asyncio
+async def test_detaching_at_shutdown_keeps_the_split_supervised_process(
+    short_policy: RuntimePolicy, workdir: Path, now: datetime
+) -> None:
+    store = MemoryPersistence()
+    state = make_state(now=now, workdir=workdir)
+    store.seed(state)
+    cid = state.conversation.id
+    assert state.binding is not None
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.OPENCODE, _SplitProcessAdapter)
+    _SplitProcessAdapter.terminated = []
+    mgr = RuntimeManager(store, registry, policy=short_policy.model_copy(update={"idle_reap": 60}))
+    await mgr.start(
+        conversation_id=cid, owner_id="owner-1", configuration=state.binding.configuration
+    )
+    managed = mgr.get_runtime(cid)
+    assert managed is not None and isinstance(managed.adapter, _SplitProcessAdapter)
+    process = managed.process
+    assert process is not None
+    # The session's start committed its cursor: no event batch has, and the
+    # turn is reattachable all the same, from the session's first frame.
+    started_at = managed.adapter.split_cursor()
+    assert started_at is not None and started_at.frame_id == 0
+    assert store.states[cid].split_stream == started_at
+    _put_turn_in_flight(store, cid, now, started_at)
+
+    await mgr.shutdown()
+
+    assert managed.adapter.detached
+    # Terminating the process would end the session the turn continues on.
+    assert _SplitProcessAdapter.terminated == []
+    assert not process.forced
+    assert mgr.get_runtime(cid) is None
+    assert "session_closed" not in [event.type for event in store.events[cid]]
+
+
+class _OutdatedSandboxAdapter(_ReattachingAdapter):
+    """Adapters of one sandbox, which becomes outdated while sessions run in it."""
+
+    outdated = False
+
+    async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
+        if type(self).outdated:
+            raise SandboxReplacementDeferred(
+                config.kind, "tth-opencode", part="container", sessions=2
+            )
+        return await super().probe(config)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["start", "candidate", "recovery-resume"])
+async def test_a_start_an_outdated_sandbox_defers_closes_the_idle_sessions_there(
+    how: str, short_policy: RuntimePolicy, workdir: Path, now: datetime
+) -> None:
+    """An outdated sandbox is replaced once its split holds no session.
+
+    A runtime waiting for its next turn would hold that up until its idle reap,
+    and for good while it keeps getting turns; a turn in flight must stay.
+    """
+    store = MemoryPersistence()
+    idle, busy, starting = (make_state(now=now, workdir=workdir) for _ in range(3))
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.OPENCODE, _OutdatedSandboxAdapter)
+    _OutdatedSandboxAdapter.outdated = False
+    mgr = RuntimeManager(store, registry, policy=short_policy.model_copy(update={"idle_reap": 60}))
+    for state in (idle, busy, starting):
+        store.seed(state)
+    for state in (idle, busy):
+        assert state.binding is not None
+        await mgr.start(
+            conversation_id=state.conversation.id,
+            owner_id="owner-1",
+            configuration=state.binding.configuration,
+        )
+    _put_turn_in_flight(store, busy.conversation.id, now, None)
+    assert starting.binding is not None
+
+    starting_id = starting.conversation.id
+    store.ownership[starting_id] = ("worker-a", 1, datetime.now(UTC) + timedelta(hours=1))
+    configuration = starting.binding.configuration
+
+    async def start_session() -> object:
+        # Every way a session starts: a command's, a switch's or rotation's
+        # candidate, and recovery's native resume.
+        if how == "start":
+            return await mgr.start(
+                conversation_id=starting_id, owner_id="owner-1", configuration=configuration
+            )
+        if how == "candidate":
+            return await mgr.start_candidate(
+                conversation_id=starting_id,
+                owner_id="owner-1",
+                binding_id=uuid4(),
+                configuration=configuration,
+            )
+        return await mgr.resume_for_recovery(
+            starting_id,
+            "owner-1",
+            configuration,
+            "native-1",
+            worker_id="worker-a",
+            fence=1,
+            expected_binding_kind=HarnessKind.OPENCODE,
+            previous_launch=None,
+        )
+
+    _OutdatedSandboxAdapter.outdated = True
+    try:
+        with pytest.raises(DomainError) as exc:
+            await start_session()
+    finally:
+        _OutdatedSandboxAdapter.outdated = False
+
+    # Retryable: the command is delivered again once the sandbox was replaced.
+    assert exc.value.code is ErrorCode.SANDBOX_PREPARING
+    assert mgr.get_runtime(idle.conversation.id) is None
+    closed = [e for e in store.events[idle.conversation.id] if e.type == "session_closed"]
+    assert [e.payload.reason for e in closed] == ["sandbox_outdated"]  # type: ignore[union-attr]
+    assert mgr.get_runtime(busy.conversation.id) is not None
+    assert "session_closed" not in [e.type for e in store.events[busy.conversation.id]]
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["start", "resume", "recovery-resume"])
+async def test_a_session_commits_its_stream_cursor_when_it_starts(
+    how: str, short_policy: RuntimePolicy, workdir: Path, now: datetime
+) -> None:
+    """A turn is reattachable before its session's first event batch.
+
+    Until 2026-11-12 the cursor first appeared with that batch, so a proxy
+    that stopped earlier left a turn nothing could reattach to; and after a
+    resume the cursor still named the previous split session.
+    """
+    store = MemoryPersistence()
+    cid, configuration, previous = _reattach_setup(store, workdir, now)
+    store.states[cid] = store.states[cid].model_copy(update={"split_stream": previous})
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.OPENCODE, _SplitProcessAdapter)
+    mgr = RuntimeManager(store, registry, policy=short_policy.model_copy(update={"idle_reap": 60}))
+
+    if how == "start":
+        await mgr.start(conversation_id=cid, owner_id="owner-1", configuration=configuration)
+    elif how == "resume":
+        await mgr.resume(
+            conversation_id=cid,
+            owner_id="owner-1",
+            configuration=configuration,
+            native_session_id="native-1",
+        )
+    else:
+        await mgr.resume_for_recovery(
             cid,
             "owner-1",
             configuration,
-            cursor,
+            "native-1",
             worker_id="worker-a",
             fence=3,
             expected_binding_kind=HarnessKind.OPENCODE,
+            previous_launch=None,
         )
 
-    assert exc.value.code is ErrorCode.NOT_FOUND
+    managed = mgr.get_runtime(cid)
+    assert managed is not None and isinstance(managed.adapter, _SplitProcessAdapter)
+    held = managed.adapter.split_cursor()
+    assert held is not None and held.session_id != previous.session_id
+    assert store.states[cid].split_stream == held
+    await mgr.close(cid, reason="test")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continues", [True, False], ids=["turn-in-flight", "idle"])
+async def test_letting_go_detaches_a_turn_in_flight_and_closes_an_idle_session(
+    continues: bool, short_policy: RuntimePolicy, workdir: Path, now: datetime
+) -> None:
+    """What a worker does with a runtime it may no longer own."""
+    store = MemoryPersistence()
+    mgr, cid, cursor, adapter = await _reattached_manager(store, short_policy, workdir, now)
+    if continues:
+        _put_turn_in_flight(store, cid, now, cursor)
+    events_before = [event.type for event in store.events.get(cid, [])]
+
+    await mgr.split_sessions.let_go(cid, reason="lease_lost")
+
     assert mgr.get_runtime(cid) is None
-    assert store.processes == {}
-    _ReattachingAdapter.fail = False
+    assert adapter.detached is continues
+    assert adapter.closed is not continues
+    assert adapter.interrupt_calls == 0
+    types = [event.type for event in store.events.get(cid, [])]
+    if continues:
+        # Nothing is written without the lease.
+        assert types == events_before
+        assert store.states[cid].active_turn is not None
+    else:
+        closed = [e for e in store.events[cid] if e.type == "session_closed"]
+        assert [e.payload.reason for e in closed] == ["lease_lost"]  # type: ignore[union-attr]
+    # Letting go of a conversation that has no runtime is a no-op.
+    await mgr.split_sessions.let_go(cid, reason="lease_lost")
+    await mgr.shutdown()

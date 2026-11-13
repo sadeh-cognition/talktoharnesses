@@ -73,7 +73,10 @@ without a worker. Use:
 - `GET /api/v1/health` — liveness
 - `GET /api/v1/ready` — generic readiness (fails closed when lifespan/startup is incomplete)
 
-Graceful termination drains owned runtimes within the shared shutdown budget.
+Graceful termination, within the shared shutdown budget, closes the idle
+runtimes and detaches from those whose turn is in flight: such a turn keeps
+running in its sandbox for the proxy that starts next
+([ADR 0009](adr/0009-proxy-restart-keeps-turns.md)).
 
 ## Split services and capacity
 
@@ -164,14 +167,25 @@ Document these plainly to operators:
 - A failed worker's live process/stdio is not adopted by another worker.
 - Uncommitted provider bytes may be lost.
 - Native resume may fall back to a canonical retained handoff.
-- A turn in flight when the proxy dies continues if the proxy comes back
-  within `TTH_SPLIT_DETACH_GRACE_SECONDS` (default 120, set in the split
-  container environment): the split keeps the detached session and recovery
-  reattaches from the committed frame cursor. Otherwise, or when the sandbox
-  is gone, recovery fails the turn at once as `outcome_unknown` with reason
+- A turn in flight when the proxy stops, gracefully or not, continues if the
+  proxy comes back within `TTH_SPLIT_DETACH_GRACE_SECONDS` (default 120, set
+  in the split container environment) of its stop: the split keeps the
+  detached session, and recovery reattaches from the committed frame cursor
+  before it prepares any sandbox. Otherwise, or when the sandbox is gone,
+  recovery fails the turn at once as `outcome_unknown` with reason
   `turn_lost_on_restart`: a native resume opens a fresh split session, which
   never continues a turn begun before it. The next turn resumes natively.
-  Stop the proxy gracefully (give it more than a few seconds) so shutdown
-  settles in-flight turns itself.
+  A graceful stop still closes idle sessions and releases the worker lease.
+- A proxy that loses its worker lease while it runs (a host that slept past
+  30 seconds) lets go of its turns the same way and reattaches to them once
+  it has the lease back. A proxy whose event stream to a split drops mid-run
+  (a gateway restart, a connection reset) reopens it after the last frame it
+  read, asking again for about 24 seconds, and settles the turn only when
+  the split no longer has the session.
+- A sandbox that a restart outdated (a rebuilt harness or gateway image,
+  changed managed configuration) is replaced only once its split holds no
+  session. Until then the sessions in it keep running, and a new session
+  there waits: its start fails with the retryable `sandbox_preparing` and
+  is tried again.
 - SQLite has no multi-worker takeover.
 - Abandoned provider-native sessions are not deleted remotely.

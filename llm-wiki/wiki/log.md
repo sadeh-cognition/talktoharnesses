@@ -2263,5 +2263,202 @@ and the command-processor answer tests keep their names in
   with the variable set completed. Unit tests; no live gate was rerun. The
   Claude sandbox image has to be rebuilt for the change.
 - Updated [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md).
+
+## [2026-11-12] fix | A proxy restart keeps the turns in flight
+
+- On 2026-11-12 a development stack was restarted with five turns in flight,
+  each waiting on an approval, and all five were lost. The proxy's shutdown
+  interrupted them and deleted their split sessions (`session_closed`, reason
+  `shutdown`, on each conversation), without settling the turns. The restarted
+  proxy's first reattach found its session gone; its fallback probed the
+  sandbox, which built an image for two minutes and replaced the container a
+  rebuilt image had outdated, and the other reattaches waited behind it.
+- Shutdown now detaches from a turn recovery would reattach to: no interrupt,
+  no close, nothing committed. Recovery reattaches every claimed conversation
+  before it prepares any sandbox, a batch at once. A reattach takes the
+  sandbox as it is, whatever its record's state, and asks again for up to
+  15.5 seconds while the split still counts the previous stream as attached
+  or cannot be reached; it also starts the scope's MCP relay again. A
+  preparation that finds a sandbox's container or running gateway outdated
+  while the split holds sessions (asked with the image's health command in
+  the container) changes nothing and fails with the retryable
+  `sandbox_preparing`, reason `replacement_deferred`; a session start that is
+  deferred closes the proxy's idle runtimes in that sandbox. A recovery probe
+  that fails with `sandbox_preparing` reads the binding's recorded launch
+  instead of assuming the harness cannot resume.
+- Recorded as [ADR 0009](../raw/engineering/adr-0009-proxy-restart-keeps-turns.md),
+  which replaces ADR 0008's consequence that a graceful shutdown closes
+  sessions; the requester asked for this behaviour, and the ADR awaits the
+  usual human confirmation. The detach grace stays 120 seconds.
+- Updated [Split session reattach decision](decisions/split-session-reattach.md),
+  [Split services decision](decisions/split-services.md),
+  [Sandbox toolchain hygiene](decisions/sandbox-toolchain-hygiene.md),
+  [Runtime isolation architecture](architecture/runtime-isolation.md),
+  [Adapter protocol](interfaces/adapter-protocol.md),
+  [Customize sandbox images](requirements/customize-sandbox-images.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md),
+  [Deployment](operations/deployment.md) and
+  [Testing guidelines](operations/testing-guidelines.md).
+- No HTTP API or event shape changed; `session_closed` gains the reason
+  `sandbox_outdated`. No split code changed, so no image has to be rebuilt;
+  the proxy has to be restarted, and the restart that installs this still
+  runs the old shutdown.
+- The non-live suite passes. The restart gate
+  (`tests/live/external/test_proxy_restart_reattach.py`) passed twice with its
+  new graceful-stop case, and the sandbox gateway gates
+  (`tests/live/test_sandbox_docker.py`) passed, on images built from the
+  working tree under a private tag. No provider gate was rerun, and no gate
+  holds a replacement back with a turn in flight.
+- Checked against repository baseline
+  `eafb5f62c3c725cc34117b19ca463cf004c4a87b`, with the change uncommitted.
+
+## [2026-11-12] fix | A lost lease, a dropped stream and an early stop keep the turn
+
+- Three cases the restart change above still lost a running turn in.
+- A session's start and its resume now commit the cursor of the split
+  session they opened, at frame 0, with `session_started` or
+  `session_resumed`. Before, a turn had no cursor naming its session until
+  the session's first event batch, so a stop before that closed it.
+- A worker that loses its lease (a host that slept), a conversation's lease,
+  or a write to a stale owner now lets go of a turn that continues on its
+  split instead of closing its session, writing nothing: fences go first, a
+  pending event batch is dropped, and the pump settles nothing. Taking the
+  worker lease back expires the conversation leases still held under the
+  worker's id, and the takeover recovery reattaches. Cleaning up a lost
+  fence from inside an event batch's delayed flush could wait on itself
+  forever; the batch is now dropped without waiting.
+- An event stream that ends without the split's end frame is reopened after
+  the last frame read, asking again for up to 15.5 seconds; the turn is
+  settled only when the split ended the session, no longer has it, or the
+  attempts are spent.
+- Still lost: a turn on a session installed by a harness switch, a retention
+  rotation or a recovery handoff that a stop catches before the session's
+  first event batch; and any turn whose split loses the session (the sandbox
+  container or split process restarts, or the proxy stays away longer than
+  the detach grace).
+- Extended ADR 0009 and updated
+  [Split session reattach decision](decisions/split-session-reattach.md),
+  [Split services decision](decisions/split-services.md),
+  [Runtime isolation architecture](architecture/runtime-isolation.md),
+  [Adapter protocol](interfaces/adapter-protocol.md) and
+  [Testing guidelines](operations/testing-guidelines.md).
+- No HTTP API or event shape changed, and no split code.
+- The non-live suite passes. The restart gate, now with a gateway restart
+  and a proxy frozen past its leases, and the proxy smoke gate passed on
+  images built from the working tree under a private tag; the restart gate
+  twice.
+- Checked against repository baseline
+  `eafb5f62c3c725cc34117b19ca463cf004c4a87b`, with the change uncommitted.
+
+## [2026-11-13] fix | Review fixes for the restart that keeps its turns
+
+- A strict review of the uncommitted change above found that a reattach
+  interrupted by a second shutdown or a lost lease deleted the split session
+  it was reattaching to, as every failed reattach did. `RuntimeManager` now
+  detaches from the session when a reattach is cancelled or refused as a stale
+  owner's, and returns None for one it gives up, after closing the session
+  and clearing the committed cursor. Recovery decides again from the store,
+  so the cursor of a failed reattach is no longer blanked in memory in three
+  places, and `_recover_owned` lost its `reattach` flag and three-state
+  result.
+- A native resume or a handoff that recovery starts in a sandbox that is not
+  ready no longer reads `sandbox_preparing` as the harness rejecting the
+  session (`provider_incompatible`, then `requires_session_recreation`): the
+  conversation waits, owned, and the recovery each heartbeat starts tries
+  again. A sandbox waits for its replacement as long as a turn runs in it.
+- A preparation that defers a sandbox's replacement serves the scope's MCP
+  routes and local services before it ends; a reattach that found it holding
+  the scope lock had left them to it.
+- A preparation asks the split for its sessions once: the container is
+  retired, or its replacement deferred, before the home volume is seeded
+  (`_retire_drifted_container`, then `_run_container`). The session check
+  moved to `remote/sandbox_sessions.py` and `SandboxReplacementDeferred` to
+  `domain/errors.py`, which brings `remote/sandbox.py` back under 1000 lines.
+  The runtime manager reacts to the typed error for every session start (a
+  command's, a candidate's, recovery's native resume), not to a reason string
+  in one of them.
+- Reopening a stream has one budget: an attempt that brings no frame, refused
+  or dropped at once, takes the next of the waits 0.5, 1, 2, 4, 8 and 8
+  seconds (23.5 in all, up from 15.5, to leave a split its 15 second
+  keepalive to notice a stream that is gone), and the time an attempt takes to
+  be refused no longer counts as time a stream was held open.
+- One predicate says whether a turn continues on its split
+  (`runtime/split_sessions.py`), for shutdown, lease loss and the
+  coordinator. `CommandProcessor.let_go` replaces `_on_stale_owner` and the
+  coordinator's own copy of it; a worker that loses its lease drops its
+  fences, then detaches and closes in one go. Detaching at shutdown runs for
+  all runtimes at once.
+- Updated ADR 0009 and
+  [Split session reattach decision](decisions/split-session-reattach.md).
+- No HTTP API or event shape changed, and no split code.
+- The unit and runtime suites pass; no live gate was rerun for these fixes.
+- Checked against repository baseline
+  `eafb5f62c3c725cc34117b19ca463cf004c4a87b`, with the change uncommitted.
+
+## [2026-11-13] fix | Second review of the restart that keeps its turns
+
+- A second strict review of the uncommitted change above found defects in
+  how a reattach's outcome was read and in the two-pass recovery.
+- A reattach now ends as adopted, given up or left
+  (`Reattach` in `runtime/split_sessions.py`). Only the split's own verdict
+  gives a session up: `not_found`, `invalid_cursor`, `conversation_busy`
+  after the waits, `protocol_error` for a split that cannot be reached, or no
+  answer in time. Before, every failure but a cancellation and a stale owner
+  did: the process row was committed on the snapshot read before the split
+  was asked, so an approval answered during a reattach made the commit
+  conflict and the session of the answered turn was closed. The row is now
+  committed on the state as it is after the split answered, and again when
+  its version moves.
+- A reattach that is refused its recovery slot (the manager is shutting down
+  or at capacity, or a command just started a runtime) leaves the session as
+  it was, and the conversation is parked for a later recovery. Before, the
+  refusal failed the recovery for good: the turn stayed in flight with no
+  runtime, and the failure path closed the runtime a command had started.
+- Giving a session up clears its cursor before it closes the session, so a
+  cursor that cannot be cleared never names a closed session.
+- A recovery pass ends as done, needing the sandbox, or parked
+  (`_Recovered`). `_recover_owned` lost its `sandbox` flag: the first pass
+  is `_recover_without_sandbox`, and `_pass` decides in one place what a
+  pass that raised comes to. `run_initial_recovery` no longer drops the
+  result for a conversation it already owned.
+- `not_attempted` (`domain/errors.py`) names what a session start fails with
+  when the harness was not asked. The command worker's retry list and
+  recovery read it; a native resume refused for lack of a slot or over a
+  moved version is parked instead of falling back to a handoff.
+- A handoff that settles its turn and then finds its sandbox not ready goes
+  on at the next pass. Before, that pass decided again, found nothing live,
+  and completed the recovery without a handoff.
+- A parked conversation whose session a command started meanwhile has its
+  lost turn settled; before, its recovery was completed without a decision
+  and the turn stayed `running` on a session that never ran it.
+- A command's claim no longer takes over a conversation whose owner is gone
+  while a delivery is in flight (`_acquire_conversation_owner`); recovery
+  claims it first.
+- A recovery that ends for lack of room counts as complete when parked
+  conversations hold the slots, so the worker does not refuse prompts and
+  interrupts behind them.
+- `SplitSessions` (`runtime/split_sessions.py`) took the split-session part
+  of `RuntimeManager` (reattach, letting go, the idle sessions of an
+  outdated sandbox), `ManagedRuntime` moved to `runtime/managed_runtime.py`,
+  the split error mapping to `remote/split_errors.py`, and the transition
+  that settles unobservable work to `application/recovery.py`
+  (`settle_outcome_unknown`). `runtime/manager.py` went from 2249 to 1947
+  lines (2085 before the change), `worker_coordinator.py` from 1215 to 1213,
+  `remote/adapter.py` from 981 to 940.
+- `shares_sandbox` is part of `SplitStreamAdapter`; `prepare_launch_snapshot`
+  releases its probe adapter with `release_probe_adapter`. A detach no longer
+  marks the runtime's terminal status as persisted to steer its teardown.
+- `RemoteHarnessAdapter` keeps its reopen waits in `_ReopenWaits`, raises a
+  transport failure of a stream open as `protocol_error`, and does not ask
+  the split again once it was closed during a wait. `CommandProcessor`
+  drops a lost fence's batch where it drops the fence; `_quiesce_pump` is
+  back to stopping the pump and flushing, and `cancel_pump` is gone.
+- Updated ADR 0009,
+  [Split session reattach decision](decisions/split-session-reattach.md),
+  [Runtime isolation architecture](architecture/runtime-isolation.md) and
+  [Adapter protocol](interfaces/adapter-protocol.md).
+- No HTTP API or event shape changed, and no split code.
+- The unit and runtime suites pass (1667 tests) and Pyrefly reports no
+  error; no live gate was rerun for these fixes.
 - Checked against repository baseline
   `eafb5f62c3c725cc34117b19ca463cf004c4a87b`, with the change uncommitted.

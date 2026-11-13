@@ -92,6 +92,19 @@ class DeltaBatcher:
                 self._task.cancel()
             await self._do_flush()
 
+    def abandon(self) -> None:
+        """Drop the pending batch at once, without committing or waiting.
+
+        For a conversation whose ownership was lost: nothing may be written
+        any more, and the caller may be inside this batcher's own flush, whose
+        lock ``close`` and ``discard`` would wait for.
+        """
+        self._closed = True
+        self._pending = _Pending()
+        task = self._task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
     async def discard(self) -> None:
         """Close without committing a batch produced by an invalidated runtime."""
         async with self._lock:

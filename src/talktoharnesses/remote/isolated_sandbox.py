@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import shutil
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from tth_types.errors import DomainError
 from tth_types.harness import HarnessMcpServer, WorkspaceGrant
 from tth_types.sandbox import SandboxPolicyRevision
 
+from talktoharnesses.domain.errors import SandboxReplacementDeferred
 from talktoharnesses.gateway.credentials import (
     CredentialVault,
     MissingLogin,
@@ -41,6 +43,7 @@ from talktoharnesses.remote.sandbox import (
     security_options,
 )
 from talktoharnesses.remote.sandbox_paths import git_directories
+from talktoharnesses.remote.sandbox_sessions import require_no_sessions
 from talktoharnesses.remote.sandbox_workspace import TOOLCHAIN_ENV
 from talktoharnesses.remote.scope_layout import SCOPE_LABEL, ScopeLayout
 from talktoharnesses.remote.service_relay import ensure_service_relay
@@ -165,38 +168,68 @@ class IsolatedSandbox(SandboxManager):
     def _container_name(self, kind: HarnessKind) -> str:
         return self.name
 
-    async def running_endpoint(self, kind: HarnessKind) -> SplitEndpoint | None:
+    async def running_endpoint(
+        self, kind: HarnessKind, *, require_ready: bool = True
+    ) -> SplitEndpoint | None:
         """The ready endpoint, unless the proxy no longer reaches the gateway there.
 
         A record made under another ``TTH_GATEWAY_NETWORK`` (the proxy moved into
         a container, or out of one) names an address this process cannot reach;
         the next preparation moves the gateway.
         """
-        endpoint = await super().running_endpoint(kind)
+        endpoint = await super().running_endpoint(kind, require_ready=require_ready)
         if (
             endpoint is not None
             and urlsplit(endpoint.base_url).hostname == self._gateway_host()
-            and await asyncio.to_thread(self._resume_service_relay)
+            and await asyncio.to_thread(self._resume_relays)
         ):
             return endpoint
         return None
 
-    def _resume_service_relay(self) -> bool:
+    def _resume_relays(self) -> bool:
         """Blocking; whether the scope's gateway runs, serving the policy's local
-        services from this process while it does.
+        services and the sessions' MCP routes from this process while it does.
 
         A proxy restarted under a running sandbox reattaches without preparing
-        it, and its gateway still forwards the services here. The relay starts
-        only under the scope lock, so a reaper or stop removing the scope cannot
-        interleave; while another holds it, a preparation (which starts the
-        relay itself) or a removal is underway, and this does not wait for it.
+        it, and its gateway still forwards the services and the MCP servers of
+        the turns in flight here. The relays start only under the scope lock,
+        so a reaper or stop removing the scope cannot interleave; while another
+        holds it, a preparation (which starts the relays itself, also when it
+        defers the sandbox's replacement) or a removal is underway, and this
+        does not wait for it.
         """
         with self.layout.locked(wait=False) as held:
             if not self._container_running(self.layout.gateway):
                 return False
             if held and self.state.is_dir():
-                ensure_service_relay(self.state, self.revision)
+                self._serve_relays()
         return True
+
+    def _serve_relays(self) -> None:
+        """Blocking; serve the sessions' MCP routes and the policy's local
+        services from this process. Callers hold the scope lock.
+
+        Sessions configured by an earlier proxy process keep their gateway MCP
+        URLs, so their routes are served again.
+        """
+        if (self.state / ROUTES_FILE).exists():
+            ensure_mcp_relay(self.state)
+        ensure_service_relay(self.state, self.revision)
+
+    @contextlib.contextmanager
+    def _serving_sessions_that_stay(self) -> Iterator[None]:
+        """Serve the relays when the preparation in the block defers the
+        sandbox's replacement.
+
+        Its sessions keep running, and a reattach that found the scope lock
+        held left their relays to this preparation, which now ends before it
+        starts them.
+        """
+        try:
+            yield
+        except SandboxReplacementDeferred:
+            self._serve_relays()
+            raise
 
     async def split_mcp_servers(
         self, servers: tuple[HarnessMcpServer, ...]
@@ -418,7 +451,7 @@ class IsolatedSandbox(SandboxManager):
         credentials = prerequisites.credentials
         auth_file, keys = credentials.auth_file, credentials.api_keys
         adapter_factory = self.config.split_adapter_factory(kind, os.environ)
-        with self.layout.locked():
+        with self.layout.locked(), self._serving_sessions_that_stay():
             self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
             client = self._docker_client(kind)
             self._ensure_gateway_image(client, kind, auth_file)
@@ -490,21 +523,6 @@ class IsolatedSandbox(SandboxManager):
             shutil.copyfile(ca_file, certificate)
             certificate.chmod(0o644)
             with self._split_image(client, kind) as image:
-                if virtual_auth is not None:
-                    virtual_file = self.state / "virtual-auth.json"
-                    atomic_json(virtual_file, virtual_auth)
-                    sandbox_auth.seed_auth_file(
-                        client,
-                        Mount,
-                        kind=kind,
-                        auth_file=str(virtual_file),
-                        image=image,
-                        home_volume=self.layout.home_volume,
-                        daemon_source=self._daemon_path(virtual_file),
-                    )
-                sandbox_rtk.seed_rtk_config(
-                    client, Mount, kind=kind, image=image, home_volume=self.layout.home_volume
-                )
                 # The split reaches local services directly at the gateway's
                 # alias; through the proxy, the gateway would deny them.
                 no_proxy = ",".join(("localhost", "127.0.0.1", "::1", *self._service_names()))
@@ -530,15 +548,39 @@ class IsolatedSandbox(SandboxManager):
                 }
                 if adapter_factory:
                     environment[SPLIT_ADAPTER_FACTORY_ENV] = adapter_factory
-                self._reconcile_container(
+                # Before the home volume is seeded from the new image: never
+                # under sessions that still run on the old one.
+                container = self._retire_drifted_container(
                     client,
-                    Mount,
                     NotFound,
                     kind=kind,
                     name=self.name,
                     image=image,
                     environment=environment,
-                    token=identity["split_token"],
+                )
+                if virtual_auth is not None:
+                    virtual_file = self.state / "virtual-auth.json"
+                    atomic_json(virtual_file, virtual_auth)
+                    sandbox_auth.seed_auth_file(
+                        client,
+                        Mount,
+                        kind=kind,
+                        auth_file=str(virtual_file),
+                        image=image,
+                        home_volume=self.layout.home_volume,
+                        daemon_source=self._daemon_path(virtual_file),
+                    )
+                sandbox_rtk.seed_rtk_config(
+                    client, Mount, kind=kind, image=image, home_volume=self.layout.home_volume
+                )
+                self._run_container(
+                    client,
+                    Mount,
+                    container,
+                    kind=kind,
+                    name=self.name,
+                    image=image,
+                    environment=environment,
                 )
                 self._split_images[kind] = image
             sandbox = client.containers.get(self.name)
@@ -591,12 +633,18 @@ class IsolatedSandbox(SandboxManager):
                 # that still exists. The gateway keeps no state of its own, so
                 # a stopped one is recreated rather than restarted: a Docker
                 # Desktop restart can leave its bind-mount sources invalid.
-                if (
+                if gateway.status == "running" and (
                     config_changed
-                    or gateway.status != "running"
                     or gateway.attrs["Image"] != client.images.get(self.gateway_image).id
                     or gateway_network not in gateway.attrs["NetworkSettings"]["Networks"]
                 ):
+                    # Every stream between the proxy and the split runs
+                    # through the gateway: replacing it would end the turns
+                    # of the sessions the split still holds.
+                    require_no_sessions(sandbox, kind, name=self.name, part="gateway")
+                    gateway.remove(force=True)
+                    gateway = None
+                elif gateway.status != "running":
                     gateway.remove(force=True)
                     gateway = None
             except NotFound:
@@ -631,11 +679,7 @@ class IsolatedSandbox(SandboxManager):
                 gateway.start()
             gateway.reload()
             self.gateway_address = self._gateway_address(gateway)
-            # Sessions configured by an earlier proxy process keep their
-            # gateway MCP URLs; serve those routes again.
-            if (self.state / ROUTES_FILE).exists():
-                ensure_mcp_relay(self.state)
-            ensure_service_relay(self.state, self.revision)
+            self._serve_relays()
 
     def _container_matches(
         self,

@@ -76,7 +76,12 @@ parse (`//[x/...`) was forwarded, and `//x/v1/messages` was checked as
 `/v1/messages`. A gateway image without the `denied-paths` feature fails
 preparation with `gateway_outdated` when the setting is on, and the next preparation
 recreates a running gateway when the setting changes; reattaching to a
-running sandbox keeps its gateway. A record the gateway cannot write logs
+running sandbox keeps its gateway. Since 2026-11-12 a running gateway is
+recreated, for this or any other change to its configuration, image or
+network, only once the scope's split holds no session, because every stream
+between the proxy and the split runs through it; until then the preparation
+fails with the retryable `sandbox_preparing` (see
+[Split session reattach decision](../decisions/split-session-reattach.md)). A record the gateway cannot write logs
 `denial_record_failed` and leaves the denial and its reason unchanged.
 Native authentication files and environment keys are replaced with scoped handles.
 A kind with neither fails before any image build or container with

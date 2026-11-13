@@ -13,7 +13,9 @@ from docker.errors import APIError, ImageNotFound, NotFound
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError, public_message
 from tth_types.sandbox import LocalService, SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
+from tth_types.split_api import SplitHealth
 
+from talktoharnesses.domain.errors import SandboxReplacementDeferred
 from talktoharnesses.gateway.credentials import MissingLogin
 from talktoharnesses.gateway.server import GatewayConfig
 from talktoharnesses.remote import custom_images, docker_ops
@@ -50,6 +52,7 @@ from talktoharnesses.remote.sandbox import (
         "host_paths",
         "denied_paths",
         "local_services",
+        "live_sessions",
     ],
 )
 def test_launch_keeps_secrets_and_public_network_outside_agent(
@@ -383,6 +386,51 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
     assert len(gateways) == (2 if failure == "attachment" else 1)
     assert len([call for call in runs if call.get("name") == "scope"]) == 1
     assert network.connect.call_count == (2 if failure == "attachment" else 1)
+    if failure == "live_sessions":
+        split, gateway = containers["scope"], containers["scope-gateway"]
+
+        def holds(sessions: int) -> None:
+            health = SplitHealth(
+                kind=HarnessKind.CODEX, split_version="1", tth_types_version="1", sessions=sessions
+            )
+            split.exec_run.return_value = Mock(
+                exit_code=0, output=health.model_dump_json().encode()
+            )
+
+        # Turns run in the split. Every stream to it goes through the gateway,
+        # so a rebuilt gateway image must not replace the gateway under them.
+        holds(2)
+        client.images.get.return_value.id = "sha256:rebuilt"
+        served = len(relays), len(service_relays)
+        with pytest.raises(SandboxReplacementDeferred) as deferred:
+            manager._ensure_container(HarnessKind.CODEX, "host-only-control")
+        assert deferred.value.code is ErrorCode.SANDBOX_PREPARING
+        assert deferred.value.details["sessions"] == 2 and "gateway" in deferred.value.message
+        gateway.remove.assert_not_called()
+        # The sessions that stay keep their MCP routes and local services: a
+        # reattach that found this preparation holding the scope lock left
+        # the relays to it.
+        assert (len(relays), len(service_relays)) == (served[0] + 1, served[1] + 1)
+        # Nor does a rebuilt split image replace their container, or seed
+        # their home volume from the new image.
+        split.image.tags = ["tth-codex:previous"]
+        seeded = len(runs)
+        with pytest.raises(SandboxReplacementDeferred) as deferred:
+            manager._ensure_container(HarnessKind.CODEX, "host-only-control")
+        assert "container" in deferred.value.message
+        assert len(runs) == seeded
+        assert (len(relays), len(service_relays)) == (served[0] + 2, served[1] + 2)
+        split.stop.assert_not_called()
+        split.remove.assert_not_called()
+        gateway.remove.assert_not_called()
+        # Once the sessions ended, the next preparation replaces both.
+        holds(0)
+        manager._ensure_container(HarnessKind.CODEX, "host-only-control")
+        split.remove.assert_called_once_with(force=True)
+        gateway.remove.assert_called_once_with(force=True)
+        assert len([call for call in runs if call.get("name") == "scope"]) == 2
+        assert len(gateways) == 2
+        return
     if failure == "companion":
         binds = {m["Target"]: m for m in sandbox["mounts"]}
         assert binds[str(companion)]["ReadOnly"] is True
@@ -1082,6 +1130,10 @@ async def test_reattaching_to_a_running_sandbox_serves_its_local_services(
     monkeypatch.setattr(
         "talktoharnesses.remote.isolated_sandbox.ensure_service_relay", service_relay
     )
+    mcp_relays: list[Path] = []
+    monkeypatch.setattr(
+        "talktoharnesses.remote.isolated_sandbox.ensure_mcp_relay", mcp_relays.append
+    )
     containers = {"scope": True, "scope-gateway": False}
     monkeypatch.setattr(manager, "_container_running", containers.__getitem__)
     manager._endpoints[HarnessKind.CODEX] = SplitEndpoint(
@@ -1095,6 +1147,14 @@ async def test_reattaching_to_a_running_sandbox_serves_its_local_services(
     assert started == []
     assert await manager.running_endpoint(HarnessKind.CODEX) is not None
     assert started == [(manager.state, manager.revision)]
+    # Only a sandbox whose sessions were given MCP servers has routes to serve.
+    assert mcp_relays == []
+    (manager.state / "mcp-routes.json").write_text("{}")
+    assert await manager.running_endpoint(HarnessKind.CODEX) is not None
+    # The turn reattached to still calls its MCP servers through the gateway,
+    # and no preparation may follow to start the relay: an outdated sandbox
+    # is not prepared while that turn runs.
+    assert mcp_relays == [manager.state]
 
 
 async def test_a_gateway_recording_denials_otherwise_than_configured_is_still_reattached(

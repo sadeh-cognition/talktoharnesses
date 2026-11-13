@@ -1778,6 +1778,14 @@ class MemoryPersistence:
         if ownership is not None and ownership[0] == worker_id and ownership[2] >= now:
             fence = ownership[1]
         else:
+            # As DjangoPersistence: a command's claim never takes over a
+            # conversation with a delivery in flight; recovery does.
+            if any(
+                command.conversation_id == conversation_id
+                and command.status in {CommandStatus.DELIVERY_STARTED, CommandStatus.DELIVERED}
+                for command in self.commands.values()
+            ):
+                return None
             fence = (ownership[1] if ownership is not None else 0) + 1
             if ownership is not None and ownership[0] != worker_id:
                 self._mark_processes_orphaned(conversation_id, now=now)

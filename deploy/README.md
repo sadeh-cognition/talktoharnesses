@@ -430,7 +430,12 @@ it never falls back to untranslated paths.
 `run`, or a Compose recreate) fails startup with `worker lease unavailable`
 until the old lease expires, about 30 seconds; `--restart unless-stopped`
 retries until then. Stop the container gracefully (`docker stop`) so shutdown
-releases the lease and settles in-flight turns.
+releases the lease. Either way the turns in flight keep running in their
+sandboxes, and the proxy that starts next reattaches to them if it is back
+within `TTH_SPLIT_DETACH_GRACE_SECONDS` (120 seconds) of the old one's stop.
+A sandbox whose image, configuration or gateway a restart outdated is
+replaced only once its split holds no session; until then new sessions in
+it wait (`sandbox_preparing`).
 
 ## Toolchains and caches
 

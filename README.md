@@ -89,7 +89,7 @@ sandboxes it creates on the host's Docker daemon:
 ```bash
 make backend        # deploy/run-proxy.sh: build tth-proxy:dev, (re)start container tth
 make backend-logs   # follow its output
-make backend-stop   # stop it; shutdown settles in-flight turns
+make backend-stop   # stop it; turns in flight keep running for the next start
 ```
 
 [`deploy/run-proxy.sh`](deploy/run-proxy.sh) serves `http://127.0.0.1:8010/api/v1/`

@@ -164,6 +164,11 @@ _RENEWABLE_COMMAND_STATUSES = (
     CommandStatus.DELIVERY_STARTED.value,
     CommandStatus.DELIVERED.value,
 )
+# A delivery that reached the harness, or may have: its turn may still run.
+_IN_FLIGHT_COMMAND_STATUSES = (
+    CommandStatus.DELIVERY_STARTED.value,
+    CommandStatus.DELIVERED.value,
+)
 
 
 _AsyncMethodT = TypeVar("_AsyncMethodT", bound=Callable[..., Coroutine[Any, Any, Any]])
@@ -2361,7 +2366,15 @@ class DjangoPersistence:
         now: datetime,
         orphan_on_takeover: bool = False,
     ) -> int | None:
-        """Acquire or renew ownership. Returns fence, or None if another owner is live."""
+        """Acquire or renew ownership for a command's claim.
+
+        Returns the fence, or None when the conversation is not the claim's to
+        take: another owner is live, or a delivery of a previous owner is in
+        flight. Such a turn may still run on its split, and recovery, which
+        takes the conversation over once its lease expires, reattaches to it
+        or settles it. A command that took it over would start a session
+        beside the turn and leave it in flight for good.
+        """
         row = (
             ConversationAggregate.objects.select_for_update()
             .filter(conversation_id=conversation_id)
@@ -2389,6 +2402,10 @@ class DjangoPersistence:
         if same_worker:
             fence = int(row.runtime_fence)
         else:
+            if CommandRecord.objects.filter(
+                conversation_id=conversation_id, status__in=_IN_FLIGHT_COMMAND_STATUSES
+            ).exists():
+                return None
             fence = int(row.runtime_fence) + 1
             if taking_over or orphan_on_takeover:
                 mark_processes_orphaned(conversation_id, now=now)

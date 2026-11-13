@@ -1,4 +1,5 @@
-"""Pure durable-state recovery classifier (Phase 9).
+"""Pure durable-state recovery classifier (Phase 9), and what settling a
+conversation's unobservable work commits.
 
 Adapters and repositories must not reimplement this table. The coordinator and
 tests share these results.
@@ -21,8 +22,14 @@ from talktoharnesses.domain.enums import (
     RecoveryReasonCode,
     TurnStatus,
 )
+from talktoharnesses.domain.events import ConversationEvent
 from talktoharnesses.domain.models import Command
-from talktoharnesses.domain.transitions import ConversationState
+from talktoharnesses.domain.transitions import (
+    ConversationState,
+    fail_running_activities,
+    fail_switch,
+    mark_outcome_unknown,
+)
 
 
 class RecoveryDecisionKind(StrEnum):
@@ -325,6 +332,19 @@ def classify_conversation(
     return tuple(decisions)
 
 
+def turn_continues_on_split(state: ConversationState, *, now: datetime) -> bool:
+    """Whether recovery would reattach to the conversation's split session.
+
+    A proxy shutting down leaves such a turn running on its split instead of
+    settling it, and the process that starts next reattaches. Reattaching never
+    depends on resume support, so no probe is needed to tell.
+    """
+    return (
+        classify_conversation(state, now=now, supports_resume=True)[0].kind
+        is RecoveryDecisionKind.REATTACH
+    )
+
+
 def is_switch_command(command: Command | None) -> bool:
     return command is not None and command.kind is CommandKind.SWITCH_HARNESS
 
@@ -337,3 +357,128 @@ def turn_needs_interrupt_messages(state: ConversationState, turn_id: UUID | None
     if turn is None or turn.id != turn_id:
         return False
     return turn.status in {TurnStatus.RUNNING, TurnStatus.WAITING, TurnStatus.QUEUED}
+
+
+@dataclass(frozen=True, slots=True)
+class OutcomeUnknownBatch:
+    """What settling a conversation's unobservable work commits."""
+
+    state: ConversationState
+    events: tuple[ConversationEvent, ...]
+    commands: tuple[Command, ...]
+    interrupted_turn_id: UUID | None
+
+
+def settle_outcome_unknown(
+    state: ConversationState,
+    decision: RecoveryDecision,
+    *,
+    now: datetime,
+    attempt_id: UUID | None,
+) -> OutcomeUnknownBatch:
+    """Settle what ``decision`` found unobservable: a switch in flight fails,
+    and otherwise the active turn, the running activities and every delivery
+    whose native outcome is unknown end as outcome unknown."""
+    command = state.commands.get(decision.command_id) if decision.command_id is not None else None
+    reason = decision.reason_code
+    events = ()
+    commands: list[Command] = []
+    next_state = state
+    interrupted_turn_id: UUID | None = None
+
+    if is_switch_command(command):
+        assert command is not None
+        failed = fail_switch(
+            state,
+            now=now,
+            message=reason.value,
+            error_code=reason.value,
+        )
+        marked = command.model_copy(
+            update={
+                "status": CommandStatus.OUTCOME_UNKNOWN,
+                "recovery_attempt_id": attempt_id,
+                "worker_id": None,
+                "lease_expires_at": None,
+            }
+        )
+        cmds = dict(failed.state.commands)
+        cmds[marked.id] = marked
+        next_state = failed.state.model_copy(update={"commands": cmds})
+        events = failed.events
+        commands = [marked]
+    else:
+        if state.active_turn is not None:
+            ou = mark_outcome_unknown(
+                state,
+                now=now,
+                delivery_phase=decision.observed_delivery_phase.value,
+                message=reason.value,
+            )
+            next_state = ou.state
+            events = ou.events
+        activities = fail_running_activities(next_state, now=now, summary="worker_lost")
+        next_state = activities.state
+        events = tuple(events) + activities.events
+
+        if command is not None:
+            marked = next_state.commands.get(command.id, command).model_copy(
+                update={
+                    "status": CommandStatus.OUTCOME_UNKNOWN,
+                    "recovery_attempt_id": attempt_id,
+                    "worker_id": None,
+                    "lease_expires_at": None,
+                }
+            )
+            cmds = dict(next_state.commands)
+            cmds[marked.id] = marked
+            next_state = next_state.model_copy(update={"commands": cmds})
+            commands.append(marked)
+
+        # A conversation-level ambiguous transition fences every delivery
+        # whose native outcome is unknown, including the delivered root.
+        for current in next_state.commands.values():
+            if (
+                current.status is CommandStatus.DELIVERY_STARTED
+                or (
+                    current.status is CommandStatus.CLAIMED
+                    and current.delivery_started_at is not None
+                )
+            ) and current.id not in {item.id for item in commands}:
+                marked = current.model_copy(
+                    update={
+                        "status": CommandStatus.OUTCOME_UNKNOWN,
+                        "recovery_attempt_id": attempt_id,
+                        "worker_id": None,
+                        "lease_expires_at": None,
+                    }
+                )
+                commands.append(marked)
+                updated_commands = dict(next_state.commands)
+                updated_commands[marked.id] = marked
+                next_state = next_state.model_copy(update={"commands": updated_commands})
+
+        # Collect any other commands flipped by mark_outcome_unknown.
+        for cmd in next_state.commands.values():
+            if cmd.status is CommandStatus.OUTCOME_UNKNOWN and cmd.id not in {
+                c.id for c in commands
+            }:
+                commands.append(
+                    cmd.model_copy(
+                        update={
+                            "recovery_attempt_id": attempt_id,
+                            "worker_id": None,
+                            "lease_expires_at": None,
+                        }
+                    )
+                )
+
+        interrupted_turn_id = (
+            decision.turn_id
+            if (
+                turn_needs_interrupt_messages(state, decision.turn_id)
+                and decision.turn_id is not None
+            )
+            else None
+        )
+    return OutcomeUnknownBatch(next_state, tuple(events), tuple(commands), interrupted_turn_id)

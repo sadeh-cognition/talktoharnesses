@@ -12,6 +12,7 @@ verified_against_commit: 1655a774b7b6f7f88b56d75497277dadcaa10c30
 sources:
   - raw/product/split-service-runtime-ownership.md
   - raw/engineering/adr-0008-split-session-reattach.md
+  - raw/engineering/adr-0009-proxy-restart-keeps-turns.md
 ---
 
 # Split Services Architecture
@@ -57,6 +58,12 @@ The monolith was split at the `HarnessAdapter` seam in commit `4764402`.
   ([ADR 0008](../../raw/engineering/adr-0008-split-session-reattach.md)). When that
   fails, recovery settles the turn as `turn_lost_on_restart`: a fresh split
   session from a native resume never continues a turn begun before it.
+  Since 2026-11-12 a graceful proxy shutdown and a worker that loses its
+  lease detach from a turn in flight too, instead of closing its session,
+  a stream that drops mid-run is reopened after the last frame read, and a
+  sandbox whose split holds sessions is not replaced
+  ([ADR 0009](../../raw/engineering/adr-0009-proxy-restart-keeps-turns.md);
+  see [Split session reattach decision](split-session-reattach.md)).
 - Split sessions are in-memory; a split restart loses them by design.
 - The proxy↔split link uses a shared-secret header (`X-TTH-Split-Token`),
   not JWT; the proxy is a trusted client and receives raw error messages.
