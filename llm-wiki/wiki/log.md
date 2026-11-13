@@ -2247,3 +2247,21 @@ and the command-processor answer tests keep their names in
   [Observability](architecture/observability.md).
 - Checked against repository baseline
   `695e9f02909b58bdcb213a7f98235a246eb263ec`, with the change uncommitted.
+
+## [2026-11-12] fix | Claude Code turns survive an idle wait
+
+- A Claude Code turn that sat idle for about seven minutes or more (a person
+  answering a question, a long command) failed on its next request with
+  "There's an issue with the selected model (...)": the CLI sent the request
+  as the continuation of a provider-held thread, which the provider answered
+  404. Five of five such waits since 2026-11-10 failed.
+- Every session's CLI now runs with `CLAUDE_CODE_TETHER_LIVE=0`
+  (`tth-claude/src/tth_claude/harness/adapter.py`, `_CLI_ENVIRONMENT`), so it
+  sends whole requests as before the feature flag reached it.
+- Checked with the bundled CLI (2.1.316) in one sandbox, two runs side by
+  side around a 450 s command: the run as it was failed with the 404, the run
+  with the variable set completed. Unit tests; no live gate was rerun. The
+  Claude sandbox image has to be rebuilt for the change.
+- Updated [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md).
+- Checked against repository baseline
+  `eafb5f62c3c725cc34117b19ca463cf004c4a87b`, with the change uncommitted.

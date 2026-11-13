@@ -62,6 +62,13 @@ _PermissionMode = Literal["default", "acceptEdits", "plan", "bypassPermissions"]
 _MODE_IDS = frozenset(mode.id for mode in CLAUDE_MODES)
 # Stream failures in a row (no message between them) the reader retries.
 _STREAM_RETRIES = 3
+# What every session's CLI runs with, over the split's own environment.
+# ``CLAUDE_CODE_TETHER_LIVE`` off keeps the CLI from sending a request as the
+# continuation of a thread the provider holds, which an account's feature
+# flags can turn on. The provider answers such a request 404 once the turn
+# sat idle for about seven minutes (a person answering a question, a long
+# command), and the CLI fails the turn as if its model did not exist.
+_CLI_ENVIRONMENT = {"CLAUDE_CODE_TETHER_LIVE": "0"}
 
 
 def _stream_failure_code(exc: Exception) -> str:
@@ -562,6 +569,7 @@ class ClaudeAdapter:
                 "session_id": session_id,
                 "permission_mode": _permission_mode(config),
                 "cli_path": None,
+                "env": dict(_CLI_ENVIRONMENT),
                 "mcp_servers": claude_mcp_servers(config),
             }
             options["can_use_tool"] = self._can_use_tool_yolo if config.yolo else self._can_use_tool
@@ -593,6 +601,7 @@ class ClaudeAdapter:
             permission_mode=permission_mode,
             can_use_tool=self._can_use_tool_yolo if config.yolo else self._can_use_tool,
             cli_path=None,
+            env=dict(_CLI_ENVIRONMENT),
             # Avoid project/local auto-allow settings; user auth still applies via SDK login.
             setting_sources=[],
             mcp_servers=_sdk_mcp_servers(config),

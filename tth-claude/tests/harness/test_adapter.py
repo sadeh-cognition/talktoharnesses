@@ -337,6 +337,38 @@ async def test_start_passes_configured_mcp_servers_to_sdk_options(
 
 
 @pytest.mark.asyncio
+async def test_start_turns_the_cli_s_provider_held_threads_off(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The provider answers a continued thread 404 after an idle wait inside
+    a turn, which the CLI fails the turn with, so no session's CLI uses one."""
+    monkeypatch.setattr(
+        "tth_claude.harness.adapter.probe_claude",
+        compatible_probe,
+    )
+    clients: list[FakeClaudeClient] = []
+
+    def factory(options: object) -> FakeClaudeClient:
+        client = FakeClaudeClient(options=options)
+        clients.append(client)
+        return client
+
+    config = HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory=str(tmp_path))
+    adapter = ClaudeAdapter(client_factory=factory)
+    await adapter.probe(config)
+    session = await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=config,
+            launch=launch_snapshot().model_copy(update={"working_directory": str(tmp_path)}),
+        )
+    )
+    assert option_get(clients[0].options, "env") == {"CLAUDE_CODE_TETHER_LIVE": "0"}
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("policy", [False, True])
 async def test_start_passes_the_granted_roots_as_additional_directories(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: bool
