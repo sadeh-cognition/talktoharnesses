@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -20,7 +21,9 @@ import pytest
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.sandbox import SandboxStatus
+from tth_types.split_api import SplitHealth
 
+from talktoharnesses.domain.errors import SandboxReplacementDeferred
 from talktoharnesses.providers.registry import AdapterRegistry
 from talktoharnesses.remote.adapter import RemoteHarnessAdapter
 from talktoharnesses.remote.docker_ops import container_otlp_endpoint
@@ -30,6 +33,7 @@ from talktoharnesses.remote.sandbox import (
     SandboxConfig,
     SandboxManager,
     SandboxRecordData,
+    SplitEndpoint,
     WorkspaceSetupFailed,
     WorkspaceSetupOutcome,
     WorkspaceSetupStarted,
@@ -41,6 +45,17 @@ from talktoharnesses.remote.sandbox_rtk import (
     rtk_init_command,
     seed_rtk_config,
 )
+
+
+def _split_health(*, sessions: int) -> bytes:
+    """What a split answers on ``/v1/health`` while it holds ``sessions`` sessions."""
+    return (
+        SplitHealth(
+            kind=HarnessKind.GROK, split_version="1", tth_types_version="1", sessions=sessions
+        )
+        .model_dump_json()
+        .encode()
+    )
 
 
 class FakeStore:
@@ -401,8 +416,9 @@ async def test_wait_healthy_requires_matching_kind(
     class FakeResponse:
         status_code = 200
 
-        def json(self) -> dict[str, str]:
-            return {"kind": reported_kind}
+        @property
+        def content(self) -> bytes:
+            return json.dumps({"kind": reported_kind}).encode()
 
     class FakeClient:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -1044,8 +1060,13 @@ def test_unscoped_container_seeds_rtk_but_never_host_auth(
 ) -> None:
     auth_file = tmp_path / "auth.json"
     auth_file.write_text("rotated", encoding="utf-8")
+    from docker.errors import NotFound
+
+    def no_container(name: str) -> Any:
+        raise NotFound(name)
+
     manager = SandboxManager(SandboxConfig(auth_files={HarnessKind.GROK: str(auth_file)}))
-    client = SimpleNamespace()
+    client = SimpleNamespace(containers=SimpleNamespace(get=no_container))
     order: list[str] = []
 
     def docker_client(kind: HarnessKind) -> Any:
@@ -1060,18 +1081,23 @@ def test_unscoped_container_seeds_rtk_but_never_host_auth(
         order.append(f"rtk:{kind.value}:{image}:{home_volume}")
         return True
 
-    def reconcile_container(*args: Any, **kwargs: Any) -> None:
-        order.append("reconcile")
+    def retire_drifted_container(*args: Any, **kwargs: Any) -> None:
+        order.append("retire")
+
+    def run_container(*args: Any, **kwargs: Any) -> None:
+        order.append("run")
 
     monkeypatch.setattr(manager, "_docker_client", docker_client)
     monkeypatch.setattr("talktoharnesses.remote.sandbox_auth.seed_auth_file", seed_auth_file)
     monkeypatch.setattr("talktoharnesses.remote.sandbox_rtk.seed_rtk_config", seed_rtk)
-    monkeypatch.setattr(manager, "_reconcile_container", reconcile_container)
+    monkeypatch.setattr(manager, "_retire_drifted_container", retire_drifted_container)
+    monkeypatch.setattr(manager, "_run_container", run_container)
 
     manager._ensure_container(HarnessKind.GROK, "token")
 
-    # The configured login is never copied into an unscoped container.
-    assert order == ["rtk:grok:tth-grok:latest:tth-grok-home", "reconcile"]
+    # The configured login is never copied into an unscoped container. The
+    # home volume is seeded once an outdated container is out of the way.
+    assert order == ["retire", "rtk:grok:tth-grok:latest:tth-grok-home", "run"]
 
 
 def test_registry_is_remote_for_every_kind() -> None:
@@ -1084,6 +1110,19 @@ def test_registry_is_remote_for_every_kind() -> None:
     # Fresh adapter per create call.
     first = registry.create(HarnessKind.CLAUDE)
     assert registry.create(HarnessKind.CLAUDE) is not first
+
+
+def _reconcile(
+    manager: SandboxManager,
+    client: Any,
+    mount_type: Any,
+    not_found: type[Exception],
+    **sandbox: Any,
+) -> None:
+    """Retire a drifted container, then create or start one, as a preparation
+    does around its seeding."""
+    container = manager._retire_drifted_container(client, not_found, **sandbox)
+    manager._run_container(client, mount_type, container, **sandbox)
 
 
 def test_reconcile_recreates_container_when_start_fails(
@@ -1128,7 +1167,8 @@ def test_reconcile_recreates_container_when_start_fails(
     manager = SandboxManager(SandboxConfig.from_env({}))
     monkeypatch.setattr(manager, "_container_matches", always_matches)
     client: Any = SimpleNamespace(containers=Containers())
-    manager._reconcile_container(
+    _reconcile(
+        manager,
         client,
         mount_type,
         KeyError,
@@ -1136,7 +1176,6 @@ def test_reconcile_recreates_container_when_start_fails(
         name="tth-grok",
         image="tth-grok:latest",
         environment={"TTH_SPLIT_TOKEN": "tok"},
-        token="tok",
     )
 
     assert events == [
@@ -1165,9 +1204,14 @@ def test_reconcile_recreates_container_whose_image_was_pruned(
 
     class FakeContainer:
         status = "running"
+        attrs: dict[str, Any] = {}
 
         def reload(self) -> None:
             events.append("reload")
+
+        def exec_run(self, command: list[str], **kwargs: Any) -> Any:
+            events.append("sessions?")
+            return SimpleNamespace(exit_code=0, output=_split_health(sessions=0))
 
         def stop(self, timeout: int = 10) -> None:
             events.append("stop")
@@ -1192,7 +1236,8 @@ def test_reconcile_recreates_container_whose_image_was_pruned(
     manager = SandboxManager(SandboxConfig.from_env({}))
     monkeypatch.setattr(manager, "_container_matches", image_lookup_fails)
     client: Any = SimpleNamespace(containers=Containers())
-    manager._reconcile_container(
+    _reconcile(
+        manager,
         client,
         mount_type,
         Missing,
@@ -1200,10 +1245,247 @@ def test_reconcile_recreates_container_whose_image_was_pruned(
         name="tth-muse",
         image="tth-muse:latest",
         environment={"TTH_SPLIT_TOKEN": "tok"},
-        token="tok",
     )
 
-    assert events == ["reload", "stop", "remove(force=True)", "run:tth-muse:latest"]
+    # The split is asked first: it holds no session, so nothing is lost.
+    assert events == ["reload", "sessions?", "stop", "remove(force=True)", "run:tth-muse:latest"]
+
+
+class _OutdatedContainer:
+    """A container that lost its managed configuration, with a split inside."""
+
+    def __init__(
+        self,
+        events: list[str],
+        *,
+        status: str = "running",
+        health: str | None = "healthy",
+        sessions: int | None = 0,
+    ) -> None:
+        self.events = events
+        self.status = status
+        self.attrs: dict[str, Any] = {"State": {"Health": {"Status": health}} if health else {}}
+        # None: the split does not answer.
+        self.sessions = sessions
+
+    def reload(self) -> None:
+        pass
+
+    def exec_run(self, command: list[str], **kwargs: Any) -> Any:
+        self.events.append("sessions?")
+        assert command[0] == "curl" and command[-1] == "http://127.0.0.1:8010/v1/health"
+        if self.sessions is None:
+            return SimpleNamespace(exit_code=7, output=b"")
+        return SimpleNamespace(exit_code=0, output=_split_health(sessions=self.sessions))
+
+    def stop(self, timeout: int = 10) -> None:
+        self.events.append("stop")
+
+    def remove(self, force: bool = False) -> None:
+        self.events.append("remove")
+
+
+def _reconcile_outdated(
+    monkeypatch: pytest.MonkeyPatch, container: _OutdatedContainer
+) -> SandboxManager:
+    """Reconcile ``container``, which never matches, into ``container.events``."""
+
+    def never_matches(*args: Any, **kwargs: Any) -> bool:
+        return False
+
+    def run(image: str, **kwargs: Any) -> None:
+        container.events.append(f"run:{image}")
+
+    def mount_type(**kwargs: Any) -> dict[str, Any]:
+        return kwargs
+
+    def get(name: str) -> _OutdatedContainer:
+        return container
+
+    manager = SandboxManager(SandboxConfig.from_env({}))
+    monkeypatch.setattr(manager, "_container_matches", never_matches)
+    client: Any = SimpleNamespace(containers=SimpleNamespace(get=get, run=run))
+    _reconcile(
+        manager,
+        client,
+        mount_type,
+        KeyError,
+        kind=HarnessKind.GROK,
+        name="tth-grok",
+        image="tth-grok:latest",
+        environment={"TTH_SPLIT_TOKEN": "tok"},
+    )
+    return manager
+
+
+def test_reconcile_keeps_an_outdated_container_whose_split_holds_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replacing the container would end the turns running in it.
+
+    On 2026-11-12 a rebuilt image made every sandbox outdated, and the first
+    preparation after the proxy restart removed the containers with the
+    harness turns still running in them.
+    """
+    events: list[str] = []
+    container = _OutdatedContainer(events, sessions=2)
+
+    with pytest.raises(SandboxReplacementDeferred) as excinfo:
+        _reconcile_outdated(monkeypatch, container)
+
+    # Retryable: a later preparation replaces the container once it is idle.
+    assert excinfo.value.code is ErrorCode.SANDBOX_PREPARING
+    assert excinfo.value.details == {
+        "kind": "grok",
+        "reason": "replacement_deferred",
+        "sessions": 2,
+    }
+    assert events == ["sessions?"]
+
+
+@pytest.mark.parametrize(
+    ("container", "asked"),
+    [
+        ({"sessions": 0}, True),
+        # The split does not answer: nothing there can be reattached.
+        ({"sessions": None}, True),
+        ({"health": "unhealthy", "sessions": 2}, False),
+        ({"status": "restarting", "sessions": 2}, False),
+    ],
+    ids=["no-sessions", "split-silent", "unhealthy", "not-running"],
+)
+def test_reconcile_replaces_an_outdated_container_without_reachable_sessions(
+    monkeypatch: pytest.MonkeyPatch, container: dict[str, Any], asked: bool
+) -> None:
+    events: list[str] = []
+
+    _reconcile_outdated(monkeypatch, _OutdatedContainer(events, **container))
+
+    assert events == [*(["sessions?"] if asked else []), "stop", "remove", "run:tth-grok:latest"]
+
+
+def test_an_exited_or_dead_outdated_container_is_replaced_unasked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for status in ("exited", "dead"):
+        events: list[str] = []
+
+        _reconcile_outdated(monkeypatch, _OutdatedContainer(events, status=status, sessions=2))
+
+        assert events == ["remove", "run:tth-grok:latest"]
+
+
+def test_a_sandbox_with_sessions_is_not_seeded_from_the_new_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The home volume belongs to the sessions still running on the old image."""
+    events: list[str] = []
+    container = _OutdatedContainer(events, sessions=1)
+
+    def never_matches(*args: Any, **kwargs: Any) -> bool:
+        return False
+
+    def seed_rtk(*args: Any, **kwargs: Any) -> bool:
+        events.append("seed")
+        return True
+
+    def get(name: str) -> _OutdatedContainer:
+        return container
+
+    def docker_client(kind: HarnessKind) -> Any:
+        return SimpleNamespace(containers=SimpleNamespace(get=get))
+
+    manager = SandboxManager(SandboxConfig.from_env({}))
+    monkeypatch.setattr(manager, "_docker_client", docker_client)
+    monkeypatch.setattr(manager, "_container_matches", never_matches)
+    monkeypatch.setattr("talktoharnesses.remote.sandbox_rtk.seed_rtk_config", seed_rtk)
+
+    with pytest.raises(SandboxReplacementDeferred):
+        manager._ensure_container(HarnessKind.GROK, "token")
+
+    assert events == ["sessions?"]
+
+
+def _ready_record(now: datetime) -> SandboxRecordData:
+    return SandboxRecordData(
+        kind=HarnessKind.GROK,
+        container_name="tth-grok",
+        image="tth-grok:old",
+        host_port=9111,
+        base_url="http://127.0.0.1:9111",
+        split_token="persisted-token",
+        status="ready",
+        created_at=now,
+        updated_at=now,
+        last_ready_at=now,
+    )
+
+
+async def test_a_deferred_replacement_leaves_the_sandbox_as_it_was_and_is_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = FakeStore()
+    store.records[HarnessKind.GROK] = _ready_record(datetime.now(UTC))
+    manager, calls = _spawnable_manager(monkeypatch, store=store)
+    sessions = 1
+
+    def ensure_container(kind: HarnessKind, token: str) -> None:
+        if sessions:
+            raise SandboxReplacementDeferred(kind, "tth-grok", part="container", sessions=sessions)
+        calls.append(("ensure_container", (kind, token)))
+
+    monkeypatch.setattr(manager, "_ensure_container", ensure_container)
+
+    with pytest.raises(DomainError) as excinfo:
+        await manager.endpoint(HarnessKind.GROK)
+
+    # No session starts in the outdated sandbox, and callers retry.
+    assert excinfo.value.code is ErrorCode.SANDBOX_PREPARING
+    # The sessions still running there stay reachable, where they were.
+    record = store.records[HarnessKind.GROK]
+    assert (record.status, record.base_url) == ("ready", "http://127.0.0.1:9111")
+    assert await manager.running_endpoint(HarnessKind.GROK) is not None
+    # Nothing failed: new sessions wait for the replacement.
+    assert await manager.status(HarnessKind.GROK) == SandboxStatus(state="preparing")
+
+    sessions = 0
+    endpoint = await manager.endpoint(HarnessKind.GROK)
+
+    assert endpoint.base_url == "http://127.0.0.1:8111"
+    assert store.records[HarnessKind.GROK].base_url == "http://127.0.0.1:8111"
+    assert await manager.status(HarnessKind.GROK) == SandboxStatus(state="ready")
+
+
+async def test_a_sandbox_being_prepared_again_is_still_reached_for_a_reattach(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A restarted proxy reattaches while another conversation's start builds
+    the sandbox's image: the container still runs where the record says."""
+    store = FakeStore()
+    store.records[HarnessKind.GROK] = _ready_record(datetime.now(UTC))
+    manager, _ = _spawnable_manager(monkeypatch, store=store)
+    building = threading.Event()
+    release = threading.Event()
+
+    def slow_build(kind: HarnessKind) -> None:
+        building.set()
+        release.wait(timeout=5)
+
+    monkeypatch.setattr(manager, "_ensure_image", slow_build)
+    await manager.start_preparing(HarnessKind.GROK)
+    await asyncio.to_thread(building.wait, 5)
+
+    try:
+        assert store.records[HarnessKind.GROK].status == "preparing"
+        # Not ready for a new session, but its split still answers at the old
+        # address: the split's own answer decides a reattach.
+        assert await manager.running_endpoint(HarnessKind.GROK) is None
+        assert await manager.running_endpoint(HarnessKind.GROK, require_ready=False) == (
+            SplitEndpoint(base_url="http://127.0.0.1:9111", token="persisted-token")
+        )
+    finally:
+        release.set()
+    await manager.endpoint(HarnessKind.GROK)
 
 
 # ---------------------------------------------------------------------------

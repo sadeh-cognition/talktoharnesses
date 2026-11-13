@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
@@ -150,7 +150,9 @@ class _Runtime:
             self.managed = None
 
 
-async def _seed_running(p: MemoryPersistence) -> tuple[UUID, UUID]:
+async def _seed_running(p: MemoryPersistence, *, worker_id: str = "w1") -> tuple[UUID, UUID]:
+    """A conversation whose turn runs under ``worker_id``, which owns it: a
+    command's claim never takes over a conversation with a delivery in flight."""
     now = _now()
     state = new_conversation_state(owner_id="owner", now=now)
     binding = ConversationHarnessBinding(
@@ -180,4 +182,5 @@ async def _seed_running(p: MemoryPersistence) -> tuple[UUID, UUID]:
         commands=tuple(running.state.commands.values()),
     )
     assert running.state.active_turn is not None
+    p.ownership[state.conversation.id] = (worker_id, 1, datetime.now(UTC) + timedelta(hours=1))
     return state.conversation.id, running.state.active_turn.id

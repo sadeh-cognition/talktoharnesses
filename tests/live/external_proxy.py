@@ -280,6 +280,15 @@ class ContainerProxy:
         if self._container is not None:
             await asyncio.to_thread(self._container.stop, timeout=30)
 
+    async def freeze(self, seconds: float) -> None:
+        """Freeze the proxy's processes for ``seconds``, as a host that sleeps does."""
+        assert self._container is not None
+        await asyncio.to_thread(self._container.pause)
+        try:
+            await asyncio.sleep(seconds)
+        finally:
+            await asyncio.to_thread(self._container.unpause)
+
     def _start_container(self) -> None:
         import docker
         from docker.errors import NotFound

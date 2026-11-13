@@ -27,6 +27,7 @@ from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.sandbox import SandboxStatus
 
+from talktoharnesses.domain.errors import SandboxReplacementDeferred
 from talktoharnesses.remote import docker_ops, sandbox_auth, sandbox_rtk, sandbox_workspace
 from talktoharnesses.remote.docker_ops import container_otlp_endpoint as _container_otlp_endpoint
 from talktoharnesses.remote.docker_ops import (
@@ -44,6 +45,8 @@ from talktoharnesses.remote.host_paths import (
 from talktoharnesses.remote.sandbox_auth import AuthFileSpec as AuthFileSpec
 from talktoharnesses.remote.sandbox_auth import HostCredentials as HostCredentials
 from talktoharnesses.remote.sandbox_mounts import MountedPath, resolve_mount
+from talktoharnesses.remote.sandbox_sessions import SPLIT_PORT as _CONTAINER_PORT
+from talktoharnesses.remote.sandbox_sessions import health_field, require_no_sessions
 from talktoharnesses.remote.sandbox_workspace import TOOLCHAIN_ENV as TOOLCHAIN_ENV
 from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupFailed as WorkspaceSetupFailed
 from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupOutcome as WorkspaceSetupOutcome
@@ -94,7 +97,6 @@ _MANAGED_ENV_KEYS = frozenset(
 )
 
 
-_CONTAINER_PORT = 8010
 DEFAULT_WORKSPACE_SETUP_TIMEOUT = 900.0
 
 
@@ -487,6 +489,9 @@ class SandboxManager:
             if not task.done():
                 return SandboxStatus(state="preparing")
             if not task.cancelled() and (error := task.exception()) is not None:
+                if isinstance(error, SandboxReplacementDeferred):
+                    # New sessions wait for the replacement; nothing failed.
+                    return SandboxStatus(state="preparing")
                 message = error.message if isinstance(error, DomainError) else str(error)
                 return SandboxStatus(state="failed", error=message or type(error).__name__)
         if await self.running_endpoint(kind) is not None:
@@ -561,6 +566,7 @@ class SandboxManager:
             updated_at=now,
             last_ready_at=None,
         )
+        stored: SandboxRecordData | None = None
         if self.store is not None:
             # Atomic claim: whichever worker inserts the kind's row first owns
             # the split token, and everyone else adopts it.
@@ -570,6 +576,12 @@ class SandboxManager:
                     "split_token": stored.split_token,
                     "created_at": stored.created_at,
                     "last_ready_at": stored.last_ready_at,
+                    # Where the sandbox was last reached. It may still run
+                    # there with turns in flight, which a restarted proxy
+                    # reattaches to while this preparation builds an image.
+                    "image": stored.image,
+                    "host_port": stored.host_port,
+                    "base_url": stored.base_url,
                 }
             )
         token = record.split_token
@@ -585,6 +597,11 @@ class SandboxManager:
                 }
             )
             await self._wait_healthy(kind, base_url)
+        except SandboxReplacementDeferred:
+            # The sandbox is as it was before this preparation.
+            if stored is not None:
+                await self._save(record.model_copy(update={"status": stored.status}))
+            raise
         except BaseException:
             await self._save(record.model_copy(update={"status": "failed"}))
             raise
@@ -615,22 +632,13 @@ class SandboxManager:
     def _base_url(self, kind: HarnessKind) -> str:
         return f"http://127.0.0.1:{self._port_for(kind)}"
 
-    @staticmethod
-    def _health_kind(response: httpx.Response) -> object:
-        """The kind reported by a /v1/health body, or None when unparseable."""
-        try:
-            body_obj: object = response.json()
-        except ValueError:
-            return None
-        if not isinstance(body_obj, dict):
-            return None
-        return cast(dict[str, object], body_obj).get("kind")
-
     async def _endpoint_healthy(self, kind: HarnessKind, endpoint: SplitEndpoint) -> bool:
         try:
             async with httpx.AsyncClient(base_url=endpoint.base_url, timeout=2.0) as client:
                 response = await client.get("/v1/health")
-            return response.status_code == 200 and self._health_kind(response) == kind.value
+            return (
+                response.status_code == 200 and health_field(response.content, "kind") == kind.value
+            )
         except httpx.HTTPError:
             return False
 
@@ -639,13 +647,21 @@ class SandboxManager:
             return
         await self.store.upsert(record.model_copy(update={"updated_at": datetime.now(UTC)}))
 
-    async def running_endpoint(self, kind: HarnessKind) -> SplitEndpoint | None:
-        """Read an existing endpoint without preparing, repairing or building."""
+    async def running_endpoint(
+        self, kind: HarnessKind, *, require_ready: bool = True
+    ) -> SplitEndpoint | None:
+        """Read an existing endpoint without preparing, repairing or building.
+
+        ``require_ready=False`` also returns where a sandbox that is being
+        prepared again, or whose latest preparation failed, was last reached:
+        a reattach asks the split there for its session, and the split's
+        answer decides.
+        """
         record = (
             await self.store.get(self._container_name(kind)) if self.store is not None else None
         )
         if record is not None:
-            if record.status != "ready":
+            if require_ready and record.status != "ready":
                 return None
             endpoint = SplitEndpoint(base_url=record.base_url, token=record.split_token)
         else:
@@ -792,61 +808,71 @@ class SandboxManager:
         name = self._container_name(kind)
         image = self._image(kind)
         environment = self._environment(kind, token)
-        # Idempotent; re-running also upgrades homes after an image bump.
+        container = self._retire_drifted_container(
+            client, NotFound, kind=kind, name=name, image=image, environment=environment
+        )
+        # Idempotent; re-running also upgrades homes after an image bump. After
+        # the retiring, so the home volume never changes under sessions that
+        # still run in an outdated container.
         sandbox_rtk.seed_rtk_config(
             client, Mount, kind=kind, image=image, home_volume=f"{name}-home"
         )
-        self._reconcile_container(
-            client,
-            Mount,
-            NotFound,
-            kind=kind,
-            name=name,
-            image=image,
-            environment=environment,
-            token=token,
+        self._run_container(
+            client, Mount, container, kind=kind, name=name, image=image, environment=environment
         )
 
-    def _reconcile_container(
+    def _retire_drifted_container(
         self,
         client: Any,
-        mount_type: Any,
         not_found: type[Exception],
         *,
         kind: HarnessKind,
         name: str,
         image: str,
         environment: dict[str, str],
-        token: str,
-    ) -> None:
+    ) -> Any | None:
+        """Blocking; the sandbox's container when it keeps its managed
+        configuration, else None, after removing one that drifted.
+
+        Raises :class:`SandboxReplacementDeferred`, changing nothing, while the
+        split in a drifted container holds sessions. Callers change the
+        sandbox's volumes only after this, then :meth:`_run_container`.
+        """
         try:
             container = client.containers.get(name)
         except not_found:
-            container = None
+            return None
+        container.reload()
+        try:
+            if container.status != "dead" and self._container_matches(
+                container, kind, image=image, name=name, environment=environment
+            ):
+                return container
+        except not_found:
+            # The container's image was rebuilt and the old layer pruned:
+            # docker-py resolves ``container.image`` through the image API,
+            # which now 404s. That is configuration drift, not an outage.
+            logger.info("sandbox %s references an image that no longer exists", name)
+        require_no_sessions(container, kind, name=name, part="container")
+        logger.info("recreating sandbox %s for managed configuration drift", name)
+        if container.status not in {"dead", "exited"}:
+            container.stop(timeout=10)
+        container.remove(force=True)
+        return None
 
-        if container is not None:
-            container.reload()
-            try:
-                matches = container.status != "dead" and self._container_matches(
-                    container,
-                    kind,
-                    image=image,
-                    name=name,
-                    environment=environment,
-                )
-            except not_found:
-                # The container's image was rebuilt and the old layer pruned:
-                # docker-py resolves ``container.image`` through the image API,
-                # which now 404s. That is configuration drift, not an outage.
-                logger.info("sandbox %s references an image that no longer exists", name)
-                matches = False
-            if not matches:
-                logger.info("recreating sandbox %s for managed configuration drift", name)
-                if container.status not in {"dead", "exited"}:
-                    container.stop(timeout=10)
-                container.remove(force=True)
-                container = None
-
+    def _run_container(
+        self,
+        client: Any,
+        mount_type: Any,
+        container: Any | None,
+        *,
+        kind: HarnessKind,
+        name: str,
+        image: str,
+        environment: dict[str, str],
+    ) -> None:
+        """Blocking; create the sandbox's container, or start the ``container``
+        that :meth:`_retire_drifted_container` kept."""
         if container is None:
             self._create_container(
                 client, mount_type, kind=kind, name=name, image=image, environment=environment
@@ -922,7 +948,7 @@ class SandboxManager:
                         # Same contract as _endpoint_healthy: a 200 from a
                         # leftover process (or the wrong split) on the
                         # published port must not mark this kind ready.
-                        reported = self._health_kind(response)
+                        reported = health_field(response.content, "kind")
                         if reported == kind.value:
                             return
                         last_error = f"health kind mismatch: {reported!r}"

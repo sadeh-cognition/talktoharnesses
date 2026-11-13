@@ -26,7 +26,7 @@ from tth_types.harness import (
     LaunchSnapshot,
     VersionAdvisory,
 )
-from tth_types.process import ProcessEvent, ProcessExitedEvent
+from tth_types.process import ProcessExitedEvent
 from tth_types.sandbox import SandboxPolicyRef
 from tth_types.split_api import (
     CreateSessionRequest,
@@ -48,18 +48,16 @@ from talktoharnesses.providers.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from talktoharnesses.remote.adapter import (
-    RemoteHarnessAdapter,
-    SplitDeliveryUncertain,
-    _raise_split_error,
-    _split_wire_json,
-)
-from talktoharnesses.remote.handle import RemoteProcessHandle
+from talktoharnesses.remote.adapter import RemoteHarnessAdapter, _split_wire_json
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import SplitEndpoint
 from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupOutcome
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
+from talktoharnesses.remote.split_errors import SplitDeliveryUncertain, raise_split_error
+
+# A session's last frame. Without an id here, so the cursor names the frame before it.
+_END_FRAME = b'event: end\ndata: {"reason": "closed"}\n\n'
 
 
 class FakeSplit:
@@ -156,6 +154,8 @@ class FakeSplit:
                 f"event: {name}\nid: {i}\ndata: {data}\n\n".encode()
                 for i, (name, data) in enumerate(self.sse_frames, start=first_id)
             )
+            # The split ends the session; a stream that merely stops is reopened.
+            payload += _END_FRAME
             return httpx.Response(
                 200, content=payload, headers={"Content-Type": "text/event-stream"}
             )
@@ -470,47 +470,305 @@ async def test_events_stream_updates_seen_mirror_and_routes_process_frames() -> 
     assert isinstance(process_events[0], ProcessExitedEvent)
 
 
-@pytest.mark.parametrize("read_error", [False, True])
-async def test_broken_event_stream_preserves_delivered_frames_and_closes_process_stream(
+class _Chunks(httpx.AsyncByteStream):
+    """A response body in chunks; an exception among them breaks the stream there."""
+
+    def __init__(self, *chunks: bytes | Exception) -> None:
+        self.chunks = chunks
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self.chunks:
+            if isinstance(chunk, Exception):
+                raise chunk
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _frame(frame_id: int, item: object, **extra: Any) -> bytes:
+    data = HarnessEventFrame(item=item, **extra).model_dump_json()  # type: ignore[arg-type]
+    return f"event: harness_event\nid: {frame_id}\ndata: {data}\n\n".encode()
+
+
+class _DroppingSplit(FakeSplit):
+    """A split whose event stream answers each request with the next scripted
+    stream or refusal; an unscripted request finds the session gone."""
+
+    def __init__(self, *streams: _Chunks | httpx.Response | Exception, pid: int | None = None):
+        super().__init__(pid=pid)
+        self.streams = list(streams)
+        self.sleeps: list[float] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/events"):
+            return super().handler(request)
+        self.event_params.append(dict(request.url.params))
+        if not self.streams:
+            return _split_error(404, ErrorCode.NOT_FOUND.value, "split session not found")
+        stream = self.streams.pop(0)
+        if isinstance(stream, Exception):
+            raise stream
+        if isinstance(stream, httpx.Response):
+            return stream
+        return httpx.Response(200, stream=stream, headers={"Content-Type": "text/event-stream"})
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+
+    async def events(self) -> tuple[RemoteHarnessAdapter, list[object]]:
+        adapter = _adapter(self, sleep=self.sleep)
+        session = await adapter.start(_start_request())
+        return adapter, [item async for item in adapter.events(session)]
+
+
+@pytest.mark.parametrize("read_error", [False, True], ids=["stream-ends", "connection-reset"])
+async def test_a_dropped_event_stream_is_reopened_after_the_last_frame_read(
     read_error: bool,
 ) -> None:
+    """A gateway hiccup is not the end of the turn: the split keeps the session.
+
+    Until 2026-11-12 the pump read any end of the stream as the end of the
+    session and settled the turn as lost.
+    """
+    first, second, third = (TurnStartedPayload(turn_id=uuid4()) for _ in range(3))
+    cut = b'event: harness_event\nid: 2\ndata: {"new_native_ids": ["incomplete"]'
+    broken = _Chunks(
+        _frame(1, first, new_native_ids=("delivered",)),
+        cut,
+        *([httpx.ReadError("connection reset mid-frame")] if read_error else []),
+    )
+    # The split sends the frame that was cut off again, whole.
+    resumed = _Chunks(_frame(2, second), _frame(3, third), _END_FRAME)
+    split = _DroppingSplit(broken, resumed, pid=99)
+
+    adapter, items = await split.events()
+
+    # Nothing lost and nothing repeated.
+    assert items == [first, second, third]
+    assert split.event_params == [{}, {"after": "1"}]
+    assert adapter.export_seen() == (frozenset({"delivered"}), frozenset())
+    assert broken.closed and resumed.closed
+    # A stream that made progress is reopened at once.
+    assert split.sleeps == []
+    cursor = adapter.split_cursor()
+    assert cursor is not None and cursor.frame_id == 3
+
+
+async def test_a_stream_the_split_ended_is_not_reopened() -> None:
     event = TurnStartedPayload(turn_id=uuid4())
-    frame = HarnessEventFrame(item=event, new_native_ids=("delivered",)).model_dump_json()
+    split = _DroppingSplit(_Chunks(_frame(1, event), _END_FRAME))
 
-    class BrokenStream(httpx.AsyncByteStream):
-        closed = False
+    _, items = await split.events()
 
+    assert items == [event]
+    # The session really ended: terminal at once.
+    assert split.event_params == [{}]
+    assert split.sleeps == []
+
+
+async def test_a_dropped_stream_whose_session_is_gone_ends_at_once() -> None:
+    event = TurnStartedPayload(turn_id=uuid4())
+    split = _DroppingSplit(_Chunks(_frame(1, event)), pid=99)
+
+    adapter, items = await split.events()
+
+    assert items == [event]
+    assert split.event_params == [{}, {"after": "1"}]
+    assert split.sleeps == []
+    handle = adapter.process_handle
+    assert handle is not None
+    assert [process_event async for process_event in handle.events()] == []
+    # Losing the transport is not evidence that the process exited successfully.
+    assert handle.returncode is None
+    assert not handle.forced
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        # The split has not noticed yet that the stream dropped.
+        lambda: _split_error(409, ErrorCode.CONVERSATION_BUSY.value, "already has a subscriber"),
+        lambda: httpx.ConnectError("connection refused"),
+        lambda: _gateway_failure(),
+    ],
+    ids=["still-attached", "unreachable", "gateway-answers"],
+)
+async def test_reopening_a_dropped_stream_waits_for_the_split(
+    refusal: Callable[[], httpx.Response | Exception],
+) -> None:
+    first, second = (TurnStartedPayload(turn_id=uuid4()) for _ in range(2))
+    split = _DroppingSplit(
+        _Chunks(_frame(1, first)), refusal(), refusal(), _Chunks(_frame(2, second), _END_FRAME)
+    )
+
+    _, items = await split.events()
+
+    assert items == [first, second]
+    assert split.event_params == [{}, {"after": "1"}, {"after": "1"}, {"after": "1"}]
+    assert split.sleeps == [0.5, 1.0]
+
+
+async def test_a_split_that_stays_out_of_reach_ends_the_stream() -> None:
+    event = TurnStartedPayload(turn_id=uuid4())
+    split = _DroppingSplit(
+        _Chunks(_frame(1, event)), *(httpx.ConnectError("connection refused") for _ in range(7))
+    )
+
+    _, items = await split.events()
+
+    # The attempts are spent: the pump settles the turn.
+    assert items == [event]
+    assert split.sleeps == [0.5, 1.0, 2.0, 4.0, 8.0, 8.0]
+    assert len(split.event_params) == 8
+
+
+async def test_streams_that_keep_dropping_without_a_new_frame_are_given_up() -> None:
+    """Reopening is bounded even when every attempt is answered."""
+    event = TurnStartedPayload(turn_id=uuid4())
+    split = _DroppingSplit(_Chunks(_frame(1, event)), *(_Chunks() for _ in range(7)))
+
+    _, items = await split.events()
+
+    assert items == [event]
+    assert split.sleeps == [0.5, 1.0, 2.0, 4.0, 8.0, 8.0]
+    assert split.event_params == [{}, *({"after": "1"} for _ in range(7))]
+
+
+async def test_a_stream_that_cannot_be_opened_at_first_is_opened_from_its_start() -> None:
+    event = TurnStartedPayload(turn_id=uuid4())
+    split = _DroppingSplit(
+        httpx.ConnectError("connection refused"), _Chunks(_frame(1, event), _END_FRAME)
+    )
+
+    _, items = await split.events()
+
+    assert items == [event]
+    assert split.event_params == [{}, {"after": "0"}]
+    assert split.sleeps == [0.5]
+
+
+async def test_refused_and_barren_attempts_draw_on_one_budget() -> None:
+    """Whatever brings no frame takes the next wait, and a frame gives them all back."""
+    first, second, third = (TurnStartedPayload(turn_id=uuid4()) for _ in range(3))
+    split = _DroppingSplit(
+        _Chunks(_frame(1, first)),
+        httpx.ConnectError("connection refused"),
+        _Chunks(),
+        _gateway_failure(),
+        _Chunks(_frame(2, second)),
+        _Chunks(),
+        _Chunks(_frame(3, third), _END_FRAME),
+    )
+
+    _, items = await split.events()
+
+    assert items == [first, second, third]
+    assert split.sleeps == [0.5, 1.0, 2.0, 0.5]
+
+
+class _Clock:
+    """Stands in for the adapter's ``time`` module."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+async def test_a_stream_held_open_without_a_frame_is_not_counted_as_a_drop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A turn waiting on an approval sends no frame for as long as it waits."""
+    clock = _Clock()
+    monkeypatch.setattr("talktoharnesses.remote.adapter.time", clock)
+
+    class Held(_Chunks):
         async def __aiter__(self) -> AsyncIterator[bytes]:
-            yield f"event: harness_event\ndata: {frame}\n\n".encode()
-            yield b'event: harness_event\ndata: {"new_native_ids": ["incomplete"]'
-            if read_error:
-                raise httpx.ReadError("connection reset mid-frame")
+            clock.now += 600.0
+            for chunk in self.chunks:
+                assert isinstance(chunk, bytes)
+                yield chunk
 
-        async def aclose(self) -> None:
-            self.closed = True
+    event = TurnStartedPayload(turn_id=uuid4())
+    # More drops than there are waits: none of them is counted.
+    split = _DroppingSplit(*(Held() for _ in range(8)), Held(_frame(1, event), _END_FRAME))
 
-    split = FakeSplit(pid=99)
-    stream = BrokenStream()
-    split.event_stream = stream
-    adapter = _adapter(split)
+    _, items = await split.events()
+
+    assert items == [event]
+    assert split.sleeps == []
+
+
+async def test_the_time_a_stream_takes_to_be_refused_is_not_time_it_was_held_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr("talktoharnesses.remote.adapter.time", clock)
+
+    class SlowToRefuse(_DroppingSplit):
+        def handler(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/events"):
+                # As long as a connection attempt that times out.
+                clock.now += 30.0
+            return super().handler(request)
+
+    split = SlowToRefuse(*(httpx.ConnectTimeout("timed out") for _ in range(7)))
+
+    _, items = await split.events()
+
+    # Every attempt is counted, so the stream is given up.
+    assert items == []
+    assert split.sleeps == [0.5, 1.0, 2.0, 4.0, 8.0, 8.0]
+    assert split.event_params == [{}, *({"after": "0"} for _ in range(6))]
+
+
+async def test_a_closed_adapter_does_not_reopen_its_stream() -> None:
+    event = TurnStartedPayload(turn_id=uuid4())
+    split = _DroppingSplit()
+    adapter = _adapter(split, sleep=split.sleep)
     session = await adapter.start(_start_request())
-    try:
-        assert [item async for item in adapter.events(session)] == [event]
-        assert adapter.export_seen() == (frozenset({"delivered"}), frozenset())
-        assert stream.closed
-        handle = adapter.process_handle
-        assert handle is not None
 
-        async def process_events(handle: RemoteProcessHandle) -> list[ProcessEvent]:
-            return [event async for event in handle.events()]
+    class ClosesTheAdapter(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _frame(1, event)
+            # The runtime is closed (or detached) while the stream is read.
+            adapter._closed = True
 
-        assert await asyncio.wait_for(process_events(handle), timeout=1) == []
-        # Losing the transport is not evidence that the process exited successfully.
-        assert handle.returncode is None
-        assert not handle.forced
-        assert sum(path.endswith("/events") for _, path, _ in split.requests) == 1
-    finally:
-        await adapter.close(session)
+    split.streams.append(
+        httpx.Response(
+            200, stream=ClosesTheAdapter(), headers={"Content-Type": "text/event-stream"}
+        )
+    )
+
+    assert [item async for item in adapter.events(session)] == [event]
+    assert split.event_params == [{}]
+
+
+async def test_an_adapter_closed_while_it_waits_to_reopen_builds_no_client() -> None:
+    """A runtime is closed (an idle reap, an outdated sandbox) or let go of
+    while its pump waits to ask the split again.
+
+    Until 2026-11-13 the wait was followed by another attempt, which built a
+    client after the adapter had released everything: nothing closed it.
+    """
+    event = TurnStartedPayload(turn_id=uuid4())
+    split = _DroppingSplit(_Chunks(_frame(1, event)), httpx.ConnectError("connection refused"))
+
+    async def let_go_meanwhile(seconds: float) -> None:
+        split.sleeps.append(seconds)
+        await adapter.detach()
+
+    adapter = _adapter(split, sleep=let_go_meanwhile)
+    session = await adapter.start(_start_request())
+
+    assert [item async for item in adapter.events(session)] == [event]
+    assert split.sleeps == [0.5]
+    # The split was not asked again, and no client was left open.
+    assert split.event_params == [{}, {"after": "1"}]
+    assert adapter._client is None
 
 
 def _event_frames(*items: object) -> list[tuple[str, str]]:
@@ -689,9 +947,9 @@ def test_split_errors_are_logged_without_request_text(
         "[type=string_type, input_value='secret, input_type=prompt', input_type=list]"
     )
     error = SplitError(code=code, message=message)
-    caplog.set_level(logging.DEBUG, logger="talktoharnesses.remote.adapter")
+    caplog.set_level(logging.DEBUG, logger="talktoharnesses.remote.split_errors")
     with pytest.raises(DomainError) as raised:
-        _raise_split_error(httpx.Response(422, content=error.model_dump_json()))
+        raise_split_error(httpx.Response(422, content=error.model_dump_json()))
     [record] = caplog.records
     assert record.levelno == level
     assert code in record.getMessage()
@@ -1301,3 +1559,200 @@ async def test_linked_mount_aliases_pass_adapter_admission_and_use_bound_session
         assert request["configuration"]["workspace_roots"] == [str(linked / "companion")]
         await adapter.close(session)
     assert ran == [str(linked / "project")] * 2
+
+
+class _ReattachSplit(FakeSplit):
+    """A split whose event stream answers the scripted refusals before it opens."""
+
+    def __init__(self, *refusals: httpx.Response | Exception) -> None:
+        super().__init__()
+        self.refusals = list(refusals)
+        self.sleeps: list[float] = []
+        self.sse_frames = _event_frames(TurnStartedPayload(turn_id=uuid4()))
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events") and self.refusals:
+            refusal = self.refusals.pop(0)
+            if isinstance(refusal, Exception):
+                raise refusal
+            return refusal
+        return super().handler(request)
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+
+    async def reattach(self) -> tuple[RemoteHarnessAdapter, WireSession]:
+        adapter = _adapter(self, sleep=self.sleep)
+        session = WireSession(conversation_id=uuid4(), binding_id=uuid4(), kind=self.kind)
+        cursor = SplitStreamCursor(
+            binding_id=session.binding_id, session_id=self.session_id, frame_id=5
+        )
+        await adapter.reattach(session, configuration=_config(), cursor=cursor)
+        return adapter, session
+
+
+def _still_attached() -> httpx.Response:
+    return _split_error(
+        409, ErrorCode.CONVERSATION_BUSY.value, "split session already has an event subscriber"
+    )
+
+
+@pytest.mark.parametrize(
+    "refusals",
+    [
+        # The split has not noticed yet that the previous proxy's stream dropped.
+        (_still_attached(), _still_attached()),
+        # The gateway is not reachable yet, then answers for the split.
+        (httpx.ConnectError("connection refused"), _gateway_failure()),
+    ],
+    ids=["previous-subscriber-still-attached", "split-not-reached"],
+)
+async def test_reattach_asks_again_while_the_session_may_still_be_there(
+    refusals: tuple[httpx.Response | Exception, ...],
+) -> None:
+    split = _ReattachSplit(*refusals)
+
+    adapter, session = await split.reattach()
+
+    assert split.sleeps == [0.5, 1.0]
+    assert len([item async for item in adapter.events(session)]) == 1
+    assert ("DELETE", f"/v1/sessions/{split.session_id}") not in [
+        (m, p) for m, p, _ in split.requests
+    ]
+
+
+async def test_reattach_gives_up_on_a_session_that_stays_attached_elsewhere() -> None:
+    split = _ReattachSplit(*(_still_attached() for _ in range(7)))
+
+    with pytest.raises(DomainError) as exc:
+        await split.reattach()
+
+    assert exc.value.code is ErrorCode.CONVERSATION_BUSY
+    # Well past the split's keepalive, which is when it notices a stream is gone.
+    assert split.sleeps == [0.5, 1.0, 2.0, 4.0, 8.0, 8.0]
+
+
+async def test_reattach_to_a_split_that_stays_out_of_reach_is_a_verdict_of_its_own() -> None:
+    """The runtime manager gives a session up on the split's verdict only, so
+    a split it cannot reach must not look like a failure of the proxy's own."""
+    split = _ReattachSplit(*(httpx.ConnectError("connection refused") for _ in range(7)))
+
+    with pytest.raises(DomainError) as exc:
+        await split.reattach()
+
+    assert exc.value.code is ErrorCode.PROTOCOL_ERROR
+    assert split.sleeps == [0.5, 1.0, 2.0, 4.0, 8.0, 8.0]
+
+
+async def test_reattach_does_not_wait_for_a_session_that_is_gone() -> None:
+    split = _ReattachSplit(_split_error(404, ErrorCode.NOT_FOUND.value, "split session not found"))
+
+    with pytest.raises(DomainError) as exc:
+        await split.reattach()
+
+    assert exc.value.code is ErrorCode.NOT_FOUND
+    assert split.sleeps == []
+
+
+async def test_detach_leaves_the_split_session_running() -> None:
+    """A proxy shutting down lets go of a turn in flight without ending it."""
+    split = FakeSplit(pid=4242)
+    adapter = _adapter(split)
+    session = await adapter.start(_start_request())
+    handle = adapter.process_handle
+    assert handle is not None
+
+    await adapter.detach()
+    # A later close of the same adapter must not reach the split either.
+    await adapter.close(session)
+
+    methods = {(m, p.rsplit("/", 1)[-1]) for m, p, _ in split.requests}
+    assert ("DELETE", str(split.session_id)) not in methods
+    assert ("POST", "interrupt") not in methods and ("POST", "terminate") not in methods
+    # The process mirror ends with the stream it was fed from.
+    assert [event async for event in handle.events()] == []
+
+
+async def test_detach_releases_the_policy_scope(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tth_types.sandbox import SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
+
+    from talktoharnesses.remote.sandbox import SandboxConfig
+
+    asked: list[bool] = []
+
+    class _RunningSandbox(IsolatedSandbox):
+        async def running_endpoint(
+            self, kind: HarnessKind, *, require_ready: bool = True
+        ) -> SplitEndpoint:
+            asked.append(require_ready)
+            return SplitEndpoint(base_url="http://split.test", token="tok-1")
+
+    scope = _RunningSandbox(
+        SandboxConfig(),
+        store=None,
+        revision=SandboxPolicyRevision(
+            ref=SandboxPolicyRef(id=uuid4(), revision=1),
+            policy=SandboxPolicy(project_root="/work"),
+        ),
+        name="scope",
+        mount_plan=MountPlan.for_roots(("/work",), ()),
+        state_root=tmp_path,
+    )
+    split = FakeSplit()
+    adapter = _adapter(split, endpoints=_resolving_to(scope, tmp_path, monkeypatch))
+    session = WireSession(conversation_id=uuid4(), binding_id=uuid4(), kind=split.kind)
+    cursor = SplitStreamCursor(
+        binding_id=session.binding_id, session_id=split.session_id, frame_id=5
+    )
+
+    await adapter.reattach(session, configuration=_config(), cursor=cursor)
+
+    # A sandbox whose preparation is underway or failed is still asked: its
+    # split says whether the session is there.
+    assert asked == [False]
+    assert scope.in_use
+
+    await adapter.detach()
+
+    assert not scope.in_use
+
+
+def test_adapters_share_a_sandbox_by_policy_scope_or_else_by_kind(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tth_types.sandbox import SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
+
+    from talktoharnesses.remote.sandbox import SandboxConfig
+
+    def scope(name: str) -> IsolatedSandbox:
+        return IsolatedSandbox(
+            SandboxConfig(),
+            store=None,
+            revision=SandboxPolicyRevision(
+                ref=SandboxPolicyRef(id=uuid4(), revision=1),
+                policy=SandboxPolicy(project_root="/work"),
+            ),
+            name=name,
+            mount_plan=MountPlan.for_roots(("/work",), ()),
+            state_root=tmp_path,
+        )
+
+    def bound(to: IsolatedSandbox, kind: HarnessKind = HarnessKind.CLAUDE) -> RemoteHarnessAdapter:
+        adapter = RemoteHarnessAdapter(kind, _resolving_to(to, tmp_path, monkeypatch))
+        adapter._endpoints = adapter._scope = to
+        return adapter
+
+    one, other = scope("scope-1"), scope("scope-2")
+    adapter = bound(one)
+
+    assert adapter.shares_sandbox(bound(one))
+    assert not adapter.shares_sandbox(bound(other))
+    assert not adapter.shares_sandbox(object())
+    # Without policy scopes a kind has one sandbox.
+    endpoints = _Endpoints()
+    unscoped = RemoteHarnessAdapter(HarnessKind.CLAUDE, endpoints)
+    assert unscoped.shares_sandbox(RemoteHarnessAdapter(HarnessKind.CLAUDE, endpoints))
+    assert not unscoped.shares_sandbox(RemoteHarnessAdapter(HarnessKind.CODEX, endpoints))
+    assert not unscoped.shares_sandbox(adapter)

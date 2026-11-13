@@ -1617,3 +1617,65 @@ async def test_conversation_ownership_and_live_process_reads() -> None:
             (),
         )
         assert await persistence.has_live_process(cid) is live, status
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lease", ["expired", "released"])
+async def test_a_command_claim_leaves_a_delivery_in_flight_to_recovery(lease: str) -> None:
+    """A turn a previous owner delivered may still run on its split.
+
+    Recovery reattaches to it or settles it. A command that took the
+    conversation over instead (an approval answer claimed once the owner's
+    lease had run out, before the next recovery scan) started a session beside
+    the turn, which ended the split session that ran it, and left the
+    conversation with a live lease: recovery never claimed it, and the turn
+    stayed in flight for good.
+    """
+    from talktoharnesses.django.models import ConversationAggregate
+    from talktoharnesses.domain.enums import ConversationStatus
+
+    now = datetime.now(UTC)
+    state = _bound_state("owner", now)
+    queued = submit_turn(state, prompt="go", idempotency_key="turn", now=now)
+    assert queued.command is not None
+    persistence = DjangoPersistence()
+    await persistence.save_snapshot(queued.state)
+    await persistence.accept_command(queued.command)
+    [claim] = await persistence.claim_commands("dead-worker", 1, lease_duration=30.0)
+    await persistence.update_command(
+        claim.command.model_copy(
+            update={
+                "status": CommandStatus.DELIVERED,
+                "delivery_started_at": now,
+                "delivered_at": now,
+                "lease_expires_at": now - timedelta(seconds=1),
+            }
+        )
+    )
+    # The turn runs, and its owner is gone: its lease ran out, or its
+    # shutdown released it.
+    rows = ConversationAggregate.objects.filter(conversation_id=state.conversation.id)
+    await rows.aupdate(status=ConversationStatus.RUNNING.value)
+    if lease == "expired":
+        await rows.aupdate(runtime_lease_expires_at=now - timedelta(seconds=1))
+    else:
+        await rows.aupdate(runtime_worker_id=None, runtime_lease_expires_at=None)
+    answer = Command(
+        conversation_id=state.conversation.id,
+        kind=CommandKind.SUBMIT_TURN,
+        status=CommandStatus.ACCEPTED,
+        idempotency_key="next",
+        payload=SubmitTurnPayload(prompt="next"),
+        created_at=now,
+    )
+    await persistence.accept_command(answer)
+
+    assert await persistence.claim_commands("live-worker", 8, lease_duration=30.0) == ()
+
+    [owned] = await persistence.claim_expired_conversations("live-worker", 8, lease_duration=30.0)
+    assert owned.conversation_id == state.conversation.id
+    # Recovery took it over, so its commands are this worker's to claim.
+    [claimed] = await persistence.claim_commands("live-worker", 8, lease_duration=30.0)
+    assert claimed.command.id == answer.id
+    assert claimed.fence == owned.fence

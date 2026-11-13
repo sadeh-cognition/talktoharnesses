@@ -117,7 +117,15 @@ reach a harness or gateway image.
 The auth and RTK seeders and the split container all run the derived image,
 and the sandbox row records it. Container reuse compares image tags, so a
 container on the base image, on an older derived image, or on an image built
-on a replaced base is recreated. The gateway configuration excludes
+on a replaced base is recreated. Since 2026-11-12 it is recreated only once
+its split holds no session: until then the preparation fails with the
+retryable `sandbox_preparing`, the sessions in the container keep running
+on the image they started on, and no session starts there (see
+[Split session reattach decision](../decisions/split-session-reattach.md);
+`test_reconcile_keeps_an_outdated_container_whose_split_holds_sessions` in
+`tests/unit/remote/test_sandbox_and_registry.py` and the `live_sessions`
+case of `tests/unit/remote/test_isolated_sandbox.py`). The derived image is
+still built first. The gateway configuration excludes
 `image_dockerfile`, so gateway images built before the field existed keep
 accepting it. Background readiness never builds.
 

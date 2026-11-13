@@ -42,7 +42,7 @@ which it refuses when `TTH_DEBUG` is off. A blank variable counts as unset.
 `TALKTOHARNESSES_TOKEN_TTL_DAYS` (default 30, a positive whole number) sets
 the token lifetime.
 
-SQLite is single-supervisor. PostgreSQL is the multi-worker profile. Harness kinds need no enablement configuration: the proxy spawns each kind's Docker sandbox on demand, builds a missing image locally, records the sandbox and its split token in the database, and reattaches to running containers after a restart. CLI/SDK discovery and provider authentication belong to the split. Managed Docker splits use the proxy's documented container restrictions.
+SQLite is single-supervisor. PostgreSQL is the multi-worker profile. Harness kinds need no enablement configuration: the proxy spawns each kind's Docker sandbox on demand, builds a missing image locally, records the sandbox and its split token in the database, and reattaches to running containers after a restart. A restart, graceful or not, keeps the turns in flight: shutdown detaches from them, the proxy that starts next reattaches before it prepares any sandbox, and a sandbox the restart outdated (a rebuilt harness or gateway image) is replaced only once its split holds no session, with new sessions there waiting on `sandbox_preparing` ([Split session reattach decision](../decisions/split-session-reattach.md)). CLI/SDK discovery and provider authentication belong to the split. Managed Docker splits use the proxy's documented container restrictions.
 
 Muse Code uses port 8117 and image `tth-muse`. The proxy forwards
 `META_API_KEY` and seeds `~/.config/muse/auth.json` when present;

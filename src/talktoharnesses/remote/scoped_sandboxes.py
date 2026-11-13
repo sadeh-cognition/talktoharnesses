@@ -257,8 +257,10 @@ class ScopedSandboxManager:
             return SandboxStatus(state="failed", error=exc.message)
         return await instance.status(configuration.kind)
 
-    async def running_endpoint(self, configuration: HarnessConfiguration) -> SplitEndpoint | None:
+    async def running_endpoint(
+        self, configuration: HarnessConfiguration, *, require_ready: bool = True
+    ) -> SplitEndpoint | None:
         # Resolve the same scope as foreground preparation, then return only
         # its persisted endpoint. Callers cannot enter preparation through it.
         instance = await self.for_configuration(configuration)
-        return await instance.running_endpoint(configuration.kind)
+        return await instance.running_endpoint(configuration.kind, require_ready=require_ready)

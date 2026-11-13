@@ -212,7 +212,7 @@ async def test_ended_event_stream_marks_active_turn_outcome_unknown(
         cast(RuntimeManager, runtime),
         clock=_now,
     )
-    cid, turn_id = await _seed_running(p)
+    cid, turn_id = await _seed_running(p, worker_id="worker")
     state = await p.get_worker_snapshot(cid)
     queued = submit_turn(state, prompt="next", idempotency_key="t2", now=_now())
     assert queued.command is not None

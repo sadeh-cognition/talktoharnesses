@@ -29,7 +29,7 @@ from talktoharnesses.application.persistence import (
 )
 from talktoharnesses.application.publisher import CommittedEventPublisher
 from talktoharnesses.domain.enums import CommandKind, CommandStatus, ErrorCode
-from talktoharnesses.domain.errors import DomainError, public_message
+from talktoharnesses.domain.errors import DomainError, not_attempted, public_message
 from talktoharnesses.domain.events import (
     ConversationEvent,
     HarnessEvent,
@@ -105,18 +105,6 @@ def _release_queued_submit(state: ConversationState) -> tuple[ConversationState,
     ), released
 
 
-# Preparation and ownership/contention can recover without failing the turn.
-# Other startup failures must reach clients instead of retrying indefinitely.
-_RETRYABLE_STARTUP_ERRORS = frozenset(
-    {
-        ErrorCode.SANDBOX_PREPARING,
-        ErrorCode.STALE_OWNER,
-        ErrorCode.OPTIMISTIC_CONFLICT,
-        ErrorCode.WORKER_LEASE_UNAVAILABLE,
-        ErrorCode.CONVERSATION_BUSY,
-    }
-)
-
 # Transport failures and startup timeouts are usually transient (a split
 # container restarting, a cold sandbox outliving the probe budget). They get a
 # bounded number of lease-expiry retries before the turn fails for the client.
@@ -132,9 +120,15 @@ SWITCH_COMMIT_ATTEMPTS = 3
 
 
 def _startup_error_is_retryable(exc: BaseException, command: Command) -> bool:
+    """Whether the command stays claimed and is delivered again.
+
+    A start that was not attempted (preparation, ownership, contention) can
+    recover without failing the turn. Other startup failures must reach
+    clients instead of retrying indefinitely.
+    """
     if not isinstance(exc, DomainError):
         return False
-    if exc.code in _RETRYABLE_STARTUP_ERRORS:
+    if not_attempted(exc):
         return True
     return (
         exc.code in TRANSIENT_STARTUP_ERRORS and command.attempts < MAX_TRANSIENT_STARTUP_ATTEMPTS
@@ -295,15 +289,22 @@ class CommandProcessor:
         self._fences[conversation_id] = fence
         self._lost_fences.discard(conversation_id)
 
-    def drop_fence(self, conversation_id: UUID) -> None:
-        if self._fences.pop(conversation_id, None) is not None:
-            self._lost_fences.add(conversation_id)
+    def _lose_fence(self, conversation_id: UUID) -> None:
+        """From here on nothing is written for the conversation.
+
+        Its pending delta batch is dropped at once, unwritten: whoever
+        reattaches replays those frames from the committed cursor. The drop
+        never waits, so this is safe to call from the batch's own flush and
+        from the pump itself.
+        """
+        self._fences.pop(conversation_id, None)
+        self._lost_fences.add(conversation_id)
+        batcher = self._batchers.pop(conversation_id, None)
+        if batcher is not None:
+            batcher.abandon()
 
     def ensure_pump(self, conversation_id: UUID) -> None:
         self._ensure_pump(conversation_id)
-
-    async def cancel_pump(self, conversation_id: UUID) -> None:
-        await self._quiesce_pump(conversation_id)
 
     def _fence_kwargs(self, conversation_id: UUID) -> _FenceCommitKwargs:
         fence = self._fences.get(conversation_id)
@@ -374,7 +375,7 @@ class CommandProcessor:
                 await self._execute_command(command)
             except DomainError as exc:
                 if exc.code is ErrorCode.STALE_OWNER:
-                    await self._on_stale_owner(command.conversation_id)
+                    await self.let_go(command.conversation_id, reason="stale_owner")
                     return
                 logger.exception(
                     "command execution failed conversation=%s command=%s",
@@ -392,12 +393,27 @@ class CommandProcessor:
         self._command_tasks.pop(command_id, None)
         self._task_conversations.pop(command_id, None)
 
-    async def _on_stale_owner(self, conversation_id: UUID) -> None:
-        self.drop_fence(conversation_id)
-        await self._quiesce_pump(conversation_id)
+    async def let_go(self, conversation_id: UUID, *, reason: str) -> None:
+        """Stop working on a conversation this worker no longer owns, fence
+        first. Whoever owns it now reattaches to a turn in flight, so its
+        runtime is let go of, not closed."""
+        self._lose_fence(conversation_id)
         with contextlib.suppress(Exception):
-            await self._runtime.close(conversation_id, reason="stale_owner")
+            await self._quiesce_pump(conversation_id)
         await self.cancel_conversation_commands(conversation_id)
+        with contextlib.suppress(Exception):
+            await self._runtime.split_sessions.let_go(conversation_id, reason=reason)
+
+    async def let_go_of_all(self) -> None:
+        """Stop working on every conversation: the worker lost its lease. Every
+        fence goes before anything else stops; the caller lets go of the runtimes."""
+        conversations = {*self._fences, *self._pumps, *self._task_conversations.values()}
+        for conversation_id in conversations:
+            self._lose_fence(conversation_id)
+        for conversation_id in conversations:
+            with contextlib.suppress(Exception):
+                await self._quiesce_pump(conversation_id)
+            await self.cancel_conversation_commands(conversation_id)
 
     async def cancel_conversation_commands(self, conversation_id: UUID) -> None:
         """Stop every other in-flight delivery for a conversation we no longer own.
@@ -1153,9 +1169,13 @@ class CommandProcessor:
         )
 
     async def _quiesce_pump(self, conversation_id: UUID) -> None:
-        """Stop the current event pump and flush its pending delta batch."""
+        """Stop the current event pump and flush its pending delta batch.
+
+        The pump itself may ask (it lets go of a conversation whose write was
+        refused): it ends on its own then.
+        """
         pump = self._pumps.pop(conversation_id, None)
-        if pump is not None and not pump.done():
+        if pump is not None and not pump.done() and pump is not asyncio.current_task():
             pump.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await pump
@@ -1231,7 +1251,7 @@ class CommandProcessor:
                     break
                 except DomainError as exc:
                     if exc.code is ErrorCode.STALE_OWNER:
-                        await self._on_stale_owner(conversation_id)
+                        await self.let_go(conversation_id, reason="stale_owner")
                         raise
                     if exc.code is not ErrorCode.OPTIMISTIC_CONFLICT:
                         raise
@@ -1288,10 +1308,17 @@ class CommandProcessor:
             raise
         except Exception:
             stream_ended = True
-            logger.exception("event pump failed for %s", conversation_id)
+            if conversation_id in self._lost_fences:
+                # A write found the conversation owned by someone else; the
+                # runtime was let go where that was noticed.
+                logger.info("event pump stopped for %s: its fence was lost", conversation_id)
+            else:
+                logger.exception("event pump failed for %s", conversation_id)
         finally:
             with contextlib.suppress(Exception):
-                if stale_runtime:
+                if conversation_id in self._lost_fences:
+                    batcher.abandon()
+                elif stale_runtime:
                     await batcher.discard()
                 else:
                     await batcher.flush()
@@ -1312,7 +1339,14 @@ class CommandProcessor:
                     self._ensure_pump(conversation_id)
                 except Exception:
                     logger.exception("failed to replace stale runtime for %s", conversation_id)
-            elif stream_ended and self._running and not self._draining:
+            elif (
+                stream_ended
+                and self._running
+                and not self._draining
+                # Without the fence nothing here may settle the turn, and its
+                # split session is left for whoever owns the conversation now.
+                and conversation_id not in self._lost_fences
+            ):
                 try:
                     async with self._lock_for(conversation_id):
                         await self._runtime.close(

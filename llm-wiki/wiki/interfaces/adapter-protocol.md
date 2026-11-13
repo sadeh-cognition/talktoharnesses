@@ -18,8 +18,18 @@ verified_against_commit: bb3d2b755500fc663816d6cbd1a7cd7947a8920b
 
 Remote adapters also implement `SplitStreamAdapter` (`providers/adapter.py`):
 `import_seen`/`export_seen` for the native-replay dedupe sets, `split_cursor`
-for the frame cursor committed with each event batch, and `reattach` for
-taking over a split session that outlived the proxy from that cursor.
+for the frame cursor committed with each event batch, `reattach` for
+taking over a split session that outlived the proxy from that cursor,
+`detach` (since 2026-11-12) for letting go of a session whose turn is in
+flight when the proxy shuts down or loses its lease, without closing it, and
+`shares_sandbox` (on the protocol since 2026-11-13) for telling which
+sessions hold up an outdated sandbox. `reattach` raises the split's verdict
+that nothing is left to continue from as a `DomainError`: `not_found`,
+`invalid_cursor`, `conversation_busy`, or `protocol_error` for a split it
+cannot reach.
+`events` ends only when the session did: `RemoteHarnessAdapter` reopens a
+stream that dropped without the split's end frame (see
+[Split session reattach decision](../decisions/split-session-reattach.md)).
 
 `HarnessSession` is an opaque handle (`conversation_id`, `binding_id`, `kind`, `native_session_id`, model/mode/effort, `session_model`, metadata). `session_model` is the model a turn naming none runs on, as the provider reports it (None when it named none), for adapters that track per-turn overrides (Codex, Grok, Muse, Prime Agent); the proxy records it on the binding and hands it back as `ResumeSessionRequest.session_model`, so a resumed session undoes an override the previous runtime ended on. A resume returns the model it settled on: the recorded one, or the reported one when the provider refuses to switch back to it, which the proxy records in its place. The proxy leaves null fields out of probe and session requests, and resumes without `session_model` when a split image built before it refuses the field. `StartSessionRequest` and `ResumeSessionRequest` carry the session's `WorkspaceGrant` under a sandbox policy for the kinds that apply one, Codex and Claude Code (None otherwise; see [Project sandbox policies](../requirements/project-sandbox-policies.md)). A Claude Code split image built before the field starts the session without one; a Codex image is refused with `sandbox_unavailable`, since it would find the grant's Git directories itself. Interaction requests carry a canonical payload plus provider correlation.
 

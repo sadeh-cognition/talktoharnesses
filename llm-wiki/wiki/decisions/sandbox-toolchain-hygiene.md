@@ -33,7 +33,7 @@ The split images built the service venv at `/opt/venv`, owned by the service use
 
 ## Consequences
 
-- Existing containers are recreated once on first use after upgrade, which drops in-flight sessions; schedule the rollout when conversations are idle.
+- Existing containers are recreated once on first use after upgrade, which drops in-flight sessions; schedule the rollout when conversations are idle. Since 2026-11-12 a container whose split holds sessions is recreated only once they ended, and new sessions wait until then (see [Split session reattach decision](split-session-reattach.md)).
 - Images grow by Node (about 330 MB).
 - With no shared uv cache, a split image rebuild after a `uv.lock` change downloads the locked dependencies again (about 12 seconds for `tth-codex` on 2026-09-28); a source-only rebuild is unaffected.
 - A workspace setup shares the container's `pids_limit` and `mem_limit` with running sessions.

@@ -91,6 +91,12 @@ class _Adapter:
     ) -> None:
         raise NotImplementedError
 
+    async def detach(self) -> None:
+        raise NotImplementedError
+
+    def shares_sandbox(self, other: object) -> bool:
+        return False
+
     def events(self, session: HarnessSession) -> AsyncIterator[HarnessEvent]:
         async def gen() -> AsyncIterator[HarnessEvent]:
             while not self.submissions:
@@ -160,6 +166,9 @@ class _Runtime:
         self.adapter = adapter
         self.managed: SimpleNamespace | None = None
         self.closed_replaced_reason: str | None = None
+        self.let_go_reasons: list[str] = []
+        # Stands in for the manager's split sessions too: ``let_go`` below.
+        self.split_sessions = self
 
     def get_runtime(self, conversation_id: UUID):
         return self.managed
@@ -206,6 +215,10 @@ class _Runtime:
         return await self.start(**kwargs)
 
     async def close(self, conversation_id: UUID, *, reason: str) -> None:
+        self.managed = None
+
+    async def let_go(self, conversation_id: UUID, *, reason: str) -> None:
+        self.let_go_reasons.append(reason)
         self.managed = None
 
     async def close_replaced_runtime(self, managed: Any, *, reason: str) -> None:
@@ -1075,6 +1088,119 @@ async def test_startup_failure_cancels_lease_keepalive_before_settling() -> None
     assert any(isinstance(event.payload, TurnFailedPayload) for event in publisher.events)
 
 
+class _StreamingAdapter(_Adapter):
+    """A turn that streams one delta and then keeps running."""
+
+    def __init__(self, turn_id: UUID) -> None:
+        super().__init__()
+        self._turn_id = turn_id
+
+    def events(self, session: HarnessSession) -> AsyncIterator[HarnessEvent]:
+        async def gen() -> AsyncIterator[HarnessEvent]:
+            yield AssistantMessageDeltaPayload(
+                turn_id=self._turn_id, message_id=uuid4(), sequence=1, text="partial"
+            )
+            await asyncio.Event().wait()
+
+        return gen()
+
+
+@pytest.mark.asyncio
+async def test_a_batch_refused_for_a_lost_lease_lets_go_of_the_turn() -> None:
+    """After a host slept past the lease, the pump's next write is what notices.
+
+    The refusal reaches the batch's delayed flush, which holds the batch's
+    lock: cleaning up from there used to wait for the pump, whose own last
+    flush waited for that lock. And it closed the runtime, which deleted the
+    split session the next owner would have reattached to.
+    """
+    now, state = _bound_state()
+    started = start_turn(
+        submit_turn(state, prompt="active", idempotency_key="active", now=now).state, now=now
+    )
+    assert started.state.active_turn is not None
+    conversation_id = state.conversation.id
+    persistence = MemoryPersistence()
+    persistence.seed(started.state)
+    # Another worker owns the conversation by now.
+    persistence.ownership[conversation_id] = (
+        "worker-2",
+        8,
+        datetime.now(UTC) + timedelta(minutes=1),
+    )
+    runtime = _Runtime(persistence, _StreamingAdapter(started.state.active_turn.id))
+    runtime.attach(state)
+    publisher = RecordingPublisher()
+    processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
+    processor._worker_id = "worker-1"
+    processor._running = True
+    processor.set_fence(conversation_id, 7)
+    events_before = list(persistence.events.get(conversation_id, []))
+
+    processor.ensure_pump(conversation_id)
+    pump = processor._pumps[conversation_id]
+    await asyncio.wait_for(asyncio.gather(pump, return_exceptions=True), timeout=2)
+
+    # Let go of, for the new owner to reattach to; never closed or settled.
+    assert runtime.let_go_reasons == ["stale_owner"]
+    assert conversation_id not in processor._pumps
+    assert conversation_id not in processor._batchers
+    assert list(persistence.events.get(conversation_id, [])) == events_before
+    assert publisher.events == []
+    assert persistence.states[conversation_id].active_turn is not None
+    with pytest.raises(DomainError) as exc:
+        processor._fence_kwargs(conversation_id)
+    assert exc.value.code is ErrorCode.STALE_OWNER
+
+
+@pytest.mark.asyncio
+async def test_letting_go_of_everything_stops_pumps_without_writing() -> None:
+    """A worker that lost its lease drops what it has not committed."""
+    now, state = _bound_state()
+    started = start_turn(
+        submit_turn(state, prompt="active", idempotency_key="active", now=now).state, now=now
+    )
+    assert started.state.active_turn is not None
+    conversation_id = state.conversation.id
+    persistence = MemoryPersistence()
+    persistence.seed(started.state)
+    persistence.ownership[conversation_id] = (
+        "worker-1",
+        7,
+        datetime.now(UTC) + timedelta(minutes=1),
+    )
+    runtime = _Runtime(persistence, _StreamingAdapter(started.state.active_turn.id))
+    runtime.attach(state)
+    processor = CommandProcessor(
+        persistence,
+        RecordingPublisher(),
+        runtime,  # type: ignore[arg-type]
+    )
+    processor._worker_id = "worker-1"
+    processor._running = True
+    processor.set_fence(conversation_id, 7)
+    events_before = list(persistence.events.get(conversation_id, []))
+    processor.ensure_pump(conversation_id)
+    pump = processor._pumps[conversation_id]
+    # The delta is read and waits in its batch for the delayed flush.
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert processor._batchers[conversation_id].state is not None
+
+    await asyncio.wait_for(processor.let_go_of_all(), timeout=2)
+    await asyncio.sleep(0.1)
+
+    assert pump.done()
+    assert not processor._pumps and not processor._batchers
+    # The pending delta was dropped: its frame is replayed from the cursor.
+    assert list(persistence.events.get(conversation_id, [])) == events_before
+    # The caller lets go of the runtimes; the pump's end closed nothing.
+    assert runtime.managed is not None and runtime.let_go_reasons == []
+    with pytest.raises(DomainError) as exc:
+        processor._fence_kwargs(conversation_id)
+    assert exc.value.code is ErrorCode.STALE_OWNER
+
+
 @pytest.mark.asyncio
 async def test_stale_owner_cancels_sibling_tasks_and_refuses_unfenced_writes() -> None:
     _, state = _bound_state()
@@ -1098,7 +1224,7 @@ async def test_stale_owner_cancels_sibling_tasks_and_refuses_unfenced_writes() -
     processor._task_conversations[sibling_id] = conversation_id
     await started.wait()
 
-    await processor._on_stale_owner(conversation_id)
+    await processor.let_go(conversation_id, reason="stale_owner")
 
     assert task.cancelled()
     with pytest.raises(DomainError) as exc:

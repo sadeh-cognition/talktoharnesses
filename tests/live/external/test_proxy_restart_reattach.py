@@ -8,6 +8,13 @@ must wait out the dead one's lease. During the outage the victim's split
 container is restarted, so its session is gone; the survivor's split keeps its
 detached session. After the restart the survivor's turn must finish where the
 committed events left off, and the victim's must settle as lost.
+
+A second gate stops the proxy gracefully (SIGTERM, so its shutdown runs) with a
+turn in flight and starts the same container again: the shutdown must leave the
+turn running on its split, and the restarted proxy must reattach to it. A third
+restarts the scope's gateway under a turn, so the proxy's event stream drops,
+and a fourth freezes the proxy past its leases: in both the same proxy must
+pick the turn up again from the frames it had read or committed.
 """
 
 from __future__ import annotations
@@ -254,3 +261,141 @@ async def test_crashed_proxy_reattaches_live_split_sessions(
         assert after[-1].type == "turn_completed"
         # The reattached runtime runs it: no session is started or resumed.
         assert not [e.type for e in after if e.type.startswith("session_")]
+
+
+async def test_stopped_proxy_reattaches_live_split_sessions(
+    container_proxy: ContainerProxy,
+) -> None:
+    """A restart of the proxy does not end the turns its sandboxes are running.
+
+    Before 2026-11-12 the proxy's shutdown interrupted every turn and closed
+    its split session, so a restart lost every turn in flight.
+    """
+    proxy = container_proxy
+    await proxy.start()
+    async with proxy.client() as client:
+        flight = await _open_conversation(proxy, client)
+
+    async def committed() -> None:
+        while not proxy.mid_turn_committed(flight.conversation_id, flight.command_id):
+            await asyncio.sleep(0.1)
+
+    await asyncio.wait_for(committed(), timeout=_DELAY_SECONDS / 2)
+    await proxy.stop()
+    assert "leaving its turn running on the split" in proxy.logs(), proxy.logs()[-4000:]
+    await proxy.restart()
+
+    async with proxy.client() as client:
+        items = client.stream_conversation_events(
+            flight.conversation_id, after_sequence=flight.sequence
+        )
+        try:
+            window = await _until(
+                items,
+                lambda e: e.type in TERMINAL_TYPES and event_turn_id(e) == flight.turn_id,
+                timeout=120,
+            )
+        finally:
+            await close_stream(items)
+    assert window[-1].type == "turn_completed", proxy.logs()[-4000:]
+    completed = [
+        e.payload.text for e in window if isinstance(e.payload, AssistantMessageCompletedPayload)
+    ]
+    assert completed == ["echo: restart probe"]
+    # The shutdown neither closed the session nor settled the turn, and the
+    # restarted proxy reattached instead of resuming.
+    unexpected = [
+        e.type
+        for e in window
+        if e.type.startswith("session_")
+        or e.type in {"process_exited", "turn_outcome_unknown", "turn_failed", "turn_interrupted"}
+    ]
+    assert not unexpected, unexpected
+    assert ("reattach", "session_reattached", "success") in proxy.recovery_attempts(
+        flight.conversation_id
+    )
+
+
+async def _in_flight(proxy: ContainerProxy) -> _InFlight:
+    """One conversation whose delayed turn has committed its first frames."""
+    async with proxy.client() as client:
+        flight = await _open_conversation(proxy, client)
+
+    async def committed() -> None:
+        while not proxy.mid_turn_committed(flight.conversation_id, flight.command_id):
+            await asyncio.sleep(0.1)
+
+    await asyncio.wait_for(committed(), timeout=_DELAY_SECONDS / 2)
+    return flight
+
+
+async def _completes_untouched(proxy: ContainerProxy, flight: _InFlight) -> None:
+    """The turn completes with its whole reply and no sign of having been lost."""
+    async with proxy.client() as client:
+        items = client.stream_conversation_events(
+            flight.conversation_id, after_sequence=flight.sequence
+        )
+        try:
+            window = await _until(
+                items,
+                lambda e: e.type in TERMINAL_TYPES and event_turn_id(e) == flight.turn_id,
+                timeout=120,
+            )
+        finally:
+            await close_stream(items)
+    assert window[-1].type == "turn_completed", proxy.logs()[-4000:]
+    completed = [
+        e.payload.text for e in window if isinstance(e.payload, AssistantMessageCompletedPayload)
+    ]
+    assert completed == ["echo: restart probe"]
+    # The delta after the interruption arrives once: nothing lost or repeated.
+    deltas = [e.payload.text for e in window if isinstance(e.payload, AssistantMessageDeltaPayload)]
+    assert deltas == ["restart probe"]
+    unexpected = [
+        e.type
+        for e in window
+        if e.type.startswith("session_")
+        or e.type in {"process_exited", "turn_outcome_unknown", "turn_failed", "turn_interrupted"}
+    ]
+    assert not unexpected, unexpected
+
+
+async def test_a_dropped_event_stream_is_reopened_mid_turn(
+    container_proxy: ContainerProxy,
+) -> None:
+    """A gateway restart drops the proxy's stream; the split keeps the session.
+
+    Until 2026-11-12 the proxy read the end of the stream as the end of the
+    session, closed it and settled the turn as lost.
+    """
+    proxy = container_proxy
+    await proxy.start()
+    flight = await _in_flight(proxy)
+
+    await asyncio.to_thread(_restart_container, f"{flight.scope}-gateway")
+
+    await _completes_untouched(proxy, flight)
+    assert "split event stream dropped" in proxy.logs()
+    # The same process carried on: no recovery was involved.
+    assert proxy.recovery_attempts(flight.conversation_id) == []
+
+
+async def test_a_proxy_frozen_past_its_leases_reattaches_to_its_turn(
+    container_proxy: ContainerProxy,
+) -> None:
+    """A host that sleeps past the worker lease keeps its turns.
+
+    Until 2026-11-12 the worker closed its runtimes when it found its lease
+    gone, which deleted the split sessions.
+    """
+    proxy = container_proxy
+    await proxy.start()
+    flight = await _in_flight(proxy)
+
+    # Past the 30 s worker and conversation leases.
+    await proxy.freeze(35)
+
+    await _completes_untouched(proxy, flight)
+    assert ("reattach", "session_reattached", "success") in proxy.recovery_attempts(
+        flight.conversation_id
+    )
