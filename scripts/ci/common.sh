@@ -45,13 +45,20 @@ ci_providers() {
   # Harness providers live in the top-level tth-<kind> split projects; this gate keeps
   # the proxy-side adapter/remote contract suites.
   uv run pytest \
+    -n auto \
+    --maxprocesses=4 \
+    --dist=worksteal \
     tests/contract \
     tests/unit/remote \
     -q --tb=short
 }
 
 ci_postgres() {
+  # Each xdist worker gets its own test database.
   uv run pytest \
+    -n auto \
+    --maxprocesses=4 \
+    --dist=worksteal \
     tests/test_django_persistence.py \
     tests/test_phase8_persistence.py \
     tests/test_phase8_fts.py \

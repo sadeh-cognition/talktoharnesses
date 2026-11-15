@@ -29,6 +29,7 @@ from tth_opencode.runtime import (
     ProcessSupervisor,
     RuntimePolicy,
 )
+from tth_opencode.runtime import handle as handle_module
 
 
 def _spec(
@@ -108,6 +109,23 @@ async def test_stderr_truncation_once(owned_python: Path, workdir: Path) -> None
     assert len(trunc) == 1
     assert trunc[0].retained_bytes <= STDERR_RETENTION_BYTES
     assert len(handle.redacted_stderr_tail.encode("utf-8")) <= STDERR_RETENTION_BYTES
+
+
+@pytest.mark.asyncio
+async def test_stderr_truncation_keeps_whole_characters(
+    owned_python: Path, workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(handle_module, "STDERR_RETENTION_BYTES", 5)
+    handle = await ProcessSupervisor().spawn(_spec(owned_python, workdir, "exit_code", "0"))
+    await handle.wait()
+    # 2 + 1 + 3 bytes: dropping the oldest byte would split "é", so all of it goes.
+    handle._append_stderr("éa€")  # type: ignore[reportPrivateUsage]
+    assert handle.redacted_stderr_tail == "a€"
+    assert handle.retained_stderr_bytes == 4
+    assert handle.stderr_truncated
+    handle._append_stderr("b")  # type: ignore[reportPrivateUsage]
+    assert handle.redacted_stderr_tail == "a€b"
+    await handle.close()
 
 
 @pytest.mark.asyncio

@@ -15,12 +15,11 @@ import sys
 from collections.abc import Callable
 from itertools import cycle, islice
 from pathlib import Path
-from typing import Any, TextIO, cast
+from typing import TYPE_CHECKING, Any, TextIO, cast
 from urllib.parse import parse_qs, urlencode
 
 from mitmproxy import http, options
 from mitmproxy.proxy import server_hooks
-from mitmproxy.tools.dump import DumpMaster
 from pydantic import BaseModel, Field, field_validator
 from tth_types.enums import HarnessKind
 from tth_types.sandbox import CommandCheck, SandboxPolicyRevision
@@ -45,6 +44,9 @@ from talktoharnesses.gateway.routes import (
     service_socket,
 )
 from talktoharnesses.gateway.streams import splice
+
+if TYPE_CHECKING:
+    from mitmproxy.tools.dump import DumpMaster
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.StreamHandler())
@@ -698,6 +700,10 @@ def gateway_master(config: GatewayConfig, opts: options.Options) -> DumpMaster:
     upstream; TLS verification and the connection options below always apply.
     It must run on a ``GatewayEventLoop``, or it refuses every upstream host.
     """
+    # Imported here: it loads every mitmproxy addon, which only the running
+    # gateway needs, not the modules that import this one for its policy.
+    from mitmproxy.tools.dump import DumpMaster
+
     master = DumpMaster(opts, with_termlog=False, with_dumper=False)
     cast(Any, master.options).update(
         ssl_insecure=False,

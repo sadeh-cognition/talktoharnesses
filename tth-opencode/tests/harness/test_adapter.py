@@ -29,6 +29,7 @@ from tth_types.events import (
 )
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration, LaunchSnapshot
 
+from tth_opencode.harness import adapter as adapter_module
 from tth_opencode.harness.adapter import OpenCodeAdapter
 
 
@@ -245,6 +246,9 @@ async def test_stalled_health_request_is_retried(
             return await super().get(path)
 
     monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", _probe_opencode)
+    # The retries are under test, not the production 1 s timeout and 0.1 s gap.
+    monkeypatch.setattr(adapter_module, "HEALTH_REQUEST_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(adapter_module, "HEALTH_RETRY_INTERVAL_SECONDS", 0.001)
     client = StalledHealthClient("http://127.0.0.1:19501")
     adapter = OpenCodeAdapter(http_client_factory=lambda _: client)
     adapter.prepare_port(19501)

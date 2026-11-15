@@ -55,7 +55,9 @@ class ProcessHandle:
         self._job = job
         self._on_lifecycle = on_lifecycle
 
-        self._stderr_tail = ""
+        # Bytes, so appending a chunk costs the chunk, not the retained tail.
+        self._stderr_tail = bytearray()
+        self._stderr_text: str | None = ""
         self._stderr_truncated = False
         self._stdout_consumer_taken = False
         self._events_consumer_taken = False
@@ -86,7 +88,9 @@ class ProcessHandle:
 
     @property
     def redacted_stderr_tail(self) -> str:
-        return self._stderr_tail
+        if self._stderr_text is None:
+            self._stderr_text = self._stderr_tail.decode("utf-8", errors="replace")
+        return self._stderr_text
 
     @property
     def returncode(self) -> int | None:
@@ -106,7 +110,7 @@ class ProcessHandle:
 
     @property
     def retained_stderr_bytes(self) -> int:
-        return len(self._stderr_tail.encode("utf-8"))
+        return len(self._stderr_tail)
 
     def _emit(self, event: ProcessEvent) -> None:
         self._event_q.put_nowait(event)
@@ -297,22 +301,23 @@ class ProcessHandle:
                 self._append_stderr(tail)
 
     def _append_stderr(self, text: str) -> None:
-        combined = self._stderr_tail + text
-        encoded = combined.encode("utf-8")
-        if len(encoded) > STDERR_RETENTION_BYTES:
-            # Keep newest bytes; re-decode as valid UTF-8.
-            encoded = encoded[-STDERR_RETENTION_BYTES:]
-            combined = encoded.decode("utf-8", errors="ignore")
+        tail = self._stderr_tail
+        tail += text.encode("utf-8")
+        self._stderr_text = None
+        excess = len(tail) - STDERR_RETENTION_BYTES
+        if excess > 0:
+            # Keep the newest bytes, starting at a character boundary.
+            while excess < len(tail) and tail[excess] & 0xC0 == 0x80:
+                excess += 1
+            del tail[:excess]
             if not self._stderr_truncated:
                 self._stderr_truncated = True
-                retained = len(combined.encode("utf-8"))
                 self._emit(
                     ProcessStderrTruncatedEvent(
                         process_id=self.process_id,
-                        retained_bytes=retained,
+                        retained_bytes=len(tail),
                     )
                 )
-        self._stderr_tail = combined
 
     async def _watch_exit(self) -> None:
         code = await self._process.wait()

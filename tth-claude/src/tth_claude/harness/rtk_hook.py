@@ -13,6 +13,9 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
+import signal
+import sys
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -46,6 +49,8 @@ async def rtk_updated_input(tool_input: dict[str, Any]) -> dict[str, Any] | None
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            # Its own process group, so a timeout kills whatever rtk started too.
+            start_new_session=sys.platform != "win32",
         )
     except OSError as exc:
         logger.debug("rtk unavailable; running Bash commands unmodified: %s", exc)
@@ -57,7 +62,12 @@ async def rtk_updated_input(tool_input: dict[str, Any]) -> dict[str, Any] | None
             "rtk hook timed out after %.1fs; passing command through", RTK_HOOK_TIMEOUT_SECONDS
         )
         with contextlib.suppress(ProcessLookupError):
-            process.kill()
+            if sys.platform == "win32":
+                process.kill()
+            else:
+                # wait() returns only once the pipes close, and a child of rtk
+                # still holds them: killing rtk alone waits out that child.
+                os.killpg(process.pid, signal.SIGKILL)
         await process.wait()
         return None
     if process.returncode != 0 or not stdout.strip():

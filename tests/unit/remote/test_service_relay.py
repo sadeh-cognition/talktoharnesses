@@ -69,6 +69,10 @@ async def _exchange(state: Path, name: str, payload: bytes) -> bytes:
     writer.write_eof()
     try:
         return await asyncio.wait_for(reader.read(), 5)
+    except (BrokenPipeError, ConnectionResetError):
+        # The relay closed the connection before the payload was flushed: the
+        # same answer as reading nothing, and what a refused connection gets.
+        return b""
     finally:
         writer.close()
 

@@ -9,11 +9,15 @@ import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from asgiref.sync import iscoroutinefunction, markcoroutinefunction
-from django.http import HttpRequest, HttpResponse
 from loguru import logger
+
+if TYPE_CHECKING:
+    # Annotations only: host settings import this module to configure logging,
+    # and django.http would pull in the ORM before Django is set up.
+    from django.http import HttpRequest, HttpResponse
 
 LOG_FILE_NAME = "talktoharnesses.log"
 # One level governs every sink. Loguru-native records (this module) and the

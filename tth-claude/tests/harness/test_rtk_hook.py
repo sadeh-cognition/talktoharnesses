@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -69,7 +70,10 @@ async def test_rtk_updated_input_fails_open(
 async def test_rtk_updated_input_times_out(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _install_fake_rtk(monkeypatch, tmp_path, SLOW_SCRIPT)
     monkeypatch.setattr("tth_claude.harness.rtk_hook.RTK_HOOK_TIMEOUT_SECONDS", 0.2)
+    started = time.monotonic()
     assert await rtk_updated_input({"command": "git status"}) is None
+    # The timeout holds although the script's ``sleep`` child keeps the pipes open.
+    assert time.monotonic() - started < 3
 
 
 @pytest.mark.asyncio
@@ -166,7 +170,7 @@ async def test_command_guard_checks_rewritten_input_and_denies_even_in_yolo(
             pass
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         monkeypatch.setenv("TTH_COMMAND_CHECK_URL", f"http://127.0.0.1:{server.server_port}/check")
         try:
