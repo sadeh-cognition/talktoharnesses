@@ -190,11 +190,15 @@ _GIT_GRANT_KINDS = frozenset({HarnessKind.CODEX})
 
 
 def _refused_unknown_field(exc: DomainError, field: str) -> bool:
-    """Whether a split refused ``field`` as one its image does not know."""
+    """Whether a split refused ``field``, or a field within it such as a
+    grant's ``network``, as one its image does not know."""
     return (
         exc.details.get("split_code") == "validation_error"
         and "extra_forbidden" in exc.message
-        and f"\n{field}\n" in exc.message
+        and any(
+            location == field or location.startswith(f"{field}.")
+            for location in exc.message.splitlines()
+        )
     )
 
 

@@ -60,6 +60,36 @@ from talktoharnesses.remote.split_errors import SplitDeliveryUncertain, raise_sp
 _END_FRAME = b'event: end\ndata: {"reason": "closed"}\n\n'
 
 
+def _stale_model(model: type[BaseModel], fields: frozenset[str]) -> type[BaseModel]:
+    """``model`` as an image built before ``fields`` were added; a dotted
+    field is one of an optional nested model's."""
+    nested: dict[str, set[str]] = {}
+    for name in fields:
+        outer, _, inner = name.partition(".")
+        if inner:
+            nested.setdefault(outer, set()).add(inner)
+
+    def annotation(name: str, field: Any) -> Any:
+        if name not in nested:
+            return field.annotation
+        (inner,) = [
+            arg
+            for arg in typing.get_args(field.annotation)
+            if isinstance(arg, type) and issubclass(arg, BaseModel)
+        ]
+        return _stale_model(inner, frozenset(nested[name])) | None
+
+    return create_model(  # type: ignore[call-overload]
+        model.__name__,
+        __config__=model.model_config,
+        **{
+            name: (annotation(name, field), field)
+            for name, field in model.model_fields.items()
+            if name not in fields
+        },
+    )
+
+
 class FakeSplit:
     """Minimal in-process split service behind an httpx.MockTransport."""
 
@@ -75,7 +105,8 @@ class FakeSplit:
         self.events_error: tuple[int, str] | None = None
         # Query parameters of each event stream request.
         self.event_params: list[dict[str, str]] = []
-        # Session request fields this split's image predates and so refuses.
+        # Session request fields this split's image predates and so refuses;
+        # dotted for a field of a nested model, such as ``workspace_grant.network``.
         self.stale_fields: frozenset[str] = frozenset()
 
     def capabilities(self) -> HarnessCapabilities:
@@ -110,17 +141,8 @@ class FakeSplit:
             return httpx.Response(200, content=probe.model_dump_json())
         if path == "/v1/sessions" and request.method == "POST":
             if self.stale_fields:
-                stale = create_model(  # type: ignore[call-overload]
-                    "CreateSessionRequest",
-                    __config__=CreateSessionRequest.model_config,
-                    **{
-                        name: (field.annotation, field)
-                        for name, field in CreateSessionRequest.model_fields.items()
-                        if name not in self.stale_fields
-                    },
-                )
                 try:
-                    stale.model_validate_json(body)
+                    _stale_model(CreateSessionRequest, self.stale_fields).model_validate_json(body)
                 except ValidationError as exc:
                     error = SplitError(code="validation_error", message=str(exc))
                     return httpx.Response(422, content=error.model_dump_json())
@@ -1413,7 +1435,9 @@ def _granting_adapter(
 
         async def workspace_grant(self, paths: tuple[str, ...], *, git: bool) -> WorkspaceGrant:
             asked.append((paths, git))
-            return WorkspaceGrant(writable=paths, git_directories=("/work/.git",) if git else ())
+            return WorkspaceGrant(
+                writable=paths, git_directories=("/work/.git",) if git else (), network=True
+            )
 
     scope = _GrantingSandbox(
         SandboxConfig(),
@@ -1444,10 +1468,18 @@ def _start_request_for(kind: HarnessKind) -> StartSessionRequest:
         (
             HarnessKind.CODEX,
             True,
-            {"writable": ["/work", "/work/sdk"], "git_directories": ["/work/.git"]},
+            {
+                "writable": ["/work", "/work/sdk"],
+                "git_directories": ["/work/.git"],
+                "network": True,
+            },
         ),
         # Claude Code only accepts edits in the writable roots; Git is not asked.
-        (HarnessKind.CLAUDE, False, {"writable": ["/work", "/work/sdk"], "git_directories": []}),
+        (
+            HarnessKind.CLAUDE,
+            False,
+            {"writable": ["/work", "/work/sdk"], "git_directories": [], "network": True},
+        ),
         # No other kind applies a grant, so none is made or sent.
         (HarnessKind.CURSOR, None, None),
     ],
@@ -1468,13 +1500,28 @@ async def test_a_policy_session_carries_the_grant_its_kind_applies(
     assert body.get("workspace_grant") == grant
 
 
+async def test_a_session_without_a_policy_is_sent_no_grant() -> None:
+    """Only a policy scope grants, and its grant alone turns a harness's own
+    network on: without one the sandbox's network is open, so Codex keeps
+    denying it."""
+    split = FakeSplit(kind=HarnessKind.CODEX)
+    await _adapter(split).start(_start_request_for(HarnessKind.CODEX))
+    (body,) = [body for _method, path, body in split.requests if path == "/v1/sessions"]
+    assert "workspace_grant" not in body
+
+
+# An image built before grants, and one built before a grant's network.
+_STALE_GRANTS = pytest.mark.parametrize("stale", ["workspace_grant", "workspace_grant.network"])
+
+
+@_STALE_GRANTS
 async def test_a_claude_image_that_predates_grants_starts_without_one(
-    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, stale: str
 ) -> None:
     """Without the grant, Claude Code asks before edits outside the working
     directory, as it did when the image was built."""
     split = FakeSplit()
-    split.stale_fields = frozenset({"workspace_grant", "session_model"})
+    split.stale_fields = frozenset({stale, "session_model"})
     adapter = _granting_adapter(split, tmp_path, monkeypatch, [])
     session = await adapter.resume(_resume_request(_start_request_for(HarnessKind.CLAUDE)))
     assert session.native_session_id == "native-1"
@@ -1484,14 +1531,15 @@ async def test_a_claude_image_that_predates_grants_starts_without_one(
     assert not {"workspace_grant", "session_model"} & set(sent[1])
 
 
+@_STALE_GRANTS
 async def test_a_codex_image_that_predates_grants_is_refused(
-    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, stale: str
 ) -> None:
     """Such an image asks Git in the workspace where the repository keeps its
     state, which a session can steer to another repository, so it is not
     started without the grant."""
     split = FakeSplit(kind=HarnessKind.CODEX)
-    split.stale_fields = frozenset({"workspace_grant"})
+    split.stale_fields = frozenset({stale})
     adapter = _granting_adapter(split, tmp_path, monkeypatch, [])
     with pytest.raises(DomainError, match="predates workspace grants; rebuild it") as failure:
         await adapter.start(_start_request_for(HarnessKind.CODEX))

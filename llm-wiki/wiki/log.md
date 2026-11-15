@@ -2477,3 +2477,16 @@ and the command-processor answer tests keep their names in
   only under a policy; without one Codex keeps its network denial.
 - `tth-codex` tests pass (168), including a loopback server in the pinned
   Codex sandbox; no live gate was rerun.
+
+## [2026-11-15] update | A grant turns Codex's network on explicitly
+
+- Updated [Provider Adapters](architecture/provider-adapters.md) against
+  `6b3a692249d9b679aba9e01af206a4755ca57a34` plus the working tree, after a
+  strict review of that commit: the profile no longer infers a policy from
+  the presence of a workspace grant. `WorkspaceGrant.network`, set only by
+  `IsolatedSandbox.workspace_grant`, turns `network.enabled` on, so a grant
+  sent for another reason cannot open Codex's network. A split image built
+  before the field refuses it as it refuses a grant (Codex with a rebuild
+  hint, Claude Code starting without one).
+- `tth-codex` (169), `tth-claude` (319) and the root unit suite (1410) pass;
+  no live gate was rerun.

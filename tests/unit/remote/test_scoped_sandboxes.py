@@ -461,6 +461,8 @@ async def test_a_workspace_of_side_by_side_worktrees_is_writable(tmp_path: Path)
     assert binds[str(sdk_run)] == (str(sdk_run), False)
     grant = await sandbox.workspace_grant((str(run), str(sdk_run)), git=True)
     assert grant.writable == (str(run), str(sdk_run))
+    # The scope's gateway decides what leaves the sandbox, not the harness.
+    assert grant.network
     assert set(grant.git_directories) == {
         str(root / ".git"),
         str(root / ".git" / "worktrees" / "project"),

@@ -27,6 +27,51 @@ def git(root: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
 
 
+def _profile_overrides(config: dict[str, Any]) -> list[str]:
+    """The whole ``tth-git-workspace`` profile of ``config`` as
+    ``codex sandbox -c`` overrides."""
+    profile = config["permissions"]["tth-git-workspace"]
+    filesystem = ",".join(
+        f"{json.dumps(path)} = {json.dumps(access)}"
+        for path, access in profile["filesystem"].items()
+    )
+    settings = [f"extends={json.dumps(profile['extends'])}", f"filesystem={{{filesystem}}}"]
+    settings += [
+        f"network.{key}={json.dumps(value)}" for key, value in profile.get("network", {}).items()
+    ]
+    return [
+        arg for setting in settings for arg in ("-c", f"permissions.tth-git-workspace.{setting}")
+    ]
+
+
+def _in_codex_sandbox(
+    cwd: Path, config: dict[str, Any], script: str, *args: str, launcher: tuple[str, ...] = ()
+) -> subprocess.CompletedProcess[str]:
+    """Blocking; Python ``script`` with ``args`` run in the bundled Codex
+    sandbox from ``cwd`` under ``config``'s profile, through ``launcher``."""
+    return subprocess.run(
+        [
+            *launcher,
+            str(bundled_codex_path()),
+            "sandbox",
+            "-C",
+            str(cwd),
+            "-P",
+            "tth-git-workspace",
+            *_profile_overrides(config),
+            "--",
+            "python3",
+            "-c",
+            script,
+            *args,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
 @pytest.fixture
 def repository(tmp_path: Path) -> Path:
     root = tmp_path / "repository"
@@ -62,16 +107,6 @@ def test_git_metadata_and_protected_paths(repository: Path, linked: bool) -> Non
         git(root, "rev-parse", "--absolute-git-dir"),
         git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"),
     }
-    overrides = [
-        "-c",
-        'permissions.tth-git-workspace.extends=":workspace"',
-        "-c",
-        "permissions.tth-git-workspace.filesystem={"
-        + ",".join(
-            f"{json.dumps(path)} = {json.dumps(access)}" for path, access in metadata.items()
-        )
-        + "}",
-    ]
     # Outside /tmp: that directory is deliberately writable in :workspace.
     with TemporaryDirectory(prefix="tth-codex-denied-", dir=Path.home()) as outside:
         sentinel = Path(outside) / "sentinel"
@@ -97,26 +132,7 @@ subprocess.run(['git', 'add', 'solution.py'], check=True)
 subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@localhost',
                 'commit', '-qm', 'implementation'], check=True)
 """
-        result = subprocess.run(
-            [
-                str(bundled_codex_path()),
-                "sandbox",
-                "-C",
-                str(root),
-                "-P",
-                "tth-git-workspace",
-                *overrides,
-                "--",
-                "python3",
-                "-c",
-                script,
-                str(sentinel),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        result = _in_codex_sandbox(root, config, script, str(sentinel))
         assert result.returncode == 0, result.stderr
         assert sentinel.read_text() == "unchanged"
     assert git(root, "log", "-1", "--format=%s") == "implementation"
@@ -159,7 +175,7 @@ async def test_start_and_resume_select_git_profile(
     monkeypatch.setattr(client, "_ensure_initialized", initialized)
     monkeypatch.setattr(client._client, "thread_start", start)
     monkeypatch.setattr(client._client, "thread_resume", resume)
-    grant = WorkspaceGrant(writable=(str(repository),), git_directories=("/r/.git",))
+    grant = WorkspaceGrant(writable=(str(repository),), git_directories=("/r/.git",), network=True)
     await client.thread_start(cwd=str(repository), workspace_grant=grant, sandbox="workspace-write")
     await client.thread_resume(
         "test", cwd=str(repository), workspace_grant=grant, sandbox="workspace-write"
@@ -181,6 +197,7 @@ def test_a_grant_is_applied_as_given(tmp_path: Path, repository: Path) -> None:
     grant = WorkspaceGrant(
         writable=(str(repository), "/w/sdk"),
         git_directories=("/r/sdk/.git", "/r/sdk/.git/worktrees/sdk"),
+        network=True,
     )
     config = git_workspace_config(str(repository), grant)
     assert config is not None
@@ -190,20 +207,28 @@ def test_a_grant_is_applied_as_given(tmp_path: Path, repository: Path) -> None:
         "/r/sdk/.git/worktrees/sdk": "write",
     }
     assert config["permissions"]["tth-git-workspace"]["network"] == {"enabled": True}
-    # A grant that adds no path still selects the profile, for its network.
-    config = git_workspace_config(str(tmp_path), WorkspaceGrant(writable=(str(tmp_path),)))
+    # A grant that adds no path still selects the profile for its network...
+    working_directory = WorkspaceGrant(writable=(str(tmp_path),), network=True)
+    config = git_workspace_config(str(tmp_path), working_directory)
     assert config is not None
     assert config["permissions"]["tth-git-workspace"] == {
         "extends": ":workspace",
         "filesystem": {},
         "network": {"enabled": True},
     }
+    # ...and one that adds nothing keeps Codex's plain workspace-write sandbox.
+    nothing = working_directory.model_copy(update={"network": False})
+    assert git_workspace_config(str(tmp_path), nothing) is None
 
 
-def test_without_a_policy_the_profile_keeps_network_denied(repository: Path) -> None:
-    """Without a grant there is no policy gateway, and the sandbox's own
-    network is open: the profile leaves Codex's network denial in place."""
-    config = git_workspace_config(str(repository))
+@pytest.mark.parametrize("grant", [None, WorkspaceGrant(git_directories=("/r/.git",))])
+def test_network_stays_denied_unless_the_grant_turns_it_on(
+    repository: Path, grant: WorkspaceGrant | None
+) -> None:
+    """Only a policy scope, whose gateway decides what leaves the sandbox,
+    turns network on; without one the sandbox's own network is open, so the
+    profile leaves Codex's network denial in place."""
+    config = git_workspace_config(str(repository), grant)
     assert config is not None
     assert "network" not in config["permissions"]["tth-git-workspace"]
 
@@ -248,18 +273,7 @@ def test_a_toolchain_cache_is_writable_in_the_codex_sandbox(
         cache = Path(data) / "uv" / "cache"
         monkeypatch.setenv("UV_CACHE_DIR", str(cache))
         config = _codex_sandbox_params("workspace-write", str(repository))["config"]
-        metadata = config["permissions"]["tth-git-workspace"]["filesystem"]
-        assert metadata[str(cache)] == "write"
-        overrides = [
-            "-c",
-            'permissions.tth-git-workspace.extends=":workspace"',
-            "-c",
-            "permissions.tth-git-workspace.filesystem={"
-            + ",".join(
-                f"{json.dumps(path)} = {json.dumps(access)}" for path, access in metadata.items()
-            )
-            + "}",
-        ]
+        assert config["permissions"]["tth-git-workspace"]["filesystem"][str(cache)] == "write"
         script = """
 import errno, pathlib, sys
 cache, data = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
@@ -274,27 +288,7 @@ for path in [data / 'tth' / 'state', data / 'uv' / 'other']:
     else:
         raise AssertionError(f'write allowed: {path}')
 """
-        result = subprocess.run(
-            [
-                str(bundled_codex_path()),
-                "sandbox",
-                "-C",
-                str(repository),
-                "-P",
-                "tth-git-workspace",
-                *overrides,
-                "--",
-                "python3",
-                "-c",
-                script,
-                str(cache),
-                data,
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        result = _in_codex_sandbox(repository, config, script, str(cache), data)
         assert result.returncode == 0, result.stderr
         assert (cache / "sdists-v9" / ".lock").exists()
         assert not (Path(data) / "tth").exists()
@@ -335,26 +329,12 @@ def _mount_namespaces() -> bool:
         return False
 
 
-@pytest.mark.skipif(not _mount_namespaces(), reason="needs unprivileged user and mount namespaces")
-def test_a_granted_session_binds_and_reaches_a_loopback_server(repository: Path) -> None:
+def test_a_policy_session_binds_and_reaches_a_loopback_server(repository: Path) -> None:
     """The bundled Codex sandbox, as the adapter configures it under a policy:
     a test suite's local HTTP server binds and answers. Without the policy's
     network the socket itself is refused (``EPERM``), as Agentbahn run 189's
     HTTP client tests were; the policy gateway, not Codex, then decides what
     leaves the sandbox."""
-    grant = WorkspaceGrant(writable=(str(repository),))
-    config = git_workspace_config(str(repository), grant)
-    assert config is not None
-    profile = config["permissions"]["tth-git-workspace"]
-    overrides = [
-        "-c",
-        'permissions.tth-git-workspace.extends=":workspace"',
-        "-c",
-        "permissions.tth-git-workspace.filesystem={}",
-        "-c",
-        "permissions.tth-git-workspace.network.enabled="
-        + json.dumps(profile["network"]["enabled"]),
-    ]
     script = """
 import socket
 server = socket.socket()
@@ -365,28 +345,19 @@ accepted, _ = server.accept()
 client.sendall(b'ping')
 assert accepted.recv(4) == b'ping'
 """
-    result = subprocess.run(
-        [
-            str(bundled_codex_path()),
-            "sandbox",
-            "-C",
-            str(repository),
-            "-P",
-            "tth-git-workspace",
-            *overrides,
-            "--",
-            "python3",
-            "-c",
-            script,
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
+    policy = git_workspace_config(
+        str(repository), WorkspaceGrant(writable=(str(repository),), network=True)
     )
+    assert policy is not None
+    result = _in_codex_sandbox(repository, policy, script)
     assert result.returncode == 0, result.stderr
+    # The same server without a policy: Codex refuses the socket.
+    no_policy = git_workspace_config(str(repository))
+    assert no_policy is not None
+    assert "Operation not permitted" in _in_codex_sandbox(repository, no_policy, script).stderr
 
 
+@pytest.mark.skipif(not _mount_namespaces(), reason="needs unprivileged user and mount namespaces")
 def test_a_granted_companion_worktree_commits_inside_the_scopes_binds() -> None:
     """The grant the proxy sends for a companion worktree, in the bundled
     Codex sandbox, inside the binds the scope gives the companion's Git
@@ -424,17 +395,6 @@ def test_a_granted_companion_worktree_commits_inside_the_scopes_binds() -> None:
         )
         config = git_workspace_config(str(project), grant)
         assert config is not None
-        metadata = config["permissions"]["tth-git-workspace"]["filesystem"]
-        overrides = [
-            "-c",
-            'permissions.tth-git-workspace.extends=":workspace"',
-            "-c",
-            "permissions.tth-git-workspace.filesystem={"
-            + ",".join(
-                f"{json.dumps(path)} = {json.dumps(access)}" for path, access in metadata.items()
-            )
-            + "}",
-        ]
         script = """
 import errno, pathlib, subprocess, sys
 root, common = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
@@ -458,36 +418,12 @@ subprocess.run(['git', '-C', str(root), 'add', 'generated.ts'], check=True)
 subprocess.run(['git', '-C', str(root), '-c', 'user.name=Test', '-c',
                 'user.email=test@localhost', 'commit', '-qm', 'regenerate'], check=True)
 """
-        result = subprocess.run(
-            [
-                "unshare",
-                "--user",
-                "--map-root-user",
-                "--mount",
-                "sh",
-                "-c",
-                _SCOPE_BINDS,
-                "scope-binds",
-                str(common),
-                own,
-                str(bundled_codex_path()),
-                "sandbox",
-                "-C",
-                str(project),
-                "-P",
-                "tth-git-workspace",
-                *overrides,
-                "--",
-                "python3",
-                "-c",
-                script,
-                str(worktree),
-                str(common),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=30,
+        scope_binds = (
+            *("unshare", "--user", "--map-root-user", "--mount"),
+            *("sh", "-c", _SCOPE_BINDS, "scope-binds", str(common), own),
+        )
+        result = _in_codex_sandbox(
+            project, config, script, str(worktree), str(common), launcher=scope_binds
         )
         assert result.returncode == 0, result.stderr
         assert git(worktree, "log", "-1", "--format=%s") == "regenerate"

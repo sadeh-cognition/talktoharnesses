@@ -108,25 +108,26 @@ def git_workspace_config(
     at are writable, so ``uv run`` or ``npm install`` work without an
     escalation. The session's commands cannot change that environment.
 
-    Only under a policy does the profile turn network access on: the scope's
-    gateway then admits exactly the policy's allowlisted requests, so Codex's
-    own blanket network denial only blocked what the policy allows, such as
-    package downloads and loopback servers a test suite binds. Without a
-    policy the sandbox has open network, and Codex keeps it denied.
+    The profile turns network access on only when the grant says so
+    (``WorkspaceGrant.network``): a policy scope's gateway then decides what
+    leaves the sandbox, so Codex's own blanket denial would only block what
+    the policy allows, such as package downloads and loopback servers a test
+    suite binds. Otherwise the sandbox's network is open, and Codex keeps it
+    denied.
 
     None when there is nothing to add, so the session keeps Codex's plain
     workspace-write sandbox.
     """
-    filesystem = (
+    granted = (
         _granted(cwd, grant) if grant is not None else dict.fromkeys(_git_metadata(cwd), "write")
     )
-    filesystem.update(
-        dict.fromkeys(_toolchain_caches(os.environ if environ is None else environ), "write")
-    )
-    if not filesystem and grant is None:
+    caches = _toolchain_caches(os.environ if environ is None else environ)
+    filesystem = granted | dict.fromkeys(caches, "write")
+    network = grant is not None and grant.network
+    if not filesystem and not network:
         return None
     profile: dict[str, Any] = {"extends": ":workspace", "filesystem": filesystem}
-    if grant is not None:
+    if network:
         profile["network"] = {"enabled": True}
     return {
         "default_permissions": "tth-git-workspace",
