@@ -37,9 +37,10 @@ all = [
 gateway = [
     "mitmproxy>=12,<13 ; python_full_version >= '3.12'",
 ]
-# What the Django host (host/) runs with: the proxy, the client and the gateway.
+# What the Django host (host/) runs with: the proxy, the client, the gateway and
+# the PostgreSQL driver (TTH_DATABASE_URL).
 host = [
-    "talktoharnesses[django,client,gateway]",
+    "talktoharnesses[django,postgres,client,gateway]",
 ]
 
 [dependency-groups]

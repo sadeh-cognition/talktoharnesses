@@ -2500,3 +2500,21 @@ and the command-processor answer tests keep their names in
   PostgreSQL job runs its service database without `fsync`, and the provider
   and PostgreSQL gates run under xdist.
 - The root suite (1666 tests) and every split suite pass; no live gate was rerun.
+
+## [2026-11-15] ingest | TTH moves from SQLite to PostgreSQL through TTH_DATABASE_URL
+
+- Added the source
+  [Deployment: PostgreSQL through TTH_DATABASE_URL and the SQLite copy](../raw/engineering/deployment-postgresql.md),
+  a snapshot of the database section of `docs/deployment.md`.
+- Updated [Deployment](operations/deployment.md) and the
+  [Persistence decision](decisions/persistence.md) against
+  `ce56569699e7a2c6f97e37978bfb28f167816d4e` plus the working tree: `host/settings.py` uses PostgreSQL when
+  `TTH_DATABASE_URL` is set (parsed by
+  `src/talktoharnesses/django/database_url.py`, which the PostgreSQL test
+  settings reuse), the LISTEN connection keeps the database `OPTIONS`, the
+  `host` extra installs Psycopg, and `talktoharnesses_copy_database` copies a
+  SQLite database into a migrated, empty PostgreSQL one with every key kept,
+  then verifies it field by field.
+- The unit suite and the PostgreSQL lane (`scripts/ci/run.sh postgres`, with
+  `tests/test_copy_database.py`) pass; the cutover of Agentbahn's running
+  `tth` service has not been made.

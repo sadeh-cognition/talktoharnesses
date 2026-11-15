@@ -1,5 +1,6 @@
-"""Host settings read secrets from ``*_FILE`` variables and the token lifetime in days,
-from the env file they share with agentbahn.
+"""Host settings read secrets from ``*_FILE`` variables, the token lifetime in days and
+the database (``TTH_DATABASE_URL``, else the SQLite ``TTH_DB_PATH``), from the env file
+they share with agentbahn.
 
 Each case imports ``host.settings`` in a subprocess: the module loads an env
 file into ``os.environ`` and configures logging at import time.
@@ -14,6 +15,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from django.core.exceptions import ImproperlyConfigured
+
+from talktoharnesses.django.database_url import postgres_database
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -22,7 +26,10 @@ _PRINT_SETTINGS = (
     "print(json.dumps({'secret': s.SECRET_KEY, 'jwt': s.TALKTOHARNESSES_JWT_SIGNING_KEY,"
     " 'ttl_days': s.TALKTOHARNESSES_TOKEN_TTL.days}))\n"
 )
+_PRINT_DATABASE = "import json, host.settings as s\nprint(json.dumps(s.DATABASES['default']))\n"
 _NAMES = (
+    "TTH_DATABASE_URL",
+    "TTH_DB_PATH",
     "TTH_SECRET_KEY",
     "TTH_SECRET_KEY_FILE",
     "TALKTOHARNESSES_JWT_SIGNING_KEY",
@@ -34,7 +41,7 @@ _NAMES = (
 
 
 def _settings(
-    tmp_path: Path, *, prelude: str = "", **overrides: str
+    tmp_path: Path, *, prelude: str = "", script: str = _PRINT_SETTINGS, **overrides: str
 ) -> subprocess.CompletedProcess[str]:
     env_file = tmp_path / "empty.env"
     env_file.touch()
@@ -48,7 +55,7 @@ def _settings(
         }
     )
     return subprocess.run(
-        [sys.executable, "-c", prelude + _PRINT_SETTINGS],
+        [sys.executable, "-c", prelude + script],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
@@ -208,3 +215,96 @@ def test_root_is_refused_over_the_service_users_data(tmp_path: Path) -> None:
             TTH_LOG_FILE=str(absent / "tth.log"),
         )
     )
+
+
+@pytest.mark.parametrize("url", [None, "", "  "])
+def test_sqlite_stays_the_default_database(tmp_path: Path, url: str | None) -> None:
+    overrides = {"TTH_DB_PATH": str(tmp_path / "tth.sqlite3")}
+    if url is not None:
+        overrides["TTH_DATABASE_URL"] = url
+
+    database = _values(_settings(tmp_path, script=_PRINT_DATABASE, **overrides))
+
+    assert database == {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": str(tmp_path / "tth.sqlite3"),
+        "OPTIONS": {"transaction_mode": "IMMEDIATE"},
+    }
+
+
+def test_database_url_selects_postgres(tmp_path: Path) -> None:
+    url = "postgres://tth:p%40ss%20word@127.0.0.1:5433/talktoharnesses?connect_timeout=10"
+
+    database = _values(_settings(tmp_path, script=_PRINT_DATABASE, TTH_DATABASE_URL=url))
+
+    # The SQLite-only transaction_mode stays out of the PostgreSQL options.
+    assert database == {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": "talktoharnesses",
+        "USER": "tth",
+        "PASSWORD": "p@ss word",
+        "HOST": "127.0.0.1",
+        "PORT": "5433",
+        "OPTIONS": {"connect_timeout": "10"},
+    }
+
+
+def test_database_url_with_another_scheme_fails_without_the_password(tmp_path: Path) -> None:
+    result = _settings(
+        tmp_path, script=_PRINT_DATABASE, TTH_DATABASE_URL="mysql://u:hunter2@db/tth"
+    )
+
+    assert result.returncode != 0
+    assert (
+        "ImproperlyConfigured: TTH_DATABASE_URL must start with postgres:// or postgresql://, "
+        "not mysql://"
+    ) in result.stderr
+    assert "hunter2" not in result.stderr
+
+
+def test_postgres_database_maps_every_part() -> None:
+    database = postgres_database(
+        "postgresql://user%3Aname:se%2Fcret@Db.Example:6543/my%20db?sslmode=require&application_name="
+    )
+
+    assert database == {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": "my db",
+        "USER": "user:name",
+        "PASSWORD": "se/cret",
+        "HOST": "Db.Example",
+        "PORT": "6543",
+        "OPTIONS": {"sslmode": "require", "application_name": ""},
+    }
+
+
+@pytest.mark.parametrize(
+    ("url", "host", "port"),
+    [
+        ("postgres:///tth", "", ""),
+        ("postgres://%2Fvar%2Frun%2FPostgreSQL/tth", "/var/run/PostgreSQL", ""),
+        ("postgres://u@[::1]:5432/tth", "::1", "5432"),
+    ],
+)
+def test_postgres_database_hosts(url: str, host: str, port: str) -> None:
+    database = postgres_database(url)
+
+    assert (database["HOST"], database["PORT"]) == (host, port)
+
+
+@pytest.mark.parametrize(
+    ("url", "error"),
+    [
+        ("sqlite:///db.sqlite3", "must start with postgres:// or postgresql://, not sqlite://"),
+        ("127.0.0.1:5432/tth", "must start with postgres:// or postgresql://"),
+        ("postgres://u:p@host:5432", "must name one database"),
+        ("postgres://u:p@host:5432/a/b", "must name one database"),
+        ("postgres://u:p@host:port/tth", "is not a valid URL"),
+        ("postgres://u:p@host/tth?sslmode=require&sslmode=disable", "repeats the query parameter"),
+    ],
+)
+def test_postgres_database_refuses(url: str, error: str) -> None:
+    with pytest.raises(ImproperlyConfigured, match=f"^TTH_DATABASE_URL {error}") as raised:
+        postgres_database(url, origin="TTH_DATABASE_URL")
+
+    assert ":p@" not in str(raised.value)

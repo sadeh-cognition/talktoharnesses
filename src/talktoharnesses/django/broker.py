@@ -149,9 +149,24 @@ class DjangoCommittedEventBroker:
         loop.call_soon_threadsafe(_schedule)
 
 
+# Django's own OPTIONS for its PostgreSQL backend, which are not libpq parameters.
+_DJANGO_ONLY_OPTIONS = frozenset(
+    {"assume_role", "cursor_factory", "isolation_level", "pool", "server_side_binding"}
+)
+
+
 def _psycopg_conninfo(settings_dict: dict[str, Any]) -> str:
-    """Build a psycopg3 conninfo string from Django DATABASES settings."""
-    parts: list[str] = []
+    """Build a psycopg3 conninfo string from Django DATABASES settings.
+
+    ``OPTIONS`` such as ``sslmode`` or ``connect_timeout`` pass through, so the
+    LISTEN connection is made the way Django's own are. Values are quoted, so
+    a password may hold spaces or quotes.
+    """
+    params: dict[str, Any] = {
+        key: value
+        for key, value in (settings_dict.get("OPTIONS") or {}).items()
+        if key not in _DJANGO_ONLY_OPTIONS
+    }
     mapping = {
         "dbname": settings_dict.get("NAME"),
         "user": settings_dict.get("USER"),
@@ -159,7 +174,13 @@ def _psycopg_conninfo(settings_dict: dict[str, Any]) -> str:
         "host": settings_dict.get("HOST"),
         "port": settings_dict.get("PORT"),
     }
-    for key, value in mapping.items():
-        if value is not None and value != "":
-            parts.append(f"{key}={value}")
-    return " ".join(parts)
+    params.update({key: value for key, value in mapping.items() if value not in (None, "")})
+    return " ".join(f"{key}={_conninfo_value(value)}" for key, value in params.items())
+
+
+def _conninfo_value(value: object) -> str:
+    """Quote a libpq conninfo value: single quotes, backslash-escaped."""
+    text = str(value)
+    if text and not any(char in text for char in " '\\\t\n"):
+        return text
+    return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"

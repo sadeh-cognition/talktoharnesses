@@ -34,7 +34,7 @@ pip install talktoharnesses
 # Django application surface (SQLite needs FTS5; no database extra)
 pip install "talktoharnesses[django]"
 
-# PostgreSQL multi-worker profile
+# PostgreSQL multi-worker profile (the repository's host: TTH_DATABASE_URL)
 pip install "talktoharnesses[django,postgres]"
 
 # Official async HTTP client
@@ -155,6 +155,14 @@ TEMPLATES = [
 STATIC_URL = "static/"
 TALKTOHARNESSES_JWT_SIGNING_KEY = "replace-with-a-secret-at-least-32-bytes"
 ```
+
+`host/settings.py` stores its data in SQLite (`TTH_DB_PATH`, default
+`host/db.sqlite3`) unless `TTH_DATABASE_URL` names a PostgreSQL database
+(`postgres://user:password@host:port/name?connect_timeout=10`).
+`manage.py talktoharnesses_copy_database --source host/db.sqlite3` moves an
+existing SQLite database into a migrated, empty PostgreSQL one, keeping every
+key, and verifies the copy; see
+[Moving from SQLite to PostgreSQL](docs/deployment.md#moving-from-sqlite-to-postgresql).
 
 ```python
 # host/asgi.py

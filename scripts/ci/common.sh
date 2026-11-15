@@ -62,6 +62,7 @@ ci_postgres() {
     tests/test_django_persistence.py \
     tests/test_phase8_persistence.py \
     tests/test_phase8_fts.py \
+    tests/test_copy_database.py \
     tests/e2e/test_phase6_approvals_gate.py \
     tests/e2e/test_phase9_recovery_gate.py \
     tests/unit/django/test_approval_api.py \
