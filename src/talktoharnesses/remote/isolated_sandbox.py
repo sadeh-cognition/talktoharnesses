@@ -293,13 +293,16 @@ class IsolatedSandbox(SandboxManager):
         )
 
     async def workspace_grant(self, paths: tuple[str, ...], *, git: bool) -> WorkspaceGrant:
-        """What a session on ``paths``, the working directory first, may write
-        here (see :meth:`MountPlan.grant`), with the Git directories of their
-        checkouts only when ``git``, since finding them asks Git."""
+        """What a session on ``paths``, the working directory first, may do
+        here: write what :meth:`MountPlan.grant` admits, with the Git
+        directories of their checkouts only when ``git``, since finding them
+        asks Git; and open network connections, since this scope's gateway
+        decides what leaves the sandbox."""
         lookup = git_directories if git else None
 
         def grant() -> WorkspaceGrant:
-            return self.mount_plan.grant(resolve_workspace_paths(paths), lookup)
+            writes = self.mount_plan.grant(resolve_workspace_paths(paths), lookup)
+            return writes.model_copy(update={"network": True})
 
         return await asyncio.to_thread(grant)
 

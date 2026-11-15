@@ -212,9 +212,10 @@ class VersionAdvisory(BaseModel):
 
 
 class WorkspaceGrant(BaseModel):
-    """What a sandbox policy lets one session write, for the harness's own sandbox.
+    """What a sandbox policy lets one session do in the harness's own sandbox:
+    the paths it may write, and whether it may open network connections.
 
-    The proxy derives it from the scope's mount plan alone. A split applies it
+    The proxy derives the paths from the scope's mount plan alone. A split applies it
     as given and never widens it from what it finds in the workspace: a
     session can rewrite a worktree's Git files, so what Git reports there may
     name any repository. What the scope binds read-only within a granted
@@ -231,6 +232,10 @@ class WorkspaceGrant(BaseModel):
     # writable: a repository's common Git directory and a linked worktree's
     # own. Only for a kind whose sandbox needs them (Codex).
     git_directories: tuple[str, ...] = ()
+    # Whether the harness's own sandbox may open network connections. Only a
+    # scope whose gateway decides what leaves the sandbox sets it: without
+    # one the sandbox's network is open, so a harness keeps its own denial.
+    network: bool = False
 
 
 class LaunchSnapshot(BaseModel):

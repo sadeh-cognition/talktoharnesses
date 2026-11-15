@@ -311,6 +311,11 @@ calls a tool on a fake MCP server on the host through the relay, which runs
 in the proxy container; the fake refuses
 requests without the configured bearer header, so a recorded call proves the
 relay restored it. The relay still buffers each request body. Network and credential boundaries remain independent of command approvals.
+Inside a policy sandbox Codex's workspace-write profile leaves network to the
+gateway (2026-11-15, per the
+[Codex network under a sandbox policy amendment](../../raw/product/codex-policy-network-amendment.md)):
+before, Codex's own sandbox also refused admitted requests and loopback
+sockets; see [Provider adapters](../architecture/provider-adapters.md).
 The live Docker gate detaches a running gateway with `docker network disconnect`
 and, in a separate step, stops one with `docker stop`. It does not reproduce the
 invalid bind-mount sources that a Docker Desktop restart can leave behind.

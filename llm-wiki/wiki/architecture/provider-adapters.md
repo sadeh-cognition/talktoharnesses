@@ -94,8 +94,9 @@ Codex workspace-write sessions in Git repositories now select a permissions
 profile extending `:workspace`, with explicit writes to the resolved Git and
 common directories. Ordinary and linked-worktree commits can run without
 granting writes to parent directories or disabling the inner sandbox. Start and
-resume use the same profile selection. Other modes, approval selection, Project
-mounts, and network restrictions are unchanged. This implements the
+resume use the same profile selection. Other modes, approval selection, and
+Project mounts are unchanged; network is unchanged outside a sandbox policy
+(see the 2026-11-15 network paragraph below). This implements the
 [approved worktree integration fix](../../raw/product/codex-worktree-commits.md).
 Under a sandbox policy the profile adds exactly the session's
 `WorkspaceGrant` (2026-11-06), which the proxy derives from the scope's mount
@@ -147,6 +148,44 @@ sandbox, and the volume's other directories refused;
 keeps the split's variable list in step with `TOOLCHAIN_ENV`; and
 `tth-codex/tests/harness/test_adapter.py::test_start_and_every_resume_attempt_carry_the_workspace_grant`
 covers start and both resume attempts.
+Under a sandbox policy the profile also turns network access on
+(`network.enabled`, 2026-11-15), per the
+[Codex network under a sandbox policy amendment](../../raw/product/codex-policy-network-amendment.md):
+the scope's gateway admits only the policy's allowlisted requests, so
+Codex's own denial only blocked what the policy allows. Before, Agentbahn run
+189's yolo step could not download a PyPI package the policy admits, and its
+HTTP client tests got `EPERM` creating their loopback server's socket. The
+grant carries the decision explicitly: `WorkspaceGrant.network` is set only
+by the policy scope (`IsolatedSandbox.workspace_grant`), whose gateway decides
+what leaves the sandbox, and the split turns network on only when it is set,
+so a grant that names no path but turns network on still selects the profile.
+Without a policy no grant is sent, the sandbox has open network, and the
+profile keeps Codex's denial, as the
+[Codex yolo full access withdrawal](../../raw/product/codex-yolo-full-access-withdrawal.md)
+requires. A split image built before the field refuses it as it refuses a
+grant: Codex is refused with a rebuild hint, and Claude Code starts without
+the grant. The filesystem limits, approval policy and sandbox level are
+unchanged. Implementation evidence:
+`tth-types/src/tth_types/harness.py` (`WorkspaceGrant.network`),
+`src/talktoharnesses/remote/isolated_sandbox.py` (`workspace_grant`),
+`src/talktoharnesses/remote/adapter.py` (`_refused_unknown_field`) and
+`tth-codex/src/tth_codex/harness/permissions.py` (`git_workspace_config`).
+Test evidence: `tth-codex/tests/harness/test_permissions.py`:
+`test_a_grant_is_applied_as_given` and
+`test_network_stays_denied_unless_the_grant_turns_it_on` cover the profile
+with and without network,
+`test_a_policy_session_binds_and_reaches_a_loopback_server` binds and
+reaches a loopback server in the pinned Codex sandbox under a policy and sees
+the socket refused without one, and `test_git_metadata_and_protected_paths`
+still sees direct network refused without a grant;
+`test_start_and_resume_select_git_profile` shows start and resume send it.
+`tests/unit/remote/test_scoped_sandboxes.py::test_a_workspace_of_side_by_side_worktrees_is_writable`
+shows the scope's grant turns network on,
+`tests/unit/remote/test_remote_adapter.py::test_a_session_without_a_policy_is_sent_no_grant`
+shows no grant without a scope, and
+`test_a_claude_image_that_predates_grants_starts_without_one` and
+`test_a_codex_image_that_predates_grants_is_refused` cover images built
+before grants and before their network.
 
 Claude Code gets the writable roots of its session's `WorkspaceGrant`, without
 the working directory, as additional working directories
