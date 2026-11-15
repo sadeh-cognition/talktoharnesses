@@ -2462,3 +2462,18 @@ and the command-processor answer tests keep their names in
   error; no live gate was rerun for these fixes.
 - Checked against repository baseline
   `eafb5f62c3c725cc34117b19ca463cf004c4a87b`, with the change uncommitted.
+
+## [2026-11-15] ingest | Codex has network under a sandbox policy
+
+- Added [Codex network under a sandbox policy amendment](../raw/product/codex-policy-network-amendment.md),
+  approved by the user after Agentbahn run 189, whose yolo Codex step could
+  not download a PyPI package its policy admits nor bind its HTTP client
+  tests' loopback server.
+- Updated [Provider Adapters](architecture/provider-adapters.md) and
+  [Project sandbox policies](requirements/project-sandbox-policies.md)
+  against `2168073bf00764d462ebda74ecd723861bef1c54` plus the working tree:
+  `git_workspace_config` turns `network.enabled` on in the workspace-write
+  profile whenever the session has a workspace grant, which the proxy sends
+  only under a policy; without one Codex keeps its network denial.
+- `tth-codex` tests pass (168), including a loopback server in the pinned
+  Codex sandbox; no live gate was rerun.

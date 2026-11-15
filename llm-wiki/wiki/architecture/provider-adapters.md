@@ -95,7 +95,8 @@ profile extending `:workspace`, with explicit writes to the resolved Git and
 common directories. Ordinary and linked-worktree commits can run without
 granting writes to parent directories or disabling the inner sandbox. Start and
 resume use the same profile selection. Other modes, approval selection, Project
-mounts, and network restrictions are unchanged. This implements the
+mounts, and network restrictions are unchanged (a policy session's network
+changed on 2026-11-15; see below). This implements the
 [approved worktree integration fix](../../raw/product/codex-worktree-commits.md).
 Under a sandbox policy the profile adds exactly the session's
 `WorkspaceGrant` (2026-11-06), which the proxy derives from the scope's mount
@@ -147,6 +148,30 @@ sandbox, and the volume's other directories refused;
 keeps the split's variable list in step with `TOOLCHAIN_ENV`; and
 `tth-codex/tests/harness/test_adapter.py::test_start_and_every_resume_attempt_carry_the_workspace_grant`
 covers start and both resume attempts.
+Under a sandbox policy the profile also turns network access on
+(`network.enabled`, 2026-11-15), per the
+[Codex network under a sandbox policy amendment](../../raw/product/codex-policy-network-amendment.md):
+the scope's gateway admits only the policy's allowlisted requests, so
+Codex's own denial only blocked what the policy allows. Before, Agentbahn run
+189's yolo step could not download a PyPI package the policy admits, and its
+HTTP client tests got `EPERM` creating their loopback server's socket. A
+session is under a policy exactly when the proxy sends it a workspace grant,
+so a grant that names no path still selects the profile, for its network.
+Without a policy the sandbox has open network, and the profile keeps Codex's
+denial, as the
+[Codex yolo full access withdrawal](../../raw/product/codex-yolo-full-access-withdrawal.md)
+requires. The filesystem limits, approval policy and sandbox level are
+unchanged. Implementation evidence:
+`tth-codex/src/tth_codex/harness/permissions.py` (`git_workspace_config`).
+Test evidence: `tth-codex/tests/harness/test_permissions.py`:
+`test_a_grant_is_applied_as_given` and
+`test_without_a_policy_the_profile_keeps_network_denied` cover the profile
+with and without a grant,
+`test_a_granted_session_binds_and_reaches_a_loopback_server` binds and
+reaches a loopback server in the pinned Codex sandbox, and
+`test_git_metadata_and_protected_paths` still sees direct network refused
+without a grant; `test_start_and_resume_select_git_profile` shows start and
+resume send it.
 
 Claude Code gets the writable roots of its session's `WorkspaceGrant`, without
 the working directory, as additional working directories

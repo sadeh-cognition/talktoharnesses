@@ -172,6 +172,7 @@ async def test_start_and_resume_select_git_profile(
         assert config["default_permissions"] == "tth-git-workspace"
         # Exactly the grant: nothing Git reports for the working directory.
         assert config["permissions"]["tth-git-workspace"]["filesystem"] == {"/r/.git": "write"}
+        assert config["permissions"]["tth-git-workspace"]["network"] == {"enabled": True}
 
 
 def test_a_grant_is_applied_as_given(tmp_path: Path, repository: Path) -> None:
@@ -188,8 +189,23 @@ def test_a_grant_is_applied_as_given(tmp_path: Path, repository: Path) -> None:
         "/r/sdk/.git": "write",
         "/r/sdk/.git/worktrees/sdk": "write",
     }
-    # A grant that adds nothing keeps Codex's plain workspace-write sandbox.
-    assert git_workspace_config(str(tmp_path), WorkspaceGrant(writable=(str(tmp_path),))) is None
+    assert config["permissions"]["tth-git-workspace"]["network"] == {"enabled": True}
+    # A grant that adds no path still selects the profile, for its network.
+    config = git_workspace_config(str(tmp_path), WorkspaceGrant(writable=(str(tmp_path),)))
+    assert config is not None
+    assert config["permissions"]["tth-git-workspace"] == {
+        "extends": ":workspace",
+        "filesystem": {},
+        "network": {"enabled": True},
+    }
+
+
+def test_without_a_policy_the_profile_keeps_network_denied(repository: Path) -> None:
+    """Without a grant there is no policy gateway, and the sandbox's own
+    network is open: the profile leaves Codex's network denial in place."""
+    config = git_workspace_config(str(repository))
+    assert config is not None
+    assert "network" not in config["permissions"]["tth-git-workspace"]
 
 
 def test_toolchain_caches_are_created_and_granted(tmp_path: Path, repository: Path) -> None:
@@ -320,6 +336,57 @@ def _mount_namespaces() -> bool:
 
 
 @pytest.mark.skipif(not _mount_namespaces(), reason="needs unprivileged user and mount namespaces")
+def test_a_granted_session_binds_and_reaches_a_loopback_server(repository: Path) -> None:
+    """The bundled Codex sandbox, as the adapter configures it under a policy:
+    a test suite's local HTTP server binds and answers. Without the policy's
+    network the socket itself is refused (``EPERM``), as Agentbahn run 189's
+    HTTP client tests were; the policy gateway, not Codex, then decides what
+    leaves the sandbox."""
+    grant = WorkspaceGrant(writable=(str(repository),))
+    config = git_workspace_config(str(repository), grant)
+    assert config is not None
+    profile = config["permissions"]["tth-git-workspace"]
+    overrides = [
+        "-c",
+        'permissions.tth-git-workspace.extends=":workspace"',
+        "-c",
+        "permissions.tth-git-workspace.filesystem={}",
+        "-c",
+        "permissions.tth-git-workspace.network.enabled="
+        + json.dumps(profile["network"]["enabled"]),
+    ]
+    script = """
+import socket
+server = socket.socket()
+server.bind(('127.0.0.1', 0))
+server.listen()
+client = socket.create_connection(server.getsockname(), timeout=5)
+accepted, _ = server.accept()
+client.sendall(b'ping')
+assert accepted.recv(4) == b'ping'
+"""
+    result = subprocess.run(
+        [
+            str(bundled_codex_path()),
+            "sandbox",
+            "-C",
+            str(repository),
+            "-P",
+            "tth-git-workspace",
+            *overrides,
+            "--",
+            "python3",
+            "-c",
+            script,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_a_granted_companion_worktree_commits_inside_the_scopes_binds() -> None:
     """The grant the proxy sends for a companion worktree, in the bundled
     Codex sandbox, inside the binds the scope gives the companion's Git

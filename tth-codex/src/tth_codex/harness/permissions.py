@@ -106,8 +106,15 @@ def git_workspace_config(
     Either way, the toolchain caches the process environment (``environ``,
     by default ``os.environ``) points uv and the JavaScript package managers
     at are writable, so ``uv run`` or ``npm install`` work without an
-    escalation. The session's commands cannot change that environment. None
-    when there is nothing to add, so the session keeps Codex's plain
+    escalation. The session's commands cannot change that environment.
+
+    Only under a policy does the profile turn network access on: the scope's
+    gateway then admits exactly the policy's allowlisted requests, so Codex's
+    own blanket network denial only blocked what the policy allows, such as
+    package downloads and loopback servers a test suite binds. Without a
+    policy the sandbox has open network, and Codex keeps it denied.
+
+    None when there is nothing to add, so the session keeps Codex's plain
     workspace-write sandbox.
     """
     filesystem = (
@@ -116,14 +123,12 @@ def git_workspace_config(
     filesystem.update(
         dict.fromkeys(_toolchain_caches(os.environ if environ is None else environ), "write")
     )
-    if not filesystem:
+    if not filesystem and grant is None:
         return None
+    profile: dict[str, Any] = {"extends": ":workspace", "filesystem": filesystem}
+    if grant is not None:
+        profile["network"] = {"enabled": True}
     return {
         "default_permissions": "tth-git-workspace",
-        "permissions": {
-            "tth-git-workspace": {
-                "extends": ":workspace",
-                "filesystem": filesystem,
-            },
-        },
+        "permissions": {"tth-git-workspace": profile},
     }
