@@ -49,7 +49,8 @@ LOCK_FILENAME = "lock"
 LOG_FILENAME = "setup.log"
 LOG_CAP_BYTES = 4 * 1024 * 1024
 TERMINATE_GRACE_SECONDS = 10.0
-_LOCK_POLL_SECONDS = 0.5
+# A run waiting on another's lock starts within this of the lock's release.
+_LOCK_POLL_SECONDS = 0.05
 _GROUP_POLL_SECONDS = 0.05
 
 EXIT_SCRIPT_FAILED = 1
@@ -212,9 +213,10 @@ def _flock_until(fd: int, deadline: float) -> None:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return
         except BlockingIOError:
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise _LockTimeout from None
-            time.sleep(_LOCK_POLL_SECONDS)
+            time.sleep(min(_LOCK_POLL_SECONDS, remaining))
 
 
 def _acquire_locks(

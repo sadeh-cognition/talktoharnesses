@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/operation
   - audience/developer
-last_verified: 2026-10-10
-verified_against_commit: 73482d6bcc51fe31bfc92000e8f6874bdf2de8bb
+last_verified: 2026-11-15
+verified_against_commit: 08e034bcb9148921da5b6ca56473163059b2374c
 ---
 
 # Development Guidelines
@@ -24,6 +24,16 @@ uv run pytest -n auto --maxprocesses=4 --dist=worksteal \
   --ignore=tests/live --ignore=tests/performance \
   --cov=talktoharnesses --cov-fail-under=91
 ```
+
+`docs/test-run-times.md` is an append-only log of the non-live suites' wall
+times: the root suite as the coverage gate runs it and each split's
+`uv run pytest -q`. `uv run python scripts/record_test_times.py --note "..."`
+runs them and appends one row per suite (`--suite` picks one); record a run
+before and after a change meant to speed tests up, and never edit earlier rows.
+Coverage measures through `sys.monitoring` (`core = "sysmon"` under
+`[tool.coverage.run]`), which costs a fraction of the C tracer. The CI
+PostgreSQL job turns `fsync` off on its throwaway service database, and the
+provider and PostgreSQL gates run under xdist like the coverage gate.
 
 Type checking uses Pyrefly with the `strict` preset, configured under
 `[tool.pyrefly]` in the root and every split `pyproject.toml`; `make lint` in

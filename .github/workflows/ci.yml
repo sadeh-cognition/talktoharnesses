@@ -116,6 +116,12 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Sync dependencies
         run: uv sync --locked --extra django --extra postgres
+      # A throwaway test database: flushing every transactional test's tables
+      # otherwise waits on disk syncs (most of this gate's time).
+      - name: Run the test database without disk syncs
+        run: >-
+          docker exec ${{ job.services.postgres.id }}
+          psql -U postgres -c "ALTER SYSTEM SET fsync = off" -c "SELECT pg_reload_conf()"
       - name: PostgreSQL gate
         env:
           DJANGO_SETTINGS_MODULE: tests.django_settings_postgres

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import tarfile
 import zipfile
 from importlib.metadata import version
@@ -60,31 +61,16 @@ def _sdist(dist_dir: Path) -> Path:
     return sdists[0]
 
 
-def _run_isolated(
-    requirement: str, code: str, *, find_links: Path, cwd: Path | None = None
-) -> None:
-    result = subprocess.run(
-        [
-            "uv",
-            "run",
-            "--isolated",
-            "--no-project",
-            "--find-links",
-            str(find_links),
-            *(arg for name in LOCAL_PACKAGES for arg in ("--refresh-package", name)),
-            "--with",
-            requirement,
-            "--",
-            "python",
-            "-c",
-            code,
-        ],
-        cwd=cwd if cwd is not None else Path("/tmp"),
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+def _uv(*args: str) -> None:
+    result = subprocess.run(["uv", *args], check=False, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _check(python: Path, step: str, code: str) -> None:
+    result = subprocess.run(
+        [str(python), "-c", code], cwd=python.parent, check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, f"{step}:\n{result.stdout}{result.stderr}"
 
 
 def test_wheel_contains_package_metadata_and_py_typed(dist_dir: Path) -> None:
@@ -127,14 +113,7 @@ def test_sdist_contains_license_readme_and_package_data(dist_dir: Path) -> None:
             assert any(n.endswith(f"django/migrations/{name}") for n in names), name
 
 
-@pytest.mark.parametrize("extra", ["", "[client]"], ids=["core", "client"])
-def test_core_wheel_and_client_extra_install_without_django(dist_dir: Path, extra: str) -> None:
-    # httpx is a core dependency (remote adapters), so the client imports from the
-    # bare wheel too; installing the bare wheel on its own keeps that true.
-    wheel = _wheel(dist_dir)
-    _run_isolated(
-        f"talktoharnesses{extra} @ {wheel.as_uri()}",
-        """
+_CORE_CHECK = """
 import asyncio
 from importlib.util import find_spec
 import talktoharnesses
@@ -160,21 +139,11 @@ async def _run() -> None:
     await client.aclose()
 
 asyncio.run(_run())
-""",
-        find_links=dist_dir,
-    )
+"""
 
-
-def test_django_extra_installs_and_initializes(dist_dir: Path) -> None:
-    wheel = _wheel(dist_dir)
-    _run_isolated(
-        f"talktoharnesses[django] @ {wheel.as_uri()}",
-        """
-from importlib.util import find_spec
+_DJANGO_SETUP = """
 import django
-from django.apps import apps
 from django.conf import settings
-from django.core.checks import run_checks
 
 settings.configure(
     SECRET_KEY="test-not-for-production",
@@ -186,53 +155,40 @@ settings.configure(
     DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
 )
 django.setup()
+"""
+
+_DJANGO_CHECK = (
+    _DJANGO_SETUP
+    + """
+from importlib.util import find_spec
+from django.apps import apps
+from django.core.checks import run_checks
+
 assert apps.get_app_config("talktoharnesses").name == "talktoharnesses.django"
 assert run_checks() == []
 assert find_spec("psycopg") is None
 assert find_spec("openai_codex") is None
 assert find_spec("claude_agent_sdk") is None
-""",
-        find_links=dist_dir,
-    )
+"""
+)
 
-
-def test_all_extra_installs_remote_stack_and_postgres_driver(dist_dir: Path) -> None:
-    wheel = _wheel(dist_dir)
-    _run_isolated(
-        f"talktoharnesses[all] @ {wheel.as_uri()}",
-        """
+_ALL_CHECK = (
+    _DJANGO_SETUP
+    + """
 from importlib.util import find_spec
-import django
-from django.conf import settings
 from talktoharnesses.remote.adapter import RemoteHarnessAdapter
 from talktoharnesses.remote.registry import build_remote_adapter_registry
 from talktoharnesses.remote.sandbox import SandboxConfig, SandboxManager
 from tth_types.enums import HarnessKind
 
-settings.configure(
-    SECRET_KEY="test-not-for-production",
-    INSTALLED_APPS=[
-        "django.contrib.contenttypes",
-        "django.contrib.auth",
-        "talktoharnesses.django",
-    ],
-    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
-)
-django.setup()
 registry = build_remote_adapter_registry(SandboxManager(SandboxConfig.from_env({})))
 assert isinstance(registry.create(HarnessKind.CLAUDE), RemoteHarnessAdapter)
 assert find_spec("psycopg") is not None
 assert find_spec("docker") is not None
-""",
-        find_links=dist_dir,
-    )
+"""
+)
 
-
-def test_sdist_installs_and_imports(dist_dir: Path) -> None:
-    sdist = _sdist(dist_dir)
-    _run_isolated(
-        str(sdist),
-        """
+_SDIST_CHECK = """
 import talktoharnesses
 import talktoharnesses.domain
 import talktoharnesses.application
@@ -240,6 +196,38 @@ import talktoharnesses.providers
 import talktoharnesses.runtime
 
 assert talktoharnesses.__version__
-""",
-        find_links=dist_dir,
-    )
+"""
+
+
+def test_wheel_extras_and_sdist_install_in_turn(dist_dir: Path, tmp_path: Path) -> None:
+    """Install the bare wheel, then each extra, then the sdist over it, checking each step.
+
+    One environment grows step by step, so each step reuses the bytecode the
+    earlier ones compiled (a fresh environment per step recompiled every
+    dependency); each absence check runs before the step that would install
+    the package.
+    """
+    wheel = _wheel(dist_dir).as_uri()
+    venv = tmp_path / "venv"
+    _uv("venv", "--quiet", "--python", sys.executable, str(venv))
+    python = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    install = [
+        "pip",
+        "install",
+        "--quiet",
+        "--python",
+        str(python),
+        "--find-links",
+        str(dist_dir),
+        *(arg for name in LOCAL_PACKAGES for arg in ("--refresh-package", name)),
+    ]
+    # httpx is a core dependency (remote adapters), so the client imports from
+    # the bare wheel too; installing the bare wheel on its own keeps that true.
+    _uv(*install, f"talktoharnesses @ {wheel}")
+    _check(python, "core wheel", _CORE_CHECK)
+    _uv(*install, f"talktoharnesses[django] @ {wheel}")
+    _check(python, "django extra", _DJANGO_CHECK)
+    _uv(*install, f"talktoharnesses[all] @ {wheel}")
+    _check(python, "all extra", _ALL_CHECK)
+    _uv(*install, "--reinstall-package", "talktoharnesses", str(_sdist(dist_dir)))
+    _check(python, "sdist", _SDIST_CHECK)

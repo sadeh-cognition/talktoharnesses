@@ -226,7 +226,7 @@ def test_timeout_kills_the_whole_process_group(
     _write_setup(repo, f"(sleep 30; touch {marker}) &\nsleep 30\n")
 
     started = time.monotonic()
-    code, _, phases = run(repo, state, timeout=0.5)
+    code, _, phases = run(repo, state, timeout=0.3)
 
     assert code == workspace_runner.EXIT_TIMEOUT
     assert phases[-1]["phase"] == "timeout"
@@ -281,7 +281,7 @@ def test_setup_environment_defaults() -> None:
 
 
 def test_concurrent_runs_serialize_on_the_state_lock(repo: Path, state: Path) -> None:
-    _write_setup(repo, "sleep 0.4\necho done\n")
+    _write_setup(repo, "sleep 0.2\necho done\n")
     results: list[Result] = []
 
     def worker() -> None:
@@ -301,7 +301,7 @@ def test_concurrent_runs_serialize_on_the_state_lock(repo: Path, state: Path) ->
 def test_kinds_sharing_a_directory_take_turns(repo: Path, tmp_path: Path) -> None:
     """Each kind has its own state directory; the working directory's lock still
     keeps two kinds' scripts from running in it at once."""
-    _write_setup(repo, "mkdir running || exit 9\nsleep 0.4\nrmdir running\n")
+    _write_setup(repo, "mkdir running || exit 9\nsleep 0.2\nrmdir running\n")
     results: list[Result] = []
 
     def worker(kind_state: Path) -> None:
@@ -340,7 +340,7 @@ def test_lock_timeout_when_another_kind_holds_the_directory(
         assert holder.stdout is not None
         assert holder.stdout.readline().strip() == "held"
 
-        code, _, phases = run(repo, state, timeout=0.6)
+        code, _, phases = run(repo, state, timeout=0.2)
 
         assert code == workspace_runner.EXIT_LOCK_TIMEOUT
         assert phases == [{"phase": "lock_timeout"}]
@@ -400,7 +400,7 @@ def test_lock_timeout_when_another_run_holds_the_lock(
         assert holder.stdout is not None
         assert holder.stdout.readline().strip() == "held"
 
-        code, _, phases = run(repo, state, timeout=0.6)
+        code, _, phases = run(repo, state, timeout=0.2)
 
         assert code == workspace_runner.EXIT_LOCK_TIMEOUT
         assert phases == [{"phase": "lock_timeout"}]
@@ -443,12 +443,13 @@ def test_timeout_kills_children_that_outlive_the_shell(
     monkeypatch.setattr(workspace_runner, "TERMINATE_GRACE_SECONDS", 0.2)
     state.mkdir()
     marker = repo / "escaped"
-    _write_setup(repo, f"(trap '' TERM; sleep 1.5; touch {marker}) &\nwait\n")
+    _write_setup(repo, f"(trap '' TERM; sleep 0.8; touch {marker}) &\nwait\n")
 
     started = time.monotonic()
     exit_code, _ = workspace_runner.run_script(repo, state_dir=state, timeout=0.3, kind="codex")
 
     assert exit_code is None
     assert time.monotonic() - started < 5
-    time.sleep(2)
+    # Past the moment the escaped child would have touched the marker.
+    time.sleep(max(0.0, started + 1.1 - time.monotonic()))
     assert not marker.exists()

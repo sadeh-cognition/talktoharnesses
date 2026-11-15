@@ -13,7 +13,14 @@ from uuid import uuid4
 
 import pytest
 
+from talktoharnesses import client as client_module
 from talktoharnesses.client import APIError, AsyncTalkToHarnessesClient, ConversationStreamItem
+
+
+@pytest.fixture(autouse=True)
+def _immediate_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The reconnects here are what is under test, not the 1 s backoff before them.
+    monkeypatch.setattr(client_module, "_BACKOFF_INITIAL_S", 0.0)
 
 
 @pytest.fixture
@@ -63,7 +70,8 @@ def server() -> Iterator[tuple[str, dict[str, Any]]]:
             self.wfile.write(payload)
 
     http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = Thread(target=http.serve_forever, daemon=True)
+    # shutdown() waits for the next poll, 0.5 s by default.
+    thread = Thread(target=http.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         yield f"http://127.0.0.1:{http.server_port}/api/v1/", state

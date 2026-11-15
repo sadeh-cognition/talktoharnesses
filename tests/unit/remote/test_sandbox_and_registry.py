@@ -1623,17 +1623,21 @@ async def test_prepare_workspace_maps_proxy_side_timeout(
         "talktoharnesses.remote.workspace_preparation._WORKSPACE_SETUP_GRACE", 0.01, raising=True
     )
 
-    def hang(*args: Any, **kwargs: Any) -> WorkspaceSetupOutcome:
-        import time
+    release = threading.Event()
 
-        time.sleep(0.5)
+    def hang(*args: Any, **kwargs: Any) -> WorkspaceSetupOutcome:
+        release.wait(5)
         return WorkspaceSetupOutcome(status="absent", working_directory="x")
 
     monkeypatch.setattr(manager, "_run_workspace_setup", hang)
     _with_setup_script(tmp_path / "p")
 
-    with pytest.raises(DomainError) as excinfo:
-        await manager.prepare_workspace(HarnessKind.CODEX, str(tmp_path / "p"))
+    try:
+        with pytest.raises(DomainError) as excinfo:
+            await manager.prepare_workspace(HarnessKind.CODEX, str(tmp_path / "p"))
+    finally:
+        # Closing the loop waits for the executor thread still running hang().
+        release.set()
 
     assert excinfo.value.code is ErrorCode.WORKSPACE_SETUP_FAILED
     assert excinfo.value.details["reason"] == "timeout"

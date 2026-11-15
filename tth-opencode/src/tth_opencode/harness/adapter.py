@@ -46,6 +46,12 @@ logger = logging.getLogger(__name__)
 
 HttpClientFactory = Callable[[str], Any]
 
+# Startup polls /global/health this many times, this far apart; a stalled
+# response must not consume the whole startup budget, so each gets its own timeout.
+HEALTH_ATTEMPTS = 50
+HEALTH_RETRY_INTERVAL_SECONDS = 0.1
+HEALTH_REQUEST_TIMEOUT_SECONDS = 1.0
+
 
 @dataclass(frozen=True, slots=True)
 class _PendingPermission:
@@ -456,7 +462,7 @@ class OpenCodeAdapter:
         assert self._client is not None
         assert self._release is not None
         last_error: Exception | None = None
-        for _ in range(50):
+        for _ in range(HEALTH_ATTEMPTS):
             if self._process is not None and self._process.returncode is not None:
                 raise DomainError(
                     ErrorCode.RUNTIME_TIMEOUT,
@@ -464,8 +470,9 @@ class OpenCodeAdapter:
                     details={"returncode": self._process.returncode},
                 )
             try:
-                # A stalled response must not consume the whole startup budget.
-                response = await asyncio.wait_for(self._client.get("/global/health"), timeout=1.0)
+                response = await asyncio.wait_for(
+                    self._client.get("/global/health"), timeout=HEALTH_REQUEST_TIMEOUT_SECONDS
+                )
                 if response.status_code == 200:
                     health = OpenCodeHealth.model_validate(response.json())
                     if not health.healthy:
@@ -487,7 +494,7 @@ class OpenCodeAdapter:
                 raise
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(HEALTH_RETRY_INTERVAL_SECONDS)
         raise DomainError(
             ErrorCode.RUNTIME_TIMEOUT,
             "opencode health check timed out waiting for /global/health",

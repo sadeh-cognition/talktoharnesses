@@ -2490,3 +2490,13 @@ and the command-processor answer tests keep their names in
   hint, Claude Code starting without one).
 - `tth-codex` (169), `tth-claude` (319) and the root unit suite (1410) pass;
   no live gate was rerun.
+
+## [2026-11-15] update | Test run times are logged and the suites run faster
+
+- Updated [Development Guidelines](operations/development-guidelines.md)
+  against `08e034bcb9148921da5b6ca56473163059b2374c` plus the working tree:
+  `docs/test-run-times.md` is an append-only log of suite wall times, written
+  by `scripts/record_test_times.py`; coverage uses the `sysmon` core; the CI
+  PostgreSQL job runs its service database without `fsync`, and the provider
+  and PostgreSQL gates run under xdist.
+- The root suite (1666 tests) and every split suite pass; no live gate was rerun.

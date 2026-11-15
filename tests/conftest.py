@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Generator
 
 import pytest
 
@@ -37,3 +38,30 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         ordered.extend(fast[round(index * stride) : round((index + 1) * stride)])
         ordered.append(slow_item)
     items[:] = ordered
+
+
+def _close_sync_to_async_connections() -> None:
+    """Close the connections Django opened in asgiref's ``sync_to_async`` thread.
+
+    Async tests reach the ORM through that one long-lived thread, whose
+    connection otherwise stays open to the end of the session, and
+    PostgreSQL's ``DROP DATABASE`` of the test database waits 5 s for it.
+    """
+    try:
+        from asgiref.sync import SyncToAsync
+        from django.conf import settings
+        from django.db import connections
+    except ImportError:
+        return
+    if settings.configured:
+        SyncToAsync.single_thread_executor.submit(connections.close_all).result()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(
+    item: pytest.Item, nextitem: pytest.Item | None
+) -> Generator[None, object, object]:
+    # The last test's teardown also tears down the session's test databases.
+    if nextitem is None:
+        _close_sync_to_async_connections()
+    return (yield)
