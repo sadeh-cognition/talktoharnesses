@@ -308,3 +308,18 @@ def test_postgres_database_refuses(url: str, error: str) -> None:
         postgres_database(url, origin="TTH_DATABASE_URL")
 
     assert ":p@" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgres://tth:hunter2#x@db/tth",
+        "postgres://tth:hunter2?x@db/tth",
+        "postgres://tth:hunter2/x@db/tth",
+    ],
+)
+def test_postgres_database_never_repeats_an_unencoded_password(url: str) -> None:
+    with pytest.raises(ImproperlyConfigured, match="is not a valid URL") as raised:
+        postgres_database(url, origin="TTH_DATABASE_URL")
+
+    assert "hunter2" not in str(raised.value)

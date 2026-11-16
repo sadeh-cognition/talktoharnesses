@@ -31,8 +31,13 @@ def postgres_database(url: str, *, origin: str = "database URL") -> dict[str, An
     try:
         parts = urlsplit(url.strip())
         port = parts.port
-    except ValueError as exc:
-        raise ImproperlyConfigured(f"{origin} is not a valid URL: {exc}") from None
+    except ValueError:
+        # The ValueError's text can hold the password: an unencoded "/", "?" or
+        # "#" in it ends the host part early, and the rest is read as the port.
+        raise ImproperlyConfigured(
+            f"{origin} is not a valid URL: check the port, and percent-encode "
+            '"/", "?", "#" and "@" in the user name and password'
+        ) from None
     if parts.scheme not in _SCHEMES:
         raise ImproperlyConfigured(
             f"{origin} must start with postgres:// or postgresql://, not {parts.scheme or '(none)'}://"

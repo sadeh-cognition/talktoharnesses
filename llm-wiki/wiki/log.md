@@ -2534,3 +2534,17 @@ and the command-processor answer tests keep their names in
   mark so a deleted user's key is not reissued.
 - `tests/test_copy_database.py` passes in the PostgreSQL lane; its new cases
   fail against `a073933`.
+
+## [2026-11-16] implement | The proxy image stays on SQLite, and URL errors never repeat the password
+
+- [Deployment](operations/deployment.md): the `tth-proxy` image sets
+  `TTH_DATABASE_URL` blank, like its `TTH_DB_PATH`, so the env file
+  `deploy/run-proxy.sh` mounts (Agentbahn's, which may name a PostgreSQL the
+  image has no driver for and cannot reach at `127.0.0.1`) leaves it on its own
+  SQLite file. `deploy/run-proxy.sh` says so when its first start takes over the
+  host's SQLite file while `TTH_DATABASE_URL` is set.
+- `src/talktoharnesses/django/database_url.py` no longer puts urllib's port
+  error in its message: with an unencoded `/`, `?` or `#` in the password,
+  that error held the password. `tests/unit/test_host_settings.py` covers all
+  three.
+- Evidence baseline: `0941baa` on `feature/postgres-migration`.

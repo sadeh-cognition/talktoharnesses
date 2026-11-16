@@ -15,8 +15,9 @@
 # The env file host/settings.py reads (TTH_ENV_FILE, else AGENTBAHN_ENV_FILE, else
 # ~/.config/agentbahn/env, else .env here) is read first, without overriding this
 # shell, and mounted for the proxy to load the same way. The image's own layout
-# (TTH_DB_PATH and the other data paths, TTH_DEBUG=0) and telemetry (off: the
-# image has no OpenTelemetry SDK) win over the file.
+# (TTH_DB_PATH and the other data paths, a blank TTH_DATABASE_URL: the image has
+# no PostgreSQL driver, TTH_DEBUG=0) and telemetry (off: the image has no
+# OpenTelemetry SDK) win over the file.
 #
 # The first start with an empty TTH_DATA_DIR takes over the state of the proxy that
 # ran on the host before: it copies its database (TTH_DB_PATH, else host/db.sqlite3)
@@ -247,6 +248,11 @@ docker network inspect "$network" >/dev/null 2>&1 || docker network create "$net
 if [[ ! -e $data/db/db.sqlite3 ]]; then
     legacy_db=${TTH_DB_PATH:-$repo/host/db.sqlite3}
     legacy_db=${legacy_db/#\~/$HOME}
+    if [[ -n ${TTH_DATABASE_URL:-} ]]; then
+        echo "  TTH_DATABASE_URL is set, so the host proxy keeps its data in PostgreSQL;"
+        echo "  the container uses its own SQLite file and starts from $legacy_db"
+        echo "  if it exists, which may be older than the PostgreSQL data."
+    fi
     if [[ -f $legacy_db ]]; then
         echo "Copying the host proxy's database $legacy_db into $data/db ..."
         mkdir -p "$data/db"

@@ -41,7 +41,9 @@ parameters such as `sslmode` or `connect_timeout`) to the driver as `OPTIONS`,
 and refuses any other scheme. The PostgreSQL LISTEN connection uses the same
 options. Unset or blank, the host keeps SQLite at `TTH_DB_PATH` (default
 `host/db.sqlite3`) with `transaction_mode: IMMEDIATE`. The `host` extra
-includes the `postgres` extra; the `tth-proxy` image installs neither.
+includes the `postgres` extra; the `tth-proxy` image installs neither and sets
+`TTH_DATABASE_URL` blank, so a URL in an env file it mounts (such as
+Agentbahn's) leaves it on its own SQLite file.
 
 Run migrations once before starting workers. The image's `serve` command
 does this before it serves; elsewhere run them through the entrypoint:
