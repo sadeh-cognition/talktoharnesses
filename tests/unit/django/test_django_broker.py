@@ -92,6 +92,23 @@ def test_psycopg_conninfo_builds_from_django_settings() -> None:
     assert _psycopg_conninfo({"NAME": "", "USER": None}) == ""
 
 
+def test_psycopg_conninfo_passes_libpq_options_and_quotes_values() -> None:
+    from talktoharnesses.django.broker import _psycopg_conninfo
+
+    conninfo = _psycopg_conninfo(
+        {
+            "NAME": "tth",
+            "PASSWORD": "it's a pa\\ss",
+            "HOST": "127.0.0.1",
+            "OPTIONS": {"sslmode": "require", "connect_timeout": 10, "isolation_level": 1},
+        }
+    )
+
+    assert conninfo == (
+        "sslmode=require connect_timeout=10 dbname=tth password='it\\'s a pa\\\\ss' host=127.0.0.1"
+    )
+
+
 @pytest.mark.asyncio
 async def test_handle_pg_notify_schedules_local_wakeup() -> None:
     broker = DjangoCommittedEventBroker(poll_interval=10.0, keepalive_interval=30.0)

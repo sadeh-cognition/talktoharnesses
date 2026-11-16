@@ -2500,3 +2500,51 @@ and the command-processor answer tests keep their names in
   PostgreSQL job runs its service database without `fsync`, and the provider
   and PostgreSQL gates run under xdist.
 - The root suite (1666 tests) and every split suite pass; no live gate was rerun.
+
+## [2026-11-15] ingest | TTH moves from SQLite to PostgreSQL through TTH_DATABASE_URL
+
+- Added the source
+  [Deployment: PostgreSQL through TTH_DATABASE_URL and the SQLite copy](../raw/engineering/deployment-postgresql.md),
+  a snapshot of the database section of `docs/deployment.md`.
+- Updated [Deployment](operations/deployment.md) and the
+  [Persistence decision](decisions/persistence.md) against
+  `ce56569699e7a2c6f97e37978bfb28f167816d4e` plus the working tree: `host/settings.py` uses PostgreSQL when
+  `TTH_DATABASE_URL` is set (parsed by
+  `src/talktoharnesses/django/database_url.py`, which the PostgreSQL test
+  settings reuse), the LISTEN connection keeps the database `OPTIONS`, the
+  `host` extra installs Psycopg, and `talktoharnesses_copy_database` copies a
+  SQLite database into a migrated, empty PostgreSQL one with every key kept,
+  then verifies it field by field.
+- The unit suite and the PostgreSQL lane (`scripts/ci/run.sh postgres`, with
+  `tests/test_copy_database.py`) pass; the cutover of Agentbahn's running
+  `tth` service has not been made.
+
+## [2026-11-16] ingest | The SQLite copy handles values PostgreSQL refuses and keeps key high-water marks
+
+- Added the source
+  [Deployment: values PostgreSQL refuses and SQLite's key high-water mark](../raw/engineering/deployment-postgresql-copy-values.md),
+  a snapshot of the updated "Moving from SQLite to PostgreSQL" section of
+  `docs/deployment.md`.
+- Updated [Deployment](operations/deployment.md) against `a073933` plus the
+  working tree: `talktoharnesses_copy_database` refuses, before writing, a
+  source with text longer than a `CharField`'s `max_length` or a NUL in text or
+  JSON, naming each column; shortens `talktoharnesses_tool.tool_name` values
+  from before `limit_tool_name` the way new writes are and verifies them
+  shortened; and moves each sequence past SQLite's `AUTOINCREMENT` high-water
+  mark so a deleted user's key is not reissued.
+- `tests/test_copy_database.py` passes in the PostgreSQL lane; its new cases
+  fail against `a073933`.
+
+## [2026-11-16] implement | The proxy image stays on SQLite, and URL errors never repeat the password
+
+- [Deployment](operations/deployment.md): the `tth-proxy` image sets
+  `TTH_DATABASE_URL` blank, like its `TTH_DB_PATH`, so the env file
+  `deploy/run-proxy.sh` mounts (Agentbahn's, which may name a PostgreSQL the
+  image has no driver for and cannot reach at `127.0.0.1`) leaves it on its own
+  SQLite file. `deploy/run-proxy.sh` says so when its first start takes over the
+  host's SQLite file while `TTH_DATABASE_URL` is set.
+- `src/talktoharnesses/django/database_url.py` no longer puts urllib's port
+  error in its message: with an unencoded `/`, `?` or `#` in the password,
+  that error held the password. `tests/unit/test_host_settings.py` covers all
+  three.
+- Evidence baseline: `0941baa` on `feature/postgres-migration`.

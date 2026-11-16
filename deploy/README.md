@@ -351,7 +351,9 @@ Environment:
 - `TALKTOHARNESSES_TOKEN_TTL_DAYS` (default 30), `TTH_SANDBOX_IMAGE_TAG`,
   `TTH_PORT` (default 8010) and the other variables of this document.
 - Image defaults: `TTH_DEBUG=0`, `TTH_LOG_LEVEL=INFO`,
-  `TTH_DB_PATH=/var/lib/tth/db/db.sqlite3`,
+  `TTH_DB_PATH=/var/lib/tth/db/db.sqlite3`, a blank `TTH_DATABASE_URL` (the
+  image has no PostgreSQL driver, so a `TTH_DATABASE_URL` in a mounted env
+  file, such as Agentbahn's, does not take it off its SQLite file),
   `TTH_SANDBOX_STATE_DIR=/var/lib/tth/sandboxes`,
   `TTH_LOG_FILE=/var/lib/tth/log/backend.log`,
   `TTH_SECRETS_DIR=/var/lib/tth/secrets`, and

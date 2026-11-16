@@ -5,6 +5,7 @@ from pathlib import Path
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
+from talktoharnesses.django.database_url import postgres_database
 from talktoharnesses.django.http_logging import configure_logging
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -171,10 +172,18 @@ TEMPLATES = [
 
 STATIC_URL = "static/"
 
-DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.sqlite3",
-        "NAME": os.environ.get("TTH_DB_PATH", "").strip() or str(BASE_DIR / "db.sqlite3"),
-        "OPTIONS": {"transaction_mode": "IMMEDIATE"},
+# ``TTH_DATABASE_URL`` (postgres:// or postgresql://, libpq parameters such as
+# ``sslmode`` or ``connect_timeout`` in its query) selects PostgreSQL; unset or
+# blank keeps the SQLite file at ``TTH_DB_PATH``. Copy an existing SQLite
+# database into a migrated PostgreSQL one with ``talktoharnesses_copy_database``.
+_database_url = os.environ.get("TTH_DATABASE_URL", "").strip()
+if _database_url:
+    DATABASES = {"default": postgres_database(_database_url, origin="TTH_DATABASE_URL")}
+else:
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": os.environ.get("TTH_DB_PATH", "").strip() or str(BASE_DIR / "db.sqlite3"),
+            "OPTIONS": {"transaction_mode": "IMMEDIATE"},
+        }
     }
-}

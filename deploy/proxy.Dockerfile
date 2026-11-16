@@ -68,6 +68,7 @@ ENV PATH=/app/.venv/bin:$PATH \
     TTH_DEBUG=0 \
     TTH_LOG_LEVEL=INFO \
     TTH_DB_PATH=/var/lib/tth/db/db.sqlite3 \
+    TTH_DATABASE_URL= \
     TTH_SANDBOX_STATE_DIR=/var/lib/tth/sandboxes \
     TTH_LOG_FILE=/var/lib/tth/log/backend.log \
     TTH_SECRETS_DIR=/var/lib/tth/secrets \

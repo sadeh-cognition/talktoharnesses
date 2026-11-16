@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/operation
   - audience/developer
-last_verified: 2026-11-05
-verified_against_commit: cd81820ec18e4b0a8653d2d3353e6c0de806ed8b
+last_verified: 2026-11-15
+verified_against_commit: ce56569699e7a2c6f97e37978bfb28f167816d4e
 ---
 
 # Deployment
@@ -42,7 +42,7 @@ which it refuses when `TTH_DEBUG` is off. A blank variable counts as unset.
 `TALKTOHARNESSES_TOKEN_TTL_DAYS` (default 30, a positive whole number) sets
 the token lifetime.
 
-SQLite is single-supervisor. PostgreSQL is the multi-worker profile. Harness kinds need no enablement configuration: the proxy spawns each kind's Docker sandbox on demand, builds a missing image locally, records the sandbox and its split token in the database, and reattaches to running containers after a restart. A restart, graceful or not, keeps the turns in flight: shutdown detaches from them, the proxy that starts next reattaches before it prepares any sandbox, and a sandbox the restart outdated (a rebuilt harness or gateway image) is replaced only once its split holds no session, with new sessions there waiting on `sandbox_preparing` ([Split session reattach decision](../decisions/split-session-reattach.md)). CLI/SDK discovery and provider authentication belong to the split. Managed Docker splits use the proxy's documented container restrictions.
+SQLite is single-supervisor. PostgreSQL is the multi-worker profile. The repository's host (`host/settings.py`) uses PostgreSQL when `TTH_DATABASE_URL` (`postgres://` or `postgresql://`, libpq parameters such as `sslmode` or `connect_timeout` in its query, passed as `OPTIONS` to Django's connections and the LISTEN connection) is set, and otherwise SQLite at `TTH_DB_PATH`; any other scheme fails at startup without echoing the URL. The `host` extra includes the `postgres` extra (Psycopg 3); the `tth-proxy` image installs neither and sets `TTH_DATABASE_URL` blank, so a URL in the env file `deploy/run-proxy.sh` mounts (Agentbahn's) leaves it on its own SQLite file. `manage.py talktoharnesses_copy_database --source <sqlite path>` moves a SQLite database into a migrated, empty PostgreSQL one: it checks that the applied migrations match, that the target's model tables are empty apart from what `migrate` creates, the source's `PRAGMA integrity_check`, and that the source holds no value PostgreSQL refuses (text over a `CharField`'s `max_length`, a NUL in text or JSON), naming each column before writing anything, except that tool names from before `limit_tool_name` are shortened to 255 characters the way new writes are; copies every model's rows with their primary keys and timestamps in one transaction (about ten tables keep `owner_id = str(user.pk)` without a foreign key, so renumbering copies are out), without the FTS5 tables (PostgreSQL computes `search_vector`) or the SQLite worker lease, and resets the sequences past SQLite's `AUTOINCREMENT` high-water mark, so a deleted user's key is never reissued; then compares every row field by field and every `search_vector`, exiting non-zero on a mismatch. `--verify-only` repeats the comparison. Evidence: `src/talktoharnesses/django/database_url.py`, `src/talktoharnesses/django/management/commands/talktoharnesses_copy_database.py`, `tests/unit/test_host_settings.py` and, in the PostgreSQL CI lane, `tests/test_copy_database.py`. Harness kinds need no enablement configuration: the proxy spawns each kind's Docker sandbox on demand, builds a missing image locally, records the sandbox and its split token in the database, and reattaches to running containers after a restart. A restart, graceful or not, keeps the turns in flight: shutdown detaches from them, the proxy that starts next reattaches before it prepares any sandbox, and a sandbox the restart outdated (a rebuilt harness or gateway image) is replaced only once its split holds no session, with new sessions there waiting on `sandbox_preparing` ([Split session reattach decision](../decisions/split-session-reattach.md)). CLI/SDK discovery and provider authentication belong to the split. Managed Docker splits use the proxy's documented container restrictions.
 
 Muse Code uses port 8117 and image `tth-muse`. The proxy forwards
 `META_API_KEY` and seeds `~/.config/muse/auth.json` when present;
@@ -215,6 +215,9 @@ users never alias root.
 
 - [Engineering deployment source](../../raw/engineering/deployment.md)
 - [Deployment: the proxy always runs in its container](../../raw/engineering/deployment-proxy-container.md)
+- [Deployment: PostgreSQL through TTH_DATABASE_URL and the SQLite copy](../../raw/engineering/deployment-postgresql.md)
+- [Deployment: values PostgreSQL refuses and SQLite's key high-water mark](../../raw/engineering/deployment-postgresql-copy-values.md)
+- [Persistence decision](../decisions/persistence.md)
 - [Reclaim sandbox scopes](../requirements/reclaim-sandbox-scopes.md)
 - [Project sandbox policies](../requirements/project-sandbox-policies.md)
 - [Authenticate with JWT](../requirements/authenticate-with-jwt.md)
