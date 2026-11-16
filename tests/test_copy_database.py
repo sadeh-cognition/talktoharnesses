@@ -20,11 +20,12 @@ from uuid import UUID
 
 import pytest
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import User
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connection, connections
 from django.utils.connection import ConnectionDoesNotExist
-from tests.copy_database_source import PAST, SEARCH_WORD
+from tests.copy_database_source import LONG_TOOL_NAME, PAST, SEARCH_WORD
 
 from talktoharnesses.django.management.commands.talktoharnesses_copy_database import (
     SOURCE_ALIAS,
@@ -35,9 +36,11 @@ from talktoharnesses.django.models import (
     ConversationEventRecord,
     SandboxPolicyRecord,
     SandboxPolicyRevisionRecord,
+    ToolRecord,
     WorkerLeaseRecord,
 )
 from talktoharnesses.django.persistence import DjangoPersistence
+from talktoharnesses.domain.models import limit_tool_name
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -106,6 +109,16 @@ def test_copy_keeps_keys_resets_sequences_and_skips_the_lease(
     assert not WorkerLeaseRecord.objects.exists()
     # auto_now_add did not restamp the copied revisions.
     assert set(SandboxPolicyRevisionRecord.objects.values_list("created_at", flat=True)) == {PAST}
+    # The tool name SQLite kept past varchar(255) is shortened as new writes are.
+    assert "will shorten 1 talktoharnesses_tool.tool_name values longer than 255" in output
+    tool = ToolRecord.objects.get(pk=UUID(expected["tool_id"]))
+    assert tool.tool_name == limit_tool_name(LONG_TOOL_NAME)
+    assert len(tool.tool_name) == 255
+
+    # A deleted user's key above the largest one left is not reissued.
+    assert expected["deleted_user_pk"] > max(user_pks)
+    new_user = User.objects.create_user("after-copy", password="x")
+    assert new_user.pk == expected["deleted_user_pk"] + 1
 
     # The revision sequence continues after the copied keys.
     added = SandboxPolicyRevisionRecord.objects.create(
@@ -134,6 +147,30 @@ def test_verify_only_detects_a_changed_row(source: Path, expected: dict[str, Any
         report
     )
     assert "(first_name)" in report
+
+
+@postgres_only
+@pytest.mark.django_db(transaction=True)
+def test_refuses_values_postgres_rejects_before_writing(
+    source: Path, expected: dict[str, Any]
+) -> None:
+    tool_id = UUID(expected["tool_id"]).hex
+    with sqlite3.connect(source) as db:
+        db.execute(
+            "UPDATE talktoharnesses_tool SET outcome = ?, output_tail = ?, paths = ? "
+            "WHERE tool_id = ?",
+            ["o" * 40, "before\x00after", json.dumps(["a\x00b"]), tool_id],
+        )
+    db.close()
+
+    with pytest.raises(CommandError, match="values PostgreSQL refuses") as raised:
+        _copy(source)
+    report = str(raised.value)
+    assert "talktoharnesses_tool.outcome: 1 values longer than 32 characters" in report
+    assert "talktoharnesses_tool.output_tail: 1 values with a NUL character" in report
+    assert "talktoharnesses_tool.paths: 1 values with a NUL character" in report
+    assert "tool_name" not in report.split("\n")[0]
+    assert not get_user_model().objects.exists()
 
 
 @postgres_only

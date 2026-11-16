@@ -2,10 +2,12 @@
 
 Run as ``python -m tests.copy_database_source <path>`` from the repository root.
 It migrates a fresh SQLite file through the normal settings, then writes the
-rows the copy must keep: users with a gap in their keys, an API token, a
-conversation with its events and search document, a sandbox policy with
-auto-numbered revisions dated in the past, and the SQLite supervisor's worker
-lease. It prints the keys the test checks as JSON on its last line.
+rows the copy must keep: users with a gap in their keys and a deleted user
+above the largest key left, an API token, a conversation with its events,
+search document and a tool name longer than PostgreSQL's ``varchar(255)`` (as
+written before ``limit_tool_name``), a sandbox policy with auto-numbered
+revisions dated in the past, and the SQLite supervisor's worker lease. It
+prints the keys the test checks as JSON on its last line.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from uuid import uuid4
 
 PAST = datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=UTC)
 SEARCH_WORD = "pelicanquartz"
+LONG_TOOL_NAME = "bash -lc " + "x" * 400
 
 
 def main(path: str) -> None:
@@ -39,13 +42,16 @@ def main(path: str) -> None:
         ApiToken,
         SandboxPolicyRecord,
         SandboxPolicyRevisionRecord,
+        ToolRecord,
         WorkerLeaseRecord,
     )
     from talktoharnesses.django.persistence import DjangoPersistence
 
     call_command("migrate", verbosity=0)
-    users = [User.objects.create_user(f"user-{n}", password="x") for n in range(4)]
+    users = [User.objects.create_user(f"user-{n}", password="x") for n in range(5)]
     users[1].delete()  # A gap a renumbering copy would close.
+    deleted_user_pk = users[4].pk
+    users[4].delete()  # Its key is above max(pk) and must not be reissued.
     owner = users[0]
     ApiToken.objects.create(
         user=owner,
@@ -70,6 +76,8 @@ def main(path: str) -> None:
         )
 
     asyncio.run(conversation())
+    tool = ToolRecord.objects.get()
+    ToolRecord.objects.filter(pk=tool.pk).update(tool_name=LONG_TOOL_NAME)
 
     policy = SandboxPolicyRecord.objects.create(
         id=uuid4(), owner_id=str(owner.pk), latest_revision=2
@@ -91,6 +99,8 @@ def main(path: str) -> None:
             {
                 "owner_id": str(owner.pk),
                 "user_pks": sorted(User.objects.values_list("pk", flat=True)),
+                "deleted_user_pk": deleted_user_pk,
+                "tool_id": str(tool.pk),
                 "conversation_id": str(state.conversation.id),
                 "policy_id": str(policy.id),
                 "revision_pks": sorted(

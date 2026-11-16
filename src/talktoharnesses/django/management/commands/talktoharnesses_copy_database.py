@@ -8,6 +8,14 @@ owners. The SQLite FTS5 tables have no model and are not copied; PostgreSQL
 fills ``search_vector`` itself. The worker lease is not copied either: it
 belongs to the SQLite supervisor and means nothing on PostgreSQL.
 
+SQLite stores values PostgreSQL refuses: text longer than a ``CharField``'s
+``max_length`` and NUL characters in text or JSON. The preflight names every
+such column before anything is written. The one known case, tool names written
+before ``limit_tool_name`` existed, is shortened the way new writes are
+(``NORMALIZED_FIELDS``) and verified as shortened. Sequences continue after
+SQLite's ``AUTOINCREMENT`` high-water mark, not after the largest key left, so
+a deleted user's key, which owner-scoped rows still hold, is never reissued.
+
 The copy runs in one target transaction (Django's PostgreSQL foreign keys are
 ``DEFERRABLE INITIALLY DEFERRED``, so table order does not matter) and is then
 verified row by row, field by field, as Python values. ``--verify-only``
@@ -17,8 +25,9 @@ preflight check or the verification fails.
 
 from __future__ import annotations
 
+import json
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,16 +43,25 @@ from django.core.management.color import no_style
 from django.db import DEFAULT_DB_ALIAS, connections, models, transaction
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.migrations.recorder import MigrationRecorder
+from django.db.models.fields import AutoFieldMixin
 from django.db.utils import load_backend
 
-from talktoharnesses.django.models import SearchDocument, WorkerLeaseRecord
+from talktoharnesses.django.models import SearchDocument, ToolRecord, WorkerLeaseRecord
+from talktoharnesses.domain.models import limit_tool_name
 
 SOURCE_ALIAS = "talktoharnesses_copy_source"
 # The SQLite supervisor's lease; a PostgreSQL worker takes its own.
 SKIPPED_MODELS: tuple[type[models.Model], ...] = (WorkerLeaseRecord,)
 # Rows ``migrate`` creates on the target, which the copy replaces.
 MIGRATE_CREATED_MODELS: tuple[type[models.Model], ...] = (ContentType, Permission)
+# Values SQLite kept that PostgreSQL refuses, changed the way the application
+# now changes new writes; the verification compares the changed value.
+NORMALIZED_FIELDS: dict[type[models.Model], dict[str, Callable[[Any], Any]]] = {
+    ToolRecord: {"tool_name": limit_tool_name},
+}
 _EXAMPLES = 5
+_CHAR_FIELDS = (models.CharField,)
+_TEXT_FIELDS = (models.CharField, models.TextField)
 
 
 @dataclass
@@ -123,6 +141,7 @@ class Command(BaseCommand):
             self._preflight_migrations(source, target)
             if not options["verify_only"]:
                 self._preflight_copy(source)
+                self._preflight_values(source)
                 started = time.monotonic()
                 self._copy(chunk_size)
                 self.stdout.write(f"copied in {time.monotonic() - started:.1f}s")
@@ -169,6 +188,77 @@ class Command(BaseCommand):
                 "copy only into a freshly migrated database"
             )
 
+    def _preflight_values(self, source: BaseDatabaseWrapper) -> None:
+        """Refuse values PostgreSQL would reject, naming each column, before any write.
+
+        One scan per table counts every check at once; examples are fetched
+        only for the checks that fail.
+        """
+        problems: list[str] = []
+        for model in copied_models():
+            normalized = NORMALIZED_FIELDS.get(model, {})
+            table = source.ops.quote_name(model._meta.db_table)
+            pk = source.ops.quote_name(_column(model._meta.pk))
+            checks: list[tuple[str, str, models.Field[Any, Any]]] = []
+            for model_field in model._meta.concrete_fields:
+                column = source.ops.quote_name(_column(model_field))
+                if isinstance(model_field, _CHAR_FIELDS) and model_field.max_length:
+                    checks.append(
+                        (
+                            f"length({column}) > {int(model_field.max_length)}",
+                            f"longer than {model_field.max_length} characters",
+                            model_field,
+                        )
+                    )
+                if isinstance(model_field, _TEXT_FIELDS):
+                    checks.append(
+                        (f"instr({column}, char(0)) > 0", "with a NUL character", model_field)
+                    )
+                if isinstance(model_field, models.JSONField):
+                    # A cheap textual match; _json_has_nul confirms each candidate.
+                    checks.append(
+                        (f"instr({column}, '\\u0000') > 0", "with a NUL character", model_field)
+                    )
+            if not checks:
+                continue
+            sums = ", ".join(f"coalesce(sum({condition}), 0)" for condition, _, _ in checks)
+            with source.cursor() as cursor:
+                cursor.execute(f"SELECT {sums} FROM {table}")
+                counts = cursor.fetchone()
+            for (condition, reason, model_field), count in zip(checks, counts, strict=True):
+                if not count:
+                    continue
+                with source.cursor() as cursor:
+                    if isinstance(model_field, models.JSONField):
+                        column = source.ops.quote_name(_column(model_field))
+                        cursor.execute(
+                            f"SELECT {pk}, {column} FROM {table} WHERE {condition} ORDER BY {pk}"
+                        )
+                        keys = [key for key, value in cursor.fetchall() if _json_has_nul(value)]
+                        count = len(keys)
+                        if not count:
+                            continue
+                    else:
+                        cursor.execute(
+                            f"SELECT {pk} FROM {table} WHERE {condition} "
+                            f"ORDER BY {pk} LIMIT {_EXAMPLES}"
+                        )
+                        keys = [key for (key,) in cursor.fetchall()]
+                name = f"{model._meta.db_table}.{model_field.column}"
+                examples = ", ".join(f"pk {key}" for key in keys[:_EXAMPLES])
+                if model_field.attname in normalized:
+                    self.stdout.write(
+                        f"will shorten {count} {name} values {reason} (e.g. {examples})"
+                    )
+                else:
+                    problems.append(f"{name}: {count} values {reason} (e.g. {examples})")
+        if problems:
+            raise CommandError(
+                "source holds values PostgreSQL refuses: "
+                + "; ".join(problems)
+                + "; fix them in the source first"
+            )
+
     # Copy ------------------------------------------------------------------
 
     def _copy(self, chunk_size: int) -> None:
@@ -193,7 +283,10 @@ class Command(BaseCommand):
                 rows = 0
                 batch: list[models.Model] = []
                 manager = model._base_manager
+                normalized = NORMALIZED_FIELDS.get(model, {})
                 for row in manager.using(SOURCE_ALIAS).order_by("pk").iterator(chunk_size):
+                    for name, normalize in normalized.items():
+                        setattr(row, name, normalize(getattr(row, name)))
                     batch.append(row)
                     if len(batch) >= chunk_size:
                         manager.using(DEFAULT_DB_ALIAS).bulk_create(batch, batch_size=chunk_size)
@@ -210,8 +303,44 @@ class Command(BaseCommand):
             with target.cursor() as cursor:
                 for statement in statements:
                     cursor.execute(statement)
+            self._raise_sequences_to_source(to_copy)
         for model in SKIPPED_MODELS:
             self.stdout.write(f"skipped {model._meta.db_table}")
+
+    def _raise_sequences_to_source(self, model_list: Sequence[type[models.Model]]) -> None:
+        """Move each sequence past SQLite's high-water mark when keys above max(pk) were used.
+
+        ``sequence_reset_sql`` continues after the largest key left. SQLite's
+        ``AUTOINCREMENT`` never reissues a deleted key, and owner-scoped rows
+        hold ``owner_id = str(user.pk)`` without a foreign key, so reissuing a
+        deleted user's key would hand that user's rows to a new one.
+        """
+        with connections[SOURCE_ALIAS].cursor() as cursor:
+            cursor.execute(
+                "SELECT count(*) FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'sqlite_sequence'"
+            )
+            if not cursor.fetchone()[0]:
+                return
+            cursor.execute("SELECT name, seq FROM sqlite_sequence")
+            high_water = {str(name): int(seq) for name, seq in cursor.fetchall()}
+        target = connections[DEFAULT_DB_ALIAS]
+        for model in model_list:
+            pk = model._meta.pk
+            seq = high_water.get(model._meta.db_table, 0)
+            if not isinstance(pk, AutoFieldMixin):
+                continue
+            table = target.ops.quote_name(model._meta.db_table)
+            column = target.ops.quote_name(_column(pk))
+            with target.cursor() as cursor:
+                cursor.execute(f"SELECT coalesce(max({column}), 0) FROM {table}")
+                if seq <= cursor.fetchone()[0]:
+                    continue
+                cursor.execute(
+                    "SELECT setval(pg_get_serial_sequence(%s, %s), %s, true)",
+                    [table, _column(pk), seq],
+                )
+            self.stdout.write(f"sequence {model._meta.db_table}: continues after {seq}")
 
     # Verify ----------------------------------------------------------------
 
@@ -249,6 +378,10 @@ def _compare(model: type[models.Model], chunk_size: int) -> TableCheck:
     manager = model._base_manager
     names = [f.attname for f in model._meta.concrete_fields]
     pk_index = names.index(model._meta.pk.attname)
+    normalizers = [
+        (names.index(name), normalize)
+        for name, normalize in NORMALIZED_FIELDS.get(model, {}).items()
+    ]
     check = TableCheck(
         table=model._meta.db_table,
         source_rows=manager.using(SOURCE_ALIAS).count(),
@@ -275,6 +408,11 @@ def _compare(model: type[models.Model], chunk_size: int) -> TableCheck:
 
     chunk: list[tuple[Any, ...]] = []
     for row in manager.using(SOURCE_ALIAS).order_by("pk").values_list(*names).iterator(chunk_size):
+        if normalizers:
+            values = list(row)
+            for index, normalize in normalizers:
+                values[index] = normalize(values[index])
+            row = tuple(values)
         chunk.append(row)
         if len(chunk) >= chunk_size:
             compare(chunk)
@@ -282,6 +420,33 @@ def _compare(model: type[models.Model], chunk_size: int) -> TableCheck:
     if chunk:
         compare(chunk)
     return check
+
+
+def _column(model_field: models.Field[Any, Any]) -> str:
+    column = model_field.column
+    if column is None:
+        raise CommandError(f"field {model_field} has no column")
+    return column
+
+
+def _json_has_nul(text: str | None) -> bool:
+    """Whether stored JSON holds a NUL character in any key or string."""
+    if text is None:
+        return False
+
+    def walk(value: Any) -> bool:
+        if isinstance(value, str):
+            return "\x00" in value
+        if isinstance(value, dict):
+            return any(walk(key) or walk(item) for key, item in value.items())
+        if isinstance(value, list):
+            return any(walk(item) for item in value)
+        return False
+
+    try:
+        return walk(json.loads(text))
+    except ValueError:
+        return False
 
 
 @contextmanager

@@ -64,15 +64,25 @@ owners.
 1. Preflight: the applied migrations must match on both sides, the target's
    model tables must be empty apart from the content types and permissions
    `migrate` creates, and the source must pass `PRAGMA integrity_check`. The
-   source is opened read-only.
+   source is opened read-only. The source must also hold no value PostgreSQL
+   refuses but SQLite keeps: text longer than a `CharField`'s `max_length`, or
+   a NUL character in text or JSON. The command names each such column with
+   its count and example keys, and writes nothing. The one exception is
+   `talktoharnesses_tool.tool_name`: names written before `limit_tool_name`
+   existed (shell commands of up to several thousand characters) are shortened
+   to 255 characters the way new writes are, and the preflight prints how many.
 2. Copy, in one target transaction: truncate every model table, copy every
    model's rows (M2M tables included) in primary-key batches with their keys
    and timestamps (`auto_now_add` does not restamp them), and reset the
-   sequences. The SQLite FTS5 index has no model and is not copied;
+   sequences. Each sequence continues after SQLite's `AUTOINCREMENT`
+   high-water mark (`sqlite_sequence`) when that is above the largest key left,
+   so the key of a deleted user, which owner-scoped rows may still hold, is
+   never issued again. The SQLite FTS5 index has no model and is not copied;
    PostgreSQL computes `search_vector` itself. The worker lease is not copied:
    it is the SQLite supervisor's.
 3. Verify, after the commit: every table's row count, every row field by
-   field as Python values (the target fetched by key per source batch), and
+   field as Python values (the target fetched by key per source batch, shortened
+   tool names compared shortened), and
    every document's `search_vector`. It prints one line per table and exits
    non-zero on any mismatch.
 

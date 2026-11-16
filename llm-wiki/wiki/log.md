@@ -2518,3 +2518,19 @@ and the command-processor answer tests keep their names in
 - The unit suite and the PostgreSQL lane (`scripts/ci/run.sh postgres`, with
   `tests/test_copy_database.py`) pass; the cutover of Agentbahn's running
   `tth` service has not been made.
+
+## [2026-11-16] ingest | The SQLite copy handles values PostgreSQL refuses and keeps key high-water marks
+
+- Added the source
+  [Deployment: values PostgreSQL refuses and SQLite's key high-water mark](../raw/engineering/deployment-postgresql-copy-values.md),
+  a snapshot of the updated "Moving from SQLite to PostgreSQL" section of
+  `docs/deployment.md`.
+- Updated [Deployment](operations/deployment.md) against `a073933` plus the
+  working tree: `talktoharnesses_copy_database` refuses, before writing, a
+  source with text longer than a `CharField`'s `max_length` or a NUL in text or
+  JSON, naming each column; shortens `talktoharnesses_tool.tool_name` values
+  from before `limit_tool_name` the way new writes are and verifies them
+  shortened; and moves each sequence past SQLite's `AUTOINCREMENT` high-water
+  mark so a deleted user's key is not reissued.
+- `tests/test_copy_database.py` passes in the PostgreSQL lane; its new cases
+  fail against `a073933`.
