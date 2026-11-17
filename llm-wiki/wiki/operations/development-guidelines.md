@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/operation
   - audience/developer
-last_verified: 2026-11-15
-verified_against_commit: 08e034bcb9148921da5b6ca56473163059b2374c
+last_verified: 2026-11-17
+verified_against_commit: 132a8e9f725ac4681d3e3ab117d192ad33a08440
 ---
 
 # Development Guidelines
@@ -44,7 +44,11 @@ Build with `uv build --no-sources`. Public `__all__` surfaces are contract-teste
 Code vendored into the `tth-<kind>` splits (ACP transport, process supervisor,
 path checks, the split HTTP surface) must stay identical across splits. The
 static gate runs `python scripts/check_split_drift.py`; when you change one
-copy, re-sync the others in the same change.
+copy, re-sync the others in the same change. The check also requires every
+split to carry `tests/test_streaming_contract.py` and `tests/test_probe_handoff.py`.
+Runtime logic the splits share is vendored this way, never put in `tth-types`,
+which keeps wire schemas and the test-time streaming contract
+(`tth_types.stream_contract`).
 
 ## Related
 

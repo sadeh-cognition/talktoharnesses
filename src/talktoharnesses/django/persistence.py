@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Collection, Coroutine, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar, cast, overload
 from uuid import UUID, uuid4
@@ -3171,6 +3171,7 @@ class DjangoPersistence:
         cursor: str | None = None,
         limit: int = 50,
         include_archived: bool = True,
+        ids: Collection[UUID] | None = None,
     ) -> Page[ConversationShell]: ...
 
     def _list_conversations(
@@ -3179,6 +3180,7 @@ class DjangoPersistence:
         cursor: str | None = None,
         limit: int = 50,
         include_archived: bool = True,
+        ids: Collection[UUID] | None = None,
     ) -> Page[ConversationShell]:
         page_size = clamp_page_limit(limit)
         qs = ConversationAggregate.objects.filter(
@@ -3187,6 +3189,8 @@ class DjangoPersistence:
         )
         if not include_archived:
             qs = qs.filter(archived_at__isnull=True)
+        if ids is not None:
+            qs = qs.filter(conversation_id__in=list(ids))
         qs = qs.order_by("-updated_at", "-conversation_id")
         qs = apply_desc_datetime_cursor(qs, cursor, "updated_at", "conversation_id")
         rows = list(qs[: page_size + 1])

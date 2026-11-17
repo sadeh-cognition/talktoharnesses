@@ -571,6 +571,7 @@ class ClaudeAdapter:
                 "cli_path": None,
                 "env": dict(_CLI_ENVIRONMENT),
                 "mcp_servers": claude_mcp_servers(config),
+                "include_partial_messages": True,
             }
             options["can_use_tool"] = self._can_use_tool_yolo if config.yolo else self._can_use_tool
             return options
@@ -605,6 +606,9 @@ class ClaudeAdapter:
             # Avoid project/local auto-allow settings; user auth still applies via SDK login.
             setting_sources=[],
             mcp_servers=_sdk_mcp_servers(config),
+            # The CLI forwards the model's text and thinking as it writes
+            # them (``stream_event`` frames), ahead of each complete message.
+            include_partial_messages=True,
             hooks={
                 "PreToolUse": [
                     HookMatcher(matcher=None, hooks=[cast(Any, hook)]),

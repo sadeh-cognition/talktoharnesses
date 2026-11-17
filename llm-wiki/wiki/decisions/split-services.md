@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/decision
   - audience/developer
-last_verified: 2026-09-06
-verified_against_commit: 1655a774b7b6f7f88b56d75497277dadcaa10c30
+last_verified: 2026-11-17
+verified_against_commit: 132a8e9f725ac4681d3e3ab117d192ad33a08440
 sources:
   - raw/product/split-service-runtime-ownership.md
   - raw/engineering/adr-0008-split-session-reattach.md
@@ -38,7 +38,14 @@ The monolith was split at the `HarnessAdapter` seam in commit `4764402`.
   each split that needs it; a second shared package was explicitly rejected.
   `scripts/check_split_drift.py` (run by the static CI gate) diffs every
   vendored module across the splits after normalizing the per-split package,
-  kind, and executable tokens, so the copies cannot drift silently.
+  kind, and executable tokens, so the copies cannot drift silently. It also
+  requires each split's `tests/test_streaming_contract.py` and
+  `tests/test_probe_handoff.py`, so a new split cannot leave them out;
+  `tests/test_streamed_text.py` is vendored like the other shared tests, and
+  `shared/streamed_text.py`, `shared/probe_handoff.py` and (in the ACP splits)
+  `acp/text_streams.py` are shared modules. The one module in tth-types that
+  is no wire schema is `stream_contract`, a test-time definition of the
+  streaming contract the splits' tests check: no service imports it.
   `tth-prime-agent` speaks JSONL rather than ACP JSON-RPC and vendors only the
   frame decoder from the ACP package.
 

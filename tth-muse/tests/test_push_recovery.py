@@ -14,10 +14,10 @@ from typing import Any, cast
 from uuid import uuid4
 
 import pytest
-from tests.test_muse import Host, start
 from tth_types.adapter import HarnessInteractionRequest, HarnessSession, TurnRequest
 from tth_types.events import HarnessEvent
 
+from tests.test_muse import Host, start
 from tth_muse.harness.adapter import MuseAdapter
 from tth_muse.runtime.handle import ProcessHandle
 
@@ -324,8 +324,13 @@ async def test_unmapped_items_above_a_missed_message_do_not_end_the_scan(
             _unmapped_item(host, turn, "userMessage", 7),
             *_provisional_tail(host, turn, "zzz", 8),
         ]
-        replayed = await _drain(adapter, session, count=2)
-        assert _types(replayed) == ["assistant_message_started", "assistant_message_completed"]
+        replayed = await _drain(adapter, session, count=3)
+        # A message that arrives whole is its own one delta (the streaming contract).
+        assert _types(replayed) == [
+            "assistant_message_started",
+            "assistant_message_delta",
+            "assistant_message_completed",
+        ]
         assert getattr(replayed[-1], "text", "") == '{"completed": true, "summary": "done"}'
         assert adapter.polling is True
 

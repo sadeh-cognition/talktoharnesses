@@ -9,7 +9,6 @@ from uuid import uuid4
 
 import pytest
 from django.test import AsyncClient
-from tests.conftest import FakeAdapter
 from tth_types.adapter import TurnRequest
 from tth_types.enums import HarnessKind
 from tth_types.harness import HarnessConfiguration
@@ -24,6 +23,7 @@ from tth_types.split_api import (
     SplitError,
 )
 
+from tests.conftest import FakeAdapter
 from tth_muse.sessions import get_session_store
 
 

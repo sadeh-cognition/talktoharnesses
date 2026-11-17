@@ -1,4 +1,4 @@
-"""Resume cleanup, null-tolerant MSP parsing, and probe spawn caching."""
+"""Resume cleanup, null-tolerant MSP parsing, and probes that inspect the host."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from typing import Any, cast
 from uuid import uuid4
 
 import pytest
-from tests.fakes import FLOOR_VERSION, FakeMuseHost, capabilities_for, config_for, patch_probe
 from tth_types.adapter import (
     HarnessInteractionRequest,
     ResumeSessionRequest,
@@ -18,6 +17,7 @@ from tth_types.adapter import (
 from tth_types.enums import HarnessKind
 from tth_types.harness import HarnessConfiguration, HarnessModelInfo, LaunchSnapshot
 
+from tests.fakes import FLOOR_VERSION, FakeMuseHost, capabilities_for, config_for, patch_probe
 from tth_muse.harness import probe as probe_module
 from tth_muse.harness.adapter import MuseAdapter
 from tth_muse.harness.normalizer import MuseNormalizer
@@ -205,11 +205,14 @@ def test_tool_items_use_the_official_tool_field() -> None:
     ]
 
 
-async def test_probe_caches_host_inspection_per_executable_build(
+async def test_every_probe_inspects_the_host(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Each probe spawns ``muse --version`` and a throwaway ``muse serve``; a
+    session create goes on with the probe made just before it instead
+    (``tests/test_probe_handoff.py``). Before 2026-11-17 every probe within
+    60 s of one shared its host inspection."""
     monkeypatch.setenv("TALKTOHARNESSES_MUSE_EXECUTABLE", sys.executable)
-    probe_module.reset_probe_cache_for_tests()
     calls = 0
 
     async def inspect(
@@ -221,17 +224,10 @@ async def test_probe_caches_host_inspection_per_executable_build(
 
     monkeypatch.setattr(probe_module, "_inspect_host", inspect)
     config = HarnessConfiguration(kind=HarnessKind.MUSE, working_directory="/tmp")
-    try:
-        first = await probe_module.probe_muse(config)
-        second = await probe_module.probe_muse(config.model_copy(update={"model": "default"}))
-        assert calls == 1
-        assert first.version == second.version == FLOOR_VERSION
-        assert [model.id for model in second.models] == ["default"]
-        with pytest.raises(Exception, match="not in its catalog"):
-            await probe_module.probe_muse(config.model_copy(update={"model": "missing"}))
-        assert calls == 1
-        probe_module.reset_probe_cache_for_tests()
-        await probe_module.probe_muse(config)
-        assert calls == 2
-    finally:
-        probe_module.reset_probe_cache_for_tests()
+    await probe_module.probe_muse(config)
+    await probe_module.probe_muse(config)
+    assert calls == 2
+    # The model is still checked against the catalog the probe inspected.
+    with pytest.raises(Exception, match="not in its catalog"):
+        await probe_module.probe_muse(config.model_copy(update={"model": "missing"}))
+    assert calls == 3

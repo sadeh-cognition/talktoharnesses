@@ -2548,3 +2548,78 @@ and the command-processor answer tests keep their names in
   that error held the password. `tests/unit/test_host_settings.py` covers all
   three.
 - Evidence baseline: `0941baa` on `feature/postgres-migration`.
+
+## [2026-11-17] implement | Faster turns: streamed Claude text, warm sessions, one probe fewer
+
+- Added the source
+  [Snappy Chat Approved Plan](../raw/product/snappy-chat-approved-plan.md),
+  the TalkToHarnesses part of the plan a user approved for Agentbahn's chat.
+- [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md):
+  the first delta after a quiet spell commits at once; a committed command
+  wakes its process's worker; a PostgreSQL stream keeps its connection while
+  events come; Claude Code streams text and reasoning as they are written;
+  OpenCode's reasoning is no longer published as message text; Codex,
+  OpenCode and Prime Agent no longer let a secret split across deltas
+  through; Cursor, Grok and Antigravity, which published what the model
+  wrote unredacted, redact it as it streams; a runtime's idle period counts
+  from its last activity. Recorded as a gap: the Claude Code frames are
+  unverified against a live session.
+- [Probe and Configure Harnesses](requirements/probe-and-configure-harnesses.md):
+  a session create reuses the probe made just before it, in all eight
+  splits; Muse's and OpenCode's own caches are gone.
+- [Host Django ASGI with Readiness](requirements/host-django-asgi-with-readiness.md):
+  the refresh loop waits after a pass that refreshed nothing.
+- [Development Guidelines](operations/development-guidelines.md) and
+  [Split Services](decisions/split-services.md): the drift check requires the
+  streaming contract and probe reuse tests in every split.
+- `AsyncTalkToHarnessesClient` takes `verify`, so a caller that builds many clients (Agentbahn builds one per
+  call) can share one TLS context instead of loading the CA bundle each time (`tests/unit/test_client.py`).
+- Evidence baseline: `f865150` plus the working tree of `feature/snappy-chat`.
+
+## [2026-11-17] implement | One streamed-text helper for every split, one redaction marker
+
+- A strict code review of `feature/snappy-chat` found the streaming
+  redaction written seven ways; this pass fixes its findings without
+  changing the approved behavior.
+- [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md):
+  every split streams text and reasoning through the vendored `StreamedText`
+  (`shared/streamed_text.py`); Claude Code builds a completion from its
+  complete blocks in start order and publishes a stopped block's lost tail;
+  a secret reads `[REDACTED]` everywhere (it read `***` in Claude Code,
+  Codex, OpenCode and Prime Agent); Muse publishes a message that arrives
+  complete as one delta; the supervisor's process events no longer move
+  `updated_at` (`append_supervision_events`), which replaced the idle reap's
+  own bookkeeping; the event stream's connection policy is one object.
+- [Split Services](decisions/split-services.md): the drift check requires
+  only the streaming contract test; `shared/streamed_text.py` and its test
+  are vendored.
+- Evidence baseline: `546f219` plus the working tree of `feature/snappy-chat`.
+
+## [2026-11-17] repair | Streamed items own their stream; the probe is handed over by id
+
+- A second strict review of `feature/snappy-chat` found the stream
+  lifecycle written again in every normalizer, the probe reuse matched by
+  configuration through an ambient flag, and runtime logic placed in
+  `tth-types`. This pass fixes those findings without changing the approved
+  behavior, and adds the `ids` filter Agentbahn asked for.
+- [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md):
+  `StreamedMessage` and `StreamedReasoning` (`shared/streamed_text.py`) own
+  a message's or reasoning's started event, deltas, sequence and completion
+  in every split; the ACP splits share `acp/text_streams.py`, drift-checked;
+  Claude Code's stream steps are a discriminated union, and its complete
+  blocks are matched to a streamed run by count, with texts compared only
+  for the run CLI 2.1.316 joins into one block; the event stream's
+  connection object also gives the request's connection back before the
+  stream; the idle reap returns only when to look again.
+- [Probe and Configure Harnesses](requirements/probe-and-configure-harnesses.md):
+  the probe endpoint returns a `probe_id` and a session create naming it
+  goes on with that probe (`ProbeHandoff`, `shared/probe_handoff.py`);
+  `tth_types.probe_reuse` is gone. Muse's and OpenCode's discovery caches
+  stay gone: every endpoint probe pays its cost again.
+- [Create and Manage Conversations](requirements/create-and-manage-conversations.md):
+  listing takes `ids`, at most 200 per request.
+- [Split Services](decisions/split-services.md) and
+  [Development Guidelines](operations/development-guidelines.md): runtime
+  logic is vendored, `tth-types` keeps wire schemas and the test-time
+  streaming contract; the drift check requires the probe handoff test too.
+- Evidence baseline: `132a8e9` plus the working tree of `feature/snappy-chat`.

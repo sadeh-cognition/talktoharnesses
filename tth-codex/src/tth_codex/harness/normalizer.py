@@ -12,15 +12,9 @@ from tth_types.enums import (
 )
 from tth_types.errors import DomainError
 from tth_types.events import (
-    AssistantMessageCompletedPayload,
-    AssistantMessageDeltaPayload,
-    AssistantMessageStartedPayload,
     HarnessEvent,
     InteractionRequestedPayload,
     ProviderWarningPayload,
-    ReasoningCompletedPayload,
-    ReasoningDeltaPayload,
-    ReasoningStartedPayload,
     ToolCompletedPayload,
     ToolRequestedPayload,
     ToolStartedPayload,
@@ -43,6 +37,8 @@ from tth_codex.harness.schemas import (
     CodexTurnCompleted,
     parse_codex_notification,
 )
+from tth_codex.shared.redaction import redact
+from tth_codex.shared.streamed_text import StreamedMessage, StreamedReasoning
 
 _NS = UUID("b8d4f0a2-3c5e-4f7a-9b1d-2e3f4a5b6c7d")
 
@@ -86,11 +82,11 @@ class CodexNormalizer:
         self._native_session_id: str | None = None
         self._active_turn_id: UUID | None = None
         self._resync_mode = False
-        self._message_id: UUID | None = None
-        self._message_text = ""
-        self._message_seq = 0
-        self._reasoning_id: UUID | None = None
-        self._reasoning_text = ""
+        self._message: StreamedMessage | None = None
+        # Counts the message deltas Codex sent this turn; a published delta
+        # carries its count as its sequence.
+        self._message_deltas = 0
+        self._reasoning: StreamedReasoning | None = None
         self._tools: dict[str, UUID] = {}
         self._tool_names: dict[str, str] = {}
         self._seen_native_ids: set[str] = set()
@@ -109,11 +105,9 @@ class CodexNormalizer:
 
     def begin_turn(self, turn_id: UUID) -> None:
         self._active_turn_id = turn_id
-        self._message_id = None
-        self._message_text = ""
-        self._message_seq = 0
-        self._reasoning_id = None
-        self._reasoning_text = ""
+        self._message = None
+        self._message_deltas = 0
+        self._reasoning = None
         self._has_assistant_message = False
         self._usage.reset()
         self._usage_baseline = None
@@ -189,60 +183,28 @@ class CodexNormalizer:
         if self._active_turn_id is None or self._resync_mode:
             return []
         message_key = f"msg:{note.item_id}"
-        sequence = self._message_seq + 1
+        sequence = self._message_deltas = self._message_deltas + 1
         offset_key = f"{message_key}:{sequence}"
         if offset_key in self._seen_offsets:
-            self._message_seq = sequence
             return []
-        events: list[HarnessEvent] = []
-        if self._message_id is None:
-            self._message_id = _stable_uuid(message_key)
+        if self._message is None:
+            self._message = StreamedMessage(
+                self._active_turn_id, _stable_uuid(message_key), self._redaction_patterns
+            )
             self._has_assistant_message = True
-            events.append(
-                AssistantMessageStartedPayload(
-                    turn_id=self._active_turn_id,
-                    message_id=self._message_id,
-                )
-            )
-        text = self._redact(note.delta)
-        if text:
-            self._message_seq = sequence
-            self._message_text += text
-            events.append(
-                AssistantMessageDeltaPayload(
-                    turn_id=self._active_turn_id,
-                    message_id=self._message_id,
-                    sequence=self._message_seq,
-                    text=text,
-                )
-            )
         self._seen_offsets.add(offset_key)
-        return events
+        return self._message.feed(note.delta, sequence=sequence)
 
     def _reasoning_delta(self, note: CodexReasoningDelta) -> list[HarnessEvent]:
         if self._active_turn_id is None or self._resync_mode:
             return []
-        events: list[HarnessEvent] = []
-        if self._reasoning_id is None:
-            self._reasoning_id = _stable_uuid(f"reason:{note.item_id}")
-            events.append(
-                ReasoningStartedPayload(
-                    turn_id=self._active_turn_id,
-                    reasoning_id=self._reasoning_id,
-                )
+        if self._reasoning is None:
+            self._reasoning = StreamedReasoning(
+                self._active_turn_id,
+                _stable_uuid(f"reason:{note.item_id}"),
+                self._redaction_patterns,
             )
-        text = self._redact(note.delta)
-        assert self._reasoning_id is not None
-        if text:
-            self._reasoning_text += text
-            events.append(
-                ReasoningDeltaPayload(
-                    turn_id=self._active_turn_id,
-                    reasoning_id=self._reasoning_id,
-                    text=text,
-                )
-            )
-        return events
+        return self._reasoning.feed(note.delta)
 
     def _item_started(self, note: CodexItemStarted) -> list[HarnessEvent]:
         if self._active_turn_id is None or self._resync_mode:
@@ -367,33 +329,14 @@ class CodexNormalizer:
         return events
 
     def _close_open_streams(self) -> list[HarnessEvent]:
-        assert self._active_turn_id is not None
+        """Complete the open reasoning and message, publishing what was held back."""
         events: list[HarnessEvent] = []
-        if self._reasoning_id is not None:
-            events.append(
-                ReasoningCompletedPayload(
-                    turn_id=self._active_turn_id,
-                    reasoning_id=self._reasoning_id,
-                    text=self._reasoning_text,
-                )
-            )
-            self._reasoning_id = None
-            self._reasoning_text = ""
-        if self._message_id is not None:
-            events.append(
-                AssistantMessageCompletedPayload(
-                    turn_id=self._active_turn_id,
-                    message_id=self._message_id,
-                    text=self._message_text,
-                )
-            )
-            self._message_id = None
-            self._message_text = ""
+        for item in (self._reasoning, self._message):
+            if item is not None:
+                events.extend(item.complete())
+        self._reasoning = None
+        self._message = None
         return events
 
     def _redact(self, text: str) -> str:
-        out = text
-        for pattern in self._redaction_patterns:
-            if pattern:
-                out = out.replace(pattern, "***")
-        return out
+        return redact(text, self._redaction_patterns)

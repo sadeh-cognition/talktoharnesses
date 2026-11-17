@@ -41,6 +41,7 @@ from tth_codex.shared.compatibility import (
 )
 from tth_codex.shared.paths import resolve_directory
 from tth_codex.shared.policy import RuntimePolicy
+from tth_codex.shared.probe_handoff import ProbeHandoff
 
 KIND = HarnessKind.CODEX
 
@@ -133,6 +134,10 @@ def _advisory(capabilities: HarnessCapabilities) -> VersionAdvisory:
     )
 
 
+# The adapters the probe endpoint probed, for the session creates that follow.
+_probes: ProbeHandoff[tuple[HarnessAdapter, HarnessCapabilities]] = ProbeHandoff()
+
+
 async def probe(request: ProbeRequest) -> ProbeResponse:
     adapter = adapter_factory()
     _apply_redaction(adapter, request.redaction_patterns)
@@ -146,18 +151,24 @@ async def probe(request: ProbeRequest) -> ProbeResponse:
         capabilities=capabilities,
         launch=launch,
         advisory=_advisory(capabilities),
+        probe_id=_probes.keep((adapter, capabilities)),
     )
 
 
 async def create_session(request: CreateSessionRequest) -> SessionCreated:
-    adapter = adapter_factory()
+    # The proxy probed this configuration moments ago to record its launch:
+    # the adapter it probed goes on to the session instead of a new one
+    # launching the harness to probe it again.
+    probed = _probes.take(request.probe_id)
+    adapter, capabilities = probed if probed is not None else (adapter_factory(), None)
     _apply_redaction(adapter, request.redaction_patterns)
     _import_seen(adapter, request.seen_native_ids, request.seen_stream_offsets)
 
-    capabilities = await asyncio.wait_for(
-        adapter.probe(request.configuration),
-        timeout=_policy.start_resume_timeout,
-    )
+    if capabilities is None:
+        capabilities = await asyncio.wait_for(
+            adapter.probe(request.configuration),
+            timeout=_policy.start_resume_timeout,
+        )
     require_mcp_servers_supported(request.configuration, capabilities)
     launch = _build_launch(request.configuration, capabilities, request.adapter_version)
     _preflight(adapter, request.mode)

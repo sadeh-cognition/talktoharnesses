@@ -20,6 +20,9 @@ from tth_types.events import (
     AssistantMessageStartedPayload,
     CostUpdatedPayload,
     InteractionRequestedPayload,
+    ReasoningCompletedPayload,
+    ReasoningDeltaPayload,
+    ReasoningStartedPayload,
     ToolCompletedPayload,
     ToolFailedPayload,
     ToolRequestedPayload,
@@ -37,7 +40,9 @@ from tth_types.harness import (
     CommandApprovalAction,
     FileApprovalAction,
 )
+from tth_types.stream_contract import streamed_items
 
+from tests import native_stream
 from tth_opencode.harness.normalizer import OpenCodeNormalizer
 
 
@@ -111,13 +116,124 @@ def test_part_delta_emits_start_then_sequenced_deltas_with_redaction() -> None:
     assert first[0].turn_id == turn
     assert isinstance(first[1], AssistantMessageDeltaPayload)
     assert first[1].sequence == 1
-    assert first[1].text == "hello ***"
+    # The text's end is held back while a secret could still go on in the next delta.
+    assert first[1].text == "hello [REDA"
 
     second = n.on_server_event(_delta(delta=" world"))
     assert len(second) == 1
     assert isinstance(second[0], AssistantMessageDeltaPayload)
     assert second[0].sequence == 2
     assert second[0].message_id == first[0].message_id
+
+    last, completed = n.on_server_event(_status(status="idle"))[:2]
+    assert isinstance(last, AssistantMessageDeltaPayload) and last.sequence == 3
+    assert isinstance(completed, AssistantMessageCompletedPayload)
+    assert first[1].text + second[0].text + last.text == completed.text == "hello [REDACTED] world"
+
+
+def test_a_secret_split_across_deltas_is_redacted() -> None:
+    n = native_stream.turn(redaction=("SECRETKEY",))
+    events = native_stream.feed(
+        n,
+        *native_stream.streamed_part("prt_r", "reasoning", ("it reads SEC", "RETKEY there")),
+        *native_stream.streamed_part("prt_t", "text", ("the key SECR", "ETK", "EY is set")),
+        native_stream.idle(),
+    )
+    assert all("SECRETKEY" not in getattr(event, "text", "") for event in events)
+    (reasoning,) = streamed_items(events, "reasoning")
+    (message,) = streamed_items(events, "message")
+    assert reasoning.appended == reasoning.completed == "it reads [REDACTED] there"
+    assert message.appended == message.completed == "the key [REDACTED] is set"
+
+
+def test_reasoning_parts_stream_as_reasoning_and_stay_out_of_the_message() -> None:
+    """Before 2026-11-17 a reasoning part's deltas were published as the answer's text."""
+    n = native_stream.turn()
+    announced = native_stream.feed(
+        n, native_stream.part_updated("prt_r", "reasoning", "", ended=False)
+    )
+    assert announced == []
+    thinking = native_stream.feed(
+        n, native_stream.part_delta("prt_r", "weigh "), native_stream.part_delta("prt_r", "it")
+    )
+    assert [type(event) for event in thinking] == [
+        ReasoningStartedPayload,
+        ReasoningDeltaPayload,
+        ReasoningDeltaPayload,
+    ]
+    ended = native_stream.feed(
+        n, native_stream.part_updated("prt_r", "reasoning", "weigh it", ended=True)
+    )
+    assert [type(event) for event in ended] == [ReasoningCompletedPayload]
+    # A delta that trails the part's end is not the answer's text either.
+    assert native_stream.feed(n, native_stream.part_delta("prt_r", " late")) == []
+    answer = native_stream.feed(
+        n, *native_stream.streamed_part("prt_t", "text", ("Do", " it.")), native_stream.idle()
+    )
+    (reasoning,) = streamed_items(thinking + ended, "reasoning")
+    (message,) = streamed_items(answer, "message")
+    assert reasoning.completed == "weigh it"
+    assert message.completed == "Do it."
+    assert not any(isinstance(event, ReasoningCompletedPayload) for event in answer)
+
+
+def test_each_reasoning_part_is_a_reasoning_of_its_own() -> None:
+    n = native_stream.turn()
+    events = native_stream.feed(
+        n,
+        *native_stream.streamed_part("prt_1", "reasoning", ("first ", "thought")),
+        *native_stream.streamed_part("prt_2", "reasoning", ("second ", "thought")),
+        native_stream.idle(),
+    )
+    first, second = streamed_items(events, "reasoning")
+    assert first.item_id != second.item_id
+    assert (first.completed, second.completed) == ("first thought", "second thought")
+
+
+def test_a_reasoning_part_s_whole_text_wins_over_its_deltas() -> None:
+    n = native_stream.turn()
+    events = native_stream.feed(
+        n,
+        native_stream.part_updated("prt_lost", "reasoning", "", ended=False),
+        native_stream.part_delta("prt_lost", "a tho"),
+        # The stream lost its tail: the whole part supplies it.
+        native_stream.part_updated("prt_lost", "reasoning", "a thought", ended=True),
+        native_stream.part_updated("prt_other", "reasoning", "", ended=False),
+        native_stream.part_delta("prt_other", "one thing"),
+        # Deltas cannot take text back: the completion carries the whole text.
+        native_stream.part_updated("prt_other", "reasoning", "another", ended=True),
+        # A part that arrives whole, with no delta, is published whole.
+        native_stream.part_updated("prt_whole", "reasoning", "all at once", ended=True),
+        # A part with no text (the provider keeps it) is no reasoning.
+        native_stream.part_updated("prt_empty", "reasoning", "", ended=True),
+    )
+    lost, other, whole = streamed_items(events, "reasoning")
+    assert (lost.deltas, lost.completed) == (["a tho", "ught"], "a thought")
+    assert (other.deltas, other.completed) == (["one thing"], "another")
+    assert (whole.deltas, whole.completed) == (["all at once"], "all at once")
+
+
+def test_a_reasoning_part_that_never_ended_completes_with_the_turn() -> None:
+    n = native_stream.turn(redaction=("SECRETKEY",))
+    streamed = native_stream.feed(
+        n,
+        native_stream.part_updated("prt_r", "reasoning", "", ended=False),
+        native_stream.part_delta("prt_r", "half a thought"),
+    )
+    closing = native_stream.feed(n, native_stream.idle())
+    (reasoning,) = streamed_items(streamed + closing, "reasoning")
+    assert reasoning.appended == reasoning.completed == "half a thought"
+    assert isinstance(closing[-1], TurnCompletedPayload)
+
+
+def test_reasoning_of_another_session_or_a_resync_is_not_published() -> None:
+    n = native_stream.turn()
+    foreign = native_stream.part_updated("prt_r", "reasoning", "elsewhere", ended=True)
+    foreign["properties"]["part"]["sessionID"] = "ses_other"
+    assert native_stream.feed(n, foreign) == []
+    n.set_session(native_stream.SESSION, resync=True)
+    whole = native_stream.part_updated("prt_r", "reasoning", "replayed", ended=True)
+    assert native_stream.feed(n, whole) == []
 
 
 def _tool_event(status: str, *, session_id: str = "sess-1", **state: object) -> dict[str, object]:
@@ -148,7 +264,7 @@ def test_tool_lifecycle_redacts_and_deduplicates_updates() -> None:
     running = _tool_event("running", input={"paths": ["/SECRET", {"token": "SECRET"}], "limit": 5})
     requested, started = n.on_server_event(running)
     assert isinstance(requested, ToolRequestedPayload)
-    assert requested.arguments == {"paths": ["/***", {"token": "***"}], "limit": 5}
+    assert requested.arguments == {"paths": ["/[REDACTED]", {"token": "[REDACTED]"}], "limit": 5}
     assert isinstance(started, ToolStartedPayload)
     assert started.turn_id == turn
     assert started.tool_name == "read"
@@ -161,7 +277,7 @@ def test_tool_lifecycle_redacts_and_deduplicates_updates() -> None:
     assert isinstance(result[0], ToolCompletedPayload)
     assert result[0].tool_id == started.tool_id
     assert result[0].outcome is ToolOutcome.SUCCESS
-    assert result[0].output_tail.endswith("***")
+    assert result[0].output_tail.endswith("[REDACTED]")
     assert len(result[0].output_tail.encode()) <= CANONICAL_TOOL_TAIL_BYTES
     assert n.on_server_event(completed) == []
     assert n.on_server_event(running) == []
@@ -187,7 +303,7 @@ def test_tool_terminal_snapshot_includes_start_when_running_update_was_missed(st
     assert requested.tool_id == started.tool_id == terminal.tool_id
     if status == "error":
         assert isinstance(terminal, ToolFailedPayload)
-        assert terminal.message == "Cannot read ***"
+        assert terminal.message == "Cannot read [REDACTED]"
     else:
         assert isinstance(terminal, ToolCompletedPayload)
         assert terminal.output_tail == "file contents"
@@ -375,7 +491,7 @@ def test_session_error_message_is_redacted() -> None:
     failed = n.on_server_event(_session_error("APIError", message="401 for key SECRET"))
 
     assert [e.message for e in failed if isinstance(e, TurnFailedPayload)] == [
-        "APIError: 401 for key ***"
+        "APIError: 401 for key [REDACTED]"
     ]
 
 
@@ -777,7 +893,7 @@ def test_a_retrying_request_is_a_warning_and_the_turn_goes_on() -> None:
     assert [(type(e).__name__, getattr(e, "code", None)) for e in events] == [
         ("ProviderWarningPayload", "provider_retry")
     ]
-    assert getattr(events[0], "message", None) == "OpenCode retry 2: Rate limited ***"
+    assert getattr(events[0], "message", None) == "OpenCode retry 2: Rate limited [REDACTED]"
     assert n.turn_active
     # The open message is not closed by the retry: the reply goes on in it.
     more = n.on_server_event(_delta(delta=" reply"))

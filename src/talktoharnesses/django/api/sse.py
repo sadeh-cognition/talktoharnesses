@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator
 from uuid import UUID
 
 from asgiref.sync import sync_to_async
-from django.db import connections
+from django.db import DEFAULT_DB_ALIAS, connections
 
 from talktoharnesses.application.publisher import ConversationWakeup
 from talktoharnesses.application.service import TalkToHarnessesService
@@ -124,12 +124,57 @@ async def _bounded_replay(
 
 
 async def close_idle_db() -> None:
-    """Drop thread-local connections so a live SSE request does not hold SQLite."""
+    """Drop the request thread's connections."""
     await sync_to_async(connections.close_all, thread_sensitive=True)()
+
+
+class _StreamConnection:
+    """When a stream gives its database connection back.
+
+    A live SSE request must not hold SQLite, so there the stream gives the
+    request's connection back before it starts and after every replay.
+    PostgreSQL is not held by an idle connection (the stream's reads run in
+    autocommit and leave no transaction or cursor open), while closing it
+    made every batch of a streamed reply pay for a new connection: a backend
+    process and an authentication, several times a second. There the
+    connection stays open while events come and goes back once the stream
+    has been quiet for a keepalive interval, and when it ends: only streams
+    with recent events hold a connection, never every open one.
+    """
+
+    def __init__(self) -> None:
+        self._keeps = connections[DEFAULT_DB_ALIAS].vendor == "postgresql"
+        # The request's reads before the stream left its connection open.
+        self._open = True
+
+    async def start(self) -> None:
+        """Before the stream's first replay."""
+        if not self._keeps:
+            await self._release()
+
+    async def after_replay(self) -> None:
+        if self._keeps:
+            self._open = True
+        else:
+            await self._release()
+
+    async def on_quiet(self) -> None:
+        if self._keeps and self._open:
+            await self._release()
+
+    async def close(self) -> None:
+        if self._open:
+            with contextlib.suppress(Exception):
+                await self._release()
+
+    async def _release(self) -> None:
+        self._open = False
+        await close_idle_db()
 
 
 async def _replay_and_release(
     service: TalkToHarnessesService,
+    connection: _StreamConnection,
     *,
     owner_id: str,
     conversation_id: UUID,
@@ -143,7 +188,7 @@ async def _replay_and_release(
             after=after,
         )
     finally:
-        await close_idle_db()
+        await connection.after_replay()
 
 
 async def iter_sse(
@@ -163,12 +208,15 @@ async def iter_sse(
 
     subscription = cast(AsyncIterator[ConversationWakeup], subscribe(conversation_id))
     last_sent = last_event_id
+    connection = _StreamConnection()
     try:
+        await connection.start()
         # Open subscription before reading replay state (close race).
         aiter = subscription.__aiter__()
 
         frames, last_sent, deleted = await _replay_and_release(
             service,
+            connection,
             owner_id=owner_id,
             conversation_id=conversation_id,
             after=last_event_id,
@@ -183,6 +231,7 @@ async def iter_sse(
             try:
                 wakeup = await asyncio.wait_for(aiter.__anext__(), timeout=_KEEPALIVE_S)
             except TimeoutError:
+                await connection.on_quiet()
                 yield _keepalive_frame()
                 continue
             except StopAsyncIteration:
@@ -191,6 +240,7 @@ async def iter_sse(
                 continue
             frames, last_sent, deleted = await _replay_and_release(
                 service,
+                connection,
                 owner_id=owner_id,
                 conversation_id=conversation_id,
                 after=last_sent,
@@ -202,6 +252,7 @@ async def iter_sse(
     except asyncio.CancelledError:
         raise
     finally:
+        await connection.close()
         aclose = getattr(subscription, "aclose", None)
         if callable(aclose):
             with contextlib.suppress(Exception):

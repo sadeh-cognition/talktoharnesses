@@ -59,6 +59,9 @@ class ProbeResponse(BaseModel):
     launch: LaunchSnapshot
     # Computed against the split's packaged compatibility floor.
     advisory: VersionAdvisory | None = None
+    # Names this probe for the session create that follows it
+    # (CreateSessionRequest.probe_id); None from a split that keeps no probes.
+    probe_id: UUID | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -88,6 +91,10 @@ class CreateSessionRequest(BaseModel):
     # Native dedupe state imported into the fresh adapter before streaming.
     seen_native_ids: tuple[str, ...] = ()
     seen_stream_offsets: tuple[str, ...] = ()
+    # The probe of this configuration the proxy made just before
+    # (ProbeResponse.probe_id): the split goes on with it instead of probing
+    # again while it still has it. None probes.
+    probe_id: UUID | None = None
 
 
 class SessionCreated(BaseModel):

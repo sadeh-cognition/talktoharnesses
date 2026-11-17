@@ -126,6 +126,29 @@ def append_events(
     now: datetime,
     payloads: Sequence[EventPayload],
 ) -> tuple[ConversationState, tuple[ConversationEvent, ...]]:
+    """Record ``payloads`` as the conversation's next events: its latest activity."""
+    return _appended(state, now, payloads, activity=True)
+
+
+def append_supervision_events(
+    state: ConversationState,
+    now: datetime,
+    payloads: Sequence[EventPayload],
+) -> tuple[ConversationState, tuple[ConversationEvent, ...]]:
+    """Record what the supervisor of the conversation's process reports of it,
+    such as a silent stdout or a truncated stderr, without counting it as the
+    conversation's activity: ``updated_at`` stays, so an idle conversation
+    stays idle for as long as nothing else happens in it."""
+    return _appended(state, now, payloads, activity=False)
+
+
+def _appended(
+    state: ConversationState,
+    now: datetime,
+    payloads: Sequence[EventPayload],
+    *,
+    activity: bool,
+) -> tuple[ConversationState, tuple[ConversationEvent, ...]]:
     if not payloads:
         return state, ()
     ts = _now(now)
@@ -146,7 +169,7 @@ def append_events(
     new_state = _replace_conversation(
         state,
         next_event_sequence=sequence,
-        updated_at=ts,
+        updated_at=ts if activity else state.conversation.updated_at,
         version=state.conversation.version + 1,
     )
     return new_state, tuple(events)
@@ -1637,6 +1660,7 @@ __all__ = [
     "ConversationState",
     "TransitionResult",
     "append_events",
+    "append_supervision_events",
     "apply_native_title",
     "apply_steer",
     "archive_conversation",

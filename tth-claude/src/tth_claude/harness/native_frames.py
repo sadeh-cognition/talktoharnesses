@@ -10,13 +10,23 @@ from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 
 from tth_claude.harness.schemas import (
+    ClaudeBlockDelta,
+    ClaudeBlockStart,
+    ClaudeBlockStop,
     ClaudeCommandLifecycle,
     ClaudeMessage,
+    ClaudeMessageStart,
     ClaudeResultMessage,
+    ClaudeStreamedBlock,
+    ClaudeStreamEvent,
     parse_claude_message,
 )
 
 NativeMessage = ClaudeMessage | ClaudeCommandLifecycle
+# The blocks whose text streams, and the delta that carries each one's text
+# under the block's own name (``text``, ``thinking``).
+_STREAMED_BLOCKS: dict[object, ClaudeStreamedBlock] = {"text": "text", "thinking": "thinking"}
+_DELTA_BLOCKS: dict[str, ClaudeStreamedBlock] = {"text_delta": "text", "thinking_delta": "thinking"}
 
 
 class NativeTransport(Protocol):
@@ -99,7 +109,9 @@ def parse_native_frame(raw: dict[str, Any]) -> NativeMessage | None:
                 # and must not cost the session its result.
                 fields.pop("api_error_status", None)
             return parse_claude_message(fields)
-        if kind is None or kind == "stream_event":
+        if kind == "stream_event":
+            return _stream_step(raw)
+        if kind is None:
             raise ValueError(f"unsupported claude message type: {kind!r}")
         # Match the native transport's forward-compatible unknown-frame policy.
         return None
@@ -107,3 +119,46 @@ def parse_native_frame(raw: dict[str, Any]) -> NativeMessage | None:
         raise DomainError(
             ErrorCode.UNSUPPORTED_NATIVE_EVENT, f"unsupported claude message: {exc}"
         ) from exc
+
+
+def _stream_step(raw: dict[str, Any]) -> ClaudeStreamEvent | None:
+    """The step a ``stream_event`` frame tells, or None for one nothing consumes.
+
+    A subagent's stream is skipped: its messages are published whole as they
+    complete, so subagents running side by side cannot interleave their text.
+    So are the steps of other blocks (a tool's input, a signature) and of the
+    request itself (usage, stop, pings): the complete ``assistant`` message
+    and the result carry what those tell.
+    """
+    if raw.get("parent_tool_use_id") is not None:
+        return None
+    event = raw["event"]
+    if not isinstance(event, dict):
+        raise ValueError("claude stream event must be an object")
+    step = event.get("type")
+    if step == "message_start":
+        message = event["message"]
+        if not isinstance(message, dict):
+            raise ValueError("claude stream message must be an object")
+        return ClaudeMessageStart(message_id=message.get("id"), model=message.get("model", ""))
+    if step == "content_block_start":
+        block = event["content_block"]
+        if not isinstance(block, dict):
+            raise ValueError("claude stream content block must be an object")
+        kind = _STREAMED_BLOCKS.get(block.get("type"))
+        if kind is None:
+            return None
+        # A block may start with text; its deltas append to it.
+        return ClaudeBlockStart(index=event["index"], block=kind, text=block.get(kind, ""))
+    if step == "content_block_delta":
+        delta = event["delta"]
+        if not isinstance(delta, dict):
+            raise ValueError("claude stream delta must be an object")
+        delta_type = delta.get("type")
+        kind = _DELTA_BLOCKS.get(delta_type) if isinstance(delta_type, str) else None
+        if kind is None:
+            return None
+        return ClaudeBlockDelta(index=event["index"], block=kind, text=delta[kind])
+    if step == "content_block_stop":
+        return ClaudeBlockStop(index=event["index"])
+    return None

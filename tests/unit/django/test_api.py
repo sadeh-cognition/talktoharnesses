@@ -222,6 +222,55 @@ def test_create_harness_and_conversation(service: TalkToHarnessesService, auth_h
     assert "executable_path" not in fetched.json()["configuration"]
 
 
+@pytest.mark.django_db(transaction=True)
+def test_list_conversations_filters_by_ids(
+    service: TalkToHarnessesService, auth_header: str
+) -> None:
+    owner = owner_id_for_user(authenticate_bearer_sync(auth_header))
+
+    async def setup() -> list[UUID]:
+        h = await service.create_harness(
+            owner,
+            name="h",
+            configuration=HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp"),
+        )
+        ids = []
+        for title in ("one", "two", "three"):
+            snap = await service.create_conversation(owner, h.id, title=title)
+            ids.append(snap.detail.conversation.id)
+        return ids
+
+    one, two, three = asyncio.run(setup())
+    client = Client()
+    listed = client.get(
+        "/api/v1/conversations",
+        {"ids": [str(one), str(three), str(uuid4())], "limit": 1},
+        HTTP_AUTHORIZATION=auth_header,
+    )
+    assert listed.status_code == 200, listed.content
+    first = listed.json()
+    assert len(first["items"]) == 1
+    assert first["next_cursor"] is not None
+    rest = client.get(
+        "/api/v1/conversations",
+        {"ids": [str(one), str(three)], "cursor": first["next_cursor"]},
+        HTTP_AUTHORIZATION=auth_header,
+    )
+    assert rest.json()["next_cursor"] is None
+    # The pages hold the named conversations, each once, and no other.
+    paged = [UUID(item["id"]) for item in first["items"] + rest.json()["items"]]
+    assert sorted(paged) == sorted([one, three])
+    assert two not in paged
+
+    too_many = client.get(
+        "/api/v1/conversations",
+        {"ids": [str(uuid4()) for _ in range(201)]},
+        HTTP_AUTHORIZATION=auth_header,
+    )
+    assert too_many.status_code == 422
+    assert too_many.json()["code"] == "invalid_state"
+
+
 _MCP_SERVERS = [
     {
         "name": "memory",

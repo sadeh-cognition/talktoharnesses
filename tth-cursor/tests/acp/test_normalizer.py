@@ -650,3 +650,45 @@ def test_a_failed_prompt_message_is_redacted() -> None:
         "bad header [REDACTED]",
         "refused [REDACTED]",
     ]
+
+
+def test_a_secret_split_across_chunks_of_one_message_is_redacted_before_the_next_starts() -> None:
+    """What the model writes was published unredacted before 2026-11-17; a
+    secret at the end of one message is held back until the message ends."""
+    n = _n()
+    n.set_redaction_patterns(("SECRET123",))
+
+    def chunk(kind: str, text: str, message_id: str | None = None) -> list[object]:
+        update: dict[str, object] = {
+            "sessionUpdate": kind,
+            "content": {"type": "text", "text": text},
+        }
+        if message_id is not None:
+            update["messageId"] = message_id
+        return list(n.on_session_update({"sessionId": "sess-1", "update": update}))
+
+    events = [
+        *chunk("agent_thought_chunk", "thinking SEC"),
+        *chunk("agent_thought_chunk", "RET123 over"),
+        *chunk("agent_message_chunk", "the key is SECR", "m1"),
+        *chunk("agent_message_chunk", "ET1", "m1"),
+        *chunk("agent_message_chunk", "23", "m1"),
+        *chunk("agent_message_chunk", "Next.", "m2"),
+        *n.on_prompt_terminal("end_turn"),
+    ]
+
+    published = [
+        event.text
+        for event in events
+        if isinstance(event, (AssistantMessageDeltaPayload, ReasoningDeltaPayload))
+    ]
+    assert not any("SECRET123" in text or "RET1" in text for text in published)
+    messages = [
+        event.text for event in events if isinstance(event, AssistantMessageCompletedPayload)
+    ]
+    assert messages == ["the key is [REDACTED]", "Next."]
+    (reasoning,) = [event.text for event in events if isinstance(event, ReasoningCompletedPayload)]
+    assert reasoning == "thinking [REDACTED] over"
+    # The deltas of each message append to its completed text.
+    first = [e for e in events if isinstance(e, AssistantMessageDeltaPayload)][:-1]
+    assert "".join(e.text for e in first) == "the key is [REDACTED]"

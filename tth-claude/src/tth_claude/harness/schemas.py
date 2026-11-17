@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 _STRICT = ConfigDict(extra="forbid", frozen=True)
 
@@ -126,8 +126,77 @@ class ClaudeCommandLifecycle(BaseModel):
     state: str
 
 
+# The steps of the assistant message the model is writing (``stream_event``).
+# The CLI forwards each raw API stream event while a request runs. The steps
+# kept are the ones a text or thinking block streams through, each block named
+# by its ``index`` in the message. The complete ``assistant`` message follows
+# and is authoritative.
+_STEP = ConfigDict(extra="forbid", frozen=True, strict=True)
+ClaudeStreamedBlock = Literal["text", "thinking"]
+
+
+class ClaudeMessageStart(BaseModel):
+    """A request's message starts: the id its complete message will carry."""
+
+    model_config = _STEP
+
+    type: Literal["stream_event"] = "stream_event"
+    step: Literal["message_start"] = "message_start"
+    message_id: str | None
+    model: str
+
+
+class ClaudeBlockStart(BaseModel):
+    """A text or thinking block starts, possibly with text its deltas append to."""
+
+    model_config = _STEP
+
+    type: Literal["stream_event"] = "stream_event"
+    step: Literal["block_start"] = "block_start"
+    index: int
+    block: ClaudeStreamedBlock
+    text: str
+
+
+class ClaudeBlockDelta(BaseModel):
+    """The next piece of a block's text."""
+
+    model_config = _STEP
+
+    type: Literal["stream_event"] = "stream_event"
+    step: Literal["block_delta"] = "block_delta"
+    index: int
+    block: ClaudeStreamedBlock
+    text: str
+
+
+class ClaudeBlockStop(BaseModel):
+    """A block ends: it streams no more text."""
+
+    model_config = _STEP
+
+    type: Literal["stream_event"] = "stream_event"
+    step: Literal["block_stop"] = "block_stop"
+    index: int
+
+
+ClaudeStreamEvent = ClaudeMessageStart | ClaudeBlockStart | ClaudeBlockDelta | ClaudeBlockStop
+_STREAM_EVENT: TypeAdapter[ClaudeStreamEvent] = TypeAdapter(
+    Annotated[ClaudeStreamEvent, Field(discriminator="step")]
+)
+
+
+def parse_stream_event(raw: dict[str, Any]) -> ClaudeStreamEvent:
+    """The stream step ``raw`` describes, by its ``step``."""
+    return _STREAM_EVENT.validate_python(raw)
+
+
 ClaudeMessage = (
-    ClaudeSystemMessage | ClaudeAssistantMessage | ClaudeUserMessage | ClaudeResultMessage
+    ClaudeSystemMessage
+    | ClaudeAssistantMessage
+    | ClaudeUserMessage
+    | ClaudeResultMessage
+    | ClaudeStreamEvent
 )
 
 
@@ -141,4 +210,6 @@ def parse_claude_message(raw: dict[str, Any]) -> ClaudeMessage:
         return ClaudeUserMessage.model_validate(raw)
     if msg_type == "result":
         return ClaudeResultMessage.model_validate(raw)
+    if msg_type == "stream_event":
+        return parse_stream_event(raw)
     raise ValueError(f"unsupported claude message type: {msg_type!r}")

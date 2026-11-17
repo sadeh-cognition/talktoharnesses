@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import PurePosixPath
 from typing import Any, cast
@@ -18,15 +19,9 @@ from tth_types.enums import (
 )
 from tth_types.errors import DomainError
 from tth_types.events import (
-    AssistantMessageCompletedPayload,
-    AssistantMessageDeltaPayload,
-    AssistantMessageStartedPayload,
     CostUpdatedPayload,
     HarnessEvent,
     InteractionRequestedPayload,
-    ReasoningCompletedPayload,
-    ReasoningDeltaPayload,
-    ReasoningStartedPayload,
     ToolCompletedPayload,
     ToolRequestedPayload,
     ToolStartedPayload,
@@ -47,7 +42,12 @@ from tth_types.usage import TurnUsage, UsageFields
 
 from tth_claude.harness.schemas import (
     ClaudeAssistantMessage,
+    ClaudeBlockStart,
+    ClaudeBlockStop,
+    ClaudeMessageStart,
     ClaudeResultMessage,
+    ClaudeStreamedBlock,
+    ClaudeStreamEvent,
     ClaudeSystemMessage,
     ClaudeTextBlock,
     ClaudeThinkingBlock,
@@ -56,6 +56,8 @@ from tth_claude.harness.schemas import (
     ClaudeUserMessage,
     parse_claude_message,
 )
+from tth_claude.shared.redaction import redact
+from tth_claude.shared.streamed_text import StreamedMessage, StreamedReasoning, StreamedText
 
 _NS = UUID("c9e5a1b3-4d6f-508b-ac2e-3f4a5b6c7d8e")
 
@@ -70,11 +72,73 @@ _FILE_TOOL_TARGETS: dict[str, tuple[str, FileOperation]] = {
 
 
 # What a turn carries besides its result, which only ``finish_turn`` takes.
-TurnMessage = ClaudeSystemMessage | ClaudeAssistantMessage | ClaudeUserMessage
+TurnMessage = ClaudeSystemMessage | ClaudeAssistantMessage | ClaudeUserMessage | ClaudeStreamEvent
 
 
 def _stable_uuid(native_key: str) -> UUID:
     return uuid5(_NS, native_key)
+
+
+@dataclass
+class _Run:
+    """Adjacent text or thinking blocks of one message, streamed into one part of their item.
+
+    The run's blocks (``first`` to ``last`` by index) stream into one
+    ``part``, so a secret that runs from one block into the next is redacted
+    as in one text. The CLI sends a complete block for each of them, or (CLI
+    2.1.316, with web search citations on) one block for the whole run, their
+    texts joined; ``told`` is what the complete blocks said so far. The run
+    ends with its complete blocks (``tell``), at the turn's end, or abandoned
+    by a request that failed.
+    """
+
+    kind: ClaudeStreamedBlock
+    item: StreamedMessage | StreamedReasoning
+    part: StreamedText
+    first: int
+    last: int
+    # Where the last block's text starts in what the run streamed.
+    last_start: int = 0
+    # Whether the last block still streams: a stopped block takes no more text.
+    streaming: bool = True
+    told: str = ""
+    told_blocks: int = 0
+
+    def has(self, index: int) -> bool:
+        return self.first <= index <= self.last
+
+    def takes(self, index: int, kind: ClaudeStreamedBlock) -> bool:
+        """Whether a block starting at ``index`` continues this run."""
+        return not self.part.completed and kind == self.kind and index == self.last + 1
+
+    def tell(self, whole: str) -> bool:
+        """Note a complete block of the run; whether it told the whole run.
+
+        The run is told once there is a complete block for each of its
+        blocks. Only the joined blocks need the text compared: what the
+        complete blocks said tells the whole run when it reaches into the
+        last block's text and goes on from everything the run streamed.
+        """
+        self.told += whole
+        self.told_blocks += 1
+        if self.told_blocks > self.last - self.first:
+            return True
+        return len(self.told) > self.last_start and self.told.startswith(self.part.raw)
+
+    def add(self, index: int) -> None:
+        """The block starting at ``index`` continues the run."""
+        self.last = index
+        self.last_start = len(self.part.raw)
+        self.streaming = True
+
+
+@dataclass
+class _Stream:
+    """The main thread's message the model is writing: its id, model and runs, in order."""
+
+    message_id: str | None
+    model: str
+    runs: list[_Run] = field(default_factory=list[_Run])
 
 
 class ClaudeNormalizer:
@@ -82,13 +146,14 @@ class ClaudeNormalizer:
         self._native_session_id: str | None = None
         self._active_turn_id: UUID | None = None
         self._resync_mode = False
-        self._message_id: UUID | None = None
-        self._message_text = ""
-        self._message_model: str | None = None
-        self._message_seq = 0
+        # The turn's open message and reasoning: a part of each for every
+        # block, or run of blocks, in the order they started, completing as
+        # one text. Each starts with the first text it publishes.
+        self._message: StreamedMessage | None = None
+        self._reasoning: StreamedReasoning | None = None
         self._has_assistant_message = False
-        self._reasoning_id: UUID | None = None
-        self._reasoning_text = ""
+        # None until a message starts streaming in the turn.
+        self._stream: _Stream | None = None
         self._tools: dict[str, UUID] = {}
         self._tool_names: dict[str, str] = {}
         self._seen_native_ids: set[str] = set()
@@ -107,13 +172,10 @@ class ClaudeNormalizer:
 
     def begin_turn(self, turn_id: UUID) -> None:
         self._active_turn_id = turn_id
-        self._message_id = None
-        self._message_text = ""
-        self._message_model = None
-        self._message_seq = 0
+        self._message = None
+        self._reasoning = None
         self._has_assistant_message = False
-        self._reasoning_id = None
-        self._reasoning_text = ""
+        self._stream = None
         self._usage.reset()
         self._carried = None
 
@@ -163,6 +225,8 @@ class ClaudeNormalizer:
         msg = raw if not isinstance(raw, dict) else parse_claude_message(raw)
         if isinstance(msg, ClaudeSystemMessage):
             return []
+        if isinstance(msg, ClaudeStreamEvent):
+            return self._stream_event(msg)
         if isinstance(msg, ClaudeAssistantMessage):
             return self._assistant(msg)
         if isinstance(msg, ClaudeUserMessage):
@@ -281,12 +345,12 @@ class ClaudeNormalizer:
         if self._active_turn_id is None or self._resync_mode:
             return []
         events: list[HarnessEvent] = list(self._assistant_usage(msg))
+        streamed = self._streamed_runs(msg)
         for block in msg.content:
             if isinstance(block, ClaudeTextBlock):
-                self._message_model = msg.model or self._message_model
-                events.extend(self._text(block.text, msg.message_id))
+                events.extend(self._complete_block("text", block.text, streamed, msg))
             elif isinstance(block, ClaudeThinkingBlock):
-                events.extend(self._thinking(block.thinking))
+                events.extend(self._complete_block("thinking", block.thinking, streamed, msg))
             elif isinstance(block, ClaudeToolUseBlock):
                 events.extend(self._tool_use(block))
             else:
@@ -313,56 +377,123 @@ class ClaudeNormalizer:
             )
         )
 
-    def _text(self, text: str, message_id: str | None) -> list[HarnessEvent]:
-        assert self._active_turn_id is not None
-        events: list[HarnessEvent] = []
-        key = message_id or "assistant"
-        if self._message_id is None:
-            self._message_id = _stable_uuid(f"msg:{key}")
-            self._has_assistant_message = True
-            events.append(
-                AssistantMessageStartedPayload(
-                    turn_id=self._active_turn_id,
-                    message_id=self._message_id,
-                )
-            )
-        redacted = self._redact(text)
-        if redacted:
-            self._message_seq += 1
-            self._message_text += redacted
-            events.append(
-                AssistantMessageDeltaPayload(
-                    turn_id=self._active_turn_id,
-                    message_id=self._message_id,
-                    sequence=self._message_seq,
-                    text=redacted,
-                )
-            )
-        return events
+    def _stream_event(self, event: ClaudeStreamEvent) -> list[HarnessEvent]:
+        """Publish a block's text as the model writes it.
 
-    def _thinking(self, text: str) -> list[HarnessEvent]:
+        Only a block whose message and own start arrived in this turn
+        streams. Anything else (a stream joined halfway) waits for its
+        complete ``assistant`` message, which publishes it whole.
+        """
+        if self._active_turn_id is None or self._resync_mode:
+            return []
+        if isinstance(event, ClaudeMessageStart):
+            # A new request: blocks the last one left unfinished never complete.
+            self._abandon_streamed()
+            self._stream = _Stream(event.message_id, event.model)
+            return []
+        stream = self._stream
+        if stream is None:
+            return []
+        if isinstance(event, ClaudeBlockStart) and not any(
+            run.has(event.index) for run in stream.runs
+        ):
+            self._start_block(stream, event.index, event.block)
+        run = next((run for run in stream.runs if run.has(event.index)), None)
+        if run is None or run.part.completed or not run.streaming or event.index != run.last:
+            return []
+        if isinstance(event, ClaudeBlockStop):
+            # What is held back waits for the complete block, or the turn's end.
+            run.streaming = False
+            return []
+        if event.block != run.kind:
+            return []
+        return run.item.feed_part(run.part, event.text)
+
+    def _start_block(self, stream: _Stream, index: int, kind: ClaudeStreamedBlock) -> None:
+        """A block starts streaming: in the run it continues, or in a run of its own."""
+        before = stream.runs[-1] if stream.runs else None
+        if before is not None and before.takes(index, kind):
+            before.add(index)
+            return
+        item = self._item(kind, stream.message_id, stream.model)
+        stream.runs.append(_Run(kind, item, item.part(), index, index))
+
+    def _streamed_runs(self, msg: ClaudeAssistantMessage) -> list[_Run]:
+        """The runs of ``msg``'s blocks its stream events told and no complete block ended.
+
+        No run for a subagent's message, which never streams and is published
+        whole. No run, too, for a main-thread message other than the one
+        streaming: it answers a request that failed mid-stream (the CLI asks
+        again without streaming), and the blocks that request left
+        unfinished never complete.
+        """
+        if msg.parent_tool_use_id is not None or self._stream is None:
+            return []
+        if msg.message_id != self._stream.message_id:
+            self._abandon_streamed()
+            return []
+        return [run for run in self._stream.runs if not run.part.completed]
+
+    def _complete_block(
+        self,
+        kind: ClaudeStreamedBlock,
+        whole: str,
+        streamed: list[_Run],
+        msg: ClaudeAssistantMessage,
+    ) -> list[HarnessEvent]:
+        """Publish a complete block: whole, or only what its stream left out.
+
+        A block that never streamed is a part of its own. A run completes once
+        the complete blocks told all of it (``_Run.tell``, then
+        ``StreamedText.complete``): what they say goes on from what streamed
+        and only the rest is published, or it says something else and the
+        item's completion carries it.
+        """
+        item = self._item(kind, msg.message_id, msg.model)
+        events = item.start()
+        run = next((run for run in streamed if run.kind == kind), None)
+        if run is None:
+            return events + item.complete_part(item.part(), whole)
+        if not run.tell(whole):
+            return events
+        streamed.remove(run)
+        return events + item.complete_part(run.part, run.told)
+
+    def _abandon_streamed(self) -> None:
+        """Leave the blocks a failed request never finished out of the completed text.
+
+        The model answers again in another message. What the deltas already
+        published cannot be taken back; the item's completion replaces it. An
+        item that published nothing yet is dropped: the answer opens it anew.
+        """
+        for run in self._stream.runs if self._stream is not None else ():
+            if not run.part.completed:
+                run.part.abandon()
+        if self._message is not None and not self._message.started:
+            self._message = None
+        if self._reasoning is not None and not self._reasoning.started:
+            self._reasoning = None
+
+    def _item(
+        self, kind: ClaudeStreamedBlock, message_id: str | None, model: str
+    ) -> StreamedMessage | StreamedReasoning:
+        """The turn's open message or reasoning, opened if it is not; notes who writes it."""
         assert self._active_turn_id is not None
-        events: list[HarnessEvent] = []
-        if self._reasoning_id is None:
-            self._reasoning_id = uuid4()
-            events.append(
-                ReasoningStartedPayload(
-                    turn_id=self._active_turn_id,
-                    reasoning_id=self._reasoning_id,
+        if kind == "thinking":
+            if self._reasoning is None:
+                self._reasoning = StreamedReasoning(
+                    self._active_turn_id, uuid4(), self._redaction_patterns, starts_with_text=True
                 )
+            return self._reasoning
+        if self._message is None:
+            self._message = StreamedMessage(
+                self._active_turn_id,
+                _stable_uuid(f"msg:{message_id or 'assistant'}"),
+                self._redaction_patterns,
+                starts_with_text=True,
             )
-        redacted = self._redact(text)
-        assert self._reasoning_id is not None
-        if redacted:
-            self._reasoning_text += redacted
-            events.append(
-                ReasoningDeltaPayload(
-                    turn_id=self._active_turn_id,
-                    reasoning_id=self._reasoning_id,
-                    text=redacted,
-                )
-            )
-        return events
+        self._message.model = model or self._message.model
+        return self._message
 
     def _tool_use(self, block: ClaudeToolUseBlock) -> list[HarnessEvent]:
         assert self._active_turn_id is not None
@@ -467,38 +598,24 @@ class ClaudeNormalizer:
             )
 
     def _close_open_streams(self) -> list[HarnessEvent]:
-        assert self._active_turn_id is not None
+        """Complete the open reasoning and message; unfinished blocks end as far as they streamed.
+
+        A block whose complete message never came (an interrupt, a failed
+        stream) publishes what its stream held back.
+        """
         events: list[HarnessEvent] = []
-        if self._reasoning_id is not None:
-            events.append(
-                ReasoningCompletedPayload(
-                    turn_id=self._active_turn_id,
-                    reasoning_id=self._reasoning_id,
-                    text=self._reasoning_text,
-                )
-            )
-            self._reasoning_id = None
-            self._reasoning_text = ""
-        if self._message_id is not None:
-            events.append(
-                AssistantMessageCompletedPayload(
-                    turn_id=self._active_turn_id,
-                    message_id=self._message_id,
-                    text=self._message_text,
-                    model=self._message_model,
-                )
-            )
-            self._message_id = None
-            self._message_text = ""
-            self._message_model = None
+        for item in (self._reasoning, self._message):
+            if item is not None:
+                events.extend(item.complete())
+        if self._message is not None and self._message.started:
+            self._has_assistant_message = True
+        self._reasoning = None
+        self._message = None
+        self._stream = None
         return events
 
     def _redact(self, text: str) -> str:
-        out = text
-        for pattern in self._redaction_patterns:
-            if pattern:
-                out = out.replace(pattern, "***")
-        return out
+        return redact(text, self._redaction_patterns)
 
 
 def _failure_reason(msg: ClaudeResultMessage) -> str:

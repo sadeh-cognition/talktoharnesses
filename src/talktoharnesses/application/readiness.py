@@ -70,9 +70,9 @@ class ReadinessProbeMonitor:
         """Run the initial probe pass, then keep freshness refreshed in the background."""
         if self._stopped:
             self._stopped = False
-        await self._probe_until_success(prefer_harness_id=None)
+        refreshed = await self._probe_until_success(prefer_harness_id=None)
         if self._task is None or self._task.done():
-            self._task = asyncio.create_task(self._refresh_loop(), name="readiness-probe")
+            self._task = asyncio.create_task(self._refresh_loop(refreshed), name="readiness-probe")
 
     async def shutdown(self, deadline: float | None = None) -> None:
         """Cancel the background refresh loop under the shared shutdown deadline."""
@@ -91,13 +91,20 @@ class ReadinessProbeMonitor:
             else:
                 await asyncio.wait_for(task, timeout=remaining)
 
-    async def _refresh_loop(self) -> None:
+    async def _refresh_loop(self, refreshed: bool) -> None:
+        """Probe again before freshness lapses; ``refreshed`` is whether the
+        pass before the loop refreshed it."""
         while not self._stopped:
             try:
+                if not refreshed:
+                    # A pass that refreshed nothing leaves the deadline where
+                    # it was, due or past: without this wait the loop would
+                    # probe flat out for as long as every probe fails.
+                    await asyncio.sleep(_RETRY_WHEN_STALE.total_seconds())
                 await self._sleep_until_refresh_due()
                 if self._stopped:
                     return
-                await self._refresh_cycle()
+                refreshed = await self._refresh_cycle()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -105,33 +112,31 @@ class ReadinessProbeMonitor:
                     "readiness probe refresh failed code=%s",
                     ErrorCode.PROVIDER_INCOMPATIBLE.value,
                 )
-                await asyncio.sleep(_RETRY_WHEN_STALE.total_seconds())
+                refreshed = False
 
     async def _sleep_until_refresh_due(self) -> None:
-        now = self._clock()
         if self._fresh_until is None:
-            await asyncio.sleep(_RETRY_WHEN_STALE.total_seconds())
             return
         due_at = self._fresh_until - _REFRESH_LEAD
-        delay = (due_at - now).total_seconds()
+        delay = (due_at - self._clock()).total_seconds()
         if delay > 0:
             await asyncio.sleep(delay)
 
-    async def _refresh_cycle(self) -> None:
+    async def _refresh_cycle(self) -> bool:
+        """One refresh pass; whether a probe succeeded."""
         prefer = self._successful_harness_id
         if prefer is not None:
             harnesses = await self._persistence.list_configured_harnesses_for_readiness()
             preferred = next((h for h in harnesses if h.id == prefer), None)
             if preferred is not None and await self._probe_one(preferred):
-                return
+                return True
             # Preferred harness failed — try the remaining configured set.
-            await self._probe_until_success(
+            return await self._probe_until_success(
                 prefer_harness_id=prefer,
                 skip_preferred=True,
                 harnesses=harnesses,
             )
-            return
-        await self._probe_until_success(prefer_harness_id=None)
+        return await self._probe_until_success(prefer_harness_id=None)
 
     async def _probe_until_success(
         self,

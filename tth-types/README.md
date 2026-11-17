@@ -7,7 +7,11 @@ split services (`tth-grok`, `tth-cursor`, `tth-codex`, `tth-claude`, `tth-openco
 Schemas only: frozen pydantic v2 models, wire-stable enums, and the `DomainError`
 error contract. No runtime logic lives here — process supervision, adapters, and
 protocol machinery belong to the split services; orchestration and persistence
-belong to the proxy.
+belong to the proxy. Runtime logic the splits share is vendored into each of them
+(`shared/`, kept identical by `scripts/check_split_drift.py`).
+
+The one exception is `stream_contract`, a test-time definition: the checks every
+split's tests run against its normalizer. No service imports it.
 
 Modules:
 
@@ -19,3 +23,6 @@ Modules:
 - `tth_types.adapter` — the `HarnessAdapter` protocol and its request/session models
 - `tth_types.process` — process-local lifecycle events
 - `tth_types.split_api` — HTTP request/response bodies and SSE frames of the split service API
+- `tth_types.stream_contract` — the streaming checks every split's
+  `tests/test_streaming_contract.py` runs against its normalizer: text and reasoning
+  reach the consumer as deltas, once, and append to the completed text

@@ -1,16 +1,42 @@
-"""Centralized streaming text redaction for stderr and persistence boundaries."""
+"""Centralized text redaction for stderr, streamed text and persistence boundaries.
+
+Every secret reads as ``REDACTED`` in everything an adapter publishes.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any, cast
 
-_REDACTED = "[REDACTED]"
+REDACTED = "[REDACTED]"
+
+
+def redact(text: str, patterns: Sequence[str]) -> str:
+    """``text`` with every pattern replaced, longest pattern first."""
+    for pattern in sorted((p for p in patterns if p), key=len, reverse=True):
+        text = text.replace(pattern, REDACTED)
+    return text
+
+
+def redact_value(value: Any, patterns: Sequence[str]) -> Any:
+    """A JSON-shaped value with every string in it (keys included) redacted."""
+    if isinstance(value, str):
+        return redact(value, patterns)
+    if isinstance(value, dict):
+        mapping = cast(dict[object, object], value)
+        return {
+            str(redact_value(key, patterns)): redact_value(item, patterns)
+            for key, item in mapping.items()
+        }
+    if isinstance(value, list):
+        return [redact_value(item, patterns) for item in cast(list[object], value)]
+    return value
 
 
 class StreamingTextRedactor:
     """Incremental redactor that handles secrets split across feed() chunks.
 
-    Patterns are replaced with ``[REDACTED]``. A carry buffer of
+    Patterns are replaced with ``REDACTED``. A carry buffer of
     ``max(len(pattern)) - 1`` bytes is retained so multi-chunk secrets cannot
     leak. Call ``flush()`` at end-of-stream to emit the remaining carry.
     """
@@ -32,7 +58,7 @@ class StreamingTextRedactor:
             return combined
         redacted = combined
         for pattern in self._patterns:
-            redacted = redacted.replace(pattern, _REDACTED)
+            redacted = redacted.replace(pattern, REDACTED)
         # Keep a suffix that could be a prefix of a secret in the next chunk.
         hold = max(0, self._max_partial - 1)
         if hold == 0:
@@ -53,5 +79,5 @@ class StreamingTextRedactor:
             return remaining
         redacted = remaining
         for pattern in self._patterns:
-            redacted = redacted.replace(pattern, _REDACTED)
+            redacted = redacted.replace(pattern, REDACTED)
         return redacted

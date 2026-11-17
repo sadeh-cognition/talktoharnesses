@@ -229,6 +229,8 @@ class CommandProcessor:
         # for them must fail closed until a new claim installs a fresh fence.
         self._lost_fences: set[UUID] = set()
         self._claim_task: asyncio.Task[None] | None = None
+        # Set when a command was accepted in this process (see ``wake``).
+        self._claim_wake = asyncio.Event()
         self._command_tasks: dict[UUID, asyncio.Task[None]] = {}
         self._task_conversations: dict[UUID, UUID] = {}
         self._conv_locks: dict[UUID, asyncio.Lock] = {}
@@ -248,6 +250,14 @@ class CommandProcessor:
         if self._running and self._worker_id != worker_id:
             raise DomainError(ErrorCode.INVALID_STATE, "command worker already started")
         self._worker_id = worker_id
+
+    def wake(self) -> None:
+        """Have the claim loop look for commands now, not at its next poll.
+
+        For whoever commits a command in this worker's process. The poll stays
+        what finds the commands other processes accept.
+        """
+        self._claim_wake.set()
 
     @property
     def claim_loop_healthy(self) -> bool:
@@ -367,7 +377,11 @@ class CommandProcessor:
                         )
             except Exception:
                 logger.exception("command claim failed")
-            await asyncio.sleep(self._poll_interval)
+            # Cleared only after the wait: a wake that arrives while a claim
+            # is running makes the next claim follow at once.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._claim_wake.wait(), timeout=self._poll_interval)
+            self._claim_wake.clear()
 
     async def _handle_command(self, command: Command) -> None:
         async with self._lock_for(command.conversation_id):
@@ -1554,6 +1568,7 @@ class CommandProcessor:
             )
 
         await retry_on_conflict(wake)
+        self.wake()
 
     async def _renew_lease(self, command: Command) -> None:
         if self._worker_id is None:

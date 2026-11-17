@@ -44,6 +44,7 @@ from talktoharnesses.domain.models import (
 from talktoharnesses.domain.transitions import (
     ConversationState,
     append_events,
+    append_supervision_events,
     close_session,
     fail_session,
     reap_session,
@@ -1480,7 +1481,14 @@ class RuntimeManager:
             ]
         else:
             return state, process, ()
-        new_state, events = append_events(state, now, payloads)
+        # A silent stdout or a truncated stderr is the supervisor's report, not
+        # the conversation's activity: it does not keep an idle runtime alive.
+        record = (
+            append_supervision_events
+            if isinstance(event, (ProcessStderrTruncatedEvent, ProcessSilenceWarningEvent))
+            else append_events
+        )
+        new_state, events = record(state, now, payloads)
         return new_state, process, events
 
     async def interrupt(self, conversation_id: UUID) -> None:
@@ -1515,7 +1523,6 @@ class RuntimeManager:
                     "adapter interrupt timed out",
                     details={"conversation_id": str(conversation_id)},
                 ) from None
-            self._arm_idle_timer(conversation_id)
 
     async def close(self, conversation_id: UUID, *, reason: str | None = None) -> None:
         async with self._lock_for(conversation_id):
@@ -1567,17 +1574,45 @@ class RuntimeManager:
             await managed.process.force_terminate(reason=forced_reason)
 
     async def reap_if_eligible(self, conversation_id: UUID) -> bool:
-        """Re-read authoritative state; reap only when the conversation is idle."""
+        """Re-read authoritative state; reap only when the conversation is idle.
+
+        Whether the runtime this worker held for it is gone after the call.
+        """
+        if conversation_id not in self._runtimes:
+            return False
+        return await self._reap_if_idle(conversation_id, min_idle=0.0) is None
+
+    async def _reap_if_idle(self, conversation_id: UUID, *, min_idle: float) -> float | None:
+        """Reap the runtime if its conversation has been idle for ``min_idle`` seconds.
+
+        The idle time counts from the conversation's last activity, its
+        ``updated_at`` (supervision events keep it: ``append_supervision_events``),
+        so a runtime that was busy, or whose last turn ended partway through a
+        wait, is reaped that long after it last did something, not that long
+        after it started.
+
+        Returns the seconds after which to look again: None once no runtime
+        is left to look at, reaped by this call or before it.
+        """
+        retry = self._policy.idle_reap
         async with self._lock_for(conversation_id):
             managed = self._runtimes.get(conversation_id)
             if managed is None:
-                return False
+                return None
             state = await self._state_for_release(managed)
             if state is None:
-                return True
+                return None
             if not runtime_idle(state):
-                return False
-            return await self._release_idle(managed, state, session_action="reap", reason="idle")
+                return retry
+            idle_for = (self._clock() - state.conversation.updated_at).total_seconds()
+            if idle_for < min_idle:
+                # A timestamp ahead of this clock must not postpone the next
+                # look by more than one period.
+                return min(min_idle - idle_for, retry)
+            if await self._release_idle(managed, state, session_action="reap", reason="idle"):
+                return None
+            # A prompt or switch was committed under this look.
+            return retry
 
     async def close_idle(self, conversation_id: UUID, *, reason: str) -> bool:
         """Close the live runtime of an idle conversation; history and resume id stay.
@@ -1770,9 +1805,21 @@ class RuntimeManager:
             existing.cancel()
 
         async def _idle() -> None:
+            delay: float | None = self._policy.idle_reap
             try:
-                await asyncio.sleep(self._policy.idle_reap)
-                await self.reap_if_eligible(conversation_id)
+                while delay is not None:
+                    await asyncio.sleep(delay)
+                    try:
+                        delay = await self._reap_if_idle(
+                            conversation_id, min_idle=self._policy.idle_reap
+                        )
+                    except Exception:
+                        logger.warning(
+                            "conversation %s: idle reap check failed; retrying",
+                            conversation_id,
+                            exc_info=True,
+                        )
+                        delay = self._policy.idle_reap
             except asyncio.CancelledError:
                 return
 

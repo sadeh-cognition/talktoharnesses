@@ -6,7 +6,6 @@ import asyncio
 import os
 import re
 import sys
-import time
 from uuid import uuid4
 
 from tth_types.enums import ErrorCode, HarnessKind
@@ -23,23 +22,6 @@ from tth_muse.shared.paths import resolve_kind_executable
 
 def build_argv(config: HarnessConfiguration) -> tuple[str, ...]:
     return ("serve", "--disable-sandbox", "--trust-workspace") if config.yolo else ("serve",)
-
-
-# A session start probes twice (``/v1/probe`` then ``/v1/sessions``), and each
-# uncached probe spawns ``muse --version`` plus a throwaway ``muse serve`` for
-# the model catalog. Remember the result briefly per executable build so a
-# start spawns one host, not three processes.
-_PROBE_CACHE_TTL_SECONDS = 60.0
-_probe_cache: dict[tuple[str, int, int], tuple[float, str, tuple[HarnessModelInfo, ...]]] = {}
-
-
-def reset_probe_cache_for_tests() -> None:
-    _probe_cache.clear()
-
-
-def _cache_key(executable: os.PathLike[str] | str) -> tuple[str, int, int]:
-    stat = os.stat(executable)
-    return (str(executable), stat.st_mtime_ns, stat.st_size)
 
 
 def require_default_mode(mode: str | None) -> None:
@@ -59,13 +41,7 @@ async def probe_muse(config: HarnessConfiguration) -> HarnessCapabilities:
             ErrorCode.PROVIDER_INCOMPATIBLE, "Muse MSP does not advertise effort discovery"
         )
     executable = resolve_kind_executable(HarnessKind.MUSE)
-    key = _cache_key(executable)
-    cached = _probe_cache.get(key)
-    if cached is not None and time.monotonic() - cached[0] < _PROBE_CACHE_TTL_SECONDS:
-        version, models = cached[1], cached[2]
-    else:
-        version, models = await _inspect_host(executable, config)
-        _probe_cache[key] = (time.monotonic(), version, models)
+    version, models = await _inspect_host(executable, config)
     doc = load_muse_compatibility()
     if config.model is not None and config.model not in {model.id for model in models}:
         raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "Muse model is not in its catalog")

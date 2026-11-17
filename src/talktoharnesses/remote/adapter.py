@@ -231,6 +231,9 @@ class RemoteHarnessAdapter:
         self._session_id: UUID | None = None
         self._probe_launch: LaunchSnapshot | None = None
         self._probe_advisory: VersionAdvisory | None = None
+        # The split's name for this adapter's last probe, handed to the session
+        # create that follows it so the split need not probe again; used once.
+        self._probe_id: UUID | None = None
         self._handle: RemoteProcessHandle | None = None
         self._endpoint: ResolvedEndpoint | None = None
         # The policy scope this adapter holds in use until it closes.
@@ -484,6 +487,7 @@ class RemoteHarnessAdapter:
             else None
         )
         self._probe_advisory = probe.advisory
+        self._probe_id = probe.probe_id
         capabilities = probe.capabilities.model_copy(
             update={
                 "command_guard": command_guard_coverage(
@@ -554,8 +558,10 @@ class RemoteHarnessAdapter:
                 "redaction_patterns": self._redaction_patterns,
                 "seen_native_ids": tuple(sorted(self._seen_native)),
                 "seen_stream_offsets": tuple(sorted(self._seen_offsets)),
+                "probe_id": self._probe_id,
             }
         )
+        self._probe_id = None
         # The split applies separate bounded probe, spawn, and start/resume
         # budgets. Keep the proxy request alive across the whole sequence and
         # retain its client-chosen id so rollback can always address it.

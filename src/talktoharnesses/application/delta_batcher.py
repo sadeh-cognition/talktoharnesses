@@ -1,9 +1,17 @@
-"""50 ms delta accumulator for harness event projection commits."""
+"""50 ms delta accumulator for harness event projection commits.
+
+The first event after a quiet spell is committed at once; the events that
+follow within 50 ms of a commit wait for the end of that window and are
+committed together. So a reply's first delta is not held back, no event waits
+longer than the window, and a steady stream still costs one transaction per
+window.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -30,7 +38,8 @@ class _Pending:
 
 
 class DeltaBatcher:
-    """Accumulate events and flush atomically after a short delay or force."""
+    """Accumulate events and flush atomically: at once after a quiet spell or
+    on force, otherwise when the window the last flush opened ends."""
 
     def __init__(
         self,
@@ -48,6 +57,9 @@ class DeltaBatcher:
         self._task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
         self._closed = False
+        # Monotonic time before which a queued batch waits: every flush opens
+        # a window of one interval, and only a forced flush cuts it short.
+        self._window_ends_at = 0.0
 
     @property
     def state(self) -> ConversationState | None:
@@ -62,7 +74,11 @@ class DeltaBatcher:
         commands: Sequence[Command] = (),
         force: bool = False,
     ) -> Sequence[ConversationEvent]:
-        """Queue a transition result; force=True flushes immediately.
+        """Queue a transition result; force=True flushes before returning.
+
+        Without force the batch is flushed by a task: as soon as that task
+        runs when no flush happened within the last interval, else when the
+        interval since the last flush is over.
 
         ``base_version`` is the aggregate version *before* the first event in
         this pending batch (the optimistic concurrency token for commit).
@@ -78,7 +94,7 @@ class DeltaBatcher:
             if force or self._interval <= 0:
                 return await self._do_flush()
             if self._task is None or self._task.done():
-                self._task = asyncio.create_task(self._delayed_flush(), name="delta-batcher")
+                self._task = asyncio.create_task(self._flush_when_due(), name="delta-batcher")
             return ()
 
     async def flush(self) -> Sequence[ConversationEvent]:
@@ -113,13 +129,35 @@ class DeltaBatcher:
                 self._task.cancel()
             self._pending = _Pending()
 
-    async def _delayed_flush(self) -> None:
+    async def _flush_when_due(self) -> None:
         try:
-            await asyncio.sleep(self._interval)
-            async with self._lock:
-                await self._do_flush()
+            while True:
+                delay = self._window_ends_at - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                    continue
+                async with self._lock:
+                    # A forced flush while this task waited for the lock
+                    # opened a new window: what was queued since waits for it.
+                    if self._window_ends_at > time.monotonic():
+                        continue
+                    await self._do_flush()
+                    return
         except asyncio.CancelledError:
             return
+        except Exception:
+            # Nobody awaits this task, so the failure is said here and not
+            # left for the event loop to report as never retrieved. A batch
+            # the flush kept is committed, or its failure raised to the
+            # caller, by the next flush: at the latest the forced one that
+            # ends the turn. A flush that lost the conversation's ownership
+            # has abandoned its batch already (``abandon``), as it should.
+            logger.log(
+                logging.DEBUG if self._closed else logging.WARNING,
+                "conversation %s: a delta flush failed; what it kept waits for the next flush",
+                self._conversation_id,
+                exc_info=True,
+            )
 
     async def _do_flush(self) -> Sequence[ConversationEvent]:
         if self._pending.state is None or self._pending.base_version is None:
@@ -130,6 +168,11 @@ class DeltaBatcher:
         events = tuple(self._pending.events)
         commands = tuple(self._pending.commands)
         base_version = self._pending.base_version
-        committed = await self._flush(base_version, state, events, commands)
+        try:
+            committed = await self._flush(base_version, state, events, commands)
+        finally:
+            # A failed flush opens a window too: the retained batch is retried
+            # with the next one, not once per event.
+            self._window_ends_at = time.monotonic() + self._interval
         self._pending = _Pending()
         return committed

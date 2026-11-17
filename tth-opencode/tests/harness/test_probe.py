@@ -373,15 +373,17 @@ async def test_probe_lists_models_from_a_refreshed_catalog(
 
 
 @pytest.mark.asyncio
-async def test_agent_list_is_cached_per_executable_build_and_directory(
+async def test_every_probe_lists_the_agents_of_its_directory(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    executable = tmp_path / "opencode"
-    executable.write_text("v1")
-    calls = _fake_cli(monkeypatch, executable)
+    """Every probe runs the CLI, agents and config included; a session create
+    goes on with the probe made just before it instead
+    (``tests/test_probe_handoff.py``). Before 2026-11-17 the agents and config
+    were kept for 60 s for every probe."""
+    calls = _fake_cli(monkeypatch, Path("/tmp/opencode"))
 
-    async def probe(working_directory: str) -> None:
-        await probe_mod.probe_opencode(
+    async def probe(working_directory: str) -> object:
+        return await probe_mod.probe_opencode(
             HarnessConfiguration(kind=HarnessKind.OPENCODE, working_directory=working_directory)
         )
 
@@ -390,13 +392,8 @@ async def test_agent_list_is_cached_per_executable_build_and_directory(
 
     await probe("/tmp")
     await probe("/tmp")
-    assert agent_lists() == ["/tmp"]
     await probe(str(tmp_path))
-    assert agent_lists() == ["/tmp", str(tmp_path)]
-    # A rebuilt executable (new size/mtime) invalidates the cached agents.
-    executable.write_text("v2 build")
-    await probe("/tmp")
-    assert agent_lists() == ["/tmp", str(tmp_path), "/tmp"]
+    assert agent_lists() == ["/tmp", "/tmp", str(tmp_path)]
 
 
 @pytest.mark.asyncio

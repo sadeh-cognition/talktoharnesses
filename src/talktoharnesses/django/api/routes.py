@@ -7,7 +7,7 @@ from uuid import UUID
 
 from django.db import connection
 from django.http import HttpRequest, StreamingHttpResponse
-from ninja import Router
+from ninja import Query, Router
 from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
 from talktoharnesses.application.observability import get_observability
@@ -26,7 +26,7 @@ from talktoharnesses.django.api.schemas import (
     SubmitTurnBody,
     SwitchHarnessBody,
 )
-from talktoharnesses.django.api.sse import close_idle_db, iter_sse, parse_last_event_id
+from talktoharnesses.django.api.sse import iter_sse, parse_last_event_id
 from talktoharnesses.django.asgi import get_service
 from talktoharnesses.django.auth import owner_id_for_user, revoke_token, rotate_token
 from talktoharnesses.domain.models import (
@@ -219,12 +219,14 @@ async def list_conversations(
     cursor: str | None = None,
     limit: int = 50,
     include_archived: bool = True,
+    ids: Query[list[UUID] | None] = None,
 ) -> Page[ConversationShell]:
     return await get_service().list_conversations(
         _owner(request),
         cursor=cursor,
         limit=limit,
         include_archived=include_archived,
+        ids=ids,
     )
 
 
@@ -693,7 +695,6 @@ async def conversation_events(request: HttpRequest, conversation_id: UUID) -> St
         get_observability().record_sse_reconnect()
     service = get_service()
     await service.get_conversation(owner_id, conversation_id)
-    await close_idle_db()
     stream = iter_sse(
         service,
         owner_id=owner_id,

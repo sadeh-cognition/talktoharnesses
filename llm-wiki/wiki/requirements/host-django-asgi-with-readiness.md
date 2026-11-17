@@ -30,7 +30,11 @@ Hosts add `talktoharnesses.django`, set `TALKTOHARNESSES_JWT_SIGNING_KEY`, inclu
 with adapters bound to existing persisted sandbox endpoints. Background probes
 do not create containers, reconcile configuration, or build images, including
 after a restart with a changed image tag. An unavailable gateway fails the
-probe; foreground requests own preparation.
+probe; foreground requests own preparation. A refresh pass in which no probe
+succeeds is followed by a 30-second wait (`application/readiness.py`,
+`_RETRY_WHEN_STALE`); before 2026-11-17 the loop probed without pause once
+freshness was due or had lapsed, for as long as every probe failed
+(`tests/unit/application/test_readiness.py`).
 
 ## Gap
 
