@@ -2633,3 +2633,14 @@ latest verified release. Codex's servers list models by client version: the
 0.169.0 client gets. No route or adapter change was needed. The Codex sandbox
 live gate passed on the 0.169.0 image with every step at its pin, its
 per-turn model step on `gpt-6.2-sol`, and no gateway denials.
+
+## [2026-11-17] update | Gate every harness version bump
+
+[Testing Guidelines](operations/testing-guidelines.md) gain a Harness version
+bumps section: a change that bumps a harness's SDK or CLI is done only once
+that kind's live gate passes on a split image built with the new version
+under a tag of its own (`deploy/build-splits.sh <tag> <kind>`, then the gate
+with `TTH_SANDBOX_IMAGE_TAG=<tag>`), and `latest_verified` moves only then.
+`AGENTS.md` points to it. Before, the rule was only a passing remark in
+[Project sandbox policies](requirements/project-sandbox-policies.md). The
+steps are the ones the Codex 0.169.0 bump (`c97c45c`) followed.

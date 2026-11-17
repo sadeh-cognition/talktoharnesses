@@ -63,6 +63,32 @@ outcomes because interaction counts and turn completion can pass despite failed
 delivery. `latest_verified` remains unset. Evidence: `tth-muse/README.md`,
 `tth-muse/tests/test_muse.py`, and `tests/live/test_muse_sandbox_live.py`.
 
+## Harness version bumps
+
+A change that bumps a harness's SDK or CLI is not done until that kind's live
+gate passes on the new version. Unit and adapter tests run against fakes, so
+they miss a provider that changed its wire format, endpoints, login file or
+model catalog: Codex 0.159.2 failed every sandboxed turn until the gateway
+admitted its new workspace routing route.
+
+1. Bump the pin (the split's `pyproject.toml`, or its Dockerfile's version
+   build argument), relock, and update the kind's compatibility data
+   (`tth-<kind>/src/tth_<kind>/data/compatibility/`), the tests that name the
+   version, and `SUPPORTED_HARNESSES.md`, regenerated with
+   `scripts/render_supported.py`, never edited by hand.
+2. Run the split's own tests and lint.
+3. Build the kind's split under a tag of its own, so the images a running
+   deployment uses stay unchanged: `deploy/build-splits.sh <tag> <kind>`.
+4. Run the kind's gate, `tests/live/test_<kind>_sandbox_live.py`, on that
+   image: `TALKTOHARNESSES_LIVE_<KIND>_SANDBOX=1 TTH_SANDBOX_IMAGE_TAG=<tag>`.
+   Its probe step names the version the image runs.
+5. Set `latest_verified` to the new version only once every step reaches its
+   pin. A bump that was not gated says so in its commit and log entry and
+   keeps the previous `latest_verified`.
+
+Record the gate's outcome, and any fix the run needed, in the change's
+`wiki/log.md` entry.
+
 ## Related
 
 - [Orchestration Interaction Test Harness](../analyses/orchestration-interaction-test-harness.md)
