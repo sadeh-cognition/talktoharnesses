@@ -7,7 +7,8 @@ harness delivers it and never shows any of it twice.
 
 Every split checks its normalizer against these in
 ``tests/test_streaming_contract.py``, on a turn worded in its harness's native
-frames (``tests/native_stream.py``).
+frames (``tests/native_stream.py``). This is a test-time definition, the one
+module here that is not a wire schema: tests import it, no service does.
 """
 
 from __future__ import annotations

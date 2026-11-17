@@ -144,6 +144,26 @@ def test_adjacent_text_blocks_with_messages_of_their_own_complete_one_by_one() -
     assert _message(finish(n)).text == "One. Two."
 
 
+def test_a_block_s_message_after_the_next_block_started_leaves_that_block_streaming() -> None:
+    n = turn()
+    events = feed(
+        n,
+        message_start("msg_1"),
+        block_start(0, "text"),
+        text_delta(0, "One. "),
+        block_stop(0),
+        block_start(1, "text"),
+        # The first block's message tells only the first block.
+        assistant("msg_1", text_block("One. ")),
+        text_delta(1, "Tw"),
+        text_delta(1, "o."),
+        block_stop(1),
+        assistant("msg_1", text_block("Two.")),
+    )
+    assert _texts(events) == ["One. ", "Tw", "o."]
+    assert _message(finish(n)).text == "One. Two."
+
+
 def test_adjacent_text_blocks_sent_joined_as_one_block_are_published_once() -> None:
     """CLI 2.1.316 joins a run of adjacent text blocks when it cites web searches."""
     n = turn(redaction=("SECRETKEY",))

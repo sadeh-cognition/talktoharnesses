@@ -2594,3 +2594,32 @@ and the command-processor answer tests keep their names in
   only the streaming contract test; `shared/streamed_text.py` and its test
   are vendored.
 - Evidence baseline: `546f219` plus the working tree of `feature/snappy-chat`.
+
+## [2026-11-17] repair | Streamed items own their stream; the probe is handed over by id
+
+- A second strict review of `feature/snappy-chat` found the stream
+  lifecycle written again in every normalizer, the probe reuse matched by
+  configuration through an ambient flag, and runtime logic placed in
+  `tth-types`. This pass fixes those findings without changing the approved
+  behavior, and adds the `ids` filter Agentbahn asked for.
+- [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md):
+  `StreamedMessage` and `StreamedReasoning` (`shared/streamed_text.py`) own
+  a message's or reasoning's started event, deltas, sequence and completion
+  in every split; the ACP splits share `acp/text_streams.py`, drift-checked;
+  Claude Code's stream steps are a discriminated union, and its complete
+  blocks are matched to a streamed run by count, with texts compared only
+  for the run CLI 2.1.316 joins into one block; the event stream's
+  connection object also gives the request's connection back before the
+  stream; the idle reap returns only when to look again.
+- [Probe and Configure Harnesses](requirements/probe-and-configure-harnesses.md):
+  the probe endpoint returns a `probe_id` and a session create naming it
+  goes on with that probe (`ProbeHandoff`, `shared/probe_handoff.py`);
+  `tth_types.probe_reuse` is gone. Muse's and OpenCode's discovery caches
+  stay gone: every endpoint probe pays its cost again.
+- [Create and Manage Conversations](requirements/create-and-manage-conversations.md):
+  listing takes `ids`, at most 200 per request.
+- [Split Services](decisions/split-services.md) and
+  [Development Guidelines](operations/development-guidelines.md): runtime
+  logic is vendored, `tth-types` keeps wire schemas and the test-time
+  streaming contract; the drift check requires the probe handoff test too.
+- Evidence baseline: `132a8e9` plus the working tree of `feature/snappy-chat`.

@@ -10,7 +10,7 @@ tags:
   - capability/adapters
   - status/implemented
 last_verified: 2026-11-17
-verified_against_commit: f8651503b13bb9192221ac625cf8d61181c80554
+verified_against_commit: 132a8e9f725ac4681d3e3ab117d192ad33a08440
 sources:
   - raw/product/readme.md
   - raw/product/snappy-chat-approved-plan.md
@@ -122,7 +122,7 @@ nor through an alias's `resolvedModel`; that read is best effort, and when it
 fails the CLI's list stands. The served catalog also decides what `default`
 resolves to. A session model the CLI does not list is passed to it as is.
 
-Since 2026-11-17 a session start launches the harness twice, not three times. The proxy probes a configuration (`POST /v1/probe`) and records the launch, then creates the session (`POST /v1/sessions`), whose adapter must be probed before it starts; each probe launched the harness. Every split's probe function is now a `RecentProbes` (`tth-types/src/tth_types/probe_reuse.py`), which remembers each result for 60 seconds per whole configuration, and the session create probes inside `reusing_recent_probe()`, taking the result the proxy's probe just left. Every other probe launches the harness and replaces what is remembered, so capability and model discovery through the probe endpoint is never served from memory. Muse's and OpenCode's own 60-second caches, which existed for this double probe, are gone: their probes within a minute of an earlier one launch again. The change takes effect when the split images are rebuilt.
+Since 2026-11-17 a session start launches the harness twice, not three times. The proxy probes a configuration (`POST /v1/probe`) and records the launch, then creates the session (`POST /v1/sessions`), whose adapter must be probed before it starts; each probe launched the harness. The probe endpoint keeps the adapter it probed, and its capabilities, under a `probe_id` it returns (`ProbeResponse.probe_id`); the proxy's adapter that made the probe sends it back once with the session create that follows (`CreateSessionRequest.probe_id`), and the split goes on with that adapter instead of probing a new one. A probe is kept for 60 seconds and handed over once (`ProbeHandoff`, the vendored `shared/probe_handoff.py`); a create that names no probe, or one unknown, taken or expired, probes as before, and a split image that returns no probe id is sent none. A probe no create follows (readiness, a capabilities refresh) is dropped when it expires. Every probe through the endpoint launches the harness, so capability and model discovery is never served from memory. Muse's and OpenCode's own 60-second caches, which existed for this double probe, are gone: each probe through the endpoint pays its cost again, Muse's `muse --version` and throwaway `muse serve`, OpenCode's `opencode agent list` and `opencode debug config` (about a second, run together). That cost falls on background readiness probes and an explicit re-probe, which should see an edited project config at once, not on a session start, so the caches were not brought back. The change takes effect when the split images are rebuilt. An earlier version of this branch matched the session create to a remembered probe by its whole configuration through an ambient flag (`RecentProbes`, `reusing_recent_probe`), and fell back to a second probe whenever the two configurations' JSON differed.
 
 ## Gap
 
@@ -162,7 +162,7 @@ No gap remains against the documented floor-and-probe contract.
 - `tth-*/src/tth_*/data/compatibility/*.json`
 - `src/talktoharnesses/django/api/routes.py`
 - `tth-types/src/tth_types/harness.py` (`HarnessServiceTierInfo`, `HarnessModelInfo.service_tiers`, `HarnessModelInfo.default_service_tier`, `HarnessCapabilities.service_tiers`, `HarnessConfiguration.service_tier`), `src/talktoharnesses/providers/effort.py` (`effective_service_tiers`, `validate_service_tier`), `src/talktoharnesses/remote/adapter.py` (`RemoteHarnessAdapter.probe`), `src/talktoharnesses/application/service.py` (`create_harness`, `_validate_switch_target`), `tth-codex/src/tth_codex/harness/probe.py` (`_service_tiers`, `_catalog_default_tier`), `tth-codex/src/tth_codex/harness/adapter.py` (`BrokerAsyncCodex.thread_start`, `thread_resume`, `CodexAdapter._offers_tier`)
-- `tth-types/src/tth_types/probe_reuse.py` (`RecentProbes`, `reusing_recent_probe`); `probe_<kind>` in every split's `harness/probe.py` and `create_session` in its `service.py`
+- `shared/probe_handoff.py` (`ProbeHandoff`, `PROBE_HANDOFF_SECONDS`), the same file in every split; `probe` and `create_session` (`_probes`) in every split's `service.py`; `tth-types/src/tth_types/split_api.py` (`ProbeResponse.probe_id`, `CreateSessionRequest.probe_id`); `src/talktoharnesses/remote/adapter.py` (`RemoteHarnessAdapter.probe`, `_create_session`)
 
 ## Test evidence
 
@@ -183,7 +183,7 @@ No gap remains against the documented floor-and-probe contract.
 - `tests/live/test_*_sandbox_live.py` (`tests/live/test_opencode_sandbox_live.py` requires a labelled `opencode` provider)
 - `tests/test_render_supported.py`
 - `tests/unit/application/test_service_tier.py`, `tests/unit/remote/test_remote_adapter.py` (`test_probe_refuses_a_tier_the_model_does_not_offer`), `tests/unit/django/test_api.py` (`test_create_harness_configuration_round_trip`, case `service-tier`), `tth-codex/tests/harness/test_probe.py` (`test_probe_advertises_each_models_service_tiers`, `test_codex_model_discovery_skips_a_tier_without_an_id`, `test_a_non_standard_catalog_default_tier_also_offers_standard`), `tth-codex/tests/harness/test_adapter.py` (`test_start_and_resume_run_on_the_configured_service_tier`, `test_a_turn_model_without_the_threads_tier_is_refused_up_front`, `test_resume_skips_a_recorded_model_without_the_threads_tier`), `tth-codex/tests/harness/test_broker_client.py`
-- `tth-types/tests/test_probe_reuse.py`; `tth-claude/tests/test_probe_reuse.py`, the same file in every split (a probe then a create launches once, a second probe launches again), required by `scripts/check_split_drift.py`
+- `tth-claude/tests/test_probe_handoff.py`, the same file in every split (a probe then a create naming it launches once; a create naming a taken probe or none probes; a kept probe expires), required by `scripts/check_split_drift.py`; `test_a_session_create_hands_back_the_probe_made_before_it_once` in `tests/unit/remote/test_remote_adapter.py`; `test_every_probe_inspects_the_host` in `tth-muse/tests/test_adapter_resilience.py`, `test_every_probe_lists_the_agents_of_its_directory` in `tth-opencode/tests/harness/test_probe.py`
 
 ## Related
 

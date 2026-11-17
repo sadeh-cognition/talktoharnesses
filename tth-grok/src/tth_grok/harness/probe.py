@@ -16,7 +16,6 @@ from tth_types.harness import (
     HarnessConfiguration,
     HarnessModelInfo,
 )
-from tth_types.probe_reuse import RecentProbes
 
 from tth_grok.acp.connection import AcpConnection
 from tth_grok.acp.protocol import grok_acp_protocol
@@ -33,7 +32,6 @@ from tth_grok.shared.model_discovery import run_model_command
 from tth_grok.shared.paths import resolve_kind_executable
 
 
-@RecentProbes
 async def probe_grok(config: HarnessConfiguration) -> tuple[HarnessCapabilities, GrokReleaseRecord]:
     """Run ``grok --version``, match compatibility, return capabilities + release."""
     executable = resolve_kind_executable(config.kind)

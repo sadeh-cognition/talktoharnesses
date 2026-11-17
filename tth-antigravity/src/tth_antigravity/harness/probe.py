@@ -20,7 +20,6 @@ from tth_types.harness import (
     HarnessModeInfo,
     HarnessModelInfo,
 )
-from tth_types.probe_reuse import RecentProbes
 
 from tth_antigravity.acp.connection import AcpConnection
 from tth_antigravity.acp.protocol import antigravity_acp_protocol
@@ -80,7 +79,6 @@ _CLEANUP_TIMEOUT = 2.0
 _PROCESS_CLOSE_TIMEOUT = 5.0
 
 
-@RecentProbes
 async def probe_antigravity(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, AntigravityReleaseRecord]:

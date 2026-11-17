@@ -15,15 +15,10 @@ from tth_types.enums import (
 from tth_types.errors import DomainError
 from tth_types.events import (
     AssistantMessageCompletedPayload,
-    AssistantMessageDeltaPayload,
-    AssistantMessageStartedPayload,
     HarnessEvent,
     InteractionRequestedPayload,
     PlanCreatedPayload,
     PlanUpdatedPayload,
-    ReasoningCompletedPayload,
-    ReasoningDeltaPayload,
-    ReasoningStartedPayload,
     ToolCompletedPayload,
     ToolFailedPayload,
     ToolOutputDeltaPayload,
@@ -45,8 +40,8 @@ from tth_types.turn_failures import provider_failure_code
 from tth_types.usage import TurnUsage
 
 from tth_cursor.acp.jsonrpc import JsonRpcRemoteError
+from tth_cursor.acp.text_streams import AcpTextStreams
 from tth_cursor.shared.redaction import redact_value
-from tth_cursor.shared.streamed_text import StreamedText
 
 # Namespace for deriving stable UUIDs from native IDs within a session.
 _NS = UUID("a7c3e9f1-2b4d-4e6f-8a0c-1d2e3f4a5b6c")
@@ -88,15 +83,7 @@ class AcpSessionNormalizer:
         # stream's length, so its offsets get their own epoch rather than
         # colliding with (and being dropped as) the old process's seen offsets.
         self._offset_epoch = uuid4().hex[:12]
-        self._message_id: UUID | None = None
-        self._message_native_key: str | None = None
-        # The open message's and reasoning's text, redacted as it streams: a
-        # secret split across chunks is held back until it can be replaced
-        # whole. Each message and reasoning gets its own when it starts.
-        self._message_text = StreamedText()
-        self._message_seq = 0
-        self._reasoning_id: UUID | None = None
-        self._reasoning_text = StreamedText()
+        self._streams = AcpTextStreams()
         self._plan_id: UUID | None = None
         self._tools: dict[str, UUID] = {}
         self._tool_names: dict[str, str] = {}
@@ -125,7 +112,7 @@ class AcpSessionNormalizer:
     def begin_turn(self, turn_id: UUID) -> None:
         self._active_turn_id = turn_id
         self._resync_mode = False
-        self._close_open_streams_state_only()
+        self._streams.clear()
         self._plan_id = None
         self._usage.reset()
 
@@ -147,15 +134,7 @@ class AcpSessionNormalizer:
 
     def end_turn_context(self) -> None:
         self._active_turn_id = None
-        self._close_open_streams_state_only()
-
-    def _close_open_streams_state_only(self) -> None:
-        self._message_id = None
-        self._message_native_key = None
-        self._message_text = StreamedText()
-        self._message_seq = 0
-        self._reasoning_id = None
-        self._reasoning_text = StreamedText()
+        self._streams.clear()
 
     def note_seen_native(self, native_id: str) -> bool:
         """Return True if this native id was already seen (duplicate)."""
@@ -285,119 +264,31 @@ class AcpSessionNormalizer:
         return ""
 
     def _message_chunk(self, update: dict[str, Any]) -> list[HarnessEvent]:
-        turn_id = self._require_turn()
-        text = self._extract_text(update)
         native_key = update.get("messageId")
-        events: list[HarnessEvent] = []
-        if isinstance(native_key, str):
-            if self._message_native_key is not None and native_key != self._message_native_key:
-                events.extend(self._complete_message())
-            if self._message_id is None:
-                self._message_id = _stable_uuid(f"msg:{self._native_session_id}:{native_key}")
-                self._message_native_key = native_key
-                self.note_seen_native(native_key)
-                events.append(
-                    AssistantMessageStartedPayload(turn_id=turn_id, message_id=self._message_id)
-                )
-        elif self._message_id is None:
-            # Epoch-scoped like the dedup key: a resumed process restarts its
-            # offsets, and reusing the old process's id would move an earlier
-            # turn's assistant message onto this turn.
-            offset_id = (
-                f"msg-offset:{self._native_session_id}:{self._offset_epoch}:{self._stream_offset}"
-            )
-            self._message_id = _stable_uuid(offset_id)
-            events.append(
-                AssistantMessageStartedPayload(turn_id=turn_id, message_id=self._message_id)
-            )
-
-        assert self._message_id is not None
-        if self._message_seq == 0:
-            self._message_text = self._streamed()
-        # A chunk held back still takes its place in the sequence.
-        self._message_seq += 1
-        events.extend(self._message_delta(self._message_text.feed(text)))
-        return events
-
-    def _message_delta(self, text: str) -> list[HarnessEvent]:
-        """The open message's next delta; none while the redactor holds the text back."""
-        if not text or self._message_id is None or self._active_turn_id is None:
-            return []
-        return [
-            AssistantMessageDeltaPayload(
-                turn_id=self._active_turn_id,
-                message_id=self._message_id,
-                sequence=self._message_seq,
-                text=text,
-            )
-        ]
-
-    def _complete_message(self) -> list[HarnessEvent]:
-        if self._message_id is None or self._active_turn_id is None:
-            self._close_open_streams_state_only()
-            return []
-        # What was held back in case a secret went on is published first.
-        held = self._message_text.complete()
-        if held:
-            self._message_seq += 1
-        events = self._message_delta(held)
-        events.append(
-            AssistantMessageCompletedPayload(
-                turn_id=self._active_turn_id,
-                message_id=self._message_id,
-                text=self._message_text.text,
-            )
+        return self._streams.message_chunk(
+            self._require_turn(),
+            self._extract_text(update),
+            native_key if isinstance(native_key, str) else None,
+            self._message_id,
+            self._redaction_patterns,
         )
-        self._message_id = None
-        self._message_native_key = None
-        self._message_text = StreamedText()
-        self._message_seq = 0
-        return events
+
+    def _message_id(self, native_key: str | None) -> UUID:
+        """The id of a message a chunk starts: the agent's own, or its stream offset's."""
+        if native_key is not None:
+            self.note_seen_native(native_key)
+            return _stable_uuid(f"msg:{self._native_session_id}:{native_key}")
+        # Epoch-scoped like the dedup key: a resumed process restarts its
+        # offsets, and reusing the old process's id would move an earlier
+        # turn's assistant message onto this turn.
+        return _stable_uuid(
+            f"msg-offset:{self._native_session_id}:{self._offset_epoch}:{self._stream_offset}"
+        )
 
     def _thought_chunk(self, update: dict[str, Any]) -> list[HarnessEvent]:
-        turn_id = self._require_turn()
-        text = self._extract_text(update)
-        events: list[HarnessEvent] = []
-        if self._reasoning_id is None:
-            self._reasoning_id = uuid4()
-            self._reasoning_text = self._streamed()
-            events.append(ReasoningStartedPayload(turn_id=turn_id, reasoning_id=self._reasoning_id))
-        events.extend(self._reasoning_delta(self._reasoning_text.feed(text)))
-        return events
-
-    def _reasoning_delta(self, text: str) -> list[HarnessEvent]:
-        """The open reasoning's next delta; none while the redactor holds the text back."""
-        if not text or self._reasoning_id is None or self._active_turn_id is None:
-            return []
-        return [
-            ReasoningDeltaPayload(
-                turn_id=self._active_turn_id,
-                reasoning_id=self._reasoning_id,
-                text=text,
-            )
-        ]
-
-    def _complete_reasoning(self) -> list[HarnessEvent]:
-        if self._reasoning_id is None or self._active_turn_id is None:
-            self._reasoning_id = None
-            self._reasoning_text = StreamedText()
-            return []
-        # What was held back in case a secret went on is published first.
-        events = self._reasoning_delta(self._reasoning_text.complete())
-        events.append(
-            ReasoningCompletedPayload(
-                turn_id=self._active_turn_id,
-                reasoning_id=self._reasoning_id,
-                text=self._reasoning_text.text,
-            )
+        return self._streams.thought_chunk(
+            self._require_turn(), self._extract_text(update), self._redaction_patterns
         )
-        self._reasoning_id = None
-        self._reasoning_text = StreamedText()
-        return events
-
-    def _streamed(self) -> StreamedText:
-        """A new message's or reasoning's text, redacted as it streams."""
-        return StreamedText(self._redaction_patterns)
 
     def _tool_call(self, update: dict[str, Any]) -> list[HarnessEvent]:
         turn_id = self._require_turn()
@@ -709,15 +600,14 @@ class AcpSessionNormalizer:
         usage_map = _as_dict(usage)
         if usage_map is not None:
             events.extend(self._usage_update(usage_map))
-        events.extend(self._complete_reasoning())
-        events.extend(self._complete_message())
+        events.extend(self._streams.complete())
         has_assistant = any(isinstance(e, AssistantMessageCompletedPayload) for e in events)
         if stop_reason in {"end_turn", "max_tokens", "max_turn_requests"}:
             events.append(
                 TurnCompletedPayload(
                     turn_id=turn_id,
                     terminal_reason=stop_reason,
-                    has_assistant_message=has_assistant or bool(self._message_text.text),
+                    has_assistant_message=has_assistant,
                 )
             )
         elif stop_reason == "cancelled":
@@ -751,8 +641,7 @@ class AcpSessionNormalizer:
     def on_prompt_outcome_unknown(self, message: str) -> list[HarnessEvent]:
         turn_id = self._require_turn()
         events: list[HarnessEvent] = []
-        events.extend(self._complete_reasoning())
-        events.extend(self._complete_message())
+        events.extend(self._streams.complete())
         events.append(
             TurnOutcomeUnknownPayload(
                 turn_id=turn_id,

@@ -15,7 +15,11 @@ from tth_claude.harness.native_frames import NativeMessage, native_transport, pa
 from tth_claude.harness.normalizer import ClaudeNormalizer
 from tth_claude.harness.schemas import (
     ClaudeAssistantMessage,
+    ClaudeBlockDelta,
+    ClaudeBlockStart,
+    ClaudeBlockStop,
     ClaudeCommandLifecycle,
+    ClaudeMessageStart,
     ClaudeResultMessage,
     ClaudeStreamEvent,
     ClaudeSystemMessage,
@@ -419,14 +423,13 @@ def test_stream_events_parse_into_the_steps_a_block_streams_through() -> None:
             }
         ),
     ]
-    steps = [message.model_dump(exclude_defaults=True) for message in parsed(frames)]
-    assert steps == [
-        {"step": "message_start", "message_id": "msg_1", "model": "claude-x"},
-        {"step": "block_start", "block": "thinking"},
-        {"step": "block_delta", "block": "thinking", "text": "hmm"},
-        {"step": "block_stop"},
-        {"step": "block_start", "index": 1, "block": "text"},
-        {"step": "block_delta", "index": 1, "block": "text", "text": "hi"},
+    assert list(parsed(frames)) == [
+        ClaudeMessageStart(message_id="msg_1", model="claude-x"),
+        ClaudeBlockStart(index=0, block="thinking", text=""),
+        ClaudeBlockDelta(index=0, block="thinking", text="hmm"),
+        ClaudeBlockStop(index=0),
+        ClaudeBlockStart(index=1, block="text", text=""),
+        ClaudeBlockDelta(index=1, block="text", text="hi"),
     ]
     assert all(isinstance(message, ClaudeStreamEvent) for message in parsed(frames))
 

@@ -738,6 +738,17 @@ async def test_conversation_methods(handler: RecordingHandler) -> None:
         params = handler.requests[-1].url.params
         assert params["include_archived"] == "false"
         assert params["limit"] == "20"
+        assert "ids" not in params
+
+        other = uuid4()
+        handler.respond(200, shell_page)
+        await client.list_conversations(ids=[_CONV_ID, other])
+        assert handler.requests[-1].url.params.get_list("ids") == [str(_CONV_ID), str(other)]
+
+        sent = len(handler.requests)
+        empty = await client.list_conversations(ids=())
+        assert empty.items == () and empty.next_cursor is None
+        assert len(handler.requests) == sent
 
         handler.respond(201, snap)
         created = await client.create_conversation(_HARNESS_ID, title="T")

@@ -128,54 +128,48 @@ async def close_idle_db() -> None:
     await sync_to_async(connections.close_all, thread_sensitive=True)()
 
 
-def _keeps_connection_while_streaming() -> bool:
-    """Whether a stream's connection may stay open between its replays.
-
-    A live SSE request must not hold SQLite, so there every replay closes its
-    connection. PostgreSQL is not held by an idle connection (the stream's
-    reads run in autocommit and leave no transaction or cursor open), while
-    closing it made every batch of a streamed reply pay for a new connection:
-    a backend process and an authentication, several times a second.
-    """
-    return connections[DEFAULT_DB_ALIAS].vendor == "postgresql"
-
-
-async def release_stream_db() -> None:
-    """Close the request thread's connections unless the stream keeps its own."""
-    if not _keeps_connection_while_streaming():
-        await close_idle_db()
-
-
 class _StreamConnection:
     """When a stream gives its database connection back.
 
-    Where streams keep their connection (``_keeps_connection_while_streaming``),
-    it stays open while events come and goes back once the stream has been
-    quiet for a keepalive interval, and when it ends: only streams with recent
-    events hold a connection, never every open one. Elsewhere every replay
-    gives it back.
+    A live SSE request must not hold SQLite, so there the stream gives the
+    request's connection back before it starts and after every replay.
+    PostgreSQL is not held by an idle connection (the stream's reads run in
+    autocommit and leave no transaction or cursor open), while closing it
+    made every batch of a streamed reply pay for a new connection: a backend
+    process and an authentication, several times a second. There the
+    connection stays open while events come and goes back once the stream
+    has been quiet for a keepalive interval, and when it ends: only streams
+    with recent events hold a connection, never every open one.
     """
 
     def __init__(self) -> None:
-        self._keeps = _keeps_connection_while_streaming()
-        self._open = self._keeps
+        self._keeps = connections[DEFAULT_DB_ALIAS].vendor == "postgresql"
+        # The request's reads before the stream left its connection open.
+        self._open = True
+
+    async def start(self) -> None:
+        """Before the stream's first replay."""
+        if not self._keeps:
+            await self._release()
 
     async def after_replay(self) -> None:
         if self._keeps:
             self._open = True
         else:
-            await close_idle_db()
+            await self._release()
 
     async def on_quiet(self) -> None:
-        if self._open:
-            self._open = False
-            await close_idle_db()
+        if self._keeps and self._open:
+            await self._release()
 
     async def close(self) -> None:
         if self._open:
-            self._open = False
             with contextlib.suppress(Exception):
-                await close_idle_db()
+                await self._release()
+
+    async def _release(self) -> None:
+        self._open = False
+        await close_idle_db()
 
 
 async def _replay_and_release(
@@ -216,6 +210,7 @@ async def iter_sse(
     last_sent = last_event_id
     connection = _StreamConnection()
     try:
+        await connection.start()
         # Open subscription before reading replay state (close race).
         aiter = subscription.__aiter__()
 

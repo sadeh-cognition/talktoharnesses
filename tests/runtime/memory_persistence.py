@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid4
@@ -1939,12 +1939,15 @@ class MemoryPersistence:
         cursor: str | None = None,
         limit: int = 50,
         include_archived: bool = True,
+        ids: Collection[UUID] | None = None,
     ) -> Page[ConversationShell]:
         page_size = clamp_page_limit(limit)
         shells = [
             self._shell(s)
             for s in self.states.values()
-            if s.conversation.owner_id == owner_id and s.conversation.deleted_at is None
+            if s.conversation.owner_id == owner_id
+            and s.conversation.deleted_at is None
+            and (ids is None or s.conversation.id in ids)
         ]
         if not include_archived:
             shells = [s for s in shells if s.archived_at is None]

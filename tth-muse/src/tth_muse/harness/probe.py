@@ -11,7 +11,6 @@ from uuid import uuid4
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration, HarnessModelInfo
-from tth_types.probe_reuse import RecentProbes
 
 from tth_muse.harness.compatibility import compare_versions, load_muse_compatibility
 from tth_muse.harness.connection import MuseConnection
@@ -35,7 +34,6 @@ def require_default_mode(mode: str | None) -> None:
         )
 
 
-@RecentProbes
 async def probe_muse(config: HarnessConfiguration) -> HarnessCapabilities:
     require_default_mode(config.mode)
     if config.effort is not None:

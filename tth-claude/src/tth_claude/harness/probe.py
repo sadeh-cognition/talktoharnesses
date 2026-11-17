@@ -19,7 +19,6 @@ from tth_types.harness import (
     HarnessModeInfo,
     HarnessModelInfo,
 )
-from tth_types.probe_reuse import RecentProbes
 
 from tth_claude.harness.compatibility import (
     ClaudeReleaseRecord,
@@ -94,7 +93,6 @@ def _bundled_cli_version() -> str:
         ) from exc
 
 
-@RecentProbes
 async def probe_claude(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, ClaudeReleaseRecord]:

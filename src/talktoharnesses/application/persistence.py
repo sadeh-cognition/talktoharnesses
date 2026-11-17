@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
@@ -807,8 +807,12 @@ class Persistence(Protocol):
         cursor: str | None = None,
         limit: int = 50,
         include_archived: bool = True,
+        ids: Collection[UUID] | None = None,
     ) -> Page[ConversationShell]:
-        """Keyset-page conversation shells (updated_at DESC, id DESC). Soft-deleted excluded."""
+        """Keyset-page conversation shells (updated_at DESC, id DESC). Soft-deleted excluded.
+
+        ``ids``, when given, limits the page to those conversations.
+        """
         ...
 
     async def search_conversations(

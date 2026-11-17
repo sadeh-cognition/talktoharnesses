@@ -28,7 +28,6 @@ from tth_types.harness import (
     VersionAdvisory,
 )
 from tth_types.mcp import require_mcp_servers_supported
-from tth_types.probe_reuse import reusing_recent_probe
 from tth_types.split_api import CreateSessionRequest, ProbeRequest, ProbeResponse, SessionCreated
 
 from tth_codex.harness.adapter import CodexAdapter
@@ -42,6 +41,7 @@ from tth_codex.shared.compatibility import (
 )
 from tth_codex.shared.paths import resolve_directory
 from tth_codex.shared.policy import RuntimePolicy
+from tth_codex.shared.probe_handoff import ProbeHandoff
 
 KIND = HarnessKind.CODEX
 
@@ -134,6 +134,10 @@ def _advisory(capabilities: HarnessCapabilities) -> VersionAdvisory:
     )
 
 
+# The adapters the probe endpoint probed, for the session creates that follow.
+_probes: ProbeHandoff[tuple[HarnessAdapter, HarnessCapabilities]] = ProbeHandoff()
+
+
 async def probe(request: ProbeRequest) -> ProbeResponse:
     adapter = adapter_factory()
     _apply_redaction(adapter, request.redaction_patterns)
@@ -147,17 +151,20 @@ async def probe(request: ProbeRequest) -> ProbeResponse:
         capabilities=capabilities,
         launch=launch,
         advisory=_advisory(capabilities),
+        probe_id=_probes.keep((adapter, capabilities)),
     )
 
 
 async def create_session(request: CreateSessionRequest) -> SessionCreated:
-    adapter = adapter_factory()
+    # The proxy probed this configuration moments ago to record its launch:
+    # the adapter it probed goes on to the session instead of a new one
+    # launching the harness to probe it again.
+    probed = _probes.take(request.probe_id)
+    adapter, capabilities = probed if probed is not None else (adapter_factory(), None)
     _apply_redaction(adapter, request.redaction_patterns)
     _import_seen(adapter, request.seen_native_ids, request.seen_stream_offsets)
 
-    # The proxy probed this configuration moments ago to record its launch:
-    # the adapter takes that result instead of launching the harness again.
-    with reusing_recent_probe():
+    if capabilities is None:
         capabilities = await asyncio.wait_for(
             adapter.probe(request.configuration),
             timeout=_policy.start_resume_timeout,

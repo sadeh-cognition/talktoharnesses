@@ -12,7 +12,6 @@ from tth_types.harness import (
     HarnessConfiguration,
     HarnessModelInfo,
 )
-from tth_types.probe_reuse import RecentProbes
 
 from tth_prime_agent.harness.compatibility import (
     PrimeAgentReleaseRecord,
@@ -23,7 +22,6 @@ from tth_prime_agent.shared.model_discovery import run_model_command
 from tth_prime_agent.shared.paths import resolve_kind_executable
 
 
-@RecentProbes
 async def probe_prime_agent(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, PrimeAgentReleaseRecord]:

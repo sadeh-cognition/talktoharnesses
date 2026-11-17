@@ -11,7 +11,6 @@ import pytest
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration
-from tth_types.probe_reuse import reusing_recent_probe
 
 from tth_opencode.harness import probe as probe_mod
 
@@ -374,13 +373,13 @@ async def test_probe_lists_models_from_a_refreshed_catalog(
 
 
 @pytest.mark.asyncio
-async def test_only_a_session_create_reuses_a_probe(
+async def test_every_probe_lists_the_agents_of_its_directory(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Every probe runs the CLI, agents and config included; a session create
-    takes the result of the probe made just before it. Before 2026-11-17 the
-    agents and config were kept for 60 s for every probe, and a create ran the
-    version and model commands again."""
+    goes on with the probe made just before it instead
+    (``tests/test_probe_handoff.py``). Before 2026-11-17 the agents and config
+    were kept for 60 s for every probe."""
     calls = _fake_cli(monkeypatch, Path("/tmp/opencode"))
 
     async def probe(working_directory: str) -> object:
@@ -392,13 +391,8 @@ async def test_only_a_session_create_reuses_a_probe(
         return [cwd for _exe, args, cwd in calls if args == ("agent", "list")]
 
     await probe("/tmp")
-    latest = await probe("/tmp")
-    assert agent_lists() == ["/tmp", "/tmp"]
-    ran = len(calls)
-    with reusing_recent_probe():
-        assert await probe("/tmp") is latest
-        assert len(calls) == ran
-        await probe(str(tmp_path))
+    await probe("/tmp")
+    await probe(str(tmp_path))
     assert agent_lists() == ["/tmp", "/tmp", str(tmp_path)]
 
 

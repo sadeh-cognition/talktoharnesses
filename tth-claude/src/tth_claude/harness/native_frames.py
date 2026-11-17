@@ -10,9 +10,14 @@ from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 
 from tth_claude.harness.schemas import (
+    ClaudeBlockDelta,
+    ClaudeBlockStart,
+    ClaudeBlockStop,
     ClaudeCommandLifecycle,
     ClaudeMessage,
+    ClaudeMessageStart,
     ClaudeResultMessage,
+    ClaudeStreamedBlock,
     ClaudeStreamEvent,
     parse_claude_message,
 )
@@ -20,8 +25,8 @@ from tth_claude.harness.schemas import (
 NativeMessage = ClaudeMessage | ClaudeCommandLifecycle
 # The blocks whose text streams, and the delta that carries each one's text
 # under the block's own name (``text``, ``thinking``).
-_STREAMED_BLOCKS = frozenset({"text", "thinking"})
-_DELTA_BLOCKS = {"text_delta": "text", "thinking_delta": "thinking"}
+_STREAMED_BLOCKS: dict[object, ClaudeStreamedBlock] = {"text": "text", "thinking": "thinking"}
+_DELTA_BLOCKS: dict[str, ClaudeStreamedBlock] = {"text_delta": "text", "thinking_delta": "thinking"}
 
 
 class NativeTransport(Protocol):
@@ -131,31 +136,21 @@ def _stream_step(raw: dict[str, Any]) -> ClaudeStreamEvent | None:
     if not isinstance(event, dict):
         raise ValueError("claude stream event must be an object")
     step = event.get("type")
-    projected: dict[str, object]
     if step == "message_start":
         message = event["message"]
         if not isinstance(message, dict):
             raise ValueError("claude stream message must be an object")
-        projected = {
-            "step": step,
-            "message_id": message.get("id"),
-            "model": message.get("model", ""),
-        }
-    elif step == "content_block_start":
+        return ClaudeMessageStart(message_id=message.get("id"), model=message.get("model", ""))
+    if step == "content_block_start":
         block = event["content_block"]
         if not isinstance(block, dict):
             raise ValueError("claude stream content block must be an object")
-        kind = block.get("type")
-        if kind not in _STREAMED_BLOCKS:
+        kind = _STREAMED_BLOCKS.get(block.get("type"))
+        if kind is None:
             return None
         # A block may start with text; its deltas append to it.
-        projected = {
-            "step": "block_start",
-            "index": event["index"],
-            "block": kind,
-            "text": block.get(kind, ""),
-        }
-    elif step == "content_block_delta":
+        return ClaudeBlockStart(index=event["index"], block=kind, text=block.get(kind, ""))
+    if step == "content_block_delta":
         delta = event["delta"]
         if not isinstance(delta, dict):
             raise ValueError("claude stream delta must be an object")
@@ -163,14 +158,7 @@ def _stream_step(raw: dict[str, Any]) -> ClaudeStreamEvent | None:
         kind = _DELTA_BLOCKS.get(delta_type) if isinstance(delta_type, str) else None
         if kind is None:
             return None
-        projected = {
-            "step": "block_delta",
-            "index": event["index"],
-            "block": kind,
-            "text": delta[kind],
-        }
-    elif step == "content_block_stop":
-        projected = {"step": "block_stop", "index": event["index"]}
-    else:
-        return None
-    return ClaudeStreamEvent.model_validate(projected)
+        return ClaudeBlockDelta(index=event["index"], block=kind, text=delta[kind])
+    if step == "content_block_stop":
+        return ClaudeBlockStop(index=event["index"])
+    return None

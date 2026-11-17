@@ -11,7 +11,7 @@ from tth_types.turn_failures import provider_failure_code
 from tth_types.usage import TurnUsage
 
 from tth_muse.shared.redaction import redact
-from tth_muse.shared.streamed_text import StreamedText
+from tth_muse.shared.streamed_text import StreamedMessage, StreamedReasoning, StreamedText
 
 
 def _dict(value: object) -> dict[str, Any]:
@@ -70,9 +70,10 @@ class MuseNormalizer:
         # re-subscribing after the host's push delivery dies.
         self.last_view_cursor: str | None = None
         self._items: dict[str, dict[str, Any]] = {}
-        self._sequences: dict[str, int] = {}
-        # Each streamed item's text by item id, redacted as it streams.
-        self._texts: dict[str, StreamedText] = {}
+        # Each streamed item by item id, redacted as it streams: a message or
+        # reasoning, or a tool call's output and its deltas' last sequence.
+        self._streams: dict[str, StreamedMessage | StreamedReasoning] = {}
+        self._outputs: dict[str, tuple[StreamedText, int]] = {}
         self._seen: set[str] = set()
         self._usage = TurnUsage()
         self._usage_sequence = -1
@@ -128,8 +129,8 @@ class MuseNormalizer:
         self.native_turn_id = None
         self.turn_started = False
         self._items.clear()
-        self._sequences.clear()
-        self._texts.clear()
+        self._streams.clear()
+        self._outputs.clear()
         self._usage.reset()
         self._usage_sequence = -1
         self._has_message = False
@@ -303,35 +304,51 @@ class MuseNormalizer:
                 field not in {"text", "output"} and not field.startswith("summary.")
             ):
                 return []
-            text = self._texts[item_id].feed(params["delta"])
-            return self._delta(item, text) if text else []
+            stream = self._streams.get(item_id)
+            if stream is not None:
+                return stream.feed(params["delta"])
+            return self._output(item, self._outputs[item_id][0].feed(params["delta"]))
         return []
 
     def _id(self, item: dict[str, Any]) -> UUID:
         return uuid5(NAMESPACE_URL, f"muse:{self.session_id}:{item['itemId']}")
 
-    def _delta(self, item: dict[str, Any], text: str) -> list[ev.HarnessEvent]:
+    def _output(self, item: dict[str, Any], text: str) -> list[ev.HarnessEvent]:
+        """A tool call's next output delta; none for no text."""
         assert self.turn_id is not None
-        identity = self._id(item)
-        sequence = self._sequences.get(item["itemId"], 0) + 1
-        self._sequences[item["itemId"]] = sequence
+        if not text:
+            return []
+        output, sequence = self._outputs[item["itemId"]]
+        self._outputs[item["itemId"]] = (output, sequence + 1)
+        return [
+            ev.ToolOutputDeltaPayload(
+                turn_id=self.turn_id, tool_id=self._id(item), sequence=sequence + 1, text=text
+            )
+        ]
+
+    def _open(self, item: dict[str, Any], identity: UUID) -> list[ev.HarnessEvent]:
+        """Start streaming an item Muse announced: its message, reasoning or tool call."""
+        assert self.turn_id is not None
         if item["kind"] == "agentMessage":
+            stream: StreamedMessage | StreamedReasoning = StreamedMessage(
+                self.turn_id, identity, self.patterns
+            )
+        elif item["kind"] == "reasoning":
+            stream = StreamedReasoning(self.turn_id, identity, self.patterns)
+        else:
+            self._outputs[item["itemId"]] = (StreamedText(self.patterns), 0)
+            name = _tool_name(item)
             return [
-                ev.AssistantMessageDeltaPayload(
-                    turn_id=self.turn_id, message_id=identity, sequence=sequence, text=text
-                )
+                ev.ToolRequestedPayload(
+                    turn_id=self.turn_id,
+                    tool_id=identity,
+                    tool_name=name,
+                    arguments={"raw": self.redact(str(item.get("args") or ""))},
+                ),
+                ev.ToolStartedPayload(turn_id=self.turn_id, tool_id=identity, tool_name=name),
             ]
-        if item["kind"] == "reasoning":
-            return [
-                ev.ReasoningDeltaPayload(turn_id=self.turn_id, reasoning_id=identity, text=text)
-            ]
-        if item["kind"] == "toolCall":
-            return [
-                ev.ToolOutputDeltaPayload(
-                    turn_id=self.turn_id, tool_id=identity, sequence=sequence, text=text
-                )
-            ]
-        return []
+        self._streams[item["itemId"]] = stream
+        return stream.start()
 
     def _item(self, method: str, item: dict[str, Any]) -> list[ev.HarnessEvent]:
         assert self.turn_id is not None
@@ -351,65 +368,32 @@ class MuseNormalizer:
             # Already forwarded as complete (a paged replay of a pushed item).
             return []
         if item_id not in self._items:
-            self._texts[item_id] = StreamedText(self.patterns)
-            if kind == "agentMessage":
-                result.append(
-                    ev.AssistantMessageStartedPayload(turn_id=self.turn_id, message_id=identity)
-                )
-            elif kind == "reasoning":
-                result.append(
-                    ev.ReasoningStartedPayload(turn_id=self.turn_id, reasoning_id=identity)
-                )
-            else:
-                name = _tool_name(item)
-                result.extend(
-                    [
-                        ev.ToolRequestedPayload(
-                            turn_id=self.turn_id,
-                            tool_id=identity,
-                            tool_name=name,
-                            arguments={"raw": self.redact(str(item.get("args") or ""))},
-                        ),
-                        ev.ToolStartedPayload(
-                            turn_id=self.turn_id, tool_id=identity, tool_name=name
-                        ),
-                    ]
-                )
+            result.extend(self._open(item, identity))
         self._items[item_id] = item
         if method != "item/completed":
             return result
-        summary = item.get("summary")
-        lines: list[object] = cast(list[object], summary) if isinstance(summary, list) else []
-        whole = str(item.get("text") or "") or "\n".join(str(line) for line in lines)
-        streamed = self._texts[item_id]
+        stream = self._streams.get(item_id)
+        if stream is not None:
+            summary = item.get("summary")
+            lines: list[object] = cast(list[object], summary) if isinstance(summary, list) else []
+            whole = str(item.get("text") or "") or "\n".join(str(line) for line in lines)
+            result.extend(stream.complete(whole))
+            if isinstance(stream, StreamedMessage):
+                self._has_message = self._has_message or bool(stream.text)
+            return result
         # A tool's streamed output ends with it; its completion says the outcome.
-        tail = streamed.complete(None if kind == "toolCall" else whole)
-        if tail:
-            result.extend(self._delta(item, tail))
-        text = streamed.text
-        if kind == "agentMessage":
-            self._has_message = self._has_message or bool(text)
-            result.append(
-                ev.AssistantMessageCompletedPayload(
-                    turn_id=self.turn_id, message_id=identity, text=text
-                )
+        result.extend(self._output(item, self._outputs[item_id][0].complete()))
+        result.append(
+            ev.ToolCompletedPayload(
+                turn_id=self.turn_id,
+                tool_id=identity,
+                tool_name=_tool_name(item),
+                outcome={
+                    "completed": ToolOutcome.SUCCESS,
+                    "failed": ToolOutcome.FAILURE,
+                    "cancelled": ToolOutcome.CANCELLED,
+                }.get(str(item.get("status")), ToolOutcome.UNKNOWN),
+                output_tail=self.redact(str(item.get("visibleOutput") or "")),
             )
-        elif kind == "reasoning":
-            result.append(
-                ev.ReasoningCompletedPayload(turn_id=self.turn_id, reasoning_id=identity, text=text)
-            )
-        else:
-            result.append(
-                ev.ToolCompletedPayload(
-                    turn_id=self.turn_id,
-                    tool_id=identity,
-                    tool_name=_tool_name(item),
-                    outcome={
-                        "completed": ToolOutcome.SUCCESS,
-                        "failed": ToolOutcome.FAILURE,
-                        "cancelled": ToolOutcome.CANCELLED,
-                    }.get(str(item.get("status")), ToolOutcome.UNKNOWN),
-                    output_tail=self.redact(str(item.get("visibleOutput") or "")),
-                )
-            )
+        )
         return result

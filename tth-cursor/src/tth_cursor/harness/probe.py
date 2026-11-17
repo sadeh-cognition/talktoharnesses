@@ -21,7 +21,6 @@ from tth_types.harness import (
     HarnessModelInfo,
     LaunchSnapshot,
 )
-from tth_types.probe_reuse import RecentProbes
 
 from tth_cursor.acp.connection import AcpConnection
 from tth_cursor.acp.protocol import cursor_acp_protocol
@@ -84,7 +83,6 @@ class _EffortWorker:
     load_session: bool
 
 
-@RecentProbes
 async def probe_cursor(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, CursorReleaseRecord]:

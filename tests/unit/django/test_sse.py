@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from datetime import UTC, datetime
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -306,12 +306,13 @@ async def test_sqlite_stream_closes_its_connection_after_every_replay(
 
     assert "id: 1" in await anext(stream)
     assert "event: sync" in await anext(stream)
-    assert connections.closes == 1
+    # The request's connection before the stream, then the first replay's.
+    assert connections.closes == 2
     gate.set()
     assert "id: 2" in await anext(stream)
-    assert connections.closes == 2
+    assert connections.closes == 3
     await stream.aclose()
-    assert connections.closes == 2
+    assert connections.closes == 3
 
 
 @pytest.mark.asyncio
@@ -357,9 +358,19 @@ async def test_postgresql_stream_closes_its_connection_when_it_ends(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("vendor", "closes"), [("sqlite", 1), ("postgresql", 0)])
-async def test_only_sqlite_drops_the_connection_before_the_stream_starts(
+async def test_only_sqlite_drops_the_request_s_connection_before_the_stream_replays(
     monkeypatch: pytest.MonkeyPatch, vendor: str, closes: int
 ) -> None:
     connections = _Connections(monkeypatch, vendor=vendor)
-    await sse.release_stream_db()
-    assert connections.closes == closes
+    service, stream = _two_batch_stream(uuid4(), asyncio.Event())
+    replay = service.replay_stream_events
+    closed_before: list[int] = []
+
+    async def counted(*args: Any, **kwargs: Any) -> Sequence[ConversationEvent]:
+        closed_before.append(connections.closes)
+        return await replay(*args, **kwargs)
+
+    service.replay_stream_events = counted  # type: ignore[method-assign]
+    assert "id: 1" in await anext(stream)
+    assert closed_before == [closes]
+    await stream.aclose()

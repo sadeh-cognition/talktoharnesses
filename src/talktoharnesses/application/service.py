@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from datetime import UTC, datetime
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -17,6 +17,7 @@ from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxP
 
 from talktoharnesses.application.command_processor import CommandProcessor
 from talktoharnesses.application.conflict_retry import retry_on_conflict
+from talktoharnesses.application.cursors import MAX_PAGE_SIZE
 from talktoharnesses.application.faults import FaultCallback
 from talktoharnesses.application.handoff import render_handoff
 from talktoharnesses.application.interaction_broker import InteractionBroker
@@ -575,12 +576,20 @@ class TalkToHarnessesService:
         cursor: str | None = None,
         limit: int = 50,
         include_archived: bool = True,
+        ids: Collection[UUID] | None = None,
     ) -> Page[ConversationShell]:
+        if ids is not None and len(ids) > MAX_PAGE_SIZE:
+            raise DomainError(
+                ErrorCode.INVALID_STATE,
+                f"at most {MAX_PAGE_SIZE} conversation ids per request",
+                details={"ids": len(ids)},
+            )
         return await self._persistence.list_conversations(
             owner_id,
             cursor=cursor,
             limit=limit,
             include_archived=include_archived,
+            ids=ids,
         )
 
     async def search_conversations(

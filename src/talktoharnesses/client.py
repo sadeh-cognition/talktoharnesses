@@ -6,7 +6,15 @@ import asyncio
 import logging
 import math
 import ssl
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Mapping,
+    Sequence,
+)
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, TypeAlias, TypeVar
@@ -301,13 +309,13 @@ class AsyncTalkToHarnessesClient:
         path: str,
         *,
         accepted: int | Sequence[int],
-        params: Mapping[str, str | int | bool | None] | None = None,
+        params: Mapping[str, str | int | bool | Sequence[str] | None] | None = None,
         json: Any | None = None,
         headers: Mapping[str, str] | None = None,
         timeout: _Timeout = _UNSET,
     ) -> httpx.Response:
         accepted_set = {accepted} if isinstance(accepted, int) else set(accepted)
-        query: dict[str, str | int | bool] | None = None
+        query: dict[str, str | int | bool | Sequence[str]] | None = None
         if params is not None:
             filtered = {key: value for key, value in params.items() if value is not None}
             query = filtered or None
@@ -528,8 +536,18 @@ class AsyncTalkToHarnessesClient:
         cursor: str | None = None,
         limit: int = 50,
         include_archived: bool = True,
+        ids: Collection[UUID] | None = None,
         timeout: _Timeout = _UNSET,
     ) -> Page[ConversationShell]:
+        """Page the owner's conversation shells, newest update first.
+
+        ``ids`` limits the page to those conversations (at most 200 per
+        request); ids that are not the owner's, deleted, or archived while
+        ``include_archived`` is false are left out. An empty ``ids`` asks for
+        no conversation and returns an empty page without a request.
+        """
+        if ids is not None and not ids:
+            return Page[ConversationShell](items=(), next_cursor=None)
         response = await self._request(
             "GET",
             "conversations",
@@ -538,6 +556,7 @@ class AsyncTalkToHarnessesClient:
                 "cursor": cursor,
                 "limit": limit,
                 "include_archived": include_archived,
+                "ids": None if ids is None else [str(cid) for cid in ids],
             },
             timeout=timeout,
         )

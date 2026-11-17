@@ -23,7 +23,6 @@ from tth_types.harness import (
     HarnessModelInfo,
     HarnessProviderInfo,
 )
-from tth_types.probe_reuse import RecentProbes
 
 from tth_opencode.harness.compatibility import (
     OpenCodeReleaseRecord,
@@ -55,7 +54,6 @@ _DEFAULT_MODES = frozenset({"", "default"})
 
 def reset_probe_cache_for_tests() -> None:
     _catalog_cache.clear()
-    probe_opencode.forget()
 
 
 def opencode_agent(mode: str | None) -> str | None:
@@ -74,7 +72,6 @@ def require_advertised_mode(mode: str | None, modes: tuple[HarnessModeInfo, ...]
         )
 
 
-@RecentProbes
 async def probe_opencode(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, OpenCodeReleaseRecord]:

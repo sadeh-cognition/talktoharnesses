@@ -68,6 +68,7 @@ VENDORED_SOURCE: dict[str, bool] = {
     "acp/pending.py": False,
     "acp/schemas/__init__.py": False,
     "acp/schemas/base.py": False,
+    "acp/text_streams.py": False,
     "api.py": True,
     "asgi.py": False,
     "auth.py": False,
@@ -89,6 +90,7 @@ VENDORED_SOURCE: dict[str, bool] = {
     "shared/paths.py": True,
     "shared/policy.py": False,
     "shared/private_env.py": False,
+    "shared/probe_handoff.py": False,
     "shared/questions.py": False,
     "shared/redaction.py": False,
     "shared/sse_decoder.py": False,
@@ -107,7 +109,7 @@ VENDORED_TESTS: dict[str, bool] = {
     "test_effort.py": False,
     "test_logging_config.py": False,
     "test_private_env.py": False,
-    "test_probe_reuse.py": False,
+    "test_probe_handoff.py": False,
     "test_process_bound.py": False,
     "test_split_sessions.py": False,
     "test_streaming_contract.py": False,
@@ -117,7 +119,7 @@ VENDORED_TESTS: dict[str, bool] = {
 
 # Tests no split may be without: a new adapter has to keep the contract they
 # check, where the other vendored files only have to match the copies that exist.
-REQUIRED_TESTS: tuple[str, ...] = ("test_streaming_contract.py",)
+REQUIRED_TESTS: tuple[str, ...] = ("test_probe_handoff.py", "test_streaming_contract.py")
 
 
 # Files whose copies name their own kind (``HarnessKind.GROK``, the executable env

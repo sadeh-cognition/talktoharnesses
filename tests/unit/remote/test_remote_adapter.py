@@ -8,7 +8,7 @@ import logging
 import typing
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -108,6 +108,8 @@ class FakeSplit:
         # Session request fields this split's image predates and so refuses;
         # dotted for a field of a nested model, such as ``workspace_grant.network``.
         self.stale_fields: frozenset[str] = frozenset()
+        # The id each probe's response names it by; None like an older image.
+        self.probe_id: UUID | None = None
 
     def capabilities(self) -> HarnessCapabilities:
         return HarnessCapabilities(kind=self.kind, version="1.2.3", supports_resume=True)
@@ -137,6 +139,7 @@ class FakeSplit:
                     floor_version="1.0.0",
                     latest_verified="1.2.3",
                 ),
+                probe_id=self.probe_id,
             )
             return httpx.Response(200, content=probe.model_dump_json())
         if path == "/v1/sessions" and request.method == "POST":
@@ -365,6 +368,19 @@ async def test_start_sends_seen_sets_and_creates_handle() -> None:
     assert body["seen_stream_offsets"] == ["o1"]
     # Split images built before the session model refuse it, even a null one.
     assert "session_model" not in body
+
+
+async def test_a_session_create_hands_back_the_probe_made_before_it_once() -> None:
+    split = FakeSplit()
+    split.probe_id = uuid4()
+    adapter = _adapter(split)
+    await adapter.probe(_config())
+    await adapter.start(_start_request())
+    await adapter.start(_start_request())
+    created = [body for _method, path, body in split.requests if path == "/v1/sessions"]
+    assert created[0]["probe_id"] == str(split.probe_id)
+    # The split takes a probe once: the next create, with no probe before it, names none.
+    assert "probe_id" not in created[1]
 
 
 async def test_sdk_managed_split_has_no_handle() -> None:

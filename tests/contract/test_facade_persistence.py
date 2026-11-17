@@ -123,6 +123,12 @@ async def test_django_list_search_owner_isolation_and_cursors() -> None:
     assert still.items == ()
     with_arch = await p.list_conversations("owner-a", include_archived=True)
     assert len(with_arch.items) == 1
+    by_id = await p.list_conversations("owner-a", ids=[a.conversation.id, b.conversation.id])
+    assert [s.id for s in by_id.items] == [a.conversation.id]
+    assert (await p.list_conversations("owner-a", ids=[uuid4()])).items == ()
+    assert (
+        await p.list_conversations("owner-a", ids=[a.conversation.id], include_archived=False)
+    ).items == ()
 
     deleted = soft_delete_conversation(archived.state, now=_now())
     await p.commit_facade_mutation(
