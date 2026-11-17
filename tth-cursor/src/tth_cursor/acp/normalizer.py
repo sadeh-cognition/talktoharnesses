@@ -45,7 +45,8 @@ from tth_types.turn_failures import provider_failure_code
 from tth_types.usage import TurnUsage
 
 from tth_cursor.acp.jsonrpc import JsonRpcRemoteError
-from tth_cursor.shared.redaction import StreamingTextRedactor
+from tth_cursor.shared.redaction import redact_value
+from tth_cursor.shared.streamed_text import StreamedText
 
 # Namespace for deriving stable UUIDs from native IDs within a session.
 _NS = UUID("a7c3e9f1-2b4d-4e6f-8a0c-1d2e3f4a5b6c")
@@ -89,15 +90,13 @@ class AcpSessionNormalizer:
         self._offset_epoch = uuid4().hex[:12]
         self._message_id: UUID | None = None
         self._message_native_key: str | None = None
-        self._message_text = ""
+        # The open message's and reasoning's text, redacted as it streams: a
+        # secret split across chunks is held back until it can be replaced
+        # whole. Each message and reasoning gets its own when it starts.
+        self._message_text = StreamedText()
         self._message_seq = 0
         self._reasoning_id: UUID | None = None
-        self._reasoning_text = ""
-        # What the model writes is redacted as it streams: a secret split
-        # across chunks is held back until it can be replaced whole. Each
-        # message and reasoning gets a redactor of its own when it starts.
-        self._message_redactor = StreamingTextRedactor()
-        self._reasoning_redactor = StreamingTextRedactor()
+        self._reasoning_text = StreamedText()
         self._plan_id: UUID | None = None
         self._tools: dict[str, UUID] = {}
         self._tool_names: dict[str, str] = {}
@@ -153,10 +152,10 @@ class AcpSessionNormalizer:
     def _close_open_streams_state_only(self) -> None:
         self._message_id = None
         self._message_native_key = None
-        self._message_text = ""
+        self._message_text = StreamedText()
         self._message_seq = 0
         self._reasoning_id = None
-        self._reasoning_text = ""
+        self._reasoning_text = StreamedText()
 
     def note_seen_native(self, native_id: str) -> bool:
         """Return True if this native id was already seen (duplicate)."""
@@ -314,17 +313,16 @@ class AcpSessionNormalizer:
 
         assert self._message_id is not None
         if self._message_seq == 0:
-            self._message_redactor = self._redactor()
-        # A chunk the redactor holds back still takes its place in the sequence.
+            self._message_text = self._streamed()
+        # A chunk held back still takes its place in the sequence.
         self._message_seq += 1
-        events.extend(self._message_delta(self._message_redactor.feed(text)))
+        events.extend(self._message_delta(self._message_text.feed(text)))
         return events
 
     def _message_delta(self, text: str) -> list[HarnessEvent]:
         """The open message's next delta; none while the redactor holds the text back."""
         if not text or self._message_id is None or self._active_turn_id is None:
             return []
-        self._message_text += text
         return [
             AssistantMessageDeltaPayload(
                 turn_id=self._active_turn_id,
@@ -338,8 +336,8 @@ class AcpSessionNormalizer:
         if self._message_id is None or self._active_turn_id is None:
             self._close_open_streams_state_only()
             return []
-        # What the redactor held back in case a secret went on is published first.
-        held = self._message_redactor.flush()
+        # What was held back in case a secret went on is published first.
+        held = self._message_text.complete()
         if held:
             self._message_seq += 1
         events = self._message_delta(held)
@@ -347,12 +345,12 @@ class AcpSessionNormalizer:
             AssistantMessageCompletedPayload(
                 turn_id=self._active_turn_id,
                 message_id=self._message_id,
-                text=self._message_text,
+                text=self._message_text.text,
             )
         )
         self._message_id = None
         self._message_native_key = None
-        self._message_text = ""
+        self._message_text = StreamedText()
         self._message_seq = 0
         return events
 
@@ -362,16 +360,15 @@ class AcpSessionNormalizer:
         events: list[HarnessEvent] = []
         if self._reasoning_id is None:
             self._reasoning_id = uuid4()
-            self._reasoning_redactor = self._redactor()
+            self._reasoning_text = self._streamed()
             events.append(ReasoningStartedPayload(turn_id=turn_id, reasoning_id=self._reasoning_id))
-        events.extend(self._reasoning_delta(self._reasoning_redactor.feed(text)))
+        events.extend(self._reasoning_delta(self._reasoning_text.feed(text)))
         return events
 
     def _reasoning_delta(self, text: str) -> list[HarnessEvent]:
         """The open reasoning's next delta; none while the redactor holds the text back."""
         if not text or self._reasoning_id is None or self._active_turn_id is None:
             return []
-        self._reasoning_text += text
         return [
             ReasoningDeltaPayload(
                 turn_id=self._active_turn_id,
@@ -383,24 +380,24 @@ class AcpSessionNormalizer:
     def _complete_reasoning(self) -> list[HarnessEvent]:
         if self._reasoning_id is None or self._active_turn_id is None:
             self._reasoning_id = None
-            self._reasoning_text = ""
+            self._reasoning_text = StreamedText()
             return []
-        # What the redactor held back in case a secret went on is published first.
-        events = self._reasoning_delta(self._reasoning_redactor.flush())
+        # What was held back in case a secret went on is published first.
+        events = self._reasoning_delta(self._reasoning_text.complete())
         events.append(
             ReasoningCompletedPayload(
                 turn_id=self._active_turn_id,
                 reasoning_id=self._reasoning_id,
-                text=self._reasoning_text,
+                text=self._reasoning_text.text,
             )
         )
         self._reasoning_id = None
-        self._reasoning_text = ""
+        self._reasoning_text = StreamedText()
         return events
 
-    def _redactor(self) -> StreamingTextRedactor:
-        """Redacts a stream chunk by chunk, a secret split across chunks included."""
-        return StreamingTextRedactor(self._redaction_patterns)
+    def _streamed(self) -> StreamedText:
+        """A new message's or reasoning's text, redacted as it streams."""
+        return StreamedText(self._redaction_patterns)
 
     def _tool_call(self, update: dict[str, Any]) -> list[HarnessEvent]:
         turn_id = self._require_turn()
@@ -434,16 +431,7 @@ class AcpSessionNormalizer:
         return events
 
     def _redact(self, value: Any) -> Any:
-        if isinstance(value, str):
-            for pattern in self._redaction_patterns:
-                value = value.replace(pattern, "[REDACTED]")
-            return value
-        if isinstance(value, dict):
-            mapping = cast(dict[object, object], value)
-            return {str(self._redact(key)): self._redact(item) for key, item in mapping.items()}
-        if isinstance(value, list):
-            return [self._redact(item) for item in cast(list[object], value)]
-        return value
+        return redact_value(value, self._redaction_patterns)
 
     def _tool_call_update(self, update: dict[str, Any]) -> list[HarnessEvent]:
         turn_id = self._require_turn()
@@ -729,7 +717,7 @@ class AcpSessionNormalizer:
                 TurnCompletedPayload(
                     turn_id=turn_id,
                     terminal_reason=stop_reason,
-                    has_assistant_message=has_assistant or bool(self._message_text),
+                    has_assistant_message=has_assistant or bool(self._message_text.text),
                 )
             )
         elif stop_reason == "cancelled":

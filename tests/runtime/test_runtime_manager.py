@@ -1374,7 +1374,10 @@ async def test_a_silence_warning_does_not_restart_the_idle_period(
     ):
         clock.advance(0.01)
         await mgr._handle_process_event(managed, event)
-    assert persistence.states[cid].conversation.updated_at > started_at
+    # Recorded, without counting as the conversation's activity.
+    recorded = {e.type for e in persistence.events[cid]}
+    assert {"provider_warning", "process_stderr_truncated"} <= recorded
+    assert persistence.states[cid].conversation.updated_at == started_at
 
     # Idle for the whole period since the session started, though the
     # warnings were recorded only moments ago.

@@ -29,11 +29,10 @@ from tth_types.events import (
 from tth_types.turn_failures import provider_failure_code
 from tth_types.usage import TurnUsage
 
-from tth_prime_agent.shared.redaction import StreamingTextRedactor
+from tth_prime_agent.shared.redaction import redact, redact_value
+from tth_prime_agent.shared.streamed_text import StreamedText
 
 _NS = UUID("86eb9dd2-4c63-5c51-8ea4-e02f20cc742c")
-# What a redacted secret reads as in everything this adapter publishes.
-_REDACTED = "***"
 _IGNORED_EVENTS = {
     "turn_start",
     "turn_end",
@@ -77,13 +76,11 @@ class PrimeAgentNormalizer:
         self._active_turn_id: UUID | None = None
         self._message_id: UUID | None = None
         self._message_index = 0
-        self._message_text = ""
-        self._message_redactor = StreamingTextRedactor()
+        self._message_text = StreamedText()
         self._message_sequence = 0
         self._reasoning_id: UUID | None = None
         self._reasoning_index = 0
-        self._reasoning_text = ""
-        self._reasoning_redactor = StreamingTextRedactor()
+        self._reasoning_text = StreamedText()
         self._tools: dict[str, tuple[UUID, str, str, int]] = {}
         self._has_assistant_message = False
         self._pending_terminal: TurnFailedPayload | TurnInterruptedPayload | None = None
@@ -146,11 +143,11 @@ class PrimeAgentNormalizer:
         self._active_turn_id = turn_id
         self._message_id = None
         self._message_index = 0
-        self._message_text = ""
+        self._message_text = StreamedText()
         self._message_sequence = 0
         self._reasoning_id = None
         self._reasoning_index = 0
-        self._reasoning_text = ""
+        self._reasoning_text = StreamedText()
         self._tools.clear()
         self._has_assistant_message = False
         self._pending_terminal = None
@@ -277,7 +274,7 @@ class PrimeAgentNormalizer:
         if self._message_id is None:
             self._message_index += 1
             self._message_id = _stable_uuid(f"message:{self._active_turn_id}:{self._message_index}")
-            self._message_redactor = self._redactor()
+            self._message_text = self._streamed()
             self._has_assistant_message = True
             events.append(
                 AssistantMessageStartedPayload(
@@ -285,13 +282,13 @@ class PrimeAgentNormalizer:
                     message_id=self._message_id,
                 )
             )
-        events.extend(self._message_text_delta(self._message_redactor.feed(delta)))
+        events.extend(self._message_text_delta(self._message_text.feed(delta)))
         return events
 
     def _message_tail(self) -> list[HarnessEvent]:
         if self._message_id is None:
             return []
-        return self._message_text_delta(self._message_redactor.flush())
+        return self._message_text_delta(self._message_text.flush())
 
     def _message_text_delta(self, text: str) -> list[HarnessEvent]:
         """The open message's next delta; none while the redactor holds the text back."""
@@ -299,7 +296,6 @@ class PrimeAgentNormalizer:
         if not text:
             return []
         self._message_sequence += 1
-        self._message_text += text
         return [
             AssistantMessageDeltaPayload(
                 turn_id=self._active_turn_id,
@@ -318,27 +314,26 @@ class PrimeAgentNormalizer:
             self._reasoning_id = _stable_uuid(
                 f"reasoning:{self._active_turn_id}:{self._reasoning_index}"
             )
-            self._reasoning_redactor = self._redactor()
+            self._reasoning_text = self._streamed()
             events.append(
                 ReasoningStartedPayload(
                     turn_id=self._active_turn_id,
                     reasoning_id=self._reasoning_id,
                 )
             )
-        events.extend(self._reasoning_text_delta(self._reasoning_redactor.feed(delta)))
+        events.extend(self._reasoning_text_delta(self._reasoning_text.feed(delta)))
         return events
 
     def _reasoning_tail(self) -> list[HarnessEvent]:
         if self._reasoning_id is None:
             return []
-        return self._reasoning_text_delta(self._reasoning_redactor.flush())
+        return self._reasoning_text_delta(self._reasoning_text.flush())
 
     def _reasoning_text_delta(self, text: str) -> list[HarnessEvent]:
         """The open reasoning's next delta; none while the redactor holds the text back."""
         assert self._active_turn_id is not None and self._reasoning_id is not None
         if not text:
             return []
-        self._reasoning_text += text
         return [
             ReasoningDeltaPayload(
                 turn_id=self._active_turn_id,
@@ -473,49 +468,36 @@ class PrimeAgentNormalizer:
             return []
         events: list[HarnessEvent] = []
         if self._reasoning_id is not None:
-            events.extend(self._reasoning_tail())
+            events.extend(self._reasoning_text_delta(self._reasoning_text.complete()))
             events.append(
                 ReasoningCompletedPayload(
                     turn_id=self._active_turn_id,
                     reasoning_id=self._reasoning_id,
-                    text=self._reasoning_text,
+                    text=self._reasoning_text.text,
                 )
             )
             self._reasoning_id = None
-            self._reasoning_text = ""
+            self._reasoning_text = StreamedText()
         if self._message_id is not None:
-            events.extend(self._message_tail())
+            events.extend(self._message_text_delta(self._message_text.complete()))
             events.append(
                 AssistantMessageCompletedPayload(
                     turn_id=self._active_turn_id,
                     message_id=self._message_id,
-                    text=self._message_text,
+                    text=self._message_text.text,
                 )
             )
             self._message_id = None
-            self._message_text = ""
+            self._message_text = StreamedText()
             self._message_sequence = 0
         return events
 
-    def _redactor(self) -> StreamingTextRedactor:
-        """Redacts a stream chunk by chunk, a secret split across chunks included."""
-        return StreamingTextRedactor(self._redaction_patterns, replacement=_REDACTED)
+    def _streamed(self) -> StreamedText:
+        """A new message's or reasoning's text, redacted as it streams."""
+        return StreamedText(self._redaction_patterns)
 
     def _redact(self, text: str) -> str:
-        result = text
-        for pattern in self._redaction_patterns:
-            result = result.replace(pattern, _REDACTED)
-        return result
+        return redact(text, self._redaction_patterns)
 
     def _redact_value(self, value: Any) -> Any:
-        if isinstance(value, str):
-            return self._redact(value)
-        if isinstance(value, dict):
-            mapping = cast(dict[object, object], value)
-            return {
-                str(self._redact_value(key)): self._redact_value(item)
-                for key, item in mapping.items()
-            }
-        if isinstance(value, list):
-            return [self._redact_value(item) for item in cast(list[object], value)]
-        return value
+        return redact_value(value, self._redaction_patterns)

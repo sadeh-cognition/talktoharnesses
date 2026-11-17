@@ -2575,3 +2575,22 @@ and the command-processor answer tests keep their names in
 - `AsyncTalkToHarnessesClient` takes `verify`, so a caller that builds many clients (Agentbahn builds one per
   call) can share one TLS context instead of loading the CA bundle each time (`tests/unit/test_client.py`).
 - Evidence baseline: `f865150` plus the working tree of `feature/snappy-chat`.
+
+## [2026-11-17] implement | One streamed-text helper for every split, one redaction marker
+
+- A strict code review of `feature/snappy-chat` found the streaming
+  redaction written seven ways; this pass fixes its findings without
+  changing the approved behavior.
+- [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md):
+  every split streams text and reasoning through the vendored `StreamedText`
+  (`shared/streamed_text.py`); Claude Code builds a completion from its
+  complete blocks in start order and publishes a stopped block's lost tail;
+  a secret reads `[REDACTED]` everywhere (it read `***` in Claude Code,
+  Codex, OpenCode and Prime Agent); Muse publishes a message that arrives
+  complete as one delta; the supervisor's process events no longer move
+  `updated_at` (`append_supervision_events`), which replaced the idle reap's
+  own bookkeeping; the event stream's connection policy is one object.
+- [Split Services](decisions/split-services.md): the drift check requires
+  only the streaming contract test; `shared/streamed_text.py` and its test
+  are vendored.
+- Evidence baseline: `546f219` plus the working tree of `feature/snappy-chat`.

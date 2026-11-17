@@ -44,6 +44,7 @@ from talktoharnesses.domain.models import (
 from talktoharnesses.domain.transitions import (
     ConversationState,
     append_events,
+    append_supervision_events,
     close_session,
     fail_session,
     reap_session,
@@ -1394,10 +1395,6 @@ class RuntimeManager:
                     continue
                 raise
             managed.process_record = process
-            managed.process_event_stamp = (
-                new_state.conversation.updated_at,
-                self._last_activity(managed, state),
-            )
             get_observability().observe_committed_events(events, state=new_state)
             if isinstance(event, ProcessStderrTruncatedEvent):
                 managed.stderr_truncation_persisted = True
@@ -1484,7 +1481,14 @@ class RuntimeManager:
             ]
         else:
             return state, process, ()
-        new_state, events = append_events(state, now, payloads)
+        # A silent stdout or a truncated stderr is the supervisor's report, not
+        # the conversation's activity: it does not keep an idle runtime alive.
+        record = (
+            append_supervision_events
+            if isinstance(event, (ProcessStderrTruncatedEvent, ProcessSilenceWarningEvent))
+            else append_events
+        )
+        new_state, events = record(state, now, payloads)
         return new_state, process, events
 
     async def interrupt(self, conversation_id: UUID) -> None:
@@ -1579,10 +1583,11 @@ class RuntimeManager:
     ) -> tuple[bool, float | None]:
         """Reap the runtime once its conversation has been idle for ``min_idle`` seconds.
 
-        The idle time counts from the conversation's last activity (see
-        ``_last_activity``), so a runtime that was busy, or whose last turn
-        ended partway through a wait, is reaped that long after it last did
-        something, not that long after it started.
+        The idle time counts from the conversation's last activity, its
+        ``updated_at`` (supervision events keep it: ``append_supervision_events``),
+        so a runtime that was busy, or whose last turn ended partway through a
+        wait, is reaped that long after it last did something, not that long
+        after it started.
 
         Returns whether this call freed the runtime, and the seconds after
         which to look again: None when no runtime is left to look at.
@@ -1597,7 +1602,7 @@ class RuntimeManager:
                 return True, None
             if not runtime_idle(state):
                 return False, retry
-            idle_for = (self._clock() - self._last_activity(managed, state)).total_seconds()
+            idle_for = (self._clock() - state.conversation.updated_at).total_seconds()
             if idle_for < min_idle:
                 # A timestamp ahead of this clock must not postpone the next
                 # look by more than one period.
@@ -1606,19 +1611,6 @@ class RuntimeManager:
                 return True, None
             # A prompt or switch was committed under this look.
             return False, retry
-
-    @staticmethod
-    def _last_activity(managed: ManagedRuntime, state: ConversationState) -> datetime:
-        """When the conversation last did something: its last committed event,
-        looking past the process events this manager committed itself. A
-        supervised process is reported silent two minutes into every idle
-        spell, and that warning is not activity.
-        """
-        updated_at = state.conversation.updated_at
-        stamp = managed.process_event_stamp
-        if stamp is not None and stamp[0] == updated_at:
-            return stamp[1]
-        return updated_at
 
     async def close_idle(self, conversation_id: UUID, *, reason: str) -> bool:
         """Close the live runtime of an idle conversation; history and resume id stay.

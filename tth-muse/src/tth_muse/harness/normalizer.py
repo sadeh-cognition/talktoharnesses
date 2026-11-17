@@ -10,7 +10,8 @@ from tth_types.enums import ToolOutcome
 from tth_types.turn_failures import provider_failure_code
 from tth_types.usage import TurnUsage
 
-from tth_muse.shared.redaction import StreamingTextRedactor
+from tth_muse.shared.redaction import redact
+from tth_muse.shared.streamed_text import StreamedText
 
 
 def _dict(value: object) -> dict[str, Any]:
@@ -70,7 +71,8 @@ class MuseNormalizer:
         self.last_view_cursor: str | None = None
         self._items: dict[str, dict[str, Any]] = {}
         self._sequences: dict[str, int] = {}
-        self._redactors: dict[str, StreamingTextRedactor] = {}
+        # Each streamed item's text by item id, redacted as it streams.
+        self._texts: dict[str, StreamedText] = {}
         self._seen: set[str] = set()
         self._usage = TurnUsage()
         self._usage_sequence = -1
@@ -113,9 +115,7 @@ class MuseNormalizer:
         self._held = False
 
     def redact(self, text: str) -> str:
-        for pattern in self.patterns:
-            text = text.replace(pattern, "[REDACTED]")
-        return text
+        return redact(text, self.patterns)
 
     def import_seen(self, native_ids: frozenset[str], offsets: frozenset[str]) -> None:
         self._seen.update(offsets)
@@ -129,7 +129,7 @@ class MuseNormalizer:
         self.turn_started = False
         self._items.clear()
         self._sequences.clear()
-        self._redactors.clear()
+        self._texts.clear()
         self._usage.reset()
         self._usage_sequence = -1
         self._has_message = False
@@ -303,7 +303,7 @@ class MuseNormalizer:
                 field not in {"text", "output"} and not field.startswith("summary.")
             ):
                 return []
-            text = self._redactors[item_id].feed(params["delta"])
+            text = self._texts[item_id].feed(params["delta"])
             return self._delta(item, text) if text else []
         return []
 
@@ -351,7 +351,7 @@ class MuseNormalizer:
             # Already forwarded as complete (a paged replay of a pushed item).
             return []
         if item_id not in self._items:
-            self._redactors[item_id] = StreamingTextRedactor(self.patterns)
+            self._texts[item_id] = StreamedText(self.patterns)
             if kind == "agentMessage":
                 result.append(
                     ev.AssistantMessageStartedPayload(turn_id=self.turn_id, message_id=identity)
@@ -378,12 +378,15 @@ class MuseNormalizer:
         self._items[item_id] = item
         if method != "item/completed":
             return result
-        tail = self._redactors[item_id].flush()
-        if tail:
-            result.extend(self._delta(item, tail))
         summary = item.get("summary")
         lines: list[object] = cast(list[object], summary) if isinstance(summary, list) else []
-        text = self.redact(str(item.get("text") or "") or "\n".join(str(line) for line in lines))
+        whole = str(item.get("text") or "") or "\n".join(str(line) for line in lines)
+        streamed = self._texts[item_id]
+        # A tool's streamed output ends with it; its completion says the outcome.
+        tail = streamed.complete(None if kind == "toolCall" else whole)
+        if tail:
+            result.extend(self._delta(item, tail))
+        text = streamed.text
         if kind == "agentMessage":
             self._has_message = self._has_message or bool(text)
             result.append(

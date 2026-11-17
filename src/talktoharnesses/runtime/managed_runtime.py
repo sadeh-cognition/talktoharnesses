@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
@@ -69,7 +68,3 @@ class ManagedRuntime:
     closed: bool = False
     terminal_persisted: bool = False
     stderr_truncation_persisted: bool = False
-    # The conversation's ``updated_at`` as the manager's latest process-event
-    # commit left it, with the time of the last activity before that commit:
-    # the idle reap looks past the manager's own process events.
-    process_event_stamp: tuple[datetime, datetime] | None = None

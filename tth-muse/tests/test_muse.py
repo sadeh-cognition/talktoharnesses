@@ -288,6 +288,7 @@ def test_a_steer_muse_runs_as_its_own_native_turn_belongs_to_the_steered_turn() 
     assert [event.type for event in held] == []
     assert [(event.type, getattr(event, "turn_id", None)) for event in reply] == [
         ("assistant_message_started", turn_id),
+        ("assistant_message_delta", turn_id),
         ("assistant_message_completed", turn_id),
     ]
     assert [event.type for event in terminal] == ["turn_completed"]

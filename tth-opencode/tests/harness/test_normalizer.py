@@ -117,7 +117,7 @@ def test_part_delta_emits_start_then_sequenced_deltas_with_redaction() -> None:
     assert isinstance(first[1], AssistantMessageDeltaPayload)
     assert first[1].sequence == 1
     # The text's end is held back while a secret could still go on in the next delta.
-    assert first[1].text == "hell"
+    assert first[1].text == "hello [REDA"
 
     second = n.on_server_event(_delta(delta=" world"))
     assert len(second) == 1
@@ -128,7 +128,7 @@ def test_part_delta_emits_start_then_sequenced_deltas_with_redaction() -> None:
     last, completed = n.on_server_event(_status(status="idle"))[:2]
     assert isinstance(last, AssistantMessageDeltaPayload) and last.sequence == 3
     assert isinstance(completed, AssistantMessageCompletedPayload)
-    assert first[1].text + second[0].text + last.text == completed.text == "hello *** world"
+    assert first[1].text + second[0].text + last.text == completed.text == "hello [REDACTED] world"
 
 
 def test_a_secret_split_across_deltas_is_redacted() -> None:
@@ -142,8 +142,8 @@ def test_a_secret_split_across_deltas_is_redacted() -> None:
     assert all("SECRETKEY" not in getattr(event, "text", "") for event in events)
     (reasoning,) = streamed_items(events, "reasoning")
     (message,) = streamed_items(events, "message")
-    assert reasoning.appended == reasoning.completed == "it reads *** there"
-    assert message.appended == message.completed == "the key *** is set"
+    assert reasoning.appended == reasoning.completed == "it reads [REDACTED] there"
+    assert message.appended == message.completed == "the key [REDACTED] is set"
 
 
 def test_reasoning_parts_stream_as_reasoning_and_stay_out_of_the_message() -> None:
@@ -264,7 +264,7 @@ def test_tool_lifecycle_redacts_and_deduplicates_updates() -> None:
     running = _tool_event("running", input={"paths": ["/SECRET", {"token": "SECRET"}], "limit": 5})
     requested, started = n.on_server_event(running)
     assert isinstance(requested, ToolRequestedPayload)
-    assert requested.arguments == {"paths": ["/***", {"token": "***"}], "limit": 5}
+    assert requested.arguments == {"paths": ["/[REDACTED]", {"token": "[REDACTED]"}], "limit": 5}
     assert isinstance(started, ToolStartedPayload)
     assert started.turn_id == turn
     assert started.tool_name == "read"
@@ -277,7 +277,7 @@ def test_tool_lifecycle_redacts_and_deduplicates_updates() -> None:
     assert isinstance(result[0], ToolCompletedPayload)
     assert result[0].tool_id == started.tool_id
     assert result[0].outcome is ToolOutcome.SUCCESS
-    assert result[0].output_tail.endswith("***")
+    assert result[0].output_tail.endswith("[REDACTED]")
     assert len(result[0].output_tail.encode()) <= CANONICAL_TOOL_TAIL_BYTES
     assert n.on_server_event(completed) == []
     assert n.on_server_event(running) == []
@@ -303,7 +303,7 @@ def test_tool_terminal_snapshot_includes_start_when_running_update_was_missed(st
     assert requested.tool_id == started.tool_id == terminal.tool_id
     if status == "error":
         assert isinstance(terminal, ToolFailedPayload)
-        assert terminal.message == "Cannot read ***"
+        assert terminal.message == "Cannot read [REDACTED]"
     else:
         assert isinstance(terminal, ToolCompletedPayload)
         assert terminal.output_tail == "file contents"
@@ -491,7 +491,7 @@ def test_session_error_message_is_redacted() -> None:
     failed = n.on_server_event(_session_error("APIError", message="401 for key SECRET"))
 
     assert [e.message for e in failed if isinstance(e, TurnFailedPayload)] == [
-        "APIError: 401 for key ***"
+        "APIError: 401 for key [REDACTED]"
     ]
 
 
@@ -893,7 +893,7 @@ def test_a_retrying_request_is_a_warning_and_the_turn_goes_on() -> None:
     assert [(type(e).__name__, getattr(e, "code", None)) for e in events] == [
         ("ProviderWarningPayload", "provider_retry")
     ]
-    assert getattr(events[0], "message", None) == "OpenCode retry 2: Rate limited ***"
+    assert getattr(events[0], "message", None) == "OpenCode retry 2: Rate limited [REDACTED]"
     assert n.turn_active
     # The open message is not closed by the retry: the reply goes on in it.
     more = n.on_server_event(_delta(delta=" reply"))

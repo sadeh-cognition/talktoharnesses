@@ -439,7 +439,7 @@ def test_bind_process_redaction_seen_and_build_argv() -> None:
         {"type": "session.status", "properties": {"sessionID": "sess-1", "status": "idle"}}
     )
     deltas = [e.text for e in events if isinstance(e, AssistantMessageDeltaPayload)]
-    assert "".join(deltas) == "hello ***"
+    assert "".join(deltas) == "hello [REDACTED]"
     # Without a prepared port, build_argv allocates one and serves on it.
     argv = adapter.build_argv(_config())
     assert adapter._port is not None

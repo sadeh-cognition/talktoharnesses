@@ -146,8 +146,41 @@ async def release_stream_db() -> None:
         await close_idle_db()
 
 
+class _StreamConnection:
+    """When a stream gives its database connection back.
+
+    Where streams keep their connection (``_keeps_connection_while_streaming``),
+    it stays open while events come and goes back once the stream has been
+    quiet for a keepalive interval, and when it ends: only streams with recent
+    events hold a connection, never every open one. Elsewhere every replay
+    gives it back.
+    """
+
+    def __init__(self) -> None:
+        self._keeps = _keeps_connection_while_streaming()
+        self._open = self._keeps
+
+    async def after_replay(self) -> None:
+        if self._keeps:
+            self._open = True
+        else:
+            await close_idle_db()
+
+    async def on_quiet(self) -> None:
+        if self._open:
+            self._open = False
+            await close_idle_db()
+
+    async def close(self) -> None:
+        if self._open:
+            self._open = False
+            with contextlib.suppress(Exception):
+                await close_idle_db()
+
+
 async def _replay_and_release(
     service: TalkToHarnessesService,
+    connection: _StreamConnection,
     *,
     owner_id: str,
     conversation_id: UUID,
@@ -161,7 +194,7 @@ async def _replay_and_release(
             after=after,
         )
     finally:
-        await release_stream_db()
+        await connection.after_replay()
 
 
 async def iter_sse(
@@ -181,17 +214,14 @@ async def iter_sse(
 
     subscription = cast(AsyncIterator[ConversationWakeup], subscribe(conversation_id))
     last_sent = last_event_id
-    # Where replays leave their connection open, the stream gives it back once
-    # it has been quiet for a keepalive interval and when it ends: only streams
-    # with recent events hold a connection, never every open one.
-    keeps_connection = _keeps_connection_while_streaming()
-    connection_open = keeps_connection
+    connection = _StreamConnection()
     try:
         # Open subscription before reading replay state (close race).
         aiter = subscription.__aiter__()
 
         frames, last_sent, deleted = await _replay_and_release(
             service,
+            connection,
             owner_id=owner_id,
             conversation_id=conversation_id,
             after=last_event_id,
@@ -206,18 +236,16 @@ async def iter_sse(
             try:
                 wakeup = await asyncio.wait_for(aiter.__anext__(), timeout=_KEEPALIVE_S)
             except TimeoutError:
-                if connection_open:
-                    connection_open = False
-                    await close_idle_db()
+                await connection.on_quiet()
                 yield _keepalive_frame()
                 continue
             except StopAsyncIteration:
                 break
             if wakeup.sequence <= last_sent:
                 continue
-            connection_open = keeps_connection
             frames, last_sent, deleted = await _replay_and_release(
                 service,
+                connection,
                 owner_id=owner_id,
                 conversation_id=conversation_id,
                 after=last_sent,
@@ -229,9 +257,7 @@ async def iter_sse(
     except asyncio.CancelledError:
         raise
     finally:
-        if connection_open:
-            with contextlib.suppress(Exception):
-                await close_idle_db()
+        await connection.close()
         aclose = getattr(subscription, "aclose", None)
         if callable(aclose):
             with contextlib.suppress(Exception):

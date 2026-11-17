@@ -43,11 +43,10 @@ from tth_codex.harness.schemas import (
     CodexTurnCompleted,
     parse_codex_notification,
 )
-from tth_codex.shared.redaction import StreamingTextRedactor
+from tth_codex.shared.redaction import redact
+from tth_codex.shared.streamed_text import StreamedText
 
 _NS = UUID("b8d4f0a2-3c5e-4f7a-9b1d-2e3f4a5b6c7d")
-# What a redacted secret reads as in everything this adapter publishes.
-_REDACTED = "***"
 
 _ITEM_TOOL_NAMES = {"command": "commandExecution", "file": "fileChange"}
 # What Codex names an overloaded provider in a failed turn's ``codexErrorInfo``.
@@ -90,14 +89,12 @@ class CodexNormalizer:
         self._active_turn_id: UUID | None = None
         self._resync_mode = False
         self._message_id: UUID | None = None
-        self._message_text = ""
-        self._message_redactor = StreamingTextRedactor()
+        self._message_text = StreamedText()
         # Counts the message deltas Codex sent this turn; a published delta
         # carries its count as its sequence.
         self._message_seq = 0
         self._reasoning_id: UUID | None = None
-        self._reasoning_text = ""
-        self._reasoning_redactor = StreamingTextRedactor()
+        self._reasoning_text = StreamedText()
         self._tools: dict[str, UUID] = {}
         self._tool_names: dict[str, str] = {}
         self._seen_native_ids: set[str] = set()
@@ -117,10 +114,10 @@ class CodexNormalizer:
     def begin_turn(self, turn_id: UUID) -> None:
         self._active_turn_id = turn_id
         self._message_id = None
-        self._message_text = ""
+        self._message_text = StreamedText()
         self._message_seq = 0
         self._reasoning_id = None
-        self._reasoning_text = ""
+        self._reasoning_text = StreamedText()
         self._has_assistant_message = False
         self._usage.reset()
         self._usage_baseline = None
@@ -204,7 +201,7 @@ class CodexNormalizer:
         events: list[HarnessEvent] = []
         if self._message_id is None:
             self._message_id = _stable_uuid(message_key)
-            self._message_redactor = self._redactor()
+            self._message_text = self._streamed()
             self._has_assistant_message = True
             events.append(
                 AssistantMessageStartedPayload(
@@ -214,7 +211,7 @@ class CodexNormalizer:
             )
         self._message_seq = sequence
         self._seen_offsets.add(offset_key)
-        events.extend(self._message_text_delta(self._message_redactor.feed(note.delta), sequence))
+        events.extend(self._message_text_delta(self._message_text.feed(note.delta), sequence))
         return events
 
     def _message_text_delta(self, text: str, sequence: int) -> list[HarnessEvent]:
@@ -222,7 +219,6 @@ class CodexNormalizer:
         assert self._active_turn_id is not None and self._message_id is not None
         if not text:
             return []
-        self._message_text += text
         return [
             AssistantMessageDeltaPayload(
                 turn_id=self._active_turn_id,
@@ -238,14 +234,14 @@ class CodexNormalizer:
         events: list[HarnessEvent] = []
         if self._reasoning_id is None:
             self._reasoning_id = _stable_uuid(f"reason:{note.item_id}")
-            self._reasoning_redactor = self._redactor()
+            self._reasoning_text = self._streamed()
             events.append(
                 ReasoningStartedPayload(
                     turn_id=self._active_turn_id,
                     reasoning_id=self._reasoning_id,
                 )
             )
-        events.extend(self._reasoning_text_delta(self._reasoning_redactor.feed(note.delta)))
+        events.extend(self._reasoning_text_delta(self._reasoning_text.feed(note.delta)))
         return events
 
     def _reasoning_text_delta(self, text: str) -> list[HarnessEvent]:
@@ -253,7 +249,6 @@ class CodexNormalizer:
         assert self._active_turn_id is not None and self._reasoning_id is not None
         if not text:
             return []
-        self._reasoning_text += text
         return [
             ReasoningDeltaPayload(
                 turn_id=self._active_turn_id,
@@ -388,39 +383,35 @@ class CodexNormalizer:
         assert self._active_turn_id is not None
         events: list[HarnessEvent] = []
         if self._reasoning_id is not None:
-            # What the redactor held back in case a secret went on is published first.
-            events.extend(self._reasoning_text_delta(self._reasoning_redactor.flush()))
+            # What was held back in case a secret went on is published first.
+            events.extend(self._reasoning_text_delta(self._reasoning_text.complete()))
             events.append(
                 ReasoningCompletedPayload(
                     turn_id=self._active_turn_id,
                     reasoning_id=self._reasoning_id,
-                    text=self._reasoning_text,
+                    text=self._reasoning_text.text,
                 )
             )
             self._reasoning_id = None
-            self._reasoning_text = ""
+            self._reasoning_text = StreamedText()
         if self._message_id is not None:
             events.extend(
-                self._message_text_delta(self._message_redactor.flush(), self._message_seq + 1)
+                self._message_text_delta(self._message_text.complete(), self._message_seq + 1)
             )
             events.append(
                 AssistantMessageCompletedPayload(
                     turn_id=self._active_turn_id,
                     message_id=self._message_id,
-                    text=self._message_text,
+                    text=self._message_text.text,
                 )
             )
             self._message_id = None
-            self._message_text = ""
+            self._message_text = StreamedText()
         return events
 
-    def _redactor(self) -> StreamingTextRedactor:
-        """Redacts a stream chunk by chunk, a secret split across chunks included."""
-        return StreamingTextRedactor(self._redaction_patterns, replacement=_REDACTED)
+    def _streamed(self) -> StreamedText:
+        """A new message's or reasoning's text, redacted as it streams."""
+        return StreamedText(self._redaction_patterns)
 
     def _redact(self, text: str) -> str:
-        out = text
-        for pattern in self._redaction_patterns:
-            if pattern:
-                out = out.replace(pattern, _REDACTED)
-        return out
+        return redact(text, self._redaction_patterns)

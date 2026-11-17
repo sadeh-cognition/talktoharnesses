@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -47,6 +47,7 @@ from talktoharnesses.domain import (
     submit_turn,
     update_interaction_draft,
 )
+from talktoharnesses.domain.events import ProviderWarningPayload
 from talktoharnesses.domain.models import (
     ApprovalRequestPayload,
     Command,
@@ -57,6 +58,8 @@ from talktoharnesses.domain.models import (
 )
 from talktoharnesses.domain.transitions import (
     ConversationState,
+    append_events,
+    append_supervision_events,
     runtime_idle,
     switch_in_flight,
 )
@@ -120,6 +123,18 @@ def _approval(state: ConversationState, **request: Any) -> PendingInteraction:
         request=ApprovalRequestPayload(**request),
         created_at=_now(),
     )
+
+
+def test_a_supervision_event_is_recorded_without_counting_as_activity() -> None:
+    state = _idle()
+    later = _now() + timedelta(minutes=2)
+    warning = ProviderWarningPayload(message="silent", code="provider_silence")
+    supervised, (event,) = append_supervision_events(state, later, [warning])
+    assert event.sequence == state.conversation.next_event_sequence
+    assert supervised.conversation.version == state.conversation.version + 1
+    assert supervised.conversation.updated_at == state.conversation.updated_at
+    active, _ = append_events(state, later, [warning])
+    assert active.conversation.updated_at == later
 
 
 def test_submit_queues_when_idle() -> None:

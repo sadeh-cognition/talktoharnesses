@@ -751,7 +751,9 @@ def test_command_item_is_named_as_a_tool_and_carries_its_command_as_an_argument(
     started = normalizer.on_notification(coerced)
     requested = next(e for e in started if isinstance(e, ToolRequestedPayload))
     assert requested.tool_name == "commandExecution"
-    assert requested.arguments == {"command": "/bin/bash -lc 'rg -n *** agentbahn/workflows'"}
+    assert requested.arguments == {
+        "command": "/bin/bash -lc 'rg -n [REDACTED] agentbahn/workflows'"
+    }
     assert [e.tool_name for e in started if isinstance(e, ToolStartedPayload)] == [
         "commandExecution"
     ]

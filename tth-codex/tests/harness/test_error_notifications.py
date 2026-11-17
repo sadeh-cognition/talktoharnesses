@@ -202,8 +202,8 @@ async def test_failed_turn_and_warning_messages_are_redacted() -> None:
     await adapter._handle_native_event(_failed_turn({"message": error.message}))
 
     assert isinstance(warning, ProviderWarningPayload)
-    assert warning.message == "401 for key ***"
-    assert _failed(adapter).message == "401 for key ***"
+    assert warning.message == "401 for key [REDACTED]"
+    assert _failed(adapter).message == "401 for key [REDACTED]"
 
 
 class _FailingHandle:
@@ -262,4 +262,4 @@ async def test_a_failed_stream_message_is_redacted() -> None:
 
     await adapter._consume_stream(_FailingHandle(RuntimeError("bad header SECRET")))
 
-    assert _failed(adapter).message == "bad header ***"
+    assert _failed(adapter).message == "bad header [REDACTED]"

@@ -164,7 +164,7 @@ def test_adjacent_text_blocks_sent_joined_as_one_block_are_published_once() -> N
     events += finish(n)
     (message,) = streamed_items(events, "message")
     # The secret ran from one block into the next and is redacted all the same.
-    assert message.appended == message.completed == "Cited: *** is public."
+    assert message.appended == message.completed == "Cited: [REDACTED] is public."
     assert len(message.deltas) > 1
 
 
@@ -256,9 +256,9 @@ def test_a_block_that_stopped_takes_no_more_text_from_its_stream() -> None:
         block_stop(0),
         text_delta(0, "ignored"),
     )
-    # A complete text longer than a block that ended is a different text.
+    # Its complete text goes on from what streamed: the rest is published.
     events += feed(n, assistant("msg_1", text_block("Hello")))
-    assert _texts(events) == ["Hel"]
+    assert _texts(events) == ["Hel", "lo"]
     assert _message(finish(n)).text == "Hello"
 
 
@@ -317,8 +317,8 @@ def test_a_subagent_s_messages_are_published_whole_and_leave_the_stream_alone() 
         assistant("msg_1", text_block("Main thread.")),
     )
     assert _texts(events) == ["Main ", "[sub] ", "thread."]
-    # The message keeps the order its text was published in.
-    assert _message(finish(n)).text == "Main [sub] thread."
+    # The completion keeps each block's text whole, in the order the blocks started.
+    assert _message(finish(n)).text == "Main thread.[sub] "
 
 
 def test_a_stream_joined_halfway_waits_for_its_complete_message() -> None:
@@ -371,8 +371,8 @@ def test_a_secret_split_across_deltas_is_redacted_as_in_a_whole_block() -> None:
     )
     events += finish(n)
     assert all("SECRETKEY" not in getattr(e, "text", "") for e in events)
-    assert "".join(_thoughts(events)) == _reasoning(events).text == "it reads *** there"
-    assert "".join(_texts(events)) == _message(events).text == "the key *** is set"
+    assert "".join(_thoughts(events)) == _reasoning(events).text == "it reads [REDACTED] there"
+    assert "".join(_texts(events)) == _message(events).text == "the key [REDACTED] is set"
 
 
 def test_a_block_that_starts_with_text_streams_it() -> None:

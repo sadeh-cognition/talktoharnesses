@@ -70,7 +70,7 @@ def test_thinking_tool_result_and_terminal_variants() -> None:
         )
     )
     assert any(isinstance(e, ReasoningStartedPayload) for e in events)
-    assert any(isinstance(e, ReasoningDeltaPayload) and "***" in e.text for e in events)
+    assert any(isinstance(e, ReasoningDeltaPayload) and "[REDACTED]" in e.text for e in events)
     assert any(isinstance(e, AssistantMessageDeltaPayload) for e in events)
     assert any(isinstance(e, ToolRequestedPayload) for e in events)
 
@@ -174,10 +174,10 @@ def test_thinking_tool_result_and_terminal_variants() -> None:
             "There's an issue with the selected model (claude-x). It may not "
             "exist or you may not have access to it. token SECRET",
             "There's an issue with the selected model (claude-x). It may not "
-            "exist or you may not have access to it. token ***",
+            "exist or you may not have access to it. token [REDACTED]",
         ),
         (["boom", "bang"], "ignored", "boom; bang"),
-        (["boom SECRET"], None, "boom ***"),
+        (["boom SECRET"], None, "boom [REDACTED]"),
         (None, None, "claude turn failed"),
         ([], "", "claude turn failed"),
         # Blank entries and blank text name no reason.
@@ -248,7 +248,7 @@ def test_a_turn_failed_outside_its_result_has_its_message_redacted() -> None:
 
     failed = events[-1]
     assert isinstance(failed, TurnFailedPayload)
-    assert failed.message == "bad header ***"
+    assert failed.message == "bad header [REDACTED]"
 
 
 _MODEL_NOT_FOUND = (

@@ -92,6 +92,7 @@ VENDORED_SOURCE: dict[str, bool] = {
     "shared/questions.py": False,
     "shared/redaction.py": False,
     "shared/sse_decoder.py": False,
+    "shared/streamed_text.py": False,
     "sse.py": False,
     "telemetry.py": False,
     "testing.py": True,
@@ -110,6 +111,7 @@ VENDORED_TESTS: dict[str, bool] = {
     "test_process_bound.py": False,
     "test_split_sessions.py": False,
     "test_streaming_contract.py": False,
+    "test_streamed_text.py": False,
     "test_telemetry.py": False,
 }
 
