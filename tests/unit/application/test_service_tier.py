@@ -17,7 +17,7 @@ from talktoharnesses.providers.effort import effective_service_tiers, validate_s
 FAST = HarnessServiceTierInfo(id="priority", label="Fast", description="1.5x speed")
 CAPABILITIES = HarnessCapabilities(
     kind=HarnessKind.CODEX,
-    version="0.163.0",
+    version="0.169.0",
     models=(
         HarnessModelInfo(id="gpt-fast", service_tiers=(FAST,)),
         HarnessModelInfo(id="gpt-plain", service_tiers=()),

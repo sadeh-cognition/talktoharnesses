@@ -30,6 +30,13 @@ read and follow the relevant linked guidance:
 - [HTTP API map](llm-wiki/wiki/maps/http-api.md)
 - [Testing guidelines](llm-wiki/wiki/operations/testing-guidelines.md)
 
+## Harness version bumps
+
+A change that bumps a harness's SDK or CLI is done only once that kind's live
+gate passes on an image built with the new version. Follow
+[Harness version bumps](llm-wiki/wiki/operations/testing-guidelines.md#harness-version-bumps)
+in the testing guidelines.
+
 ## LLM wiki
 
 The LLM wiki connects approved product intent to architecture, implementation,

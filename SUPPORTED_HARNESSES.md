@@ -51,8 +51,8 @@ are accepted; `latest_verified` is advisory only.
 ## Codex
 
 - Adapter version: `2026.8.5`
-- Floor: SDK `0.163.0` + `openai-codex-cli-bin` `0.163.0` (exact) on linux
-- Latest verified: `codex-openai-codex-0.163.0` on linux
+- Floor: SDK `0.169.0` + `openai-codex-cli-bin` `0.169.0` (exact) on linux
+- Latest verified: `codex-openai-codex-0.169.0` on linux
 - Models and efforts are discovered at probe from the installed CLI.
 - Modes: `read_only`, `workspace_write` and `full_access`, applied as the sandbox level.
 
