@@ -20,6 +20,7 @@ from talktoharnesses.domain.models import (
     HarnessConfiguration,
     HarnessMcpHeader,
     HarnessMcpServer,
+    TurnSummaryQuery,
 )
 
 # Request models are non-strict so JSON strings coerce to enums.
@@ -186,6 +187,12 @@ class SubmitTurnBody(BaseModel):
             "For Cursor, the session baseline is restored before the next turn without an override."
         ),
     )
+
+
+class TurnSummaryQueryBody(TurnSummaryQuery):
+    """``POST /turns/query``: the domain query with JSON coercion."""
+
+    model_config = _REQUEST
 
 
 class EditQueuedPromptBody(BaseModel):

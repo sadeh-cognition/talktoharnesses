@@ -410,6 +410,59 @@ async def test_list_search_and_history_pages() -> None:
 
 
 @pytest.mark.asyncio
+async def test_turn_summaries_and_conversation_usage_over_memory_persistence() -> None:
+    from talktoharnesses.domain import TokenTotals, TurnSummaryQuery
+    from talktoharnesses.domain.events import CostUpdatedPayload, UsageUpdatedPayload
+
+    service, p, _pub = grok_service(_now)
+    config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws", model="g")
+    h = await service.create_harness("owner", name="h", configuration=config)
+    cid = (await service.create_conversation("owner", h.id)).detail.conversation.id
+    result = await service.submit_turn("owner", cid, prompt="Find the NEEDLE", idempotency_key="k")
+    turn_id = result.turn.id
+    p._apply_events_to_projections(
+        cid,
+        [
+            ConversationEvent(
+                conversation_id=cid,
+                sequence=90 + index,
+                timestamp=_now(),
+                type=payload.type,
+                payload=payload,
+            )
+            for index, payload in enumerate(
+                (
+                    UsageUpdatedPayload(turn_id=turn_id, input_tokens=7, output_tokens=2),
+                    CostUpdatedPayload(turn_id=turn_id, cost="0.02", currency="USD"),
+                )
+            )
+        ],
+    )
+
+    def query(**fields: Any) -> TurnSummaryQuery:
+        return TurnSummaryQuery(conversation_ids=(cid, uuid4()), **fields)
+
+    page = await service.query_turn_summaries("owner", query(text="needle"))
+    [summary] = page.items
+    assert (summary.id, summary.prompt, summary.model) == (turn_id, "Find the NEEDLE", "g")
+    assert summary.usage is not None and summary.usage.cost == "0.02"
+    assert summary.harness_kind is HarnessKind.GROK and page.has_more is False
+    assert (await service.query_turn_summaries("owner", query(text="hay"))).items == ()
+    assert (await service.query_turn_summaries("other", query())).items == ()
+    assert (await service.query_turn_summaries("owner", query(before=_now()))).items == ()
+
+    [usage] = await service.conversation_usage("owner", [cid, uuid4()])
+    assert (usage.turns, usage.reported_turns) == (1, 1)
+    assert usage.tokens == TokenTotals(input_tokens=7, output_tokens=2)
+    assert [(cost.currency, cost.amount) for cost in usage.costs] == [("USD", "0.02")]
+    assert usage.uncosted_tokens == TokenTotals()
+    assert await service.conversation_usage("owner", []) == ()
+    with pytest.raises(DomainError) as excinfo:
+        await service.conversation_usage("owner", [uuid4() for _ in range(201)])
+    assert excinfo.value.code is ErrorCode.INVALID_STATE
+
+
+@pytest.mark.asyncio
 async def test_rule_facade_projection_matches_persistence_projection() -> None:
     from talktoharnesses.domain import PrincipalGlobalRuleScope
 

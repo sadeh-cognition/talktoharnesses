@@ -26,7 +26,7 @@ from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxP
 
 from talktoharnesses import __version__
 from talktoharnesses._sse import SseDecoder
-from talktoharnesses.domain.enums import ApprovalDecision, ErrorCode
+from talktoharnesses.domain.enums import ApprovalDecision, ErrorCode, HarnessKind, TurnStatus
 from talktoharnesses.domain.events import (
     ConversationEvent,
     ConversationMetadataChangedPayload,
@@ -40,6 +40,7 @@ from talktoharnesses.domain.models import (
     ConversationSearchHit,
     ConversationShell,
     ConversationSnapshot,
+    ConversationUsage,
     ErrorProjection,
     HarnessConfiguration,
     HarnessModeInfo,
@@ -59,6 +60,7 @@ from talktoharnesses.domain.models import (
     TokenProjection,
     ToolProjection,
     TurnProjection,
+    TurnSummaries,
 )
 from talktoharnesses.domain.transcripts import TranscriptDocument
 
@@ -88,6 +90,7 @@ _PAGE_HARNESS = TypeAdapter(Page[HarnessProjection])
 _PAGE_CONVERSATION = TypeAdapter(Page[ConversationShell])
 _PAGE_SEARCH = TypeAdapter(Page[ConversationSearchHit])
 _PAGE_TURN = TypeAdapter(Page[TurnProjection])
+_CONVERSATION_USAGE = TypeAdapter(tuple[ConversationUsage, ...])
 _PAGE_MESSAGE = TypeAdapter(Page[MessageProjection])
 _PAGE_TOOL = TypeAdapter(Page[ToolProjection])
 _PAGE_PLAN = TypeAdapter(Page[PlanProjection])
@@ -830,6 +833,72 @@ class AsyncTalkToHarnessesClient:
             timeout=timeout,
         )
         return _PAGE_TURN.validate_json(response.content)
+
+    async def query_turns(
+        self,
+        *,
+        conversation_ids: Collection[UUID],
+        before: datetime | None = None,
+        before_id: UUID | None = None,
+        since: datetime | None = None,
+        statuses: Collection[TurnStatus | str] | None = None,
+        harness_kinds: Collection[HarnessKind | str] | None = None,
+        models: Collection[str] | None = None,
+        text: str | None = None,
+        limit: int = 50,
+        timeout: _Timeout = _UNSET,
+    ) -> TurnSummaries:
+        """Read turns across conversations, newest first (``created_at``, then id).
+
+        Ids that are not the owner's or are deleted are ignored (at most 1000).
+        Continue a page with ``before``/``before_id`` set to its last item's
+        ``created_at``/``id``. An empty ``conversation_ids`` returns no turns
+        without a request.
+        """
+        if not conversation_ids:
+            return TurnSummaries()
+        body: dict[str, Any] = {
+            "conversation_ids": [str(cid) for cid in conversation_ids],
+            "limit": limit,
+        }
+        if before is not None:
+            body["before"] = before.isoformat()
+        if before_id is not None:
+            body["before_id"] = str(before_id)
+        if since is not None:
+            body["since"] = since.isoformat()
+        if statuses is not None:
+            body["statuses"] = [TurnStatus(status).value for status in statuses]
+        if harness_kinds is not None:
+            body["harness_kinds"] = [HarnessKind(kind).value for kind in harness_kinds]
+        if models is not None:
+            body["models"] = list(models)
+        if text is not None:
+            body["text"] = text
+        response = await self._request(
+            "POST", "turns/query", accepted=200, json=body, timeout=timeout
+        )
+        return self._parse_model(TurnSummaries, response)
+
+    async def conversation_usage(
+        self,
+        ids: Collection[UUID],
+        *,
+        timeout: _Timeout = _UNSET,
+    ) -> tuple[ConversationUsage, ...]:
+        """Turn counts and summed usage of the owner's conversations among ``ids``
+        (at most 200); others are left out. An empty ``ids`` returns ``()``
+        without a request."""
+        if not ids:
+            return ()
+        response = await self._request(
+            "GET",
+            "conversations/usage",
+            accepted=200,
+            params={"ids": [str(cid) for cid in ids]},
+            timeout=timeout,
+        )
+        return _CONVERSATION_USAGE.validate_json(response.content)
 
     async def page_messages(
         self,

@@ -25,6 +25,7 @@ from talktoharnesses.django.api.schemas import (
     SteerBody,
     SubmitTurnBody,
     SwitchHarnessBody,
+    TurnSummaryQueryBody,
 )
 from talktoharnesses.django.api.sse import iter_sse, parse_last_event_id
 from talktoharnesses.django.asgi import get_service
@@ -37,6 +38,7 @@ from talktoharnesses.domain.models import (
     ConversationSearchHit,
     ConversationShell,
     ConversationSnapshot,
+    ConversationUsage,
     HarnessModeInfo,
     HarnessModelInfo,
     HarnessProbeProjection,
@@ -53,6 +55,7 @@ from talktoharnesses.domain.models import (
     TokenProjection,
     ToolProjection,
     TurnProjection,
+    TurnSummaries,
 )
 from talktoharnesses.domain.transcripts import TranscriptDocument
 
@@ -266,6 +269,17 @@ async def search_conversations(
     return await get_service().search_conversations(_owner(request), q, cursor=cursor, limit=limit)
 
 
+# Registered before ``/conversations/{conversation_id}`` so "usage" is not read as an id.
+@router.get("/conversations/usage", response=list[ConversationUsage])
+async def conversation_usage(
+    request: HttpRequest,
+    ids: Query[list[UUID]],
+) -> list[ConversationUsage]:
+    """Turn counts and summed usage of the owner's conversations among ``ids``
+    (at most 200); ids not owned or deleted are left out."""
+    return list(await get_service().conversation_usage(_owner(request), ids))
+
+
 @router.get("/conversations/{conversation_id}", response=ConversationSnapshot)
 async def get_conversation(request: HttpRequest, conversation_id: UUID) -> ConversationSnapshot:
     return await get_service().get_conversation(_owner(request), conversation_id)
@@ -374,6 +388,12 @@ async def page_turns(
     return await get_service().page_turns(
         _owner(request), conversation_id, cursor=cursor, limit=limit
     )
+
+
+@router.post("/turns/query", response=TurnSummaries)
+async def query_turns(request: HttpRequest, body: TurnSummaryQueryBody) -> TurnSummaries:
+    """Read turns across the owner's conversations, newest first; changes no state."""
+    return await get_service().query_turn_summaries(_owner(request), body)
 
 
 @router.get("/conversations/{conversation_id}/messages", response=Page[MessageProjection])

@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/interface
   - audience/developer
-last_verified: 2026-08-20
-verified_against_commit: bb3d2b755500fc663816d6cbd1a7cd7947a8920b
+last_verified: 2026-11-17
+verified_against_commit: 7196865
 ---
 
 # Python Application Facade
@@ -18,6 +18,13 @@ verified_against_commit: bb3d2b755500fc663816d6cbd1a7cd7947a8920b
 Public application exports are `TalkToHarnessesService`, `Persistence`, `CommittedEventBroker`, `CommittedEventPublisher`, `ConversationWakeup`, and `StreamingTextRedactor`.
 
 The service requires a persistence implementation to execute turns. It owns command processing, worker coordination, interaction brokering, search, retention preview, transcript import/export, and committed event publish.
+
+Two owner-scoped reads span conversations: `query_turn_summaries(owner_id,
+TurnSummaryQuery)` returns `TurnSummaries`, and `conversation_usage(owner_id,
+ids)` returns a `ConversationUsage` per owned, non-deleted conversation (at
+most 200 ids). `Persistence` declares both; the Django persistence reads the
+projection rows and sums costs with `Decimal` in
+`application/usage_totals.py`, which the in-memory test double shares.
 
 ## Related
 

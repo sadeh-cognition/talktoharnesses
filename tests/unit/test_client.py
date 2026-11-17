@@ -35,6 +35,8 @@ from talktoharnesses.domain import (
     ConversationShell,
     ConversationSnapshot,
     ConversationStatus,
+    ConversationUsage,
+    CostTotal,
     ExactArgvMatcher,
     HarnessCapabilities,
     HarnessConfiguration,
@@ -60,6 +62,7 @@ from talktoharnesses.domain import (
     SubmitTurnResult,
     SyncProjection,
     TokenProjection,
+    TokenTotals,
     ToolOutcome,
     ToolProjection,
     TranscriptDocument,
@@ -67,6 +70,9 @@ from talktoharnesses.domain import (
     TranscriptTurn,
     TurnProjection,
     TurnStatus,
+    TurnSummaries,
+    TurnSummary,
+    TurnUsageProjection,
 )
 from talktoharnesses.domain.events import ConversationMetadataChangedPayload
 
@@ -1633,3 +1639,76 @@ def _tls_context_of(client: AsyncTalkToHarnessesClient) -> object:
     its transport's pool, and offers no public way to read it back)."""
     transport = cast(Any, client)._client._transport
     return transport._pool._ssl_context
+
+
+@pytest.mark.asyncio
+async def test_query_turns_and_conversation_usage(handler: RecordingHandler) -> None:
+    async with _mock_client(handler) as client:
+        sent = len(handler.requests)
+        assert await client.query_turns(conversation_ids=()) == TurnSummaries()
+        assert await client.conversation_usage([]) == ()
+        assert len(handler.requests) == sent
+
+        summary = TurnSummary(
+            id=_TURN_ID,
+            conversation_id=_CONV_ID,
+            status=TurnStatus.COMPLETED,
+            created_at=_NOW,
+            prompt="hi",
+            tool_calls=2,
+            usage=TurnUsageProjection(input_tokens=3, cost="0.5", currency="USD"),
+            harness_kind=HarnessKind.GROK,
+            model="grok-4",
+        )
+        handler.respond(200, TurnSummaries(items=(summary,), has_more=True))
+        page = await client.query_turns(
+            conversation_ids=[_CONV_ID],
+            before=_NOW,
+            before_id=_TURN_ID,
+            since=_NOW - timedelta(days=1),
+            statuses=[TurnStatus.COMPLETED, "failed"],
+            harness_kinds=["grok"],
+            models=["grok-4"],
+            text="hi",
+            limit=10,
+        )
+        assert page.items == (summary,) and page.has_more is True
+        request = handler.requests[-1]
+        assert request.method == "POST"
+        _assert_url(request, "turns/query")
+        assert json.loads(request.content) == {
+            "conversation_ids": [str(_CONV_ID)],
+            "before": _NOW.isoformat(),
+            "before_id": str(_TURN_ID),
+            "since": (_NOW - timedelta(days=1)).isoformat(),
+            "statuses": ["completed", "failed"],
+            "harness_kinds": ["grok"],
+            "models": ["grok-4"],
+            "text": "hi",
+            "limit": 10,
+        }
+
+        handler.respond(200, TurnSummaries())
+        await client.query_turns(conversation_ids=[_CONV_ID])
+        assert json.loads(handler.requests[-1].content) == {
+            "conversation_ids": [str(_CONV_ID)],
+            "limit": 50,
+        }
+
+        usage = ConversationUsage(
+            conversation_id=_CONV_ID,
+            turns=2,
+            first_turn_at=_NOW,
+            last_turn_at=_NOW,
+            reported_turns=1,
+            tokens=TokenTotals(input_tokens=3),
+            costs=(CostTotal(currency="USD", amount="0.5"),),
+            uncosted_tokens=TokenTotals(),
+        )
+        handler.respond(200, [usage.model_dump(mode="json")])
+        other = uuid4()
+        assert await client.conversation_usage([_CONV_ID, other]) == (usage,)
+        request = handler.requests[-1]
+        assert request.method == "GET"
+        _assert_url(request, "conversations/usage")
+        assert request.url.params.get_list("ids") == [str(_CONV_ID), str(other)]

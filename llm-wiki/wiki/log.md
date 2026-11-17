@@ -2623,3 +2623,18 @@ and the command-processor answer tests keep their names in
   logic is vendored, `tth-types` keeps wire schemas and the test-time
   streaming contract; the drift check requires the probe handoff test too.
 - Evidence baseline: `132a8e9` plus the working tree of `feature/snappy-chat`.
+
+## [2026-11-17] implement | Turn summaries and conversation usage across conversations
+
+- New reads for a traces view that must not copy TTH's data: `POST /turns/query`
+  (turns of many conversations, newest first, with prompt, tool-call count,
+  usage and the conversation's harness kind and model) and
+  `GET /conversations/usage` (turn counts, token sums and per-currency costs).
+  No new table, index or migration.
+- Updated [HTTP API map](maps/http-api.md), [HTTP and SSE API](interfaces/http-and-sse-api.md),
+  [Official HTTP client interface](interfaces/official-http-client.md) and
+  [Python application facade](interfaces/python-application-facade.md).
+- Evidence: `src/talktoharnesses/django/persistence.py`,
+  `src/talktoharnesses/application/usage_totals.py`, `tests/test_turn_summaries.py`,
+  `tests/unit/django/test_api.py`, `tests/unit/test_client.py`.
+- Evidence baseline: `7196865` plus the working tree of `feature/traces`.

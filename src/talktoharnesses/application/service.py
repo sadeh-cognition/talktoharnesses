@@ -50,6 +50,7 @@ from talktoharnesses.domain.models import (
     ConversationSearchHit,
     ConversationShell,
     ConversationSnapshot,
+    ConversationUsage,
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessInstance,
@@ -71,6 +72,8 @@ from talktoharnesses.domain.models import (
     ToolProjection,
     Turn,
     TurnProjection,
+    TurnSummaries,
+    TurnSummaryQuery,
     UserRuleScope,
     VersionAdvisory,
 )
@@ -887,6 +890,25 @@ class TalkToHarnessesService:
         return await self._persistence.page_turns(
             conversation_id, owner_id, cursor=cursor, limit=limit
         )
+
+    async def query_turn_summaries(self, owner_id: str, query: TurnSummaryQuery) -> TurnSummaries:
+        """Turns across the owner's conversations, newest first, with each
+        turn's prompt, tool-call count, usage and conversation harness/model."""
+        return await self._persistence.query_turn_summaries(owner_id, query)
+
+    async def conversation_usage(
+        self, owner_id: str, conversation_ids: Collection[UUID]
+    ) -> tuple[ConversationUsage, ...]:
+        """Turn counts and summed usage of the owner's conversations among the ids."""
+        if len(conversation_ids) > MAX_PAGE_SIZE:
+            raise DomainError(
+                ErrorCode.INVALID_STATE,
+                f"at most {MAX_PAGE_SIZE} conversation ids per request",
+                details={"ids": len(conversation_ids)},
+            )
+        if not conversation_ids:
+            return ()
+        return await self._persistence.conversation_usage(owner_id, conversation_ids)
 
     async def page_messages(
         self,

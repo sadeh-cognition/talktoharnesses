@@ -18,6 +18,7 @@ from talktoharnesses.django.models import (
     PlanRecord,
     ToolRecord,
     TurnRecord,
+    UsageRecordRow,
 )
 from talktoharnesses.domain.enums import (
     ActivityStatus,
@@ -49,6 +50,8 @@ from talktoharnesses.domain.models import (
     StructuredQuestionPayload,
     ToolProjection,
     TurnProjection,
+    TurnSummary,
+    TurnUsageProjection,
 )
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
@@ -117,6 +120,39 @@ def turn_from_row(row: TurnRecord) -> TurnProjection:
         started_at=row.started_at,
         completed_at=row.completed_at,
         terminal_reason=row.terminal_reason,
+    )
+
+
+def usage_from_row(row: UsageRecordRow) -> TurnUsageProjection:
+    return TurnUsageProjection(
+        input_tokens=row.input_tokens,
+        output_tokens=row.output_tokens,
+        total_tokens=row.total_tokens,
+        cached_input_tokens=row.cached_input_tokens,
+        cost=row.cost,
+        currency=row.currency,
+    )
+
+
+def turn_summary_from_row(row: TurnRecord, *, prompt: str, tool_calls: int) -> TurnSummary:
+    """Map a turn row selected with its usage row and annotated with the
+    conversation's ``summary_harness_kind`` and ``summary_model``."""
+    # The reverse one-to-one raises (an AttributeError) when the turn has no row.
+    usage = cast(UsageRecordRow | None, getattr(row, "usagerecordrow", None))
+    harness_kind = cast(str | None, getattr(row, "summary_harness_kind", None))
+    return TurnSummary(
+        id=row.turn_id,
+        conversation_id=_uuid_attr(row, "conversation_id"),
+        status=TurnStatus(row.status),
+        created_at=row.created_at,
+        started_at=row.started_at,
+        completed_at=row.completed_at,
+        terminal_reason=row.terminal_reason,
+        prompt=prompt,
+        tool_calls=tool_calls,
+        usage=usage_from_row(usage) if usage is not None else None,
+        harness_kind=HarnessKind(harness_kind) if harness_kind else None,
+        model=cast(str | None, getattr(row, "summary_model", None)),
     )
 
 

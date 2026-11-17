@@ -271,6 +271,86 @@ def test_list_conversations_filters_by_ids(
     assert too_many.json()["code"] == "invalid_state"
 
 
+@pytest.mark.django_db(transaction=True)
+def test_turns_query_and_conversation_usage_routes(
+    service: TalkToHarnessesService, auth_header: str, user: Any, conversation_id: UUID
+) -> None:
+    owner = owner_id_for_user(user)
+    asyncio.run(
+        service.submit_turn(owner, conversation_id, prompt="Hello there", idempotency_key="q1")
+    )
+    version = ConversationAggregate.objects.get(conversation_id=conversation_id).version
+    client = Client()
+
+    assert _post_json(client, "/api/v1/turns/query", {"conversation_ids": []}).status_code == 401
+    queried = _post_json(
+        client,
+        "/api/v1/turns/query",
+        {
+            "conversation_ids": [str(conversation_id), str(uuid4())],
+            "statuses": ["queued"],
+            "harness_kinds": ["grok"],
+            "text": "hello",
+            "limit": 10,
+        },
+        HTTP_AUTHORIZATION=auth_header,
+    )
+    assert queried.status_code == 200, queried.content
+    body = queried.json()
+    assert body["has_more"] is False
+    [item] = body["items"]
+    assert (item["conversation_id"], item["status"]) == (str(conversation_id), "queued")
+    assert (item["prompt"], item["tool_calls"], item["usage"]) == ("Hello there", 0, None)
+    assert item["harness_kind"] == "grok"
+    # A read: the conversation is left as it was.
+    assert ConversationAggregate.objects.get(conversation_id=conversation_id).version == version
+
+    invalid_bodies: tuple[dict[str, Any], ...] = (
+        {"conversation_ids": []},
+        {"conversation_ids": [str(uuid4()) for _ in range(1001)]},
+        {"conversation_ids": [str(conversation_id)], "before_id": str(uuid4())},
+        {"conversation_ids": [str(conversation_id)], "unknown": 1},
+    )
+    for invalid in invalid_bodies:
+        refused = _post_json(client, "/api/v1/turns/query", invalid, HTTP_AUTHORIZATION=auth_header)
+        assert refused.status_code == 422, refused.content
+    too_long = _post_json(
+        client,
+        "/api/v1/turns/query",
+        {"conversation_ids": [str(conversation_id)], "limit": 201},
+        HTTP_AUTHORIZATION=auth_header,
+    )
+    assert too_long.status_code == 422
+    assert too_long.json()["code"] == "invalid_state"
+
+    assert client.get("/api/v1/conversations/usage", {"ids": [str(uuid4())]}).status_code == 401
+    usage = client.get(
+        "/api/v1/conversations/usage",
+        {"ids": [str(conversation_id), str(uuid4())]},
+        HTTP_AUTHORIZATION=auth_header,
+    )
+    # Not taken for ``/conversations/{conversation_id}``.
+    assert usage.status_code == 200, usage.content
+    [totals] = usage.json()
+    assert totals["conversation_id"] == str(conversation_id)
+    assert (totals["turns"], totals["reported_turns"], totals["costs"]) == (1, 0, [])
+    assert totals["tokens"] == {
+        "input_tokens": None,
+        "output_tokens": None,
+        "total_tokens": None,
+        "cached_input_tokens": None,
+    }
+    too_many = client.get(
+        "/api/v1/conversations/usage",
+        {"ids": [str(uuid4()) for _ in range(201)]},
+        HTTP_AUTHORIZATION=auth_header,
+    )
+    assert too_many.status_code == 422
+    assert too_many.json()["code"] == "invalid_state"
+    missing = client.get("/api/v1/conversations/usage", HTTP_AUTHORIZATION=auth_header)
+    assert missing.status_code == 422
+
+
 _MCP_SERVERS = [
     {
         "name": "memory",
