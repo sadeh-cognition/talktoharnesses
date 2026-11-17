@@ -147,7 +147,7 @@ async def test_probe_advertises_each_models_service_tiers(
             ]
         ),
     )
-    monkeypatch.setattr(probe_mod, "_runtime_version", lambda: "0.163.0")
+    monkeypatch.setattr(probe_mod, "_runtime_version", lambda: "0.169.0")
     caps, _release = await probe_mod.probe_codex(
         HarnessConfiguration(kind=HarnessKind.CODEX, working_directory="/tmp")
     )

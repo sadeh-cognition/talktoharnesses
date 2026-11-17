@@ -2623,3 +2623,13 @@ and the command-processor answer tests keep their names in
   logic is vendored, `tth-types` keeps wire schemas and the test-time
   streaming contract; the drift check requires the probe handoff test too.
 - Evidence baseline: `132a8e9` plus the working tree of `feature/snappy-chat`.
+
+## [2026-11-17] update | Bump Codex to 0.169.0 for GPT-6.2
+
+Against baseline `7196865` plus this working tree, the Codex split pins
+`openai-codex` and `openai-codex-cli-bin` 0.169.0, which is also its floor and
+latest verified release. Codex's servers list models by client version: the
+0.163.0 runtime was never offered `gpt-6.2-sol` or `gpt-6.2-astra`, which a
+0.169.0 client gets. No route or adapter change was needed. The Codex sandbox
+live gate passed on the 0.169.0 image with every step at its pin, its
+per-turn model step on `gpt-6.2-sol`, and no gateway denials.
