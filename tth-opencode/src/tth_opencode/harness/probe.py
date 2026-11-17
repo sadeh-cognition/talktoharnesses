@@ -23,6 +23,7 @@ from tth_types.harness import (
     HarnessModelInfo,
     HarnessProviderInfo,
 )
+from tth_types.probe_reuse import RecentProbes
 
 from tth_opencode.harness.compatibility import (
     OpenCodeReleaseRecord,
@@ -39,14 +40,7 @@ logger = logging.getLogger(__name__)
 _AGENT_HEADER = re.compile(r"(?P<name>\S+) \((?P<mode>primary|subagent|all)\)")
 
 
-# A session start probes twice, and ``opencode agent list`` and ``opencode
-# debug config`` are whole CLI processes (~1s, run together). Remember the
-# agents and configured provider names briefly per executable build and working
-# directory (project config can add both); the TTL bounds how long an edited
-# config goes unseen.
-_PROJECT_CACHE_TTL_SECONDS = 60.0
 _ProjectMetadata = tuple[tuple[HarnessModeInfo, ...], Mapping[str, str]]
-_project_cache: dict[tuple[str, int, int, str], tuple[float, _ProjectMetadata]] = {}
 
 # Provider names parsed from OpenCode's model catalog (~6 MB of JSON), per path
 # with the (mtime_ns, size) they were parsed at, so it is parsed only when it changes.
@@ -60,17 +54,8 @@ _DEFAULT_MODES = frozenset({"", "default"})
 
 
 def reset_probe_cache_for_tests() -> None:
-    _project_cache.clear()
     _catalog_cache.clear()
-
-
-def _cache_key(executable: Path, working_directory: str) -> tuple[str, int, int, str] | None:
-    try:
-        stat = os.stat(executable)
-    except OSError:
-        # Let the CLI invocation report a missing executable.
-        return None
-    return (str(executable), stat.st_mtime_ns, stat.st_size, working_directory)
+    probe_opencode.forget()
 
 
 def opencode_agent(mode: str | None) -> str | None:
@@ -89,6 +74,7 @@ def require_advertised_mode(mode: str | None, modes: tuple[HarnessModeInfo, ...]
         )
 
 
+@RecentProbes
 async def probe_opencode(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, OpenCodeReleaseRecord]:
@@ -149,10 +135,6 @@ async def probe_opencode(
 
 async def _project_metadata(executable: Path, *, working_directory: str) -> _ProjectMetadata:
     """The selectable agents and the provider names the project's config sets."""
-    key = _cache_key(executable, working_directory)
-    cached = _project_cache.get(key) if key is not None else None
-    if cached is not None and time.monotonic() - cached[0] < _PROJECT_CACHE_TTL_SECONDS:
-        return cached[1]
     # The model list has created OpenCode's database, so these two can run together.
     agents, configured_names = await asyncio.gather(
         run_model_command(
@@ -164,10 +146,7 @@ async def _project_metadata(executable: Path, *, working_directory: str) -> _Pro
         ),
         _configured_provider_names(executable, working_directory=working_directory),
     )
-    metadata = (_parse_agent_modes(agents), configured_names)
-    if key is not None:
-        _project_cache[key] = (time.monotonic(), metadata)
-    return metadata
+    return _parse_agent_modes(agents), configured_names
 
 
 async def _configured_provider_names(executable: Path, *, working_directory: str) -> dict[str, str]:

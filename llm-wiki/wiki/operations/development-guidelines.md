@@ -44,7 +44,8 @@ Build with `uv build --no-sources`. Public `__all__` surfaces are contract-teste
 Code vendored into the `tth-<kind>` splits (ACP transport, process supervisor,
 path checks, the split HTTP surface) must stay identical across splits. The
 static gate runs `python scripts/check_split_drift.py`; when you change one
-copy, re-sync the others in the same change.
+copy, re-sync the others in the same change. The check also requires every
+split to carry `tests/test_streaming_contract.py` and `tests/test_probe_reuse.py`.
 
 ## Related
 

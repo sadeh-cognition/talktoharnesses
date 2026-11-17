@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -209,6 +210,29 @@ async def test_submit_turn_idempotency() -> None:
     with pytest.raises(DomainError) as exc:
         await service.submit_turn("owner", cid, prompt="different", idempotency_key="k1")
     assert exc.value.code is ErrorCode.IDEMPOTENCY_CONFLICT
+
+
+@pytest.mark.asyncio
+async def test_a_submitted_turn_is_claimed_without_waiting_for_the_poll() -> None:
+    """The service and its worker share a process: a submit wakes the claim loop."""
+    service, p, _pub = grok_service(_now)
+    service.processor._poll_interval = 30.0
+    config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
+    h = await service.create_harness("owner", name="h", configuration=config)
+    cid = (await service.create_conversation("owner", h.id)).detail.conversation.id
+    await service.start("worker-1")
+    try:
+        # The loop's first claim finds nothing and it settles into its poll.
+        await asyncio.sleep(0.05)
+        submitted = await service.submit_turn("owner", cid, prompt="hello", idempotency_key="k1")
+
+        async def claimed() -> None:
+            while p.commands[submitted.command.id].status is CommandStatus.ACCEPTED:
+                await asyncio.sleep(0.005)
+
+        await asyncio.wait_for(claimed(), timeout=2)
+    finally:
+        await service.stop()
 
 
 @pytest.mark.asyncio

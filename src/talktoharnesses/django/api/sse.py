@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator
 from uuid import UUID
 
 from asgiref.sync import sync_to_async
-from django.db import connections
+from django.db import DEFAULT_DB_ALIAS, connections
 
 from talktoharnesses.application.publisher import ConversationWakeup
 from talktoharnesses.application.service import TalkToHarnessesService
@@ -124,8 +124,26 @@ async def _bounded_replay(
 
 
 async def close_idle_db() -> None:
-    """Drop thread-local connections so a live SSE request does not hold SQLite."""
+    """Drop the request thread's connections."""
     await sync_to_async(connections.close_all, thread_sensitive=True)()
+
+
+def _keeps_connection_while_streaming() -> bool:
+    """Whether a stream's connection may stay open between its replays.
+
+    A live SSE request must not hold SQLite, so there every replay closes its
+    connection. PostgreSQL is not held by an idle connection (the stream's
+    reads run in autocommit and leave no transaction or cursor open), while
+    closing it made every batch of a streamed reply pay for a new connection:
+    a backend process and an authentication, several times a second.
+    """
+    return connections[DEFAULT_DB_ALIAS].vendor == "postgresql"
+
+
+async def release_stream_db() -> None:
+    """Close the request thread's connections unless the stream keeps its own."""
+    if not _keeps_connection_while_streaming():
+        await close_idle_db()
 
 
 async def _replay_and_release(
@@ -143,7 +161,7 @@ async def _replay_and_release(
             after=after,
         )
     finally:
-        await close_idle_db()
+        await release_stream_db()
 
 
 async def iter_sse(
@@ -163,6 +181,11 @@ async def iter_sse(
 
     subscription = cast(AsyncIterator[ConversationWakeup], subscribe(conversation_id))
     last_sent = last_event_id
+    # Where replays leave their connection open, the stream gives it back once
+    # it has been quiet for a keepalive interval and when it ends: only streams
+    # with recent events hold a connection, never every open one.
+    keeps_connection = _keeps_connection_while_streaming()
+    connection_open = keeps_connection
     try:
         # Open subscription before reading replay state (close race).
         aiter = subscription.__aiter__()
@@ -183,12 +206,16 @@ async def iter_sse(
             try:
                 wakeup = await asyncio.wait_for(aiter.__anext__(), timeout=_KEEPALIVE_S)
             except TimeoutError:
+                if connection_open:
+                    connection_open = False
+                    await close_idle_db()
                 yield _keepalive_frame()
                 continue
             except StopAsyncIteration:
                 break
             if wakeup.sequence <= last_sent:
                 continue
+            connection_open = keeps_connection
             frames, last_sent, deleted = await _replay_and_release(
                 service,
                 owner_id=owner_id,
@@ -202,6 +229,9 @@ async def iter_sse(
     except asyncio.CancelledError:
         raise
     finally:
+        if connection_open:
+            with contextlib.suppress(Exception):
+                await close_idle_db()
         aclose = getattr(subscription, "aclose", None)
         if callable(aclose):
             with contextlib.suppress(Exception):

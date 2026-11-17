@@ -29,7 +29,11 @@ from tth_types.events import (
 from tth_types.turn_failures import provider_failure_code
 from tth_types.usage import TurnUsage
 
+from tth_prime_agent.shared.redaction import StreamingTextRedactor
+
 _NS = UUID("86eb9dd2-4c63-5c51-8ea4-e02f20cc742c")
+# What a redacted secret reads as in everything this adapter publishes.
+_REDACTED = "***"
 _IGNORED_EVENTS = {
     "turn_start",
     "turn_end",
@@ -74,10 +78,12 @@ class PrimeAgentNormalizer:
         self._message_id: UUID | None = None
         self._message_index = 0
         self._message_text = ""
+        self._message_redactor = StreamingTextRedactor()
         self._message_sequence = 0
         self._reasoning_id: UUID | None = None
         self._reasoning_index = 0
         self._reasoning_text = ""
+        self._reasoning_redactor = StreamingTextRedactor()
         self._tools: dict[str, tuple[UUID, str, str, int]] = {}
         self._has_assistant_message = False
         self._pending_terminal: TurnFailedPayload | TurnInterruptedPayload | None = None
@@ -230,8 +236,13 @@ class PrimeAgentNormalizer:
         if self._active_turn_id is None:
             return []
         kind = str(event.get("type") or "")
-        if kind in {"start", "text_start", "text_end", "thinking_start", "thinking_end", "done"}:
+        if kind in {"start", "text_start", "thinking_start", "done"}:
             return []
+        # A block's end publishes what the redactor held back of it.
+        if kind == "text_end":
+            return self._message_tail()
+        if kind == "thinking_end":
+            return self._reasoning_tail()
         if kind == "text_delta":
             delta = event.get("delta")
             return self._text_delta(delta if isinstance(delta, str) else "")
@@ -266,6 +277,7 @@ class PrimeAgentNormalizer:
         if self._message_id is None:
             self._message_index += 1
             self._message_id = _stable_uuid(f"message:{self._active_turn_id}:{self._message_index}")
+            self._message_redactor = self._redactor()
             self._has_assistant_message = True
             events.append(
                 AssistantMessageStartedPayload(
@@ -273,18 +285,29 @@ class PrimeAgentNormalizer:
                     message_id=self._message_id,
                 )
             )
-        text = self._redact(delta)
+        events.extend(self._message_text_delta(self._message_redactor.feed(delta)))
+        return events
+
+    def _message_tail(self) -> list[HarnessEvent]:
+        if self._message_id is None:
+            return []
+        return self._message_text_delta(self._message_redactor.flush())
+
+    def _message_text_delta(self, text: str) -> list[HarnessEvent]:
+        """The open message's next delta; none while the redactor holds the text back."""
+        assert self._active_turn_id is not None and self._message_id is not None
+        if not text:
+            return []
         self._message_sequence += 1
         self._message_text += text
-        events.append(
+        return [
             AssistantMessageDeltaPayload(
                 turn_id=self._active_turn_id,
                 message_id=self._message_id,
                 sequence=self._message_sequence,
                 text=text,
             )
-        )
-        return events
+        ]
 
     def _thinking_delta(self, delta: str) -> list[HarnessEvent]:
         if self._active_turn_id is None or not delta:
@@ -295,22 +318,34 @@ class PrimeAgentNormalizer:
             self._reasoning_id = _stable_uuid(
                 f"reasoning:{self._active_turn_id}:{self._reasoning_index}"
             )
+            self._reasoning_redactor = self._redactor()
             events.append(
                 ReasoningStartedPayload(
                     turn_id=self._active_turn_id,
                     reasoning_id=self._reasoning_id,
                 )
             )
-        text = self._redact(delta)
+        events.extend(self._reasoning_text_delta(self._reasoning_redactor.feed(delta)))
+        return events
+
+    def _reasoning_tail(self) -> list[HarnessEvent]:
+        if self._reasoning_id is None:
+            return []
+        return self._reasoning_text_delta(self._reasoning_redactor.flush())
+
+    def _reasoning_text_delta(self, text: str) -> list[HarnessEvent]:
+        """The open reasoning's next delta; none while the redactor holds the text back."""
+        assert self._active_turn_id is not None and self._reasoning_id is not None
+        if not text:
+            return []
         self._reasoning_text += text
-        events.append(
+        return [
             ReasoningDeltaPayload(
                 turn_id=self._active_turn_id,
                 reasoning_id=self._reasoning_id,
                 text=text,
             )
-        )
-        return events
+        ]
 
     def _tool_start(self, raw: dict[str, Any]) -> list[HarnessEvent]:
         if self._active_turn_id is None:
@@ -438,6 +473,7 @@ class PrimeAgentNormalizer:
             return []
         events: list[HarnessEvent] = []
         if self._reasoning_id is not None:
+            events.extend(self._reasoning_tail())
             events.append(
                 ReasoningCompletedPayload(
                     turn_id=self._active_turn_id,
@@ -448,6 +484,7 @@ class PrimeAgentNormalizer:
             self._reasoning_id = None
             self._reasoning_text = ""
         if self._message_id is not None:
+            events.extend(self._message_tail())
             events.append(
                 AssistantMessageCompletedPayload(
                     turn_id=self._active_turn_id,
@@ -460,10 +497,14 @@ class PrimeAgentNormalizer:
             self._message_sequence = 0
         return events
 
+    def _redactor(self) -> StreamingTextRedactor:
+        """Redacts a stream chunk by chunk, a secret split across chunks included."""
+        return StreamingTextRedactor(self._redaction_patterns, replacement=_REDACTED)
+
     def _redact(self, text: str) -> str:
         result = text
         for pattern in self._redaction_patterns:
-            result = result.replace(pattern, "***")
+            result = result.replace(pattern, _REDACTED)
         return result
 
     def _redact_value(self, value: Any) -> Any:

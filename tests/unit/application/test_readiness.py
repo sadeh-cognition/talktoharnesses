@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
 from tests.runtime.memory_persistence import MemoryPersistence
 
+from talktoharnesses.application import readiness
 from talktoharnesses.application.readiness import PROBE_FRESHNESS, ReadinessProbeMonitor
 from talktoharnesses.domain.enums import ErrorCode, HarnessKind
 from talktoharnesses.domain.errors import DomainError
@@ -267,3 +269,80 @@ async def test_probe_adapters_are_released_after_success_and_failure() -> None:
         assert released == ["fail", "ok"]
     finally:
         await monitor.shutdown()
+
+
+class _CountingFailAdapter(_FailAdapter):
+    probes = 0
+
+    async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
+        type(self).probes += 1
+        return await super().probe(config)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lapsed_for",
+    [timedelta(minutes=1), -timedelta(seconds=10)],
+    ids=["stale", "inside the refresh lead"],
+)
+async def test_failing_refreshes_wait_between_passes(
+    monkeypatch: pytest.MonkeyPatch, lapsed_for: timedelta
+) -> None:
+    """Before 2026-11-17 a refresh whose probes all failed left the deadline
+    due, so the loop probed again at once, without ever sleeping."""
+    monkeypatch.setattr(readiness, "_RETRY_WHEN_STALE", timedelta(seconds=0.05))
+    monkeypatch.setattr(_CountingFailAdapter, "probes", 0)
+    clock = _Clock(datetime(2026, 8, 9, 12, 0, 0, tzinfo=UTC))
+    persistence = MemoryPersistence()
+    harness = _harness()
+    await persistence.create_harness(harness)
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.GROK, lambda: _CountingFailAdapter())  # type: ignore[arg-type, return-value]
+    monitor = ReadinessProbeMonitor(persistence, registry, clock)
+    # An earlier success whose freshness has lapsed, or is about to.
+    monitor.notify_success(clock() - PROBE_FRESHNESS - lapsed_for, harness.id)
+
+    await monitor.start()
+    try:
+        await asyncio.sleep(0.4)
+    finally:
+        await monitor.shutdown()
+
+    # The start pass, then one pass per retry wait: the wait is 0.05 s, so
+    # 0.4 s holds at most nine, where the loop without it ran thousands.
+    assert 2 <= _CountingFailAdapter.probes <= 9
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_that_succeeds_waits_for_the_next_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(readiness, "_RETRY_WHEN_STALE", timedelta(seconds=0.05))
+    clock = _Clock(datetime(2026, 8, 9, 12, 0, 0, tzinfo=UTC))
+    persistence = MemoryPersistence()
+    harness = _harness()
+    await persistence.create_harness(harness)
+    probes = 0
+
+    class _Recovering(_OkAdapter):
+        async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
+            nonlocal probes
+            probes += 1
+            if probes < 3:
+                raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "probe failed")
+            return await super().probe(config)
+
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.GROK, lambda: _Recovering())  # type: ignore[arg-type, return-value]
+    monitor = ReadinessProbeMonitor(persistence, registry, clock)
+
+    await monitor.start()
+    try:
+        await asyncio.sleep(0.4)
+        assert monitor.is_fresh(clock())
+    finally:
+        await monitor.shutdown()
+
+    # Two failed passes, each followed by the retry wait, then the success;
+    # the next pass is not due until the freshness deadline is near.
+    assert probes == 3

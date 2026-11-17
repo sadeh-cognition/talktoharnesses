@@ -1243,6 +1243,176 @@ async def test_idle_timer_reap_removes_remote_runtime_from_live_map(
     await mgr.shutdown()
 
 
+class _SteppedClock:
+    """A clock the test moves; the idle timer's own waits stay real."""
+
+    def __init__(self, start: datetime) -> None:
+        self.now = start
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
+
+
+_IDLE_TIMER_POLICY = RuntimePolicy(
+    idle_reap=0.2,
+    start_resume_timeout=5,
+    creation_timeout=5,
+    graceful_close_timeout=1,
+    interrupt_timeout=1,
+    terminate_escalation=0.2,
+    shutdown_budget=2,
+    silence_warning=60,
+)
+
+
+def _record_activity(
+    persistence: MemoryPersistence, cid: UUID, at: datetime, *, idle: bool
+) -> None:
+    """Leave the conversation as a committed event at ``at`` would: busy or idle since then."""
+    state = persistence.states[cid]
+    persistence.states[cid] = state.model_copy(
+        update={
+            "idle_reap_eligible": idle,
+            "conversation": state.conversation.model_copy(update={"updated_at": at}),
+        }
+    )
+
+
+async def _reaped_within(mgr: RuntimeManager, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while mgr._runtimes and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    return not mgr._runtimes
+
+
+@pytest.mark.asyncio
+async def test_idle_reap_counts_from_the_last_activity_not_the_session_start(
+    persistence: MemoryPersistence,
+    registry: AdapterRegistry,
+    now: datetime,
+) -> None:
+    """Before 2026-11-17 the timer slept once from the session's start, so a
+    conversation whose last turn ended late in that wait was reaped at once."""
+    clock = _SteppedClock(now)
+    mgr = RuntimeManager(persistence, registry, policy=_IDLE_TIMER_POLICY, clock=clock)
+    cid = conversation_id_of(persistence)
+    config = persistence.states[cid].binding.configuration  # type: ignore[union-attr]
+    await mgr.start(conversation_id=cid, owner_id="owner-1", configuration=config)
+
+    # A turn ends 0.15 s into the idle period; 0.25 s in, the session is older
+    # than the period but has been idle for 0.1 s.
+    clock.advance(0.15)
+    _record_activity(persistence, cid, clock.now, idle=True)
+    clock.advance(0.1)
+    assert not await _reaped_within(mgr, 0.6)
+    assert "session_reaped" not in {e.type for e in persistence.events[cid]}
+
+    clock.advance(0.1)
+    assert await _reaped_within(mgr, 3.0)
+    assert "session_reaped" in {e.type for e in persistence.events[cid]}
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_runtime_busy_when_the_idle_timer_fires_is_reaped_once_it_has_been_idle(
+    persistence: MemoryPersistence,
+    registry: AdapterRegistry,
+    now: datetime,
+) -> None:
+    """Before 2026-11-17 a runtime that was busy when its one timer fired was
+    never reaped afterwards."""
+    clock = _SteppedClock(now)
+    mgr = RuntimeManager(persistence, registry, policy=_IDLE_TIMER_POLICY, clock=clock)
+    cid = conversation_id_of(persistence)
+    config = persistence.states[cid].binding.configuration  # type: ignore[union-attr]
+    await mgr.start(conversation_id=cid, owner_id="owner-1", configuration=config)
+    managed = mgr.get_runtime(cid)
+    assert managed is not None
+
+    # Busy well past the idle period: never reaped, however old the session.
+    _record_activity(persistence, cid, clock.now, idle=False)
+    clock.advance(60)
+    assert not await _reaped_within(mgr, 0.6)
+    assert mgr.get_runtime(cid) is managed
+    assert managed.adapter.closed is False  # type: ignore[attr-defined]
+
+    # The turn ends: the idle period starts there.
+    _record_activity(persistence, cid, clock.now, idle=True)
+    assert not await _reaped_within(mgr, 0.6)
+
+    clock.advance(0.25)
+    assert await _reaped_within(mgr, 3.0)
+    assert "session_reaped" in {e.type for e in persistence.events[cid]}
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_silence_warning_does_not_restart_the_idle_period(
+    persistence: MemoryPersistence,
+    now: datetime,
+) -> None:
+    """A supervised process is reported silent partway into every idle spell;
+    the event that records it is not activity of the conversation."""
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.OPENCODE, _RemoteFakeAdapter)
+    clock = _SteppedClock(now)
+    mgr = RuntimeManager(persistence, registry, policy=_IDLE_TIMER_POLICY, clock=clock)
+    cid = conversation_id_of(persistence)
+    config = persistence.states[cid].binding.configuration  # type: ignore[union-attr]
+    await mgr.start(conversation_id=cid, owner_id="owner-1", configuration=config)
+    managed = mgr.get_runtime(cid)
+    assert managed is not None
+    started_at = persistence.states[cid].conversation.updated_at
+
+    clock.advance(0.1)
+    for event in (
+        ProcessSilenceWarningEvent(process_id=managed.process_record.id),
+        ProcessStderrTruncatedEvent(process_id=managed.process_record.id, retained_bytes=1),
+    ):
+        clock.advance(0.01)
+        await mgr._handle_process_event(managed, event)
+    assert persistence.states[cid].conversation.updated_at > started_at
+
+    # Idle for the whole period since the session started, though the
+    # warnings were recorded only moments ago.
+    clock.advance(0.1)
+    assert await _reaped_within(mgr, 3.0)
+    assert "session_reaped" in {e.type for e in persistence.events[cid]}
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_idle_timer_survives_a_failed_check(
+    persistence: MemoryPersistence,
+    registry: AdapterRegistry,
+    now: datetime,
+) -> None:
+    """One failed state read must not leave the runtime without a timer."""
+    mgr = RuntimeManager(persistence, registry, policy=_IDLE_TIMER_POLICY)
+    cid = conversation_id_of(persistence)
+    config = persistence.states[cid].binding.configuration  # type: ignore[union-attr]
+    original_get_snapshot = persistence.get_snapshot
+    failures = 0
+
+    async def failing_once(conversation_id: Any, owner_id: str) -> Any:
+        nonlocal failures
+        if failures == 0:
+            failures += 1
+            raise RuntimeError("database unavailable")
+        return await original_get_snapshot(conversation_id, owner_id)
+
+    await mgr.start(conversation_id=cid, owner_id="owner-1", configuration=config)
+    persistence.get_snapshot = failing_once  # type: ignore[method-assign]
+
+    assert await _reaped_within(mgr, 3.0)
+    assert failures == 1
+    assert "session_reaped" in {e.type for e in persistence.events[cid]}
+    await mgr.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_idle_reap_frees_runtime_of_deleted_conversation(
     persistence: MemoryPersistence,

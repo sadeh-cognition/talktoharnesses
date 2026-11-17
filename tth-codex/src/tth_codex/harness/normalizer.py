@@ -43,8 +43,11 @@ from tth_codex.harness.schemas import (
     CodexTurnCompleted,
     parse_codex_notification,
 )
+from tth_codex.shared.redaction import StreamingTextRedactor
 
 _NS = UUID("b8d4f0a2-3c5e-4f7a-9b1d-2e3f4a5b6c7d")
+# What a redacted secret reads as in everything this adapter publishes.
+_REDACTED = "***"
 
 _ITEM_TOOL_NAMES = {"command": "commandExecution", "file": "fileChange"}
 # What Codex names an overloaded provider in a failed turn's ``codexErrorInfo``.
@@ -88,9 +91,13 @@ class CodexNormalizer:
         self._resync_mode = False
         self._message_id: UUID | None = None
         self._message_text = ""
+        self._message_redactor = StreamingTextRedactor()
+        # Counts the message deltas Codex sent this turn; a published delta
+        # carries its count as its sequence.
         self._message_seq = 0
         self._reasoning_id: UUID | None = None
         self._reasoning_text = ""
+        self._reasoning_redactor = StreamingTextRedactor()
         self._tools: dict[str, UUID] = {}
         self._tool_names: dict[str, str] = {}
         self._seen_native_ids: set[str] = set()
@@ -197,6 +204,7 @@ class CodexNormalizer:
         events: list[HarnessEvent] = []
         if self._message_id is None:
             self._message_id = _stable_uuid(message_key)
+            self._message_redactor = self._redactor()
             self._has_assistant_message = True
             events.append(
                 AssistantMessageStartedPayload(
@@ -204,20 +212,25 @@ class CodexNormalizer:
                     message_id=self._message_id,
                 )
             )
-        text = self._redact(note.delta)
-        if text:
-            self._message_seq = sequence
-            self._message_text += text
-            events.append(
-                AssistantMessageDeltaPayload(
-                    turn_id=self._active_turn_id,
-                    message_id=self._message_id,
-                    sequence=self._message_seq,
-                    text=text,
-                )
-            )
+        self._message_seq = sequence
         self._seen_offsets.add(offset_key)
+        events.extend(self._message_text_delta(self._message_redactor.feed(note.delta), sequence))
         return events
+
+    def _message_text_delta(self, text: str, sequence: int) -> list[HarnessEvent]:
+        """The open message's next delta; none while the redactor holds the text back."""
+        assert self._active_turn_id is not None and self._message_id is not None
+        if not text:
+            return []
+        self._message_text += text
+        return [
+            AssistantMessageDeltaPayload(
+                turn_id=self._active_turn_id,
+                message_id=self._message_id,
+                sequence=sequence,
+                text=text,
+            )
+        ]
 
     def _reasoning_delta(self, note: CodexReasoningDelta) -> list[HarnessEvent]:
         if self._active_turn_id is None or self._resync_mode:
@@ -225,24 +238,29 @@ class CodexNormalizer:
         events: list[HarnessEvent] = []
         if self._reasoning_id is None:
             self._reasoning_id = _stable_uuid(f"reason:{note.item_id}")
+            self._reasoning_redactor = self._redactor()
             events.append(
                 ReasoningStartedPayload(
                     turn_id=self._active_turn_id,
                     reasoning_id=self._reasoning_id,
                 )
             )
-        text = self._redact(note.delta)
-        assert self._reasoning_id is not None
-        if text:
-            self._reasoning_text += text
-            events.append(
-                ReasoningDeltaPayload(
-                    turn_id=self._active_turn_id,
-                    reasoning_id=self._reasoning_id,
-                    text=text,
-                )
-            )
+        events.extend(self._reasoning_text_delta(self._reasoning_redactor.feed(note.delta)))
         return events
+
+    def _reasoning_text_delta(self, text: str) -> list[HarnessEvent]:
+        """The open reasoning's next delta; none while the redactor holds the text back."""
+        assert self._active_turn_id is not None and self._reasoning_id is not None
+        if not text:
+            return []
+        self._reasoning_text += text
+        return [
+            ReasoningDeltaPayload(
+                turn_id=self._active_turn_id,
+                reasoning_id=self._reasoning_id,
+                text=text,
+            )
+        ]
 
     def _item_started(self, note: CodexItemStarted) -> list[HarnessEvent]:
         if self._active_turn_id is None or self._resync_mode:
@@ -370,6 +388,8 @@ class CodexNormalizer:
         assert self._active_turn_id is not None
         events: list[HarnessEvent] = []
         if self._reasoning_id is not None:
+            # What the redactor held back in case a secret went on is published first.
+            events.extend(self._reasoning_text_delta(self._reasoning_redactor.flush()))
             events.append(
                 ReasoningCompletedPayload(
                     turn_id=self._active_turn_id,
@@ -380,6 +400,9 @@ class CodexNormalizer:
             self._reasoning_id = None
             self._reasoning_text = ""
         if self._message_id is not None:
+            events.extend(
+                self._message_text_delta(self._message_redactor.flush(), self._message_seq + 1)
+            )
             events.append(
                 AssistantMessageCompletedPayload(
                     turn_id=self._active_turn_id,
@@ -391,9 +414,13 @@ class CodexNormalizer:
             self._message_text = ""
         return events
 
+    def _redactor(self) -> StreamingTextRedactor:
+        """Redacts a stream chunk by chunk, a secret split across chunks included."""
+        return StreamingTextRedactor(self._redaction_patterns, replacement=_REDACTED)
+
     def _redact(self, text: str) -> str:
         out = text
         for pattern in self._redaction_patterns:
             if pattern:
-                out = out.replace(pattern, "***")
+                out = out.replace(pattern, _REDACTED)
         return out

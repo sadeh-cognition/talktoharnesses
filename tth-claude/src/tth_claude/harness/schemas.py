@@ -126,8 +126,33 @@ class ClaudeCommandLifecycle(BaseModel):
     state: str
 
 
+class ClaudeStreamEvent(BaseModel):
+    """One step of the assistant message the model is writing (``stream_event``).
+
+    The CLI forwards each raw API stream event while a request runs. The
+    steps kept are the ones a text or thinking block streams through: the
+    message's start (``message_id``, ``model``), a block's start, a delta of
+    its ``text``, and its stop, each block named by its ``index`` in the
+    message. The complete ``assistant`` message follows and is authoritative.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    type: Literal["stream_event"] = "stream_event"
+    step: Literal["message_start", "block_start", "block_delta", "block_stop"]
+    message_id: str | None = None
+    model: str = ""
+    index: int = 0
+    block: Literal["text", "thinking"] | None = None
+    text: str = ""
+
+
 ClaudeMessage = (
-    ClaudeSystemMessage | ClaudeAssistantMessage | ClaudeUserMessage | ClaudeResultMessage
+    ClaudeSystemMessage
+    | ClaudeAssistantMessage
+    | ClaudeUserMessage
+    | ClaudeResultMessage
+    | ClaudeStreamEvent
 )
 
 
@@ -141,4 +166,6 @@ def parse_claude_message(raw: dict[str, Any]) -> ClaudeMessage:
         return ClaudeUserMessage.model_validate(raw)
     if msg_type == "result":
         return ClaudeResultMessage.model_validate(raw)
+    if msg_type == "stream_event":
+        return ClaudeStreamEvent.model_validate(raw)
     raise ValueError(f"unsupported claude message type: {msg_type!r}")

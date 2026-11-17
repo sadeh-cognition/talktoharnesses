@@ -5,7 +5,8 @@ The split-services decision keeps non-schema shared code (ACP transport, process
 supervisor, path checks, the split HTTP surface) as a copy inside every split that
 needs it. Copies are only safe while they stay identical, so this check normalizes
 the per-split tokens (package name, service name, ``HarnessKind`` member, executable
-env var) and diffs every vendored file across the splits that carry it.
+env var) and diffs every vendored file across the splits that carry it. It also
+fails when a split lacks a test every split must carry (``REQUIRED_TESTS``).
 
 Usage: ``python scripts/check_split_drift.py [--verbose]``. Exit status 1 on drift.
 """
@@ -105,10 +106,16 @@ VENDORED_TESTS: dict[str, bool] = {
     "test_effort.py": False,
     "test_logging_config.py": False,
     "test_private_env.py": False,
+    "test_probe_reuse.py": False,
     "test_process_bound.py": False,
     "test_split_sessions.py": False,
+    "test_streaming_contract.py": False,
     "test_telemetry.py": False,
 }
+
+# Tests no split may be without: a new adapter has to keep the contract they
+# check, where the other vendored files only have to match the copies that exist.
+REQUIRED_TESTS: tuple[str, ...] = ("test_streaming_contract.py",)
 
 
 # Files whose copies name their own kind (``HarnessKind.GROK``, the executable env
@@ -173,12 +180,23 @@ def check(files: dict[str, bool], subdir: str, *, verbose: bool) -> list[str]:
     return problems
 
 
+def missing_tests() -> list[str]:
+    """The required tests a split lacks."""
+    return [
+        f"tests/{relpath}: tth-{split.kind} has no copy"
+        for relpath in REQUIRED_TESTS
+        for split in SPLITS
+        if not (split.root / "tests" / relpath).exists()
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--verbose", action="store_true", help="print unified diffs")
     args = parser.parse_args()
     problems = check(VENDORED_SOURCE, "src", verbose=args.verbose)
     problems += check(VENDORED_TESTS, "tests", verbose=args.verbose)
+    problems += missing_tests()
     if problems:
         print("vendored split modules have drifted:")
         print("\n".join(problems))

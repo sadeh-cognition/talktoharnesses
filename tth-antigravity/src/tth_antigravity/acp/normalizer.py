@@ -47,6 +47,7 @@ from tth_types.usage import TurnUsage
 
 from tth_antigravity.acp.jsonrpc import JsonRpcRemoteError
 from tth_antigravity.acp.tool_calls import ToolCallState
+from tth_antigravity.shared.redaction import StreamingTextRedactor
 
 # Namespace for deriving stable UUIDs from native IDs within a session.
 _NS = UUID("a7c3e9f1-2b4d-4e6f-8a0c-1d2e3f4a5b6c")
@@ -94,6 +95,11 @@ class AcpSessionNormalizer:
         self._message_seq = 0
         self._reasoning_id: UUID | None = None
         self._reasoning_text = ""
+        # What the model writes is redacted as it streams: a secret split
+        # across chunks is held back until it can be replaced whole. Each
+        # message and reasoning gets a redactor of its own when it starts.
+        self._message_redactor = StreamingTextRedactor()
+        self._reasoning_redactor = StreamingTextRedactor()
         self._plan_id: UUID | None = None
         self._tools: dict[str, ToolCallState] = {}
         self._asked_tool_calls: dict[UUID, str] = {}
@@ -304,33 +310,48 @@ class AcpSessionNormalizer:
             )
 
         assert self._message_id is not None
+        if self._message_seq == 0:
+            self._message_redactor = self._redactor()
+        # A chunk the redactor holds back still takes its place in the sequence.
         self._message_seq += 1
-        self._message_text += text
-        if text:
-            events.append(
-                AssistantMessageDeltaPayload(
-                    turn_id=turn_id,
-                    message_id=self._message_id,
-                    sequence=self._message_seq,
-                    text=text,
-                )
-            )
+        events.extend(self._message_delta(self._message_redactor.feed(text)))
         return events
+
+    def _message_delta(self, text: str) -> list[HarnessEvent]:
+        """The open message's next delta; none while the redactor holds the text back."""
+        if not text or self._message_id is None or self._active_turn_id is None:
+            return []
+        self._message_text += text
+        return [
+            AssistantMessageDeltaPayload(
+                turn_id=self._active_turn_id,
+                message_id=self._message_id,
+                sequence=self._message_seq,
+                text=text,
+            )
+        ]
 
     def _complete_message(self) -> list[HarnessEvent]:
         if self._message_id is None or self._active_turn_id is None:
             self._close_open_streams_state_only()
             return []
-        event = AssistantMessageCompletedPayload(
-            turn_id=self._active_turn_id,
-            message_id=self._message_id,
-            text=self._message_text,
+        # What the redactor held back in case a secret went on is published first.
+        held = self._message_redactor.flush()
+        if held:
+            self._message_seq += 1
+        events = self._message_delta(held)
+        events.append(
+            AssistantMessageCompletedPayload(
+                turn_id=self._active_turn_id,
+                message_id=self._message_id,
+                text=self._message_text,
+            )
         )
         self._message_id = None
         self._message_native_key = None
         self._message_text = ""
         self._message_seq = 0
-        return [event]
+        return events
 
     def _thought_chunk(self, update: dict[str, Any]) -> list[HarnessEvent]:
         turn_id = self._require_turn()
@@ -338,31 +359,45 @@ class AcpSessionNormalizer:
         events: list[HarnessEvent] = []
         if self._reasoning_id is None:
             self._reasoning_id = uuid4()
+            self._reasoning_redactor = self._redactor()
             events.append(ReasoningStartedPayload(turn_id=turn_id, reasoning_id=self._reasoning_id))
-        self._reasoning_text += text
-        if text:
-            events.append(
-                ReasoningDeltaPayload(
-                    turn_id=turn_id,
-                    reasoning_id=self._reasoning_id,
-                    text=text,
-                )
-            )
+        events.extend(self._reasoning_delta(self._reasoning_redactor.feed(text)))
         return events
+
+    def _reasoning_delta(self, text: str) -> list[HarnessEvent]:
+        """The open reasoning's next delta; none while the redactor holds the text back."""
+        if not text or self._reasoning_id is None or self._active_turn_id is None:
+            return []
+        self._reasoning_text += text
+        return [
+            ReasoningDeltaPayload(
+                turn_id=self._active_turn_id,
+                reasoning_id=self._reasoning_id,
+                text=text,
+            )
+        ]
 
     def _complete_reasoning(self) -> list[HarnessEvent]:
         if self._reasoning_id is None or self._active_turn_id is None:
             self._reasoning_id = None
             self._reasoning_text = ""
             return []
-        event = ReasoningCompletedPayload(
-            turn_id=self._active_turn_id,
-            reasoning_id=self._reasoning_id,
-            text=self._reasoning_text,
+        # What the redactor held back in case a secret went on is published first.
+        events = self._reasoning_delta(self._reasoning_redactor.flush())
+        events.append(
+            ReasoningCompletedPayload(
+                turn_id=self._active_turn_id,
+                reasoning_id=self._reasoning_id,
+                text=self._reasoning_text,
+            )
         )
         self._reasoning_id = None
         self._reasoning_text = ""
-        return [event]
+        return events
+
+    def _redactor(self) -> StreamingTextRedactor:
+        """Redacts a stream chunk by chunk, a secret split across chunks included."""
+        return StreamingTextRedactor(self._redaction_patterns)
 
     def _tool_call(self, update: dict[str, Any]) -> list[HarnessEvent]:
         turn_id = self._require_turn()

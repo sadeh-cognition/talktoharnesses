@@ -26,6 +26,7 @@ from tth_types.harness import (
     VersionAdvisory,
 )
 from tth_types.mcp import require_mcp_servers_supported
+from tth_types.probe_reuse import reusing_recent_probe
 from tth_types.split_api import CreateSessionRequest, ProbeRequest, ProbeResponse, SessionCreated
 
 from tth_muse.harness.adapter import MuseAdapter
@@ -275,10 +276,13 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
     )
     _import_seen(adapter, request.seen_native_ids, request.seen_stream_offsets)
 
-    capabilities = await asyncio.wait_for(
-        adapter.probe(request.configuration),
-        timeout=_policy.start_resume_timeout,
-    )
+    # The proxy probed this configuration moments ago to record its launch:
+    # the adapter takes that result instead of launching the harness again.
+    with reusing_recent_probe():
+        capabilities = await asyncio.wait_for(
+            adapter.probe(request.configuration),
+            timeout=_policy.start_resume_timeout,
+        )
     require_mcp_servers_supported(request.configuration, capabilities)
     argv = _build_argv(adapter, request.configuration)
     environment = _build_environment(adapter, request.configuration) if argv is not None else {}

@@ -2548,3 +2548,30 @@ and the command-processor answer tests keep their names in
   that error held the password. `tests/unit/test_host_settings.py` covers all
   three.
 - Evidence baseline: `0941baa` on `feature/postgres-migration`.
+
+## [2026-11-17] implement | Faster turns: streamed Claude text, warm sessions, one probe fewer
+
+- Added the source
+  [Snappy Chat Approved Plan](../raw/product/snappy-chat-approved-plan.md),
+  the TalkToHarnesses part of the plan a user approved for Agentbahn's chat.
+- [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md):
+  the first delta after a quiet spell commits at once; a committed command
+  wakes its process's worker; a PostgreSQL stream keeps its connection while
+  events come; Claude Code streams text and reasoning as they are written;
+  OpenCode's reasoning is no longer published as message text; Codex,
+  OpenCode and Prime Agent no longer let a secret split across deltas
+  through; Cursor, Grok and Antigravity, which published what the model
+  wrote unredacted, redact it as it streams; a runtime's idle period counts
+  from its last activity. Recorded as a gap: the Claude Code frames are
+  unverified against a live session.
+- [Probe and Configure Harnesses](requirements/probe-and-configure-harnesses.md):
+  a session create reuses the probe made just before it, in all eight
+  splits; Muse's and OpenCode's own caches are gone.
+- [Host Django ASGI with Readiness](requirements/host-django-asgi-with-readiness.md):
+  the refresh loop waits after a pass that refreshed nothing.
+- [Development Guidelines](operations/development-guidelines.md) and
+  [Split Services](decisions/split-services.md): the drift check requires the
+  streaming contract and probe reuse tests in every split.
+- `AsyncTalkToHarnessesClient` takes `verify`, so a caller that builds many clients (Agentbahn builds one per
+  call) can share one TLS context instead of loading the CA bundle each time (`tests/unit/test_client.py`).
+- Evidence baseline: `f865150` plus the working tree of `feature/snappy-chat`.

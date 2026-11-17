@@ -13,6 +13,7 @@ import pytest
 
 from talktoharnesses.application.publisher import ConversationWakeup
 from talktoharnesses.application.service import TalkToHarnessesService
+from talktoharnesses.django.api import sse
 from talktoharnesses.django.api.sse import (
     _bounded_replay,
     iter_sse,
@@ -224,3 +225,141 @@ async def test_existing_stream_receives_soft_delete_event_then_closes() -> None:
     assert "event: conversation_metadata_changed" in await anext(stream)
     with pytest.raises(StopAsyncIteration):
         await anext(stream)
+
+
+class _Connections:
+    """Counts the stream's connection closes in place of Django's."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, vendor: str) -> None:
+        self.closes = 0
+        monkeypatch.setattr(sse, "close_idle_db", self._close)
+        monkeypatch.setattr(sse.connections[sse.DEFAULT_DB_ALIAS], "vendor", vendor)
+
+    async def _close(self) -> None:
+        self.closes += 1
+
+
+class _OneWakeup:
+    """A subscription that wakes the stream once ``gate`` is set and then stays
+    silent; unlike a generator it survives the stream's keepalive timeouts."""
+
+    def __init__(self, conversation_id: UUID, gate: asyncio.Event) -> None:
+        self._conversation_id = conversation_id
+        self._gate = gate
+        self._woken = False
+
+    def __aiter__(self) -> _OneWakeup:
+        return self
+
+    async def __anext__(self) -> ConversationWakeup:
+        if self._woken:
+            await asyncio.Event().wait()
+        await self._gate.wait()
+        self._woken = True
+        return ConversationWakeup(conversation_id=self._conversation_id, sequence=2)
+
+
+def _two_batch_stream(
+    conversation_id: UUID, gate: asyncio.Event
+) -> tuple[_Service, AsyncGenerator[str, None]]:
+    """A stream that replays one event at once and a second after ``gate``,
+    then stays open with nothing to send."""
+    service = _Service(
+        conversation_id,
+        high_waters=(1, 2),
+        events=(_event(conversation_id, 1), _event(conversation_id, 2)),
+    )
+    events = service.events
+
+    async def replay(
+        owner_id: str,
+        conversation_id: UUID,
+        *,
+        after_sequence: int,
+        event_count_limit: int,
+        byte_limit: int,
+    ) -> Sequence[ConversationEvent]:
+        service.replay_calls += 1
+        return tuple(e for e in events if after_sequence < e.sequence <= service.replay_calls)
+
+    service.replay_stream_events = replay  # type: ignore[method-assign]
+    service.subscribe = lambda _conversation_id: _OneWakeup(conversation_id, gate)  # type: ignore[method-assign]
+    stream = cast(
+        AsyncGenerator[str, None],
+        iter_sse(
+            cast(TalkToHarnessesService, service),
+            owner_id="owner",
+            conversation_id=conversation_id,
+            last_event_id=0,
+        ),
+    )
+    return service, stream
+
+
+@pytest.mark.asyncio
+async def test_sqlite_stream_closes_its_connection_after_every_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connections = _Connections(monkeypatch, vendor="sqlite")
+    gate = asyncio.Event()
+    _service, stream = _two_batch_stream(uuid4(), gate)
+
+    assert "id: 1" in await anext(stream)
+    assert "event: sync" in await anext(stream)
+    assert connections.closes == 1
+    gate.set()
+    assert "id: 2" in await anext(stream)
+    assert connections.closes == 2
+    await stream.aclose()
+    assert connections.closes == 2
+
+
+@pytest.mark.asyncio
+async def test_postgresql_stream_keeps_its_connection_until_it_goes_quiet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before 2026-11-17 every replay closed the connection, so each batch of
+    a streamed reply opened a new one."""
+    connections = _Connections(monkeypatch, vendor="postgresql")
+    gate = asyncio.Event()
+    service, stream = _two_batch_stream(uuid4(), gate)
+
+    with patch("talktoharnesses.django.api.sse._KEEPALIVE_S", 0.05):
+        assert "id: 1" in await anext(stream)
+        assert "event: sync" in await anext(stream)
+        gate.set()
+        assert "id: 2" in await anext(stream)
+        assert service.replay_calls == 2
+        assert connections.closes == 0
+
+        # Quiet for a keepalive interval: the connection goes back, once.
+        assert await anext(stream) == ": keepalive\n\n"
+        assert connections.closes == 1
+        assert await anext(stream) == ": keepalive\n\n"
+        assert connections.closes == 1
+    await stream.aclose()
+    assert connections.closes == 1
+
+
+@pytest.mark.asyncio
+async def test_postgresql_stream_closes_its_connection_when_it_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connections = _Connections(monkeypatch, vendor="postgresql")
+    _service, stream = _two_batch_stream(uuid4(), asyncio.Event())
+
+    assert "id: 1" in await anext(stream)
+    assert "event: sync" in await anext(stream)
+    assert connections.closes == 0
+    await stream.aclose()
+    assert connections.closes == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("vendor", "closes"), [("sqlite", 1), ("postgresql", 0)])
+async def test_only_sqlite_drops_the_connection_before_the_stream_starts(
+    monkeypatch: pytest.MonkeyPatch, vendor: str, closes: int
+) -> None:
+    connections = _Connections(monkeypatch, vendor=vendor)
+    await sse.release_stream_db()
+    assert connections.closes == closes

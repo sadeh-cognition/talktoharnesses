@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import ssl
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -198,7 +199,12 @@ class AsyncTalkToHarnessesClient:
         on_token_rejected: Callable[[str], Awaitable[None]] | None = None,
         timeout: float | None = 30.0,
         command_retry_seconds: float = 0.0,
+        verify: ssl.SSLContext | bool = True,
     ) -> None:
+        # ``verify``: a caller that builds many clients passes one TLS context
+        # for all of them. Left at True, every client builds its own, which
+        # loads the CA bundle each time (a few milliseconds), also for an
+        # ``http://`` address.
         if token is not None and token_provider is not None:
             raise ValueError("token and token_provider are mutually exclusive")
         if on_token_rejected is not None and token_provider is None:
@@ -217,6 +223,7 @@ class AsyncTalkToHarnessesClient:
                 else None
             ),
             headers={"User-Agent": f"talktoharnesses/{__version__}"},
+            verify=verify,
         )
 
     @property

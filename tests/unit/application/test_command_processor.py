@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -430,6 +430,43 @@ async def test_stop_waits_for_in_flight_command_tasks() -> None:
 
     assert runtime.cancelled.is_set()
     assert not processor._command_tasks
+
+
+@pytest.mark.asyncio
+async def test_a_wake_claims_a_command_before_the_next_poll() -> None:
+    """Before 2026-11-17 a command accepted in the worker's own process still
+    waited for the claim loop's next poll."""
+    now = datetime(2026, 8, 8, tzinfo=UTC)
+    state = new_conversation_state(owner_id="owner", now=now)
+    binding = ConversationHarnessBinding(
+        conversation_id=state.conversation.id,
+        kind=HarnessKind.GROK,
+        configuration=HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp"),
+        created_at=now,
+    )
+    state = state.model_copy(update={"binding": binding})
+    queued = submit_turn(state, prompt="go", idempotency_key="go", now=now)
+    assert queued.command is not None
+    persistence = MemoryPersistence()
+    persistence.seed(queued.state)
+    runtime = _HangingRuntime()
+    processor = CommandProcessor(
+        persistence,
+        RecordingPublisher(),
+        runtime,  # type: ignore[arg-type]
+        poll_interval=30.0,
+    )
+
+    await processor.start("worker")
+    # The loop's first claim finds nothing and it settles into its poll.
+    await asyncio.sleep(0.05)
+    await persistence.accept_command(queued.command)
+    await asyncio.sleep(0.05)
+    assert not runtime.started.is_set()
+
+    processor.wake()
+    await asyncio.wait_for(runtime.started.wait(), timeout=1)
+    await processor.stop()
 
 
 def _bound_state(*, steer: bool = False):
@@ -1089,16 +1126,22 @@ async def test_startup_failure_cancels_lease_keepalive_before_settling() -> None
 
 
 class _StreamingAdapter(_Adapter):
-    """A turn that streams one delta and then keeps running."""
+    """A turn that streams one delta, a second once ``more`` is set, and keeps running."""
 
     def __init__(self, turn_id: UUID) -> None:
         super().__init__()
         self._turn_id = turn_id
+        self.more = asyncio.Event()
 
     def events(self, session: HarnessSession) -> AsyncIterator[HarnessEvent]:
         async def gen() -> AsyncIterator[HarnessEvent]:
+            message_id = uuid4()
             yield AssistantMessageDeltaPayload(
-                turn_id=self._turn_id, message_id=uuid4(), sequence=1, text="partial"
+                turn_id=self._turn_id, message_id=message_id, sequence=1, text="partial"
+            )
+            await self.more.wait()
+            yield AssistantMessageDeltaPayload(
+                turn_id=self._turn_id, message_id=message_id, sequence=2, text=" reply"
             )
             await asyncio.Event().wait()
 
@@ -1169,7 +1212,8 @@ async def test_letting_go_of_everything_stops_pumps_without_writing() -> None:
         7,
         datetime.now(UTC) + timedelta(minutes=1),
     )
-    runtime = _Runtime(persistence, _StreamingAdapter(started.state.active_turn.id))
+    adapter = _StreamingAdapter(started.state.active_turn.id)
+    runtime = _Runtime(persistence, adapter)
     runtime.attach(state)
     processor = CommandProcessor(
         persistence,
@@ -1179,13 +1223,25 @@ async def test_letting_go_of_everything_stops_pumps_without_writing() -> None:
     processor._worker_id = "worker-1"
     processor._running = True
     processor.set_fence(conversation_id, 7)
-    events_before = list(persistence.events.get(conversation_id, []))
+    events_before = len(persistence.events.get(conversation_id, []))
     processor.ensure_pump(conversation_id)
     pump = processor._pumps[conversation_id]
-    # The delta is read and waits in its batch for the delayed flush.
-    for _ in range(5):
-        await asyncio.sleep(0)
-    assert processor._batchers[conversation_id].state is not None
+
+    async def until(reached: Callable[[], bool]) -> None:
+        while not reached():
+            await asyncio.sleep(0)
+
+    # The first delta of a quiet stream is committed at once.
+    await asyncio.wait_for(
+        until(lambda: len(persistence.events.get(conversation_id, [])) > events_before),
+        timeout=2,
+    )
+    committed = list(persistence.events[conversation_id])
+    # The next one is read and waits in its batch for the window to end.
+    adapter.more.set()
+    await asyncio.wait_for(
+        until(lambda: processor._batchers[conversation_id].state is not None), timeout=2
+    )
 
     await asyncio.wait_for(processor.let_go_of_all(), timeout=2)
     await asyncio.sleep(0.1)
@@ -1193,7 +1249,7 @@ async def test_letting_go_of_everything_stops_pumps_without_writing() -> None:
     assert pump.done()
     assert not processor._pumps and not processor._batchers
     # The pending delta was dropped: its frame is replayed from the cursor.
-    assert list(persistence.events.get(conversation_id, [])) == events_before
+    assert list(persistence.events.get(conversation_id, [])) == committed
     # The caller lets go of the runtimes; the pump's end closed nothing.
     assert runtime.managed is not None and runtime.let_go_reasons == []
     with pytest.raises(DomainError) as exc:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, cast
 from uuid import UUID, uuid5
@@ -23,6 +24,9 @@ from tth_types.events import (
     HarnessEvent,
     InteractionRequestedPayload,
     ProviderWarningPayload,
+    ReasoningCompletedPayload,
+    ReasoningDeltaPayload,
+    ReasoningStartedPayload,
     ToolCompletedPayload,
     ToolFailedPayload,
     ToolRequestedPayload,
@@ -45,8 +49,11 @@ from tth_types.turn_failures import provider_failure_code
 from tth_types.usage import TurnUsage
 
 from tth_opencode.harness.schemas import OpenCodeStepFinishPart, parse_server_event
+from tth_opencode.shared.redaction import StreamingTextRedactor
 
 _NS = UUID("d0f6b2c4-5e7a-619c-bd3f-4a5b6c7d8e9f")
+# What a redacted secret reads as in everything this adapter publishes.
+_REDACTED = "***"
 # apply_patch reports each file's change in ``metadata.files[].type``.
 _PATCH_OPERATIONS = {
     "add": FileOperation.CREATE,
@@ -59,6 +66,22 @@ def _stable_uuid(native_key: str) -> UUID:
     return uuid5(_NS, native_key)
 
 
+@dataclass
+class _ReasoningPart:
+    """A reasoning part OpenCode announced, as far as its deltas told it.
+
+    ``raw`` is what the deltas carried, to compare with the whole part
+    OpenCode sends when it ends; ``text`` is what was published of it.
+    """
+
+    reasoning_id: UUID
+    redactor: StreamingTextRedactor
+    raw: str = ""
+    text: str = ""
+    started: bool = False
+    completed: bool = False
+
+
 class OpenCodeNormalizer:
     def __init__(self) -> None:
         self._native_session_id: str | None = None
@@ -66,9 +89,15 @@ class OpenCodeNormalizer:
         self._resync_mode = False
         self._message_id: UUID | None = None
         self._message_text = ""
+        self._message_redactor = StreamingTextRedactor()
         self._message_model: str | None = None
+        # Counts the message deltas OpenCode sent this turn; a published
+        # delta carries its count as its sequence.
         self._message_seq = 0
         self._has_assistant_message = False
+        # The turn's reasoning parts by part id. A delta names only its part,
+        # so the part's announcement is what tells reasoning from the answer.
+        self._reasoning: dict[str, _ReasoningPart] = {}
         self._seen_native_ids: set[str] = set()
         self._seen_offsets: set[str] = set()
         self._redaction_patterns: tuple[str, ...] = ()
@@ -117,6 +146,7 @@ class OpenCodeNormalizer:
         self._message_model = None
         self._message_seq = 0
         self._has_assistant_message = False
+        self._reasoning = {}
         self._turn_child_sessions.clear()
         self._root_message_id = root_message_id
         self._usage.reset()
@@ -377,12 +407,19 @@ class OpenCodeNormalizer:
         delta = str(props.get("delta") or "")
         if field not in {"text", "content"} or not delta:
             return []
+        reasoning = self._reasoning.get(part_id)
+        if reasoning is not None:
+            if reasoning.completed:
+                return []
+            reasoning.raw += delta
+            return self._reasoning_text(reasoning, reasoning.redactor.feed(delta))
         key = f"{message_id}:{part_id}:{self._message_seq + 1}"
         if key in self._seen_offsets:
             return []
         events: list[HarnessEvent] = []
         if self._message_id is None:
             self._message_id = _stable_uuid(f"msg:{message_id or part_id}")
+            self._message_redactor = self._redactor()
             self._has_assistant_message = True
             events.append(
                 AssistantMessageStartedPayload(
@@ -390,29 +427,141 @@ class OpenCodeNormalizer:
                     message_id=self._message_id,
                 )
             )
-        text = self._redact(delta)
         self._message_seq += 1
+        self._seen_offsets.add(key)
+        events.extend(self._message_delta(self._message_redactor.feed(delta), self._message_seq))
+        return events
+
+    def _message_delta(self, text: str, sequence: int) -> list[HarnessEvent]:
+        """The open message's next delta; none while the redactor holds the text back."""
+        assert self._active_turn_id is not None and self._message_id is not None
+        if not text:
+            return []
         self._message_text += text
-        events.append(
+        return [
             AssistantMessageDeltaPayload(
                 turn_id=self._active_turn_id,
                 message_id=self._message_id,
-                sequence=self._message_seq,
+                sequence=sequence,
                 text=text,
             )
-        )
-        self._seen_offsets.add(key)
-        return events
+        ]
 
     def _part_updated(self, props: dict[str, Any]) -> list[HarnessEvent]:
         part = _mapping(props.get("part"))
         if part.get("type") == "tool":
             return self._tool_updated(part)
+        if part.get("type") == "reasoning":
+            return self._reasoning_updated(part)
         if part.get("type") != "step-finish":
             return []
         parsed = OpenCodeStepFinishPart.model_validate(part)
         self._record_usage(parsed, parsed.sessionID)
         return []
+
+    def _reasoning_updated(self, part: dict[str, Any]) -> list[HarnessEvent]:
+        """Note a reasoning part, and complete it once OpenCode says it ended.
+
+        OpenCode announces the part before its text streams and sends it
+        again, whole, when it ends (``time.end``).
+        """
+        session_id = part.get("sessionID")
+        part_id = part.get("id")
+        if (
+            self._active_turn_id is None
+            or self._resync_mode
+            or not isinstance(session_id, str)
+            or not self.accepts_session(session_id)
+            or not isinstance(part_id, str)
+        ):
+            return []
+        reasoning = self._reasoning.get(part_id)
+        if reasoning is None:
+            reasoning = self._reasoning[part_id] = _ReasoningPart(
+                _stable_uuid(f"reasoning:{session_id}:{part_id}"), self._redactor()
+            )
+        if reasoning.completed or _mapping(part.get("time")).get("end") is None:
+            return []
+        return self._complete_reasoning(reasoning, str(part.get("text") or ""))
+
+    def _reasoning_text(self, reasoning: _ReasoningPart, text: str) -> list[HarnessEvent]:
+        """The part's next delta, starting its reasoning first; none for no text."""
+        assert self._active_turn_id is not None
+        if not text:
+            return []
+        events: list[HarnessEvent] = []
+        if not reasoning.started:
+            reasoning.started = True
+            events.append(
+                ReasoningStartedPayload(
+                    turn_id=self._active_turn_id, reasoning_id=reasoning.reasoning_id
+                )
+            )
+        reasoning.text += text
+        events.append(
+            ReasoningDeltaPayload(
+                turn_id=self._active_turn_id, reasoning_id=reasoning.reasoning_id, text=text
+            )
+        )
+        return events
+
+    def _complete_reasoning(
+        self, reasoning: _ReasoningPart, whole: str | None
+    ) -> list[HarnessEvent]:
+        """Complete a reasoning part on its whole text, or as far as it streamed.
+
+        Deltas publish what the stream left out. A whole text that differs
+        from what streamed wins: the completion carries it. A part that never
+        had text publishes nothing.
+        """
+        assert self._active_turn_id is not None
+        reasoning.completed = True
+        events: list[HarnessEvent] = []
+        if whole is None or whole.startswith(reasoning.raw):
+            rest = "" if whole is None else whole[len(reasoning.raw) :]
+            tail = reasoning.redactor.feed(rest) + reasoning.redactor.flush()
+            events = self._reasoning_text(reasoning, tail)
+        elif reasoning.started:
+            reasoning.text = str(self._redact(whole))
+        else:
+            events = self._reasoning_text(reasoning, str(self._redact(whole)))
+        if reasoning.started:
+            events.append(
+                ReasoningCompletedPayload(
+                    turn_id=self._active_turn_id,
+                    reasoning_id=reasoning.reasoning_id,
+                    text=reasoning.text,
+                )
+            )
+        return events
+
+    def _close_streams(self) -> list[HarnessEvent]:
+        """Complete the turn's open reasoning and message, publishing what was held back."""
+        assert self._active_turn_id is not None
+        events: list[HarnessEvent] = []
+        for reasoning in self._reasoning.values():
+            if not reasoning.completed:
+                events.extend(self._complete_reasoning(reasoning, None))
+        if self._message_id is not None:
+            events.extend(
+                self._message_delta(self._message_redactor.flush(), self._message_seq + 1)
+            )
+            events.append(
+                AssistantMessageCompletedPayload(
+                    turn_id=self._active_turn_id,
+                    message_id=self._message_id,
+                    text=self._message_text,
+                    model=self._message_model,
+                )
+            )
+            self._message_id = None
+            self._message_text = ""
+            self._message_model = None
+        return events
+
+    def _redactor(self) -> StreamingTextRedactor:
+        """Redacts a stream chunk by chunk, a secret split across chunks included."""
+        return StreamingTextRedactor(self._redaction_patterns, replacement=_REDACTED)
 
     def _tool_updated(self, part: dict[str, Any]) -> list[HarnessEvent]:
         session_id = part.get("sessionID")
@@ -517,19 +666,7 @@ class OpenCodeNormalizer:
             return []
         self._steers.clear()
         self._held = False
-        events: list[HarnessEvent] = []
-        if self._message_id is not None:
-            events.append(
-                AssistantMessageCompletedPayload(
-                    turn_id=self._active_turn_id,
-                    message_id=self._message_id,
-                    text=self._message_text,
-                    model=self._message_model,
-                )
-            )
-            self._message_id = None
-            self._message_text = ""
-            self._message_model = None
+        events = self._close_streams()
         if status in {"idle", "completed", "done"}:
             if self._usage.reported:
                 events.extend(self._usage.report(self._active_turn_id))
@@ -585,7 +722,7 @@ class OpenCodeNormalizer:
         if isinstance(value, str):
             for pattern in self._redaction_patterns:
                 if pattern:
-                    value = value.replace(pattern, "***")
+                    value = value.replace(pattern, _REDACTED)
         elif isinstance(value, dict):
             return {
                 self._redact(key): self._redact(item)

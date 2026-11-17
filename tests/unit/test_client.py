@@ -1599,3 +1599,26 @@ async def test_import_transcript_is_keyed_and_outlasts_the_seed(handler: Recordi
         handler.respond(201, _snapshot())
         await client.import_transcript(_HARNESS_ID, _transcript())
         assert handler.requests[-1].extensions["timeout"]["read"] is None
+
+
+def test_a_client_connects_with_the_tls_context_it_is_given() -> None:
+    """A caller that builds many clients shares one context among them."""
+    context = httpx.create_ssl_context()
+
+    async def contexts() -> tuple[object, object]:
+        async with (
+            AsyncTalkToHarnessesClient("https://tth.test", token="t", verify=context) as given,
+            AsyncTalkToHarnessesClient("https://tth.test", token="t") as own,
+        ):
+            return _tls_context_of(given), _tls_context_of(own)
+
+    given, own = asyncio.run(contexts())
+    assert given is context
+    assert own is not context
+
+
+def _tls_context_of(client: AsyncTalkToHarnessesClient) -> object:
+    """The context the client's connections are made with (httpx keeps it on
+    its transport's pool, and offers no public way to read it back)."""
+    transport = cast(Any, client)._client._transport
+    return transport._pool._ssl_context

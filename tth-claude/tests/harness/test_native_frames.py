@@ -17,6 +17,7 @@ from tth_claude.harness.schemas import (
     ClaudeAssistantMessage,
     ClaudeCommandLifecycle,
     ClaudeResultMessage,
+    ClaudeStreamEvent,
     ClaudeSystemMessage,
     ClaudeToolResultBlock,
     ClaudeUserMessage,
@@ -359,3 +360,167 @@ def test_an_sdk_without_its_private_stream_is_incompatible() -> None:
     with pytest.raises(DomainError) as exc:
         native_transport(client)
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+
+
+def _stream(event: object, **envelope: object) -> dict[str, object]:
+    """A ``stream_event`` frame as claude-agent-sdk 0.2.176 reads one."""
+    return {
+        "type": "stream_event",
+        "uuid": "u1",
+        "session_id": "s1",
+        "parent_tool_use_id": None,
+        "event": event,
+        **envelope,
+    }
+
+
+def test_stream_events_parse_into_the_steps_a_block_streams_through() -> None:
+    frames = [
+        _stream(
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-x",
+                    "content": [],
+                    "usage": {"input_tokens": 3, "output_tokens": 1},
+                },
+            }
+        ),
+        _stream(
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+            }
+        ),
+        _stream(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "hmm"},
+            }
+        ),
+        _stream({"type": "content_block_stop", "index": 0}),
+        _stream(
+            {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {"type": "text", "text": "", "citations": None},
+            }
+        ),
+        _stream(
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "text_delta", "text": "hi"},
+            }
+        ),
+    ]
+    steps = [message.model_dump(exclude_defaults=True) for message in parsed(frames)]
+    assert steps == [
+        {"step": "message_start", "message_id": "msg_1", "model": "claude-x"},
+        {"step": "block_start", "block": "thinking"},
+        {"step": "block_delta", "block": "thinking", "text": "hmm"},
+        {"step": "block_stop"},
+        {"step": "block_start", "index": 1, "block": "text"},
+        {"step": "block_delta", "index": 1, "block": "text", "text": "hi"},
+    ]
+    assert all(isinstance(message, ClaudeStreamEvent) for message in parsed(frames))
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        # A subagent's stream: its complete messages are published instead.
+        _stream(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "x"},
+            },
+            parent_tool_use_id="toolu_1",
+        ),
+        _stream(
+            {
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}},
+            }
+        ),
+        _stream(
+            {
+                "type": "content_block_delta",
+                "index": 2,
+                "delta": {"type": "input_json_delta", "partial_json": '{"a"'},
+            }
+        ),
+        _stream(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": "abc"},
+            }
+        ),
+        _stream({"type": "content_block_delta", "index": 0, "delta": {"type": 7}}),
+        _stream(
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 9},
+            }
+        ),
+        _stream({"type": "message_stop"}),
+        _stream({"type": "ping"}),
+        _stream({"type": "some_future_event", "index": "x"}),
+    ],
+)
+def test_stream_events_nothing_consumes_are_skipped(frame: dict[str, object]) -> None:
+    assert parse_native_frame(frame) is None
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {"type": "stream_event", "uuid": "u1", "session_id": "s1"},
+        _stream("content_block_stop"),
+        _stream({"type": "message_start"}),
+        _stream({"type": "message_start", "message": "msg_1"}),
+        _stream({"type": "message_start", "message": {"id": 7, "model": "claude"}}),
+        _stream({"type": "message_start", "message": {"id": "msg_1", "model": None}}),
+        _stream({"type": "content_block_start", "index": 0}),
+        _stream({"type": "content_block_start", "index": 0, "content_block": "text"}),
+        _stream({"type": "content_block_start", "content_block": {"type": "text", "text": ""}}),
+        _stream(
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": 7},
+            }
+        ),
+        _stream({"type": "content_block_delta", "index": 0}),
+        _stream({"type": "content_block_delta", "index": 0, "delta": "hi"}),
+        _stream({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta"}}),
+        _stream(
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": 7}}
+        ),
+        _stream(
+            {
+                "type": "content_block_delta",
+                "index": "0",
+                "delta": {"type": "text_delta", "text": "x"},
+            }
+        ),
+        _stream(
+            {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "x"}}
+        ),
+        _stream({"type": "content_block_stop"}),
+        _stream({"type": "content_block_stop", "index": True}),
+    ],
+)
+def test_malformed_stream_events_are_refused(frame: dict[str, object]) -> None:
+    with pytest.raises(DomainError) as failure:
+        parse_native_frame(frame)
+    assert failure.value.code is ErrorCode.UNSUPPORTED_NATIVE_EVENT

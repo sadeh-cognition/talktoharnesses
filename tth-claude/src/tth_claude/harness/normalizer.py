@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import PurePosixPath
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4, uuid5
 
 from tth_types.enums import (
@@ -48,6 +49,7 @@ from tth_types.usage import TurnUsage, UsageFields
 from tth_claude.harness.schemas import (
     ClaudeAssistantMessage,
     ClaudeResultMessage,
+    ClaudeStreamEvent,
     ClaudeSystemMessage,
     ClaudeTextBlock,
     ClaudeThinkingBlock,
@@ -56,8 +58,11 @@ from tth_claude.harness.schemas import (
     ClaudeUserMessage,
     parse_claude_message,
 )
+from tth_claude.shared.redaction import StreamingTextRedactor
 
 _NS = UUID("c9e5a1b3-4d6f-508b-ac2e-3f4a5b6c7d8e")
+# What a redacted secret reads as in everything this adapter publishes.
+_REDACTED = "***"
 
 # Claude's file-writing tools: the input field naming the target and the
 # operation requested. Write's is decided per call (see ``_write_operation``).
@@ -70,11 +75,32 @@ _FILE_TOOL_TARGETS: dict[str, tuple[str, FileOperation]] = {
 
 
 # What a turn carries besides its result, which only ``finish_turn`` takes.
-TurnMessage = ClaudeSystemMessage | ClaudeAssistantMessage | ClaudeUserMessage
+TurnMessage = ClaudeSystemMessage | ClaudeAssistantMessage | ClaudeUserMessage | ClaudeStreamEvent
+_BlockKind = Literal["text", "thinking"]
 
 
 def _stable_uuid(native_key: str) -> UUID:
     return uuid5(_NS, native_key)
+
+
+@dataclass
+class _StreamedBlock:
+    """A text or thinking block as far as its stream events told it.
+
+    ``raw`` is what its deltas carried, to compare with the complete block the
+    ``assistant`` message delivers afterwards. ``parts`` are the places of
+    its published deltas in the turn's message or reasoning text. ``settled``
+    blocks take no more deltas: completed, flushed at the turn's end, or left
+    unfinished by a request that failed.
+    """
+
+    index: int
+    kind: _BlockKind
+    redactor: StreamingTextRedactor
+    raw: str = ""
+    parts: list[int] = field(default_factory=list[int])
+    stopped: bool = False
+    settled: bool = False
 
 
 class ClaudeNormalizer:
@@ -83,12 +109,18 @@ class ClaudeNormalizer:
         self._active_turn_id: UUID | None = None
         self._resync_mode = False
         self._message_id: UUID | None = None
-        self._message_text = ""
+        # The open message's and reasoning's text: each delta published, in order.
+        self._message_parts: list[str] = []
         self._message_model: str | None = None
         self._message_seq = 0
         self._has_assistant_message = False
         self._reasoning_id: UUID | None = None
-        self._reasoning_text = ""
+        self._reasoning_parts: list[str] = []
+        # The main thread's message the model is writing: its id, model and
+        # streamed blocks by index. None until a message starts in the turn.
+        self._stream_message_id: str | None = None
+        self._stream_model = ""
+        self._stream_blocks: dict[int, _StreamedBlock] | None = None
         self._tools: dict[str, UUID] = {}
         self._tool_names: dict[str, str] = {}
         self._seen_native_ids: set[str] = set()
@@ -108,12 +140,15 @@ class ClaudeNormalizer:
     def begin_turn(self, turn_id: UUID) -> None:
         self._active_turn_id = turn_id
         self._message_id = None
-        self._message_text = ""
+        self._message_parts = []
         self._message_model = None
         self._message_seq = 0
         self._has_assistant_message = False
         self._reasoning_id = None
-        self._reasoning_text = ""
+        self._reasoning_parts = []
+        self._stream_message_id = None
+        self._stream_model = ""
+        self._stream_blocks = None
         self._usage.reset()
         self._carried = None
 
@@ -163,6 +198,8 @@ class ClaudeNormalizer:
         msg = raw if not isinstance(raw, dict) else parse_claude_message(raw)
         if isinstance(msg, ClaudeSystemMessage):
             return []
+        if isinstance(msg, ClaudeStreamEvent):
+            return self._stream_event(msg)
         if isinstance(msg, ClaudeAssistantMessage):
             return self._assistant(msg)
         if isinstance(msg, ClaudeUserMessage):
@@ -281,12 +318,14 @@ class ClaudeNormalizer:
         if self._active_turn_id is None or self._resync_mode:
             return []
         events: list[HarnessEvent] = list(self._assistant_usage(msg))
+        streamed = self._streamed_blocks(msg)
         for block in msg.content:
             if isinstance(block, ClaudeTextBlock):
-                self._message_model = msg.model or self._message_model
-                events.extend(self._text(block.text, msg.message_id))
+                events.extend(self._open_message(msg.message_id, msg.model))
+                events.extend(self._complete_block("text", block.text, streamed))
             elif isinstance(block, ClaudeThinkingBlock):
-                events.extend(self._thinking(block.thinking))
+                events.extend(self._open_reasoning())
+                events.extend(self._complete_block("thinking", block.thinking, streamed))
             elif isinstance(block, ClaudeToolUseBlock):
                 events.extend(self._tool_use(block))
             else:
@@ -313,56 +352,201 @@ class ClaudeNormalizer:
             )
         )
 
-    def _text(self, text: str, message_id: str | None) -> list[HarnessEvent]:
-        assert self._active_turn_id is not None
-        events: list[HarnessEvent] = []
-        key = message_id or "assistant"
-        if self._message_id is None:
-            self._message_id = _stable_uuid(f"msg:{key}")
-            self._has_assistant_message = True
-            events.append(
-                AssistantMessageStartedPayload(
-                    turn_id=self._active_turn_id,
-                    message_id=self._message_id,
-                )
-            )
-        redacted = self._redact(text)
-        if redacted:
-            self._message_seq += 1
-            self._message_text += redacted
-            events.append(
-                AssistantMessageDeltaPayload(
-                    turn_id=self._active_turn_id,
-                    message_id=self._message_id,
-                    sequence=self._message_seq,
-                    text=redacted,
-                )
-            )
+    def _stream_event(self, event: ClaudeStreamEvent) -> list[HarnessEvent]:
+        """Publish a block's text as the model writes it.
+
+        Only a block whose message and own start arrived in this turn
+        streams. Anything else (a stream joined halfway) waits for its
+        complete ``assistant`` message, which publishes it whole.
+        """
+        if self._active_turn_id is None or self._resync_mode:
+            return []
+        if event.step == "message_start":
+            # A new request: blocks the last one left unfinished never complete.
+            self._abandon_streamed()
+            self._stream_message_id = event.message_id
+            self._stream_model = event.model
+            self._stream_blocks = {}
+            return []
+        blocks = self._stream_blocks
+        if blocks is None:
+            return []
+        if event.step == "block_start" and event.block is not None and event.index not in blocks:
+            before = blocks.get(event.index - 1)
+            if before is not None and before.kind == event.block and not before.settled:
+                # Adjacent blocks of a kind can complete as one (``_complete_block``):
+                # a secret that runs from one into the next is redacted as in one text.
+                redactor = before.redactor
+            else:
+                redactor = StreamingTextRedactor(self._redaction_patterns, replacement=_REDACTED)
+            blocks[event.index] = _StreamedBlock(event.index, event.block, redactor)
+        block = blocks.get(event.index)
+        if block is None or block.settled or block.stopped:
+            return []
+        if event.step == "block_stop":
+            # What the redactor still holds waits for the complete block, or the turn's end.
+            block.stopped = True
+            return []
+        if event.block != block.kind:
+            return []
+        block.raw += event.text
+        return self._publish(block, block.redactor.feed(event.text))
+
+    def _publish(self, block: _StreamedBlock, text: str) -> list[HarnessEvent]:
+        """A streamed block's next delta, opening its message or reasoning first."""
+        if not text:
+            return []
+        if block.kind == "text":
+            events = self._open_message(self._stream_message_id, self._stream_model)
+        else:
+            events = self._open_reasoning()
+        events.append(self._delta(block.kind, text, block))
         return events
 
-    def _thinking(self, text: str) -> list[HarnessEvent]:
-        assert self._active_turn_id is not None
-        events: list[HarnessEvent] = []
-        if self._reasoning_id is None:
-            self._reasoning_id = uuid4()
-            events.append(
-                ReasoningStartedPayload(
-                    turn_id=self._active_turn_id,
-                    reasoning_id=self._reasoning_id,
-                )
-            )
+    def _streamed_blocks(self, msg: ClaudeAssistantMessage) -> list[_StreamedBlock]:
+        """The blocks of ``msg`` its stream events already told, in order.
+
+        None for a subagent's message, which never streams. A main-thread
+        message other than the one streaming answers a request that failed
+        mid-stream (the CLI asks again without streaming): the blocks that
+        request left unfinished never complete.
+        """
+        if msg.parent_tool_use_id is not None or self._stream_blocks is None:
+            return []
+        if msg.message_id != self._stream_message_id:
+            self._abandon_streamed()
+            return []
+        return [block for block in self._stream_blocks.values() if not block.settled]
+
+    def _complete_block(
+        self, kind: _BlockKind, text: str, streamed: list[_StreamedBlock]
+    ) -> list[HarnessEvent]:
+        """Publish a complete block: whole, or only what its stream left out.
+
+        The complete text wins over a stream that told it differently. Deltas
+        cannot take text back, so the streamed text's place in the item's
+        text is given to the complete one and the item's completion carries it.
+        """
+        pending = [block for block in streamed if block.kind == kind]
+        if not pending:
+            redacted = self._redact(text)
+            return [self._delta(kind, redacted)] if redacted else []
+        # The CLI can send a run of adjacent text blocks as one block, their
+        # texts joined (CLI 2.1.316, with web search citations on).
+        run, raw = pending[:1], pending[0].raw
+        for block in pending[1:]:
+            adjacent = block.index == run[-1].index + 1
+            if raw == text or not adjacent or not text.startswith(raw + block.raw):
+                break
+            run.append(block)
+            raw += block.raw
+        for block in run:
+            streamed.remove(block)
+            block.settled = True
+        last = run[-1]
+        if text.startswith(raw) and (text == raw or not last.stopped):
+            # Nothing more as a rule; a stream that lost its tail gets it now.
+            rest = last.redactor.feed(text[len(raw) :]) + last.redactor.flush()
+            return [self._delta(kind, rest, last)] if rest else []
         redacted = self._redact(text)
-        assert self._reasoning_id is not None
-        if redacted:
-            self._reasoning_text += redacted
-            events.append(
-                ReasoningDeltaPayload(
-                    turn_id=self._active_turn_id,
-                    reasoning_id=self._reasoning_id,
-                    text=redacted,
-                )
-            )
+        places = [part for block in run for part in block.parts]
+        if not places:
+            return [self._delta(kind, redacted, last)] if redacted else []
+        self._replace(kind, places, redacted)
+        return []
+
+    def _abandon_streamed(self) -> None:
+        """Leave the blocks a failed request never finished out of the completed text.
+
+        The model answers again in another message. What the deltas already
+        published cannot be taken back; the item's completion replaces it.
+        """
+        for block in (self._stream_blocks or {}).values():
+            if not block.settled:
+                block.settled = True
+                self._replace(block.kind, block.parts, "")
+
+    def _replace(self, kind: _BlockKind, places: list[int], text: str) -> None:
+        """Put ``text`` where the first of the deltas at ``places`` stands in the item's text."""
+        parts = self._parts(kind)
+        for position, place in enumerate(places):
+            parts[place] = "" if position else text
+
+    def _flush_streamed(self) -> list[HarnessEvent]:
+        """End the stream with its items, publishing what unfinished blocks still hold.
+
+        A block whose complete message never came (an interrupt, a failed
+        stream) ends as far as it streamed.
+        """
+        events: list[HarnessEvent] = []
+        for block in (self._stream_blocks or {}).values():
+            if not block.settled:
+                block.settled = True
+                events.extend(self._publish(block, block.redactor.flush()))
+        self._stream_message_id = None
+        self._stream_model = ""
+        self._stream_blocks = None
         return events
+
+    def _open_message(self, message_id: str | None, model: str) -> list[HarnessEvent]:
+        """Start the turn's assistant message unless it is open; note who writes it."""
+        assert self._active_turn_id is not None
+        self._message_model = model or self._message_model
+        if self._message_id is not None:
+            return []
+        self._message_id = _stable_uuid(f"msg:{message_id or 'assistant'}")
+        self._has_assistant_message = True
+        return [
+            AssistantMessageStartedPayload(
+                turn_id=self._active_turn_id,
+                message_id=self._message_id,
+            )
+        ]
+
+    def _open_reasoning(self) -> list[HarnessEvent]:
+        assert self._active_turn_id is not None
+        if self._reasoning_id is not None:
+            return []
+        self._reasoning_id = uuid4()
+        return [
+            ReasoningStartedPayload(
+                turn_id=self._active_turn_id,
+                reasoning_id=self._reasoning_id,
+            )
+        ]
+
+    def _parts(self, kind: _BlockKind) -> list[str]:
+        return self._message_parts if kind == "text" else self._reasoning_parts
+
+    def _delta(
+        self, kind: _BlockKind, text: str, block: _StreamedBlock | None = None
+    ) -> HarnessEvent:
+        """Add ``text`` to the open item of ``kind`` and word it as its next delta.
+
+        The item's text keeps the order its deltas were published in, so that
+        appending them gives the completed text; a streamed block remembers
+        which of them are its own.
+        """
+        assert self._active_turn_id is not None
+        parts = self._parts(kind)
+        if block is not None:
+            block.parts.append(len(parts))
+        parts.append(text)
+        if kind == "text":
+            assert self._message_id is not None
+            self._message_seq += 1
+            return AssistantMessageDeltaPayload(
+                turn_id=self._active_turn_id,
+                message_id=self._message_id,
+                sequence=self._message_seq,
+                text=text,
+            )
+        assert self._reasoning_id is not None
+        return ReasoningDeltaPayload(
+            turn_id=self._active_turn_id,
+            reasoning_id=self._reasoning_id,
+            text=text,
+        )
 
     def _tool_use(self, block: ClaudeToolUseBlock) -> list[HarnessEvent]:
         assert self._active_turn_id is not None
@@ -468,28 +652,28 @@ class ClaudeNormalizer:
 
     def _close_open_streams(self) -> list[HarnessEvent]:
         assert self._active_turn_id is not None
-        events: list[HarnessEvent] = []
+        events = self._flush_streamed()
         if self._reasoning_id is not None:
             events.append(
                 ReasoningCompletedPayload(
                     turn_id=self._active_turn_id,
                     reasoning_id=self._reasoning_id,
-                    text=self._reasoning_text,
+                    text="".join(self._reasoning_parts),
                 )
             )
             self._reasoning_id = None
-            self._reasoning_text = ""
+            self._reasoning_parts = []
         if self._message_id is not None:
             events.append(
                 AssistantMessageCompletedPayload(
                     turn_id=self._active_turn_id,
                     message_id=self._message_id,
-                    text=self._message_text,
+                    text="".join(self._message_parts),
                     model=self._message_model,
                 )
             )
             self._message_id = None
-            self._message_text = ""
+            self._message_parts = []
             self._message_model = None
         return events
 
@@ -497,7 +681,7 @@ class ClaudeNormalizer:
         out = text
         for pattern in self._redaction_patterns:
             if pattern:
-                out = out.replace(pattern, "***")
+                out = out.replace(pattern, _REDACTED)
         return out
 
 

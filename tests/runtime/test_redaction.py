@@ -28,3 +28,9 @@ def test_no_patterns_passthrough() -> None:
     r = StreamingTextRedactor([])
     assert r.feed("abc") == "abc"
     assert r.flush() == ""
+
+
+def test_a_caller_s_own_marker_replaces_a_split_secret() -> None:
+    r = StreamingTextRedactor(["SECRET"], replacement="***")
+    combined = r.feed("prefix-SEC") + r.feed("RET-suffix") + r.flush()
+    assert combined == "prefix-***-suffix"

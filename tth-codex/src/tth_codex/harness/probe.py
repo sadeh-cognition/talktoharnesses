@@ -17,6 +17,7 @@ from tth_types.harness import (
     HarnessModelInfo,
     HarnessServiceTierInfo,
 )
+from tth_types.probe_reuse import RecentProbes
 
 from tth_codex.harness.compatibility import (
     CodexReleaseRecord,
@@ -88,6 +89,7 @@ def _runtime_version() -> str:
         return importlib.metadata.version("openai-codex")
 
 
+@RecentProbes
 async def probe_codex(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, CodexReleaseRecord]:

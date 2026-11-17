@@ -1002,13 +1002,13 @@ class TalkToHarnessesService:
             )
 
         self._require_worker_ready()
-        events = await self._persistence.commit_facade_mutation(
+        events = await self._commit_commands(
             conversation_id,
             owner_id,
             state.conversation.version,
             result.state,
             result.events,
-            commands=(result.command,),
+            (result.command,),
         )
         turn = self._target_turn(result.state, result.command)
         return events, SubmitTurnResult(
@@ -1058,13 +1058,13 @@ class TalkToHarnessesService:
             settled = result.state.commands[queued_cmd_id]
             commands = (settled,)
             projection = CommandProjection.from_command(settled)
-        events = await self._persistence.commit_facade_mutation(
+        events = await self._commit_commands(
             conversation_id,
             owner_id,
             state.conversation.version,
             result.state,
             result.events,
-            commands=commands,
+            commands,
         )
         return events, projection
 
@@ -1106,13 +1106,13 @@ class TalkToHarnessesService:
         if not result.events:
             return (), result.command
         self._require_worker_ready()
-        events = await self._persistence.commit_facade_mutation(
+        events = await self._commit_commands(
             conversation_id,
             owner_id,
             state.conversation.version,
             result.state,
             result.events,
-            commands=(result.command,),
+            (result.command,),
         )
         return events, result.command
 
@@ -1236,13 +1236,13 @@ class TalkToHarnessesService:
                 ),
             }
         )
-        events = await self._persistence.commit_facade_mutation(
+        events = await self._commit_commands(
             conversation_id,
             owner_id,
             state.conversation.version,
             new_state,
             (),
-            commands=(command,),
+            (command,),
         )
         return events, command
 
@@ -1437,13 +1437,13 @@ class TalkToHarnessesService:
                 ),
             }
         )
-        events = await self._persistence.commit_facade_mutation(
+        events = await self._commit_commands(
             conversation_id,
             owner_id,
             state.conversation.version,
             new_state,
             (),
-            commands=(command,),
+            (command,),
         )
         return events, command
 
@@ -1531,7 +1531,7 @@ class TalkToHarnessesService:
     ) -> CommandProjection:
         # The answer and any create-and-allow rule commit atomically, and a
         # rerun after a conflict sees an answer that did land as already given.
-        return await retry_on_conflict(
+        answer = await retry_on_conflict(
             lambda: self._broker.resolve_manual(
                 owner_id,
                 conversation_id,
@@ -1542,6 +1542,8 @@ class TalkToHarnessesService:
                 idempotency_key=idempotency_key,
             )
         )
+        self._processor.wake()
+        return answer
 
     # ------------------------------------------------------------------
     # Approval rules and audits
@@ -1692,6 +1694,29 @@ class TalkToHarnessesService:
         if result.state.conversation.deleted_at is not None:
             raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
         return await self._persistence.get_conversation_snapshot(conversation_id, owner_id)
+
+    async def _commit_commands(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+        expected_version: int,
+        state: ConversationState,
+        events: Sequence[ConversationEvent],
+        commands: Sequence[Command],
+    ) -> Sequence[ConversationEvent]:
+        """Commit a mutation with the commands it accepts and wake this
+        process's worker for them, so they are claimed now and not at its next
+        poll. A worker in another process finds them by polling."""
+        committed = await self._persistence.commit_facade_mutation(
+            conversation_id,
+            owner_id,
+            expected_version,
+            state,
+            events,
+            commands=commands,
+        )
+        self._processor.wake()
+        return committed
 
     async def _publish(self, events: Sequence[ConversationEvent]) -> None:
         if events:
