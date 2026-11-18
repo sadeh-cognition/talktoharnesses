@@ -74,8 +74,6 @@ from talktoharnesses.domain.models import (
     ConversationSearchHit,
     ConversationShell,
     ConversationSnapshot,
-    ConversationUsage,
-    CostTotal,
     ErrorProjection,
     ExactArgvMatcher,
     ExactPathMatcher,
@@ -122,14 +120,10 @@ from talktoharnesses.domain.models import (
     SyncProjection,
     TokenCounts,
     TokenProjection,
-    TokenTotals,
     ToolOutputChunk,
     ToolProjection,
     Turn,
     TurnProjection,
-    TurnSummaries,
-    TurnSummary,
-    TurnSummaryQuery,
     TurnUsageProjection,
     UsageRecord,
     UserRuleScope,
@@ -185,6 +179,13 @@ from talktoharnesses.domain.transitions import (
     unpin_conversation,
     unsnooze_conversation,
     update_interaction_draft,
+)
+from talktoharnesses.domain.turn_summaries import (
+    ConversationUsage,
+    CostTotal,
+    TurnSummaries,
+    TurnSummary,
+    TurnSummaryQuery,
 )
 
 __all__ = [
@@ -282,7 +283,6 @@ __all__ = [
     "SyncProjection",
     "TokenProjection",
     "TokenCounts",
-    "TokenTotals",
     "ToolOutcome",
     "ToolOutputChunk",
     "ToolProjection",

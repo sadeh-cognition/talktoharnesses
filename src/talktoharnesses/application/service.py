@@ -41,7 +41,6 @@ from talktoharnesses.domain.enums import (
 from talktoharnesses.domain.errors import DomainError
 from talktoharnesses.domain.events import ConversationEvent, TranscriptImportedPayload
 from talktoharnesses.domain.models import (
-    MAX_TURN_QUERY_CONVERSATIONS,
     ActivityProjection,
     ApprovalRule,
     Command,
@@ -51,7 +50,6 @@ from talktoharnesses.domain.models import (
     ConversationSearchHit,
     ConversationShell,
     ConversationSnapshot,
-    ConversationUsage,
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessInstance,
@@ -73,8 +71,6 @@ from talktoharnesses.domain.models import (
     ToolProjection,
     Turn,
     TurnProjection,
-    TurnSummaries,
-    TurnSummaryQuery,
     UserRuleScope,
     VersionAdvisory,
 )
@@ -104,6 +100,12 @@ from talktoharnesses.domain.transitions import (
     unarchive_conversation,
     unpin_conversation,
     unsnooze_conversation,
+)
+from talktoharnesses.domain.turn_summaries import (
+    MAX_TURN_QUERY_CONVERSATIONS,
+    ConversationUsage,
+    TurnSummaries,
+    TurnSummaryQuery,
 )
 from talktoharnesses.providers.effort import (
     advertised_model_id,

@@ -40,7 +40,6 @@ from talktoharnesses.domain.models import (
     ConversationSearchHit,
     ConversationShell,
     ConversationSnapshot,
-    ConversationUsage,
     ErrorProjection,
     HarnessConfiguration,
     HarnessModeInfo,
@@ -60,9 +59,9 @@ from talktoharnesses.domain.models import (
     TokenProjection,
     ToolProjection,
     TurnProjection,
-    TurnSummaries,
 )
 from talktoharnesses.domain.transcripts import TranscriptDocument
+from talktoharnesses.domain.turn_summaries import ConversationUsage, TurnSummaries
 
 try:
     import httpx
@@ -843,7 +842,6 @@ class AsyncTalkToHarnessesClient:
         since: datetime | None = None,
         statuses: Collection[TurnStatus | str] | None = None,
         harness_kinds: Collection[HarnessKind | str] | None = None,
-        models: Collection[str] | None = None,
         text: str | None = None,
         text_before: str | None = None,
         limit: int = 50,
@@ -873,8 +871,6 @@ class AsyncTalkToHarnessesClient:
             body["statuses"] = [TurnStatus(status).value for status in statuses]
         if harness_kinds is not None:
             body["harness_kinds"] = [HarnessKind(kind).value for kind in harness_kinds]
-        if models is not None:
-            body["models"] = list(models)
         if text is not None:
             body["text"] = text
         if text_before is not None:

@@ -80,7 +80,6 @@ from talktoharnesses.domain.enums import (
 from talktoharnesses.domain.errors import DomainError
 from talktoharnesses.domain.events import ConversationEvent, event_turn_id
 from talktoharnesses.domain.models import (
-    TURN_SUMMARY_PROMPT_CHARS,
     ActivityProjection,
     ApprovalAction,
     ApprovalMatcher,
@@ -95,7 +94,6 @@ from talktoharnesses.domain.models import (
     ConversationSearchHit,
     ConversationShell,
     ConversationSnapshot,
-    ConversationUsage,
     HarnessCapabilities,
     HarnessInstance,
     HarnessProbeProjection,
@@ -113,8 +111,6 @@ from talktoharnesses.domain.models import (
     RetentionPreviewProjection,
     ToolProjection,
     TurnProjection,
-    TurnSummaries,
-    TurnSummaryQuery,
     TurnUsageProjection,
 )
 from talktoharnesses.domain.transitions import (
@@ -123,6 +119,12 @@ from talktoharnesses.domain.transitions import (
     mark_requires_recreation,
     rotate_session,
     submit_interaction_answer,
+)
+from talktoharnesses.domain.turn_summaries import (
+    TURN_SUMMARY_PROMPT_CHARS,
+    ConversationUsage,
+    TurnSummaries,
+    TurnSummaryQuery,
 )
 
 from .models import (
@@ -3558,8 +3560,6 @@ class DjangoPersistence:
             qs = qs.filter(status__in=[status.value for status in query.statuses])
         if query.harness_kinds is not None:
             qs = qs.filter(conversation__harness_kind__in=[k.value for k in query.harness_kinds])
-        if query.models is not None:
-            qs = qs.filter(conversation__model__in=list(query.models))
         if query.text:
             messages = MessageRecord.objects.filter(message_id=models.OuterRef("user_message_id"))
             if query.text_before:
@@ -3648,7 +3648,6 @@ class DjangoPersistence:
             .annotate(
                 turns=models.Count("turn_id"),
                 first_turn_at=models.Min("created_at"),
-                last_turn_at=models.Max("created_at"),
             )
         }
         usage: dict[UUID, list[TurnUsageProjection]] = {}
@@ -3664,7 +3663,6 @@ class DjangoPersistence:
                     conversation_id,
                     turns=int(totals.get("turns", 0)),
                     first_turn_at=totals.get("first_turn_at"),
-                    last_turn_at=totals.get("last_turn_at"),
                     usage=usage.get(conversation_id, ()),
                 )
             )

@@ -412,7 +412,7 @@ async def test_list_search_and_history_pages() -> None:
 
 @pytest.mark.asyncio
 async def test_turn_summaries_and_conversation_usage_over_memory_persistence() -> None:
-    from talktoharnesses.domain import TokenTotals, TurnSummaryQuery
+    from talktoharnesses.domain import TokenCounts, TurnSummaryQuery
     from talktoharnesses.domain.events import CostUpdatedPayload, UsageUpdatedPayload
 
     service, p, _pub = grok_service(_now)
@@ -454,10 +454,10 @@ async def test_turn_summaries_and_conversation_usage_over_memory_persistence() -
     assert (await service.query_turn_summaries("owner", query(before=_now()))).items == ()
 
     [usage] = await service.conversation_usage("owner", [cid, uuid4()])
-    assert (usage.turns, usage.reported_turns) == (1, 1)
-    assert usage.tokens == TokenTotals(input_tokens=7, output_tokens=2)
+    assert usage.turns == 1
+    assert usage.tokens == TokenCounts(input_tokens=7, output_tokens=2)
     assert [(cost.currency, cost.amount) for cost in usage.costs] == [("USD", "0.02")]
-    assert usage.uncosted_tokens == TokenTotals()
+    assert usage.uncosted_tokens == TokenCounts()
     assert await service.conversation_usage("owner", []) == ()
     with pytest.raises(DomainError) as excinfo:
         await service.conversation_usage("owner", [uuid4() for _ in range(201)])

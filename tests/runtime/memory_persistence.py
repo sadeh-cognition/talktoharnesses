@@ -84,7 +84,6 @@ from talktoharnesses.domain.events import (
     event_turn_id,
 )
 from talktoharnesses.domain.models import (
-    TURN_SUMMARY_PROMPT_CHARS,
     ActivityProjection,
     ApprovalRequestPayload,
     ApprovalRule,
@@ -97,7 +96,6 @@ from talktoharnesses.domain.models import (
     ConversationSearchHit,
     ConversationShell,
     ConversationSnapshot,
-    ConversationUsage,
     HarnessCapabilities,
     HarnessInstance,
     HarnessProbeProjection,
@@ -119,9 +117,6 @@ from talktoharnesses.domain.models import (
     ToolProjection,
     Turn,
     TurnProjection,
-    TurnSummaries,
-    TurnSummary,
-    TurnSummaryQuery,
     TurnUsageProjection,
 )
 from talktoharnesses.domain.transitions import (
@@ -130,6 +125,13 @@ from talktoharnesses.domain.transitions import (
     mark_requires_recreation,
     rotate_session,
     submit_interaction_answer,
+)
+from talktoharnesses.domain.turn_summaries import (
+    TURN_SUMMARY_PROMPT_CHARS,
+    ConversationUsage,
+    TurnSummaries,
+    TurnSummary,
+    TurnSummaryQuery,
 )
 
 _SQLITE_SUPERVISOR_SLOT = "sqlite-supervisor"
@@ -2261,10 +2263,6 @@ class MemoryPersistence:
                 binding is None or binding.kind not in query.harness_kinds
             ):
                 continue
-            if query.models is not None and (
-                binding is None or binding.configuration.model not in query.models
-            ):
-                continue
             for turn in self.turns.get(conversation_id, {}).values():
                 if query.before is not None and not (
                     turn.created_at < query.before
@@ -2298,7 +2296,6 @@ class MemoryPersistence:
                     created_at=turn.created_at,
                     started_at=turn.started_at,
                     completed_at=turn.completed_at,
-                    terminal_reason=turn.terminal_reason,
                     conversation_title=state.conversation.display_title,
                     prompt=self._prompt(turn)[:TURN_SUMMARY_PROMPT_CHARS],
                     tool_calls=sum(
@@ -2331,7 +2328,6 @@ class MemoryPersistence:
                     conversation_id,
                     turns=len(created),
                     first_turn_at=min(created, default=None),
-                    last_turn_at=max(created, default=None),
                     usage=self.usage.get(conversation_id, {}).values(),
                 )
             )

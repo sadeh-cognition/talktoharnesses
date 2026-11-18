@@ -8,8 +8,8 @@ tags:
   - type/interface
   - capability/http
   - status/implemented
-last_verified: 2026-11-17
-verified_against_commit: 7196865
+last_verified: 2026-11-18
+verified_against_commit: 20e67a6
 ---
 
 # HTTP and SSE API
@@ -30,7 +30,7 @@ Harnesses, conversations, turns, queue, steer, interrupt, switch, runtime close 
 
 Two reads span conversations. `POST /turns/query` takes `conversation_ids`
 (at least one; more than 1000 is 422 `invalid_state`), the keyset `before`/`before_id`, `since`, `statuses`,
-`harness_kinds`, `models`, `text` (case-insensitive substring of the turn's
+`harness_kinds`, `text` (case-insensitive substring of the turn's
 prompt; an empty filter list matches nothing), `text_before` (search only the
 prompt's part before this marker's first occurrence, leaving out context the
 client appended) and `limit` (1 to 200), and
@@ -39,7 +39,7 @@ DESC`; each summary names its conversation's title (`conversation_title`,
 as the conversation's shell does) and its usage's cost as a decimal, null
 when unset or not a finite decimal. `GET /conversations/usage?ids=` (at most 200, else 422
 `invalid_state`) returns one `ConversationUsage` per owned, non-deleted
-conversation: turn count, first and last turn time, `reported_turns`, summed
+conversation: turn count, first turn time, summed
 `tokens`, `costs` per currency (decimal strings) and `uncosted_tokens` (rows
 whose cost is unset or does not parse). It is registered before
 `GET /conversations/{id}`. Both read the turn, message, tool and usage

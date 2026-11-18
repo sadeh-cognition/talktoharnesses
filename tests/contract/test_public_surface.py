@@ -150,7 +150,6 @@ APPROVED: dict[str, frozenset[str]] = {
             "SyncProjection",
             "TokenProjection",
             "TokenCounts",
-            "TokenTotals",
             "ToolOutcome",
             "ToolOutputChunk",
             "ToolProjection",

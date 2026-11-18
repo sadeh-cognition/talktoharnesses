@@ -23,7 +23,7 @@ from talktoharnesses.domain import (
     DomainError,
     HarnessConfiguration,
     HarnessKind,
-    TokenTotals,
+    TokenCounts,
     TurnStatus,
     TurnSummaryQuery,
     new_conversation_state,
@@ -145,7 +145,7 @@ def test_turns_page_newest_first_across_conversations_with_keyset() -> None:
 
 
 @pytest.mark.django_db(transaction=True)
-def test_turns_filter_by_status_harness_model_and_prompt_text() -> None:
+def test_turns_filter_by_status_harness_and_prompt_text() -> None:
     persistence = DjangoPersistence()
     grok = _saved(persistence, _state(model="grok-4"))
     claude = _saved(persistence, _state(kind=HarnessKind.CLAUDE, model="opus"))
@@ -160,8 +160,6 @@ def test_turns_filter_by_status_harness_model_and_prompt_text() -> None:
     assert found(statuses=(TurnStatus.FAILED,)) == [failed]
     assert found(statuses=(TurnStatus.COMPLETED, TurnStatus.FAILED)) == [other, failed, done]
     assert found(harness_kinds=(HarnessKind.CLAUDE,)) == [other]
-    assert found(models=("grok-4",)) == [failed, done]
-    assert found(models=("grok",)) == []
     assert found(text="WIDGET") == [other, done]
     # LIKE wildcards in the text are matched literally.
     assert found(text="100%_d") == [other]
@@ -285,9 +283,8 @@ def test_conversation_usage_sums_tokens_and_costs_per_currency() -> None:
 
     totals = by_id[cid]
     assert totals.turns == 7
-    assert (totals.first_turn_at, totals.last_turn_at) == (_T0, _T0 + timedelta(minutes=6))
-    assert totals.reported_turns == 6
-    assert totals.tokens == TokenTotals(
+    assert totals.first_turn_at == _T0
+    assert totals.tokens == TokenCounts(
         input_tokens=185, output_tokens=17, total_tokens=None, cached_input_tokens=20
     )
     assert [(cost.currency, cost.amount) for cost in totals.costs] == [
@@ -296,9 +293,9 @@ def test_conversation_usage_sums_tokens_and_costs_per_currency() -> None:
         ("USD", "0.35"),
     ]
     # The row without a cost and the one whose cost does not parse.
-    assert totals.uncosted_tokens == TokenTotals(input_tokens=35, cached_input_tokens=20)
+    assert totals.uncosted_tokens == TokenCounts(input_tokens=35, cached_input_tokens=20)
 
     none = by_id[empty]
-    assert (none.turns, none.reported_turns, none.first_turn_at, none.costs) == (0, 0, None, ())
-    assert none.tokens == TokenTotals() and none.uncosted_tokens == TokenTotals()
+    assert (none.turns, none.first_turn_at, none.costs) == (0, None, ())
+    assert none.tokens == TokenCounts() and none.uncosted_tokens == TokenCounts()
     assert persistence._conversation_usage("owner", [uuid4()]) == ()

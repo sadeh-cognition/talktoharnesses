@@ -19,7 +19,6 @@ from talktoharnesses.domain.models import (
     ConversationSearchHit,
     ConversationShell,
     ConversationSnapshot,
-    ConversationUsage,
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessInstance,
@@ -38,10 +37,9 @@ from talktoharnesses.domain.models import (
     RetentionPreviewProjection,
     ToolProjection,
     TurnProjection,
-    TurnSummaries,
-    TurnSummaryQuery,
 )
 from talktoharnesses.domain.transitions import ConversationState
+from talktoharnesses.domain.turn_summaries import ConversationUsage, TurnSummaries, TurnSummaryQuery
 
 TERMINAL_COMMAND_STATUSES = frozenset(
     {

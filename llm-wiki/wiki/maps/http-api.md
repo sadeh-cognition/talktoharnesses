@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/map
   - audience/developer
-last_verified: 2026-11-17
-verified_against_commit: 7196865
+last_verified: 2026-11-18
+verified_against_commit: 20e67a6
 ---
 
 # HTTP API Map
@@ -24,7 +24,7 @@ The Django Ninja API is mounted at `/api/v1`. Health, readiness, and OpenAPI doc
 - Reads across conversations: `POST /turns/query` pages turns of the given
   conversations newest first (`created_at`, then id) with each turn's prompt
   (500 characters), tool-call count, usage and the conversation's title,
-  harness kind and model, filtered by time, status, harness kind, model and prompt text;
+  harness kind and model, filtered by time, status, harness kind and prompt text;
   `GET /conversations/usage?ids=...` (at most 200) sums each conversation's
   turns, tokens and costs per currency, with the tokens of uncosted turns apart.
   Both are reads; ids not owned or deleted are left out.

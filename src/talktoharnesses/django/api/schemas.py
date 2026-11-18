@@ -20,8 +20,8 @@ from talktoharnesses.domain.models import (
     HarnessConfiguration,
     HarnessMcpHeader,
     HarnessMcpServer,
-    TurnSummaryQuery,
 )
+from talktoharnesses.domain.turn_summaries import TurnSummaryQuery
 
 # Request models are non-strict so JSON strings coerce to enums.
 _REQUEST = ConfigDict(extra="forbid", strict=False)

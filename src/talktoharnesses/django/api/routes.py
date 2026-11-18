@@ -38,7 +38,6 @@ from talktoharnesses.domain.models import (
     ConversationSearchHit,
     ConversationShell,
     ConversationSnapshot,
-    ConversationUsage,
     HarnessModeInfo,
     HarnessModelInfo,
     HarnessProbeProjection,
@@ -55,9 +54,9 @@ from talktoharnesses.domain.models import (
     TokenProjection,
     ToolProjection,
     TurnProjection,
-    TurnSummaries,
 )
 from talktoharnesses.domain.transcripts import TranscriptDocument
+from talktoharnesses.domain.turn_summaries import ConversationUsage, TurnSummaries
 
 router = Router()
 

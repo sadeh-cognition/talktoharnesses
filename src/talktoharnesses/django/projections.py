@@ -51,9 +51,9 @@ from talktoharnesses.domain.models import (
     StructuredQuestionPayload,
     ToolProjection,
     TurnProjection,
-    TurnSummary,
     TurnUsageProjection,
 )
+from talktoharnesses.domain.turn_summaries import TurnSummary
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
@@ -152,7 +152,6 @@ def turn_summary_from_row(row: TurnRecord, *, prompt: str, tool_calls: int) -> T
         created_at=row.created_at,
         started_at=row.started_at,
         completed_at=row.completed_at,
-        terminal_reason=row.terminal_reason,
         conversation_title=cast(str | None, getattr(row, "summary_title", None))
         or UNTITLED_CONVERSATION,
         prompt=prompt,

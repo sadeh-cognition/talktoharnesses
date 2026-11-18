@@ -2663,3 +2663,25 @@ and the command-processor answer tests keep their names in
 - The service bounds a request's conversation ids with one check
   (`check_id_count`): `list_conversations` and `conversation_usage` at 200,
   `query_turn_summaries` at 1000, each 422 `invalid_state` over it.
+
+## [2026-11-18] refactor | Turn summary models in their own module, unused fields removed
+
+- The turn-summary and conversation-usage models (`TurnSummary`,
+  `TurnSummaries`, `TurnSummaryQuery`, `CostTotal`, `ConversationUsage` and
+  the prompt and conversation-id limits) moved from `domain/models.py` to
+  `domain/turn_summaries.py`; `talktoharnesses.domain` still exports them.
+- `UsageRecord` extends `TurnUsageProjection` (`TokenCounts` with cost and
+  currency) with its turn and conversation ids. `TokenTotals` is gone;
+  `ConversationUsage.tokens` and `uncosted_tokens` are `TokenCounts`.
+- Removed fields no caller used: the `models` filter of `TurnSummaryQuery`
+  and `query_turns`, `ConversationUsage.reported_turns` and `last_turn_at`,
+  and `TurnSummary.terminal_reason`.
+- Updated [HTTP and SSE API](interfaces/http-and-sse-api.md),
+  [Official HTTP client interface](interfaces/official-http-client.md),
+  [Python application facade](interfaces/python-application-facade.md) and
+  [HTTP API map](maps/http-api.md).
+- Evidence: `src/talktoharnesses/domain/turn_summaries.py`,
+  `src/talktoharnesses/domain/models.py`, `src/talktoharnesses/application/usage_totals.py`,
+  `src/talktoharnesses/django/persistence.py`, `src/talktoharnesses/client.py`,
+  `tests/test_turn_summaries.py`, `tests/unit/test_client.py`.
+- Evidence baseline: `20e67a6` plus the working tree of `feature/traces`.

@@ -7,13 +7,8 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
-from talktoharnesses.domain.models import (
-    ConversationUsage,
-    CostTotal,
-    TokenCounts,
-    TokenTotals,
-    TurnUsageProjection,
-)
+from talktoharnesses.domain.models import TokenCounts, TurnUsageProjection
+from talktoharnesses.domain.turn_summaries import ConversationUsage, CostTotal
 
 TOKEN_FIELDS = tuple(TokenCounts.model_fields)
 
@@ -29,14 +24,14 @@ def parse_cost(value: str | None) -> Decimal | None:
     return cost if cost.is_finite() else None
 
 
-def _token_totals(rows: Iterable[TokenCounts]) -> TokenTotals:
+def _token_totals(rows: Iterable[TokenCounts]) -> TokenCounts:
     sums: dict[str, int | None] = dict.fromkeys(TOKEN_FIELDS)
     for row in rows:
         for field in TOKEN_FIELDS:
             value: int | None = getattr(row, field)
             if value is not None:
                 sums[field] = (sums[field] or 0) + value
-    return TokenTotals(**sums)
+    return TokenCounts(**sums)
 
 
 def summarize_conversation_usage(
@@ -44,7 +39,6 @@ def summarize_conversation_usage(
     *,
     turns: int,
     first_turn_at: datetime | None,
-    last_turn_at: datetime | None,
     usage: Iterable[TurnUsageProjection],
 ) -> ConversationUsage:
     """Sum the usage rows of one conversation's turns.
@@ -64,8 +58,6 @@ def summarize_conversation_usage(
         conversation_id=conversation_id,
         turns=turns,
         first_turn_at=first_turn_at,
-        last_turn_at=last_turn_at,
-        reported_turns=len(rows),
         tokens=_token_totals(rows),
         costs=tuple(
             CostTotal(currency=currency, amount=format(amount, "f"))

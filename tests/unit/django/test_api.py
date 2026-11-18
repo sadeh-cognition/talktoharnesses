@@ -333,7 +333,7 @@ def test_turns_query_and_conversation_usage_routes(
     assert usage.status_code == 200, usage.content
     [totals] = usage.json()
     assert totals["conversation_id"] == str(conversation_id)
-    assert (totals["turns"], totals["reported_turns"], totals["costs"]) == (1, 0, [])
+    assert (totals["turns"], totals["costs"]) == (1, [])
     assert totals["tokens"] == {
         "input_tokens": None,
         "output_tokens": None,

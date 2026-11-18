@@ -8,8 +8,8 @@ tags:
   - type/interface
   - capability/http
   - status/implemented
-last_verified: 2026-11-17
-verified_against_commit: 7196865
+last_verified: 2026-11-18
+verified_against_commit: 20e67a6
 ---
 
 # Official HTTP Client Interface
@@ -21,7 +21,7 @@ Public exports are `APIError`, `AsyncTalkToHarnessesClient`, and `ConversationSt
 The client is the supported remote boundary for HTTP consumers.
 
 `query_turns(conversation_ids=..., before=, before_id=, since=, statuses=,
-harness_kinds=, models=, text=, text_before=, limit=50)` posts `turns/query` and returns
+harness_kinds=, text=, text_before=, limit=50)` posts `turns/query` and returns
 `TurnSummaries`; `conversation_usage(ids)` gets `conversations/usage` and
 returns a tuple of `ConversationUsage`. Both return an empty result without a
 request when given no ids, as `list_conversations(ids=())` does.
