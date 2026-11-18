@@ -1456,6 +1456,49 @@ async def test_a_deferred_replacement_leaves_the_sandbox_as_it_was_and_is_retrie
     assert await manager.status(HarnessKind.GROK) == SandboxStatus(state="ready")
 
 
+async def test_reading_a_deferred_replacement_tries_it_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client that asked for the preparation once and follows its status
+    sees the sandbox replaced once its sessions end."""
+    store = FakeStore()
+    store.records[HarnessKind.GROK] = _ready_record(datetime.now(UTC))
+    manager, calls = _spawnable_manager(monkeypatch, store=store)
+    sessions = 1
+    tries = 0
+
+    def ensure_container(kind: HarnessKind, token: str) -> None:
+        nonlocal tries
+        tries += 1
+        if sessions:
+            raise SandboxReplacementDeferred(kind, "tth-grok", part="container", sessions=sessions)
+        calls.append(("ensure_container", (kind, token)))
+
+    monkeypatch.setattr(manager, "_ensure_container", ensure_container)
+
+    async def settled_status() -> SandboxStatus:
+        status = await manager.status(HarnessKind.GROK)
+        task = manager._prepare_tasks[HarnessKind.GROK]
+        await asyncio.wait({task})
+        return status
+
+    await manager.start_preparing(HarnessKind.GROK)
+    await asyncio.wait({manager._prepare_tasks[HarnessKind.GROK]})
+    assert tries == 1
+
+    # While the sessions run, each read tries again and still waits.
+    assert await settled_status() == SandboxStatus(state="preparing")
+    assert tries == 2
+    assert store.records[HarnessKind.GROK].base_url == "http://127.0.0.1:9111"
+
+    sessions = 0
+    assert await settled_status() == SandboxStatus(state="preparing")
+    assert tries == 3
+    assert store.records[HarnessKind.GROK].base_url == "http://127.0.0.1:8111"
+    assert await manager.status(HarnessKind.GROK) == SandboxStatus(state="ready")
+    assert tries == 3
+
+
 async def test_a_sandbox_being_prepared_again_is_still_reached_for_a_reattach(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -483,6 +483,11 @@ class SandboxManager:
         failed; otherwise a ready, running sandbox is ``ready`` and anything
         else ``stopped``. A preparation in another process reads as stopped
         until it is ready.
+
+        A read that finds the last preparation deferred the sandbox's
+        replacement starts the next try: a client that asked for the
+        preparation once follows it here, and nothing else would replace the
+        sandbox once its sessions end.
         """
         task = self._prepare_tasks.get(kind)
         if task is not None:
@@ -491,6 +496,8 @@ class SandboxManager:
             if not task.cancelled() and (error := task.exception()) is not None:
                 if isinstance(error, SandboxReplacementDeferred):
                     # New sessions wait for the replacement; nothing failed.
+                    # The first try checked the mounts.
+                    await self._preparation(kind, ())
                     return SandboxStatus(state="preparing")
                 message = error.message if isinstance(error, DomainError) else str(error)
                 return SandboxStatus(state="failed", error=message or type(error).__name__)
