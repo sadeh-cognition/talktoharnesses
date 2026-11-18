@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from email.utils import format_datetime
 from typing import Any, cast
 from unittest.mock import patch
@@ -1654,9 +1655,10 @@ async def test_query_turns_and_conversation_usage(handler: RecordingHandler) -> 
             conversation_id=_CONV_ID,
             status=TurnStatus.COMPLETED,
             created_at=_NOW,
+            conversation_title="Hello",
             prompt="hi",
             tool_calls=2,
-            usage=TurnUsageProjection(input_tokens=3, cost="0.5", currency="USD"),
+            usage=TurnUsageProjection(input_tokens=3, cost=Decimal("0.5"), currency="USD"),
             harness_kind=HarnessKind.GROK,
             model="grok-4",
         )

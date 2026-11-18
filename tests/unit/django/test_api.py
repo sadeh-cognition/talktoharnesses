@@ -307,21 +307,21 @@ def test_turns_query_and_conversation_usage_routes(
 
     invalid_bodies: tuple[dict[str, Any], ...] = (
         {"conversation_ids": []},
-        {"conversation_ids": [str(uuid4()) for _ in range(1001)]},
         {"conversation_ids": [str(conversation_id)], "before_id": str(uuid4())},
         {"conversation_ids": [str(conversation_id)], "unknown": 1},
     )
     for invalid in invalid_bodies:
         refused = _post_json(client, "/api/v1/turns/query", invalid, HTTP_AUTHORIZATION=auth_header)
         assert refused.status_code == 422, refused.content
-    too_long = _post_json(
-        client,
-        "/api/v1/turns/query",
+    for refused_body in (
         {"conversation_ids": [str(conversation_id)], "limit": 201},
-        HTTP_AUTHORIZATION=auth_header,
-    )
-    assert too_long.status_code == 422
-    assert too_long.json()["code"] == "invalid_state"
+        {"conversation_ids": [str(uuid4()) for _ in range(1001)]},
+    ):
+        too_long = _post_json(
+            client, "/api/v1/turns/query", refused_body, HTTP_AUTHORIZATION=auth_header
+        )
+        assert too_long.status_code == 422
+        assert too_long.json()["code"] == "invalid_state"
 
     assert client.get("/api/v1/conversations/usage", {"ids": [str(uuid4())]}).status_code == 401
     usage = client.get(

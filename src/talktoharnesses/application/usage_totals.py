@@ -10,11 +10,12 @@ from uuid import UUID
 from talktoharnesses.domain.models import (
     ConversationUsage,
     CostTotal,
+    TokenCounts,
     TokenTotals,
     TurnUsageProjection,
 )
 
-TOKEN_FIELDS = ("input_tokens", "output_tokens", "total_tokens", "cached_input_tokens")
+TOKEN_FIELDS = tuple(TokenCounts.model_fields)
 
 
 def parse_cost(value: str | None) -> Decimal | None:
@@ -28,7 +29,7 @@ def parse_cost(value: str | None) -> Decimal | None:
     return cost if cost.is_finite() else None
 
 
-def _token_totals(rows: Iterable[TurnUsageProjection]) -> TokenTotals:
+def _token_totals(rows: Iterable[TokenCounts]) -> TokenTotals:
     sums: dict[str, int | None] = dict.fromkeys(TOKEN_FIELDS)
     for row in rows:
         for field in TOKEN_FIELDS:
@@ -48,18 +49,17 @@ def summarize_conversation_usage(
 ) -> ConversationUsage:
     """Sum the usage rows of one conversation's turns.
 
-    A row whose cost is unset or does not parse counts as uncosted; costs sum
-    per currency, ordered by currency with no currency first.
+    A row without a cost counts as uncosted; costs sum per currency, ordered
+    by currency with no currency first.
     """
     rows = list(usage)
     costs: dict[str | None, Decimal] = {}
     uncosted: list[TurnUsageProjection] = []
     for row in rows:
-        cost = parse_cost(row.cost)
-        if cost is None:
+        if row.cost is None:
             uncosted.append(row)
         else:
-            costs[row.currency] = costs.get(row.currency, Decimal(0)) + cost
+            costs[row.currency] = costs.get(row.currency, Decimal(0)) + row.cost
     return ConversationUsage(
         conversation_id=conversation_id,
         turns=turns,

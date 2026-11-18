@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+from collections.abc import Collection
 from datetime import datetime
 from typing import cast
 from uuid import UUID
@@ -27,6 +28,16 @@ def clamp_page_limit(limit: int | None) -> int:
             details={"limit": limit},
         )
     return limit
+
+
+def check_id_count(ids: Collection[UUID] | None, maximum: int = MAX_PAGE_SIZE) -> None:
+    """Refuse a request naming more than ``maximum`` conversations."""
+    if ids is not None and len(ids) > maximum:
+        raise DomainError(
+            ErrorCode.INVALID_STATE,
+            f"at most {maximum} conversation ids per request",
+            details={"ids": len(ids)},
+        )
 
 
 def encode_cursor(*, sort: str, id: UUID) -> str:

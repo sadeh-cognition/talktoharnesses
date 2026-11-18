@@ -163,6 +163,7 @@ from .projections import (
     tool_from_row,
     turn_from_row,
     turn_summary_from_row,
+    usage_from_row,
 )
 
 _SQLITE_SUPERVISOR_SLOT = "sqlite-supervisor"
@@ -3581,6 +3582,7 @@ class DjangoPersistence:
         rows = list(
             qs.select_related("usagerecordrow")
             .annotate(
+                summary_title=models.F("conversation__title"),
                 summary_harness_kind=models.F("conversation__harness_kind"),
                 summary_model=models.F("conversation__model"),
             )
@@ -3650,14 +3652,10 @@ class DjangoPersistence:
             )
         }
         usage: dict[UUID, list[TurnUsageProjection]] = {}
-        for conversation_id, *tokens, cost, currency in UsageRecordRow.objects.filter(
-            conversation_id__in=owned
-        ).values_list("conversation_id", *TOKEN_FIELDS, "cost", "currency"):
-            usage.setdefault(conversation_id, []).append(
-                TurnUsageProjection(
-                    **dict(zip(TOKEN_FIELDS, tokens, strict=True)), cost=cost, currency=currency
-                )
-            )
+        for row in UsageRecordRow.objects.filter(conversation_id__in=owned).only(
+            "conversation_id", *TOKEN_FIELDS, "cost", "currency"
+        ):
+            usage.setdefault(cast(UUID, row.conversation_id), []).append(usage_from_row(row))
         summaries: list[ConversationUsage] = []
         for conversation_id in owned:
             totals = turn_totals.get(conversation_id, {})

@@ -149,6 +149,7 @@ APPROVED: dict[str, frozenset[str]] = {
             "SubmitTurnResult",
             "SyncProjection",
             "TokenProjection",
+            "TokenCounts",
             "TokenTotals",
             "ToolOutcome",
             "ToolOutputChunk",

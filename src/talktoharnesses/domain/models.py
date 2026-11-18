@@ -601,15 +601,20 @@ class SplitStreamCursor(BaseModel):
     frame_id: int = 0
 
 
-class UsageRecord(BaseModel):
+class TokenCounts(BaseModel):
+    """Token counts; a field is None when nothing reported it."""
+
     model_config = FROZEN
 
-    turn_id: UUID | None = None
-    conversation_id: UUID
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
     cached_input_tokens: int | None = None
+
+
+class UsageRecord(TokenCounts):
+    turn_id: UUID | None = None
+    conversation_id: UUID
     cost: Decimal | None = None
     currency: str | None = None
 
@@ -717,16 +722,11 @@ TURN_SUMMARY_PROMPT_CHARS = 500
 MAX_TURN_QUERY_CONVERSATIONS = 1000
 
 
-class TurnUsageProjection(BaseModel):
-    """A turn's reported usage; ``cost`` is the decimal string as stored."""
+class TurnUsageProjection(TokenCounts):
+    """A turn's reported usage; ``cost`` is None when unset or not a finite
+    decimal."""
 
-    model_config = FROZEN
-
-    input_tokens: int | None = None
-    output_tokens: int | None = None
-    total_tokens: int | None = None
-    cached_input_tokens: int | None = None
-    cost: str | None = None
+    cost: Decimal | None = None
     currency: str | None = None
 
 
@@ -742,6 +742,8 @@ class TurnSummary(BaseModel):
     started_at: UtcDateTime | None = None
     completed_at: UtcDateTime | None = None
     terminal_reason: str | None = None
+    # The conversation's title, as its shell names it.
+    conversation_title: str
     # The turn's user message text, cut to TURN_SUMMARY_PROMPT_CHARS.
     prompt: str = ""
     tool_calls: int = 0
@@ -759,7 +761,8 @@ class TurnSummaries(BaseModel):
 
 
 class TurnSummaryQuery(BaseModel):
-    """Filter and keyset for turns across the owner's conversations.
+    """Filter and keyset for turns across the owner's conversations, at most
+    ``MAX_TURN_QUERY_CONVERSATIONS`` of them.
 
     Turns are ordered ``created_at DESC, id DESC``. ``before`` with
     ``before_id`` continues after that turn; ``before`` alone keeps turns
@@ -771,9 +774,7 @@ class TurnSummaryQuery(BaseModel):
 
     model_config = FROZEN
 
-    conversation_ids: tuple[UUID, ...] = Field(
-        min_length=1, max_length=MAX_TURN_QUERY_CONVERSATIONS
-    )
+    conversation_ids: tuple[UUID, ...] = Field(min_length=1)
     before: UtcDateTime | None = None
     before_id: UUID | None = None
     since: UtcDateTime | None = None
@@ -791,15 +792,8 @@ class TurnSummaryQuery(BaseModel):
         return self
 
 
-class TokenTotals(BaseModel):
+class TokenTotals(TokenCounts):
     """Token sums; a field is None when no counted turn reported it."""
-
-    model_config = FROZEN
-
-    input_tokens: int | None = None
-    output_tokens: int | None = None
-    total_tokens: int | None = None
-    cached_input_tokens: int | None = None
 
 
 class CostTotal(BaseModel):

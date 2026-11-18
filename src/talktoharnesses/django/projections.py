@@ -9,6 +9,7 @@ from uuid import UUID
 from pydantic import BaseModel
 
 from talktoharnesses.application.cursors import decode_cursor, encode_cursor
+from talktoharnesses.application.usage_totals import parse_cost
 from talktoharnesses.django.models import (
     ActivityRecord,
     ConversationAggregate,
@@ -61,10 +62,13 @@ def not_found(resource: str = "conversation") -> DomainError:
     return DomainError(ErrorCode.NOT_FOUND, f"{resource} not found")
 
 
+UNTITLED_CONVERSATION = "Untitled conversation"
+
+
 def shell_from_row(row: ConversationAggregate) -> ConversationShell:
     return ConversationShell(
         id=row.conversation_id,
-        title=row.title or "Untitled conversation",
+        title=row.title or UNTITLED_CONVERSATION,
         status=ConversationStatus(row.status),
         harness_kind=HarnessKind(row.harness_kind) if row.harness_kind else None,
         model=row.model,
@@ -129,14 +133,15 @@ def usage_from_row(row: UsageRecordRow) -> TurnUsageProjection:
         output_tokens=row.output_tokens,
         total_tokens=row.total_tokens,
         cached_input_tokens=row.cached_input_tokens,
-        cost=row.cost,
+        cost=parse_cost(row.cost),
         currency=row.currency,
     )
 
 
 def turn_summary_from_row(row: TurnRecord, *, prompt: str, tool_calls: int) -> TurnSummary:
     """Map a turn row selected with its usage row and annotated with the
-    conversation's ``summary_harness_kind`` and ``summary_model``."""
+    conversation's ``summary_title``, ``summary_harness_kind`` and
+    ``summary_model``."""
     # The reverse one-to-one raises (an AttributeError) when the turn has no row.
     usage = cast(UsageRecordRow | None, getattr(row, "usagerecordrow", None))
     harness_kind = cast(str | None, getattr(row, "summary_harness_kind", None))
@@ -148,6 +153,8 @@ def turn_summary_from_row(row: TurnRecord, *, prompt: str, tool_calls: int) -> T
         started_at=row.started_at,
         completed_at=row.completed_at,
         terminal_reason=row.terminal_reason,
+        conversation_title=cast(str | None, getattr(row, "summary_title", None))
+        or UNTITLED_CONVERSATION,
         prompt=prompt,
         tool_calls=tool_calls,
         usage=usage_from_row(usage) if usage is not None else None,

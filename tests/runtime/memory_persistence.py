@@ -42,7 +42,7 @@ from talktoharnesses.application.search_query import (
     parse_search_query,
     rank_document,
 )
-from talktoharnesses.application.usage_totals import summarize_conversation_usage
+from talktoharnesses.application.usage_totals import parse_cost, summarize_conversation_usage
 from talktoharnesses.domain.approval_matching import (
     InteractionMatchContext,
     select_matching_rule,
@@ -2299,6 +2299,7 @@ class MemoryPersistence:
                     started_at=turn.started_at,
                     completed_at=turn.completed_at,
                     terminal_reason=turn.terminal_reason,
+                    conversation_title=state.conversation.display_title,
                     prompt=self._prompt(turn)[:TURN_SUMMARY_PROMPT_CHARS],
                     tool_calls=sum(
                         1 for tool in self.tools.get(cid, {}).values() if tool.turn_id == turn.id
@@ -2831,7 +2832,7 @@ class MemoryPersistence:
                 usage = self.usage.setdefault(conversation_id, {})
                 current = usage.get(payload.turn_id) or TurnUsageProjection()
                 usage[payload.turn_id] = current.model_copy(
-                    update={"cost": payload.cost, "currency": payload.currency}
+                    update={"cost": parse_cost(payload.cost), "currency": payload.currency}
                 )
             elif isinstance(payload, ToolRequestedPayload):
                 tools[payload.tool_id] = CanonicalToolResult(

@@ -2652,3 +2652,14 @@ and the command-processor answer tests keep their names in
   `tests/unit/test_client.py`.
 - Evidence baseline: `3ddd782` plus the working tree of `feature/traces`.
 
+
+## [2026-11-18] refactor | Turn summaries name their conversation
+
+- `TurnSummary.conversation_title` carries the conversation's title, so a
+  client listing turns needs no second read for it.
+- `TurnUsageProjection.cost` is a `Decimal` (null when the stored string is
+  unset or does not parse); `UsageRecord`, `TurnUsageProjection` and
+  `TokenTotals` share `TokenCounts`.
+- The service bounds a request's conversation ids with one check
+  (`check_id_count`): `list_conversations` and `conversation_usage` at 200,
+  `query_turn_summaries` at 1000, each 422 `invalid_state` over it.

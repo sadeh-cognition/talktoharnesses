@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -445,7 +446,8 @@ async def test_turn_summaries_and_conversation_usage_over_memory_persistence() -
     page = await service.query_turn_summaries("owner", query(text="needle"))
     [summary] = page.items
     assert (summary.id, summary.prompt, summary.model) == (turn_id, "Find the NEEDLE", "g")
-    assert summary.usage is not None and summary.usage.cost == "0.02"
+    assert summary.usage is not None and summary.usage.cost == Decimal("0.02")
+    assert summary.conversation_title
     assert summary.harness_kind is HarnessKind.GROK and page.has_more is False
     assert (await service.query_turn_summaries("owner", query(text="hay"))).items == ()
     assert (await service.query_turn_summaries("other", query())).items == ()
@@ -459,6 +461,10 @@ async def test_turn_summaries_and_conversation_usage_over_memory_persistence() -
     assert await service.conversation_usage("owner", []) == ()
     with pytest.raises(DomainError) as excinfo:
         await service.conversation_usage("owner", [uuid4() for _ in range(201)])
+    assert excinfo.value.code is ErrorCode.INVALID_STATE
+    many = TurnSummaryQuery(conversation_ids=tuple(uuid4() for _ in range(1001)))
+    with pytest.raises(DomainError) as excinfo:
+        await service.query_turn_summaries("owner", many)
     assert excinfo.value.code is ErrorCode.INVALID_STATE
 
 

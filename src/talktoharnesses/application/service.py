@@ -17,7 +17,7 @@ from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxP
 
 from talktoharnesses.application.command_processor import CommandProcessor
 from talktoharnesses.application.conflict_retry import retry_on_conflict
-from talktoharnesses.application.cursors import MAX_PAGE_SIZE
+from talktoharnesses.application.cursors import check_id_count
 from talktoharnesses.application.faults import FaultCallback
 from talktoharnesses.application.handoff import render_handoff
 from talktoharnesses.application.interaction_broker import InteractionBroker
@@ -41,6 +41,7 @@ from talktoharnesses.domain.enums import (
 from talktoharnesses.domain.errors import DomainError
 from talktoharnesses.domain.events import ConversationEvent, TranscriptImportedPayload
 from talktoharnesses.domain.models import (
+    MAX_TURN_QUERY_CONVERSATIONS,
     ActivityProjection,
     ApprovalRule,
     Command,
@@ -581,12 +582,7 @@ class TalkToHarnessesService:
         include_archived: bool = True,
         ids: Collection[UUID] | None = None,
     ) -> Page[ConversationShell]:
-        if ids is not None and len(ids) > MAX_PAGE_SIZE:
-            raise DomainError(
-                ErrorCode.INVALID_STATE,
-                f"at most {MAX_PAGE_SIZE} conversation ids per request",
-                details={"ids": len(ids)},
-            )
+        check_id_count(ids)
         return await self._persistence.list_conversations(
             owner_id,
             cursor=cursor,
@@ -893,19 +889,16 @@ class TalkToHarnessesService:
 
     async def query_turn_summaries(self, owner_id: str, query: TurnSummaryQuery) -> TurnSummaries:
         """Turns across the owner's conversations, newest first, with each
-        turn's prompt, tool-call count, usage and conversation harness/model."""
+        turn's prompt, tool-call count, usage and conversation title,
+        harness and model."""
+        check_id_count(query.conversation_ids, MAX_TURN_QUERY_CONVERSATIONS)
         return await self._persistence.query_turn_summaries(owner_id, query)
 
     async def conversation_usage(
         self, owner_id: str, conversation_ids: Collection[UUID]
     ) -> tuple[ConversationUsage, ...]:
         """Turn counts and summed usage of the owner's conversations among the ids."""
-        if len(conversation_ids) > MAX_PAGE_SIZE:
-            raise DomainError(
-                ErrorCode.INVALID_STATE,
-                f"at most {MAX_PAGE_SIZE} conversation ids per request",
-                details={"ids": len(conversation_ids)},
-            )
+        check_id_count(conversation_ids)
         if not conversation_ids:
             return ()
         return await self._persistence.conversation_usage(owner_id, conversation_ids)

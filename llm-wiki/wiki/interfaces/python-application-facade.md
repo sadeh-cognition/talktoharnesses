@@ -22,7 +22,11 @@ The service requires a persistence implementation to execute turns. It owns comm
 Two owner-scoped reads span conversations: `query_turn_summaries(owner_id,
 TurnSummaryQuery)` returns `TurnSummaries`, and `conversation_usage(owner_id,
 ids)` returns a `ConversationUsage` per owned, non-deleted conversation (at
-most 200 ids). `Persistence` declares both; the Django persistence reads the
+most 200 ids). The service bounds the ids of both, and of
+`list_conversations`, with one check (`check_id_count`, `invalid_state`): at
+most 1000 for a turn query, 200 otherwise. `UsageRecord`,
+`TurnUsageProjection` and `TokenTotals` share their token fields
+(`TokenCounts`). `Persistence` declares both; the Django persistence reads the
 projection rows and sums costs with `Decimal` in
 `application/usage_totals.py`, which the in-memory test double shares.
 

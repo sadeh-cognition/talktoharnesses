@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -197,7 +198,10 @@ def test_turn_summary_carries_prompt_tools_usage_and_binding() -> None:
     assert summary.tool_calls == 3
     assert summary.usage is not None
     assert (summary.usage.input_tokens, summary.usage.cached_input_tokens) == (10, None)
-    assert (summary.usage.cost, summary.usage.currency) == ("0.0125", "USD")
+    assert (summary.usage.cost, summary.usage.currency) == (Decimal("0.0125"), "USD")
+    assert (
+        summary.conversation_title == ConversationAggregate.objects.get(conversation_id=cid).title
+    )
     assert (summary.harness_kind, summary.model) == (HarnessKind.GROK, "grok-4")
     assert summary.conversation_id == cid
     assert (items[bare].prompt, items[bare].tool_calls, items[bare].usage) == ("", 0, None)
@@ -241,8 +245,6 @@ def test_turn_query_bounds() -> None:
         TurnSummaryQuery(conversation_ids=(uuid4(),), before_id=uuid4())
     with pytest.raises(ValueError):
         TurnSummaryQuery(conversation_ids=())
-    with pytest.raises(ValueError):
-        TurnSummaryQuery(conversation_ids=tuple(uuid4() for _ in range(1001)))
 
 
 @pytest.mark.django_db(transaction=True)
