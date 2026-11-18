@@ -2638,3 +2638,17 @@ and the command-processor answer tests keep their names in
   `src/talktoharnesses/application/usage_totals.py`, `tests/test_turn_summaries.py`,
   `tests/unit/django/test_api.py`, `tests/unit/test_client.py`.
 - Evidence baseline: `7196865` plus the working tree of `feature/traces`.
+
+## [2026-11-18] update | Turn query text_before
+
+- `POST /turns/query` and `query_turns` take `text_before`: with `text`, only
+  the prompt's part before that marker's first occurrence is searched, so a
+  client's appended context does not match (Django: `StrIndex` and `Substr`).
+- Updated [HTTP and SSE API](interfaces/http-and-sse-api.md) and
+  [Official HTTP client interface](interfaces/official-http-client.md).
+- Evidence: `src/talktoharnesses/domain/models.py` (`TurnSummaryQuery`),
+  `src/talktoharnesses/django/persistence.py`, `src/talktoharnesses/client.py`,
+  `tests/runtime/memory_persistence.py`, `tests/test_turn_summaries.py`,
+  `tests/unit/test_client.py`.
+- Evidence baseline: `3ddd782` plus the working tree of `feature/traces`.
+

@@ -21,7 +21,7 @@ Public exports are `APIError`, `AsyncTalkToHarnessesClient`, and `ConversationSt
 The client is the supported remote boundary for HTTP consumers.
 
 `query_turns(conversation_ids=..., before=, before_id=, since=, statuses=,
-harness_kinds=, models=, text=, limit=50)` posts `turns/query` and returns
+harness_kinds=, models=, text=, text_before=, limit=50)` posts `turns/query` and returns
 `TurnSummaries`; `conversation_usage(ids)` gets `conversations/usage` and
 returns a tuple of `ConversationUsage`. Both return an empty result without a
 request when given no ids, as `list_conversations(ids=())` does.

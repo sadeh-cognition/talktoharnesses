@@ -845,6 +845,7 @@ class AsyncTalkToHarnessesClient:
         harness_kinds: Collection[HarnessKind | str] | None = None,
         models: Collection[str] | None = None,
         text: str | None = None,
+        text_before: str | None = None,
         limit: int = 50,
         timeout: _Timeout = _UNSET,
     ) -> TurnSummaries:
@@ -852,8 +853,9 @@ class AsyncTalkToHarnessesClient:
 
         Ids that are not the owner's or are deleted are ignored (at most 1000).
         Continue a page with ``before``/``before_id`` set to its last item's
-        ``created_at``/``id``. An empty ``conversation_ids`` returns no turns
-        without a request.
+        ``created_at``/``id``. ``text`` matches the message; with
+        ``text_before`` only its part before that marker. An empty
+        ``conversation_ids`` returns no turns without a request.
         """
         if not conversation_ids:
             return TurnSummaries()
@@ -875,6 +877,8 @@ class AsyncTalkToHarnessesClient:
             body["models"] = list(models)
         if text is not None:
             body["text"] = text
+        if text_before is not None:
+            body["text_before"] = text_before
         response = await self._request(
             "POST", "turns/query", accepted=200, json=body, timeout=timeout
         )

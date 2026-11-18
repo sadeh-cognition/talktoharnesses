@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from asgiref.sync import sync_to_async
 from django.db import connection, models, transaction
-from django.db.models.functions import Substr
+from django.db.models.functions import StrIndex, Substr
 from django.utils.dateparse import parse_datetime
 from pydantic import BaseModel
 
@@ -3560,14 +3560,24 @@ class DjangoPersistence:
         if query.models is not None:
             qs = qs.filter(conversation__model__in=list(query.models))
         if query.text:
-            qs = qs.filter(
-                models.Exists(
-                    MessageRecord.objects.filter(
-                        message_id=models.OuterRef("user_message_id"),
-                        text__icontains=query.text,
+            messages = MessageRecord.objects.filter(message_id=models.OuterRef("user_message_id"))
+            if query.text_before:
+                messages = messages.annotate(
+                    marker_at=StrIndex("text", models.Value(query.text_before))
+                ).annotate(
+                    searched=models.Case(
+                        models.When(
+                            marker_at__gt=0,
+                            then=Substr("text", 1, models.F("marker_at") - 1),
+                        ),
+                        default=models.F("text"),
+                        output_field=models.TextField(),
                     )
                 )
-            )
+                messages = messages.filter(searched__icontains=query.text)
+            else:
+                messages = messages.filter(text__icontains=query.text)
+            qs = qs.filter(models.Exists(messages))
         rows = list(
             qs.select_related("usagerecordrow")
             .annotate(

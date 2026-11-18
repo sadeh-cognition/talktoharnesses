@@ -31,7 +31,9 @@ Harnesses, conversations, turns, queue, steer, interrupt, switch, runtime close 
 Two reads span conversations. `POST /turns/query` takes `conversation_ids`
 (1 to 1000), the keyset `before`/`before_id`, `since`, `statuses`,
 `harness_kinds`, `models`, `text` (case-insensitive substring of the turn's
-prompt; an empty filter list matches nothing) and `limit` (1 to 200), and
+prompt; an empty filter list matches nothing), `text_before` (search only the
+prompt's part before this marker's first occurrence, leaving out context the
+client appended) and `limit` (1 to 200), and
 returns `TurnSummaries` (`items`, `has_more`) ordered `created_at DESC, id
 DESC`. `GET /conversations/usage?ids=` (at most 200, else 422
 `invalid_state`) returns one `ConversationUsage` per owned, non-deleted

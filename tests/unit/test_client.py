@@ -1670,6 +1670,7 @@ async def test_query_turns_and_conversation_usage(handler: RecordingHandler) -> 
             harness_kinds=["grok"],
             models=["grok-4"],
             text="hi",
+            text_before="<note>",
             limit=10,
         )
         assert page.items == (summary,) and page.has_more is True
@@ -1685,6 +1686,7 @@ async def test_query_turns_and_conversation_usage(handler: RecordingHandler) -> 
             "harness_kinds": ["grok"],
             "models": ["grok-4"],
             "text": "hi",
+            "text_before": "<note>",
             "limit": 10,
         }
 

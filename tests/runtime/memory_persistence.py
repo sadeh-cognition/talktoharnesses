@@ -2279,7 +2279,10 @@ class MemoryPersistence:
                     continue
                 if query.statuses is not None and turn.status not in query.statuses:
                     continue
-                if needle is not None and needle not in self._prompt(turn).casefold():
+                searched = self._prompt(turn)
+                if query.text_before:
+                    searched = searched.split(query.text_before, 1)[0]
+                if needle is not None and needle not in searched.casefold():
                     continue
                 matched.append((turn, state))
         matched.sort(key=lambda item: (item[0].created_at, item[0].id), reverse=True)

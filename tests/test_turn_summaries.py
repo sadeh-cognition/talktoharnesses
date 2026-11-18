@@ -167,6 +167,10 @@ def test_turns_filter_by_status_harness_model_and_prompt_text() -> None:
     assert found(text="%") == [other]
     assert found(statuses=()) == []
     assert found(harness_kinds=(HarnessKind.GROK,), text="widget") == [done]
+    # With ``text_before`` only the part before the marker is searched.
+    assert found(text="no:", text_before="?") == []
+    assert found(text="widget", text_before="?") == [other, done]
+    assert found(text="parser", text_before="<missing>") == [done]
 
 
 @pytest.mark.django_db(transaction=True)

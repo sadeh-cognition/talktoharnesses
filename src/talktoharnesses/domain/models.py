@@ -763,7 +763,10 @@ class TurnSummaryQuery(BaseModel):
 
     Turns are ordered ``created_at DESC, id DESC``. ``before`` with
     ``before_id`` continues after that turn; ``before`` alone keeps turns
-    created strictly earlier. An empty filter list matches nothing.
+    created strictly earlier. An empty filter list matches nothing. ``text``
+    matches the turn's message, ignoring case; with ``text_before`` it
+    matches only the message's part before that marker's first occurrence,
+    leaving out context the client appended after it.
     """
 
     model_config = FROZEN
@@ -778,6 +781,7 @@ class TurnSummaryQuery(BaseModel):
     harness_kinds: tuple[HarnessKind, ...] | None = None
     models: tuple[str, ...] | None = None
     text: str | None = None
+    text_before: str | None = None
     limit: int = 50
 
     @model_validator(mode="after")
