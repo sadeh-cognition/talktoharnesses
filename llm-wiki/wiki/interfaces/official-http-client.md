@@ -8,8 +8,8 @@ tags:
   - type/interface
   - capability/http
   - status/implemented
-last_verified: 2026-09-24
-verified_against_commit: 3643af2
+last_verified: 2026-11-18
+verified_against_commit: 20e67a6
 ---
 
 # Official HTTP Client Interface
@@ -19,6 +19,12 @@ verified_against_commit: 3643af2
 Public exports are `APIError`, `AsyncTalkToHarnessesClient`, and `ConversationStreamItem`. Stream items are conversation events, snapshots, or sync projections.
 
 The client is the supported remote boundary for HTTP consumers.
+
+`query_turns(conversation_ids=..., before=, before_id=, since=, statuses=,
+harness_kinds=, text=, text_before=, limit=50)` posts `turns/query` and returns
+`TurnSummaries`; `conversation_usage(ids)` gets `conversations/usage` and
+returns a tuple of `ConversationUsage`. Both return an empty result without a
+request when given no ids, as `list_conversations(ids=())` does.
 
 Ordinary HTTP calls are not retried; callers own backoff. `APIError.retry_after`
 exposes the response's `Retry-After` in seconds. The API sends it with

@@ -39,6 +39,7 @@ from talktoharnesses.domain.models import (
     TurnProjection,
 )
 from talktoharnesses.domain.transitions import ConversationState
+from talktoharnesses.domain.turn_summaries import ConversationUsage, TurnSummaries, TurnSummaryQuery
 
 TERMINAL_COMMAND_STATUSES = frozenset(
     {
@@ -854,6 +855,24 @@ class Persistence(Protocol):
         cursor: str | None = None,
         limit: int = 50,
     ) -> Page[TurnProjection]: ...
+
+    async def query_turn_summaries(
+        self,
+        owner_id: str,
+        query: TurnSummaryQuery,
+    ) -> TurnSummaries:
+        """Turns of the owner's non-deleted conversations among ``query``'s ids,
+        newest first (``created_at DESC, turn id DESC``); other ids are ignored."""
+        ...
+
+    async def conversation_usage(
+        self,
+        owner_id: str,
+        conversation_ids: Collection[UUID],
+    ) -> tuple[ConversationUsage, ...]:
+        """Turn count and summed usage of each owned, non-deleted conversation
+        among the ids; other ids are ignored."""
+        ...
 
     async def page_messages(
         self,

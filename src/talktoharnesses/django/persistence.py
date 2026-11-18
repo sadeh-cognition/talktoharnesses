@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 from asgiref.sync import sync_to_async
 from django.db import connection, models, transaction
+from django.db.models.functions import StrIndex, Substr
 from django.utils.dateparse import parse_datetime
 from pydantic import BaseModel
 
@@ -47,6 +48,10 @@ from talktoharnesses.application.search_query import (
     build_snippet,
     escape_fts5_token,
     parse_search_query,
+)
+from talktoharnesses.application.usage_totals import (
+    TOKEN_FIELDS,
+    summarize_conversation_usage,
 )
 from talktoharnesses.domain.approval_matching import (
     InteractionMatchContext,
@@ -106,6 +111,7 @@ from talktoharnesses.domain.models import (
     RetentionPreviewProjection,
     ToolProjection,
     TurnProjection,
+    TurnUsageProjection,
 )
 from talktoharnesses.domain.transitions import (
     ConversationState,
@@ -113,6 +119,12 @@ from talktoharnesses.domain.transitions import (
     mark_requires_recreation,
     rotate_session,
     submit_interaction_answer,
+)
+from talktoharnesses.domain.turn_summaries import (
+    TURN_SUMMARY_PROMPT_CHARS,
+    ConversationUsage,
+    TurnSummaries,
+    TurnSummaryQuery,
 )
 
 from .models import (
@@ -135,6 +147,7 @@ from .models import (
     SearchDocument,
     ToolRecord,
     TurnRecord,
+    UsageRecordRow,
     WorkerLeaseRecord,
 )
 from .projections import (
@@ -151,6 +164,8 @@ from .projections import (
     shell_from_row,
     tool_from_row,
     turn_from_row,
+    turn_summary_from_row,
+    usage_from_row,
 )
 
 _SQLITE_SUPERVISOR_SLOT = "sqlite-supervisor"
@@ -3519,6 +3534,139 @@ class DjangoPersistence:
             last = items[-1]
             next_cursor = encode_cursor(sort=str(last.order_index), id=last.turn_id)
         return Page(items=tuple(turn_from_row(r) for r in items), next_cursor=next_cursor)
+
+    @_db_thread
+    async def query_turn_summaries(
+        self,
+        owner_id: str,
+        query: TurnSummaryQuery,
+    ) -> TurnSummaries: ...
+
+    def _query_turn_summaries(self, owner_id: str, query: TurnSummaryQuery) -> TurnSummaries:
+        page_size = clamp_page_limit(query.limit)
+        qs = TurnRecord.objects.filter(
+            conversation_id__in=list(query.conversation_ids),
+            conversation__owner_id=owner_id,
+            conversation__deleted_at__isnull=True,
+        )
+        if query.before is not None:
+            keyset = models.Q(created_at__lt=query.before)
+            if query.before_id is not None:
+                keyset |= models.Q(created_at=query.before, turn_id__lt=query.before_id)
+            qs = qs.filter(keyset)
+        if query.since is not None:
+            qs = qs.filter(created_at__gte=query.since)
+        if query.statuses is not None:
+            qs = qs.filter(status__in=[status.value for status in query.statuses])
+        if query.harness_kinds is not None:
+            qs = qs.filter(conversation__harness_kind__in=[k.value for k in query.harness_kinds])
+        if query.text:
+            messages = MessageRecord.objects.filter(message_id=models.OuterRef("user_message_id"))
+            if query.text_before:
+                messages = messages.annotate(
+                    marker_at=StrIndex("text", models.Value(query.text_before))
+                ).annotate(
+                    searched=models.Case(
+                        models.When(
+                            marker_at__gt=0,
+                            then=Substr("text", 1, models.F("marker_at") - 1),
+                        ),
+                        default=models.F("text"),
+                        output_field=models.TextField(),
+                    )
+                )
+                messages = messages.filter(searched__icontains=query.text)
+            else:
+                messages = messages.filter(text__icontains=query.text)
+            qs = qs.filter(models.Exists(messages))
+        rows = list(
+            qs.select_related("usagerecordrow")
+            .annotate(
+                summary_title=models.F("conversation__title"),
+                summary_harness_kind=models.F("conversation__harness_kind"),
+                summary_model=models.F("conversation__model"),
+            )
+            .order_by("-created_at", "-turn_id")[: page_size + 1]
+        )
+        page = rows[:page_size]
+        turn_ids = [row.turn_id for row in page]
+        tool_counts: dict[UUID, int] = {
+            turn_id: count
+            for turn_id, count in ToolRecord.objects.filter(turn_id__in=turn_ids)
+            .values("turn_id")
+            .annotate(count=models.Count("tool_id"))
+            .values_list("turn_id", "count")
+        }
+        message_ids = [row.user_message_id for row in page if row.user_message_id is not None]
+        prompts: dict[UUID, str] = {
+            message_id: prompt
+            for message_id, prompt in MessageRecord.objects.filter(message_id__in=message_ids)
+            .annotate(prompt=Substr("text", 1, TURN_SUMMARY_PROMPT_CHARS))
+            .values_list("message_id", "prompt")
+        }
+        return TurnSummaries(
+            items=tuple(
+                turn_summary_from_row(
+                    row,
+                    prompt=prompts.get(row.user_message_id, "")
+                    if row.user_message_id is not None
+                    else "",
+                    tool_calls=tool_counts.get(row.turn_id, 0),
+                )
+                for row in page
+            ),
+            has_more=len(rows) > page_size,
+        )
+
+    @_db_thread
+    async def conversation_usage(
+        self,
+        owner_id: str,
+        conversation_ids: Collection[UUID],
+    ) -> tuple[ConversationUsage, ...]: ...
+
+    def _conversation_usage(
+        self,
+        owner_id: str,
+        conversation_ids: Collection[UUID],
+    ) -> tuple[ConversationUsage, ...]:
+        owned = list(
+            ConversationAggregate.objects.filter(
+                owner_id=owner_id,
+                deleted_at__isnull=True,
+                conversation_id__in=list(conversation_ids),
+            )
+            .order_by("conversation_id")
+            .values_list("conversation_id", flat=True)
+        )
+        if not owned:
+            return ()
+        turn_totals = {
+            row["conversation_id"]: row
+            for row in TurnRecord.objects.filter(conversation_id__in=owned)
+            .values("conversation_id")
+            .annotate(
+                turns=models.Count("turn_id"),
+                first_turn_at=models.Min("created_at"),
+            )
+        }
+        usage: dict[UUID, list[TurnUsageProjection]] = {}
+        for row in UsageRecordRow.objects.filter(conversation_id__in=owned).only(
+            "conversation_id", *TOKEN_FIELDS, "cost", "currency"
+        ):
+            usage.setdefault(cast(UUID, row.conversation_id), []).append(usage_from_row(row))
+        summaries: list[ConversationUsage] = []
+        for conversation_id in owned:
+            totals = turn_totals.get(conversation_id, {})
+            summaries.append(
+                summarize_conversation_usage(
+                    conversation_id,
+                    turns=int(totals.get("turns", 0)),
+                    first_turn_at=totals.get("first_turn_at"),
+                    usage=usage.get(conversation_id, ()),
+                )
+            )
+        return tuple(summaries)
 
     @_db_thread
     async def page_messages(

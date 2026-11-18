@@ -2656,3 +2656,65 @@ route says to, waited on `preparing` after the sessions holding it up had
 ended: Agentbahn run 263 waited 30 minutes after a restart. Recorded in
 [Split Session Reattach](decisions/split-session-reattach.md), with test
 evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
+
+## [2026-11-17] implement | Turn summaries and conversation usage across conversations
+
+- New reads for a traces view that must not copy TTH's data: `POST /turns/query`
+  (turns of many conversations, newest first, with prompt, tool-call count,
+  usage and the conversation's harness kind and model) and
+  `GET /conversations/usage` (turn counts, token sums and per-currency costs).
+  No new table, index or migration.
+- Updated [HTTP API map](maps/http-api.md), [HTTP and SSE API](interfaces/http-and-sse-api.md),
+  [Official HTTP client interface](interfaces/official-http-client.md) and
+  [Python application facade](interfaces/python-application-facade.md).
+- Evidence: `src/talktoharnesses/django/persistence.py`,
+  `src/talktoharnesses/application/usage_totals.py`, `tests/test_turn_summaries.py`,
+  `tests/unit/django/test_api.py`, `tests/unit/test_client.py`.
+- Evidence baseline: `7196865` plus the working tree of `feature/traces`.
+
+## [2026-11-18] update | Turn query text_before
+
+- `POST /turns/query` and `query_turns` take `text_before`: with `text`, only
+  the prompt's part before that marker's first occurrence is searched, so a
+  client's appended context does not match (Django: `StrIndex` and `Substr`).
+- Updated [HTTP and SSE API](interfaces/http-and-sse-api.md) and
+  [Official HTTP client interface](interfaces/official-http-client.md).
+- Evidence: `src/talktoharnesses/domain/models.py` (`TurnSummaryQuery`),
+  `src/talktoharnesses/django/persistence.py`, `src/talktoharnesses/client.py`,
+  `tests/runtime/memory_persistence.py`, `tests/test_turn_summaries.py`,
+  `tests/unit/test_client.py`.
+- Evidence baseline: `3ddd782` plus the working tree of `feature/traces`.
+
+
+## [2026-11-18] refactor | Turn summaries name their conversation
+
+- `TurnSummary.conversation_title` carries the conversation's title, so a
+  client listing turns needs no second read for it.
+- `TurnUsageProjection.cost` is a `Decimal` (null when the stored string is
+  unset or does not parse); `UsageRecord`, `TurnUsageProjection` and
+  `TokenTotals` share `TokenCounts`.
+- The service bounds a request's conversation ids with one check
+  (`check_id_count`): `list_conversations` and `conversation_usage` at 200,
+  `query_turn_summaries` at 1000, each 422 `invalid_state` over it.
+
+## [2026-11-18] refactor | Turn summary models in their own module, unused fields removed
+
+- The turn-summary and conversation-usage models (`TurnSummary`,
+  `TurnSummaries`, `TurnSummaryQuery`, `CostTotal`, `ConversationUsage` and
+  the prompt and conversation-id limits) moved from `domain/models.py` to
+  `domain/turn_summaries.py`; `talktoharnesses.domain` still exports them.
+- `UsageRecord` extends `TurnUsageProjection` (`TokenCounts` with cost and
+  currency) with its turn and conversation ids. `TokenTotals` is gone;
+  `ConversationUsage.tokens` and `uncosted_tokens` are `TokenCounts`.
+- Removed fields no caller used: the `models` filter of `TurnSummaryQuery`
+  and `query_turns`, `ConversationUsage.reported_turns` and `last_turn_at`,
+  and `TurnSummary.terminal_reason`.
+- Updated [HTTP and SSE API](interfaces/http-and-sse-api.md),
+  [Official HTTP client interface](interfaces/official-http-client.md),
+  [Python application facade](interfaces/python-application-facade.md) and
+  [HTTP API map](maps/http-api.md).
+- Evidence: `src/talktoharnesses/domain/turn_summaries.py`,
+  `src/talktoharnesses/domain/models.py`, `src/talktoharnesses/application/usage_totals.py`,
+  `src/talktoharnesses/django/persistence.py`, `src/talktoharnesses/client.py`,
+  `tests/test_turn_summaries.py`, `tests/unit/test_client.py`.
+- Evidence baseline: `20e67a6` plus the working tree of `feature/traces`.

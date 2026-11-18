@@ -601,17 +601,30 @@ class SplitStreamCursor(BaseModel):
     frame_id: int = 0
 
 
-class UsageRecord(BaseModel):
+class TokenCounts(BaseModel):
+    """Token counts; a field is None when nothing reported it."""
+
     model_config = FROZEN
 
-    turn_id: UUID | None = None
-    conversation_id: UUID
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
     cached_input_tokens: int | None = None
+
+
+class TurnUsageProjection(TokenCounts):
+    """A turn's reported usage; ``cost`` is None when unset or not a finite
+    decimal."""
+
     cost: Decimal | None = None
     currency: str | None = None
+
+
+class UsageRecord(TurnUsageProjection):
+    model_config = FROZEN
+
+    turn_id: UUID | None = None
+    conversation_id: UUID
 
 
 # ---------------------------------------------------------------------------

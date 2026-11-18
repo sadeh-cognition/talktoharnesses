@@ -42,6 +42,7 @@ from talktoharnesses.application.search_query import (
     parse_search_query,
     rank_document,
 )
+from talktoharnesses.application.usage_totals import parse_cost, summarize_conversation_usage
 from talktoharnesses.domain.approval_matching import (
     InteractionMatchContext,
     select_matching_rule,
@@ -69,6 +70,7 @@ from talktoharnesses.domain.events import (
     AssistantMessageCompletedPayload,
     AssistantMessageStartedPayload,
     ConversationEvent,
+    CostUpdatedPayload,
     ToolCompletedPayload,
     ToolRequestedPayload,
     TurnCancelledPayload,
@@ -78,6 +80,7 @@ from talktoharnesses.domain.events import (
     TurnOutcomeUnknownPayload,
     TurnQueuedPayload,
     TurnStartedPayload,
+    UsageUpdatedPayload,
     event_turn_id,
 )
 from talktoharnesses.domain.models import (
@@ -114,6 +117,7 @@ from talktoharnesses.domain.models import (
     ToolProjection,
     Turn,
     TurnProjection,
+    TurnUsageProjection,
 )
 from talktoharnesses.domain.transitions import (
     ConversationState,
@@ -121,6 +125,13 @@ from talktoharnesses.domain.transitions import (
     mark_requires_recreation,
     rotate_session,
     submit_interaction_answer,
+)
+from talktoharnesses.domain.turn_summaries import (
+    TURN_SUMMARY_PROMPT_CHARS,
+    ConversationUsage,
+    TurnSummaries,
+    TurnSummary,
+    TurnSummaryQuery,
 )
 
 _SQLITE_SUPERVISOR_SLOT = "sqlite-supervisor"
@@ -172,6 +183,8 @@ class MemoryPersistence:
         self.interaction_audits: dict[UUID, InteractionAuditProjection] = {}
         self.search_docs: dict[UUID, SearchDocumentFields] = {}
         self.turn_order: dict[UUID, list[UUID]] = {}
+        # Per-turn usage keyed by conversation then turn id.
+        self.usage: dict[UUID, dict[UUID, TurnUsageProjection]] = {}
         # Retained item order for handoff export (message/tool id -> order_index).
         self.item_order_index: dict[UUID, dict[UUID, int]] = {}
         # Phase 9 ownership / recovery doubles.
@@ -2229,6 +2242,103 @@ class MemoryPersistence:
             next_cursor = encode_cursor(sort=str(idx), id=last.id)
         return Page(items=tuple(self._turn_proj(t) for t in page), next_cursor=next_cursor)
 
+    async def query_turn_summaries(
+        self,
+        owner_id: str,
+        query: TurnSummaryQuery,
+    ) -> TurnSummaries:
+        page_size = clamp_page_limit(query.limit)
+        needle = query.text.casefold() if query.text else None
+        matched: list[tuple[Turn, ConversationState]] = []
+        for conversation_id in set(query.conversation_ids):
+            state = self.states.get(conversation_id)
+            if (
+                state is None
+                or state.conversation.owner_id != owner_id
+                or state.conversation.deleted_at is not None
+            ):
+                continue
+            binding = state.binding
+            if query.harness_kinds is not None and (
+                binding is None or binding.kind not in query.harness_kinds
+            ):
+                continue
+            for turn in self.turns.get(conversation_id, {}).values():
+                if query.before is not None and not (
+                    turn.created_at < query.before
+                    or (
+                        query.before_id is not None
+                        and turn.created_at == query.before
+                        and turn.id < query.before_id
+                    )
+                ):
+                    continue
+                if query.since is not None and turn.created_at < query.since:
+                    continue
+                if query.statuses is not None and turn.status not in query.statuses:
+                    continue
+                searched = self._prompt(turn)
+                if query.text_before:
+                    searched = searched.split(query.text_before, 1)[0]
+                if needle is not None and needle not in searched.casefold():
+                    continue
+                matched.append((turn, state))
+        matched.sort(key=lambda item: (item[0].created_at, item[0].id), reverse=True)
+        items: list[TurnSummary] = []
+        for turn, state in matched[:page_size]:
+            cid = turn.conversation_id
+            binding = state.binding
+            items.append(
+                TurnSummary(
+                    id=turn.id,
+                    conversation_id=cid,
+                    status=turn.status,
+                    created_at=turn.created_at,
+                    started_at=turn.started_at,
+                    completed_at=turn.completed_at,
+                    conversation_title=state.conversation.display_title,
+                    prompt=self._prompt(turn)[:TURN_SUMMARY_PROMPT_CHARS],
+                    tool_calls=sum(
+                        1 for tool in self.tools.get(cid, {}).values() if tool.turn_id == turn.id
+                    ),
+                    usage=self.usage.get(cid, {}).get(turn.id),
+                    harness_kind=binding.kind if binding else None,
+                    model=binding.configuration.model if binding else None,
+                )
+            )
+        return TurnSummaries(items=tuple(items), has_more=len(matched) > page_size)
+
+    async def conversation_usage(
+        self,
+        owner_id: str,
+        conversation_ids: Collection[UUID],
+    ) -> tuple[ConversationUsage, ...]:
+        summaries: list[ConversationUsage] = []
+        for conversation_id in sorted(set(conversation_ids)):
+            state = self.states.get(conversation_id)
+            if (
+                state is None
+                or state.conversation.owner_id != owner_id
+                or state.conversation.deleted_at is not None
+            ):
+                continue
+            created = [turn.created_at for turn in self.turns.get(conversation_id, {}).values()]
+            summaries.append(
+                summarize_conversation_usage(
+                    conversation_id,
+                    turns=len(created),
+                    first_turn_at=min(created, default=None),
+                    usage=self.usage.get(conversation_id, {}).values(),
+                )
+            )
+        return tuple(summaries)
+
+    def _prompt(self, turn: Turn) -> str:
+        if turn.user_message_id is None:
+            return ""
+        message = self.messages.get(turn.conversation_id, {}).get(turn.user_message_id)
+        return message.text if message is not None else ""
+
     async def page_messages(
         self,
         conversation_id: UUID,
@@ -2703,6 +2813,23 @@ class MemoryPersistence:
                         completed=True,
                         created_at=event.timestamp,
                     )
+            elif isinstance(payload, UsageUpdatedPayload) and payload.turn_id is not None:
+                usage = self.usage.setdefault(conversation_id, {})
+                current = usage.get(payload.turn_id) or TurnUsageProjection()
+                usage[payload.turn_id] = current.model_copy(
+                    update={
+                        "input_tokens": payload.input_tokens,
+                        "output_tokens": payload.output_tokens,
+                        "total_tokens": payload.total_tokens,
+                        "cached_input_tokens": payload.cached_input_tokens,
+                    }
+                )
+            elif isinstance(payload, CostUpdatedPayload) and payload.turn_id is not None:
+                usage = self.usage.setdefault(conversation_id, {})
+                current = usage.get(payload.turn_id) or TurnUsageProjection()
+                usage[payload.turn_id] = current.model_copy(
+                    update={"cost": parse_cost(payload.cost), "currency": payload.currency}
+                )
             elif isinstance(payload, ToolRequestedPayload):
                 tools[payload.tool_id] = CanonicalToolResult(
                     id=payload.tool_id,
