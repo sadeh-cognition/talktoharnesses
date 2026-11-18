@@ -2644,3 +2644,15 @@ with `TTH_SANDBOX_IMAGE_TAG=<tag>`), and `latest_verified` moves only then.
 `AGENTS.md` points to it. Before, the rule was only a passing remark in
 [Project sandbox policies](requirements/project-sandbox-policies.md). The
 steps are the ones the Codex 0.169.0 bump (`c97c45c`) followed.
+
+## [2026-11-18] update | Status reads retry a deferred sandbox replacement
+
+Against baseline `d61ae538` plus this working tree, reading a sandbox's status
+(`SandboxManager.status`, `GET /harnesses/{id}/sandbox`) starts the next try
+of a preparation that deferred the sandbox's replacement, and still answers
+`preparing`. Before, only a command's lease expiry tried again, so a client
+that asked for the preparation once and followed its status, as the prepare
+route says to, waited on `preparing` after the sessions holding it up had
+ended: Agentbahn run 263 waited 30 minutes after a restart. Recorded in
+[Split Session Reattach](decisions/split-session-reattach.md), with test
+evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
