@@ -8,8 +8,8 @@ tags:
   - type/interface
   - capability/http
   - status/implemented
-last_verified: 2026-11-18
-verified_against_commit: 20e67a6
+last_verified: 2026-11-19
+verified_against_commit: 3ed2966
 ---
 
 # Official HTTP Client Interface
@@ -25,6 +25,13 @@ harness_kinds=, text=, text_before=, limit=50)` posts `turns/query` and returns
 `TurnSummaries`; `conversation_usage(ids)` gets `conversations/usage` and
 returns a tuple of `ConversationUsage`. Both return an empty result without a
 request when given no ids, as `list_conversations(ids=())` does.
+
+`get_turn_model_calls(conversation_id, turn_id)` gets
+`conversations/{id}/turns/{turn_id}/model-calls` and returns
+`TurnModelCalls`; `get_model_call_sections(conversation_id, turn_id, index)`
+gets `.../model-calls/{index}/sections` and returns that call's
+`ModelCallSections` ([Model call capture](model-call-capture.md)). An unknown
+conversation, turn or call raises `APIError` with code `not_found`.
 
 Ordinary HTTP calls are not retried; callers own backoff. `APIError.retry_after`
 exposes the response's `Retry-After` in seconds. The API sends it with

@@ -14,6 +14,7 @@ import httpx
 import pytest
 from pydantic import BaseModel, ValidationError, create_model
 from tth_types.adapter import HarnessSession as WireSession
+from tth_types.adapter import ModelCallReader
 from tth_types.enums import ErrorCode, HarnessKind, InteractionKind
 from tth_types.errors import DomainError
 from tth_types.events import InteractionRequestedPayload, TurnStartedPayload, UsageUpdatedPayload
@@ -26,6 +27,7 @@ from tth_types.harness import (
     LaunchSnapshot,
     VersionAdvisory,
 )
+from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
 from tth_types.process import ProcessExitedEvent
 from tth_types.sandbox import SandboxPolicyRef
 from tth_types.split_api import (
@@ -1820,3 +1822,71 @@ def test_adapters_share_a_sandbox_by_policy_scope_or_else_by_kind(
     assert unscoped.shares_sandbox(RemoteHarnessAdapter(HarnessKind.CLAUDE, endpoints))
     assert not unscoped.shares_sandbox(RemoteHarnessAdapter(HarnessKind.CODEX, endpoints))
     assert not unscoped.shares_sandbox(adapter)
+
+
+async def test_turn_model_calls_reads_the_split_answer_for_the_turn() -> None:
+    split = FakeSplit()
+    turn_id = uuid4()
+    answer = TurnModelCallsReport(status=TurnModelCallsStatus.NOT_RECORDED, reason="not read")
+    original = split.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/model-calls"):
+            split.requests.append((request.method, request.url.path, None))
+            return httpx.Response(200, content=answer.model_dump_json())
+        return original(request)
+
+    split.handler = handler  # type: ignore[method-assign]
+    adapter = _adapter(split)
+    session = await adapter.start(_start_request())
+
+    assert isinstance(adapter, ModelCallReader)
+    assert await adapter.turn_model_calls(session, turn_id) == answer
+    assert split.requests[-1] == (
+        "GET",
+        f"/v1/sessions/{split.session_id}/turns/{turn_id}/model-calls",
+        None,
+    )
+
+
+async def test_turn_model_calls_on_a_split_image_without_the_route_is_unavailable() -> None:
+    split = FakeSplit()
+    original = split.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/model-calls"):
+            # Django's own 404 for a route the image does not have.
+            return httpx.Response(404, content=b"<h1>Not Found</h1>")
+        return original(request)
+
+    split.handler = handler  # type: ignore[method-assign]
+    adapter = _adapter(split)
+    session = await adapter.start(_start_request())
+
+    report = await adapter.turn_model_calls(session, uuid4())
+    assert report.status is TurnModelCallsStatus.UNAVAILABLE
+    assert report.reason is not None and "predates" in report.reason
+
+
+async def test_turn_model_calls_raises_the_split_error_for_a_gone_session() -> None:
+    split = FakeSplit()
+    adapter = _adapter(split)
+    session = await adapter.start(_start_request())
+
+    # FakeSplit answers an unknown route with the split's own not_found.
+    with pytest.raises(DomainError) as raised:
+        await adapter.turn_model_calls(session, uuid4())
+    assert raised.value.code is ErrorCode.NOT_FOUND
+
+
+async def test_turn_model_calls_after_close_asks_nothing() -> None:
+    split = FakeSplit()
+    adapter = _adapter(split)
+    session = await adapter.start(_start_request())
+    await adapter.close(session)
+    sent = len(split.requests)
+
+    report = await adapter.turn_model_calls(session, uuid4())
+
+    assert report.status is TurnModelCallsStatus.UNAVAILABLE
+    assert len(split.requests) == sent

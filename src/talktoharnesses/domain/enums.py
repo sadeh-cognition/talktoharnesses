@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from tth_types.enums import TERMINAL_TURN_STATUSES as TERMINAL_TURN_STATUSES
 from tth_types.enums import ActivityStatus as ActivityStatus
 from tth_types.enums import ApprovalDecision as ApprovalDecision
 from tth_types.enums import ApprovalRuleDecision as ApprovalRuleDecision

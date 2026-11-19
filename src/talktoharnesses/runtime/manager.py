@@ -13,6 +13,7 @@ from typing import Literal, cast
 from uuid import UUID, uuid4
 
 from talktoharnesses.application.faults import FaultCallback, FaultPoint, checkpoint
+from talktoharnesses.application.model_calls import CLOSE_GRACE_SECONDS
 from talktoharnesses.application.observability import get_observability
 from talktoharnesses.application.persistence import Persistence
 from talktoharnesses.domain.enums import ErrorCode, HarnessKind, ProcessStatus, RecoveryReasonCode
@@ -1551,7 +1552,16 @@ class RuntimeManager:
             await self._teardown_runtime(managed, close_adapter=False)
 
     async def _close_live_resources(self, managed: ManagedRuntime) -> None:
-        """Close the adapter session; force the process when the graceful close fails."""
+        """Close the adapter session; force the process when the graceful close fails.
+
+        Reads of ended turns' model calls still asking the session get a short
+        while to finish first: a client that closes the runtime as soon as its
+        turn completes would otherwise always lose the turn's capture.
+        """
+        current = asyncio.current_task()
+        reads = [task for task in managed.model_call_reads if task is not current]
+        if reads:
+            await asyncio.wait(reads, timeout=CLOSE_GRACE_SECONDS)
         try:
             await asyncio.wait_for(
                 managed.adapter.close(managed.session),

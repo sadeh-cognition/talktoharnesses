@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/map
   - audience/developer
-last_verified: 2026-11-18
-verified_against_commit: 20e67a6
+last_verified: 2026-11-19
+verified_against_commit: 3ed2966
 ---
 
 # HTTP API Map
@@ -28,6 +28,12 @@ The Django Ninja API is mounted at `/api/v1`. Health, readiness, and OpenAPI doc
   `GET /conversations/usage?ids=...` (at most 200) sums each conversation's
   turns, tokens and costs per currency, with the tokens of uncosted turns apart.
   Both are reads; ids not owned or deleted are left out.
+- Model calls: `GET /conversations/{id}/turns/{turn_id}/model-calls` returns
+  what the turn's harness sent its model on each call, read from the
+  harness's own records when the turn ended, each section once with its
+  length and the call of the conversation that sent it first;
+  `.../model-calls/{index}/sections` returns one call's section texts
+  ([Model call capture](../interfaces/model-call-capture.md)).
 - Interactions: list pending, draft, resolve.
 - Approval rules and interaction audits.
 - Search and retention.
@@ -42,5 +48,6 @@ The Django Ninja API is mounted at `/api/v1`. Health, readiness, and OpenAPI doc
 - [Authenticate with JWT](../requirements/authenticate-with-jwt.md)
 - [Host Django ASGI with readiness](../requirements/host-django-asgi-with-readiness.md)
 - [Official HTTP client interface](../interfaces/official-http-client.md)
+- [Model call capture](../interfaces/model-call-capture.md)
 - The official client supports shared async token providers for HTTP and SSE.
 - [Provision sandbox workspaces](../requirements/provision-sandbox-workspaces.md)

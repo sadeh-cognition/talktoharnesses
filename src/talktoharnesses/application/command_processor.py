@@ -22,6 +22,7 @@ from talktoharnesses.application.event_dispatcher import (
 )
 from talktoharnesses.application.faults import FaultCallback, FaultPoint, checkpoint
 from talktoharnesses.application.handoff import HandoffMark, handoff_mark, render_handoff
+from talktoharnesses.application.model_calls import read_turn_model_calls
 from talktoharnesses.application.observability import get_observability
 from talktoharnesses.application.persistence import (
     TERMINAL_COMMAND_STATUSES,
@@ -236,6 +237,11 @@ class CommandProcessor:
         self._conv_locks: dict[UUID, asyncio.Lock] = {}
         self._pumps: dict[UUID, asyncio.Task[None]] = {}
         self._batchers: dict[UUID, DeltaBatcher] = {}
+        # Reads of ended turns' model calls (``_read_model_calls``), so stop()
+        # can cancel them. Each is also on its runtime's ``model_call_reads``,
+        # which closing that runtime waits for; a runtime can close while the
+        # processor runs, and the processor can stop with runtimes still open.
+        self._model_call_reads: set[asyncio.Task[None]] = set()
 
     async def start(self, worker_id: str) -> None:
         if self._running:
@@ -287,6 +293,11 @@ class CommandProcessor:
             with contextlib.suppress(Exception):
                 await batcher.close()
         self._batchers.clear()
+        reads = list(self._model_call_reads)
+        for task in reads:
+            task.cancel()
+        if reads:
+            await asyncio.gather(*reads, return_exceptions=True)
 
     def set_claims_enabled(self, enabled: bool) -> None:
         self._claims_enabled = enabled
@@ -1497,6 +1508,7 @@ class CommandProcessor:
                 return True
 
             now = self._clock()
+            active_turn_id = state.active_turn.id if state.active_turn is not None else None
             try:
                 origin = _event_origin(managed, state)
                 result = dispatch_harness_event(state, event, now=now, origin=origin)
@@ -1522,8 +1534,32 @@ class CommandProcessor:
                 force=result.terminal,
             )
             if result.terminal:
+                if managed is not None and active_turn_id is not None:
+                    # The turn's terminal events are committed and published:
+                    # reading its model calls delays nothing a client sees.
+                    self._read_model_calls(conversation_id, managed, active_turn_id)
                 await self._wake_queued_submit(conversation_id)
             return True
+
+    def _read_model_calls(
+        self, conversation_id: UUID, managed: ManagedRuntime, turn_id: UUID
+    ) -> None:
+        """Read an ended turn's model calls from its adapter and store them, in
+        the background (``application.model_calls``)."""
+
+        async def read_and_store() -> None:
+            report = await read_turn_model_calls(managed.adapter, managed.session, turn_id)
+            try:
+                await self._persistence.record_turn_model_calls(
+                    conversation_id, turn_id, report, now=self._clock()
+                )
+            except Exception:
+                logger.warning("model calls of turn %s not stored", turn_id, exc_info=True)
+
+        task = asyncio.create_task(read_and_store(), name=f"model-calls-{turn_id}")
+        for reads in (self._model_call_reads, managed.model_call_reads):
+            reads.add(task)
+            task.add_done_callback(reads.discard)
 
     @staticmethod
     def _runtime_matches_binding(

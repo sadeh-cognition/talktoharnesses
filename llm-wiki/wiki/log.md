@@ -2718,3 +2718,78 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `src/talktoharnesses/django/persistence.py`, `src/talktoharnesses/client.py`,
   `tests/test_turn_summaries.py`, `tests/unit/test_client.py`.
 - Evidence baseline: `20e67a6` plus the working tree of `feature/traces`.
+
+## [2026-11-19] implement | Model call capture: the full prompt of each model call
+
+- A turn's model calls are read back from the harness's own session records
+  when the turn ends (not from its network traffic) and served per turn by
+  `GET /conversations/{id}/turns/{turn_id}/model-calls` (service and client
+  `get_turn_model_calls`): every call's sections in order, each section once
+  with the call of the conversation that sent it first, and each call's
+  usage, cached input tokens included.
+- `tth_types.model_calls` gains `TurnModelCallsReport` (an adapter's answer:
+  status, capture when recorded, reason); `tth_types.adapter` gains the
+  optional `ModelCallReader` capability. Every split serves
+  `GET /v1/sessions/{sid}/turns/{turn_id}/model-calls`, `not_recorded` for an
+  adapter without it. Only Codex reads its records (its thread's rollout
+  JSONL, `tth-codex/src/tth_codex/harness/rollout.py`); its compaction
+  handling follows field names read from the 0.169 binary, unverified on a
+  compacted rollout.
+- The worker reads the adapter in the background after the turn's terminal
+  events are committed and stores the answer in three new tables, never in
+  the event log (migration `0009_model_calls`); runtime close waits up to
+  10 s for reads still asking its session. Conversation deletion removes the
+  rows; retention pruning hands sections on to the next call that sends them.
+- Added [Model call capture](interfaces/model-call-capture.md); updated
+  [Adapter protocol](interfaces/adapter-protocol.md),
+  [HTTP and SSE API](interfaces/http-and-sse-api.md),
+  [Official HTTP client interface](interfaces/official-http-client.md),
+  [Python application facade](interfaces/python-application-facade.md),
+  [HTTP API map](maps/http-api.md),
+  [Persistence and event sequencing](architecture/persistence-and-event-sequencing.md),
+  [Provider adapters](architecture/provider-adapters.md) and the index.
+- No live gate checks a capture yet; the split images and the proxy need
+  rebuilding, and the proxy's database migrating, for it to work live.
+- Evidence: `src/talktoharnesses/application/model_calls.py`,
+  `src/talktoharnesses/django/persistence.py`, `tth-codex/src/tth_codex/harness/rollout.py`,
+  `tests/test_model_calls.py`, `tests/unit/application/test_model_call_reads.py`,
+  `tth-codex/tests/harness/test_rollout.py`.
+- Evidence baseline: `3ed2966` plus the working tree of `feature/trace-model-context`.
+
+## [2026-11-19] refactor | Model call capture: one envelope, texts read per call
+
+- After a strict code review of `feature/trace-model-context`. `TurnModelCalls`
+  now has the same envelope as `TurnModelCallsReport`: `status`, `reason`, and
+  a `capture` (`RecordedModelCalls`) set exactly when recorded. The empty
+  `ModelCall` subclass and the `StoredTurnModelCalls` dataclass are gone;
+  `ModelCallCapture` is now `ModelCall`. Both captures refuse a call naming
+  a section they do not list.
+- A turn's calls are served with each section's length (`characters`, a new
+  `PromptSectionRecord` column in migration `0009_model_calls`) but not its
+  text; `GET /conversations/{id}/turns/{turn_id}/model-calls/{index}/sections`
+  (service, persistence and client `get_model_call_sections`) serves one
+  call's texts.
+- `tth_types.adapter.read_model_calls` answers `not_recorded` for an adapter
+  without `ModelCallReader`; every split route and the worker use it.
+  `TERMINAL_TURN_STATUSES` moved to `tth_types.enums`, replacing three copies.
+  The Django storage moved to `django/model_call_store.py`; the in-memory
+  store now works out first calls from its reports, so pruning hands
+  sections on there too.
+- The Codex reader is split into a section builder and a call reader, and
+  waiting for and redacting the rollout moved from the adapter into
+  `rollout.await_turn_model_calls`. It drops handling no Codex since 0.114
+  writes: compactions without a replacement history, calls closed by new
+  input instead of a usage record, and usage records with no call open.
+- Updated [Model call capture](interfaces/model-call-capture.md),
+  [Adapter protocol](interfaces/adapter-protocol.md),
+  [HTTP and SSE API](interfaces/http-and-sse-api.md),
+  [Official HTTP client interface](interfaces/official-http-client.md),
+  [Python application facade](interfaces/python-application-facade.md) and
+  [HTTP API map](maps/http-api.md).
+- Evidence: `tth-types/src/tth_types/model_calls.py`,
+  `src/talktoharnesses/application/model_calls.py`,
+  `src/talktoharnesses/django/model_call_store.py`,
+  `tth-codex/src/tth_codex/harness/rollout.py`, `tests/test_model_calls.py`,
+  `tests/unit/application/test_model_call_reads.py`,
+  `tth-codex/tests/harness/test_rollout.py`.
+- Evidence baseline: `3ed2966` plus the working tree of `feature/trace-model-context`.

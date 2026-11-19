@@ -8,8 +8,8 @@ tags:
   - type/interface
   - capability/http
   - status/implemented
-last_verified: 2026-11-18
-verified_against_commit: 20e67a6
+last_verified: 2026-11-19
+verified_against_commit: 3ed2966
 ---
 
 # HTTP and SSE API
@@ -45,6 +45,19 @@ whose cost is unset or does not parse). It is registered before
 `GET /conversations/{id}`. Both read the turn, message, tool and usage
 projection rows in a fixed number of queries and change no state.
 
+`GET /conversations/{id}/turns/{turn_id}/model-calls` returns the turn's
+`TurnModelCalls`: what its harness sent its model on each call, as the
+harness's own records show. `status` is `recorded`, `not_recorded` (the
+harness keeps no records TTH reads) or `unavailable` (the turn is still
+running or its records were not read), with a `reason`; a recorded turn's
+`capture` lists its calls and every section they sent once, with its length
+and the call of the conversation that sent it first (`first_turn_id`,
+`first_call_index`), but not its text.
+`GET /conversations/{id}/turns/{turn_id}/model-calls/{index}/sections` returns
+one call's section texts (`ModelCallSections`). An unknown conversation, a
+turn not in it, or a call not recorded is 404 `not_found`. See
+[Model call capture](model-call-capture.md).
+
 SSE uses `text/event-stream`, `Last-Event-ID` as conversation sequence, `Cache-Control: no-cache`, and `X-Accel-Buffering: no`.
 
 ## Related
@@ -53,3 +66,4 @@ SSE uses `text/event-stream`, `Last-Event-ID` as conversation sequence, `Cache-C
 - [Django HTTP and SSE surface](../capabilities/django-http-sse.md)
 - [Official HTTP client interface](official-http-client.md)
 - [Python application facade](python-application-facade.md)
+- [Model call capture](model-call-capture.md)

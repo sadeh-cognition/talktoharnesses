@@ -15,6 +15,18 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from pydantic import BaseModel, ValidationError
+from tth_types.model_calls import (
+    ModelCall,
+    ModelCallSections,
+    ModelCallUsage,
+    PromptSection,
+    PromptSectionKind,
+    RecordedModelCalls,
+    RecordedPromptSection,
+    TurnModelCalls,
+    TurnModelCallsStatus,
+    section_digest,
+)
 from tth_types.sandbox import SandboxStatus
 
 from talktoharnesses.client import APIError, AsyncTalkToHarnessesClient
@@ -1712,3 +1724,67 @@ async def test_query_turns_and_conversation_usage(handler: RecordingHandler) -> 
         assert request.method == "GET"
         _assert_url(request, "conversations/usage")
         assert request.url.params.get_list("ids") == [str(_CONV_ID), str(other)]
+
+
+@pytest.mark.asyncio
+async def test_get_turn_model_calls(handler: RecordingHandler) -> None:
+    text = "You are a coding agent."
+    digest = section_digest(PromptSectionKind.INSTRUCTIONS, "developer", text)
+    calls = TurnModelCalls(
+        turn_id=_TURN_ID,
+        status=TurnModelCallsStatus.RECORDED,
+        capture=RecordedModelCalls(
+            calls=(
+                ModelCall(
+                    index=0,
+                    response_id="resp_1",
+                    sent_at=_NOW,
+                    input=(digest,),
+                    usage=ModelCallUsage(input_tokens=17785, cached_input_tokens=0),
+                ),
+            ),
+            sections=(
+                RecordedPromptSection(
+                    digest=digest,
+                    kind=PromptSectionKind.INSTRUCTIONS,
+                    role="developer",
+                    title="Base instructions",
+                    characters=len(text),
+                    first_turn_id=_TURN_ID,
+                    first_call_index=0,
+                ),
+            ),
+        ),
+    )
+    texts = ModelCallSections(
+        turn_id=_TURN_ID,
+        index=0,
+        sections=(
+            PromptSection(
+                digest=digest,
+                kind=PromptSectionKind.INSTRUCTIONS,
+                role="developer",
+                title="Base instructions",
+                text=text,
+            ),
+        ),
+    )
+    async with _mock_client(handler) as client:
+        handler.respond(200, calls)
+        assert await client.get_turn_model_calls(_CONV_ID, _TURN_ID) == calls
+        request = handler.requests[-1]
+        assert request.method == "GET"
+        _assert_url(request, f"conversations/{_CONV_ID}/turns/{_TURN_ID}/model-calls")
+
+        handler.respond(200, texts)
+        assert await client.get_model_call_sections(_CONV_ID, _TURN_ID, 0) == texts
+        _assert_url(
+            handler.requests[-1],
+            f"conversations/{_CONV_ID}/turns/{_TURN_ID}/model-calls/0/sections",
+        )
+
+        handler.respond(404, {"code": "not_found", "message": "turn not found"})
+        with pytest.raises(APIError) as missing:
+            await client.get_turn_model_calls(_CONV_ID, uuid4())
+        assert missing.value.status_code == 404
+        assert missing.value.code == "not_found"

@@ -7,7 +7,7 @@ import concurrent.futures
 import contextlib
 import logging
 from collections.abc import AsyncIterator, Callable
-from typing import Any, ClassVar, Literal, cast
+from typing import Any, ClassVar, Literal, Protocol, cast, runtime_checkable
 from uuid import UUID, uuid4
 
 from tth_types.adapter import (
@@ -28,6 +28,7 @@ from tth_types.harness import (
     WorkspaceGrant,
 )
 from tth_types.mcp import codex_mcp_overrides
+from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
 from tth_types.turn_failures import PROVIDER_ERROR, PROVIDER_OVERLOADED, provider_failure_code
 from tth_types.turn_model import TurnModels
 
@@ -39,6 +40,7 @@ from tth_codex.harness.compatibility import (
 from tth_codex.harness.normalizer import CodexNormalizer
 from tth_codex.harness.permissions import git_workspace_config
 from tth_codex.harness.probe import canonical_codex_mode, probe_codex
+from tth_codex.harness.rollout import await_turn_model_calls
 from tth_codex.harness.schemas import (
     mcp_tool_name,
     parse_codex_notification,
@@ -48,6 +50,16 @@ from tth_codex.harness.schemas import (
 logger = logging.getLogger(__name__)
 
 ClientFactory = Callable[[], Any]
+
+
+@runtime_checkable
+class ThreadRecords(Protocol):
+    """What the broker client keeps of each thread it started or resumed:
+    the model the thread reported, and where Codex keeps its rollout.
+    AsyncThread is slotted, so the thread cannot carry them."""
+
+    thread_models: dict[str, str]
+    thread_paths: dict[str, str]
 
 
 def _str_keyed(value: object) -> dict[str, Any] | None:
@@ -185,7 +197,9 @@ def _build_broker_async_codex(
     from openai_codex.client import CodexClient
     from openai_codex.generated.v2_all import (
         ThreadResumeParams,
+        ThreadResumeResponse,
         ThreadStartParams,
+        ThreadStartResponse,
     )
 
     async def _thread_params(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -215,22 +229,29 @@ def _build_broker_async_codex(
             self._init = None
             self._initialized = False
             self._init_lock = asyncio.Lock()
-            # The model each started or resumed thread reported; AsyncThread
-            # is slotted, so it cannot carry it.
+            # ThreadRecords.
             self.thread_models: dict[str, str] = {}
+            self.thread_paths: dict[str, str] = {}
+
+        def _remember(
+            self, thread_id: str, opened: ThreadStartResponse | ThreadResumeResponse
+        ) -> None:
+            self.thread_models[thread_id] = opened.model
+            if opened.thread.path:
+                self.thread_paths[thread_id] = opened.thread.path
 
         async def thread_start(self, **kwargs: Any) -> Any:
             await self._ensure_initialized()
             params = ThreadStartParams(**await _thread_params(kwargs))
             started = await self._client.thread_start(params)
-            self.thread_models[started.thread.id] = started.model
+            self._remember(started.thread.id, started)
             return AsyncThread(self, started.thread.id)
 
         async def thread_resume(self, thread_id: str, **kwargs: Any) -> Any:
             await self._ensure_initialized()
             params = ThreadResumeParams(thread_id=thread_id, **await _thread_params(kwargs))
             resumed = await self._client.thread_resume(thread_id, params)
-            self.thread_models[thread_id] = resumed.model
+            self._remember(thread_id, resumed)
             return AsyncThread(self, thread_id)
 
     return BrokerAsyncCodex(
@@ -284,9 +305,14 @@ class CodexAdapter:
         # the runtime ended stays on the thread and a resume takes it as the
         # thread's own model.
         self._models = TurnModels("codex")
+        # Codex's own id of each turn this adapter submitted, by TTH turn id.
+        self._native_turns: dict[UUID, str] = {}
+        # Applied to the model calls read back, as to everything streamed.
+        self._redaction_patterns: tuple[str, ...] = ()
 
     def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None:
         self._normalizer.set_redaction_patterns(patterns)
+        self._redaction_patterns = patterns
 
     def import_seen(
         self,
@@ -447,6 +473,9 @@ class CodexAdapter:
 
             turn_options["effort"] = ReasoningEffort(session.effort)
         handle = await self._thread.turn(request.prompt, **turn_options)
+        native_turn_id = getattr(handle, "id", None)
+        if isinstance(native_turn_id, str) and native_turn_id:
+            self._native_turns[request.turn_id] = native_turn_id
         if model is not None:
             self._models.applied(model)
         self._turn_handle = handle
@@ -454,6 +483,31 @@ class CodexAdapter:
             self._consume_stream(handle),
             name=f"codex-stream-{request.turn_id}",
         )
+
+    async def turn_model_calls(
+        self, session: HarnessSession, turn_id: UUID
+    ) -> TurnModelCallsReport:
+        """What Codex sent its model on each call of an ended turn, read from
+        the thread's rollout file (``ModelCallReader``)."""
+        native_turn_id = self._native_turns.get(turn_id)
+        thread_id = session.native_session_id
+        if native_turn_id is None or not thread_id:
+            return TurnModelCallsReport(
+                status=TurnModelCallsStatus.UNAVAILABLE,
+                reason="The turn is not one this Codex session ran.",
+            )
+        records = self._thread_records()
+        return await await_turn_model_calls(
+            thread_id=thread_id,
+            native_turn_id=native_turn_id,
+            turn_id=turn_id,
+            reported_path=records.thread_paths.get(thread_id) if records else None,
+            redaction_patterns=self._redaction_patterns,
+        )
+
+    def _thread_records(self) -> ThreadRecords | None:
+        client = self._client
+        return client if isinstance(client, ThreadRecords) else None
 
     def _offers_tier(self, model: str) -> bool | None:
         """Whether ``model`` offers the thread's tier; None when no tier is set
@@ -469,8 +523,8 @@ class CodexAdapter:
 
     def _reported_model(self, thread_id: str) -> str | None:
         # What the thread reports is what it runs; switching back names that id.
-        reported = getattr(self._client, "thread_models", {}).get(thread_id)
-        return reported if isinstance(reported, str) and reported else None
+        records = self._thread_records()
+        return (records.thread_models.get(thread_id) or None) if records else None
 
     async def steer(self, session: HarnessSession, request: SteerRequest) -> bool:
         self._require_session(session)

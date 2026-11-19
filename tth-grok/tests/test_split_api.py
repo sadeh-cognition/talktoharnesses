@@ -12,6 +12,7 @@ from django.test import AsyncClient
 from tth_types.adapter import TurnRequest
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.harness import HarnessConfiguration, HarnessMcpServer
+from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
 from tth_types.split_api import (
     FRAME_END,
     FRAME_HARNESS_EVENT,
@@ -305,3 +306,24 @@ async def test_probe_and_create_reject_mcp_servers_the_adapter_cannot_attach(
     create_error = SplitError.model_validate_json(create.content)
     assert create_error.code == ErrorCode.PROVIDER_INCOMPATIBLE.value
     assert create_error.details["mcp_servers"] == ["memory"]
+
+
+async def test_model_calls_are_not_recorded_for_an_adapter_that_reads_none(
+    fake_adapter: FakeAdapter, tmp_path: Any
+) -> None:
+    client = AsyncClient()
+    created = await _create_session(client, str(tmp_path))
+
+    response = await client.get(f"/v1/sessions/{created.session_id}/turns/{uuid4()}/model-calls")
+
+    assert response.status_code == 200, response.content
+    report = TurnModelCallsReport.model_validate_json(response.content)
+    assert report.status is TurnModelCallsStatus.NOT_RECORDED
+    assert report.capture is None
+    assert report.reason
+
+
+async def test_model_calls_of_an_unknown_session_are_404(fake_adapter: FakeAdapter) -> None:
+    client = AsyncClient()
+    response = await client.get(f"/v1/sessions/{uuid4()}/turns/{uuid4()}/model-calls")
+    assert response.status_code == 404

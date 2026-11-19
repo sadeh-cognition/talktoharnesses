@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/architecture
   - audience/developer
-last_verified: 2026-11-06
-verified_against_commit: f63b3bc52669c9f4b451e2728db9a682c9f5e54e
+last_verified: 2026-11-19
+verified_against_commit: 3ed2966
 ---
 
 # Provider Adapters
@@ -34,6 +34,11 @@ Cursor adapter accepts ACP usage shapes, but verified Cursor Agent releases do
 not emit them. Capability flags are adapter-owned and copied onto probed
 identities. The proxy registry constructs a remote adapter per kind; each split
 constructs its own adapter per session.
+
+The Codex adapter reads back, from the thread's rollout file, what Codex
+sent its model on each call of an ended turn (`ModelCallReader`); the other
+kinds answer `not_recorded` through the same split route. See
+[Model call capture](../interfaces/model-call-capture.md).
 
 Live gates prove create, resume, meaningful token usage, and advertised
 capabilities against the packaged floor through the official HTTP client, with

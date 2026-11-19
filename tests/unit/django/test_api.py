@@ -13,6 +13,18 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.test import Client
 from pydantic import ValidationError
+from tth_types.model_calls import (
+    ModelCall,
+    ModelCallSections,
+    ModelCallUsage,
+    PromptSection,
+    PromptSectionKind,
+    TurnModelCalls,
+    TurnModelCallsCapture,
+    TurnModelCallsReport,
+    TurnModelCallsStatus,
+    section_digest,
+)
 from tth_types.sandbox import SandboxPolicy, SaveSandboxPolicy
 
 from talktoharnesses.application.service import TalkToHarnessesService
@@ -25,7 +37,7 @@ from talktoharnesses.django.auth import (
     issue_token_sync,
     owner_id_for_user,
 )
-from talktoharnesses.django.models import ConversationAggregate
+from talktoharnesses.django.models import ConversationAggregate, TurnRecord
 from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.domain import (
@@ -791,3 +803,75 @@ def test_close_runtime_route(
     busy = client.post(path, HTTP_AUTHORIZATION=auth_header)
     assert busy.status_code == 409, busy.content
     assert busy.json()["code"] == "conversation_busy"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_turn_model_calls_route(
+    service: TalkToHarnessesService, auth_header: str, user: Any, conversation_id: UUID
+) -> None:
+    owner = owner_id_for_user(user)
+    asyncio.run(service.submit_turn(owner, conversation_id, prompt="Hi", idempotency_key="m1"))
+    turn = TurnRecord.objects.get(conversation_id=conversation_id)
+    path = f"/api/v1/conversations/{conversation_id}/turns/{turn.turn_id}/model-calls"
+    client = Client()
+
+    assert client.get(path).status_code == 401
+    running = client.get(path, HTTP_AUTHORIZATION=auth_header)
+    assert running.status_code == 200, running.content
+    assert running.json()["status"] == "unavailable"
+
+    text = "You are a coding agent."
+    digest = section_digest(PromptSectionKind.INSTRUCTIONS, None, text)
+    TurnRecord.objects.filter(turn_id=turn.turn_id).update(status="completed")
+    DjangoPersistence()._record_turn_model_calls(
+        conversation_id,
+        turn.turn_id,
+        TurnModelCallsReport(
+            status=TurnModelCallsStatus.RECORDED,
+            capture=TurnModelCallsCapture(
+                turn_id=turn.turn_id,
+                calls=(
+                    ModelCall(
+                        index=0,
+                        input=(digest,),
+                        usage=ModelCallUsage(input_tokens=10, cached_input_tokens=4),
+                    ),
+                ),
+                sections=(
+                    PromptSection(
+                        digest=digest,
+                        kind=PromptSectionKind.INSTRUCTIONS,
+                        title="Base instructions",
+                        text=text,
+                    ),
+                ),
+            ),
+        ),
+        now=_now(),
+    )
+    recorded = client.get(path, HTTP_AUTHORIZATION=auth_header)
+    assert recorded.status_code == 200, recorded.content
+    body = TurnModelCalls.model_validate_json(recorded.content)
+    assert body.status is TurnModelCallsStatus.RECORDED
+    assert body.capture is not None
+    assert body.capture.calls[0].usage == ModelCallUsage(input_tokens=10, cached_input_tokens=4)
+    assert [(s.characters, s.first_turn_id, s.first_call_index) for s in body.capture.sections] == [
+        (len(text), turn.turn_id, 0)
+    ]
+    assert "text" not in recorded.json()["capture"]["sections"][0]
+
+    texts = client.get(f"{path}/0/sections", HTTP_AUTHORIZATION=auth_header)
+    assert texts.status_code == 200, texts.content
+    assert [s.text for s in ModelCallSections.model_validate_json(texts.content).sections] == [text]
+
+    unknown_turn = f"/api/v1/conversations/{conversation_id}/turns/{uuid4()}/model-calls"
+    unknown_conversation = f"/api/v1/conversations/{uuid4()}/turns/{turn.turn_id}/model-calls"
+    for missing in (
+        unknown_turn,
+        unknown_conversation,
+        f"{unknown_turn}/0/sections",
+        f"{path}/1/sections",
+    ):
+        response = client.get(missing, HTTP_AUTHORIZATION=auth_header)
+        assert response.status_code == 404
+        assert response.json()["code"] == "not_found"

@@ -33,6 +33,7 @@ from tth_types.harness import (
     LaunchSnapshot,
     VersionAdvisory,
 )
+from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
 from tth_types.sandbox import command_guard_coverage
 from tth_types.split_api import (
     FRAME_END,
@@ -46,6 +47,7 @@ from tth_types.split_api import (
     ProbeResponse,
     ProcessFrame,
     SessionCreated,
+    SplitError,
     SteerResult,
     TerminateRequest,
 )
@@ -82,6 +84,17 @@ _REATTACH_RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0, 8.0, 8.0)
 _STREAM_HELD_SECONDS = 10.0
 _SESSION_CREATE_TIMEOUT = httpx.Timeout(None, connect=10.0)
 _STREAM_TIMEOUT = httpx.Timeout(30.0, connect=10.0, read=None)
+# A split may wait a few seconds for records its harness writes late.
+_MODEL_CALLS_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
+
+
+def _is_split_error(response: httpx.Response) -> bool:
+    """Whether ``response`` carries the split's own error body."""
+    try:
+        SplitError.model_validate_json(response.content)
+    except ValueError:
+        return False
+    return True
 
 
 class _ReopenWaits:
@@ -636,6 +649,42 @@ class RemoteHarnessAdapter:
         )
         await self._post(f"/v1/sessions/{sid}/interrupt")
         logger.info("split interrupt accepted kind=%s session=%s", self.kind.value, sid)
+
+    async def turn_model_calls(
+        self, session: HarnessSession, turn_id: UUID
+    ) -> TurnModelCallsReport:
+        """What the split's harness sent its model on each call of ``turn_id``.
+
+        ``tth_types.adapter.ModelCallReader``: every split answers, NOT_RECORDED
+        for a harness whose records it does not read. A split image built
+        before the route answers 404 without a split error, reported as
+        UNAVAILABLE; a split that cannot be reached raises.
+        """
+        sid = self._require_session_id()
+        if self._closed:
+            # The split session is gone, and a new client would outlive it.
+            return TurnModelCallsReport(
+                status=TurnModelCallsStatus.UNAVAILABLE,
+                reason="The session closed before the turn's model calls were read.",
+            )
+        client = await self._client_for_split()
+        path = f"/v1/sessions/{sid}/turns/{turn_id}/model-calls"
+        try:
+            response = await client.get(path, timeout=_MODEL_CALLS_TIMEOUT)
+        except httpx.HTTPError as exc:
+            raise SplitDeliveryUncertain(
+                ErrorCode.PROTOCOL_ERROR,
+                f"split request failed: {exc}",
+                details={"kind": self.kind.value, "path": path},
+            ) from exc
+        if response.status_code == 404 and not _is_split_error(response):
+            return TurnModelCallsReport(
+                status=TurnModelCallsStatus.UNAVAILABLE,
+                reason=f"The {self.kind.value} split image predates reading model calls.",
+            )
+        if response.status_code >= 400:
+            raise_split_error(response)
+        return TurnModelCallsReport.model_validate_json(response.content)
 
     def split_cursor(self) -> SplitStreamCursor | None:
         """The split session and the last frame read from it."""

@@ -17,6 +17,10 @@ def _empty_tasks() -> list[asyncio.Task[None]]:
     return []
 
 
+def _empty_task_set() -> set[asyncio.Task[None]]:
+    return set()
+
+
 class SupervisedProcess(Protocol):
     """Surface RuntimeManager reads from a supervised process.
 
@@ -64,6 +68,10 @@ class ManagedRuntime:
     worker_id: str | None = None
     fence: int | None = None
     tasks: list[asyncio.Task[None]] = field(default_factory=_empty_tasks)
+    # Reads of ended turns' model calls still asking the adapter; closing the
+    # session waits for them a short while (they need the session), and
+    # teardown leaves them be.
+    model_call_reads: set[asyncio.Task[None]] = field(default_factory=_empty_task_set)
     closing: bool = False
     closed: bool = False
     terminal_persisted: bool = False

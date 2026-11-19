@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, TypeAdapter
+from tth_types.model_calls import ModelCallSections, TurnModelCalls
 from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
 from talktoharnesses import __version__
@@ -832,6 +833,51 @@ class AsyncTalkToHarnessesClient:
             timeout=timeout,
         )
         return _PAGE_TURN.validate_json(response.content)
+
+    async def get_turn_model_calls(
+        self,
+        conversation_id: UUID,
+        turn_id: UUID,
+        *,
+        timeout: _Timeout = _UNSET,
+    ) -> TurnModelCalls:
+        """What the turn's harness sent its model on each model call, read from
+        the harness's own records once the turn ended.
+
+        ``status`` says whether they were recorded; when they were,
+        ``capture.sections`` holds every section the calls sent once, with its
+        length and the call of the conversation that sent it first, but not
+        its text (``get_model_call_sections``). Raises APIError ``not_found``
+        for an unknown conversation or a turn not in it.
+        """
+        response = await self._request(
+            "GET",
+            f"conversations/{conversation_id}/turns/{turn_id}/model-calls",
+            accepted=200,
+            timeout=timeout,
+        )
+        return self._parse_model(TurnModelCalls, response)
+
+    async def get_model_call_sections(
+        self,
+        conversation_id: UUID,
+        turn_id: UUID,
+        index: int,
+        *,
+        timeout: _Timeout = _UNSET,
+    ) -> ModelCallSections:
+        """The full text of every section model call ``index`` of the turn
+        sent, once each, in the order first sent. Raises APIError
+        ``not_found`` for an unknown conversation, a turn not in it, or a call
+        not recorded.
+        """
+        response = await self._request(
+            "GET",
+            f"conversations/{conversation_id}/turns/{turn_id}/model-calls/{index}/sections",
+            accepted=200,
+            timeout=timeout,
+        )
+        return self._parse_model(ModelCallSections, response)
 
     async def query_turns(
         self,

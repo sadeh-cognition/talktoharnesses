@@ -165,12 +165,12 @@ async def test_start_and_resume_select_git_profile(
 
     async def start(params: Any) -> Any:
         requests.append(params)
-        return SimpleNamespace(thread=SimpleNamespace(id="test"), model="gpt-test")
+        return SimpleNamespace(thread=SimpleNamespace(id="test", path=None), model="gpt-test")
 
     async def resume(thread_id: str, params: Any) -> Any:
         assert thread_id == "test"
         requests.append(params)
-        return SimpleNamespace(model="gpt-test")
+        return SimpleNamespace(thread=SimpleNamespace(id=thread_id, path=None), model="gpt-test")
 
     monkeypatch.setattr(client, "_ensure_initialized", initialized)
     monkeypatch.setattr(client._client, "thread_start", start)

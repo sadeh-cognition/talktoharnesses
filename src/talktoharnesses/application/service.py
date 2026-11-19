@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4, uuid5
 
 from pydantic import ValidationError
+from tth_types.model_calls import ModelCallSections, TurnModelCalls
 from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
 from talktoharnesses.application.command_processor import CommandProcessor
@@ -887,6 +888,26 @@ class TalkToHarnessesService:
     ) -> Page[TurnProjection]:
         return await self._persistence.page_turns(
             conversation_id, owner_id, cursor=cursor, limit=limit
+        )
+
+    async def get_turn_model_calls(
+        self, owner_id: str, conversation_id: UUID, turn_id: UUID
+    ) -> TurnModelCalls:
+        """What the turn's harness sent its model on each model call, read from
+        the harness's own records when the turn ended; every section the calls
+        sent once, with its length and the call of the conversation that sent
+        it first (its text is read with ``get_model_call_sections``).
+        NOT_FOUND for a conversation the owner cannot read or a turn not in it."""
+        return await self._persistence.get_turn_model_calls(conversation_id, owner_id, turn_id)
+
+    async def get_model_call_sections(
+        self, owner_id: str, conversation_id: UUID, turn_id: UUID, index: int
+    ) -> ModelCallSections:
+        """The full text of every section one model call of the turn sent,
+        once each, in the order first sent. NOT_FOUND for a conversation the
+        owner cannot read, a turn not in it, or a call not recorded."""
+        return await self._persistence.get_model_call_sections(
+            conversation_id, owner_id, turn_id, index
         )
 
     async def query_turn_summaries(self, owner_id: str, query: TurnSummaryQuery) -> TurnSummaries:

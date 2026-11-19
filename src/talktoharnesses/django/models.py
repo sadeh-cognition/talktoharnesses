@@ -788,3 +788,96 @@ class InteractionAuditRecord(models.Model):
 
 # Silence unused typing import for JSONField generics under older type checkers.
 _ = Any
+
+
+class TurnModelCallsRecord(models.Model):
+    """Whether a turn's model calls were read from the harness's records.
+
+    Written once the turn has ended (``application/model_calls.py``); a turn
+    without a row has no capture.
+    """
+
+    turn: models.OneToOneField[TurnRecord, TurnRecord] = models.OneToOneField(
+        TurnRecord, on_delete=models.CASCADE, primary_key=True
+    )
+    conversation: models.ForeignKey[ConversationAggregate, ConversationAggregate] = (
+        models.ForeignKey(ConversationAggregate, on_delete=models.CASCADE)
+    )
+    status: models.CharField[str, str] = models.CharField(max_length=32)
+    reason: models.TextField[str | None, str | None] = models.TextField(null=True, blank=True)
+    # PromptSectionKind values the harness's records leave out.
+    unrecorded: models.JSONField[list[str], list[str]] = models.JSONField(default=list)
+    recorded_at: models.DateTimeField[datetime, datetime] = models.DateTimeField()
+
+    class Meta:
+        db_table = "talktoharnesses_turn_model_calls"
+
+
+class ModelCallRecord(models.Model):
+    """One model call of a turn: the digests of the sections it sent, in order."""
+
+    conversation: models.ForeignKey[ConversationAggregate, ConversationAggregate] = (
+        models.ForeignKey(ConversationAggregate, on_delete=models.CASCADE)
+    )
+    turn: models.ForeignKey[TurnRecord, TurnRecord] = models.ForeignKey(
+        TurnRecord, on_delete=models.CASCADE
+    )
+    call_index: models.PositiveIntegerField[int, int] = models.PositiveIntegerField()
+    response_id: models.CharField[str | None, str | None] = models.CharField(
+        max_length=255, null=True, blank=True
+    )
+    model: models.CharField[str | None, str | None] = models.CharField(
+        max_length=255, null=True, blank=True
+    )
+    sent_at: models.DateTimeField[datetime | None, datetime | None] = models.DateTimeField(
+        null=True, blank=True
+    )
+    completed_at: models.DateTimeField[datetime | None, datetime | None] = models.DateTimeField(
+        null=True, blank=True
+    )
+    input: models.JSONField[list[str], list[str]] = models.JSONField(default=list)
+    # ModelCallUsage as JSON; None where the harness recorded none.
+    usage: models.JSONField[dict[str, Any] | None, dict[str, Any] | None] = models.JSONField(
+        null=True, blank=True
+    )
+
+    class Meta:
+        db_table = "talktoharnesses_model_call"
+        constraints = [
+            models.UniqueConstraint(fields=["turn", "call_index"], name="tth_model_call_turn_uniq"),
+        ]
+
+
+class PromptSectionRecord(models.Model):
+    """A section some model call of the conversation sent, kept once per
+    conversation, with the call that sent it first.
+
+    ``first_turn_id`` is no foreign key: when retention removes that turn,
+    the section moves to the first remaining call that sent it, or goes.
+    """
+
+    conversation: models.ForeignKey[ConversationAggregate, ConversationAggregate] = (
+        models.ForeignKey(ConversationAggregate, on_delete=models.CASCADE)
+    )
+    digest: models.CharField[str, str] = models.CharField(max_length=64)
+    kind: models.CharField[str, str] = models.CharField(max_length=32)
+    role: models.CharField[str | None, str | None] = models.CharField(
+        max_length=32, null=True, blank=True
+    )
+    title: models.TextField[str, str] = models.TextField()
+    text: models.TextField[str, str] = models.TextField()
+    # The text's length, so a turn's calls are served without their text.
+    characters: models.PositiveIntegerField[int, int] = models.PositiveIntegerField()
+    first_turn_id: models.UUIDField[UUID, UUID] = models.UUIDField()
+    # The first turn's order_index, so a capture stored out of order can tell
+    # which turn came first.
+    first_turn_order: models.PositiveBigIntegerField[int, int] = models.PositiveBigIntegerField()
+    first_call_index: models.PositiveIntegerField[int, int] = models.PositiveIntegerField()
+
+    class Meta:
+        db_table = "talktoharnesses_prompt_section"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["conversation", "digest"], name="tth_prompt_section_digest_uniq"
+            ),
+        ]

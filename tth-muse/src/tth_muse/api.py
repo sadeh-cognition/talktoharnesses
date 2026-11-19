@@ -13,8 +13,9 @@ from uuid import UUID
 
 from django.http import HttpRequest, StreamingHttpResponse
 from ninja import NinjaAPI, Router
-from tth_types.adapter import SteerRequest, TurnRequest
+from tth_types.adapter import SteerRequest, TurnRequest, read_model_calls
 from tth_types.harness import InteractionAnswer
+from tth_types.model_calls import TurnModelCallsReport
 from tth_types.split_api import (
     CreateSessionRequest,
     ProbeRequest,
@@ -105,6 +106,16 @@ async def answer_interaction(request: HttpRequest, session_id: UUID) -> tuple[in
     entry = get_session_store().get(session_id)
     await entry.answer_interaction(body)
     return 204, None
+
+
+@router.get("/sessions/{session_id}/turns/{turn_id}/model-calls", response=TurnModelCallsReport)
+async def turn_model_calls(
+    request: HttpRequest, session_id: UUID, turn_id: UUID
+) -> TurnModelCallsReport:
+    """What the harness sent its model on each call of an ended turn, read
+    from its own records; NOT_RECORDED for an adapter that reads none."""
+    entry = get_session_store().get(session_id)
+    return await read_model_calls(entry.adapter, entry.session, turn_id)
 
 
 @router.delete("/sessions/{session_id}", response={204: None})

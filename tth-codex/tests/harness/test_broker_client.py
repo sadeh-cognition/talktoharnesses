@@ -87,7 +87,8 @@ async def test_thread_start_override_forces_user_reviewer(
 
     async def fake_thread_start(params: object) -> SimpleNamespace:
         started["params"] = params
-        return SimpleNamespace(thread=SimpleNamespace(id="thr-1"), model="gpt-test")
+        thread = SimpleNamespace(id="thr-1", path="/codex/sessions/rollout-x-thr-1.jsonl")
+        return SimpleNamespace(thread=thread, model="gpt-test")
 
     monkeypatch.setattr(client, "_ensure_initialized", fake_ensure)
     monkeypatch.setattr(client._client, "thread_start", fake_thread_start)
@@ -99,6 +100,8 @@ async def test_thread_start_override_forces_user_reviewer(
         sandbox=SimpleNamespace(value="workspace-write"),
     )
     assert thread.id == "thr-1"
+    # Where Codex keeps the thread's rollout, for reading its model calls back.
+    assert client.thread_paths == {"thr-1": "/codex/sessions/rollout-x-thr-1.jsonl"}
     params = cast(SimpleNamespace, started["params"])
     assert params.approvals_reviewer.value == "user"
     assert params.cwd == "/tmp"
@@ -118,12 +121,11 @@ async def test_thread_start_and_resume_yolo_uses_never_without_reviewer(
 
     async def fake_thread_start(params: object) -> SimpleNamespace:
         started["params"] = params
-        return SimpleNamespace(thread=SimpleNamespace(id="thr-yolo"), model="gpt-test")
+        return SimpleNamespace(thread=SimpleNamespace(id="thr-yolo", path=None), model="gpt-test")
 
     async def fake_thread_resume(thread_id: str, params: object) -> SimpleNamespace:
-        del thread_id
         resumed["params"] = params
-        return SimpleNamespace(model="gpt-test")
+        return SimpleNamespace(thread=SimpleNamespace(id=thread_id, path=None), model="gpt-test")
 
     monkeypatch.setattr(client, "_ensure_initialized", fake_ensure)
     monkeypatch.setattr(client._client, "thread_start", fake_thread_start)
@@ -148,6 +150,8 @@ async def test_thread_start_and_resume_yolo_uses_never_without_reviewer(
         sandbox=SimpleNamespace(value="read-only"),
     )
     assert resumed_thread.id == "thr-yolo"
+    assert client.thread_models["thr-yolo"] == "gpt-test"
+    assert client.thread_paths == {}
     resume_params = cast(SimpleNamespace, resumed["params"])
     assert resume_params.service_tier == "priority"
     assert start_params.service_tier is None

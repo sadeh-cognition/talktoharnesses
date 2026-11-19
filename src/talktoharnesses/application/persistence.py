@@ -8,6 +8,8 @@ from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
+from tth_types.model_calls import ModelCallSections, TurnModelCalls, TurnModelCallsReport
+
 from talktoharnesses.application.handoff import HandoffDocument, HandoffMark
 from talktoharnesses.domain.enums import CommandStatus
 from talktoharnesses.domain.events import ConversationEvent
@@ -872,6 +874,46 @@ class Persistence(Protocol):
     ) -> tuple[ConversationUsage, ...]:
         """Turn count and summed usage of each owned, non-deleted conversation
         among the ids; other ids are ignored."""
+        ...
+
+    async def record_turn_model_calls(
+        self,
+        conversation_id: UUID,
+        turn_id: UUID,
+        report: TurnModelCallsReport,
+        *,
+        now: datetime,
+    ) -> None:
+        """Store what the turn's adapter answered for its model calls, replacing
+        an earlier answer for the turn; a turn no longer stored is ignored.
+
+        Each section is kept once per conversation. A section the conversation
+        has not sent before is stored with the first call of this turn that
+        sent it; one an earlier turn sent keeps that turn's call.
+        """
+        ...
+
+    async def get_turn_model_calls(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+        turn_id: UUID,
+    ) -> TurnModelCalls:
+        """The turn's model calls (``application.model_calls.turn_model_calls``),
+        each section with its length but not its text; NOT_FOUND for a
+        conversation the owner cannot read or a turn not in it."""
+        ...
+
+    async def get_model_call_sections(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+        turn_id: UUID,
+        index: int,
+    ) -> ModelCallSections:
+        """The text of every section call ``index`` of the turn sent, once
+        each, in the order first sent; NOT_FOUND for a conversation the owner
+        cannot read, a turn not in it, or a call not recorded."""
         ...
 
     async def page_messages(

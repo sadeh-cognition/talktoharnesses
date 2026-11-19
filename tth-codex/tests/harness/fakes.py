@@ -69,8 +69,10 @@ class FakeCodex:
         self.resume_models: list[object] = []
         self.resume_service_tiers: list[object] = []
         self.resume_grants: list[object] = []
-        # Mirrors BrokerAsyncCodex: the model each thread reported.
+        # Mirrors BrokerAsyncCodex (ThreadRecords): the model each thread
+        # reported, and the rollout path Codex reported for it (none here).
         self.thread_models: dict[str, str] = {}
+        self.thread_paths: dict[str, str] = {}
         self._id = str(uuid4())
         FakeCodex.instances.append(self)
 

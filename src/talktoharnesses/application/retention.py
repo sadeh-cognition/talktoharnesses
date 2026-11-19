@@ -21,7 +21,7 @@ from talktoharnesses.application.observability import get_observability
 from talktoharnesses.application.persistence import Persistence, PruneResult
 from talktoharnesses.application.publisher import CommittedEventPublisher
 from talktoharnesses.domain._base import require_utc
-from talktoharnesses.domain.enums import ActivityStatus, TurnStatus
+from talktoharnesses.domain.enums import TERMINAL_TURN_STATUSES, ActivityStatus, TurnStatus
 from talktoharnesses.domain.models import Turn
 from talktoharnesses.domain.transitions import ConversationState
 from talktoharnesses.runtime.manager import RuntimeManager
@@ -29,15 +29,6 @@ from talktoharnesses.runtime.manager import RuntimeManager
 logger = logging.getLogger(__name__)
 
 DEFAULT_RETENTION_MONTHS = 6
-
-_TERMINAL_TURN_STATUSES = frozenset(
-    {
-        TurnStatus.COMPLETED,
-        TurnStatus.INTERRUPTED,
-        TurnStatus.FAILED,
-        TurnStatus.OUTCOME_UNKNOWN,
-    }
-)
 
 
 def months_before(now: datetime, months: int) -> datetime:
@@ -66,7 +57,7 @@ def is_terminal_turn_expired(
     cutoff: datetime,
 ) -> bool:
     """True when a terminal turn's ``completed_at`` is at or before ``cutoff``."""
-    return status in _TERMINAL_TURN_STATUSES and completed_at is not None and completed_at <= cutoff
+    return status in TERMINAL_TURN_STATUSES and completed_at is not None and completed_at <= cutoff
 
 
 def is_waiting_turn_expired(active: Turn | None, cutoff: datetime) -> bool:

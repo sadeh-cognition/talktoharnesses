@@ -7,6 +7,13 @@ from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid4
 
+from tth_types.model_calls import (
+    ModelCallSections,
+    RecordedPromptSection,
+    TurnModelCalls,
+    TurnModelCallsReport,
+)
+
 from talktoharnesses.application.cursors import (
     clamp_page_limit,
     decode_cursor,
@@ -21,6 +28,11 @@ from talktoharnesses.application.handoff import (
     HandoffTool,
     handoff_mark,
     handoff_sort_key,
+)
+from talktoharnesses.application.model_calls import (
+    first_uses,
+    recorded_answer,
+    turn_model_calls,
 )
 from talktoharnesses.application.persistence import (
     ClaimedCommand,
@@ -192,6 +204,8 @@ class MemoryPersistence:
         self.worker_leases: dict[str, dict[str, object]] = {}
         self.recovery_attempts: dict[UUID, RecoveryAttempt] = {}
         self.retention_policies: dict[str, RetentionPolicyProjection] = {}
+        # Model calls: each turn's stored answer, as its adapter reported it.
+        self.turn_model_calls: dict[UUID, TurnModelCallsReport] = {}
         self._sqlite_mode: bool = True
 
     def seed(self, state: ConversationState) -> None:
@@ -1211,6 +1225,8 @@ class MemoryPersistence:
         self.turns[conversation_id] = {
             turn_id: turn for turn_id, turn in turns.items() if turn_id not in expired
         }
+        for turn_id in expired:
+            self.turn_model_calls.pop(turn_id, None)
         self.turn_order[conversation_id] = [
             turn_id
             for turn_id in self.turn_order.get(conversation_id, [])
@@ -2332,6 +2348,100 @@ class MemoryPersistence:
                 )
             )
         return tuple(summaries)
+
+    async def record_turn_model_calls(
+        self,
+        conversation_id: UUID,
+        turn_id: UUID,
+        report: TurnModelCallsReport,
+        *,
+        now: datetime,
+    ) -> None:
+        # The reports themselves: which call of the conversation sent a
+        # section first is worked out on reading, in turn order, so a capture
+        # stored late or a pruned turn needs nothing more.
+        if turn_id in self.turns.get(conversation_id, {}):
+            self.turn_model_calls[turn_id] = report
+
+    async def get_turn_model_calls(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+        turn_id: UUID,
+    ) -> TurnModelCalls:
+        turn = self._owned_turn(conversation_id, owner_id, turn_id)
+        report = self.turn_model_calls.get(turn_id)
+        stored = None if report is None else self._stored_answer(conversation_id, turn_id, report)
+        return turn_model_calls(turn_id, turn.status, stored)
+
+    async def get_model_call_sections(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+        turn_id: UUID,
+        index: int,
+    ) -> ModelCallSections:
+        self._owned_turn(conversation_id, owner_id, turn_id)
+        report = self.turn_model_calls.get(turn_id)
+        capture = report.capture if report is not None else None
+        call = next((c for c in capture.calls if c.index == index), None) if capture else None
+        if capture is None or call is None:
+            raise _not_found("model call")
+        texts = {section.digest: section for section in capture.sections}
+        return ModelCallSections(
+            turn_id=turn_id,
+            index=index,
+            sections=tuple(texts[digest] for digest in dict.fromkeys(call.input)),
+        )
+
+    def _owned_turn(self, conversation_id: UUID, owner_id: str, turn_id: UUID) -> Turn:
+        state = self.states.get(conversation_id)
+        if (
+            state is None
+            or state.conversation.owner_id != owner_id
+            or state.conversation.deleted_at is not None
+        ):
+            raise _not_found()
+        turn = self.turns.get(conversation_id, {}).get(turn_id)
+        if turn is None:
+            raise _not_found("turn")
+        return turn
+
+    def _stored_answer(
+        self, conversation_id: UUID, turn_id: UUID, report: TurnModelCallsReport
+    ) -> TurnModelCalls:
+        if report.capture is None:
+            return TurnModelCalls(turn_id=turn_id, status=report.status, reason=report.reason)
+        captures = [
+            (tid, stored.capture)
+            for tid in self.turn_order.get(conversation_id, [])
+            if (stored := self.turn_model_calls.get(tid)) is not None and stored.capture is not None
+        ]
+        first = first_uses(
+            ((tid, call.index), call.input)
+            for tid, capture in captures
+            for call in sorted(capture.calls, key=lambda c: c.index)
+        )
+        texts = {section.digest: section for _, capture in captures for section in capture.sections}
+        sections = {
+            digest: RecordedPromptSection(
+                digest=digest,
+                kind=texts[digest].kind,
+                role=texts[digest].role,
+                title=texts[digest].title,
+                characters=len(texts[digest].text),
+                first_turn_id=first_turn_id,
+                first_call_index=first_call_index,
+            )
+            for digest, (first_turn_id, first_call_index) in first.items()
+        }
+        return recorded_answer(
+            turn_id,
+            report.capture.calls,
+            sections,
+            unrecorded=report.capture.unrecorded,
+            reason=report.reason,
+        )
 
     def _prompt(self, turn: Turn) -> str:
         if turn.user_message_id is None:

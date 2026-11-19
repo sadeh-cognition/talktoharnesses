@@ -8,8 +8,8 @@ tags:
   - type/interface
   - capability/adapters
   - status/implemented
-last_verified: 2026-08-20
-verified_against_commit: bb3d2b755500fc663816d6cbd1a7cd7947a8920b
+last_verified: 2026-11-19
+verified_against_commit: 3ed2966
 ---
 
 # Adapter Protocol
@@ -33,10 +33,20 @@ stream that dropped without the split's end frame (see
 
 `HarnessSession` is an opaque handle (`conversation_id`, `binding_id`, `kind`, `native_session_id`, model/mode/effort, `session_model`, metadata). `session_model` is the model a turn naming none runs on, as the provider reports it (None when it named none), for adapters that track per-turn overrides (Codex, Grok, Muse, Prime Agent); the proxy records it on the binding and hands it back as `ResumeSessionRequest.session_model`, so a resumed session undoes an override the previous runtime ended on. A resume returns the model it settled on: the recorded one, or the reported one when the provider refuses to switch back to it, which the proxy records in its place. The proxy leaves null fields out of probe and session requests, and resumes without `session_model` when a split image built before it refuses the field. `StartSessionRequest` and `ResumeSessionRequest` carry the session's `WorkspaceGrant` under a sandbox policy for the kinds that apply one, Codex and Claude Code (None otherwise; see [Project sandbox policies](../requirements/project-sandbox-policies.md)). A Claude Code split image built before the field starts the session without one; a Codex image is refused with `sandbox_unavailable`, since it would find the grant's Git directories itself. Interaction requests carry a canonical payload plus provider correlation.
 
+Adapters may also implement `ModelCallReader` (`tth_types.adapter`, since
+2026-11-19): `turn_model_calls(session, turn_id)` reads back from the
+harness's own session records what it sent its model on each call of an ended
+turn, answered as a `TurnModelCallsReport`. Every split serves it at
+`GET /v1/sessions/{sid}/turns/{turn_id}/model-calls` through
+`tth_types.adapter.read_model_calls`, which answers `not_recorded` for an
+adapter without it; only Codex reads its records so far.
+See [Model call capture](model-call-capture.md).
+
 Provider-specific types must not leak through this protocol.
 
 ## Related
 
 - [Unified harness adapters](../capabilities/unified-harness-adapters.md)
+- [Model call capture](model-call-capture.md)
 - [Provider adapters](../architecture/provider-adapters.md)
 - [Steer, interrupt, and switch harness](../requirements/steer-interrupt-and-switch-harness.md)

@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/interface
   - audience/developer
-last_verified: 2026-11-18
-verified_against_commit: 20e67a6
+last_verified: 2026-11-19
+verified_against_commit: 3ed2966
 ---
 
 # Python Application Facade
@@ -32,6 +32,15 @@ adds its turn and conversation ids, and `ConversationUsage` sums tokens as
 `TokenCounts`. `Persistence` declares both; the Django persistence reads the
 projection rows and sums costs with `Decimal` in
 `application/usage_totals.py`, which the in-memory test double shares.
+
+`get_turn_model_calls(owner_id, conversation_id, turn_id)` returns the
+turn's `TurnModelCalls`, and `get_model_call_sections(owner_id,
+conversation_id, turn_id, index)` one call's `ModelCallSections`
+([Model call capture](model-call-capture.md)). `Persistence` declares
+`record_turn_model_calls`, which stores what the turn's adapter answered once
+the turn ended, `get_turn_model_calls` and `get_model_call_sections`; the
+command processor reads the adapter and records the answer in the background
+after the turn's terminal events are committed (`application/model_calls.py`).
 
 ## Related
 

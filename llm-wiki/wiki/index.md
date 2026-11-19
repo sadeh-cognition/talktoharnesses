@@ -73,6 +73,7 @@ Use this catalog to route into the maintained knowledge graph. Obsidian users sh
 - [Python application facade](interfaces/python-application-facade.md)
 - [Adapter protocol](interfaces/adapter-protocol.md)
 - [Official HTTP client interface](interfaces/official-http-client.md)
+- [Model call capture](interfaces/model-call-capture.md)
 - [Conversation](domain/conversation.md)
 - [Harness instance](domain/harness-instance.md)
 - [Turn and command](domain/turn-and-command.md)

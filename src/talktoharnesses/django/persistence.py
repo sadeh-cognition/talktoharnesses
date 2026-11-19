@@ -13,6 +13,7 @@ from django.db import connection, models, transaction
 from django.db.models.functions import StrIndex, Substr
 from django.utils.dateparse import parse_datetime
 from pydantic import BaseModel
+from tth_types.model_calls import ModelCallSections, TurnModelCalls, TurnModelCallsReport
 
 from talktoharnesses.application.cursors import (
     clamp_page_limit,
@@ -59,6 +60,7 @@ from talktoharnesses.domain.approval_matching import (
     select_matching_rule,
 )
 from talktoharnesses.domain.enums import (
+    TERMINAL_TURN_STATUSES,
     ApprovalDecision,
     ApprovalRuleDecision,
     CommandStatus,
@@ -127,6 +129,7 @@ from talktoharnesses.domain.turn_summaries import (
     TurnSummaryQuery,
 )
 
+from . import model_call_store
 from .models import (
     ActivityRecord,
     ApprovalRuleRecord,
@@ -225,13 +228,6 @@ def _json(model: BaseModel) -> dict[str, object]:
 
 
 _SNAPSHOT_READ_ATTEMPTS = 3
-
-_TERMINAL_TURN_STATUSES = (
-    TurnStatus.COMPLETED.value,
-    TurnStatus.INTERRUPTED.value,
-    TurnStatus.FAILED.value,
-    TurnStatus.OUTCOME_UNKNOWN.value,
-)
 
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -2025,7 +2021,7 @@ class DjangoPersistence:
         expired = set(
             TurnRecord.objects.filter(
                 conversation_id=conversation_id,
-                status__in=_TERMINAL_TURN_STATUSES,
+                status__in=TERMINAL_TURN_STATUSES,
                 completed_at__lte=cutoff,
             ).values_list("turn_id", flat=True)
         )
@@ -2099,6 +2095,8 @@ class DjangoPersistence:
             conversation_id=conversation_id, target_turn_id__in=expired
         ).delete()
         TurnRecord.objects.filter(conversation_id=conversation_id, turn_id__in=expired).delete()
+        # Their model calls went with them; the sections they sent first move on.
+        model_call_store.rehome_prompt_sections(conversation_id, expired)
         return state.model_copy(
             update={
                 "commands": {
@@ -3667,6 +3665,73 @@ class DjangoPersistence:
                 )
             )
         return tuple(summaries)
+
+    @_db_thread
+    async def record_turn_model_calls(
+        self,
+        conversation_id: UUID,
+        turn_id: UUID,
+        report: TurnModelCallsReport,
+        *,
+        now: datetime,
+    ) -> None: ...
+
+    def _record_turn_model_calls(
+        self,
+        conversation_id: UUID,
+        turn_id: UUID,
+        report: TurnModelCallsReport,
+        *,
+        now: datetime,
+    ) -> None:
+        model_call_store.record_turn_model_calls(conversation_id, turn_id, report, now=now)
+
+    @_db_thread
+    async def get_turn_model_calls(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+        turn_id: UUID,
+    ) -> TurnModelCalls: ...
+
+    def _get_turn_model_calls(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+        turn_id: UUID,
+    ) -> TurnModelCalls:
+        status = self._owned_turn_status(conversation_id, owner_id, turn_id)
+        return model_call_store.get_turn_model_calls(conversation_id, turn_id, status)
+
+    @_db_thread
+    async def get_model_call_sections(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+        turn_id: UUID,
+        index: int,
+    ) -> ModelCallSections: ...
+
+    def _get_model_call_sections(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+        turn_id: UUID,
+        index: int,
+    ) -> ModelCallSections:
+        self._owned_turn_status(conversation_id, owner_id, turn_id)
+        return model_call_store.get_model_call_sections(conversation_id, turn_id, index)
+
+    def _owned_turn_status(self, conversation_id: UUID, owner_id: str, turn_id: UUID) -> TurnStatus:
+        self._require_owned_conversation(conversation_id, owner_id)
+        status = (
+            TurnRecord.objects.filter(conversation_id=conversation_id, turn_id=turn_id)
+            .values_list("status", flat=True)
+            .first()
+        )
+        if status is None:
+            raise not_found("turn")
+        return TurnStatus(status)
 
     @_db_thread
     async def page_messages(

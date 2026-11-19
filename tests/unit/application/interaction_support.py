@@ -133,7 +133,9 @@ class _Runtime:
             kind=HarnessKind.GROK,
             native_session_id=state.binding.native_session_id,
         )
-        self.managed = SimpleNamespace(adapter=self.adapter, session=session)
+        self.managed = SimpleNamespace(
+            adapter=self.adapter, session=session, model_call_reads=set()
+        )
         return session
 
     async def resume(self, **kwargs: Any) -> HarnessSession:

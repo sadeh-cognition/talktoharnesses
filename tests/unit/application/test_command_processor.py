@@ -12,6 +12,15 @@ from uuid import UUID, uuid4
 import pytest
 from tests.runtime.memory_persistence import MemoryPersistence
 from tests.unit.application.service_doubles import RecordingPublisher
+from tth_types.model_calls import (
+    ModelCall,
+    PromptSection,
+    PromptSectionKind,
+    TurnModelCallsCapture,
+    TurnModelCallsReport,
+    TurnModelCallsStatus,
+    section_digest,
+)
 
 from talktoharnesses.application.command_processor import (
     MAX_TRANSIENT_STARTUP_ATTEMPTS,
@@ -208,7 +217,9 @@ class _Runtime:
             kind=HarnessKind.GROK,
             native_session_id="session-1",
         )
-        self.managed = SimpleNamespace(adapter=self.adapter, session=session)
+        self.managed = SimpleNamespace(
+            adapter=self.adapter, session=session, model_call_reads=set()
+        )
         return session
 
     async def resume(self, **kwargs: Any) -> HarnessSession:
@@ -237,6 +248,7 @@ class _Runtime:
                 kind=HarnessKind.GROK,
                 native_session_id=native_session_id,
             ),
+            model_call_reads=set(),
         )
 
 
@@ -1335,3 +1347,105 @@ async def test_submit_checkpoint_order_claim_to_delivered() -> None:
     }
     positions = [seen.index(point) for point in expected]
     assert positions == sorted(positions)
+
+
+class _ReadingAdapter(_Adapter):
+    """An adapter that reads its harness's model calls (``ModelCallReader``)."""
+
+    def __init__(self, *, delay: float = 0.0) -> None:
+        super().__init__()
+        self.delay = delay
+        self.asked: list[UUID] = []
+
+    async def turn_model_calls(self, session: HarnessSession, turn_id: UUID) -> Any:
+        self.asked.append(turn_id)
+        await asyncio.sleep(self.delay)
+        text = "You are a coding agent."
+        digest = section_digest(PromptSectionKind.INSTRUCTIONS, None, text)
+        return TurnModelCallsReport(
+            status=TurnModelCallsStatus.RECORDED,
+            capture=TurnModelCallsCapture(
+                turn_id=turn_id,
+                calls=(ModelCall(index=0, input=(digest,)),),
+                sections=(
+                    PromptSection(
+                        digest=digest,
+                        kind=PromptSectionKind.INSTRUCTIONS,
+                        title="Base instructions",
+                        text=text,
+                    ),
+                ),
+            ),
+        )
+
+
+async def _run_one_turn(adapter: _Adapter) -> tuple[MemoryPersistence, CommandProcessor, UUID]:
+    """Deliver one turn the adapter completes; returns once it has ended."""
+    now, state, command, persistence = _seed_submit()
+    claimed = command.model_copy(
+        update={
+            "status": CommandStatus.CLAIMED,
+            "worker_id": "worker-1",
+            "attempts": 1,
+            "lease_expires_at": now + timedelta(seconds=30),
+        }
+    )
+    persistence.commands[claimed.id] = claimed
+    runtime = _Runtime(persistence, adapter)
+    processor = CommandProcessor(persistence, RecordingPublisher(), runtime)  # type: ignore[arg-type]
+    processor._worker_id = "worker-1"
+    await processor._execute_command(claimed)
+    for _ in range(300):
+        final = await persistence.get_worker_snapshot(state.conversation.id)
+        if final.active_turn is None and adapter.submissions:
+            break
+        await asyncio.sleep(0.01)
+    return persistence, processor, adapter.submissions[0].turn_id
+
+
+@pytest.mark.asyncio
+async def test_an_ended_turn_stores_the_model_calls_its_adapter_read() -> None:
+    adapter = _ReadingAdapter()
+    persistence, processor, turn_id = await _run_one_turn(adapter)
+    for _ in range(300):
+        if turn_id in persistence.turn_model_calls:
+            break
+        await asyncio.sleep(0.01)
+    await processor.stop()
+
+    assert adapter.asked == [turn_id]
+    stored = persistence.turn_model_calls[turn_id]
+    assert stored.status is TurnModelCallsStatus.RECORDED
+    assert stored.capture is not None
+    assert [call.index for call in stored.capture.calls] == [0]
+
+
+@pytest.mark.asyncio
+async def test_an_adapter_without_a_reader_stores_not_recorded() -> None:
+    persistence, processor, turn_id = await _run_one_turn(_Adapter())
+    for _ in range(300):
+        if turn_id in persistence.turn_model_calls:
+            break
+        await asyncio.sleep(0.01)
+    await processor.stop()
+
+    assert persistence.turn_model_calls[turn_id].status is TurnModelCallsStatus.NOT_RECORDED
+
+
+@pytest.mark.asyncio
+async def test_stopping_the_worker_cancels_reads_still_running() -> None:
+    adapter = _ReadingAdapter(delay=60)
+    persistence, processor, turn_id = await _run_one_turn(adapter)
+    for _ in range(300):
+        if adapter.asked:
+            break
+        await asyncio.sleep(0.01)
+    # The turn ended and was published before the read was asked.
+    assert (
+        await persistence.get_worker_snapshot(next(iter(persistence.states)))
+    ).active_turn is None
+
+    await asyncio.wait_for(processor.stop(), 5)
+
+    assert turn_id not in persistence.turn_model_calls
+    assert not processor._model_call_reads

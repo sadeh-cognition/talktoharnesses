@@ -8,6 +8,7 @@ from uuid import UUID
 from django.db import connection
 from django.http import HttpRequest, StreamingHttpResponse
 from ninja import Query, Router
+from tth_types.model_calls import ModelCallSections, TurnModelCalls
 from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
 from talktoharnesses.application.observability import get_observability
@@ -386,6 +387,27 @@ async def page_turns(
 ) -> Page[TurnProjection]:
     return await get_service().page_turns(
         _owner(request), conversation_id, cursor=cursor, limit=limit
+    )
+
+
+@router.get("/conversations/{conversation_id}/turns/{turn_id}/model-calls", response=TurnModelCalls)
+async def get_turn_model_calls(
+    request: HttpRequest, conversation_id: UUID, turn_id: UUID
+) -> TurnModelCalls:
+    """What the turn's harness sent its model on each call, as its own records show."""
+    return await get_service().get_turn_model_calls(_owner(request), conversation_id, turn_id)
+
+
+@router.get(
+    "/conversations/{conversation_id}/turns/{turn_id}/model-calls/{index}/sections",
+    response=ModelCallSections,
+)
+async def get_model_call_sections(
+    request: HttpRequest, conversation_id: UUID, turn_id: UUID, index: int
+) -> ModelCallSections:
+    """The full text of every section one model call of the turn sent."""
+    return await get_service().get_model_call_sections(
+        _owner(request), conversation_id, turn_id, index
     )
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -18,6 +18,7 @@ from tth_types.harness import (
     LaunchSnapshot,
     WorkspaceGrant,
 )
+from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
 
 
 class StartSessionRequest(BaseModel):
@@ -123,3 +124,36 @@ class HarnessAdapter(Protocol):
         ...
 
     async def close(self, session: HarnessSession) -> None: ...
+
+
+@runtime_checkable
+class ModelCallReader(Protocol):
+    """Optional adapter capability: what the harness sent its model on each
+    model call of a turn, read back from the harness's own session records.
+
+    An adapter without it answers every turn as NOT_RECORDED. One with it
+    answers RECORDED with the capture, NOT_RECORDED when the harness kept no
+    records of this session, or UNAVAILABLE when the records could not be
+    read (the turn is not one this session ran, or the records never showed
+    the turn ending). Called once the turn has ended; it may wait briefly for
+    records the harness writes late.
+    """
+
+    async def turn_model_calls(
+        self, session: HarnessSession, turn_id: UUID
+    ) -> TurnModelCallsReport: ...
+
+
+NOT_READ_REASON = "TalkToHarnesses does not read this harness's model requests."
+
+
+async def read_model_calls(
+    adapter: object, session: HarnessSession, turn_id: UUID
+) -> TurnModelCallsReport:
+    """``adapter``'s answer for an ended turn's model calls: NOT_RECORDED for
+    an adapter without :class:`ModelCallReader`."""
+    if not isinstance(adapter, ModelCallReader):
+        return TurnModelCallsReport(
+            status=TurnModelCallsStatus.NOT_RECORDED, reason=NOT_READ_REASON
+        )
+    return await adapter.turn_model_calls(session, turn_id)

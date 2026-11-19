@@ -34,6 +34,17 @@ class TurnStatus(StrEnum):
     OUTCOME_UNKNOWN = "outcome_unknown"
 
 
+TERMINAL_TURN_STATUSES = frozenset(
+    {
+        TurnStatus.COMPLETED,
+        TurnStatus.INTERRUPTED,
+        TurnStatus.FAILED,
+        TurnStatus.OUTCOME_UNKNOWN,
+    }
+)
+"""The statuses a turn ends in."""
+
+
 class CommandStatus(StrEnum):
     ACCEPTED = "accepted"
     CLAIMED = "claimed"
