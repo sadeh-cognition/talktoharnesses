@@ -39,7 +39,7 @@ from tth_types.harness import (
     limit_tool_output_tail,
 )
 from tth_types.turn_failures import provider_failure_code
-from tth_types.usage import TurnUsage
+from tth_types.usage import TurnUsage, input_with_cache_reads
 
 from tth_opencode.harness.schemas import OpenCodeStepFinishPart, parse_server_event
 from tth_opencode.shared.redaction import redact_value
@@ -522,10 +522,12 @@ class OpenCodeNormalizer:
         self._seen_native_ids.add(native_key)
         self._cost += Decimal(str(part.cost))
         # A step that reports no total leaves the turn without one: a sum of
-        # only the steps that did report would understate it.
+        # only the steps that did report would understate it. OpenCode's input
+        # leaves out the cache reads (its total is input + output + cache
+        # reads), so they are added back.
         self._usage.add(
             self._active_turn_id,
-            input_tokens=part.tokens.input,
+            input_tokens=input_with_cache_reads(part.tokens.input, part.tokens.cache.read),
             output_tokens=part.tokens.output,
             total_tokens=part.tokens.total,
             cached_input_tokens=part.tokens.cache.read,

@@ -16,11 +16,16 @@ from uuid import UUID
 
 from tth_types.events import UsageUpdatedPayload
 
-__all__ = ["TurnUsage", "UsageFields"]
+__all__ = ["TurnUsage", "UsageFields", "input_with_cache_reads"]
 
 
 class UsageFields(TypedDict, total=False):
-    """The canonical usage fields, for an adapter that assembles them before reporting."""
+    """The canonical usage fields, for an adapter that assembles them before reporting.
+
+    They mean what they mean on ``UsageUpdatedPayload``: ``input_tokens``
+    includes the cached input and ``cached_input_tokens`` is the part of it
+    served from cache.
+    """
 
     input_tokens: int | None
     output_tokens: int | None
@@ -37,6 +42,25 @@ def _counted(value: object) -> int | None:
     if type(value) is int and value >= 0:
         return value
     return None
+
+
+def input_with_cache_reads(input_tokens: object, cache_read_tokens: object) -> int | None:
+    """The canonical input of a provider that reports its cache reads apart.
+
+    Some providers' input (Anthropic's, and OpenCode's and Prime Agent's
+    figures) leaves out the input served from cache and reports it on its own.
+    The canonical ``input_tokens`` counts all of the input, cached part
+    included, so an adapter adds the cache reads back with this, from the raw
+    provider figures only, never to an already canonical value. Cache creation
+    is not added. Input the provider did not report stays unreported rather
+    than being made up from the cache reads alone; without a cache-read
+    figure the reported input stands.
+    """
+    reported = _counted(input_tokens)
+    if reported is None:
+        return None
+    cache_reads = _counted(cache_read_tokens)
+    return reported if cache_reads is None else reported + cache_reads
 
 
 def _counted_fields(
@@ -64,6 +88,10 @@ class TurnUsage:
     supplied it, so a partial sum is left absent rather than understating the
     turn. Nothing here derives a category from another: a total the provider
     never sent stays absent.
+
+    The figures passed in must already be canonical, ``input_tokens`` with the
+    cached input inside it (see ``UsageUpdatedPayload``); folding a provider's
+    separate cache-read count into its input is the adapter's wire mapping.
     """
 
     def __init__(self) -> None:

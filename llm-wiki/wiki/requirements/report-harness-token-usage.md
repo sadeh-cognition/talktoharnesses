@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/adapters
   - status/partially-implemented
-last_verified: 2026-11-01
-verified_against_commit: bcdb67dcd446d9a4a1ad91efcbe1497d36973381
+last_verified: 2026-11-19
+verified_against_commit: 3ed29664d5b0cff8da37999df0f7ee56586bc10e
 sources:
   - raw/product/harness-token-usage-requirements.md
   - raw/engineering/live-testing-token-usage.md
@@ -42,6 +42,15 @@ frames that trail its terminal figures. A category only some frames reported is
 left absent rather than summed into an understated figure, and no category is
 derived from another. Each adapter keeps only its own wire-shape mapping.
 
+Since 2026-11-19 the cached-input field has one documented meaning, stated on
+`UsageUpdatedPayload`, `UsageFields` and `TurnUsage` in tth-types:
+`input_tokens` is all the input the turn sent, the part served from cache
+included, and `cached_input_tokens` is that cached part, a subset of
+`input_tokens` rather than an addition to it. A consumer can therefore read
+the fields the same way for every kind. An adapter whose provider counts cache
+reads apart from its input adds them back in its wire mapping before the
+figures reach `TurnUsage`, which stays a pure accumulator.
+
 Grok accumulates the per-response usage its live `_x.ai` `response_completed`
 notification carries and is superseded by its `turn_completed` figures. Those
 live frames count fresh input apart from cache reads where the terminal frame
@@ -54,7 +63,22 @@ request, which a dropped or replayed notification cannot distort. Claude
 accumulates per-assistant-message usage while a turn runs, and its terminal
 result supersedes that running total with per-model usage aggregated with a
 top-level fallback; the Anthropic per-message usage block carries no total, so
-the running reports omit that category too. OpenCode aggregates unique
+the running reports omit that category too. Anthropic's `input_tokens`
+(`inputTokens` in `modelUsage`) leaves out cache reads, which it reports as
+`cache_read_input_tokens` (`cacheReadInputTokens`), so since 2026-11-19 the
+Claude adapter reports `input_tokens` as the reported input plus the cache
+reads, through `input_with_cache_reads` in `tth-types/src/tth_types/usage.py`,
+which both the per-message path and the terminal result path (per model in
+`modelUsage`, and the top-level fallback) call on the raw provider figures.
+OpenCode's step `tokens.input` and Prime Agent's message `usage.input` leave
+out cache reads too (each record's total is input plus output plus cache
+reads), so their adapters add `tokens.cache.read` and `cacheRead` back through
+the same helper. Cache creation tokens are not
+added. Input Claude did not report stays unreported rather than being made up
+from cache reads alone, and without a cache-read figure the reported input
+stands. A steered turn's carried query usage is already canonical and is only
+summed, so no query's cache reads are added twice. Before 2026-11-19 Claude's
+`input_tokens` was its fresh uncached input. OpenCode aggregates unique
 `step-finish` parts and reconciles message history before terminal. Prime Agent
 aggregates assistant-message usage. Muse Code accumulates MSP per-completion
 usage for the active turn and is superseded by the aggregate its terminal frame
@@ -88,7 +112,11 @@ event.
 The shared live gate requires meaningful usage for each provider's create and
 resume turns. The Cursor gate currently fails that assertion. Categories
 omitted by a provider remain absent, and existing transcripts are not
-backfilled.
+backfilled. The same holds for the 2026-11-19 cache-inclusive Claude input:
+stored events and usage rows are not migrated and keep what Claude reported
+(fresh uncached input); only turns run after the change report the canonical
+meaning, so a consumer that reads older Claude turns still sees the earlier
+figures.
 
 ## Gap
 
@@ -104,9 +132,20 @@ Two Claude figures are unverified against a live capture. Its terminal
 running per-message sum comparable to it; if that block instead reports a single
 request, the running figure would climb past the terminal one. And
 `cache_creation_input_tokens` is counted by neither the running reports nor the
-terminal ones, so Claude's `input_tokens` is fresh uncached input rather than
-billed input. Both are held as they are, consistently across the two paths,
-until a live capture settles them.
+terminal ones, so Claude's `input_tokens` is fresh plus cache-read input rather
+than all billed input. Both are held as they are, consistently across the two
+paths, until a live capture settles them.
+
+The cache-inclusive meaning of `input_tokens` is documented in tth-types but is
+not in the approved product source, which leaves categories optional and says
+nothing about how they relate; adding it as an acceptance criterion needs human
+approval. Claude, OpenCode and Prime Agent add their cache reads back
+(2026-11-19); their turns stored before then keep input without them. Codex's thread totals (total equals input plus output, cached
+below input) and Grok's terminal `turn_completed` figures are cache-inclusive;
+Grok's running frames add cache reads back, but count cache reads as input when
+the frame reports no input. Antigravity's recorded responses all report
+`cachedReadTokens: 0`, and how Muse Code's running `promptTokens` relates to
+its cache reads is not established. Cursor reports no usage.
 
 Headless `stream-json` token totals are not an ACP substitute for the existing
 Cursor adapter. Because TalkToHarnesses does not synthesize provider-omitted
@@ -137,6 +176,15 @@ usage requirement.
 - `tth-cursor/src/tth_cursor/harness/adapter.py` (terminal response usage)
 - `src/talktoharnesses/domain/events.py` (`UsageUpdatedPayload`)
 - `tth-types/src/tth_types/usage.py` (`TurnUsage`, the shared accumulator)
+- `tth-types/src/tth_types/events.py` (`UsageUpdatedPayload`, which documents
+  the cache-inclusive meaning of `input_tokens`)
+- `tth-types/src/tth_types/usage.py` (`input_with_cache_reads`, the one rule
+  for adding cache reads a provider reports apart back into input)
+- `tth-claude/src/tth_claude/harness/normalizer.py` (Claude's cache-read input
+  added back on both usage paths)
+- `tth-opencode/src/tth_opencode/harness/normalizer.py` (`_record_usage`) and
+  `tth-prime-agent/src/tth_prime_agent/harness/normalizer.py`
+  (`_record_usage`): the same for OpenCode steps and Prime Agent messages
 - `src/talktoharnesses/application/observability.py` (records each turn's tokens
   once, when its terminal event arrives, so repeated reports are not counted
   more than once)
@@ -151,6 +199,9 @@ usage requirement.
 - `tth-cursor/tests/acp/test_normalizer.py`
 - `tth-codex/tests/harness/test_adapter.py`
 - `tth-claude/tests/harness/test_normalizer.py`
+  (`test_claude_input_includes_cache_reads_in_both_usage_blocks`,
+  `test_result_model_usage_input_includes_cache_reads`,
+  `test_a_steered_turn_adds_each_querys_cache_reads_once`)
 - `tth-opencode/tests/harness/`
 - `tth-prime-agent/tests/harness/`
 - `tests/unit/live/test_helpers.py`

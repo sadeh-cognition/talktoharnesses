@@ -2718,3 +2718,41 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `src/talktoharnesses/django/persistence.py`, `src/talktoharnesses/client.py`,
   `tests/test_turn_summaries.py`, `tests/unit/test_client.py`.
 - Evidence baseline: `20e67a6` plus the working tree of `feature/traces`.
+
+## [2026-11-19] change | Cache-inclusive input tokens, Claude adds its cache reads back
+
+- `UsageUpdatedPayload`, `UsageFields` and `TurnUsage` (tth-types) document
+  the canonical meaning: `input_tokens` is all of the turn's input, cached part
+  included, and `cached_input_tokens` is that cached part, a subset of it. No
+  behavior change in tth-types.
+- The Claude adapter reports `input_tokens` as Anthropic's reported input plus
+  its cache reads (`cache_read_input_tokens`, `cacheReadInputTokens` per model),
+  in `_input_with_cache_reads` on the per-message path and the terminal result
+  path. Cache creation is not added; unreported input stays unreported; carried
+  steer usage is summed, not normalized again.
+- Decision: stored history is not migrated. Events and usage rows already
+  stored keep what Claude reported; only new turns get the canonical meaning.
+- Recorded as a gap: the meaning is not in the approved product source, and
+  OpenCode's and Prime Agent's provider records count input apart from cache
+  reads while their adapters map it straight through; Antigravity and Muse
+  Code's running frames are undetermined.
+- Updated [Report harness token usage](requirements/report-harness-token-usage.md)
+  and [Conversation event](domain/conversation-event.md).
+- Evidence: `tth-types/src/tth_types/events.py`, `tth-types/src/tth_types/usage.py`,
+  `tth-claude/src/tth_claude/harness/normalizer.py`,
+  `tth-claude/tests/harness/test_normalizer.py`.
+- Evidence baseline: `3ed2966` plus the working tree of `feature/usage-by-model`.
+
+## [2026-11-19] change | OpenCode and Prime Agent add their cache reads back
+
+- The cache-read rule moved to `input_with_cache_reads` in
+  `tth-types/src/tth_types/usage.py`; the Claude adapter calls it in place of
+  its own helper.
+- OpenCode (`tokens.input` plus `tokens.cache.read`) and Prime Agent (`input`
+  plus `cacheRead`) now report cache-inclusive `input_tokens`, closing that
+  part of the gap in
+  [Report harness token usage](requirements/report-harness-token-usage.md).
+  Their stored turns are not migrated, as for Claude.
+- Evidence: `tth-types/tests/test_usage.py`,
+  `tth-opencode/tests/harness/test_normalizer.py`, `test_adapter.py`,
+  `tth-prime-agent/tests/harness/test_normalizer.py`.

@@ -521,6 +521,15 @@ class ActivityCompletedPayload(BaseModel):
 
 
 class UsageUpdatedPayload(BaseModel):
+    """A turn's token usage so far, in one meaning for every harness kind.
+
+    ``input_tokens`` is all the input the turn sent, the part served from cache
+    included; ``cached_input_tokens`` is that cached part, a subset of
+    ``input_tokens``, never an addition to it. An adapter whose provider counts
+    cache reads apart from its input adds them back before reporting. A field
+    the provider did not report is ``None``, never derived from the others.
+    """
+
     model_config = FROZEN
 
     type: Literal["usage_updated"] = "usage_updated"

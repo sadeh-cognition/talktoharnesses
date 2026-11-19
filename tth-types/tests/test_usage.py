@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-from tth_types.usage import TurnUsage
+from tth_types.usage import TurnUsage, input_with_cache_reads
 
 
 def test_each_report_is_the_turn_total_so_far_not_the_increment() -> None:
@@ -92,3 +92,12 @@ def test_a_new_turn_starts_from_nothing() -> None:
     usage.reset()
 
     assert [p.input_tokens for p in usage.add(second, input_tokens=7)] == [7]
+
+
+def test_cache_reads_reported_apart_are_added_back_to_reported_input() -> None:
+    assert input_with_cache_reads(3, 9) == 12
+    assert input_with_cache_reads(3, None) == 3
+    # Input is never made up from the cache reads alone.
+    assert input_with_cache_reads(None, 9) is None
+    assert input_with_cache_reads(True, 9) is None
+    assert input_with_cache_reads(3, -1) == 3

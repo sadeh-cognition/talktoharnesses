@@ -611,7 +611,8 @@ def test_step_usage_aggregates_unique_parent_and_child_parts_before_terminal() -
 
     terminal = normalizer.on_server_event(_status(status="idle"))
     usage = next(event for event in terminal if isinstance(event, UsageUpdatedPayload))
-    assert usage.input_tokens == 30
+    # OpenCode's input leaves its cache reads out; the canonical input has them.
+    assert usage.input_tokens == 10 + 4 + 20 + 6
     assert usage.output_tokens == 7
     assert usage.cached_input_tokens == 10
     assert usage.total_tokens is None
@@ -639,7 +640,7 @@ def test_history_usage_starts_at_current_root_message() -> None:
 
     terminal = normalizer.on_server_event(_status(status="idle"))
     usage = next(event for event in terminal if isinstance(event, UsageUpdatedPayload))
-    assert usage.input_tokens == 10
+    assert usage.input_tokens == 10 + 4
     cost = next(event for event in terminal if isinstance(event, CostUpdatedPayload))
     assert cost.cost == "0.1"
 

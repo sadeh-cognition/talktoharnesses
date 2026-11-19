@@ -527,7 +527,8 @@ async def test_terminal_reconciles_usage_history_before_emitting_completion() ->
     while not adapter._event_q.empty():
         events.append(adapter._event_q.get_nowait())
     usage = next(event for event in events if isinstance(event, UsageUpdatedPayload))
-    assert usage.input_tokens == 10
+    # Input 10 plus its 4 cache reads.
+    assert usage.input_tokens == 14
     cost = next(event for event in events if isinstance(event, CostUpdatedPayload))
     assert cost.cost == "0.1"
     assert cost.currency == "USD"

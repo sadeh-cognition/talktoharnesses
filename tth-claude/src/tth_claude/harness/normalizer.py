@@ -38,7 +38,7 @@ from tth_types.harness import (
     StructuredQuestionPayload,
 )
 from tth_types.turn_failures import provider_failure_code
-from tth_types.usage import TurnUsage, UsageFields
+from tth_types.usage import TurnUsage, UsageFields, input_with_cache_reads
 
 from tth_claude.harness.schemas import (
     ClaudeAssistantMessage,
@@ -688,18 +688,25 @@ def _message_usage(usage: dict[str, Any]) -> UsageFields:
     Used for both an assistant message's own usage and the terminal result's
     top-level fallback; the two blocks have the same shape.
     """
+    cached = _first_int(
+        usage.get("cache_read_input_tokens"),
+        usage.get("cached_input_tokens"),
+    )
     return {
-        "input_tokens": _as_int(usage.get("input_tokens")),
+        "input_tokens": input_with_cache_reads(usage.get("input_tokens"), cached),
         "output_tokens": _as_int(usage.get("output_tokens")),
         "total_tokens": _as_int(usage.get("total_tokens")),
-        "cached_input_tokens": _first_int(
-            usage.get("cache_read_input_tokens"),
-            usage.get("cached_input_tokens"),
-        ),
+        "cached_input_tokens": cached,
     }
 
 
 def _normalized_usage(msg: ClaudeResultMessage) -> UsageFields | None:
+    """A result's own query usage in canonical fields, read from the raw result.
+
+    ``modelUsage`` wins when it carries a recognized figure, else the top-level
+    usage block. What it returns is canonical, cache reads inside the input,
+    and is only ever summed afterwards, never normalized again.
+    """
     buckets: list[dict[str, Any]] = []
     for value in (msg.model_usage or {}).values():
         if isinstance(value, dict):
@@ -709,7 +716,16 @@ def _normalized_usage(msg: ClaudeResultMessage) -> UsageFields | None:
     if buckets:
         normalized = _reported_usage(
             {
-                "input_tokens": _sum_reported(buckets, "inputTokens"),
+                # Per model, so one model's cache reads never stand in for
+                # another model's unreported input.
+                "input_tokens": _sum_values(
+                    [
+                        input_with_cache_reads(
+                            bucket.get("inputTokens"), bucket.get("cacheReadInputTokens")
+                        )
+                        for bucket in buckets
+                    ]
+                ),
                 "output_tokens": _sum_reported(buckets, "outputTokens"),
                 "total_tokens": _sum_if_complete(buckets, "totalTokens"),
                 "cached_input_tokens": _sum_reported(buckets, "cacheReadInputTokens"),
@@ -723,7 +739,11 @@ def _normalized_usage(msg: ClaudeResultMessage) -> UsageFields | None:
 
 
 def _summed(left: UsageFields | None, right: UsageFields | None) -> UsageFields | None:
-    """Two queries' usage added up; a field one of them lacks stays absent."""
+    """Two queries' usage added up; a field one of them lacks stays absent.
+
+    Both sides are canonical already, their cache reads inside their input,
+    so the fields are added as they are and nothing is normalized again.
+    """
     if left is None or right is None:
         return left if right is None else right
     return _reported_usage(
@@ -747,7 +767,10 @@ def _reported_usage(usage: UsageFields) -> UsageFields | None:
 
 
 def _sum_reported(buckets: list[dict[str, Any]], key: str) -> int | None:
-    values = [_as_int(bucket.get(key)) for bucket in buckets]
+    return _sum_values([_as_int(bucket.get(key)) for bucket in buckets])
+
+
+def _sum_values(values: list[int | None]) -> int | None:
     reported = [value for value in values if value is not None]
     return sum(reported) if reported else None
 

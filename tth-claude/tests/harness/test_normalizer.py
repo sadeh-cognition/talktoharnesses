@@ -473,12 +473,13 @@ def test_assistant_message_usage_accumulates_and_the_result_replaces_it() -> Non
             )
         )
 
+    # Each request's cache reads count in its input: 10 + 4.
     first = next(e for e in assistant("m1", 10, 3) if isinstance(e, UsageUpdatedPayload))
-    assert (first.input_tokens, first.output_tokens, first.cached_input_tokens) == (10, 3, 4)
+    assert (first.input_tokens, first.output_tokens, first.cached_input_tokens) == (14, 3, 4)
 
     second = next(e for e in assistant("m2", 20, 5) if isinstance(e, UsageUpdatedPayload))
     assert (second.input_tokens, second.output_tokens, second.cached_input_tokens) == (
-        30,
+        38,
         8,
         8,
     )
@@ -500,9 +501,10 @@ def test_assistant_message_usage_accumulates_and_the_result_replaces_it() -> Non
     )
     final = next(e for e in terminal if isinstance(e, UsageUpdatedPayload))
     # The result reports the turn's authoritative total, superseding the
-    # running one rather than adding to it.
+    # running one rather than adding to it: its cache reads are added to its
+    # own input once (31 + 8), not to the running total's.
     assert (final.input_tokens, final.output_tokens, final.cached_input_tokens) == (
-        31,
+        39,
         9,
         8,
     )
@@ -537,10 +539,133 @@ def test_model_usage_is_aggregated_without_inventing_total() -> None:
     )
 
     usage = next(event for event in events if isinstance(event, UsageUpdatedPayload))
-    assert usage.input_tokens == 30
+    # Every model's cache reads count in the input: (10 + 5) + (20 + 6).
+    assert usage.input_tokens == 41
     assert usage.output_tokens == 7
     assert usage.cached_input_tokens == 11
     assert usage.total_tokens is None
+
+
+def _assistant_usage(usage: dict[str, object]) -> UsageUpdatedPayload | None:
+    normalizer = ClaudeNormalizer()
+    normalizer.set_session("sess-1")
+    normalizer.begin_turn(uuid4())
+    events = normalizer.on_message(
+        ClaudeAssistantMessage(
+            content=[ClaudeTextBlock(text="hi")],
+            model="claude-a",
+            session_id="sess-1",
+            message_id="m1",
+            usage=usage,
+        )
+    )
+    return next((e for e in events if isinstance(e, UsageUpdatedPayload)), None)
+
+
+def _result_usage(**fields: Any) -> UsageUpdatedPayload | None:
+    normalizer = ClaudeNormalizer()
+    normalizer.set_session("sess-1")
+    normalizer.begin_turn(uuid4())
+    events = normalizer.finish_turn(
+        ClaudeResultMessage(subtype="success", session_id="sess-1", **fields),
+        interrupted=False,
+    )
+    return next((e for e in events if isinstance(e, UsageUpdatedPayload)), None)
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        # Input plus cache reads; cache creation is not added.
+        (
+            {
+                "input_tokens": 7,
+                "output_tokens": 2,
+                "cache_read_input_tokens": 100,
+                "cache_creation_input_tokens": 50,
+            },
+            (107, 2, 100),
+        ),
+        # No cache-read figure: the reported input stands.
+        ({"input_tokens": 7, "output_tokens": 2}, (7, 2, None)),
+        # No input figure: input stays unreported, not made up from the cache reads.
+        ({"output_tokens": 2, "cache_read_input_tokens": 100}, (None, 2, 100)),
+    ],
+)
+def test_claude_input_includes_cache_reads_in_both_usage_blocks(
+    usage: dict[str, object], expected: tuple[int | None, int | None, int | None]
+) -> None:
+    """The canonical input counts the cached part, on requests and on the result."""
+    for reported in (_assistant_usage(usage), _result_usage(usage=usage)):
+        assert reported is not None
+        assert (
+            reported.input_tokens,
+            reported.output_tokens,
+            reported.cached_input_tokens,
+        ) == expected
+
+
+@pytest.mark.parametrize(
+    ("model_usage", "expected"),
+    [
+        (
+            {"claude-a": {"inputTokens": 7, "outputTokens": 2, "cacheReadInputTokens": 100}},
+            (107, 2, 100),
+        ),
+        ({"claude-a": {"inputTokens": 7, "outputTokens": 2}}, (7, 2, None)),
+        ({"claude-a": {"outputTokens": 2, "cacheReadInputTokens": 100}}, (None, 2, 100)),
+        # One model's cache reads never fill in another model's missing input.
+        (
+            {
+                "claude-a": {"inputTokens": 7, "cacheReadInputTokens": 3},
+                "claude-b": {"outputTokens": 2, "cacheReadInputTokens": 100},
+            },
+            (10, 2, 103),
+        ),
+    ],
+)
+def test_result_model_usage_input_includes_cache_reads(
+    model_usage: dict[str, object], expected: tuple[int | None, int | None, int | None]
+) -> None:
+    reported = _result_usage(
+        usage={"input_tokens": 999, "cache_read_input_tokens": 999},
+        model_usage=model_usage,
+    )
+    assert reported is not None
+    assert (
+        reported.input_tokens,
+        reported.output_tokens,
+        reported.cached_input_tokens,
+    ) == expected
+
+
+def test_a_steered_turn_adds_each_querys_cache_reads_once() -> None:
+    """Carried query usage is canonical already and is summed, not normalized again."""
+    normalizer = ClaudeNormalizer()
+    normalizer.set_session("sess-1")
+    turn_id = uuid4()
+    normalizer.begin_turn(turn_id)
+
+    def result(input_tokens: int, cache_reads: int) -> ClaudeResultMessage:
+        return ClaudeResultMessage(
+            subtype="success",
+            session_id="sess-1",
+            model_usage={
+                "claude-a": {
+                    "inputTokens": input_tokens,
+                    "outputTokens": 1,
+                    "cacheReadInputTokens": cache_reads,
+                }
+            },
+        )
+
+    held = next(
+        e for e in normalizer.continue_after(result(5, 20)) if isinstance(e, UsageUpdatedPayload)
+    )
+    assert (held.input_tokens, held.cached_input_tokens) == (25, 20)
+    terminal = normalizer.finish_turn(result(6, 30), interrupted=False)
+    final = next(e for e in terminal if isinstance(e, UsageUpdatedPayload))
+    assert (final.input_tokens, final.output_tokens, final.cached_input_tokens) == (61, 2, 50)
 
 
 @pytest.mark.parametrize(

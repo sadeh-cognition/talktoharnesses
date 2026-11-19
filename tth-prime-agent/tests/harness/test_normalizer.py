@@ -109,7 +109,8 @@ def test_assistant_message_usage_is_deduped_and_aggregated_before_terminal() -> 
 
     terminal = normalizer.on_event({"type": "agent_end"})
     usage = next(event for event in terminal if isinstance(event, UsageUpdatedPayload))
-    assert usage.input_tokens == 30
+    # Prime Agent's input leaves its cache reads out; the canonical input has them.
+    assert usage.input_tokens == 10 + 4 + 20 + 6
     assert usage.output_tokens == 7
     assert usage.cached_input_tokens == 10
     assert usage.total_tokens == 37
@@ -301,3 +302,23 @@ def test_an_interrupt_is_not_held_for_a_pending_steer() -> None:
     normalizer.steer_sent("reply steered")
     normalizer.note_interrupt_requested()
     assert normalizer.on_event({"type": "agent_end"})[-1].type == "turn_interrupted"
+
+
+def test_usage_input_includes_cache_reads_only_when_input_is_reported() -> None:
+    def usage_of(reported: dict[str, int]) -> UsageUpdatedPayload:
+        normalizer = PrimeAgentNormalizer()
+        normalizer.begin_turn(uuid4())
+        normalizer.prompt_accepted()
+        normalizer.on_event(
+            {
+                "type": "message_end",
+                "message": {"id": "message-1", "role": "assistant", "usage": reported},
+            }
+        )
+        terminal = normalizer.on_event({"type": "agent_end"})
+        return next(event for event in terminal if isinstance(event, UsageUpdatedPayload))
+
+    assert usage_of({"input": 3, "output": 1, "cacheRead": 9}).input_tokens == 12
+    assert usage_of({"input": 3, "output": 1}).input_tokens == 3
+    no_input = usage_of({"output": 1, "cacheRead": 9})
+    assert (no_input.input_tokens, no_input.cached_input_tokens) == (None, 9)
