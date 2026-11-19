@@ -21,7 +21,7 @@ from tth_types.events import (
     TurnOutcomeUnknownPayload,
 )
 from tth_types.turn_failures import provider_failure_code
-from tth_types.usage import TurnUsage
+from tth_types.usage import TurnUsage, input_with_cache_reads
 
 from tth_prime_agent.shared.redaction import redact, redact_value
 from tth_prime_agent.shared.streamed_text import StreamedMessage, StreamedReasoning
@@ -33,12 +33,6 @@ _IGNORED_EVENTS = {
     "compaction_start",
     "compaction_end",
     "auto_retry_end",
-}
-_USAGE_KEYS = {
-    "input": "input_tokens",
-    "output": "output_tokens",
-    "totalTokens": "total_tokens",
-    "cacheRead": "cached_input_tokens",
 }
 
 
@@ -390,13 +384,15 @@ class PrimeAgentNormalizer:
             return
         native_id = message.get("id")
         usage = _mapping(message.get("usage"))
+        # Prime Agent's input leaves out the cache reads (its total is input +
+        # output + cache reads), so they are added back.
         self._usage.add(
             self._active_turn_id,
             frame_id=native_id if isinstance(native_id, str) else None,
-            **{
-                canonical_key: usage.get(native_key)
-                for native_key, canonical_key in _USAGE_KEYS.items()
-            },
+            input_tokens=input_with_cache_reads(usage.get("input"), usage.get("cacheRead")),
+            output_tokens=usage.get("output"),
+            total_tokens=usage.get("totalTokens"),
+            cached_input_tokens=usage.get("cacheRead"),
         )
 
     def _close_streams(self) -> list[HarnessEvent]:
