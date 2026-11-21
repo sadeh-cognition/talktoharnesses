@@ -13,7 +13,7 @@ from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration, LaunchSnapshot
 
-from tests.fakes import AGY_VERSION, FakeAgyProcess
+from tests.fakes import AGY_VERSION, MODES, FakeAgyProcess
 from tth_antigravity.harness import probe as probe_mod
 
 
@@ -152,6 +152,23 @@ async def test_probe_rejects_what_agy_does_not_advertise(
 async def test_default_mode_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
     _install(monkeypatch)
     await probe_mod.probe_antigravity(_config(mode="default"))
+
+
+async def test_probe_discovers_and_validates_advertised_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(
+        monkeypatch,
+        version=b"1.5.14\n",
+        make_process=lambda: FakeAgyProcess(agent_version="1.5.14", modes=MODES),
+    )
+    capabilities, release = await probe_mod.probe_antigravity(_config(mode="accept-edits"))
+    assert release.cli_version == "1.5.14"
+    assert [(m.id, m.label) for m in capabilities.modes] == list(MODES)
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_antigravity(_config(mode="read-only"))
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert "mode is not advertised" in str(exc.value)
 
 
 async def test_probe_version_failures(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -126,11 +126,12 @@ def test_antigravity_records_each_turns_model_and_thinking_level() -> None:
     executions = [
         ["gemini-3.8-flash-low"],
         ["gemini-3.8-flash-low", "gemini-3.8-flash-low"],
-        ["gemini-4-argon-high"],
+        ["gemini-4-neon-xhigh"],
+        ["claude-opus-5-5-high"],
     ]
     assert native_records.antigravity_records(executions) == NativeSession(
-        turn_models=("gemini-3.8-flash", "gemini-3.8-flash", "gemini-4-argon"),
-        efforts=("low", "low", "high"),
+        turn_models=("gemini-3.8-flash", "gemini-3.8-flash", "gemini-4-neon", "claude-opus-5-5"),
+        efforts=("low", "low", "xhigh", "high"),
     )
     with pytest.raises(AssertionError):
         native_records.antigravity_records([["gemini-3.8-flash-low", "gemini-4-argon-low"]])
@@ -331,3 +332,47 @@ def test_the_agy_reader_takes_each_name_by_its_protobuf_length(tmp_path: Path) -
         text=True,
     )
     assert json.loads(reader.stdout) == [["gemini-3.8-flash-low"]]
+
+
+def _pb_varint(value: int) -> bytes:
+    out = bytearray()
+    while value >= 0x80:
+        out.append((value & 0x7F) | 0x80)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
+def _pb_bytes(field_number: int, payload: bytes) -> bytes:
+    return _pb_varint((field_number << 3) | 2) + _pb_varint(len(payload)) + payload
+
+
+def test_the_agy_reader_reads_field_10_1_28_ignoring_helper_models(tmp_path: Path) -> None:
+    database = tmp_path / "conversation.db"
+    con = sqlite3.connect(database)
+    con.execute("create table executor_metadata (idx integer, data blob)")
+    helper = _pb_bytes(2, b"gemini-3.8-flash-low")
+    turn_gemini = _pb_bytes(10, _pb_bytes(1, _pb_bytes(28, b"gemini-4-neon-xhigh"))) + helper
+    # A non-gemini turn model must come from 10.1.28 instead of falling back to helper models.
+    turn_claude = _pb_bytes(10, _pb_bytes(1, _pb_bytes(28, b"claude-opus-5-5-low"))) + helper
+    # Truncated length-delimited field in 10.1.28 must not crash or return partial bytes.
+    truncated = _pb_bytes(
+        10, _pb_bytes(1, _pb_varint((28 << 3) | 2) + _pb_varint(99) + b"gemini-4-neon-low")
+    )
+    con.executemany(
+        "insert into executor_metadata values (?, ?)",
+        [(0, turn_gemini), (1, turn_claude), (2, truncated)],
+    )
+    con.commit()
+    con.close()
+    reader = subprocess.run(
+        [sys.executable, "-I", "-c", native_records._AGY_READER, str(database)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(reader.stdout) == [
+        ["gemini-4-neon-xhigh"],
+        ["claude-opus-5-5-low"],
+        [],
+    ]

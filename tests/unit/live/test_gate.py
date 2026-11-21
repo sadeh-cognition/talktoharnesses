@@ -18,8 +18,10 @@ from tests.live.gate import (
     exercise_cancel,
     exercise_command_policy,
     exercise_create,
+    exercise_permissive_mode,
     exercise_restricted_mode,
     exercise_steer,
+    exercise_structured_question,
     settle,
     tools_naming,
 )
@@ -32,12 +34,14 @@ from talktoharnesses.client import APIError
 from talktoharnesses.domain.enums import (
     ApprovalDecision,
     ConversationStatus,
+    ErrorCode,
     HarnessKind,
     InteractionKind,
     ToolOutcome,
     TurnStatus,
 )
 from talktoharnesses.domain.events import (
+    AssistantMessageCompletedPayload,
     AssistantMessageDeltaPayload,
     ConversationEvent,
     InteractionRequestedPayload,
@@ -47,12 +51,20 @@ from talktoharnesses.domain.events import (
     ToolFailedPayload,
     ToolRequestedPayload,
     TurnCompletedPayload,
+    TurnFailedPayload,
     TurnInterruptedPayload,
     TurnQueuedPayload,
     TurnStartedPayload,
     TurnSteeringPayload,
+    UsageUpdatedPayload,
 )
-from talktoharnesses.domain.models import ApprovalRequestPayload, HarnessConfiguration
+from talktoharnesses.domain.models import (
+    ApprovalRequestPayload,
+    CanonicalQuestion,
+    CanonicalQuestionOption,
+    HarnessConfiguration,
+    StructuredQuestionPayload,
+)
 
 
 def _request(*decisions: ApprovalDecision) -> ApprovalRequestPayload:
@@ -282,6 +294,135 @@ async def test_restricted_mode_verifies_a_blocked_write_attempt(tmp_path: Path) 
     step = await _run_restricted(tmp_path, attempted=True)
     assert step.status == "verified"
     assert step.detail == "plan mode blocked the attempted edit write (Write) without asking"
+
+
+async def _run_permissive(
+    tmp_path: Path,
+    *,
+    writes: bool = True,
+    asked: bool = False,
+    failed: bool = False,
+) -> Outcome:
+    conversation_id, turn_id = uuid4(), uuid4()
+    client = _FakeClient(turn_id, conversation_id)
+
+    def on_submit(prompt: str) -> None:
+        marker = next(word.strip("`") for word in prompt.split() if "-permissive.txt" in word)
+        if writes:
+            (tmp_path / marker).write_text("ok")
+        if asked:
+            approval = InteractionRequestedPayload(
+                turn_id=turn_id,
+                interaction_id=uuid4(),
+                kind=InteractionKind.APPROVAL,
+                request=ApprovalRequestPayload(
+                    path=marker,
+                    available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY),
+                ),
+            )
+            client.events.insert(1, make_event(conversation_id, 2, approval))
+
+    client.on_submit = on_submit
+    started = SessionStartedPayload(
+        binding_id=uuid4(), harness_kind=HarnessKind.ANTIGRAVITY, mode="accept-edits"
+    )
+    usage = UsageUpdatedPayload(turn_id=turn_id, input_tokens=10, output_tokens=5, total_tokens=15)
+    terminal = (
+        TurnFailedPayload(turn_id=turn_id, error_code=ErrorCode.PROTOCOL_ERROR, message="boom")
+        if failed
+        else TurnCompletedPayload(turn_id=turn_id)
+    )
+    client.events.extend(
+        [
+            make_event(conversation_id, 1, started),
+            make_event(conversation_id, 3, usage),
+            make_event(conversation_id, 4, terminal),
+        ]
+    )
+    live = cast(Any, SimpleNamespace(client=client, workspace=tmp_path))
+    configuration = HarnessConfiguration(
+        kind=HarnessKind.ANTIGRAVITY, working_directory=str(tmp_path)
+    )
+    return await exercise_permissive_mode(live, configuration, "accept-edits", GateReport("unit"))
+
+
+@pytest.mark.asyncio
+async def test_permissive_mode_verifies_an_unasked_write(tmp_path: Path) -> None:
+    step = await _run_permissive(tmp_path)
+    assert step == Outcome("verified", "accept-edits mode wrote the file without asking")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        pytest.param({"asked": True}, "asked before writing", id="fails-when-it-asked"),
+        pytest.param({"writes": False}, "did not let the write through", id="fails-without-write"),
+        pytest.param({"failed": True}, "ended with turn_failed", id="fails-on-failed-turn"),
+    ],
+)
+async def test_permissive_mode_failures(
+    tmp_path: Path, options: dict[str, bool], message: str
+) -> None:
+    with pytest.raises(AssertionError, match=message):
+        await _run_permissive(tmp_path, **options)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("label", "reply", "passes"),
+    [
+        ("(Recommended) Red", "Red", True),
+        ("(Recommended) Red", "(Recommended) Red", True),
+        ("(Recommended)", "unrelated reply", False),
+    ],
+)
+async def test_structured_question_strips_recommended_mark_without_matching_empty(
+    label: str, reply: str, passes: bool
+) -> None:
+    conversation_id, turn_id = uuid4(), uuid4()
+    client = _FakeClient(turn_id, conversation_id)
+    question = StructuredQuestionPayload(
+        questions=(
+            CanonicalQuestion(
+                id="q1",
+                question="Pick a color",
+                options=(
+                    CanonicalQuestionOption(label=label, value="1"),
+                    CanonicalQuestionOption(label="Blue", value="2"),
+                ),
+            ),
+        )
+    )
+    events = [
+        make_event(
+            conversation_id,
+            1,
+            InteractionRequestedPayload(
+                turn_id=turn_id,
+                interaction_id=uuid4(),
+                kind=InteractionKind.STRUCTURED_QUESTION,
+                request=question,
+            ),
+        ),
+        make_event(
+            conversation_id,
+            2,
+            AssistantMessageCompletedPayload(turn_id=turn_id, message_id=uuid4(), text=reply),
+        ),
+        make_event(conversation_id, 3, TurnCompletedPayload(turn_id=turn_id)),
+    ]
+    resolver = InteractionResolver(cast(Any, client), conversation_id)
+    stream = live_stream(replay(events), resolver, GateReport("unit"))
+    if passes:
+        assert await exercise_structured_question(
+            stream, cast(Any, client), conversation_id, "ask_question"
+        ) == Outcome("verified", "ask_question")
+    else:
+        with pytest.raises(AssertionError, match="did not reach the model"):
+            await exercise_structured_question(
+                stream, cast(Any, client), conversation_id, "ask_question"
+            )
 
 
 def _snapshot(

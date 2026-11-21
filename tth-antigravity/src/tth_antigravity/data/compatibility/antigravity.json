@@ -25,7 +25,7 @@
     "allowlisted_extensions": [
       "agentCapabilities._meta.antigravity"
     ],
-    "notes": "Live create/resume, approvals, allow-for-session, structured questions, rules, MCP, per-turn model, effort, interrupt and multi-interaction proven on linux through agy acp, the CLI's ACP stdio server, on a Google login seeded through the gateway. Permissions arrive as session/request_permission with one-time allow and deny options; ask_question arrives as an elicitation/create form. Model and thinking level are ACP configuration options; the ACP server advertises no modes. ACP has no mid-turn message, so steer is not published."
+    "notes": "Live create/resume, approvals, allow-for-session, structured questions, rules, MCP, per-turn model, effort, interrupt and multi-interaction proven on linux through agy acp, the CLI's ACP stdio server, on a Google login seeded through the gateway. Permissions arrive as session/request_permission with one-time allow and deny options; ask_question arrives as an elicitation/create form. Model, thinking level and (from agy 1.5) mode are ACP configuration options; agy 1.4.12 advertises no modes. ACP has no mid-turn message, so steer is not published."
   },
   "latest_verified": {
     "version": "1.5.14",

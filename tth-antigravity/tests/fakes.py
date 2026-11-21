@@ -34,6 +34,12 @@ THOUGHT_LEVELS: tuple[tuple[str, str], ...] = (
     ("medium", "Medium"),
     ("high", "High"),
 )
+MODES: tuple[tuple[str, str], ...] = (
+    ("default", "Default"),
+    ("accept-edits", "Accept edits"),
+    ("auto", "Auto"),
+    ("plan", "Plan"),
+)
 
 
 @dataclass
@@ -163,6 +169,8 @@ class FakeAgyProcess:
     history: list[dict[str, Any]] = field(default_factory=list)
     model: str = "gemini-4-argon"
     thought_level: str = "medium"
+    modes: tuple[tuple[str, str], ...] = ()
+    mode: str = "default"
 
     def __post_init__(self) -> None:
         self.process_id = uuid4()
@@ -265,10 +273,13 @@ class FakeAgyProcess:
                 "options": [{"value": value, "name": label} for value, label in values],
             }
 
-        return [
+        options = [
             select("model", "Model", self.model, MODELS),
             select("thought_level", "Thinking Level", self.thought_level, THOUGHT_LEVELS),
         ]
+        if self.modes:
+            options.append(select("mode", "Mode", self.mode, self.modes))
+        return options
 
     async def _serve(self, msg: dict[str, Any]) -> None:
         req_id = msg["id"]
@@ -316,6 +327,8 @@ class FakeAgyProcess:
                 self.model = value
             elif config_id == "thought_level" and value in dict(THOUGHT_LEVELS):
                 self.thought_level = value
+            elif config_id == "mode" and value in dict(self.modes):
+                self.mode = value
             else:
                 await self._error(req_id, -32602, f"unknown {config_id}={value}")
                 return

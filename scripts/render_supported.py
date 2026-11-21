@@ -108,8 +108,8 @@ MODES = {
     "antigravity": "the values of the session's ACP `mode` config option, read at probe: "
     "`default`, `accept-edits`, `auto` and `plan` on agy 1.5.14, none on 1.4.12. "
     "`accept-edits` and `auto` let agy approve edits (and, in `auto`, commands it "
-    "judges safe) without asking TTH; `plan` hands its plan to an execution model that "
-    "edits, so no mode is read-only.",
+    "judges safe, which bypass TTH's approval-only command guard) without asking TTH; "
+    "`plan` hands its plan to an execution model that edits, so no mode is read-only.",
 }
 
 

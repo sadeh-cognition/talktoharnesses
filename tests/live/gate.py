@@ -579,7 +579,8 @@ async def exercise_structured_question(
     picked = first.options[0].label
     # Models mark the option they recommend in the label they write
     # (``(Recommended) Red``) and may not repeat the mark in the reply.
-    choices = {picked.lower(), _RECOMMENDED_MARK.sub("", picked).lower()}
+    stripped = _RECOMMENDED_MARK.sub("", picked).strip().lower()
+    choices = {picked.lower()} | ({stripped} if stripped else set())
     reply = assistant_text(events, limit=None).lower()
     assert any(choice in reply for choice in choices), (
         f"the answer {picked!r} did not reach the model; assistant text {assistant_text(events)!r}"
@@ -1479,7 +1480,14 @@ async def exercise_permissive_mode(
             idempotency_key=_idempotency_key("permissive"),
         )
         window = await _wait_terminal(stream, submitted.turn.id)
-    events = _turn_events(window, submitted.turn.id)
+    events = _assert_turn(
+        window,
+        submitted.turn.id,
+        expected_terminal="turn_completed",
+        min_interactions=0,
+        require_usage=True,
+        report=report,
+    )
     started = [e.payload for e in window if isinstance(e.payload, SessionStartedPayload)]
     assert [payload.mode for payload in started] == [mode], started
     asked = _approvals_naming(events, marker.name)
@@ -1651,8 +1659,9 @@ async def run_live_gate(
     reports the model per message or records each turn's model in its session
     files (``model_evidence``), whether it records the effort it applied
     (``effort_evidence``), whether it raises approvals and normalizes
-    them for rules, and the restrictive mode (with the tool it blocks) when
-    the kind advertises modes, and the label the probe must give each
+    them for rules, the restrictive mode (with the tool it blocks) or
+    permissive mode (``permissive_mode``, for kinds with no restrictive mode)
+    when the kind advertises modes, and the label the probe must give each
     provider it names (``named_providers``) where the kind lists providers.
     ``None`` only where the kind has no such thing.
 

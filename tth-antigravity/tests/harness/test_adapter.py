@@ -38,6 +38,7 @@ from tth_types.harness import (
 
 from tests.fakes import (
     AGY_VERSION,
+    MODES,
     FakeAgyProcess,
     Finish,
     Hang,
@@ -994,3 +995,84 @@ async def test_foreign_configuration_frame_faults_connection_without_mutating_op
     proc._cancelled.set()
     await adapter.close(session)
     await proc.close()
+
+
+async def test_start_and_resume_apply_advertised_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = FakeAgyProcess(modes=MODES)
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter, _config(model="gemini-3.8-flash", mode="accept-edits"))
+    assert session.mode == "accept-edits"
+    assert proc.mode == "accept-edits"
+    assert ("mode", "accept-edits") in proc.config_values()
+    await adapter.close(session)
+
+    resumed_proc = FakeAgyProcess(modes=MODES)
+    resumed_adapter = await _adapter(monkeypatch, resumed_proc)
+    resumed = await resumed_adapter.resume(
+        ResumeSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=_config(model="gemini-3.8-flash", mode="accept-edits"),
+            native_session_id=resumed_proc.session_id,
+            launch=_launch(),
+            session_model="gemini-3.8-flash",
+        )
+    )
+    assert resumed.mode == "accept-edits"
+    assert resumed_proc.mode == "accept-edits"
+    assert ("mode", "accept-edits") in resumed_proc.config_values()
+    await resumed_adapter.close(resumed)
+
+
+async def test_stale_config_option_update_does_not_skip_model_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A delayed config_option_update from an earlier model switch can overwrite
+    # _config_options with the target model after the session has moved on;
+    # per-turn switches must still send session/set_config_option.
+    proc = FakeAgyProcess()
+    stale = [
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "gemini-4-argon",
+            "options": [
+                {"value": "gemini-4-argon", "name": "Gemini 4 Argon"},
+                {"value": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"},
+            ],
+        },
+        {
+            "id": "thought_level",
+            "name": "Thinking Level",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "low",
+            "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+            ],
+        },
+    ]
+    proc.script["first"] = [
+        Notify({"sessionUpdate": "config_option_update", "configOptions": stale}),
+        Finish(),
+    ]
+    adapter = await _adapter(monkeypatch, proc)
+    session = await _start(adapter, _config(model="gemini-3.8-flash", effort="low"))
+    stream = adapter.events(session)
+
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="first"))
+    await _until(stream, TurnCompletedPayload)
+    assert proc.model == "gemini-3.8-flash"
+    assert adapter._current_model() == "gemini-4-argon"
+
+    await adapter.submit(
+        session, TurnRequest(turn_id=uuid4(), prompt="second", model="gemini-4-argon")
+    )
+    await _until(stream, TurnCompletedPayload)
+    assert proc.model == "gemini-4-argon"
+    assert proc.config_values()[-2:] == [("model", "gemini-4-argon"), ("thought_level", "low")]
+    await adapter.close(session)

@@ -245,7 +245,8 @@ The command blocklist applies before execution to Claude Code's Bash calls (a
 pre-execution callback in the split) and Grok's shell calls (a `PreToolUse` hook
 in the root-owned `/etc/grok/managed_config.toml` of the Grok image, which Grok
 enforces), in yolo mode too, and to command approval requests from the other
-providers. The hook's matcher names Grok's shell tool, `run_terminal_command`,
+providers (so under Antigravity's agy 1.5 `auto` mode, commands agy judges safe
+and runs without asking TTH are not seen by its `approval_only` guard). The hook's matcher names Grok's shell tool, `run_terminal_command`,
 besides Claude's `Bash` alias for it, so it does not rest on Grok's alias table.
 The Grok hook denies when the command check gives no clear allow
 within 8 s (one deadline for the whole check, inside Grok's 15 s hook timeout,

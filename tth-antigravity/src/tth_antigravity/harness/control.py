@@ -230,6 +230,7 @@ async def set_config_option(
     config_id: str,
     value: str,
     options: tuple[AntigravitySelectConfigOption, ...],
+    skip_if_current: bool = True,
 ) -> tuple[AntigravitySelectConfigOption, ...]:
     option = find_config_option(options, config_id)
     if option is None:
@@ -249,7 +250,7 @@ async def set_config_option(
                 "advertised_values": list(advertised),
             },
         )
-    if option.currentValue == value:
+    if skip_if_current and option.currentValue == value:
         return options
     result: object = None
     for attempt in range(_SET_CONFIG_ATTEMPTS):

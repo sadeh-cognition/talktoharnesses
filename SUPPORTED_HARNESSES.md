@@ -145,7 +145,7 @@ are accepted; `latest_verified` is advisory only.
 - Floor: CLI `>= 1.4.12` on linux
 - Latest verified: `agy-1.5.14` on linux
 - Models and efforts are discovered at probe from the installed CLI.
-- Modes: the values of the session's ACP `mode` config option, read at probe: `default`, `accept-edits`, `auto` and `plan` on agy 1.5.14, none on 1.4.12. `accept-edits` and `auto` let agy approve edits (and, in `auto`, commands it judges safe) without asking TTH; `plan` hands its plan to an execution model that edits, so no mode is read-only.
+- Modes: the values of the session's ACP `mode` config option, read at probe: `default`, `accept-edits`, `auto` and `plan` on agy 1.5.14, none on 1.4.12. `accept-edits` and `auto` let agy approve edits (and, in `auto`, commands it judges safe, which bypass TTH's approval-only command guard) without asking TTH; `plan` hands its plan to an execution model that edits, so no mode is read-only.
 - ACP: v1
 
 ### Adapter capabilities
@@ -156,4 +156,4 @@ are accepted; `latest_verified` is advisory only.
 
 ### Notes
 
-- Live create/resume, approvals, allow-for-session, structured questions, rules, MCP, per-turn model, effort, interrupt and multi-interaction proven on linux through agy acp, the CLI's ACP stdio server, on a Google login seeded through the gateway. Permissions arrive as session/request_permission with one-time allow and deny options; ask_question arrives as an elicitation/create form. Model and thinking level are ACP configuration options; the ACP server advertises no modes. ACP has no mid-turn message, so steer is not published.
+- Live create/resume, approvals, allow-for-session, structured questions, rules, MCP, per-turn model, effort, interrupt and multi-interaction proven on linux through agy acp, the CLI's ACP stdio server, on a Google login seeded through the gateway. Permissions arrive as session/request_permission with one-time allow and deny options; ask_question arrives as an elicitation/create form. Model, thinking level and (from agy 1.5) mode are ACP configuration options; agy 1.4.12 advertises no modes. ACP has no mid-turn message, so steer is not published.

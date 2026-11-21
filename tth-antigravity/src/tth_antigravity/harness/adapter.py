@@ -521,7 +521,7 @@ class AntigravityAdapter:
         if requested_mode is not None:
             await self._set_option(session_id, "mode", requested_mode)
 
-    async def _apply_effort(self, session_id: str) -> None:
+    async def _apply_effort(self, session_id: str, *, force: bool = False) -> None:
         """Keep the configured thinking level across model switches."""
         if self._effort is None:
             return
@@ -532,12 +532,15 @@ class AntigravityAdapter:
                 "Antigravity model does not advertise a thinking level",
                 details={"model": self._current_model()},
             )
-        await self._set_option(session_id, thought.id, self._effort)
+        await self._set_option(session_id, thought.id, self._effort, force=force)
 
     async def _set_model(self, session_id: str, model: str) -> None:
-        await self._set_option(session_id, "model", model)
+        # Always send the switch rather than trusting cached currentValue:
+        # agy delivers config_option_update notifications asynchronously and
+        # an older one can overwrite self._config_options out of order.
+        await self._set_option(session_id, "model", model, force=True)
         self._models.applied(model)
-        await self._apply_effort(session_id)
+        await self._apply_effort(session_id, force=True)
 
     async def _restore_model(self, session_id: str) -> None:
         """Switch back to a baseline the proxy did not record, so a resume does not
@@ -554,7 +557,9 @@ class AntigravityAdapter:
         model = find_config_option(self._config_options, "model")
         return model.currentValue if model is not None else None
 
-    async def _set_option(self, session_id: str, config_id: str, value: str) -> None:
+    async def _set_option(
+        self, session_id: str, config_id: str, value: str, *, force: bool = False
+    ) -> None:
         assert self._connection is not None
         self._config_options = await set_config_option(
             self._connection,
@@ -562,6 +567,7 @@ class AntigravityAdapter:
             config_id=config_id,
             value=value,
             options=self._config_options,
+            skip_if_current=not force,
         )
 
     async def _watch_prompt(self, future: asyncio.Future[Any]) -> None:

@@ -2871,8 +2871,19 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - agy 1.5 advertises modes (`default`, `accept-edits`, `auto`, `plan`) through
   the `mode` option, and the probe publishes all four (user decision,
   2026-11-21). `accept-edits` and `auto` approve some actions inside agy
-  without asking TTH, and `plan` hands its plan to an execution model that
-  edits, so none is read-only.
+  without asking TTH (in `auto`, commands agy judges safe also bypass TTH's
+  `approval_only` command guard), and `plan` hands its plan to an execution
+  model that edits, so none is read-only.
+- Review fixes: `_set_model` and its `_apply_effort` pass `skip_if_current=False`
+  so an out-of-order async `config_option_update` cannot skip a model switch or
+  effort re-application; `exercise_permissive_mode` asserts `turn_completed` and
+  usage; `_RECOMMENDED_MARK` filters empty labels; `_AGY_READER` bounds-checks
+  length-delimited protobuf fields and returns any valid model id from field
+  10.1.28 instead of falling back to the helper-model scraper; cleared stale
+  "no modes" notes in `antigravity.json`, `SUPPORTED_HARNESSES.md`, and
+  `probe-and-configure-harnesses.md`; added unit tests for modes, stale
+  `config_option_update`, 1.5.14 fixture normalization, `10.1.28` / `xhigh`
+  records, `exercise_permissive_mode`, and `_RECOMMENDED_MARK`.
 - Live: the Antigravity gate passed with every step verified; a confirming run
   failed only the per-turn model step once (agy recorded the `gemini-4-neon`
   turn on `gemini-3.8-flash` after reporting the switch), which four direct
@@ -2885,6 +2896,7 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `(Recommended)` mark. No gateway route changed.
 - Updated [Unified harness adapters](capabilities/unified-harness-adapters.md),
   [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md),
   [Compatibility and adapters](maps/compatibility-and-adapters.md),
   [Provider adapters](architecture/provider-adapters.md) and
   [Testing guidelines](operations/testing-guidelines.md).

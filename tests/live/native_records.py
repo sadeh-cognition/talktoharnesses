@@ -193,9 +193,7 @@ def muse_session(container: str, native_session_id: str) -> NativeSession:
 
 
 # agy names a turn's model with its thinking level appended (``gemini-3.8-flash-low``).
-_AGY_MODEL = re.compile(
-    r"(gemini-[0-9][a-z0-9.-]*?)-(minimal|low|medium|high|xhigh|max)(?![a-z0-9.-])"
-)
+_AGY_MODEL = re.compile(r"([a-z][a-z0-9.-]*?)-(minimal|low|medium|high|xhigh|max)(?![a-z0-9.-])")
 
 # Reads the model strings of each execution agy recorded for a conversation:
 # its SQLite store keeps one ``executor_metadata`` row per turn, a protobuf
@@ -207,7 +205,8 @@ _AGY_MODEL = re.compile(
 # name. Only the names leave the container.
 _AGY_READER = """\
 import json, re, sqlite3, sys
-name = re.compile(rb"gemini-[0-9][a-z0-9.-]*")
+gemini = re.compile(rb"gemini-[0-9][a-z0-9.-]*")
+model_id = re.compile(rb"[a-z][a-z0-9.-]*")
 def varint(data, i):
     value = shift = 0
     while True:
@@ -228,6 +227,8 @@ def field(data, number):
             i += 4
         elif kind == 2:
             size, i = varint(data, i)
+            if i + size > len(data):
+                return None
             if key >> 3 == number:
                 return data[i : i + size]
             i += size
@@ -241,7 +242,7 @@ def turn_model(data):
             found = field(found, number)
             if found is None:
                 return None
-        return found.decode() if name.fullmatch(found) else None
+        return found.decode() if model_id.fullmatch(found) else None
     except (IndexError, UnicodeDecodeError):
         return None
 def names(data):
@@ -251,8 +252,9 @@ def names(data):
     found = []
     for start in (m.start() for m in re.finditer(rb"gemini-", data)):
         size = data[start - 1] if start else 0
-        if 0 < size < 0x80 and name.fullmatch(data[start : start + size]):
-            found.append(data[start : start + size].decode())
+        chunk = data[start : start + size]
+        if 0 < size < 0x80 and len(chunk) == size and gemini.fullmatch(chunk):
+            found.append(chunk.decode())
     return found
 con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 rows = con.execute("select data from executor_metadata order by idx").fetchall()

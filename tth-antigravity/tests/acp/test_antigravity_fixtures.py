@@ -18,6 +18,7 @@ from tth_types.events import (
     ToolOutputDeltaPayload,
     ToolRequestedPayload,
     ToolStartedPayload,
+    UsageUpdatedPayload,
 )
 from tth_types.harness import CommandApprovalAction, InteractionAnswer
 
@@ -33,6 +34,7 @@ from tth_antigravity.harness.adapter import (
     elicitation_content,
     elicitation_questions,
 )
+from tth_antigravity.harness.probe import modes_from_options
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
 
@@ -162,3 +164,65 @@ def test_a_question_without_options_takes_its_text_as_the_value() -> None:
     pending = PendingElicitation(rpc_id=7, questions=questions, other_keys=other_keys)
     answer = InteractionAnswer(interaction_id=uuid4(), answers={"q1": "Aurora", "q2": "teal"})
     assert elicitation_content(answer, pending) == {"q1": "Aurora", "q2_other": "teal"}
+
+
+def test_the_recorded_1_5_14_session_normalizes_modes_usage_and_question() -> None:
+    frames = _inbound("agy-1.5.14-command-question-usage.jsonl")
+    session_result = next(
+        msg["result"]
+        for msg in frames
+        if isinstance(msg.get("result"), dict) and "sessionId" in msg["result"]
+    )
+    options = parse_antigravity_config_options(session_result)
+    assert [mode.id for mode in modes_from_options(options)] == [
+        "default",
+        "accept-edits",
+        "auto",
+        "plan",
+    ]
+
+    normalizer = AcpSessionNormalizer()
+    normalizer.set_session(session_result["sessionId"])
+    events: list[Any] = []
+    # Replay both turns, closing the first on its prompt result (id 5).
+    turn_active = False
+    for msg in frames:
+        method = msg.get("method")
+        if method == "session/update":
+            kind = msg["params"]["update"]["sessionUpdate"]
+            if not turn_active and kind in {"tool_call", "agent_message_chunk"}:
+                normalizer.begin_turn(uuid4())
+                turn_active = True
+            events.extend(normalizer.on_session_update(msg["params"]))
+        elif method == "session/request_permission":
+            (request,) = normalizer.on_permission_request(msg["params"], interaction_id=uuid4())
+            approval = request.request  # type: ignore[attr-defined]
+            assert approval.tool_name == "run_command"
+            assert approval.action == CommandApprovalAction(
+                argv=("echo tth-probe-ok > probe.txt && cat probe.txt",)
+            )
+        elif method == "elicitation/create":
+            questions, _ = elicitation_questions(
+                ElicitationCreateParams.model_validate(msg["params"])
+            )
+            assert [option.label for option in questions[0].options] == [
+                "(Recommended) Red",
+                "Blue",
+            ]
+        elif isinstance(msg.get("result"), dict) and "stopReason" in msg["result"]:
+            if not turn_active:
+                normalizer.begin_turn(uuid4())
+            events.extend(
+                normalizer.on_prompt_terminal(
+                    msg["result"]["stopReason"], usage=msg["result"].get("usage")
+                )
+            )
+            normalizer.end_turn_context()
+            turn_active = False
+
+    usage = [e for e in events if isinstance(e, UsageUpdatedPayload)]
+    # Context-window usage_update frames emit nothing; only the two prompt results do.
+    assert [(u.input_tokens, u.output_tokens, u.total_tokens) for u in usage] == [
+        (10791, 51, 17421),
+        (4279, 43, 17859),
+    ]
