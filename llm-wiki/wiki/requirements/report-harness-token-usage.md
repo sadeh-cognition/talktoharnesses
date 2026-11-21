@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/adapters
   - status/partially-implemented
-last_verified: 2026-11-19
-verified_against_commit: 3ed29664d5b0cff8da37999df0f7ee56586bc10e
+last_verified: 2026-11-21
+verified_against_commit: 1320d16585096f1fc5285b38960dc284bbef3188
 sources:
   - raw/product/harness-token-usage-requirements.md
   - raw/engineering/live-testing-token-usage.md

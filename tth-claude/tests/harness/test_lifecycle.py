@@ -864,3 +864,82 @@ async def test_a_stale_cancel_after_a_stream_failure_leaves_the_next_turn_uninte
         following,
     )
     await adapter.close(session)
+
+
+_NOTIFICATION = {"kind": "task-notification"}
+
+
+@pytest.mark.asyncio
+async def test_a_native_turn_the_cli_injects_before_the_prompt_ends_no_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resumed after its process died, the CLI notifies of the background tasks
+    it left unfinished in a native turn of its own, at times before it reports
+    the turn's prompt queued; that native turn's result ended the turn
+    (Agentbahn runs 36 and 269)."""
+    adapter, session, client = await scripted_session(monkeypatch)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
+    client.system("task_notification")
+    client.system("init")
+    client.result(usage={"input_tokens": 0, "output_tokens": 0}, origin=_NOTIFICATION)
+    client.queued("hi")
+    client.started("hi")
+    client.say("m1", "pong")
+    client.result(usage={"input_tokens": 5, "output_tokens": 2})
+    client.completed("hi")
+    events = await turn_events(adapter, session)
+    types = [getattr(e, "type", None) for e in events]
+    assert texts(events) == ["pong"]
+    assert types.count("turn_completed") == 1
+    usage = [e for e in events if isinstance(e, UsageUpdatedPayload)][-1]
+    assert (usage.input_tokens, usage.output_tokens) == (5, 2)
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_an_injected_native_turn_during_a_turn_stays_in_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await scripted_session(monkeypatch)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
+    client.queued("hi")
+    client.started("hi")
+    client.say("m1", "noted")
+    client.result(usage={"input_tokens": 4, "output_tokens": 1}, origin=_NOTIFICATION)
+    client.say("m2", "pong")
+    client.result(usage={"input_tokens": 6, "output_tokens": 2})
+    client.completed("hi")
+    events = await turn_events(adapter, session)
+    types = [getattr(e, "type", None) for e in events]
+    assert texts(events) == ["noted", "pong"]
+    assert types.count("turn_completed") == 1
+    usage = [e for e in events if isinstance(e, UsageUpdatedPayload)][-1]
+    assert (usage.input_tokens, usage.output_tokens) == (10, 3)
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_an_injected_native_turn_between_turns_belongs_to_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, client = await scripted_session(monkeypatch)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
+    client.queued("hi")
+    client.started("hi")
+    client.say("m1", "pong")
+    client.result()
+    client.completed("hi")
+    await turn_events(adapter, session)
+    client.say("m2", "late notice")
+    client.result(origin=_NOTIFICATION)
+    await until(client.feed.empty)
+    await asyncio.sleep(0.01)
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="again"))
+    client.queued("again")
+    client.started("again")
+    client.say("m3", "pong again")
+    client.result()
+    client.completed("again")
+    events = await turn_events(adapter, session)
+    assert texts(events) == ["pong again"]
+    await adapter.close(session)

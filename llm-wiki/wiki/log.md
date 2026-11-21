@@ -2831,3 +2831,29 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `tests/unit/application/test_model_call_reads.py`,
   `tth-codex/tests/harness/test_rollout.py`.
 - Evidence baseline: `3ed2966` plus the working tree of `feature/trace-model-context`.
+
+## [2026-11-21] fix | Claude Code runs no background work; Grok and Cursor report a token count of 0
+
+- Agentbahn run 269 (2026-11-20) failed as run 36 had: the model started the
+  full test suite in the background, armed a `Monitor` on it and ended its
+  turn saying it would finish when the monitor reported. Nothing resumes a
+  session after its turn, so no JSON answer came. The follow-up turn resumed
+  the session after its sandbox was released; the CLI ran a
+  `task-notification` native turn without the model (no tokens), and its
+  result ended the follow-up turn with no reply. The fix written for run 36
+  (2026-11-05) never reached master; it is ported onto the `TurnLifecycle`
+  split here.
+- A result whose `origin` is a message the CLI injected now ends no turn.
+- The CLI runs with background tasks and cron disabled, and without
+  `ScheduleWakeup`, `Monitor` and `Workflow`.
+- The Grok and Cursor ACP normalizers report a token count of 0 instead of
+  dropping it, as Antigravity's already did.
+- Updated [Steer, Interrupt, and Switch Harness](requirements/steer-interrupt-and-switch-harness.md)
+  and [Report harness token usage](requirements/report-harness-token-usage.md).
+- Evidence: `tth-claude/src/tth_claude/harness/adapter.py`, `lifecycle.py`,
+  `schemas.py`, `tth-grok/src/tth_grok/acp/normalizer.py`,
+  `tth-cursor/src/tth_cursor/acp/normalizer.py`,
+  `tth-claude/tests/harness/test_lifecycle.py`, `test_adapter.py`,
+  `test_native_frames.py`, `tth-grok/tests/acp/test_normalizer.py`,
+  `tth-cursor/tests/acp/test_normalizer.py`.
+- Evidence baseline: `1320d16` plus the working tree of `fix/in-progress-harness-fixes`.

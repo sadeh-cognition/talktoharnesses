@@ -191,6 +191,7 @@ class ScriptedClaudeClient(FakeClaudeClient):
         interrupted: bool = False,
         cost: float | None = None,
         usage: dict[str, int] | None = None,
+        origin: dict[str, str] | None = None,
     ) -> None:
         self.feed.put_nowait(
             {
@@ -201,5 +202,6 @@ class ScriptedClaudeClient(FakeClaudeClient):
                 "stop_reason": "tool_use" if interrupted else "end_turn",
                 "total_cost_usd": cost,
                 "usage": usage,
+                "origin": origin,
             }
         )

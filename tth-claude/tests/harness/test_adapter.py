@@ -364,7 +364,51 @@ async def test_start_turns_the_cli_s_provider_held_threads_off(
             launch=launch_snapshot().model_copy(update={"working_directory": str(tmp_path)}),
         )
     )
-    assert option_get(clients[0].options, "env") == {"CLAUDE_CODE_TETHER_LIVE": "0"}
+    assert option_get(clients[0].options, "env") == {
+        "CLAUDE_CODE_TETHER_LIVE": "0",
+        "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+        "CLAUDE_CODE_DISABLE_CRON": "1",
+    }
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_start_runs_no_background_work_a_turn_would_not_see(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Nothing resumes a session after its turn, so a model must not end a
+    turn waiting on work that would report back later (Agentbahn run 269)."""
+    monkeypatch.setattr(
+        "tth_claude.harness.adapter.probe_claude",
+        compatible_probe,
+    )
+    clients: list[FakeClaudeClient] = []
+
+    def factory(options: object) -> FakeClaudeClient:
+        client = FakeClaudeClient(options=options)
+        clients.append(client)
+        return client
+
+    config = HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory=str(tmp_path))
+    adapter = ClaudeAdapter(client_factory=factory)
+    await adapter.probe(config)
+    session = await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=config,
+            launch=launch_snapshot().model_copy(update={"working_directory": str(tmp_path)}),
+        )
+    )
+    env = option_get(clients[0].options, "env")
+    assert isinstance(env, dict)
+    assert env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
+    assert env["CLAUDE_CODE_DISABLE_CRON"] == "1"
+    assert option_get(clients[0].options, "disallowed_tools") == [
+        "ScheduleWakeup",
+        "Monitor",
+        "Workflow",
+    ]
     await adapter.close(session)
 
 

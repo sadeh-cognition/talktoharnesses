@@ -68,7 +68,17 @@ _STREAM_RETRIES = 3
 # flags can turn on. The provider answers such a request 404 once the turn
 # sat idle for about seven minutes (a person answering a question, a long
 # command), and the CLI fails the turn as if its model did not exist.
-_CLI_ENVIRONMENT = {"CLAUDE_CODE_TETHER_LIVE": "0"}
+# Nothing resumes a session between turns, and the tools of a native turn
+# that runs in no turn are denied, so the CLI must not leave work to report
+# back later. Without background tasks the Agent tool and Bash run in the
+# foreground; without cron there are no scheduled prompts. The tools that
+# only wait to be woken later go too (Agentbahn runs 36 and 269).
+_CLI_ENVIRONMENT = {
+    "CLAUDE_CODE_TETHER_LIVE": "0",
+    "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+    "CLAUDE_CODE_DISABLE_CRON": "1",
+}
+_DISALLOWED_TOOLS = ("ScheduleWakeup", "Monitor", "Workflow")
 
 
 def _stream_failure_code(exc: Exception) -> str:
@@ -570,6 +580,7 @@ class ClaudeAdapter:
                 "permission_mode": _permission_mode(config),
                 "cli_path": None,
                 "env": dict(_CLI_ENVIRONMENT),
+                "disallowed_tools": list(_DISALLOWED_TOOLS),
                 "mcp_servers": claude_mcp_servers(config),
                 "include_partial_messages": True,
             }
@@ -603,6 +614,7 @@ class ClaudeAdapter:
             can_use_tool=self._can_use_tool_yolo if config.yolo else self._can_use_tool,
             cli_path=None,
             env=dict(_CLI_ENVIRONMENT),
+            disallowed_tools=list(_DISALLOWED_TOOLS),
             # Avoid project/local auto-allow settings; user auth still applies via SDK login.
             setting_sources=[],
             mcp_servers=_sdk_mcp_servers(config),

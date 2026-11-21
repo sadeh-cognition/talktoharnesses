@@ -108,6 +108,15 @@ class ClaudeResultMessage(BaseModel):
     # The HTTP status the provider answered the turn's last request with,
     # when that answer ended the turn (404 for a model it does not serve).
     api_error_status: int | None = None
+    # Who sent the user message this native turn ran for: absent, or
+    # ``{"kind": "human"}``, for a message the adapter sent; another kind
+    # (``task-notification``, ...) for one the CLI injected itself.
+    origin: dict[str, Any] | None = None
+
+    @property
+    def injected(self) -> bool:
+        """Whether the CLI ran this native turn for a message it injected itself."""
+        return self.origin is not None and self.origin.get("kind") != "human"
 
 
 class ClaudeCommandLifecycle(BaseModel):

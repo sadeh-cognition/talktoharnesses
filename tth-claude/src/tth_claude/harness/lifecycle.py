@@ -151,6 +151,9 @@ class TurnLifecycle:
         if isinstance(message, ClaudeCommandLifecycle):
             await self._on_lifecycle(message)
             return
+        if isinstance(message, ClaudeResultMessage) and message.injected:
+            self._on_injected_result(message)
+            return
         if not self.active:
             # A leftover's native turn (interrupted as it starts), or what
             # trails a turn that ended early. Its end lets the next one be
@@ -213,6 +216,20 @@ class TurnLifecycle:
             self._leftover_stop_sent = False
             return
         raise DomainError(ErrorCode.PROTOCOL_ERROR, "claude never ended leftover user messages")
+
+    def _on_injected_result(self, result: ClaudeResultMessage) -> None:
+        """Close a native turn the CLI ran for a message it injected; it ends no turn.
+
+        Only the turn's own messages end it. Resumed after its process died,
+        for one, CLI 2.1.316 reports the background tasks it left unfinished
+        in a notification and runs a native turn for it without the model: a
+        result with no tokens, at times before it reports the turn's prompt
+        queued, which ended the turn before its prompt ran (Agentbahn runs 36
+        and 269). During a turn the native turn's messages stream into it, so
+        its usage counts there too.
+        """
+        if self.active and self._held is None:
+            self._emit(self._normalizer.continue_after(result))
 
     def _on_result(self, result: ClaudeResultMessage) -> None:
         """End the turn on a native turn's result, or hold it while its messages run."""

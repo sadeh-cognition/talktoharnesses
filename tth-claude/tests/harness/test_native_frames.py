@@ -327,6 +327,22 @@ def test_raw_content_and_result_fields_are_preserved() -> None:
     assert result.model_usage == {"claude": {"inputTokens": 3, "outputTokens": 1}}
 
 
+@pytest.mark.parametrize(
+    ("origin", "injected"),
+    [(None, False), ({"kind": "human"}, False), ({"kind": "task-notification"}, True)],
+)
+def test_a_result_names_whether_the_cli_injected_its_message(
+    origin: dict[str, str] | None, injected: bool
+) -> None:
+    frame: dict[str, object] = {"type": "result", "subtype": "success", "session_id": "s1"}
+    if origin is not None:
+        frame["origin"] = origin
+    result = parse_native_frame(frame)
+
+    assert isinstance(result, ClaudeResultMessage)
+    assert result.injected is injected
+
+
 @pytest.mark.parametrize("status", ["404", 404.0, True, None, {"code": 404}])
 def test_a_result_status_that_is_no_number_names_none(status: object) -> None:
     result = parse_native_frame(
