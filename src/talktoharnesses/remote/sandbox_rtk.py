@@ -12,7 +12,7 @@ rules file from their system prompt instead: Codex reads ``~/.codex/AGENTS.md``,
 Grok reads ``~/.grok/AGENTS.md`` as its global rules, Muse reads
 ``~/.config/muse/AGENTS.md`` as its personal rules, and agy reads
 ``~/.gemini/GEMINI.md`` as its global rules (verified against grok 1.0.34, muse
-1.3.0 and 1.4.13, and agy 1.4.12). Seeding fails open: a broken or missing
+1.3.0 and 1.4.13, and agy 1.4.12 and 1.5.14). Seeding fails open: a broken or missing
 ``rtk`` must never make a sandbox unavailable.
 """
 
@@ -97,7 +97,7 @@ RTK_INIT_SPECS: dict[HarnessKind, RtkInitSpec] = {
     HarnessKind.MUSE: RtkInitSpec(
         ("--codex",), (".codex", ".config/muse"), rules_file=".config/muse/AGENTS.md"
     ),
-    # agy reads ~/.gemini/GEMINI.md as its global rules (verified against agy 1.4.12).
+    # agy reads ~/.gemini/GEMINI.md as its global rules (verified against agy 1.4.12, 1.5.14).
     HarnessKind.ANTIGRAVITY: RtkInitSpec(
         ("--codex",), (".codex", ".gemini"), rules_file=".gemini/GEMINI.md"
     ),

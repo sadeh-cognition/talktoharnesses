@@ -193,18 +193,61 @@ def muse_session(container: str, native_session_id: str) -> NativeSession:
 
 
 # agy names a turn's model with its thinking level appended (``gemini-3.8-flash-low``).
-_AGY_MODEL = re.compile(r"(gemini-[0-9][a-z0-9.-]*?)-(minimal|low|medium|high|max)(?![a-z0-9.-])")
+_AGY_MODEL = re.compile(
+    r"(gemini-[0-9][a-z0-9.-]*?)-(minimal|low|medium|high|xhigh|max)(?![a-z0-9.-])"
+)
 
 # Reads the model strings of each execution agy recorded for a conversation:
 # its SQLite store keeps one ``executor_metadata`` row per turn, a protobuf
-# blob that names the turn's model. A protobuf string is its length then its
-# bytes, so each name is read by the length byte before it: the byte after it
-# is the next field's tag, which can look like part of a name. Only the names
-# leave the container.
+# blob that names the turn's model. agy 1.5 keeps the turn's model in field
+# 10.1.28 and also lists the helper models it may delegate to, so that field
+# is read first. Without it (agy 1.4), every name is scraped: a protobuf string
+# is its length then its bytes, so each name is read by the length byte before
+# it, as the byte after it is the next field's tag and can look like part of a
+# name. Only the names leave the container.
 _AGY_READER = """\
 import json, re, sqlite3, sys
 name = re.compile(rb"gemini-[0-9][a-z0-9.-]*")
+def varint(data, i):
+    value = shift = 0
+    while True:
+        byte = data[i]; i += 1
+        value |= (byte & 0x7F) << shift; shift += 7
+        if not byte & 0x80:
+            return value, i
+def field(data, number):
+    i = 0
+    while i < len(data):
+        key, i = varint(data, i)
+        kind = key & 7
+        if kind == 0:
+            _, i = varint(data, i)
+        elif kind == 1:
+            i += 8
+        elif kind == 5:
+            i += 4
+        elif kind == 2:
+            size, i = varint(data, i)
+            if key >> 3 == number:
+                return data[i : i + size]
+            i += size
+        else:
+            return None
+    return None
+def turn_model(data):
+    try:
+        found = data
+        for number in (10, 1, 28):
+            found = field(found, number)
+            if found is None:
+                return None
+        return found.decode() if name.fullmatch(found) else None
+    except (IndexError, UnicodeDecodeError):
+        return None
 def names(data):
+    model = turn_model(data)
+    if model is not None:
+        return [model]
     found = []
     for start in (m.start() for m in re.finditer(rb"gemini-", data)):
         size = data[start - 1] if start else 0

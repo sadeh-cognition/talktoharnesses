@@ -9,8 +9,8 @@ tags:
   - type/capability
   - capability/adapters
   - status/implemented
-last_verified: 2026-11-01
-verified_against_commit: bcdb67dcd446d9a4a1ad91efcbe1497d36973381
+last_verified: 2026-11-21
+verified_against_commit: 9948509a31d816b1815ccccda6d357f2b4f85027
 ---
 
 # Unified Harness Adapters
@@ -44,13 +44,17 @@ Antigravity (`kind: "antigravity"`) drives Google's `agy` CLI through
 `agy acp`, its ACP v1 stdio server, rather than headless print mode or the
 Python SDK (see the [Antigravity harness support source](../../raw/product/antigravity-harness-support.md)).
 Models and thinking levels are the session's ACP `model` and `thought_level`
-configuration options, read at probe; agy advertises no modes, so a mode other
-than `default` is rejected. Approvals arrive as `session/request_permission`,
+configuration options, read at probe, and so are modes (the `mode` option):
+agy 1.4.12 advertises none, and 1.5.14 advertises `default`, `accept-edits`,
+`auto` and `plan`, all published. `accept-edits` and `auto` let agy approve
+edits (and, in `auto`, commands it judges safe) without asking TTH, and `plan`
+hands its plan to an execution model that edits, so no agy mode is read-only.
+Approvals arrive as `session/request_permission`,
 `ask_question` as an `elicitation/create` form that becomes a structured
 question, interrupt is `session/cancel`, resume is `session/load`, and usage
 comes from the prompt response. ACP has no mid-turn message, so steer is not
 published. Evidence: `tth-antigravity/src/tth_antigravity/harness/adapter.py`,
-`tth-antigravity/tests/harness/test_adapter.py`, the recorded agy 1.4.12 frames
+`tth-antigravity/tests/harness/test_adapter.py`, the recorded agy 1.4.12 and 1.5.14 frames
 in `tth-antigravity/tests/fixtures/`, and `tests/live/test_antigravity_sandbox_live.py`.
 
 ## Requirements

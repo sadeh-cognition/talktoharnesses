@@ -148,17 +148,17 @@ RUN UV_PYTHON_INSTALL_DIR=/opt/harness/prime-agent/python prime-agent --version 
 # agy's ACP messages strictly, so an unverified release could break it on a
 # rebuild. This is the archive the installer's manifest names for the release
 # (antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/
-# linux_x64.json); the installer's own last step, shell profile setup, is not
+# linux_amd64.json); the installer's own last step, shell profile setup, is not
 # needed. TTH refuses executables not owned by the effective UID, so the
 # install is chowned to the service user. Self-updates cannot reach the
 # release server: the sandbox gateway admits only the model routes.
 _ANTIGRAVITY_SHA512 = (
-    "ea01c73b772187bca928852cf96235f0d846d6da5ebdac188b9ae719597465737f"
-    "325540d483ee5f3f62d151029001713344972a187ddfb98cc7b97f7204b7f4"
+    "83311d3f354567612dc16c1ae2ea9b503d6f6833aa4e138d39aa229da3f3bb99b0"
+    "e4d7cca0bce4796b0060d6a51d8113eb7449ed5dc0e7900bf217107ea5bff9"
 )
 ANTIGRAVITY_INSTALL = f"""\
-ARG ANTIGRAVITY_VERSION=1.4.12
-ARG ANTIGRAVITY_BUILD=4768735748292608
+ARG ANTIGRAVITY_VERSION=1.5.14
+ARG ANTIGRAVITY_BUILD=5302690847260672
 ARG ANTIGRAVITY_SHA512={_ANTIGRAVITY_SHA512}
 ARG ANTIGRAVITY_DOWNLOADS=https://storage.googleapis.com/antigravity-public/antigravity-cli
 RUN mkdir -p /opt/harness/antigravity \\

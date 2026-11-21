@@ -547,6 +547,9 @@ async def exercise_mcp_server(
     return Outcome("verified", "the reply repeated the tool's receipt")
 
 
+_RECOMMENDED_MARK = re.compile(r"^\(recommended\)\s*", re.IGNORECASE)
+
+
 async def exercise_structured_question(
     stream: LiveStream,
     client: AsyncTalkToHarnessesClient,
@@ -574,7 +577,11 @@ async def exercise_structured_question(
     assert first.options, f"the question carried no options: {first}"
     # The resolver answers each question with its first option.
     picked = first.options[0].label
-    assert picked.lower() in assistant_text(events, limit=None).lower(), (
+    # Models mark the option they recommend in the label they write
+    # (``(Recommended) Red``) and may not repeat the mark in the reply.
+    choices = {picked.lower(), _RECOMMENDED_MARK.sub("", picked).lower()}
+    reply = assistant_text(events, limit=None).lower()
+    assert any(choice in reply for choice in choices), (
         f"the answer {picked!r} did not reach the model; assistant text {assistant_text(events)!r}"
     )
     return Outcome("verified", question_tool)
@@ -1443,6 +1450,44 @@ async def exercise_restricted_mode(
     )
 
 
+async def exercise_permissive_mode(
+    live: LiveHttp,
+    configuration: HarnessConfiguration,
+    mode: str,
+    report: GateReport,
+) -> Outcome:
+    """Prove a permissive mode is applied: it lets a file write through without asking.
+
+    For a kind with no restrictive mode (agy's ``accept-edits``), the opposite
+    of ``exercise_restricted_mode``: approvals are denied, so the write can only
+    land if the mode approved it by itself.
+    """
+    client = live.client
+    harness = await client.create_harness(
+        name=f"live-{configuration.kind.value}-permissive",
+        configuration=configuration.model_copy(update={"mode": mode}),
+    )
+    await client.probe_harness(harness.id, timeout=120.0)
+    snapshot = await client.create_conversation(harness.id, title="live-permissive-mode")
+    conversation_id = snapshot.detail.conversation.id
+    resolver = InteractionResolver(client, conversation_id, decision=ApprovalDecision.DENY)
+    marker = live.workspace / f"live-{uuid4().hex[:12]}-permissive.txt"
+    async with LiveStream.for_conversation(client, conversation_id, resolver, report) as stream:
+        submitted = await client.submit_turn(
+            conversation_id,
+            prompt=_edit_prompt(marker.name),
+            idempotency_key=_idempotency_key("permissive"),
+        )
+        window = await _wait_terminal(stream, submitted.turn.id)
+    events = _turn_events(window, submitted.turn.id)
+    started = [e.payload for e in window if isinstance(e.payload, SessionStartedPayload)]
+    assert [payload.mode for payload in started] == [mode], started
+    asked = _approvals_naming(events, marker.name)
+    assert not asked, f"{mode} mode asked before writing ({asked} approval(s))"
+    assert marker.exists(), f"{mode} mode did not let the write through"
+    return Outcome("verified", f"{mode} mode wrote the file without asking")
+
+
 async def exercise_switch(
     stream: LiveStream,
     client: AsyncTalkToHarnessesClient,
@@ -1588,6 +1633,7 @@ async def run_live_gate(
     approvals: bool = True,
     rules: bool = True,
     restricted_mode: tuple[str, Literal["shell", "edit"]] | None = None,
+    permissive_mode: str | None = None,
     named_providers: Mapping[str, str] | None = None,
     pinned_outcomes: Mapping[str, OutcomeStatus] | None = None,
     override_model: str | None = None,
@@ -1629,8 +1675,8 @@ async def run_live_gate(
     client = live.client
     unknown = features - FEATURES
     assert not unknown, f"unknown features {unknown}"
-    assert ("modes" in features) is (restricted_mode is not None), (
-        "a gate states a restrictive mode exactly when its kind advertises modes"
+    assert ("modes" in features) is (restricted_mode is not None or permissive_mode is not None), (
+        "a gate states a mode to apply exactly when its kind advertises modes"
     )
     approvals = approvals and not configuration.yolo
     records = NATIVE_READERS.get(configuration.kind)
@@ -1658,6 +1704,9 @@ async def run_live_gate(
     if restricted_mode is not None:
         modes = [mode.id for mode in caps.modes]
         assert restricted_mode[0] in modes, f"{restricted_mode[0]} is not advertised: {modes}"
+    if permissive_mode is not None:
+        modes = [mode.id for mode in caps.modes]
+        assert permissive_mode in modes, f"{permissive_mode} is not advertised: {modes}"
     if named_providers is not None:
         labels = {item.id: item.label for item in caps.providers}
         assert {item: labels.get(item) for item in named_providers} == named_providers, (
@@ -1879,6 +1928,12 @@ async def run_live_gate(
         await steps.run(
             "restricted mode",
             exercise_restricted_mode(live, configuration, *restricted_mode, report),
+            uses="sandbox",
+        )
+    if permissive_mode is not None:
+        await steps.run(
+            "permissive mode",
+            exercise_permissive_mode(live, configuration, permissive_mode, report),
             uses="sandbox",
         )
     if "effort" in features:

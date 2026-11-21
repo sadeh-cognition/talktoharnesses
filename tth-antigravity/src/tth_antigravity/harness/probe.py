@@ -355,7 +355,7 @@ def efforts_from_options(
 def modes_from_options(
     options: tuple[AntigravitySelectConfigOption, ...],
 ) -> tuple[HarnessModeInfo, ...]:
-    """Modes from a ``mode`` configuration option; agy 1.4.12 advertises none."""
+    """Modes from a ``mode`` configuration option (agy 1.4.12 advertises none)."""
     mode_option = find_config_option(options, "mode")
     if mode_option is None:
         return ()

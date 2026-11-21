@@ -1,6 +1,6 @@
-"""Recorded agy 1.4.12 ACP frames against the split's allowlists and normalizer.
+"""Recorded agy ACP frames against the split's allowlists and normalizer.
 
-``tests/fixtures/agy-1.4.12-*.jsonl`` are transcripts of a scripted ACP client
+``tests/fixtures/agy-<version>-*.jsonl`` are transcripts of a scripted ACP client
 driving ``agy acp`` (workspace paths replaced by ``/workspace``). Every frame agy
 sent must pass the protocol's strict validators, and the turns must normalize.
 """

@@ -40,12 +40,20 @@ async def test_live_antigravity_through_tth_docker_sandbox(
             kind=HarnessKind.ANTIGRAVITY,
             working_directory=str(live_http.workspace),
             model=os.environ.get("TALKTOHARNESSES_ANTIGRAVITY_MODEL", "gemini-3.8-flash"),
+            # agy 1.5 runs at high thinking by default (1.4.12 ran low), and at
+            # high the model investigates a fresh conversation's command prompt
+            # (environment, hooks, its own transcript) instead of running it.
+            effort="low",
         ),
         # agy's ask_question arrives over ACP as an elicitation/create form.
         question_tool="ask_question",
         rtk="rules",
         # ACP has no mid-turn message, so steer is not published.
-        features=frozenset({"effort", "interrupt", "multi_interaction", "mcp"}),
+        features=frozenset({"effort", "interrupt", "multi_interaction", "mcp", "modes"}),
+        # agy 1.5 advertises modes as an ACP `mode` configuration option. None
+        # restricts by itself (plan hands its plan to an execution model that
+        # edits), so the gate proves a mode is applied by its permissive effect.
+        permissive_mode="accept-edits",
         # agy's conversation store records each turn's model and thinking level.
         model_evidence="native",
         effort_evidence="native",

@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/adapters
   - status/implemented
-last_verified: 2026-11-17
-verified_against_commit: 132a8e9f725ac4681d3e3ab117d192ad33a08440
+last_verified: 2026-11-21
+verified_against_commit: 9948509a31d816b1815ccccda6d357f2b4f85027
 sources:
   - raw/product/readme.md
   - raw/product/snappy-chat-approved-plan.md
@@ -87,8 +87,10 @@ per the [Antigravity harness support source](../../raw/product/antigravity-harne
 Probe parses `agy --version`, verifies the ACP v1 identity
 (`Antigravity ACP Server`) and session loading, and opens one prompt-free ACP
 session that lists the `model` option's values, each with its own
-`thought_level` efforts. It advertises no modes; `default` is the only mode it
-accepts, and an unadvertised model or effort fails the probe.
+`thought_level` efforts, and the `mode` option's values as its modes. agy
+1.4.12 advertises no modes, so `default` is the only mode it accepts; 1.5.14
+advertises `default`, `accept-edits`, `auto` and `plan`. An unadvertised
+model, mode or effort fails the probe.
 
 Claude Code advertises the models its CLI lists (`get_server_info`), each
 alias labelled with the version it resolves to, and on a login nothing else.

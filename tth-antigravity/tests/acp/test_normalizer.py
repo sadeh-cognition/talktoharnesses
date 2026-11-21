@@ -838,3 +838,30 @@ def test_a_secret_split_across_chunks_of_one_message_is_redacted_before_the_next
     # The deltas of each message append to its completed text.
     first = [e for e in events if isinstance(e, AssistantMessageDeltaPayload)][:-1]
     assert "".join(e.text for e in first) == "the key is [REDACTED]"
+
+
+def test_context_window_usage_outside_a_turn_is_dropped() -> None:
+    """agy 1.5 sends ``usage_update`` {used, size} before the first turn and after one ends."""
+    n = AcpSessionNormalizer()
+    n.set_session("sess-1")
+    window = {
+        "sessionId": "sess-1",
+        "update": {"sessionUpdate": "usage_update", "used": 0, "size": 1048576},
+    }
+    assert n.on_session_update(window) == []
+
+    with pytest.raises(DomainError) as exc:
+        n.on_session_update(
+            {
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "stray"},
+                },
+            }
+        )
+    assert exc.value.code is ErrorCode.PROTOCOL_ERROR
+
+    n.begin_turn(uuid4())
+    in_turn = {**window, "update": {**window["update"], "used": 8669}}
+    assert n.on_session_update(in_turn) == []

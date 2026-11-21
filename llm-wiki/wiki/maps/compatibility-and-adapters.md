@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/map
   - audience/developer
-last_verified: 2026-11-01
-verified_against_commit: bcdb67dcd446d9a4a1ad91efcbe1497d36973381
+last_verified: 2026-11-21
+verified_against_commit: 9948509a31d816b1815ccccda6d357f2b4f85027
 ---
 
 # Compatibility and Adapters
@@ -32,7 +32,8 @@ Its adapter uses the same HTTP/SSE contract as the existing splits.
 Antigravity owns its ACP v1 floor (`agy` 1.4.12, the first release whose
 `agy acp` server was verified) in
 `tth-antigravity/src/tth_antigravity/data/compatibility/antigravity.json`;
-`latest_verified` is `agy-1.4.12`, which passed its live gate end to end on 2026-11-01.
+`latest_verified` is `agy-1.5.14`, which passed its live gate end to end on 2026-11-21
+(1.4.12 passed on 2026-11-01).
 
 Codex brokers MCP tool confirmation elicitations through its existing approval
 interactions. See [supported shapes and limitations](../requirements/resolve-approvals-and-structured-questions.md).

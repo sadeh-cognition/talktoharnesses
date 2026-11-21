@@ -105,8 +105,11 @@ MODES = {
     "grok": "none; any mode other than `default` is rejected.",
     "muse": "none; any mode other than `default` is rejected (MSP takes only the approval policy).",
     "prime_agent": "none; any mode is rejected (effort replaced it).",
-    "antigravity": "the values of the session's ACP `mode` config option, read at probe; "
-    "agy 1.4.12 advertises none, so any mode other than `default` is rejected.",
+    "antigravity": "the values of the session's ACP `mode` config option, read at probe: "
+    "`default`, `accept-edits`, `auto` and `plan` on agy 1.5.14, none on 1.4.12. "
+    "`accept-edits` and `auto` let agy approve edits (and, in `auto`, commands it "
+    "judges safe) without asking TTH; `plan` hands its plan to an execution model that "
+    "edits, so no mode is read-only.",
 }
 
 

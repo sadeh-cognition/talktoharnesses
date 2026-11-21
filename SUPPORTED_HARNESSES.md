@@ -143,9 +143,9 @@ are accepted; `latest_verified` is advisory only.
 
 - Adapter version: `2026.8.5`
 - Floor: CLI `>= 1.4.12` on linux
-- Latest verified: `agy-1.4.12` on linux
+- Latest verified: `agy-1.5.14` on linux
 - Models and efforts are discovered at probe from the installed CLI.
-- Modes: the values of the session's ACP `mode` config option, read at probe; agy 1.4.12 advertises none, so any mode other than `default` is rejected.
+- Modes: the values of the session's ACP `mode` config option, read at probe: `default`, `accept-edits`, `auto` and `plan` on agy 1.5.14, none on 1.4.12. `accept-edits` and `auto` let agy approve edits (and, in `auto`, commands it judges safe) without asking TTH; `plan` hands its plan to an execution model that edits, so no mode is read-only.
 - ACP: v1
 
 ### Adapter capabilities

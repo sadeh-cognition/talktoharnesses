@@ -2857,3 +2857,42 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `test_native_frames.py`, `tth-grok/tests/acp/test_normalizer.py`,
   `tth-cursor/tests/acp/test_normalizer.py`.
 - Evidence baseline: `1320d16` plus the working tree of `fix/in-progress-harness-fixes`.
+
+## [2026-11-21] update | Antigravity on agy 1.5.14
+
+- The image pins agy 1.5.14 (build 5302690847260672), from the installer's
+  `manifests/linux_amd64.json` (its `linux_x64.json` is gone). The floor stays
+  1.4.12; `latest_verified` is `agy-1.5.14`.
+- agy 1.5 sends ACP `usage_update` context-window figures (`used`, `size`),
+  also before the first turn. The shared ACP schema (Antigravity, Cursor, Grok)
+  admits the two fields, and the Antigravity normalizer drops such an update
+  outside a turn instead of closing the connection on a protocol fault. They
+  carry no token counts, so usage still comes from the prompt response.
+- agy 1.5 advertises modes (`default`, `accept-edits`, `auto`, `plan`) through
+  the `mode` option, and the probe publishes all four (user decision,
+  2026-11-21). `accept-edits` and `auto` approve some actions inside agy
+  without asking TTH, and `plan` hands its plan to an execution model that
+  edits, so none is read-only.
+- Live: the Antigravity gate passed with every step verified; a confirming run
+  failed only the per-turn model step once (agy recorded the `gemini-4-neon`
+  turn on `gemini-3.8-flash` after reporting the switch), which four direct
+  ACP runs did not reproduce. It now states
+  `modes` and proves `accept-edits` is applied with the new `permissive_mode`
+  step, reads each turn's model from `executor_metadata` field 10.1.28 (rows
+  now also list helper models), configures `effort="low"` (agy 1.5 defaults
+  to high, where the model investigated `allow_session`'s prompt instead of
+  running it), and accepts a structured answer without the model's
+  `(Recommended)` mark. No gateway route changed.
+- Updated [Unified harness adapters](capabilities/unified-harness-adapters.md),
+  [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Compatibility and adapters](maps/compatibility-and-adapters.md),
+  [Provider adapters](architecture/provider-adapters.md) and
+  [Testing guidelines](operations/testing-guidelines.md).
+- Evidence: `scripts/render_dockerfiles.py`, `tth-antigravity/Dockerfile`,
+  `tth-antigravity/src/tth_antigravity/acp/normalizer.py`,
+  `tth-antigravity/src/tth_antigravity/acp/schemas/base.py`,
+  `tth-antigravity/src/tth_antigravity/data/compatibility/antigravity.json`,
+  `tth-antigravity/tests/fixtures/agy-1.5.14-command-question-usage.jsonl`,
+  `tth-antigravity/tests/acp/test_normalizer.py`, `tests/live/gate.py`,
+  `tests/live/native_records.py`, `tests/live/test_antigravity_sandbox_live.py`.
+- Evidence baseline: `9948509` plus the working tree of `feature/agy-1-5-14`.

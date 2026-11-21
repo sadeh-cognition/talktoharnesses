@@ -190,6 +190,11 @@ class AcpSessionNormalizer:
         }:
             return []
 
+        if self._active_turn_id is None and kind == "usage_update":
+            # agy 1.5 reports the context window as soon as a session exists, and
+            # again after a turn ends; with no turn there is nothing to attribute.
+            return []
+
         if self._active_turn_id is None:
             raise DomainError(
                 ErrorCode.PROTOCOL_ERROR,

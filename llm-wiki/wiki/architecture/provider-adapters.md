@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/architecture
   - audience/developer
-last_verified: 2026-11-19
-verified_against_commit: 3ed2966
+last_verified: 2026-11-21
+verified_against_commit: 9948509a31d816b1815ccccda6d357f2b4f85027
 ---
 
 # Provider Adapters
@@ -67,7 +67,7 @@ request answered `-32000` authenticates once with `gemini-api-key` when
 Allow-for-session grants ignore agy's per-call `toolSummary` and
 `WaitMsBeforeAsync`, so the same command is covered when asked again.
 Implementation evidence: `tth-antigravity/src/tth_antigravity/`. Tests:
-`tth-antigravity/tests/` (fake `agy acp` process and recorded 1.4.12 frames).
+`tth-antigravity/tests/` (fake `agy acp` process and recorded 1.4.12 and 1.5.14 frames).
 
 Codex's MCP tool confirmation elicitations are parsed in its adapter-owned
 schemas and normalized into existing approval interactions. Responses use the

@@ -127,6 +127,9 @@ class _UsageUpdate(_Strict):
     output_tokens: int | None = None
     total_tokens: int | None = None
     cached_input_tokens: int | None = None
+    # ACP's context-window figures (agy 1.5): tokens in the context and its size.
+    used: int | None = None
+    size: int | None = None
 
 
 class _SessionInfoUpdate(_Strict):
