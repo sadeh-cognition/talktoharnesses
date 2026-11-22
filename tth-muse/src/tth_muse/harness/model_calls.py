@@ -26,30 +26,37 @@ Muse records only active tool names (not full tool JSON schemas), so
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
-import json
-import logging
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from uuid import UUID
 
 from tth_types.model_calls import (
-    ModelCall,
     ModelCallUsage,
-    PromptSection,
     PromptSectionKind,
     TurnModelCallsCapture,
     TurnModelCallsReport,
-    TurnModelCallsStatus,
-    section_digest,
 )
 
-from tth_muse.shared.redaction import redact_value
+from tth_muse.shared.model_calls import (
+    POLL_SECONDS,
+    WAIT_SECONDS,
+    CallDraft,
+    SectionEntry,
+    as_int,
+    as_list,
+    as_mapping,
+    as_str,
+    build_capture,
+    make_section,
+    parse_epoch_timestamp,
+    parse_jsonl,
+    poll_turn_model_calls,
+    to_json,
+)
 
 __all__ = [
     "await_turn_model_calls",
@@ -59,10 +66,8 @@ __all__ = [
     "read_turn_model_calls",
 ]
 
-logger = logging.getLogger(__name__)
-
-_WAIT_SECONDS = 3.0
-_POLL_SECONDS = 0.25
+_WAIT_SECONDS = WAIT_SECONDS
+_POLL_SECONDS = POLL_SECONDS
 
 
 # --- paths -------------------------------------------------------------------
@@ -84,77 +89,16 @@ def find_session_journal(session_id: str, data_dir: Path | None = None) -> Path 
     return matches[-1] if matches else None
 
 
-def parse_jsonl(text: str) -> list[dict[str, Any]]:
-    """Parse JSONL records; an incomplete trailing line without newline is skipped."""
-    lines = text.split("\n")
-    partial = lines.pop() if lines else ""
-    records: list[dict[str, Any]] = []
-    for line in lines:
-        if not line.strip():
-            continue
-        records.append(_record(json.loads(line)))
-    if partial.strip():
-        with contextlib.suppress(ValueError):
-            records.append(_record(json.loads(partial)))
-    return records
-
-
-def _record(value: object) -> dict[str, Any]:
-    mapping = _mapping(value)
-    if mapping is None:
-        msg = "muse journal line is not a JSON object"
-        raise ValueError(msg)
-    return mapping
-
-
-# --- JSON helpers ------------------------------------------------------------
-
-
-def _mapping(value: object) -> dict[str, Any] | None:
-    if not isinstance(value, dict):
-        return None
-    return {str(key): item for key, item in cast(dict[object, object], value).items()}
-
-
-def _items(value: object) -> list[object]:
-    return list(cast(list[object], value)) if isinstance(value, list) else []
-
-
-def _int(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def _str(value: object) -> str | None:
-    return value if isinstance(value, str) else None
-
-
-def _micros_timestamp(value: object) -> datetime | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
-        with contextlib.suppress(OverflowError, OSError, ValueError):
-            return datetime.fromtimestamp(value / 1_000_000.0, tz=UTC)
-    return None
-
-
-def _json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False)
-
-
-def _section(kind: PromptSectionKind, role: str | None, title: str, text: str) -> PromptSection:
-    return PromptSection(
-        digest=section_digest(kind, role, text), kind=kind, role=role, title=title, text=text
-    )
-
-
 def _parse_usage(usage: Mapping[str, Any] | None) -> ModelCallUsage | None:
     if not usage:
         return None
-    input_tokens = _int(usage.get("input_tokens"))
-    cached = _int(usage.get("cache_read_tokens"))
+    input_tokens = as_int(usage.get("input_tokens"))
+    cached = as_int(usage.get("cache_read_tokens"))
     if cached is None:
-        cached = _int(usage.get("cached_tokens"))
-    output_tokens = _int(usage.get("output_tokens"))
-    reasoning = _int(usage.get("reasoning_tokens"))
-    total_tokens = _int(usage.get("total_tokens"))
+        cached = as_int(usage.get("cached_tokens"))
+    output_tokens = as_int(usage.get("output_tokens"))
+    reasoning = as_int(usage.get("reasoning_tokens"))
+    total_tokens = as_int(usage.get("total_tokens"))
     if all(v is None for v in (input_tokens, cached, output_tokens, reasoning, total_tokens)):
         return None
     return ModelCallUsage(
@@ -166,21 +110,10 @@ def _parse_usage(usage: Mapping[str, Any] | None) -> ModelCallUsage | None:
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _Entry:
-    section: PromptSection
-    recorded_at: datetime | None
-
-
 @dataclass(slots=True)
 class _Call:
     run_id: str
-    input: tuple[_Entry, ...]
-    model: str | None
-    sent_at: datetime | None
-    response_id: str | None = None
-    completed_at: datetime | None = None
-    usage: ModelCallUsage | None = None
+    draft: CallDraft
     has_instructions: bool = False
 
 
@@ -189,6 +122,7 @@ def read_turn_model_calls(
     *,
     run_ids: tuple[str, ...],
     turn_id: UUID,
+    redaction_patterns: tuple[str, ...] = (),
 ) -> TurnModelCallsCapture | None:
     """The model calls of Muse run(s) ``run_ids`` (primary turn id plus any
     steer follow-up runs), reported as TTH turn ``turn_id``; None while the
@@ -200,32 +134,29 @@ def read_turn_model_calls(
     target_set = frozenset(target_runs)
 
     run_models: dict[str, str] = {}
-    base_entry: _Entry | None = None
-    context_entries: list[_Entry] = []
-    history: list[_Entry] = []
+    base_entry: SectionEntry | None = None
+    context_entries: list[SectionEntry] = []
+    history: list[SectionEntry] = []
     tool_titles: dict[str, str] = {}
     calls: list[_Call] = []
     open_calls: dict[str, _Call] = {}
     started_runs: set[str] = set()
     ended_runs: set[str] = set()
 
-    def _current_input() -> tuple[_Entry, ...]:
+    def _current_input() -> tuple[SectionEntry, ...]:
         prefix = [base_entry] if base_entry is not None else []
         return (*prefix, *context_entries, *history)
 
     def _open_call(run_id: str, at: datetime | None) -> _Call:
         call = open_calls.get(run_id)
         if call is None:
-            input_entries = _current_input()
-            sent_at = at or max(
-                (entry.recorded_at for entry in input_entries if entry.recorded_at is not None),
-                default=None,
-            )
             call = _Call(
                 run_id=run_id,
-                input=input_entries,
-                model=run_models.get(run_id),
-                sent_at=sent_at,
+                draft=CallDraft(
+                    input=_current_input(),
+                    model=run_models.get(run_id),
+                    sent_at=at,
+                ),
                 has_instructions=base_entry is not None,
             )
             calls.append(call)
@@ -234,14 +165,14 @@ def read_turn_model_calls(
 
     for rec in records:
         ptype = rec.get("payload_type")
-        payload = _mapping(rec.get("payload")) or {}
-        at = _micros_timestamp(rec.get("recorded_at"))
+        payload = as_mapping(rec.get("payload")) or {}
+        at = parse_epoch_timestamp(rec.get("recorded_at"), scale=1_000_000.0)
 
         if ptype == "run.model.configured":
-            cfg = _mapping(payload.get("record")) or {}
-            stream = _mapping(cfg.get("run_stream")) or {}
-            rid = _str(stream.get("id"))
-            mid = _str(cfg.get("model_id"))
+            cfg = as_mapping(payload.get("record")) or {}
+            stream = as_mapping(cfg.get("run_stream")) or {}
+            rid = as_str(stream.get("id"))
+            mid = as_str(cfg.get("model_id"))
             if rid and mid:
                 run_models[rid] = mid
             continue
@@ -249,74 +180,73 @@ def read_turn_model_calls(
         if ptype != "runtime.session" or payload.get("kind") != "run":
             continue
 
-        run_id = _str(payload.get("run_id"))
-        event = _mapping(payload.get("event")) or {}
-        kind = _str(event.get("kind")) or ""
+        run_id = as_str(payload.get("run_id"))
+        event = as_mapping(payload.get("event")) or {}
+        kind = as_str(event.get("kind")) or ""
         if not run_id:
             continue
 
         if kind == "started":
             started_runs.add(run_id)
-            prompt = _str(event.get("prompt"))
+            prompt = as_str(event.get("prompt"))
             if prompt:
                 history.append(
-                    _Entry(
-                        section=_section(PromptSectionKind.MESSAGE, "user", "User message", prompt),
+                    SectionEntry(
+                        make_section(PromptSectionKind.MESSAGE, "user", "User message", prompt),
                         recorded_at=at,
                     )
                 )
         elif kind == "model_request_configured":
-            base = _str(event.get("base_instructions"))
+            base = as_str(event.get("base_instructions"))
             if base:
-                base_entry = _Entry(
-                    section=_section(
+                base_entry = SectionEntry(
+                    make_section(
                         PromptSectionKind.INSTRUCTIONS, "system", "Base instructions", base
                     ),
                     recorded_at=at,
                 )
-            ctx_msgs = _items(event.get("run_context_messages"))
+            ctx_msgs = as_list(event.get("run_context_messages"))
             if ctx_msgs:
-                next_ctx: list[_Entry] = []
+                next_ctx: list[SectionEntry] = []
                 for raw_msg in ctx_msgs:
-                    cm = _mapping(raw_msg)
+                    cm = as_mapping(raw_msg)
                     if cm is None:
                         continue
-                    text = _str(cm.get("text"))
+                    text = as_str(cm.get("text"))
                     if not text:
                         continue
-                    role = _str(cm.get("role")) or "developer"
-                    raw_title = _str(cm.get("id")) or _str(cm.get("source")) or "context"
+                    role = as_str(cm.get("role")) or "developer"
+                    raw_title = as_str(cm.get("id")) or as_str(cm.get("source")) or "context"
                     title = raw_title.replace("_", " ").replace("-", " ").capitalize()
                     next_ctx.append(
-                        _Entry(
-                            section=_section(PromptSectionKind.MESSAGE, role, title, text),
+                        SectionEntry(
+                            make_section(PromptSectionKind.MESSAGE, role, title, text),
                             recorded_at=at,
                         )
                     )
                 if next_ctx:
                     context_entries = next_ctx
         elif kind == "reminder_installed":
-            text = _str(event.get("rendered_text")) or _str(event.get("advisory_text"))
+            text = as_str(event.get("rendered_text")) or as_str(event.get("advisory_text"))
             if text:
-                role = _str(event.get("delivery_role")) or "developer"
+                role = as_str(event.get("delivery_role")) or "developer"
                 history.append(
-                    _Entry(
-                        section=_section(PromptSectionKind.MESSAGE, role, "System reminder", text),
+                    SectionEntry(
+                        make_section(PromptSectionKind.MESSAGE, role, "System reminder", text),
                         recorded_at=at,
                     )
                 )
         elif kind == "model_input_trace_recorded":
-            # A new model call begins: close any stale open call on this run.
             open_calls.pop(run_id, None)
             _open_call(run_id, at)
         elif kind == "model_response_created":
             call = _open_call(run_id, at)
-            resp_id = _str(event.get("response_id"))
+            resp_id = as_str(event.get("response_id"))
             if resp_id:
-                call.response_id = resp_id
+                call.draft.response_id = resp_id
         elif kind == "reasoning_committed":
-            text = _str(event.get("text"))
-            encrypted = _str(event.get("encrypted_content"))
+            text = as_str(event.get("text"))
+            encrypted = as_str(event.get("encrypted_content"))
             if text:
                 rtext = text
             elif encrypted:
@@ -324,65 +254,63 @@ def read_turn_model_calls(
             else:
                 rtext = "[reasoning]"
             history.append(
-                _Entry(
-                    section=_section(PromptSectionKind.REASONING, "assistant", "Reasoning", rtext),
+                SectionEntry(
+                    make_section(PromptSectionKind.REASONING, "assistant", "Reasoning", rtext),
                     recorded_at=at,
                 )
             )
         elif kind == "assistant_message_committed":
-            text = _str(event.get("text"))
+            text = as_str(event.get("text"))
             if text:
                 history.append(
-                    _Entry(
-                        section=_section(
+                    SectionEntry(
+                        make_section(
                             PromptSectionKind.MESSAGE, "assistant", "Assistant message", text
                         ),
                         recorded_at=at,
                     )
                 )
         elif kind == "assistant_tool_calls_committed":
-            for raw_tc in _items(event.get("tool_calls")):
-                tc = _mapping(raw_tc)
+            for raw_tc in as_list(event.get("tool_calls")):
+                tc = as_mapping(raw_tc)
                 if tc is None:
                     continue
-                name = _str(tc.get("name")) or "tool"
-                call_id = _str(tc.get("call_id"))
+                name = as_str(tc.get("name")) or "tool"
+                call_id = as_str(tc.get("call_id"))
                 if call_id:
                     tool_titles[call_id] = name
                 sent = {
                     key: tc[key] for key in ("call_id", "name", "args") if tc.get(key) is not None
                 }
                 history.append(
-                    _Entry(
-                        section=_section(
-                            PromptSectionKind.TOOL_CALL, "assistant", name, _json(sent)
-                        ),
+                    SectionEntry(
+                        make_section(PromptSectionKind.TOOL_CALL, "assistant", name, to_json(sent)),
                         recorded_at=at,
                     )
                 )
         elif kind == "model_completed":
             call = _open_call(run_id, at)
-            model = _str(event.get("model"))
+            model = as_str(event.get("model"))
             if model:
-                call.model = model
-            call.completed_at = at
-            usage = _parse_usage(_mapping(event.get("usage")))
+                call.draft.model = model
+            call.draft.completed_at = at
+            usage = _parse_usage(as_mapping(event.get("usage")))
             if usage is not None:
-                call.usage = usage
+                call.draft.usage = usage
             open_calls.pop(run_id, None)
         elif kind == "tool_result_batch_committed":
-            for raw_res in _items(event.get("results")):
-                res = _mapping(raw_res)
+            for raw_res in as_list(event.get("results")):
+                res = as_mapping(raw_res)
                 if res is None:
                     continue
-                call_id = _str(res.get("tool_call_id")) or ""
+                call_id = as_str(res.get("tool_call_id")) or ""
                 title = tool_titles.get(call_id) or "Tool"
-                text = _str(res.get("text"))
+                text = as_str(res.get("text"))
                 if text is None:
-                    text = _json(res)
+                    text = to_json(res)
                 history.append(
-                    _Entry(
-                        section=_section(
+                    SectionEntry(
+                        make_section(
                             PromptSectionKind.TOOL_OUTPUT, "tool", f"{title} output", text
                         ),
                         recorded_at=at,
@@ -394,47 +322,26 @@ def read_turn_model_calls(
 
     if primary_run not in ended_runs:
         return None
-    # Every steer run that actually started must also have ended.
-    active_steers = [
-        rid for rid in target_runs[1:] if rid in started_runs and rid not in ended_runs
-    ]
-    if active_steers:
+    # A steer delivered inside the primary run never creates a separate run id, so
+    # only wait on steer ids that actually started as follow-up runs.
+    if any(rid in started_runs and rid not in ended_runs for rid in target_runs[1:]):
         return None
 
     turn_calls = [c for c in calls if c.run_id in target_set]
-    sections: dict[str, PromptSection] = {}
-    out_calls: list[ModelCall] = []
-    for call in turn_calls:
-        for entry in call.input:
-            sections.setdefault(entry.section.digest, entry.section)
-        out_calls.append(
-            ModelCall(
-                index=len(out_calls),
-                response_id=call.response_id,
-                model=call.model,
-                sent_at=call.sent_at,
-                completed_at=call.completed_at,
-                input=tuple(entry.section.digest for entry in call.input),
-                usage=call.usage,
-            )
-        )
     unrecorded: list[PromptSectionKind] = []
     if turn_calls and not any(c.has_instructions for c in turn_calls):
         unrecorded.append(PromptSectionKind.INSTRUCTIONS)
     unrecorded.append(PromptSectionKind.TOOLS)
-    return TurnModelCallsCapture(
-        turn_id=turn_id,
-        calls=tuple(out_calls),
-        sections=tuple(sections.values()),
+
+    return build_capture(
+        turn_id,
+        [c.draft for c in turn_calls],
         unrecorded=tuple(unrecorded),
+        redaction_patterns=redaction_patterns,
     )
 
 
-# --- polling wrapper ---------------------------------------------------------
-
-
-def _unavailable(reason: str) -> TurnModelCallsReport:
-    return TurnModelCallsReport(status=TurnModelCallsStatus.UNAVAILABLE, reason=reason)
+# --- file reader & polling wrapper -------------------------------------------
 
 
 def _read_file(
@@ -443,14 +350,14 @@ def _read_file(
     turn_id: UUID,
     redaction_patterns: tuple[str, ...],
     data_dir: Path | None = None,
-) -> tuple[Path | None, TurnModelCallsCapture | None]:
+) -> tuple[bool, TurnModelCallsCapture | None]:
     path = find_session_journal(session_id, data_dir)
     if path is None:
-        return None, None
-    records = parse_jsonl(path.read_text(encoding="utf-8"))
-    if redaction_patterns:
-        records = cast(list[dict[str, Any]], redact_value(records, redaction_patterns))
-    return path, read_turn_model_calls(records, run_ids=run_ids, turn_id=turn_id)
+        return False, None
+    records = parse_jsonl(path.read_text(encoding="utf-8"), label="muse journal")
+    return True, read_turn_model_calls(
+        records, run_ids=run_ids, turn_id=turn_id, redaction_patterns=redaction_patterns
+    )
 
 
 async def await_turn_model_calls(
@@ -462,20 +369,10 @@ async def await_turn_model_calls(
     data_dir: Path | None = None,
 ) -> TurnModelCallsReport:
     """The model calls of an ended Muse turn, read from its session journal."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _WAIT_SECONDS
-    while True:
-        try:
-            path, capture = await asyncio.to_thread(
-                _read_file, session_id, run_ids, turn_id, redaction_patterns, data_dir
-            )
-        except (OSError, ValueError, TypeError, KeyError) as exc:
-            logger.warning("muse journal for session %s could not be read: %s", session_id, exc)
-            return _unavailable("Muse's session record could not be read.")
-        if capture is not None:
-            return TurnModelCallsReport(status=TurnModelCallsStatus.RECORDED, capture=capture)
-        if loop.time() >= deadline:
-            if path is None:
-                return _unavailable("Muse's session record was not found.")
-            return _unavailable("Muse's session record never showed the turn ending.")
-        await asyncio.sleep(_POLL_SECONDS)
+    return await poll_turn_model_calls(
+        lambda: _read_file(session_id, run_ids, turn_id, redaction_patterns, data_dir),
+        label="Muse",
+        session_id=session_id,
+        wait_seconds=_WAIT_SECONDS,
+        poll_seconds=_POLL_SECONDS,
+    )

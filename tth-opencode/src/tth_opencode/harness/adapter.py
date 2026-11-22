@@ -255,11 +255,15 @@ class OpenCodeAdapter:
             "messageID": message_id,
             **self._turn_options,
         }
-        response = await self._client.post(
-            f"/session/{session.native_session_id}/prompt_async",
-            json=payload,
-        )
-        self._raise_http(response, "POST /session/{id}/prompt_async")
+        try:
+            response = await self._client.post(
+                f"/session/{session.native_session_id}/prompt_async",
+                json=payload,
+            )
+            self._raise_http(response, "POST /session/{id}/prompt_async")
+        except BaseException:
+            self._turn_message_ids.pop(request.turn_id, None)
+            raise
 
     async def steer(self, session: HarnessSession, request: SteerRequest) -> bool:
         """Post the steer into the busy session; OpenCode answers it within the turn."""

@@ -60,6 +60,7 @@ from tth_cursor.harness.model_calls import (
 from tth_cursor.harness.normalizer import CursorNormalizer
 from tth_cursor.harness.probe import probe_cursor, requested_cursor_mode
 from tth_cursor.runtime.handle import ProcessHandle
+from tth_cursor.shared.model_calls import TurnIndexTracker
 from tth_cursor.shared.questions import canonical_answer_values, canonical_questions
 
 logger = logging.getLogger(__name__)
@@ -104,8 +105,7 @@ class CursorAdapter:
         self._session_model_selection: _CursorModelSelection | None = None
         self._current_model_selection: _CursorModelSelection | None = None
         self._redaction_patterns: tuple[str, ...] = ()
-        self._turn_indices: dict[UUID, int] = {}
-        self._submitted_turns = 0
+        self._turns = TurnIndexTracker()
 
     def bind_process(self, process: ProcessHandle) -> None:
         self._process = process
@@ -160,6 +160,7 @@ class CursorAdapter:
             configured_effort=request.configuration.effort,
         )
         self._normalizer.set_session(session_id, resync=False)
+        self._turns.reset()
         session = HarnessSession(
             conversation_id=request.conversation_id,
             binding_id=request.binding_id,
@@ -205,6 +206,8 @@ class CursorAdapter:
             configured_effort=request.configuration.effort,
         )
         self._normalizer.set_session(session_id, resync=False)
+        self._turns.reset()
+        self._turns.seed(await asyncio.to_thread(count_turns, session_id))
         session = HarnessSession(
             conversation_id=request.conversation_id,
             binding_id=request.binding_id,
@@ -240,18 +243,20 @@ class CursorAdapter:
             session_id=session.native_session_id,
             request_model=request.model,
         )
-        turn_index = max(count_turns(session.native_session_id), self._submitted_turns)
-        self._turn_indices[request.turn_id] = turn_index
-        self._submitted_turns = turn_index + 1
+        self._turns.begin(request.turn_id)
         self._normalizer.begin_turn(request.turn_id)
         self._active_turn_id = request.turn_id
-        future, _delivered = await self._connection.request(
-            "session/prompt",
-            {
-                "sessionId": session.native_session_id,
-                "prompt": [{"type": "text", "text": request.prompt}],
-            },
-        )
+        try:
+            future, _delivered = await self._connection.request(
+                "session/prompt",
+                {
+                    "sessionId": session.native_session_id,
+                    "prompt": [{"type": "text", "text": request.prompt}],
+                },
+            )
+        except BaseException:
+            self._turns.rollback(request.turn_id)
+            raise
         # Return after frame drain (request() already drained). Watch response.
         self._prompt_task = asyncio.create_task(
             self._watch_prompt(future),
@@ -271,7 +276,7 @@ class CursorAdapter:
     ) -> TurnModelCallsReport:
         """What Cursor sent its model on each call of an ended turn, read from
         the session's ``store.db`` (``ModelCallReader``)."""
-        turn_index = self._turn_indices.get(turn_id)
+        turn_index = self._turns.index_of(turn_id)
         session_id = session.native_session_id
         if turn_index is None or not session_id:
             return TurnModelCallsReport(

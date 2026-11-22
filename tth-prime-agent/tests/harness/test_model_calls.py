@@ -154,7 +154,7 @@ async def test_adapter_reads_redacted_calls_and_handles_missing_and_corrupt(
     assert unknown.status is TurnModelCallsStatus.UNAVAILABLE
 
     t0 = uuid4()
-    adapter._turn_user_ranges[t0] = [0, 0]
+    adapter._turns.begin(t0)
 
     async def _write_late() -> None:
         await asyncio.sleep(0.03)
@@ -174,6 +174,28 @@ async def test_adapter_reads_redacted_calls_and_handles_missing_and_corrupt(
     bad = tmp_path / "bad.jsonl"
     bad.write_text("{corrupt\n", encoding="utf-8")
     t_bad = uuid4()
-    adapter._turn_user_ranges[t_bad] = [0, 0]
+    adapter._turns.reset()
+    adapter._turns.begin(t_bad)
     corrupt = await adapter.turn_model_calls(_session(str(bad)), t_bad)
     assert corrupt.status is TurnModelCallsStatus.UNAVAILABLE
+
+
+def test_turn_index_tracker_seeds_rolls_back_and_extends() -> None:
+    from tth_prime_agent.shared.model_calls import TurnIndexTracker
+
+    tracker = TurnIndexTracker()
+    tracker.seed(2)
+    t_fail = uuid4()
+    assert tracker.begin(t_fail).start == 2
+    tracker.rollback(t_fail)
+    assert tracker.get(t_fail) is None
+
+    t_ok = uuid4()
+    rng = tracker.begin(t_ok)
+    assert (rng.start, rng.end) == (2, 2)
+    tracker.extend(t_ok)
+    assert (rng.start, rng.end) == (2, 3)
+
+    t_next = uuid4()
+    assert tracker.index_of(t_next) is None
+    assert tracker.begin(t_next).start == 4

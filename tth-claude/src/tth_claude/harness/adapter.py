@@ -52,6 +52,7 @@ from tth_claude.harness.native_frames import (
 from tth_claude.harness.normalizer import ClaudeNormalizer
 from tth_claude.harness.probe import CLAUDE_MODES, probe_claude
 from tth_claude.harness.rtk_hook import build_pre_tool_use_hook
+from tth_claude.shared.model_calls import TurnIndexTracker
 from tth_claude.shared.questions import canonical_answer_values, canonical_questions
 
 if TYPE_CHECKING:
@@ -235,8 +236,7 @@ class ClaudeAdapter:
         self._reader_task: asyncio.Task[None] | None = None
         self._redaction_patterns: tuple[str, ...] = ()
         self._turn_commands: dict[UUID, list[str]] = {}
-        self._turn_indices: dict[UUID, int] = {}
-        self._submitted_turns = 0
+        self._turns = TurnIndexTracker()
 
     @property
     def _closed(self) -> bool:
@@ -277,6 +277,8 @@ class ClaudeAdapter:
         )
         self._native_session_id = session_id
         self._normalizer.set_session(session_id, resync=False)
+        self._turns.reset()
+        self._turn_commands.clear()
         session = HarnessSession(
             conversation_id=request.conversation_id,
             binding_id=request.binding_id,
@@ -308,6 +310,9 @@ class ClaudeAdapter:
         session_id = request.native_session_id
         self._native_session_id = session_id
         self._normalizer.set_session(session_id, resync=False)
+        self._turns.reset()
+        self._turn_commands.clear()
+        self._turns.seed(await asyncio.to_thread(count_turns, session_id))
         session = HarnessSession(
             conversation_id=request.conversation_id,
             binding_id=request.binding_id,
@@ -351,17 +356,15 @@ class ClaudeAdapter:
         command = str(uuid4())
         if not self._lifecycle.begin(request.turn_id, command):
             return
-        session_id = session.native_session_id
-        prior = count_turns(session_id) if session_id else 0
-        turn_index = max(prior, self._submitted_turns)
         self._turn_commands[request.turn_id] = [command]
-        self._turn_indices[request.turn_id] = turn_index
-        self._submitted_turns = turn_index + 1
+        self._turns.begin(request.turn_id)
         self._ensure_reader()
         try:
             await self._send(request.prompt, command, verbatim=False)
         except BaseException:
             self._lifecycle.reject_prompt(command)
+            self._turn_commands.pop(request.turn_id, None)
+            self._turns.rollback(request.turn_id)
             raise
 
     async def steer(self, session: HarnessSession, request: SteerRequest) -> bool:
@@ -382,10 +385,10 @@ class ClaudeAdapter:
             return False
         command = str(uuid4())
         self._lifecycle.add(command)
+        await self._send(request.prompt, command, verbatim=True)
         commands = self._turn_commands.get(request.turn_id)
         if commands is not None:
             commands.append(command)
-        await self._send(request.prompt, command, verbatim=True)
         return True
 
     async def turn_model_calls(
@@ -394,7 +397,7 @@ class ClaudeAdapter:
         """What Claude Code sent its model on each call of an ended turn, read
         from the session's JSONL file (``ModelCallReader``)."""
         commands = self._turn_commands.get(turn_id)
-        turn_index = self._turn_indices.get(turn_id)
+        turn_index = self._turns.index_of(turn_id)
         session_id = session.native_session_id
         if commands is None or turn_index is None or not session_id:
             return TurnModelCallsReport(

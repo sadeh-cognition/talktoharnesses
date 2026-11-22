@@ -260,7 +260,7 @@ async def test_adapter_reads_redacted_calls_and_handles_missing_and_corrupt(
     t0 = uuid4()
     cmd = str(uuid4())
     adapter._turn_commands[t0] = [cmd]
-    adapter._turn_indices[t0] = 0
+    adapter._turns.begin(t0)
 
     async def _write_late() -> None:
         await asyncio.sleep(0.03)
@@ -281,6 +281,32 @@ async def test_adapter_reads_redacted_calls_and_handles_missing_and_corrupt(
     bad.write_text("{not-json\n", encoding="utf-8")
     t_bad = uuid4()
     adapter._turn_commands[t_bad] = [str(uuid4())]
-    adapter._turn_indices[t_bad] = 0
+    adapter._turns.reset()
+    adapter._turns.begin(t_bad)
     corrupt = await adapter.turn_model_calls(_session("bad-sess"), t_bad)
     assert corrupt.status is TurnModelCallsStatus.UNAVAILABLE
+
+
+def test_unfinished_tool_use_turn_returns_none_and_redaction_preserves_json_structure() -> None:
+    cmd = str(uuid4())
+    # Call 0 ended with stop_reason="tool_use" and call 1 hasn't flushed yet -> must wait.
+    assert (
+        mc.read_turn_model_calls(
+            _modern_records(cmd, include_second_call=False),
+            command_ids=(cmd,),
+            turn_index=0,
+            turn_id=uuid4(),
+        )
+        is None
+    )
+    # Redacting a pattern matching JSON structural words ("user", "type") must not break parsing.
+    capture = mc.read_turn_model_calls(
+        _modern_records(cmd),
+        command_ids=(cmd,),
+        turn_index=0,
+        turn_id=uuid4(),
+        redaction_patterns=("user", "type", "s3cr3t"),
+    )
+    assert capture is not None
+    assert len(capture.calls) == 2
+    assert all("s3cr3t" not in s.text for s in capture.sections)

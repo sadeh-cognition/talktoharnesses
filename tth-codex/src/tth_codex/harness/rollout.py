@@ -23,31 +23,39 @@ a request setting (the reasoning effort), not prompt text.
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
-import json
-import logging
 import os
-import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from uuid import UUID
 
 from tth_types.model_calls import (
-    ModelCall,
     ModelCallUsage,
     PromptSection,
     PromptSectionKind,
     TurnModelCallsCapture,
     TurnModelCallsReport,
-    TurnModelCallsStatus,
-    section_digest,
 )
 
-from tth_codex.shared.redaction import redact_value
+from tth_codex.shared.model_calls import (
+    POLL_SECONDS,
+    WAIT_SECONDS,
+    CallDraft,
+    SectionEntry,
+    as_int,
+    as_list,
+    as_mapping,
+    as_str,
+    build_capture,
+    make_section,
+    message_title,
+    parse_iso_timestamp,
+    parse_jsonl,
+    poll_turn_model_calls,
+    to_json,
+)
 
 __all__ = [
     "await_turn_model_calls",
@@ -57,12 +65,8 @@ __all__ = [
     "read_turn_model_calls",
 ]
 
-logger = logging.getLogger(__name__)
-
-# How long a turn's model calls are waited for once the turn has ended: Codex
-# can write the end of a turn to its rollout file after reporting the end.
-_WAIT_SECONDS = 3.0
-_POLL_SECONDS = 0.25
+_WAIT_SECONDS = WAIT_SECONDS
+_POLL_SECONDS = POLL_SECONDS
 
 # Items the model produces; every other context item is input it was given.
 _OUTPUT_TYPES = frozenset(
@@ -83,7 +87,6 @@ _PRIVATE_FIELDS = frozenset(
     {"id", "status", "internal_chat_message_metadata_passthrough", "encrypted_content"}
 )
 _TURN_ENDS = frozenset({"task_complete", "turn_aborted"})
-_LEADING_TAG = re.compile(r"\s*<([A-Za-z][A-Za-z0-9_\- ]{0,63})>")
 _BASE_INSTRUCTIONS_TITLE = "Base instructions"
 
 
@@ -112,69 +115,10 @@ def parse_rollout(text: str) -> list[dict[str, Any]]:
     left for the next read. Any other line that is not a JSON object raises
     ``ValueError``.
     """
-    lines = text.split("\n")
-    partial = lines.pop() if lines else ""
-    records: list[dict[str, Any]] = []
-    for line in lines:
-        if not line.strip():
-            continue
-        records.append(_record(json.loads(line)))
-    if partial.strip():
-        with contextlib.suppress(ValueError):
-            records.append(_record(json.loads(partial)))
-    return records
-
-
-def _record(value: object) -> dict[str, Any]:
-    mapping = _mapping(value)
-    if mapping is None:
-        msg = "rollout line is not a JSON object"
-        raise ValueError(msg)
-    return mapping
-
-
-# --- JSON helpers ----------------------------------------------------------------
-
-
-def _mapping(value: object) -> dict[str, Any] | None:
-    if not isinstance(value, dict):
-        return None
-    return {str(key): item for key, item in cast(dict[object, object], value).items()}
-
-
-def _items(value: object) -> list[object]:
-    return list(cast(list[object], value)) if isinstance(value, list) else []
-
-
-def _int(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def _str(value: object) -> str | None:
-    return value if isinstance(value, str) else None
-
-
-def _timestamp(value: object) -> datetime | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else None
-
-
-def _json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False)
+    return parse_jsonl(text, label="rollout")
 
 
 # --- sections: what one context item sent ---------------------------------------
-
-
-def _section(kind: PromptSectionKind, role: str | None, title: str, text: str) -> PromptSection:
-    return PromptSection(
-        digest=section_digest(kind, role, text), kind=kind, role=role, title=title, text=text
-    )
 
 
 @dataclass(slots=True)
@@ -190,30 +134,30 @@ class _SectionBuilder:
     tool_titles: dict[str, str] = field(default_factory=dict[str, str])
 
     def sections(self, item: dict[str, Any]) -> list[PromptSection]:
-        build = _BUILDERS.get(_str(item.get("type")) or "", _other_sections)
+        build = _BUILDERS.get(as_str(item.get("type")) or "", _other_sections)
         return build(self, item)
 
     def _called(self, item: dict[str, Any], title: str) -> None:
-        call_id = _str(item.get("call_id"))
+        call_id = as_str(item.get("call_id"))
         if call_id:
             self.tool_titles[call_id] = title
 
     def _message(self, item: dict[str, Any]) -> list[PromptSection]:
-        role = _str(item.get("role")) or "user"
+        role = as_str(item.get("role")) or "user"
         return [
-            _section(PromptSectionKind.INSTRUCTIONS, role, _BASE_INSTRUCTIONS_TITLE, text)
+            make_section(PromptSectionKind.INSTRUCTIONS, role, _BASE_INSTRUCTIONS_TITLE, text)
             if role in {"developer", "system"} and text == self.base_instructions
-            else _section(PromptSectionKind.MESSAGE, role, _message_title(role, text), text)
+            else make_section(PromptSectionKind.MESSAGE, role, message_title(role, text), text)
             for text in _part_texts(item.get("content"))
         ]
 
     def _tools(self, item: dict[str, Any]) -> list[PromptSection]:
-        text = _json(item.get("tools"))
-        return [_section(PromptSectionKind.TOOLS, _str(item.get("role")), "Tools", text)]
+        text = to_json(item.get("tools"))
+        return [make_section(PromptSectionKind.TOOLS, as_str(item.get("role")), "Tools", text)]
 
     def _named_tool_call(self, item: dict[str, Any]) -> list[PromptSection]:
-        name = _str(item.get("name")) or "tool"
-        namespace = _str(item.get("namespace"))
+        name = as_str(item.get("name")) or "tool"
+        namespace = as_str(item.get("namespace"))
         title = f"{namespace}.{name}" if namespace else name
         self._called(item, title)
         sent = {
@@ -221,56 +165,62 @@ class _SectionBuilder:
             for key in ("name", "namespace", "call_id", "arguments", "input")
             if item.get(key) is not None
         }
-        return [_section(PromptSectionKind.TOOL_CALL, "assistant", title, _json(sent))]
+        return [make_section(PromptSectionKind.TOOL_CALL, "assistant", title, to_json(sent))]
 
     def _builtin_tool_call(self, item: dict[str, Any]) -> list[PromptSection]:
-        title = (_str(item.get("type")) or "").removesuffix("_call")
+        title = (as_str(item.get("type")) or "").removesuffix("_call")
         self._called(item, title)
-        return [_section(PromptSectionKind.TOOL_CALL, "assistant", title, _json(_sent(item)))]
+        return [make_section(PromptSectionKind.TOOL_CALL, "assistant", title, to_json(_sent(item)))]
 
     def _image_generation(self, item: dict[str, Any]) -> list[PromptSection]:
-        result = _str(item.get("result")) or ""
+        result = as_str(item.get("result")) or ""
         image: dict[str, Any] = {"result": f"[generated image, {len(result)} characters]"}
         if item.get("revised_prompt"):
             image["revised_prompt"] = item["revised_prompt"]
         return [
-            _section(PromptSectionKind.TOOL_CALL, "assistant", "image_generation", _json(image))
+            make_section(
+                PromptSectionKind.TOOL_CALL, "assistant", "image_generation", to_json(image)
+            )
         ]
 
     def _tool_output(self, item: dict[str, Any]) -> list[PromptSection]:
-        title = self.tool_titles.get(_str(item.get("call_id")) or "") or "Tool"
+        title = self.tool_titles.get(as_str(item.get("call_id")) or "") or "Tool"
         text = _output_text(item.get("output"))
-        return [_section(PromptSectionKind.TOOL_OUTPUT, "tool", f"{title} output", text)]
+        return [make_section(PromptSectionKind.TOOL_OUTPUT, "tool", f"{title} output", text)]
 
     def _tool_search_output(self, item: dict[str, Any]) -> list[PromptSection]:
-        title = self.tool_titles.get(_str(item.get("call_id")) or "") or "tool_search"
-        text = _json(item.get("tools"))
-        return [_section(PromptSectionKind.TOOL_OUTPUT, "tool", f"{title} output", text)]
+        title = self.tool_titles.get(as_str(item.get("call_id")) or "") or "tool_search"
+        text = to_json(item.get("tools"))
+        return [make_section(PromptSectionKind.TOOL_OUTPUT, "tool", f"{title} output", text)]
 
     def _reasoning(self, item: dict[str, Any]) -> list[PromptSection]:
-        return [_section(PromptSectionKind.REASONING, "assistant", "Reasoning", _reasoning(item))]
+        return [
+            make_section(PromptSectionKind.REASONING, "assistant", "Reasoning", _reasoning(item))
+        ]
 
     def _agent_message(self, item: dict[str, Any]) -> list[PromptSection]:
-        author = _str(item.get("author")) or "agent"
+        author = as_str(item.get("author")) or "agent"
         return [
-            _section(PromptSectionKind.MESSAGE, "agent", f"Message from {author}", text)
+            make_section(PromptSectionKind.MESSAGE, "agent", f"Message from {author}", text)
             for text in _part_texts(item.get("content"))
         ]
 
     def _compaction(self, item: dict[str, Any]) -> list[PromptSection]:
-        encrypted = _str(item.get("encrypted_content"))
+        encrypted = as_str(item.get("encrypted_content"))
         text = (
             f"[encrypted compacted context, {len(encrypted)} characters]"
             if encrypted
             else "[compacted context]"
         )
-        return [_section(PromptSectionKind.OTHER, None, "Compacted context", text)]
+        return [make_section(PromptSectionKind.OTHER, None, "Compacted context", text)]
 
 
 def _other_sections(builder: _SectionBuilder, item: dict[str, Any]) -> list[PromptSection]:
     """An item type this reader does not know is still model context."""
-    title = ((_str(item.get("type")) or "").replace("_", " ") or "item").capitalize()
-    return [_section(PromptSectionKind.OTHER, _str(item.get("role")), title, _json(_sent(item)))]
+    title = ((as_str(item.get("type")) or "").replace("_", " ") or "item").capitalize()
+    return [
+        make_section(PromptSectionKind.OTHER, as_str(item.get("role")), title, to_json(_sent(item)))
+    ]
 
 
 _Build = Callable[[_SectionBuilder, dict[str, Any]], list[PromptSection]]
@@ -305,84 +255,58 @@ def _part_texts(content: object) -> list[str]:
     if isinstance(content, str):
         return [content]
     texts: list[str] = []
-    for raw in _items(content):
-        part = _mapping(raw)
+    for raw in as_list(content):
+        part = as_mapping(raw)
         if part is None:
             continue
-        text = _str(part.get("text"))
-        part_type = _str(part.get("type")) or ""
+        text = as_str(part.get("text"))
+        part_type = as_str(part.get("type")) or ""
         if text is not None:
             texts.append(text)
         elif "image" in part_type:
             texts.append("[image]")
         else:
-            texts.append(_json(part))
+            texts.append(to_json(part))
     return texts
 
 
 def _output_text(output: object) -> str:
     if isinstance(output, str):
         return output
-    mapping = _mapping(output)
+    mapping = as_mapping(output)
     if mapping is not None:
-        # An older output shape: {"content": ..., "success": ...}.
         content = mapping.get("content")
         if isinstance(content, str):
             return content
-        return _output_text(content) if isinstance(content, list) else _json(output)
+        return _output_text(content) if isinstance(content, list) else to_json(output)
     if isinstance(output, list):
         return "\n".join(_part_texts(output))
-    return _json(output)
+    return to_json(output)
 
 
 def _reasoning(item: dict[str, Any]) -> str:
     texts = [
         text
         for key in ("summary", "content")
-        for part in _items(item.get(key))
-        if (mapping := _mapping(part)) is not None and (text := _str(mapping.get("text")))
+        for part in as_list(item.get(key))
+        if (mapping := as_mapping(part)) is not None and (text := as_str(mapping.get("text")))
     ]
     if texts:
         return "\n\n".join(texts)
-    encrypted = _str(item.get("encrypted_content"))
+    encrypted = as_str(item.get("encrypted_content"))
     if encrypted:
         return f"[encrypted reasoning, {len(encrypted)} characters]"
     return "[reasoning]"
 
 
-def _message_title(role: str, text: str) -> str:
-    if text.startswith("# AGENTS.md instructions"):
-        return "AGENTS.md"
-    tag = _LEADING_TAG.match(text)
-    if tag is not None:
-        words = " ".join(tag.group(1).replace("_", " ").replace("-", " ").split())
-        return words[:1].upper() + words[1:]
-    return f"{role[:1].upper()}{role[1:]} message"
-
-
 # --- calls: the history each call sent ------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class _Entry:
-    """One section of the thread's context, as recorded."""
-
-    section: PromptSection
-    # The item's ``metadata.history_sequence``; None for items an older Codex
-    # (before 0.169) recorded and for a compaction's replacement history.
-    sequence: int | None
-    recorded_at: datetime | None
 
 
 @dataclass(slots=True)
 class _Call:
     turn: str | None
     sampled_through: int | None
-    input: tuple[_Entry, ...]
-    model: str | None
-    response_id: str | None = None
-    usage: ModelCallUsage | None = None
-    completed_at: datetime | None = None
+    draft: CallDraft
 
 
 def _is_output(item: dict[str, Any]) -> bool:
@@ -401,26 +325,26 @@ class _CallReader:
     model: str | None = None
     turn: str | None = None
     ended: set[str] = field(default_factory=set[str])
-    history: list[_Entry] = field(default_factory=list[_Entry])
+    history: list[SectionEntry] = field(default_factory=list[SectionEntry])
     calls: list[_Call] = field(default_factory=list[_Call])
     open_call: _Call | None = None
 
     def read(self, records: Iterable[dict[str, Any]]) -> None:
         for record in records:
             kind = record.get("type")
-            payload = _mapping(record.get("payload")) or {}
-            at = _timestamp(record.get("timestamp"))
+            payload = as_mapping(record.get("payload")) or {}
+            at = parse_iso_timestamp(record.get("timestamp"))
             if kind == "session_meta":
-                base = _mapping(payload.get("base_instructions")) or {}
+                base = as_mapping(payload.get("base_instructions")) or {}
                 self.builder.base_instructions = (
-                    _str(base.get("text")) or self.builder.base_instructions
+                    as_str(base.get("text")) or self.builder.base_instructions
                 )
             elif kind == "turn_context":
-                self.model = _str(payload.get("model")) or self.model
+                self.model = as_str(payload.get("model")) or self.model
             elif kind == "event_msg":
                 self._event(payload)
             elif kind == "response_item":
-                metadata = _mapping(record.get("metadata")) or {}
+                metadata = as_mapping(record.get("metadata")) or {}
                 self._item(payload, metadata, at)
             elif kind == "token_usage_record":
                 self._usage(payload, at)
@@ -429,15 +353,17 @@ class _CallReader:
 
     def _entries(
         self, item: dict[str, Any], sequence: int | None, at: datetime | None
-    ) -> list[_Entry]:
+    ) -> list[SectionEntry]:
         sections = self.builder.sections(item)
         if any(section.kind is PromptSectionKind.INSTRUCTIONS for section in sections):
             self.base_instructions_sent = True
-        return [_Entry(section=section, sequence=sequence, recorded_at=at) for section in sections]
+        return [
+            SectionEntry(section=section, sequence=sequence, recorded_at=at) for section in sections
+        ]
 
     def _event(self, payload: dict[str, Any]) -> None:
         event = payload.get("type")
-        turn = _str(payload.get("turn_id"))
+        turn = as_str(payload.get("turn_id"))
         if event == "task_started":
             self.turn = turn
             self.open_call = None
@@ -452,22 +378,20 @@ class _CallReader:
         if item.get("type") in _SKIPPED_TYPES:
             return
         if _is_output(item):
-            sampled = _int(metadata.get("sampled_through_sequence"))
+            sampled = as_int(metadata.get("sampled_through_sequence"))
             call = self.open_call
-            # A response that sampled other history is another call.
             if call is None or sampled != call.sampled_through:
                 call = _Call(
                     turn=self.turn,
                     sampled_through=sampled,
-                    input=self._sampled(sampled),
-                    model=self.model,
+                    draft=CallDraft(input=self._sampled(sampled), model=self.model),
                 )
                 self.calls.append(call)
                 self.open_call = call
-        sequence = _int(metadata.get("history_sequence"))
+        sequence = as_int(metadata.get("history_sequence"))
         self.history.extend(self._entries(item, sequence, at))
 
-    def _sampled(self, sampled_through: int | None) -> tuple[_Entry, ...]:
+    def _sampled(self, sampled_through: int | None) -> tuple[SectionEntry, ...]:
         """The history a call sent: what it sampled, and every entry recorded
         without a sequence number."""
         if sampled_through is None:
@@ -479,21 +403,20 @@ class _CallReader:
         )
 
     def _usage(self, payload: dict[str, Any], at: datetime | None) -> None:
-        # Codex records a call's usage after the items its response produced.
         call, self.open_call = self.open_call, None
         if call is None:
             return
-        call.turn = _str(payload.get("turn_id")) or call.turn
-        call.response_id = _str(payload.get("response_id"))
-        call.completed_at = at
-        usage = _mapping(payload.get("usage"))
+        call.turn = as_str(payload.get("turn_id")) or call.turn
+        call.draft.response_id = as_str(payload.get("response_id"))
+        call.draft.completed_at = at
+        usage = as_mapping(payload.get("usage"))
         if usage is not None:
-            call.usage = ModelCallUsage(
-                input_tokens=_int(usage.get("input_tokens")),
-                cached_input_tokens=_int(usage.get("cached_input_tokens")),
-                output_tokens=_int(usage.get("output_tokens")),
-                reasoning_output_tokens=_int(usage.get("reasoning_output_tokens")),
-                total_tokens=_int(usage.get("total_tokens")),
+            call.draft.usage = ModelCallUsage(
+                input_tokens=as_int(usage.get("input_tokens")),
+                cached_input_tokens=as_int(usage.get("cached_input_tokens")),
+                output_tokens=as_int(usage.get("output_tokens")),
+                reasoning_output_tokens=as_int(usage.get("reasoning_output_tokens")),
+                total_tokens=as_int(usage.get("total_tokens")),
             )
 
     def _compacted(self, payload: dict[str, Any], at: datetime | None) -> None:
@@ -501,16 +424,20 @@ class _CallReader:
         with its ``replacement_history``, recorded without sequence numbers,
         so every later call sends it."""
         self.open_call = None
-        history: list[_Entry] = []
-        for raw in _items(payload.get("replacement_history")):
-            item = _mapping(raw)
+        history: list[SectionEntry] = []
+        for raw in as_list(payload.get("replacement_history")):
+            item = as_mapping(raw)
             if item is not None and item.get("type") not in _SKIPPED_TYPES:
                 history.extend(self._entries(item, None, at))
         self.history = history
 
 
 def read_turn_model_calls(
-    records: Iterable[Mapping[str, Any]], *, native_turn_id: str, turn_id: UUID
+    records: Iterable[Mapping[str, Any]],
+    *,
+    native_turn_id: str,
+    turn_id: UUID,
+    redaction_patterns: tuple[str, ...] = (),
 ) -> TurnModelCallsCapture | None:
     """The model calls of Codex turn ``native_turn_id``, reported as TTH turn
     ``turn_id``; None while the records do not show the turn ending."""
@@ -521,47 +448,33 @@ def read_turn_model_calls(
     # A thread an older Codex (before 0.165) started records its base
     # instructions only in session_meta: it sent them as each request's
     # ``instructions``, never as the first developer message.
-    base: _Entry | None = None
+    base: SectionEntry | None = None
     base_text = reader.builder.base_instructions
     if base_text and not reader.base_instructions_sent:
-        base = _Entry(
-            section=_section(
+        base = SectionEntry(
+            section=make_section(
                 PromptSectionKind.INSTRUCTIONS, "system", _BASE_INSTRUCTIONS_TITLE, base_text
             ),
-            sequence=None,
-            recorded_at=None,
         )
-    calls: list[ModelCall] = []
-    sections: dict[str, PromptSection] = {}
-    for call in (call for call in reader.calls if call.turn == native_turn_id):
-        entries = call.input if base is None else (base, *call.input)
-        for entry in entries:
-            sections.setdefault(entry.section.digest, entry.section)
-        sent_at = max(
-            (entry.recorded_at for entry in entries if entry.recorded_at is not None),
-            default=None,
-        )
-        calls.append(
-            ModelCall(
-                index=len(calls),
-                response_id=call.response_id,
-                model=call.model,
-                sent_at=sent_at,
-                completed_at=call.completed_at,
-                input=tuple(entry.section.digest for entry in entries),
-                usage=call.usage,
+    drafts: list[CallDraft] = []
+    for call in reader.calls:
+        if call.turn != native_turn_id:
+            continue
+        draft = call.draft
+        if base is not None:
+            draft = CallDraft(
+                input=(base, *draft.input),
+                model=draft.model,
+                response_id=draft.response_id,
+                sent_at=draft.sent_at,
+                completed_at=draft.completed_at,
+                usage=draft.usage,
             )
-        )
-    return TurnModelCallsCapture(
-        turn_id=turn_id, calls=tuple(calls), sections=tuple(sections.values())
-    )
+        drafts.append(draft)
+    return build_capture(turn_id, drafts, redaction_patterns=redaction_patterns)
 
 
 # --- reading a turn once it has ended --------------------------------------------
-
-
-def _unavailable(reason: str) -> TurnModelCallsReport:
-    return TurnModelCallsReport(status=TurnModelCallsStatus.UNAVAILABLE, reason=reason)
 
 
 def _read_file(
@@ -570,22 +483,19 @@ def _read_file(
     turn_id: UUID,
     reported_path: str | None,
     redaction_patterns: tuple[str, ...],
-) -> tuple[Path | None, TurnModelCallsCapture | None]:
-    """Blocking: the thread's rollout file and the turn's calls in it, None
-    while the file is missing or does not show the turn ending."""
-    # Codex reports the path on thread start and resume, but the field is
-    # optional (and marked unstable); without it the file is found by thread id.
+) -> tuple[bool, TurnModelCallsCapture | None]:
     path = Path(reported_path) if reported_path else None
     if path is None or not path.is_file():
         path = find_rollout(thread_id)
     if path is None:
-        return None, None
+        return False, None
     records = parse_rollout(path.read_text(encoding="utf-8"))
-    if redaction_patterns:
-        # Before the sections are cut and digested, so a digest names the
-        # redacted text that is published.
-        records = cast(list[dict[str, Any]], redact_value(records, redaction_patterns))
-    return path, read_turn_model_calls(records, native_turn_id=native_turn_id, turn_id=turn_id)
+    return True, read_turn_model_calls(
+        records,
+        native_turn_id=native_turn_id,
+        turn_id=turn_id,
+        redaction_patterns=redaction_patterns,
+    )
 
 
 async def await_turn_model_calls(
@@ -599,20 +509,11 @@ async def await_turn_model_calls(
     """The model calls of an ended Codex turn, read from the thread's rollout
     file; waits up to ``_WAIT_SECONDS`` for the file to show the turn ending.
     Never raises for records it cannot read: those are UNAVAILABLE."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _WAIT_SECONDS
-    while True:
-        try:
-            path, capture = await asyncio.to_thread(
-                _read_file, thread_id, native_turn_id, turn_id, reported_path, redaction_patterns
-            )
-        except (OSError, ValueError, TypeError, KeyError) as exc:
-            logger.warning("codex rollout of thread %s could not be read: %s", thread_id, exc)
-            return _unavailable("Codex's session record could not be read.")
-        if capture is not None:
-            return TurnModelCallsReport(status=TurnModelCallsStatus.RECORDED, capture=capture)
-        if loop.time() >= deadline:
-            if path is None:
-                return _unavailable("Codex's session record of the thread was not found.")
-            return _unavailable("Codex's session record never showed the turn ending.")
-        await asyncio.sleep(_POLL_SECONDS)
+    return await poll_turn_model_calls(
+        lambda: _read_file(thread_id, native_turn_id, turn_id, reported_path, redaction_patterns),
+        label="Codex",
+        session_id=thread_id,
+        missing_reason="Codex's session record of the thread was not found.",
+        wait_seconds=_WAIT_SECONDS,
+        poll_seconds=_POLL_SECONDS,
+    )

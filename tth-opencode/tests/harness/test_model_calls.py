@@ -296,3 +296,43 @@ async def test_v1_db_read_through_adapter(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert report.status is TurnModelCallsStatus.RECORDED
     assert report.capture is not None
     assert len(report.capture.calls) == 1
+
+
+def test_v1_unfinished_tool_calls_turn_returns_none() -> None:
+    messages: list[tuple[str, dict[str, Any], list[dict[str, Any]]]] = [
+        (
+            "msg_u1",
+            {"role": "user", "time": {"created": 1787250791000}},
+            [{"type": "text", "text": "Run echo"}],
+        ),
+        (
+            "msg_a1",
+            {
+                "role": "assistant",
+                "parentID": "msg_u1",
+                "providerID": "opencode",
+                "modelID": "big-pickle",
+                "time": {"created": 1787250792000, "completed": 1787250795000},
+                "tokens": {"input": 1000, "output": 50},
+            },
+            [
+                {
+                    "type": "tool",
+                    "callID": "call-1",
+                    "tool": "bash",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "echo hi"},
+                        "output": "hi",
+                    },
+                },
+                {"type": "step-finish", "reason": "tool-calls"},
+            ],
+        ),
+    ]
+    assert (
+        mc.read_v1_turn_model_calls(
+            messages, target_message_ids=frozenset({"msg_u1"}), turn_id=uuid4()
+        )
+        is None
+    )

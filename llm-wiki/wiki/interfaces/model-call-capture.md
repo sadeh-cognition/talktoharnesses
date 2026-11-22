@@ -10,7 +10,7 @@ tags:
   - capability/http
   - status/implemented
 last_verified: 2026-11-22
-verified_against_commit: c67f05d
+verified_against_commit: c9a4ee22c0ab60b51ec959b5e5f3eb0dc0bc769c
 ---
 
 # Model Call Capture
@@ -177,7 +177,9 @@ sections) a call not recorded is 404 `not_found`.
 ## Implementation evidence
 
 `tth-types/src/tth_types/model_calls.py`, `tth-types/src/tth_types/adapter.py`,
-every split's `api.py`, `tth-codex/src/tth_codex/harness/rollout.py`,
+every split's `api.py`, `shared/model_calls.py` (vendored across all splits),
+`shared/protobuf.py` (vendored in Antigravity and Cursor),
+`tth-codex/src/tth_codex/harness/rollout.py`,
 `tth-claude/src/tth_claude/harness/model_calls.py`,
 `tth-antigravity/src/tth_antigravity/harness/model_calls.py`,
 `tth-grok/src/tth_grok/harness/model_calls.py`,
@@ -213,7 +215,8 @@ Codex 0.169.0 in `tth-codex/tests/harness/data/`),
 `tth-muse/tests/test_model_calls.py`, the split route tests in
 `tth-codex/tests/test_split_api.py`, `tth-claude/tests/test_split_api.py`,
 `tth-grok/tests/test_split_api.py` and the other splits' copies, and the
-`model calls` step (`check_model_calls`) in `tests/live/gate.py`.
+`model calls` step (`check_model_calls` in `tests/live/model_calls.py`, called
+from `tests/live/gate.py`).
 
 In the 2026-11-22 live sandbox gate run (against private tag `model-calls`),
 the `model calls` step verified recorded captures and create-turn token section

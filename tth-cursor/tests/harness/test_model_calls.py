@@ -193,7 +193,7 @@ async def test_adapter_reads_redacted_calls_and_handles_missing_and_corrupt(
     assert unknown.status is TurnModelCallsStatus.UNAVAILABLE
 
     t0 = uuid4()
-    adapter._turn_indices[t0] = 0
+    adapter._turns.begin(t0)
 
     async def _write_late() -> None:
         await asyncio.sleep(0.03)
@@ -212,7 +212,8 @@ async def test_adapter_reads_redacted_calls_and_handles_missing_and_corrupt(
     # Fallback chats/<hash>/<session_id>/store.db path also works
     _write_store_db(tmp_path, "cur-chat-2", _sample_messages(), location="chats")
     t1 = uuid4()
-    adapter._turn_indices[t1] = 0
+    adapter._turns.reset()
+    adapter._turns.begin(t1)
     chat_report = await adapter.turn_model_calls(_session("cur-chat-2"), t1)
     assert chat_report.status is TurnModelCallsStatus.RECORDED
 
@@ -221,6 +222,19 @@ async def test_adapter_reads_redacted_calls_and_handles_missing_and_corrupt(
     bad.parent.mkdir(parents=True)
     bad.write_bytes(b"corrupt")
     t_bad = uuid4()
-    adapter._turn_indices[t_bad] = 0
+    adapter._turns.reset()
+    adapter._turns.begin(t_bad)
     corrupt = await adapter.turn_model_calls(_session("bad-sess"), t_bad)
     assert corrupt.status is TurnModelCallsStatus.UNAVAILABLE
+
+
+def test_list_formatted_user_info_is_not_counted_as_a_turn() -> None:
+    messages = [
+        {"role": "system", "content": "You are Cursor."},
+        {"role": "user", "content": [{"type": "text", "text": "<user_info>\nLinux\n</user_info>"}]},
+        {"role": "user", "content": [{"type": "text", "text": "<user_query>\nhi\n</user_query>"}]},
+        {"role": "assistant", "id": "m1", "content": [{"type": "text", "text": "hello"}]},
+    ]
+    capture = mc.read_turn_model_calls(messages, turn_index=0, turn_id=uuid4())
+    assert capture is not None
+    assert len(capture.calls) == 1

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from collections.abc import Sequence
 from pathlib import Path
 from uuid import uuid4
 
@@ -87,7 +88,7 @@ def _planner_step(
     reasoning: int | None = None,
     thinking: str | None = None,
     reply: str | None = None,
-    tool_calls: list[tuple[str, str, str]] = (),  # type: ignore[assignment]
+    tool_calls: Sequence[tuple[str, str, str]] = (),
     status: int = 3,
 ) -> tuple[int, int, int, bytes, bytes]:
     meta = (
@@ -266,7 +267,7 @@ async def test_adapter_reads_turn_and_handles_missing_and_corrupt_stores(
 
     # Missing store
     t0 = uuid4()
-    adapter._turn_indices[t0] = 0
+    adapter._turns.begin(t0)
     missing = await adapter.turn_model_calls(session, t0)
     assert missing.status is TurnModelCallsStatus.UNAVAILABLE
     assert missing.reason and "not found" in missing.reason
@@ -305,6 +306,31 @@ async def test_adapter_reads_turn_and_handles_missing_and_corrupt_stores(
     bad.write_bytes(b"not a sqlite db")
     bad_session = _session("bad-sess")
     t_bad = uuid4()
-    adapter._turn_indices[t_bad] = 0
+    adapter._turns.reset()
+    adapter._turns.begin(t_bad)
     corrupt = await adapter.turn_model_calls(bad_session, t_bad)
     assert corrupt.status is TurnModelCallsStatus.UNAVAILABLE
+
+
+def test_unfinished_tool_call_turn_returns_none() -> None:
+    steps = [
+        _user_step(0, "Read a.txt", 1700000000),
+        _planner_step(
+            1,
+            created_s=1700000001,
+            completed_s=1700000004,
+            response_id="resp-1",
+            fresh_input=100,
+            output=20,
+            tool_calls=[("c1", "read_file", json.dumps({"path": "a.txt"}))],
+            status=3,
+        ),
+    ]
+    assert mc.read_turn_model_calls(steps, [], turn_index=0, turn_id=uuid4()) is None
+
+
+def test_corrupt_protobuf_step_raises_value_error() -> None:
+    # Truncated length-delimited field must raise instead of silently decoding empty.
+    bad_steps = [(0, 14, 3, b"\x0a\x10short", b"")]
+    with pytest.raises(ValueError, match="truncated protobuf"):
+        mc.read_turn_model_calls(bad_steps, [], turn_index=0, turn_id=uuid4())

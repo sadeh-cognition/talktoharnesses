@@ -177,7 +177,7 @@ async def test_adapter_reads_redacted_calls_and_handles_missing_and_corrupt(
     assert unknown.status is TurnModelCallsStatus.UNAVAILABLE
 
     t0 = uuid4()
-    adapter._turn_indices[t0] = 0
+    adapter._turns.begin(t0)
 
     async def _write_late() -> None:
         await asyncio.sleep(0.03)
@@ -218,6 +218,38 @@ async def test_adapter_reads_redacted_calls_and_handles_missing_and_corrupt(
     (bad_dir / "events.jsonl").write_text("{bad\n", encoding="utf-8")
     (bad_dir / "chat_history.jsonl").write_text("{bad\n", encoding="utf-8")
     t_bad = uuid4()
-    adapter._turn_indices[t_bad] = 0
+    adapter._turns.reset()
+    adapter._turns.begin(t_bad)
     corrupt = await adapter.turn_model_calls(_session("bad-sess"), t_bad)
     assert corrupt.status is TurnModelCallsStatus.UNAVAILABLE
+
+
+def test_aborted_earlier_turn_loop_does_not_shift_later_turn_alignment() -> None:
+    chat = [
+        {"type": "system", "content": "You are Grok."},
+        {
+            "type": "user",
+            "content": [{"type": "text", "text": "<user_query>\nfail\n</user_query>"}],
+        },
+        # Turn 0 aborted before writing an assistant row; turn 1 succeeded.
+        {"type": "user", "content": [{"type": "text", "text": "<user_query>\nok\n</user_query>"}]},
+        {"type": "assistant", "content": "done", "model_id": "grok-4.7-build"},
+    ]
+    events = [
+        {"ts": "2026-10-31T10:00:00Z", "type": "turn_started", "turn_number": 0, "model_id": "m0"},
+        {"ts": "2026-10-31T10:00:01Z", "type": "loop_started", "loop_index": 0},
+        {"ts": "2026-10-31T10:00:02Z", "type": "turn_ended", "outcome": "failed"},
+        {"ts": "2026-10-31T10:00:10Z", "type": "turn_started", "turn_number": 1, "model_id": "m1"},
+        {"ts": "2026-10-31T10:00:11Z", "type": "loop_started", "loop_index": 0},
+        {"ts": "2026-10-31T10:00:12Z", "type": "turn_ended", "outcome": "completed"},
+    ]
+    # usage.json only recorded turnNumber=1 -> must not attach turn 1 usage to turn_index=1.
+    usage_doc = {"turns": [{"turnNumber": 1, "modelCalls": 1, "inputTokens": 999}]}
+    capture = mc.read_turn_model_calls(
+        chat, events, turn_index=1, turn_id=uuid4(), usage_doc=usage_doc
+    )
+    assert capture is not None
+    assert len(capture.calls) == 1
+    assert capture.calls[0].sent_at is not None
+    assert capture.calls[0].sent_at.second == 11
+    assert capture.calls[0].usage is None

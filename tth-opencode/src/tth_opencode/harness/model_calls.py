@@ -18,32 +18,40 @@ definitions are absent as well, so ``unrecorded`` reports whichever of
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
-import logging
 import os
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
 from tth_types.model_calls import (
-    ModelCall,
     ModelCallUsage,
-    PromptSection,
     PromptSectionKind,
     TurnModelCallsCapture,
     TurnModelCallsReport,
-    TurnModelCallsStatus,
-    section_digest,
 )
 from tth_types.usage import input_with_cache_reads
 
-from tth_opencode.shared.redaction import redact_value
+from tth_opencode.shared.model_calls import (
+    POLL_SECONDS,
+    WAIT_SECONDS,
+    CallDraft,
+    SectionEntry,
+    as_int,
+    as_list,
+    as_mapping,
+    as_str,
+    build_capture,
+    make_section,
+    parse_epoch_timestamp,
+    poll_turn_model_calls,
+    to_json,
+)
 
 __all__ = [
     "await_turn_model_calls",
@@ -52,10 +60,9 @@ __all__ = [
     "read_v2_turn_model_calls",
 ]
 
-logger = logging.getLogger(__name__)
-
-_WAIT_SECONDS = 3.0
-_POLL_SECONDS = 0.25
+_WAIT_SECONDS = WAIT_SECONDS
+_POLL_SECONDS = POLL_SECONDS
+_TOOL_CONTINUE_REASONS = frozenset({"tool-calls", "tool_calls", "tool-use", "tool_use"})
 
 
 def opencode_db_path() -> Path:
@@ -65,53 +72,19 @@ def opencode_db_path() -> Path:
     return base / "opencode" / "opencode.db"
 
 
-# --- JSON helpers ------------------------------------------------------------
-
-
-def _mapping(value: object) -> dict[str, Any] | None:
-    if not isinstance(value, dict):
-        return None
-    return {str(key): item for key, item in cast(dict[object, object], value).items()}
-
-
-def _items(value: object) -> list[object]:
-    return list(cast(list[object], value)) if isinstance(value, list) else []
-
-
-def _int(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def _str(value: object) -> str | None:
-    return value if isinstance(value, str) else None
-
-
 def _ms_timestamp(value: object) -> datetime | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
-        with contextlib.suppress(OverflowError, OSError, ValueError):
-            return datetime.fromtimestamp(value / 1000.0, tz=UTC)
-    return None
-
-
-def _json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False)
-
-
-def _section(kind: PromptSectionKind, role: str | None, title: str, text: str) -> PromptSection:
-    return PromptSection(
-        digest=section_digest(kind, role, text), kind=kind, role=role, title=title, text=text
-    )
+    return parse_epoch_timestamp(value, scale=1000.0)
 
 
 def _parse_tokens(tokens: Mapping[str, Any] | None) -> ModelCallUsage | None:
     if not tokens:
         return None
-    cache = _mapping(tokens.get("cache")) or {}
-    cached = _int(cache.get("read"))
+    cache = as_mapping(tokens.get("cache")) or {}
+    cached = as_int(cache.get("read"))
     input_tokens = input_with_cache_reads(tokens.get("input"), cached)
-    output_tokens = _int(tokens.get("output"))
-    reasoning = _int(tokens.get("reasoning"))
-    total_tokens = _int(tokens.get("total"))
+    output_tokens = as_int(tokens.get("output"))
+    reasoning = as_int(tokens.get("reasoning"))
+    total_tokens = as_int(tokens.get("total"))
     if all(v is None for v in (input_tokens, cached, output_tokens, reasoning, total_tokens)):
         return None
     return ModelCallUsage(
@@ -123,46 +96,104 @@ def _parse_tokens(tokens: Mapping[str, Any] | None) -> ModelCallUsage | None:
     )
 
 
+def _is_zero_usage(usage: ModelCallUsage | None) -> bool:
+    return usage is not None and (usage.input_tokens or 0) == 0 and (usage.output_tokens or 0) == 0
+
+
+def _format_model(provider_id: str | None, model_id: str | None) -> str | None:
+    return f"{provider_id}/{model_id}" if provider_id and model_id else model_id
+
+
 def _tool_output_text(state: Mapping[str, Any]) -> str | None:
-    status = _str(state.get("status"))
+    status = as_str(state.get("status"))
     if status not in {"completed", "error"}:
         return None
-    output = _str(state.get("output"))
+    output = as_str(state.get("output"))
     if output is not None:
         return output
-    error = _str(state.get("error"))
+    error = as_str(state.get("error"))
     if error is not None:
         return error
     content = state.get("content")
     if isinstance(content, list):
         parts = [
             text
-            for raw in _items(content)
-            if (block := _mapping(raw)) is not None
-            and (text := _str(block.get("text"))) is not None
+            for raw in as_list(content)
+            if (block := as_mapping(raw)) is not None
+            and (text := as_str(block.get("text"))) is not None
         ]
         if parts:
             return "\n".join(parts)
-    metadata = _mapping(state.get("metadata"))
+    metadata = as_mapping(state.get("metadata"))
     if metadata is not None and isinstance(metadata.get("output"), str):
         return cast(str, metadata["output"])
     return ""
 
 
-@dataclass(frozen=True, slots=True)
-class _Entry:
-    section: PromptSection
-    recorded_at: datetime | None
+def _append_assistant_parts(
+    history: list[SectionEntry],
+    parts: Sequence[Mapping[str, Any]],
+    *,
+    recorded_at: datetime | None,
+    v2_schema: bool,
+) -> None:
+    """Append an assistant call's reasoning, text, tool call and output parts to ``history``."""
+    for part in parts:
+        ptype = part.get("type")
+        if ptype == "reasoning" and (text := as_str(part.get("text"))):
+            history.append(
+                SectionEntry(
+                    make_section(PromptSectionKind.REASONING, "assistant", "Reasoning", text),
+                    recorded_at=recorded_at,
+                )
+            )
+        elif ptype == "text" and (text := as_str(part.get("text"))):
+            history.append(
+                SectionEntry(
+                    make_section(PromptSectionKind.MESSAGE, "assistant", "Assistant message", text),
+                    recorded_at=recorded_at,
+                )
+            )
+        elif ptype == "tool":
+            name = as_str(part.get("name" if v2_schema else "tool")) or "tool"
+            call_id = as_str(part.get("id" if v2_schema else "callID"))
+            state = as_mapping(part.get("state")) or {}
+            sent: dict[str, Any] = {"name": name}
+            if call_id:
+                sent["call_id"] = call_id
+            if state.get("input") is not None:
+                sent["input"] = state["input"]
+            history.append(
+                SectionEntry(
+                    make_section(PromptSectionKind.TOOL_CALL, "assistant", name, to_json(sent)),
+                    recorded_at=recorded_at,
+                )
+            )
+            output = _tool_output_text(state)
+            if output is not None:
+                if v2_schema:
+                    part_time = as_mapping(part.get("time")) or {}
+                    out_at = _ms_timestamp(part_time.get("completed")) or recorded_at
+                else:
+                    tool_time = as_mapping(state.get("time")) or {}
+                    out_at = _ms_timestamp(tool_time.get("end")) or recorded_at
+                history.append(
+                    SectionEntry(
+                        make_section(
+                            PromptSectionKind.TOOL_OUTPUT, "tool", f"{name} output", output
+                        ),
+                        recorded_at=out_at,
+                    )
+                )
 
 
 @dataclass(slots=True)
 class _Call:
     belongs_to_turn: bool
-    input: tuple[_Entry, ...]
-    model: str | None
-    sent_at: datetime | None
-    completed_at: datetime | None
-    usage: ModelCallUsage | None
+    draft: CallDraft
+    completed: bool = False
+    finish_reason: str | None = None
+    has_tool_call: bool = False
 
 
 # --- v1 reader (message + part tables) ---------------------------------------
@@ -173,161 +204,109 @@ def read_v1_turn_model_calls(
     *,
     target_message_ids: frozenset[str],
     turn_id: UUID,
+    redaction_patterns: tuple[str, ...] = (),
 ) -> TurnModelCallsCapture | None:
     """Reconstruct model calls for ``target_message_ids`` from OpenCode v1
     ``(message_id, message_data, part_datas)`` tuples."""
-    history: list[_Entry] = []
+    history: list[SectionEntry] = []
     calls: list[_Call] = []
     saw_target_user = False
+    saw_later_user = False
 
     for msg_id, data, parts in messages:
-        role = _str(data.get("role")) or ""
-        time_map = _mapping(data.get("time")) or {}
+        role = as_str(data.get("role")) or ""
+        time_map = as_mapping(data.get("time")) or {}
         created_at = _ms_timestamp(time_map.get("created"))
         completed_at = _ms_timestamp(time_map.get("completed"))
 
         if role == "user":
             if msg_id in target_message_ids:
                 saw_target_user = True
+            elif saw_target_user:
+                saw_later_user = True
             for part in parts:
-                if part.get("type") == "text" and (text := _str(part.get("text"))):
+                if part.get("type") == "text" and (text := as_str(part.get("text"))):
                     history.append(
-                        _Entry(
-                            section=_section(
-                                PromptSectionKind.MESSAGE, "user", "User message", text
-                            ),
+                        SectionEntry(
+                            make_section(PromptSectionKind.MESSAGE, "user", "User message", text),
                             recorded_at=created_at,
                         )
                     )
         elif role == "assistant":
-            parent_id = _str(data.get("parentID"))
+            parent_id = as_str(data.get("parentID"))
             belongs = parent_id in target_message_ids if parent_id else False
             step_finish = next((p for p in reversed(parts) if p.get("type") == "step-finish"), None)
             content_parts = [p for p in parts if p.get("type") in {"reasoning", "text", "tool"}]
-            usage = _parse_tokens(_mapping(data.get("tokens")))
+            usage = _parse_tokens(as_mapping(data.get("tokens")))
             if usage is None and step_finish is not None:
-                usage = _parse_tokens(_mapping(step_finish.get("tokens")))
-            # Skip empty trailing assistant placeholders with no content and zero usage.
-            is_zero = (
-                usage is not None
-                and (usage.input_tokens or 0) == 0
-                and (usage.output_tokens or 0) == 0
-            )
-            if not content_parts and step_finish is None and (usage is None or is_zero):
+                usage = _parse_tokens(as_mapping(step_finish.get("tokens")))
+            if (
+                not content_parts
+                and step_finish is None
+                and (usage is None or _is_zero_usage(usage))
+            ):
                 continue
 
-            provider_id = _str(data.get("providerID"))
-            model_id = _str(data.get("modelID"))
-            model = f"{provider_id}/{model_id}" if provider_id and model_id else model_id
-
-            input_entries = tuple(history)
-            sent_at = created_at or max(
-                (entry.recorded_at for entry in input_entries if entry.recorded_at is not None),
-                default=None,
-            )
+            model = _format_model(as_str(data.get("providerID")), as_str(data.get("modelID")))
+            finish_reason = (
+                as_str(step_finish.get("reason")) if step_finish is not None else None
+            ) or as_str(data.get("finish"))
             calls.append(
                 _Call(
                     belongs_to_turn=belongs,
-                    input=input_entries,
-                    model=model,
-                    sent_at=sent_at,
-                    completed_at=completed_at,
-                    usage=usage,
+                    draft=CallDraft(
+                        input=tuple(history),
+                        model=model,
+                        sent_at=created_at,
+                        completed_at=completed_at,
+                        usage=usage,
+                    ),
+                    completed=(completed_at is not None or step_finish is not None),
+                    finish_reason=finish_reason,
+                    has_tool_call=any(p.get("type") == "tool" for p in content_parts),
                 )
             )
-
-            for part in content_parts:
-                ptype = part.get("type")
-                if ptype == "reasoning" and (text := _str(part.get("text"))):
-                    history.append(
-                        _Entry(
-                            section=_section(
-                                PromptSectionKind.REASONING, "assistant", "Reasoning", text
-                            ),
-                            recorded_at=completed_at or created_at,
-                        )
-                    )
-                elif ptype == "text" and (text := _str(part.get("text"))):
-                    history.append(
-                        _Entry(
-                            section=_section(
-                                PromptSectionKind.MESSAGE, "assistant", "Assistant message", text
-                            ),
-                            recorded_at=completed_at or created_at,
-                        )
-                    )
-                elif ptype == "tool":
-                    name = _str(part.get("tool")) or "tool"
-                    call_id = _str(part.get("callID"))
-                    state = _mapping(part.get("state")) or {}
-                    sent: dict[str, Any] = {"name": name}
-                    if call_id:
-                        sent["call_id"] = call_id
-                    if state.get("input") is not None:
-                        sent["input"] = state["input"]
-                    history.append(
-                        _Entry(
-                            section=_section(
-                                PromptSectionKind.TOOL_CALL, "assistant", name, _json(sent)
-                            ),
-                            recorded_at=completed_at or created_at,
-                        )
-                    )
-                    output = _tool_output_text(state)
-                    if output is not None:
-                        tool_time = _mapping(state.get("time")) or {}
-                        out_at = _ms_timestamp(tool_time.get("end")) or completed_at or created_at
-                        history.append(
-                            _Entry(
-                                section=_section(
-                                    PromptSectionKind.TOOL_OUTPUT,
-                                    "tool",
-                                    f"{name} output",
-                                    output,
-                                ),
-                                recorded_at=out_at,
-                            )
-                        )
+            _append_assistant_parts(
+                history, content_parts, recorded_at=completed_at or created_at, v2_schema=False
+            )
 
     if not saw_target_user:
         return None
     turn_calls = [c for c in calls if c.belongs_to_turn]
     if not turn_calls:
         return None
-    return _finalize_capture(
+    last = turn_calls[-1]
+    if not saw_later_user and (
+        not last.completed
+        or last.finish_reason in _TOOL_CONTINUE_REASONS
+        or (last.finish_reason is None and last.has_tool_call)
+    ):
+        return None
+    return build_capture(
         turn_id,
-        turn_calls,
+        [c.draft for c in turn_calls],
         unrecorded=(PromptSectionKind.INSTRUCTIONS, PromptSectionKind.TOOLS),
+        redaction_patterns=redaction_patterns,
     )
 
 
 # --- v2 reader (session_message + instruction_blob tables) -------------------
 
 
-def _instruction_sections(
-    instructions: Mapping[str, Any],
-) -> tuple[list[_Entry], bool]:
-    entries: list[_Entry] = []
+def _instruction_sections(instructions: Mapping[str, Any]) -> tuple[list[SectionEntry], bool]:
+    entries: list[SectionEntry] = []
     has_tools = False
     for key, value in instructions.items():
         if value is None:
             continue
-        text = value if isinstance(value, str) else _json(value)
+        text = value if isinstance(value, str) else to_json(value)
         if key == "core/codemode":
             has_tools = True
-            entries.append(
-                _Entry(
-                    section=_section(PromptSectionKind.TOOLS, None, "Tools", text),
-                    recorded_at=None,
-                )
-            )
+            entries.append(SectionEntry(make_section(PromptSectionKind.TOOLS, None, "Tools", text)))
         else:
             title = key.split("/", 1)[-1].replace("-", " ").replace("_", " ").capitalize()
             entries.append(
-                _Entry(
-                    section=_section(PromptSectionKind.MESSAGE, "system", title, text),
-                    recorded_at=None,
-                )
+                SectionEntry(make_section(PromptSectionKind.MESSAGE, "system", title, text))
             )
     return entries, has_tools
 
@@ -338,10 +317,11 @@ def read_v2_turn_model_calls(
     target_message_ids: frozenset[str],
     turn_id: UUID,
     instructions: Mapping[str, Any] | None = None,
+    redaction_patterns: tuple[str, ...] = (),
 ) -> TurnModelCallsCapture | None:
     """Reconstruct model calls for ``target_message_ids`` from OpenCode v2
     ``(id, type, data)`` rows."""
-    history: list[_Entry] = []
+    history: list[SectionEntry] = []
     has_tools = False
     if instructions:
         inst_entries, has_tools = _instruction_sections(instructions)
@@ -353,7 +333,7 @@ def read_v2_turn_model_calls(
     target_ended = False
 
     for msg_id, mtype, data in rows:
-        time_map = _mapping(data.get("time")) or {}
+        time_map = as_mapping(data.get("time")) or {}
         created_at = _ms_timestamp(time_map.get("created"))
         completed_at = _ms_timestamp(time_map.get("completed"))
 
@@ -364,11 +344,11 @@ def read_v2_turn_model_calls(
             elif in_target:
                 in_target = False
                 target_ended = True
-            text = _str(data.get("text"))
+            text = as_str(data.get("text"))
             if text:
                 history.append(
-                    _Entry(
-                        section=_section(PromptSectionKind.MESSAGE, "user", "User message", text),
+                    SectionEntry(
+                        make_section(PromptSectionKind.MESSAGE, "user", "User message", text),
                         recorded_at=created_at,
                     )
                 )
@@ -377,97 +357,33 @@ def read_v2_turn_model_calls(
                 target_ended = True
                 in_target = False
         elif mtype == "assistant":
-            content = _items(data.get("content"))
-            usage = _parse_tokens(_mapping(data.get("tokens")))
-            finish = _str(data.get("finish"))
-            is_zero = (
-                usage is not None
-                and (usage.input_tokens or 0) == 0
-                and (usage.output_tokens or 0) == 0
-            )
-            if not content and finish is None and (usage is None or is_zero):
+            content_parts = [
+                p for raw in as_list(data.get("content")) if (p := as_mapping(raw)) is not None
+            ]
+            usage = _parse_tokens(as_mapping(data.get("tokens")))
+            finish = as_str(data.get("finish"))
+            if not content_parts and finish is None and (usage is None or _is_zero_usage(usage)):
                 continue
 
-            model_map = _mapping(data.get("model")) or {}
-            provider_id = _str(model_map.get("providerID"))
-            model_id = _str(model_map.get("id"))
-            model = f"{provider_id}/{model_id}" if provider_id and model_id else model_id
-
-            input_entries = tuple(history)
-            sent_at = created_at or max(
-                (entry.recorded_at for entry in input_entries if entry.recorded_at is not None),
-                default=None,
-            )
+            model_map = as_mapping(data.get("model")) or {}
+            model = _format_model(as_str(model_map.get("providerID")), as_str(model_map.get("id")))
             calls.append(
                 _Call(
                     belongs_to_turn=in_target,
-                    input=input_entries,
-                    model=model,
-                    sent_at=sent_at,
-                    completed_at=completed_at,
-                    usage=usage,
+                    draft=CallDraft(
+                        input=tuple(history),
+                        model=model,
+                        sent_at=created_at,
+                        completed_at=completed_at,
+                        usage=usage,
+                    ),
                 )
             )
             if in_target and finish == "stop":
                 target_ended = True
-
-            for raw in content:
-                part = _mapping(raw)
-                if part is None:
-                    continue
-                ptype = part.get("type")
-                if ptype == "reasoning" and (text := _str(part.get("text"))):
-                    history.append(
-                        _Entry(
-                            section=_section(
-                                PromptSectionKind.REASONING, "assistant", "Reasoning", text
-                            ),
-                            recorded_at=completed_at or created_at,
-                        )
-                    )
-                elif ptype == "text" and (text := _str(part.get("text"))):
-                    history.append(
-                        _Entry(
-                            section=_section(
-                                PromptSectionKind.MESSAGE, "assistant", "Assistant message", text
-                            ),
-                            recorded_at=completed_at or created_at,
-                        )
-                    )
-                elif ptype == "tool":
-                    name = _str(part.get("name")) or "tool"
-                    call_id = _str(part.get("id"))
-                    state = _mapping(part.get("state")) or {}
-                    sent: dict[str, Any] = {"name": name}
-                    if call_id:
-                        sent["call_id"] = call_id
-                    if state.get("input") is not None:
-                        sent["input"] = state["input"]
-                    history.append(
-                        _Entry(
-                            section=_section(
-                                PromptSectionKind.TOOL_CALL, "assistant", name, _json(sent)
-                            ),
-                            recorded_at=completed_at or created_at,
-                        )
-                    )
-                    output = _tool_output_text(state)
-                    if output is not None:
-                        part_time = _mapping(part.get("time")) or {}
-                        out_at = (
-                            _ms_timestamp(part_time.get("completed")) or completed_at or created_at
-                        )
-                        history.append(
-                            _Entry(
-                                section=_section(
-                                    PromptSectionKind.TOOL_OUTPUT,
-                                    "tool",
-                                    f"{name} output",
-                                    output,
-                                ),
-                                recorded_at=out_at,
-                            )
-                        )
+            _append_assistant_parts(
+                history, content_parts, recorded_at=completed_at or created_at, v2_schema=True
+            )
 
     if not saw_target:
         return None
@@ -479,36 +395,11 @@ def read_v2_turn_model_calls(
         if has_tools
         else (PromptSectionKind.INSTRUCTIONS, PromptSectionKind.TOOLS)
     )
-    return _finalize_capture(turn_id, turn_calls, unrecorded=unrecorded)
-
-
-def _finalize_capture(
-    turn_id: UUID,
-    turn_calls: list[_Call],
-    *,
-    unrecorded: tuple[PromptSectionKind, ...],
-) -> TurnModelCallsCapture:
-    sections: dict[str, PromptSection] = {}
-    out_calls: list[ModelCall] = []
-    for call in turn_calls:
-        for entry in call.input:
-            sections.setdefault(entry.section.digest, entry.section)
-        out_calls.append(
-            ModelCall(
-                index=len(out_calls),
-                response_id=None,
-                model=call.model,
-                sent_at=call.sent_at,
-                completed_at=call.completed_at,
-                input=tuple(entry.section.digest for entry in call.input),
-                usage=call.usage,
-            )
-        )
-    return TurnModelCallsCapture(
-        turn_id=turn_id,
-        calls=tuple(out_calls),
-        sections=tuple(sections.values()),
+    return build_capture(
+        turn_id,
+        [c.draft for c in turn_calls],
         unrecorded=unrecorded,
+        redaction_patterns=redaction_patterns,
     )
 
 
@@ -530,7 +421,7 @@ def _load_v2_instructions(con: sqlite3.Connection, session_id: str) -> dict[str,
     ).fetchone()
     if not row or not isinstance(row[0], str):
         return {}
-    mapping = _mapping(json.loads(row[0]))
+    mapping = as_mapping(json.loads(row[0]))
     if not mapping:
         return {}
     result: dict[str, Any] = {}
@@ -565,22 +456,17 @@ def _read_db(
                 (session_id,),
             ).fetchall()
             if v2_raw:
-                rows: list[tuple[str, str, Mapping[str, Any]]] = []
-                for mid, mtype, raw_data in v2_raw:
-                    parsed = _mapping(json.loads(raw_data)) or {}
-                    if redaction_patterns:
-                        parsed = cast(dict[str, Any], redact_value(parsed, redaction_patterns))
-                    rows.append((str(mid), str(mtype), parsed))
+                rows: list[tuple[str, str, Mapping[str, Any]]] = [
+                    (str(mid), str(mtype), as_mapping(json.loads(raw_data)) or {})
+                    for mid, mtype, raw_data in v2_raw
+                ]
                 instructions = _load_v2_instructions(con, session_id)
-                if instructions and redaction_patterns:
-                    instructions = cast(
-                        dict[str, Any], redact_value(instructions, redaction_patterns)
-                    )
                 return True, read_v2_turn_model_calls(
                     rows,
                     target_message_ids=target_message_ids,
                     turn_id=turn_id,
                     instructions=instructions,
+                    redaction_patterns=redaction_patterns,
                 )
 
         if _table_exists(con, "message") and _table_exists(con, "part"):
@@ -596,28 +482,24 @@ def _read_db(
                 ).fetchall()
                 parts_by_msg: dict[str, list[Mapping[str, Any]]] = {}
                 for mid, raw_part in part_rows:
-                    parsed_part = _mapping(json.loads(raw_part)) or {}
-                    if redaction_patterns:
-                        parsed_part = cast(
-                            dict[str, Any], redact_value(parsed_part, redaction_patterns)
-                        )
-                    parts_by_msg.setdefault(str(mid), []).append(parsed_part)
-                v1_messages: list[tuple[str, Mapping[str, Any], list[Mapping[str, Any]]]] = []
-                for mid, raw_msg in msg_rows:
-                    parsed_msg = _mapping(json.loads(raw_msg)) or {}
-                    if redaction_patterns:
-                        parsed_msg = cast(
-                            dict[str, Any], redact_value(parsed_msg, redaction_patterns)
-                        )
-                    v1_messages.append((str(mid), parsed_msg, parts_by_msg.get(str(mid), [])))
+                    parts_by_msg.setdefault(str(mid), []).append(
+                        as_mapping(json.loads(raw_part)) or {}
+                    )
+                v1_messages: list[tuple[str, Mapping[str, Any], list[Mapping[str, Any]]]] = [
+                    (
+                        str(mid),
+                        as_mapping(json.loads(raw_msg)) or {},
+                        parts_by_msg.get(str(mid), []),
+                    )
+                    for mid, raw_msg in msg_rows
+                ]
                 return True, read_v1_turn_model_calls(
-                    v1_messages, target_message_ids=target_message_ids, turn_id=turn_id
+                    v1_messages,
+                    target_message_ids=target_message_ids,
+                    turn_id=turn_id,
+                    redaction_patterns=redaction_patterns,
                 )
     return True, None
-
-
-def _unavailable(reason: str) -> TurnModelCallsReport:
-    return TurnModelCallsReport(status=TurnModelCallsStatus.UNAVAILABLE, reason=reason)
 
 
 async def await_turn_model_calls(
@@ -630,20 +512,12 @@ async def await_turn_model_calls(
 ) -> TurnModelCallsReport:
     """The model calls of an ended OpenCode turn, read from ``opencode.db``."""
     target = frozenset(mid for mid in message_ids if mid)
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _WAIT_SECONDS
-    while True:
-        try:
-            found, capture = await asyncio.to_thread(
-                _read_db, session_id, target, turn_id, redaction_patterns, db_path
-            )
-        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
-            logger.warning("opencode store for session %s could not be read: %s", session_id, exc)
-            return _unavailable("OpenCode's session record could not be read.")
-        if capture is not None:
-            return TurnModelCallsReport(status=TurnModelCallsStatus.RECORDED, capture=capture)
-        if loop.time() >= deadline:
-            if not found:
-                return _unavailable("OpenCode's session store was not found.")
-            return _unavailable("OpenCode's session record never showed the turn ending.")
-        await asyncio.sleep(_POLL_SECONDS)
+    return await poll_turn_model_calls(
+        lambda: _read_db(session_id, target, turn_id, redaction_patterns, db_path),
+        label="OpenCode",
+        session_id=session_id,
+        missing_reason="OpenCode's session store was not found.",
+        read_errors=(OSError, ValueError, TypeError, KeyError, sqlite3.Error),
+        wait_seconds=_WAIT_SECONDS,
+        poll_seconds=_POLL_SECONDS,
+    )

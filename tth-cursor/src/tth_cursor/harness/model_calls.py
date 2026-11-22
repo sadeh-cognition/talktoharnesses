@@ -24,30 +24,37 @@ Cursor Agent does not persist tool JSON definitions or token usage in
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
-import logging
 import os
-import re
 import sqlite3
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from uuid import UUID
 
 from tth_types.model_calls import (
-    ModelCall,
-    PromptSection,
     PromptSectionKind,
     TurnModelCallsCapture,
     TurnModelCallsReport,
-    TurnModelCallsStatus,
-    section_digest,
 )
 
-from tth_cursor.shared.redaction import redact_value
+from tth_cursor.shared.model_calls import (
+    POLL_SECONDS,
+    WAIT_SECONDS,
+    CallDraft,
+    SectionEntry,
+    as_list,
+    as_mapping,
+    as_str,
+    build_capture,
+    make_section,
+    message_title,
+    poll_turn_model_calls,
+    to_json,
+)
+from tth_cursor.shared.protobuf import proto_fields
 
 __all__ = [
     "await_turn_model_calls",
@@ -57,14 +64,12 @@ __all__ = [
     "read_turn_model_calls",
 ]
 
-logger = logging.getLogger(__name__)
-
-_WAIT_SECONDS = 3.0
-_POLL_SECONDS = 0.25
-_LEADING_TAG = re.compile(r"\s*<([A-Za-z][A-Za-z0-9_\- ]{0,63})>")
+_WAIT_SECONDS = WAIT_SECONDS
+_POLL_SECONDS = POLL_SECONDS
+_SQL_BATCH_SIZE = 500
 
 
-# --- paths -------------------------------------------------------------------
+# --- paths & SQLite loading --------------------------------------------------
 
 
 def cursor_home() -> Path:
@@ -87,78 +92,53 @@ def find_store_db(session_id: str, home: Path | None = None) -> Path | None:
     return None
 
 
-# --- minimal protobuf wire reader --------------------------------------------
+def _fetch_blobs(con: sqlite3.Connection, ids: list[str]) -> dict[str, bytes]:
+    unique_ids = list(dict.fromkeys(ids))
+    blobs: dict[str, bytes] = {}
+    for start in range(0, len(unique_ids), _SQL_BATCH_SIZE):
+        batch = unique_ids[start : start + _SQL_BATCH_SIZE]
+        placeholders = ",".join("?" for _ in batch)
+        rows = con.execute(
+            f"SELECT id, data FROM blobs WHERE id IN ({placeholders})", batch
+        ).fetchall()
+        for bid, bdata in rows:
+            if bdata is not None:
+                blobs[str(bid)] = bytes(bdata)
+    return blobs
 
 
-def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
-    value = 0
-    shift = 0
-    length = len(data)
-    while pos < length:
-        byte = data[pos]
-        pos += 1
-        value |= (byte & 0x7F) << shift
-        shift += 7
-        if not (byte & 0x80):
-            return value, pos
-        if shift > 70:
-            break
-    msg = "truncated protobuf varint"
-    raise ValueError(msg)
+def _load_store(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Load only the ``latestRootBlobId`` root and the message blobs it references."""
+    with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as con:
+        row = con.execute("SELECT value FROM meta WHERE key = '0'").fetchone()
+        if not row or not isinstance(row[0], str):
+            return {}, []
+        meta = as_mapping(json.loads(bytes.fromhex(row[0]).decode("utf-8"))) or {}
+        root_id = meta.get("latestRootBlobId")
+        if not isinstance(root_id, str) or not root_id:
+            return meta, []
+        root_row = con.execute("SELECT data FROM blobs WHERE id = ?", (root_id,)).fetchone()
+        if not root_row or root_row[0] is None:
+            return meta, []
+        blob_ids = [
+            val.hex()
+            for fnum, wire, val in proto_fields(bytes(root_row[0]))
+            if fnum == 1 and wire == 2 and isinstance(val, bytes) and len(val) == 32
+        ]
+        if not blob_ids:
+            return meta, []
+        blobs = _fetch_blobs(con, blob_ids)
 
-
-def _proto_fields(data: bytes) -> list[tuple[int, int, int | bytes]]:
-    fields: list[tuple[int, int, int | bytes]] = []
-    pos = 0
-    length = len(data)
-    while pos < length:
-        key, pos = _read_varint(data, pos)
-        field_num = key >> 3
-        wire = key & 7
-        if field_num == 0:
-            break
-        if wire == 0:
-            val, pos = _read_varint(data, pos)
-            fields.append((field_num, wire, val))
-        elif wire == 1:
-            if pos + 8 > length:
-                break
-            fields.append((field_num, wire, int.from_bytes(data[pos : pos + 8], "little")))
-            pos += 8
-        elif wire == 5:
-            if pos + 4 > length:
-                break
-            fields.append((field_num, wire, int.from_bytes(data[pos : pos + 4], "little")))
-            pos += 4
-        elif wire == 2:
-            size, pos = _read_varint(data, pos)
-            if pos + size > length:
-                break
-            fields.append((field_num, wire, data[pos : pos + size]))
-            pos += size
-        else:
-            break
-    return fields
-
-
-def _root_message_blobs(
-    meta: Mapping[str, Any], blobs: Mapping[str, bytes]
-) -> list[dict[str, Any]]:
-    root_id = meta.get("latestRootBlobId")
-    if not isinstance(root_id, str) or root_id not in blobs:
-        return []
     messages: list[dict[str, Any]] = []
-    for fnum, wire, val in _proto_fields(blobs[root_id]):
-        if fnum != 1 or wire != 2 or not isinstance(val, bytes) or len(val) != 32:
-            continue
-        blob = blobs.get(val.hex())
+    for bid in blob_ids:
+        blob = blobs.get(bid)
         if blob is None:
             continue
         with contextlib.suppress(UnicodeDecodeError, ValueError):
-            parsed = _mapping(json.loads(blob.decode("utf-8")))
+            parsed = as_mapping(json.loads(blob.decode("utf-8")))
             if parsed is not None:
                 messages.append(parsed)
-    return messages
+    return meta, messages
 
 
 def count_turns(session_id: str, home: Path | None = None) -> int:
@@ -167,81 +147,44 @@ def count_turns(session_id: str, home: Path | None = None) -> int:
     if path is None:
         return 0
     try:
-        meta, messages = _load_store(path)
+        _meta, messages = _load_store(path)
     except (OSError, ValueError, sqlite3.Error):
         return 0
-    del meta
     return sum(1 for msg in messages if _is_turn_user_message(msg))
 
 
-# --- JSON helpers ------------------------------------------------------------
-
-
-def _mapping(value: object) -> dict[str, Any] | None:
-    if not isinstance(value, dict):
-        return None
-    return {str(key): item for key, item in cast(dict[object, object], value).items()}
-
-
-def _items(value: object) -> list[object]:
-    return list(cast(list[object], value)) if isinstance(value, list) else []
-
-
-def _str(value: object) -> str | None:
-    return value if isinstance(value, str) else None
-
-
-def _json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False)
-
-
-def _section(kind: PromptSectionKind, role: str | None, title: str, text: str) -> PromptSection:
-    return PromptSection(
-        digest=section_digest(kind, role, text), kind=kind, role=role, title=title, text=text
-    )
-
-
-def _message_title(role: str, text: str) -> str:
-    if "<user_query>" in text:
-        return "User message"
-    tag = _LEADING_TAG.match(text)
-    if tag is not None:
-        words = " ".join(tag.group(1).replace("_", " ").replace("-", " ").split())
-        return words[:1].upper() + words[1:]
-    return f"{role[:1].upper()}{role[1:]} message"
-
-
-def _is_turn_user_message(msg: Mapping[str, Any]) -> bool:
-    if msg.get("role") != "user":
-        return False
-    provider_opts = _mapping(msg.get("providerOptions"))
-    cursor_opts = _mapping(provider_opts.get("cursor")) if provider_opts else None
-    if cursor_opts and _str(cursor_opts.get("requestId")):
-        return True
-    if cursor_opts and "requestContextCompleteness" in cursor_opts:
-        return False
-    content = msg.get("content")
-    if isinstance(content, str):
-        return not content.lstrip().startswith("<user_info>")
-    return True
+# --- message parsing ---------------------------------------------------------
 
 
 def _user_texts(content: object) -> list[str]:
     if isinstance(content, str):
         return [content] if content else []
     texts: list[str] = []
-    for raw in _items(content):
+    for raw in as_list(content):
         if isinstance(raw, str) and raw:
             texts.append(raw)
-        elif (part := _mapping(raw)) is not None:
-            text = _str(part.get("text"))
+        elif (part := as_mapping(raw)) is not None:
+            text = as_str(part.get("text"))
             if text:
                 texts.append(text)
-            elif "image" in (_str(part.get("type")) or ""):
+            elif "image" in (as_str(part.get("type")) or ""):
                 texts.append("[image]")
             else:
-                texts.append(_json(part))
+                texts.append(to_json(part))
     return texts
+
+
+def _is_turn_user_message(msg: Mapping[str, Any]) -> bool:
+    if msg.get("role") != "user":
+        return False
+    provider_opts = as_mapping(msg.get("providerOptions"))
+    cursor_opts = as_mapping(provider_opts.get("cursor")) if provider_opts else None
+    if cursor_opts and as_str(cursor_opts.get("requestId")):
+        return True
+    if cursor_opts and "requestContextCompleteness" in cursor_opts:
+        return False
+    texts = _user_texts(msg.get("content"))
+    return not (texts and texts[0].lstrip().startswith("<user_info>"))
 
 
 def _tool_result_text(part: Mapping[str, Any]) -> str:
@@ -252,23 +195,23 @@ def _tool_result_text(part: Mapping[str, Any]) -> str:
     if isinstance(exp, list):
         texts = [
             text
-            for raw in _items(exp)
-            if (block := _mapping(raw)) is not None
-            and (text := _str(block.get("text"))) is not None
+            for raw in as_list(exp)
+            if (block := as_mapping(raw)) is not None
+            and (text := as_str(block.get("text"))) is not None
         ]
         if texts:
             return "\n".join(texts)
-    return _json(result) if result is not None else ""
+    return to_json(result) if result is not None else ""
 
 
 def _assistant_model(msg: Mapping[str, Any], fallback: str | None) -> str | None:
-    for raw in _items(msg.get("content")):
-        part = _mapping(raw)
+    for raw in as_list(msg.get("content")):
+        part = as_mapping(raw)
         if part is None:
             continue
-        provider_opts = _mapping(part.get("providerOptions"))
-        cursor_opts = _mapping(provider_opts.get("cursor")) if provider_opts else None
-        if cursor_opts and (name := _str(cursor_opts.get("modelName"))):
+        provider_opts = as_mapping(part.get("providerOptions"))
+        cursor_opts = as_mapping(provider_opts.get("cursor")) if provider_opts else None
+        if cursor_opts and (name := as_str(cursor_opts.get("modelName"))):
             return name
     return fallback if fallback and fallback != "default" else None
 
@@ -276,9 +219,7 @@ def _assistant_model(msg: Mapping[str, Any], fallback: str | None) -> str | None
 @dataclass(slots=True)
 class _Call:
     turn_index: int
-    input: tuple[PromptSection, ...]
-    model: str | None
-    response_id: str | None
+    draft: CallDraft
     has_tool_calls: bool
 
 
@@ -288,59 +229,71 @@ def read_turn_model_calls(
     turn_index: int,
     turn_id: UUID,
     fallback_model: str | None = None,
+    redaction_patterns: tuple[str, ...] = (),
 ) -> TurnModelCallsCapture | None:
     """The model calls of 0-based turn ``turn_index`` in a Cursor ``store.db``;
     None while the store does not yet show that turn completing."""
-    history: list[PromptSection] = []
+    history: list[SectionEntry] = []
     calls: list[_Call] = []
     tool_titles: dict[str, str] = {}
     has_instructions = False
     current_turn = -1
 
     for msg in messages:
-        role = _str(msg.get("role")) or ""
+        role = as_str(msg.get("role")) or ""
         if role == "system":
             for text in _user_texts(msg.get("content")):
                 has_instructions = True
                 history.append(
-                    _section(PromptSectionKind.INSTRUCTIONS, "system", "Base instructions", text)
+                    SectionEntry(
+                        make_section(
+                            PromptSectionKind.INSTRUCTIONS, "system", "Base instructions", text
+                        )
+                    )
                 )
         elif role == "user":
             if _is_turn_user_message(msg):
                 current_turn += 1
             for text in _user_texts(msg.get("content")):
+                title = message_title("user", text, user_query_tag=True)
                 history.append(
-                    _section(PromptSectionKind.MESSAGE, "user", _message_title("user", text), text)
+                    SectionEntry(make_section(PromptSectionKind.MESSAGE, "user", title, text))
                 )
         elif role == "assistant":
-            provider_opts = _mapping(msg.get("providerOptions"))
-            cursor_opts = _mapping(provider_opts.get("cursor")) if provider_opts else None
+            provider_opts = as_mapping(msg.get("providerOptions"))
+            cursor_opts = as_mapping(provider_opts.get("cursor")) if provider_opts else None
             resp_id = (
-                _str(cursor_opts.get("modelProviderMessageId")) if cursor_opts else None
-            ) or _str(msg.get("id"))
+                as_str(cursor_opts.get("modelProviderMessageId")) if cursor_opts else None
+            ) or as_str(msg.get("id"))
             content = msg.get("content")
-            parts = [p for raw in _items(content) if (p := _mapping(raw)) is not None]
+            parts = [p for raw in as_list(content) if (p := as_mapping(raw)) is not None]
             has_tool_calls = any(p.get("type") == "tool-call" for p in parts)
 
             calls.append(
                 _Call(
                     turn_index=current_turn,
-                    input=tuple(history),
-                    model=_assistant_model(msg, fallback_model),
-                    response_id=resp_id,
+                    draft=CallDraft(
+                        input=tuple(history),
+                        model=_assistant_model(msg, fallback_model),
+                        response_id=resp_id,
+                    ),
                     has_tool_calls=has_tool_calls,
                 )
             )
 
             if isinstance(content, str) and content:
                 history.append(
-                    _section(PromptSectionKind.MESSAGE, "assistant", "Assistant message", content)
+                    SectionEntry(
+                        make_section(
+                            PromptSectionKind.MESSAGE, "assistant", "Assistant message", content
+                        )
+                    )
                 )
             for part in parts:
-                ptype = _str(part.get("type")) or ""
+                ptype = as_str(part.get("type")) or ""
                 if ptype == "reasoning":
-                    text = _str(part.get("text"))
-                    sig = _str(part.get("signature"))
+                    text = as_str(part.get("text"))
+                    sig = as_str(part.get("signature"))
                     if text:
                         rtext = text
                     elif sig:
@@ -348,19 +301,28 @@ def read_turn_model_calls(
                     else:
                         continue
                     history.append(
-                        _section(PromptSectionKind.REASONING, "assistant", "Reasoning", rtext)
+                        SectionEntry(
+                            make_section(
+                                PromptSectionKind.REASONING, "assistant", "Reasoning", rtext
+                            )
+                        )
                     )
                 elif ptype == "text":
-                    text = _str(part.get("text"))
+                    text = as_str(part.get("text"))
                     if text:
                         history.append(
-                            _section(
-                                PromptSectionKind.MESSAGE, "assistant", "Assistant message", text
+                            SectionEntry(
+                                make_section(
+                                    PromptSectionKind.MESSAGE,
+                                    "assistant",
+                                    "Assistant message",
+                                    text,
+                                )
                             )
                         )
                 elif ptype == "tool-call":
-                    name = _str(part.get("toolName")) or "tool"
-                    call_id = _str(part.get("toolCallId"))
+                    name = as_str(part.get("toolName")) or "tool"
+                    call_id = as_str(part.get("toolCallId"))
                     if call_id:
                         tool_titles[call_id] = name
                     sent = {
@@ -369,18 +331,26 @@ def read_turn_model_calls(
                         if part.get(key) is not None
                     }
                     history.append(
-                        _section(PromptSectionKind.TOOL_CALL, "assistant", name, _json(sent))
+                        SectionEntry(
+                            make_section(
+                                PromptSectionKind.TOOL_CALL, "assistant", name, to_json(sent)
+                            )
+                        )
                     )
         elif role == "tool":
-            for raw in _items(msg.get("content")):
-                part = _mapping(raw)
+            for raw in as_list(msg.get("content")):
+                part = as_mapping(raw)
                 if part is None:
                     continue
-                call_id = _str(part.get("toolCallId")) or ""
-                title = _str(part.get("toolName")) or tool_titles.get(call_id) or "Tool"
+                call_id = as_str(part.get("toolCallId")) or ""
+                title = as_str(part.get("toolName")) or tool_titles.get(call_id) or "Tool"
                 output = _tool_result_text(part)
                 history.append(
-                    _section(PromptSectionKind.TOOL_OUTPUT, "tool", f"{title} output", output)
+                    SectionEntry(
+                        make_section(
+                            PromptSectionKind.TOOL_OUTPUT, "tool", f"{title} output", output
+                        )
+                    )
                 )
 
     if current_turn < turn_index:
@@ -391,49 +361,20 @@ def read_turn_model_calls(
     if current_turn == turn_index and turn_calls[-1].has_tool_calls:
         return None
 
-    sections: dict[str, PromptSection] = {}
-    out_calls: list[ModelCall] = []
-    for call in turn_calls:
-        for sec in call.input:
-            sections.setdefault(sec.digest, sec)
-        out_calls.append(
-            ModelCall(
-                index=len(out_calls),
-                response_id=call.response_id,
-                model=call.model,
-                sent_at=None,
-                completed_at=None,
-                input=tuple(sec.digest for sec in call.input),
-                usage=None,
-            )
-        )
     unrecorded: list[PromptSectionKind] = []
     if not has_instructions:
         unrecorded.append(PromptSectionKind.INSTRUCTIONS)
     unrecorded.append(PromptSectionKind.TOOLS)
-    return TurnModelCallsCapture(
-        turn_id=turn_id,
-        calls=tuple(out_calls),
-        sections=tuple(sections.values()),
+
+    return build_capture(
+        turn_id,
+        [c.draft for c in turn_calls],
         unrecorded=tuple(unrecorded),
+        redaction_patterns=redaction_patterns,
     )
 
 
-# --- SQLite reader & polling wrapper -----------------------------------------
-
-
-def _load_store(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as con:
-        row = con.execute("SELECT value FROM meta WHERE key = '0'").fetchone()
-        if not row or not isinstance(row[0], str):
-            return {}, []
-        meta = _mapping(json.loads(bytes.fromhex(row[0]).decode("utf-8"))) or {}
-        blobs = {
-            str(bid): bytes(bdata)
-            for bid, bdata in con.execute("SELECT id, data FROM blobs").fetchall()
-            if bdata is not None
-        }
-    return meta, _root_message_blobs(meta, blobs)
+# --- polling wrapper ---------------------------------------------------------
 
 
 def _read_db(
@@ -447,18 +388,13 @@ def _read_db(
     if path is None:
         return False, None
     meta, messages = _load_store(path)
-    if redaction_patterns:
-        messages = cast(list[dict[str, Any]], redact_value(messages, redaction_patterns))
     return True, read_turn_model_calls(
         messages,
         turn_index=turn_index,
         turn_id=turn_id,
-        fallback_model=_str(meta.get("lastUsedModel")),
+        fallback_model=as_str(meta.get("lastUsedModel")),
+        redaction_patterns=redaction_patterns,
     )
-
-
-def _unavailable(reason: str) -> TurnModelCallsReport:
-    return TurnModelCallsReport(status=TurnModelCallsStatus.UNAVAILABLE, reason=reason)
 
 
 async def await_turn_model_calls(
@@ -470,20 +406,11 @@ async def await_turn_model_calls(
     home: Path | None = None,
 ) -> TurnModelCallsReport:
     """The model calls of an ended Cursor turn, read from its ``store.db``."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _WAIT_SECONDS
-    while True:
-        try:
-            found, capture = await asyncio.to_thread(
-                _read_db, session_id, turn_index, turn_id, redaction_patterns, home
-            )
-        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
-            logger.warning("cursor store for session %s could not be read: %s", session_id, exc)
-            return _unavailable("Cursor's session record could not be read.")
-        if capture is not None:
-            return TurnModelCallsReport(status=TurnModelCallsStatus.RECORDED, capture=capture)
-        if loop.time() >= deadline:
-            if not found:
-                return _unavailable("Cursor's session record was not found.")
-            return _unavailable("Cursor's session record never showed the turn ending.")
-        await asyncio.sleep(_POLL_SECONDS)
+    return await poll_turn_model_calls(
+        lambda: _read_db(session_id, turn_index, turn_id, redaction_patterns, home),
+        label="Cursor",
+        session_id=session_id,
+        read_errors=(OSError, ValueError, TypeError, KeyError, sqlite3.Error),
+        wait_seconds=_WAIT_SECONDS,
+        poll_seconds=_POLL_SECONDS,
+    )
