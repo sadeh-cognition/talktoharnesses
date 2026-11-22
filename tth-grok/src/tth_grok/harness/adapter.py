@@ -27,6 +27,7 @@ from tth_types.harness import (
     InteractionAnswer,
 )
 from tth_types.mcp import acp_mcp_servers
+from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
 from tth_types.turn_model import TurnModels
 
 from tth_grok import command_guard
@@ -49,6 +50,10 @@ from tth_grok.harness.control import (
     initialize_grok,
     request_with_authentication,
     validate_grok_initialize,
+)
+from tth_grok.harness.model_calls import (
+    await_turn_model_calls,
+    count_turns,
 )
 from tth_grok.harness.normalizer import GrokNormalizer
 from tth_grok.harness.probe import probe_grok
@@ -153,12 +158,16 @@ class GrokAdapter:
         # The session's own model and the one it is set to now; a per-turn
         # override switches it and the next turn without one switches back.
         self._models = TurnModels("grok")
+        self._redaction_patterns: tuple[str, ...] = ()
+        self._turn_indices: dict[UUID, int] = {}
+        self._submitted_turns = 0
 
     def bind_process(self, process: ProcessHandle) -> None:
         self._process = process
 
     def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None:
         self._normalizer.set_redaction_patterns(patterns)
+        self._redaction_patterns = patterns
 
     def import_seen(
         self,
@@ -284,6 +293,9 @@ class GrokAdapter:
         model = self._models.target(request.model)
         if model is not None:
             await self._set_model(session.native_session_id, model)
+        turn_index = max(count_turns(session.native_session_id), self._submitted_turns)
+        self._turn_indices[request.turn_id] = turn_index
+        self._submitted_turns = turn_index + 1
         self._normalizer.begin_turn(request.turn_id)
         self._active_turn_id = request.turn_id
         future, _delivered = await self._connection.request(
@@ -322,6 +334,25 @@ class GrokAdapter:
             return False
         enforce_published_operation(self._release, mode="steer")
         return False
+
+    async def turn_model_calls(
+        self, session: HarnessSession, turn_id: UUID
+    ) -> TurnModelCallsReport:
+        """What Grok sent its model on each call of an ended turn, read from
+        the session's files (``ModelCallReader``)."""
+        turn_index = self._turn_indices.get(turn_id)
+        session_id = session.native_session_id
+        if turn_index is None or not session_id:
+            return TurnModelCallsReport(
+                status=TurnModelCallsStatus.UNAVAILABLE,
+                reason="The turn is not one this Grok session ran.",
+            )
+        return await await_turn_model_calls(
+            session_id=session_id,
+            turn_index=turn_index,
+            turn_id=turn_id,
+            redaction_patterns=self._redaction_patterns,
+        )
 
     async def interrupt(self, session: HarnessSession) -> None:
         self._require_session(session)

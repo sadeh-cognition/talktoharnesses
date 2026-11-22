@@ -28,6 +28,7 @@ from tth_types.harness import (
     InteractionAnswer,
 )
 from tth_types.mcp import acp_mcp_servers
+from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
 from tth_types.turn_model import TurnModels
 
 from tth_antigravity.acp.connection import AcpConnection
@@ -59,6 +60,10 @@ from tth_antigravity.harness.control import (
     set_config_option,
     supports_load_session,
     thought_level_option,
+)
+from tth_antigravity.harness.model_calls import (
+    await_turn_model_calls,
+    count_turns,
 )
 from tth_antigravity.harness.normalizer import AntigravityNormalizer
 from tth_antigravity.harness.probe import probe_antigravity, requested_antigravity_mode
@@ -131,12 +136,16 @@ class AntigravityAdapter:
         # The session's own model and the one a turn override left active.
         self._models = TurnModels("Antigravity")
         self._effort: str | None = None
+        self._redaction_patterns: tuple[str, ...] = ()
+        self._turn_indices: dict[UUID, int] = {}
+        self._submitted_turns = 0
 
     def bind_process(self, process: ProcessHandle) -> None:
         self._process = process
 
     def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None:
         self._normalizer.set_redaction_patterns(patterns)
+        self._redaction_patterns = patterns
 
     def import_seen(self, native_ids: frozenset[str], stream_offsets: frozenset[str]) -> None:
         self._normalizer.import_seen(native_ids, stream_offsets)
@@ -291,6 +300,9 @@ class AntigravityAdapter:
                     raise
             if reservation.cancelled:
                 raise asyncio.CancelledError
+            turn_index = max(count_turns(session_id), self._submitted_turns)
+            self._turn_indices[request.turn_id] = turn_index
+            self._submitted_turns = turn_index + 1
             self._normalizer.begin_turn(request.turn_id)
             reservation.delivering = True
             future, _delivered = await self._connection.request(
@@ -329,6 +341,25 @@ class AntigravityAdapter:
             return False
         enforce_published_operation(self._release, mode="steer")
         return False
+
+    async def turn_model_calls(
+        self, session: HarnessSession, turn_id: UUID
+    ) -> TurnModelCallsReport:
+        """What Antigravity sent its model on each call of an ended turn, read
+        from the conversation's SQLite store (``ModelCallReader``)."""
+        turn_index = self._turn_indices.get(turn_id)
+        session_id = session.native_session_id
+        if turn_index is None or not session_id:
+            return TurnModelCallsReport(
+                status=TurnModelCallsStatus.UNAVAILABLE,
+                reason="The turn is not one this Antigravity session ran.",
+            )
+        return await await_turn_model_calls(
+            session_id=session_id,
+            turn_index=turn_index,
+            turn_id=turn_id,
+            redaction_patterns=self._redaction_patterns,
+        )
 
     async def interrupt(self, session: HarnessSession) -> None:
         self._require_session(session)

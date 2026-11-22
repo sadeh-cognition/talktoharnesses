@@ -27,6 +27,7 @@ from tth_types.harness import (
     InteractionAnswer,
 )
 from tth_types.mcp import acp_mcp_servers
+from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
 
 from tth_cursor.acp.connection import AcpConnection
 from tth_cursor.acp.grants import SessionGrants
@@ -51,6 +52,10 @@ from tth_cursor.harness.control import (
     find_cursor_config_option,
     initialize_cursor,
     set_cursor_config_option,
+)
+from tth_cursor.harness.model_calls import (
+    await_turn_model_calls,
+    count_turns,
 )
 from tth_cursor.harness.normalizer import CursorNormalizer
 from tth_cursor.harness.probe import probe_cursor, requested_cursor_mode
@@ -98,12 +103,16 @@ class CursorAdapter:
         self._config_options: tuple[CursorSelectConfigOption, ...] = ()
         self._session_model_selection: _CursorModelSelection | None = None
         self._current_model_selection: _CursorModelSelection | None = None
+        self._redaction_patterns: tuple[str, ...] = ()
+        self._turn_indices: dict[UUID, int] = {}
+        self._submitted_turns = 0
 
     def bind_process(self, process: ProcessHandle) -> None:
         self._process = process
 
     def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None:
         self._normalizer.set_redaction_patterns(patterns)
+        self._redaction_patterns = patterns
 
     def import_seen(
         self,
@@ -231,6 +240,9 @@ class CursorAdapter:
             session_id=session.native_session_id,
             request_model=request.model,
         )
+        turn_index = max(count_turns(session.native_session_id), self._submitted_turns)
+        self._turn_indices[request.turn_id] = turn_index
+        self._submitted_turns = turn_index + 1
         self._normalizer.begin_turn(request.turn_id)
         self._active_turn_id = request.turn_id
         future, _delivered = await self._connection.request(
@@ -253,6 +265,25 @@ class CursorAdapter:
             return False
         enforce_published_operation(self._release, mode="steer")
         return False
+
+    async def turn_model_calls(
+        self, session: HarnessSession, turn_id: UUID
+    ) -> TurnModelCallsReport:
+        """What Cursor sent its model on each call of an ended turn, read from
+        the session's ``store.db`` (``ModelCallReader``)."""
+        turn_index = self._turn_indices.get(turn_id)
+        session_id = session.native_session_id
+        if turn_index is None or not session_id:
+            return TurnModelCallsReport(
+                status=TurnModelCallsStatus.UNAVAILABLE,
+                reason="The turn is not one this Cursor session ran.",
+            )
+        return await await_turn_model_calls(
+            session_id=session_id,
+            turn_index=turn_index,
+            turn_id=turn_id,
+            redaction_patterns=self._redaction_patterns,
+        )
 
     async def interrupt(self, session: HarnessSession) -> None:
         self._require_session(session)

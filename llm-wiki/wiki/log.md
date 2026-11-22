@@ -2908,3 +2908,45 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `tth-antigravity/tests/acp/test_normalizer.py`, `tests/live/gate.py`,
   `tests/live/native_records.py`, `tests/live/test_antigravity_sandbox_live.py`.
 - Evidence baseline: `9948509` plus the working tree of `feature/agy-1-5-14`.
+
+## [2026-11-22] implement | ModelCallReader for all remaining harness splits
+
+- Implemented `tth_types.adapter.ModelCallReader` across all seven remaining
+  splits (`tth-antigravity`, `tth-claude`, `tth-grok`, `tth-prime-agent`,
+  `tth-opencode`, `tth-cursor`, `tth-muse`), alongside `tth-codex`.
+- Each split reads from its harness's own on-disk records, applies session
+  redaction patterns before cutting and digesting sections, polls briefly for
+  late flushes, never raises on missing/corrupt files (`UNAVAILABLE`), and
+  reports any section kinds the harness omits in `unrecorded`:
+  - `tth-claude`: reads `api-request-shape`/`api-request-blob`/`api-request`
+    plus `user`/`assistant` JSONL (`unrecorded=()` on CLI 2.1.300+, fallback
+    `(INSTRUCTIONS, TOOLS)` on older files).
+  - `tth-antigravity`: decodes protobuf `steps` and `gen_metadata` in
+    `conversations/<session_id>.db` (`unrecorded=(INSTRUCTIONS, TOOLS)`).
+  - `tth-grok`: reads `chat_history.jsonl`, `tool_definitions.json`,
+    `system_prompt.txt`, `events.jsonl` and single-call `usage.json`
+    (`unrecorded=()` when both instructions and tools are present).
+  - `tth-prime-agent`: reads the session JSONL (`session.native_session_id`,
+    `unrecorded=(INSTRUCTIONS, TOOLS)`).
+  - `tth-opencode`: reads `opencode.db` across v1 (`message`/`part`) and v2
+    (`session_message` + `instruction_state`/`instruction_blob`).
+  - `tth-cursor`: walks the `latestRootBlobId` protobuf DAG in `store.db`
+    (`acp-sessions/` or `chats/`, `unrecorded=(TOOLS,)`).
+  - `tth-muse`: reads `runtime.session` run events in `session.jsonl`
+    (`unrecorded=(TOOLS,)`).
+- Added a `model calls` step (`check_model_calls`) to `tests/live/gate.py` and
+  ran all 8 provider live sandbox gates against private image tag `model-calls`:
+  - `model calls` verified live over HTTP for 7/8 providers (`antigravity`,
+    `claude`, `codex`, `cursor`, `muse`, `opencode`, `prime-agent`).
+  - Full gates passed for `antigravity`, `claude`, `codex`, and `cursor`
+    (expected `MissingUsage` xfail). Unrelated step failures occurred in
+    `opencode` (`gateway denials: egress_denied github.com`), `muse`
+    (`rtk rules`), and `prime-agent` (empty provider replies on resume/steer/
+    import/switch). `grok` (CLI `1.0.77`, `ahead_of_verified`) timed out on
+    every turn (`create`, `rtk rules`, `warm resume`, `cold resume`), so no
+    Grok turn completed for live `model calls` verification.
+- Updated [Model call capture](interfaces/model-call-capture.md) and
+  [Provider adapters](architecture/provider-adapters.md).
+- Evidence: `tth-{antigravity,claude,grok,prime-agent,opencode,cursor,muse}/src/tth_*/harness/{model_calls,adapter}.py`,
+  `test_model_calls.py` in each split, and `tests/live/gate.py`.
+- Evidence baseline: `c67f05d` plus uncommitted changes.

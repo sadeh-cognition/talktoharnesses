@@ -7,7 +7,7 @@ import contextlib
 import json
 from collections.abc import AsyncIterator
 from typing import Any, Literal, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from tth_types.adapter import (
     HarnessInteractionRequest,
@@ -25,6 +25,7 @@ from tth_types.harness import (
     HarnessConfiguration,
     InteractionAnswer,
 )
+from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
 from tth_types.turn_model import TurnModels
 
 from tth_prime_agent.acp.framing import FrameDecodeError, iter_json_frames
@@ -32,6 +33,10 @@ from tth_prime_agent.harness.argv import build_prime_agent_argv
 from tth_prime_agent.harness.compatibility import (
     PrimeAgentReleaseRecord,
     enforce_published_operation,
+)
+from tth_prime_agent.harness.model_calls import (
+    await_turn_model_calls,
+    count_user_messages,
 )
 from tth_prime_agent.harness.normalizer import PrimeAgentNormalizer
 from tth_prime_agent.harness.probe import probe_prime_agent
@@ -99,12 +104,16 @@ class PrimeAgentAdapter:
         self._router_task: asyncio.Task[None] | None = None
         self._write_lock = asyncio.Lock()
         self._closed = False
+        self._redaction_patterns: tuple[str, ...] = ()
+        self._turn_user_ranges: dict[UUID, list[int]] = {}
+        self._user_message_count = 0
 
     def bind_process(self, process: ProcessHandle) -> None:
         self._process = process
 
     def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None:
         self._normalizer.set_redaction_patterns(patterns)
+        self._redaction_patterns = patterns
 
     def build_argv(self, config: HarnessConfiguration) -> tuple[str, ...]:
         if config.mode is not None:
@@ -192,6 +201,10 @@ class PrimeAgentAdapter:
         model = self._models.target(request.model)
         if model is not None:
             await self._set_model(model)
+        prior = count_user_messages(session.native_session_id) if session.native_session_id else 0
+        start_index = max(prior, self._user_message_count)
+        self._turn_user_ranges[request.turn_id] = [start_index, start_index]
+        self._user_message_count = start_index + 1
         self._normalizer.begin_turn(request.turn_id)
         try:
             await self._submit_prompt(request.prompt)
@@ -254,13 +267,37 @@ class PrimeAgentAdapter:
             return False
         # Before sending: the run can end, holding the turn, before the reply.
         self._normalizer.steer_sent(request.prompt)
+        user_range = self._turn_user_ranges.get(request.turn_id)
         try:
             await self._request("steer", message=request.prompt)
         except BaseException:
             for event in self._normalizer.steer_rejected(request.prompt):
                 await self._event_q.put(event)
             raise
+        if user_range is not None:
+            user_range[1] = self._user_message_count
+            self._user_message_count += 1
         return True
+
+    async def turn_model_calls(
+        self, session: HarnessSession, turn_id: UUID
+    ) -> TurnModelCallsReport:
+        """What Prime Agent sent its model on each call of an ended turn, read
+        from the session's JSONL file (``ModelCallReader``)."""
+        user_range = self._turn_user_ranges.get(turn_id)
+        session_file = session.native_session_id
+        if user_range is None or not session_file:
+            return TurnModelCallsReport(
+                status=TurnModelCallsStatus.UNAVAILABLE,
+                reason="The turn is not one this Prime Agent session ran.",
+            )
+        return await await_turn_model_calls(
+            session_file=session_file,
+            start_user_index=user_range[0],
+            end_user_index=user_range[1],
+            turn_id=turn_id,
+            redaction_patterns=self._redaction_patterns,
+        )
 
     async def interrupt(self, session: HarnessSession) -> None:
         self._require_session(session)

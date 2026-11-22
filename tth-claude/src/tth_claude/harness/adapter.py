@@ -31,6 +31,7 @@ from tth_types.harness import (
     WorkspaceGrant,
 )
 from tth_types.mcp import claude_mcp_servers
+from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
 from tth_types.turn_failures import PROVIDER_ERROR, provider_failure_code
 
 from tth_claude.harness.compatibility import (
@@ -38,6 +39,10 @@ from tth_claude.harness.compatibility import (
     enforce_published_operation,
 )
 from tth_claude.harness.lifecycle import TurnLifecycle
+from tth_claude.harness.model_calls import (
+    await_turn_model_calls,
+    count_turns,
+)
 from tth_claude.harness.native_frames import (
     NativeMessage,
     NativeTransport,
@@ -228,6 +233,10 @@ class ClaudeAdapter:
         self._interrupt_tasks: set[asyncio.Task[None]] = set()
         # The one reader of the CLI's messages, from the first turn to close.
         self._reader_task: asyncio.Task[None] | None = None
+        self._redaction_patterns: tuple[str, ...] = ()
+        self._turn_commands: dict[UUID, list[str]] = {}
+        self._turn_indices: dict[UUID, int] = {}
+        self._submitted_turns = 0
 
     @property
     def _closed(self) -> bool:
@@ -235,6 +244,7 @@ class ClaudeAdapter:
 
     def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None:
         self._normalizer.set_redaction_patterns(patterns)
+        self._redaction_patterns = patterns
 
     def import_seen(
         self,
@@ -341,6 +351,12 @@ class ClaudeAdapter:
         command = str(uuid4())
         if not self._lifecycle.begin(request.turn_id, command):
             return
+        session_id = session.native_session_id
+        prior = count_turns(session_id) if session_id else 0
+        turn_index = max(prior, self._submitted_turns)
+        self._turn_commands[request.turn_id] = [command]
+        self._turn_indices[request.turn_id] = turn_index
+        self._submitted_turns = turn_index + 1
         self._ensure_reader()
         try:
             await self._send(request.prompt, command, verbatim=False)
@@ -366,8 +382,32 @@ class ClaudeAdapter:
             return False
         command = str(uuid4())
         self._lifecycle.add(command)
+        commands = self._turn_commands.get(request.turn_id)
+        if commands is not None:
+            commands.append(command)
         await self._send(request.prompt, command, verbatim=True)
         return True
+
+    async def turn_model_calls(
+        self, session: HarnessSession, turn_id: UUID
+    ) -> TurnModelCallsReport:
+        """What Claude Code sent its model on each call of an ended turn, read
+        from the session's JSONL file (``ModelCallReader``)."""
+        commands = self._turn_commands.get(turn_id)
+        turn_index = self._turn_indices.get(turn_id)
+        session_id = session.native_session_id
+        if commands is None or turn_index is None or not session_id:
+            return TurnModelCallsReport(
+                status=TurnModelCallsStatus.UNAVAILABLE,
+                reason="The turn is not one this Claude Code session ran.",
+            )
+        return await await_turn_model_calls(
+            session_id=session_id,
+            command_ids=tuple(commands),
+            turn_index=turn_index,
+            turn_id=turn_id,
+            redaction_patterns=self._redaction_patterns,
+        )
 
     async def _send(self, text: str, command: str, *, verbatim: bool) -> None:
         """Queue ``text`` as the user message ``command`` names.

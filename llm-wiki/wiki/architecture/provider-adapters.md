@@ -35,9 +35,9 @@ not emit them. Capability flags are adapter-owned and copied onto probed
 identities. The proxy registry constructs a remote adapter per kind; each split
 constructs its own adapter per session.
 
-The Codex adapter reads back, from the thread's rollout file, what Codex
-sent its model on each call of an ended turn (`ModelCallReader`); the other
-kinds answer `not_recorded` through the same split route. See
+Every split adapter implements `ModelCallReader`, reading back from its
+harness's own on-disk session records what it sent its model on each call of an
+ended turn (reporting any section kinds the harness omits in `unrecorded`). See
 [Model call capture](../interfaces/model-call-capture.md).
 
 Live gates prove create, resume, meaningful token usage, and advertised

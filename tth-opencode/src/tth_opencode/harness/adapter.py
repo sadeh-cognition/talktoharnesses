@@ -29,12 +29,14 @@ from tth_types.harness import (
     HarnessConfiguration,
     InteractionAnswer,
 )
+from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
 
 from tth_opencode.harness.argv import build_opencode_argv
 from tth_opencode.harness.compatibility import (
     OpenCodeReleaseRecord,
     enforce_published_operation,
 )
+from tth_opencode.harness.model_calls import await_turn_model_calls
 from tth_opencode.harness.normalizer import OpenCodeNormalizer
 from tth_opencode.harness.probe import opencode_agent, probe_opencode, require_advertised_mode
 from tth_opencode.harness.schemas import OpenCodeHealth, OpenCodeSession
@@ -121,12 +123,15 @@ class OpenCodeAdapter:
         self._turn_options: dict[str, Any] = {}
         self._connected_event = asyncio.Event()
         self._yolo = False
+        self._redaction_patterns: tuple[str, ...] = ()
+        self._turn_message_ids: dict[UUID, list[str]] = {}
 
     def bind_process(self, process: ProcessHandle) -> None:
         self._process = process
 
     def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None:
         self._normalizer.set_redaction_patterns(patterns)
+        self._redaction_patterns = patterns
 
     def import_seen(
         self,
@@ -233,6 +238,7 @@ class OpenCodeAdapter:
         if not session.native_session_id:
             raise DomainError(ErrorCode.INVALID_STATE, "session has no native_session_id")
         message_id = f"msg_{uuid4().hex}"
+        self._turn_message_ids[request.turn_id] = [message_id]
         self._normalizer.begin_turn(request.turn_id, root_message_id=message_id)
         # A steer is answered with the turn's model, agent and variant.
         self._turn_options = {}
@@ -278,7 +284,29 @@ class OpenCodeAdapter:
         except BaseException:
             await self._emit_many(self._normalizer.steer_rejected(message_id))
             raise
+        ids = self._turn_message_ids.get(request.turn_id)
+        if ids is not None:
+            ids.append(message_id)
         return True
+
+    async def turn_model_calls(
+        self, session: HarnessSession, turn_id: UUID
+    ) -> TurnModelCallsReport:
+        """What OpenCode sent its model on each call of an ended turn, read
+        from ``opencode.db`` (``ModelCallReader``)."""
+        message_ids = self._turn_message_ids.get(turn_id)
+        session_id = session.native_session_id
+        if message_ids is None or not session_id:
+            return TurnModelCallsReport(
+                status=TurnModelCallsStatus.UNAVAILABLE,
+                reason="The turn is not one this OpenCode session ran.",
+            )
+        return await await_turn_model_calls(
+            session_id=session_id,
+            message_ids=tuple(message_ids),
+            turn_id=turn_id,
+            redaction_patterns=self._redaction_patterns,
+        )
 
     async def interrupt(self, session: HarnessSession) -> None:
         self._require_session(session)

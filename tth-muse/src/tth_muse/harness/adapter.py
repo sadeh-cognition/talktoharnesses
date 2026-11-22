@@ -37,10 +37,12 @@ from tth_types.harness import (
     InteractionAnswer,
     StructuredQuestionPayload,
 )
+from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
 from tth_types.turn_model import TurnModels
 
 from tth_muse.harness.config_dir import remove_config_dir, render_config_dir
 from tth_muse.harness.connection import MuseConnection
+from tth_muse.harness.model_calls import await_turn_model_calls
 from tth_muse.harness.normalizer import MuseNormalizer
 from tth_muse.harness.probe import build_argv, probe_muse, require_default_mode
 from tth_muse.runtime.handle import ProcessHandle
@@ -150,6 +152,8 @@ class MuseAdapter:
         self._queued = False
         self._closed = False
         self._config_dir: Path | None = None
+        self._redaction_patterns: tuple[str, ...] = ()
+        self._turn_run_ids: dict[UUID, list[str]] = {}
 
     def bind_process(self, process: ProcessHandle) -> None:
         self._process = process
@@ -172,6 +176,7 @@ class MuseAdapter:
 
     def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None:
         self._normalizer.patterns = tuple(sorted(filter(None, patterns), key=len, reverse=True))
+        self._redaction_patterns = patterns
 
     def import_seen(self, native_ids: frozenset[str], offsets: frozenset[str]) -> None:
         self._normalizer.import_seen(native_ids, offsets)
@@ -369,6 +374,7 @@ class MuseAdapter:
             }:
                 raise DomainError(ErrorCode.PROTOCOL_ERROR, "Muse did not admit a new turn")
             self._normalizer.native_turn_id = result["turnId"]
+            self._turn_run_ids[request.turn_id] = [str(result["turnId"])]
             self._queued = result["disposition"] == "queued"
         except BaseException:
             await self._disconnected("Muse turn submission outcome is unknown")
@@ -398,7 +404,29 @@ class MuseAdapter:
         if result.get("status") != "accepted":
             await self._forget_steer(command_id)
             return False
+        run_ids = self._turn_run_ids.get(request.turn_id)
+        if run_ids is not None:
+            run_ids.append(command_id)
         return True
+
+    async def turn_model_calls(
+        self, session: HarnessSession, turn_id: UUID
+    ) -> TurnModelCallsReport:
+        """What Muse sent its model on each call of an ended turn, read from
+        the session's journal (``ModelCallReader``)."""
+        run_ids = self._turn_run_ids.get(turn_id)
+        session_id = session.native_session_id
+        if not run_ids or not session_id:
+            return TurnModelCallsReport(
+                status=TurnModelCallsStatus.UNAVAILABLE,
+                reason="The turn is not one this Muse session ran.",
+            )
+        return await await_turn_model_calls(
+            session_id=session_id,
+            run_ids=tuple(run_ids),
+            turn_id=turn_id,
+            redaction_patterns=self._redaction_patterns,
+        )
 
     async def _forget_steer(self, command_id: str) -> None:
         for event in self._normalizer.steer_rejected(command_id):
