@@ -33,13 +33,13 @@ from talktoharnesses.remote.host_paths import HostPaths
 from talktoharnesses.remote.mcp_relay import ROUTES_FILE, ensure_mcp_relay, register_mcp_servers
 from talktoharnesses.remote.mount_plan import MountPlan, resolve_workspace_paths
 from talktoharnesses.remote.sandbox import (
+    SANDBOX_PIDS_LIMIT,
     SPLIT_ADAPTER_FACTORY_ENV,
     HostCredentials,
     SandboxConfig,
     SandboxManager,
     SandboxStore,
     SplitEndpoint,
-    pids_limit,
     security_options,
 )
 from talktoharnesses.remote.sandbox_paths import git_directories
@@ -710,7 +710,7 @@ class IsolatedSandbox(SandboxManager):
             and set(attrs["NetworkSettings"]["Networks"]) == {self.layout.network}
             and set(attrs["HostConfig"].get("CapDrop", [])) == {"ALL"}
             and set(attrs["HostConfig"].get("SecurityOpt", [])) == set(security_options(kind))
-            and attrs["HostConfig"].get("PidsLimit") == pids_limit(kind)
+            and attrs["HostConfig"].get("PidsLimit") == SANDBOX_PIDS_LIMIT
             and attrs["HostConfig"].get("Dns") == ["127.0.0.1"]
             and not attrs["HostConfig"].get("PortBindings")
             and all(
@@ -787,7 +787,7 @@ class IsolatedSandbox(SandboxManager):
             dns=["127.0.0.1"],
             cap_drop=["ALL"],
             security_opt=security_options(kind),
-            pids_limit=pids_limit(kind),
+            pids_limit=SANDBOX_PIDS_LIMIT,
             mem_limit="4g",
             restart_policy={"Name": "unless-stopped"},
             labels={SCOPE_LABEL: name},

@@ -116,16 +116,10 @@ def security_options(kind: HarnessKind) -> list[str]:
     return options
 
 
-def pids_limit(kind: HarnessKind) -> int:
-    if kind is HarnessKind.GROK:
-        # grok is a multi-threaded Rust binary; around ten concurrent sessions
-        # exhaust 512 pids and panic with "OS can't spawn worker thread".
-        return 2048
-    if kind is HarnessKind.CODEX:
-        # Each Codex session runs a multi-threaded Rust CLI of 35-40 threads,
-        # so ten concurrent sessions with the split's own threads exceed 512.
-        return 2048
-    return 512
+# Every harness sandbox's pids limit. It counts threads, and harness CLIs are
+# thread-hungry: around ten concurrent grok or Codex sessions (35-40 threads
+# each for Codex) exhausted the 512 these sandboxes once had.
+SANDBOX_PIDS_LIMIT = 2048
 
 
 class SandboxConfig(BaseModel):
@@ -751,7 +745,7 @@ class SandboxManager:
         actual_security_options = attrs.get("HostConfig", {}).get("SecurityOpt", [])
         if set(actual_security_options) != set(security_options(kind)):
             return False
-        if attrs.get("HostConfig", {}).get("PidsLimit") != pids_limit(kind):
+        if attrs.get("HostConfig", {}).get("PidsLimit") != SANDBOX_PIDS_LIMIT:
             return False
 
         extra_hosts = cast("list[str]", attrs.get("HostConfig", {}).get("ExtraHosts") or [])
@@ -941,7 +935,7 @@ class SandboxManager:
             network_disabled=True,
             cap_drop=["ALL"],
             security_opt=security_options(kind),
-            pids_limit=pids_limit(kind),
+            pids_limit=SANDBOX_PIDS_LIMIT,
             mem_limit="4g",
         )
 

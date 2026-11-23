@@ -2951,9 +2951,10 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `test_model_calls.py` in each split, and `tests/live/gate.py`.
 - Evidence baseline: `c67f05d` plus uncommitted changes.
 
-## [2026-11-23] fix | Codex sandboxes get 2048 pids; a refused process is named, not provider_incompatible
+## [2026-11-23] fix | Every sandbox gets 2048 pids; a refused process is named, not provider_incompatible
 
-- `pids_limit()` gives Codex 2048 pids, as Grok has. Ten concurrent Codex
+- Every harness kind's sandbox gets 2048 pids (`SANDBOX_PIDS_LIMIT`, replacing
+  the per-kind `pids_limit()`, which gave Grok 2048 and the rest 512). Ten concurrent Codex
   sessions (35-40 threads each) beside another run's sessions reached the 512
   limit (`pids.events` max 426), and model discovery failed with EAGAIN,
   `can't start new thread`, or Codex unable to open its state database.

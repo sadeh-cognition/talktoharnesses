@@ -339,12 +339,13 @@ async def test_endpoint_rejects_paths_outside_mount_roots(
 @pytest.mark.parametrize(
     ("kind", "security_opt", "pids"),
     [
-        # grok's multi-threaded CLI needs more pid headroom than the other kinds.
+        # Every kind gets the same pid headroom for its multi-threaded CLI.
         (HarnessKind.GROK, ["no-new-privileges:true"], 2048),
-        # Codex runs its own nested sandbox, and its CLI is as thread-hungry.
+        # Codex runs its own nested sandbox.
         (HarnessKind.CODEX, ["no-new-privileges:true", "seccomp=unconfined"], 2048),
+        (HarnessKind.CLAUDE, ["no-new-privileges:true"], 2048),
     ],
-    ids=["grok", "codex-nested-sandbox"],
+    ids=["grok", "codex-nested-sandbox", "claude"],
 )
 def test_create_unscoped_container(
     tmp_path: Path, kind: HarnessKind, security_opt: list[str], pids: int
@@ -767,7 +768,7 @@ def test_container_match_checks_managed_runtime_configuration(tmp_path: Path) ->
     assert not matches()
     container.attrs["HostConfig"]["SecurityOpt"] = ["no-new-privileges:true"]
 
-    # A container created before the per-kind pid budget is recreated.
+    # A container created with the old 512-pid budget is recreated.
     container.attrs["HostConfig"]["PidsLimit"] = 512
     assert not matches()
     container.attrs["HostConfig"]["PidsLimit"] = 2048
