@@ -341,8 +341,8 @@ async def test_endpoint_rejects_paths_outside_mount_roots(
     [
         # grok's multi-threaded CLI needs more pid headroom than the other kinds.
         (HarnessKind.GROK, ["no-new-privileges:true"], 2048),
-        # Codex runs its own nested sandbox.
-        (HarnessKind.CODEX, ["no-new-privileges:true", "seccomp=unconfined"], 512),
+        # Codex runs its own nested sandbox, and its CLI is as thread-hungry.
+        (HarnessKind.CODEX, ["no-new-privileges:true", "seccomp=unconfined"], 2048),
     ],
     ids=["grok", "codex-nested-sandbox"],
 )

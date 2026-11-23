@@ -8,7 +8,7 @@ import sys
 from typing import Any, cast
 
 from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.errors import DomainError, process_limit_reached
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -120,6 +120,23 @@ async def probe_codex(
     return capabilities, release
 
 
+def _discovery_failure(exc: Exception) -> DomainError:
+    """What a Codex process that could not list its models reaches callers as.
+
+    A failed listing says the process did not start or answer, not that the
+    installed Codex is incompatible: a sandbox out of pids is named as such,
+    anything else as a runtime that failed to start.
+    """
+    message = f"Codex model discovery failed: {type(exc).__name__}: {exc}"
+    if process_limit_reached(exc):
+        return DomainError(
+            ErrorCode.SANDBOX_UNAVAILABLE,
+            message,
+            details={"kind": "codex", "reason": "process_limit_reached"},
+        )
+    return DomainError(ErrorCode.RUNTIME_START_FAILED, message)
+
+
 async def _discover_models(
     openai_codex: Any, working_directory: str
 ) -> tuple[tuple[HarnessModelInfo, ...], HarnessModelInfo | None]:
@@ -130,10 +147,7 @@ async def _discover_models(
             response = await client.models()
     except Exception as exc:  # noqa: BLE001
         logger.exception("Codex model discovery failed")
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            f"Codex model discovery failed: {type(exc).__name__}: {exc}",
-        ) from exc
+        raise _discovery_failure(exc) from exc
     data = getattr(response, "data", None)
     if not isinstance(data, list) or not data:
         raise DomainError(

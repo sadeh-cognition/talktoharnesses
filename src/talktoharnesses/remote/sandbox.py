@@ -121,6 +121,10 @@ def pids_limit(kind: HarnessKind) -> int:
         # grok is a multi-threaded Rust binary; around ten concurrent sessions
         # exhaust 512 pids and panic with "OS can't spawn worker thread".
         return 2048
+    if kind is HarnessKind.CODEX:
+        # Each Codex session runs a multi-threaded Rust CLI of 35-40 threads,
+        # so ten concurrent sessions with the split's own threads exceed 512.
+        return 2048
     return 512
 
 

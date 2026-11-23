@@ -7,7 +7,7 @@ from typing import cast
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.errors import DomainError, public_message
 from tth_types.harness import HarnessConfiguration, HarnessServiceTierInfo
 
 from tests.releases import compatible_release
@@ -250,26 +250,56 @@ def test_runtime_version_falls_back_to_the_openai_codex_package(
     assert probe_mod._runtime_version() == _FLOOR.runtime_version
 
 
-@pytest.mark.asyncio
-async def test_discovery_failure_reports_cause() -> None:
+def _sdk_failing_with(error: Exception) -> SimpleNamespace:
     class _FailingClient:
         def __init__(self, _config: object) -> None:
             pass
 
         async def __aenter__(self) -> _FailingClient:
-            raise RuntimeError("failed to initialize sqlite state runtime")
+            raise error
 
         async def __aexit__(self, *_args: object) -> None:
             return None
 
-    sdk = SimpleNamespace(
+    return SimpleNamespace(
         __version__=_FLOOR.sdk_version, AsyncCodex=_FailingClient, CodexConfig=_Config
     )
+
+
+@pytest.mark.asyncio
+async def test_discovery_failure_is_a_runtime_start_failure_with_its_cause() -> None:
+    sdk = _sdk_failing_with(RuntimeError("failed to initialize sqlite state runtime"))
 
     with pytest.raises(DomainError) as exc:
         await probe_mod._discover_models(sdk, "/tmp")
 
-    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert exc.value.code is ErrorCode.RUNTIME_START_FAILED
     assert exc.value.message == (
         "Codex model discovery failed: RuntimeError: failed to initialize sqlite state runtime"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        BlockingIOError(11, "Resource temporarily unavailable"),
+        RuntimeError("can't start new thread"),
+        # The CLI's stderr, quoted by the SDK when the process exits.
+        RuntimeError(
+            "Codex process closed stdout. stderr_tail=Error: failed to open state DB at "
+            "/home/agent/.codex/state_5.sqlite: error communicating with database: "
+            "Resource temporarily unavailable (os error 11)"
+        ),
+    ],
+    ids=["eagain", "python-thread", "cli-stderr"],
+)
+async def test_discovery_refused_a_process_names_the_sandbox_pids_limit(
+    error: Exception,
+) -> None:
+    with pytest.raises(DomainError) as exc:
+        await probe_mod._discover_models(_sdk_failing_with(error), "/tmp")
+
+    assert exc.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+    assert exc.value.details == {"kind": "codex", "reason": "process_limit_reached"}
+    assert "pids limit" in public_message(exc.value.code, details=exc.value.details)
