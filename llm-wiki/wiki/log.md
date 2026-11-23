@@ -2953,8 +2953,10 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 
 ## [2026-11-23] fix | Every sandbox gets 2048 pids; a refused process is named, not provider_incompatible
 
-- Every harness kind's sandbox gets 2048 pids (`SANDBOX_PIDS_LIMIT`, replacing
-  the per-kind `pids_limit()`, which gave Grok 2048 and the rest 512). Ten concurrent Codex
+- Every harness kind's sandbox gets 2048 pids by default, which operators
+  change with `TTH_SANDBOX_PIDS_LIMIT` (`SandboxConfig.pids_limit`, forwarded
+  by `deploy/run-proxy.sh`, documented in `deploy/README.md`). It replaces the
+  per-kind `pids_limit()`, which gave Grok 2048 and the rest 512. Ten concurrent Codex
   sessions (35-40 threads each) beside another run's sessions reached the 512
   limit (`pids.events` max 426), and model discovery failed with EAGAIN,
   `can't start new thread`, or Codex unable to open its state database.

@@ -41,8 +41,8 @@
 #   TTH_SECRET_KEY, TALKTOHARNESSES_JWT_SIGNING_KEY (or their _FILE forms)
 #                            passed on (a file is mounted at its own path); unset,
 #                            the container generates them in $TTH_DATA_DIR/secrets
-#   TTH_SANDBOX_IMAGE_TAG, TTH_SCOPE_NAMESPACE  passed on when set
-#                            (deploy/README.md)
+#   TTH_SANDBOX_IMAGE_TAG, TTH_SCOPE_NAMESPACE, TTH_SANDBOX_PIDS_LIMIT
+#                            passed on when set (deploy/README.md)
 #   DOCKER_HOST              the daemon's Unix socket (else the current Docker
 #                            context's, else /var/run/docker.sock)
 set -euo pipefail
@@ -196,7 +196,7 @@ for variable in TTH_SECRET_KEY TALKTOHARNESSES_JWT_SIGNING_KEY; do
         pass "$variable"
     fi
 done
-for variable in TTH_SANDBOX_IMAGE_TAG TTH_SCOPE_NAMESPACE; do
+for variable in TTH_SANDBOX_IMAGE_TAG TTH_SCOPE_NAMESPACE TTH_SANDBOX_PIDS_LIMIT; do
     if [[ -n ${!variable:-} ]]; then
         args+=(-e "$variable=${!variable}")
     fi
