@@ -2950,3 +2950,21 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - Evidence: `tth-{antigravity,claude,grok,prime-agent,opencode,cursor,muse}/src/tth_*/harness/{model_calls,adapter}.py`,
   `test_model_calls.py` in each split, and `tests/live/gate.py`.
 - Evidence baseline: `c67f05d` plus uncommitted changes.
+
+## [2026-11-23] update | Capture Antigravity system instructions, tools, and wrapped messages from gen_metadata
+
+- `tth-antigravity/src/tth_antigravity/harness/model_calls.py` now extracts
+  named system prompt sections (field 1.16, fallback flat system prompt in
+  field 1.1), tool declarations (field 1.8, `role=None`), and wrapped
+  user/tool messages keyed by `(step_idx, role)` (field 1.2) from
+  `gen_metadata`, reporting `unrecorded=()` when both instructions and tools
+  are present.
+- Preserves step 0's wrapped message by mapping missing field 18 to step 0
+  only for the opening non-`<CONTEXT_SUMMARY>` user message (ignoring later
+  synthetic messages and empty-inner rows), and limits `_STEP_SYSTEM_MESSAGE`
+  deduplication to text inside `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` blocks
+  extracted from wrapped `gen_metadata` messages.
+- Updated [Model call capture](interfaces/model-call-capture.md).
+- Evidence: `tth-antigravity/src/tth_antigravity/harness/model_calls.py`,
+  `tth-antigravity/tests/harness/test_model_calls.py`.
+- Evidence baseline: `1d3a77a` plus uncommitted changes.

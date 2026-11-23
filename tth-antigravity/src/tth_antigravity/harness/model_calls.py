@@ -15,9 +15,13 @@ Its ``steps`` table stores each step in order as a protobuf payload:
 
 Its ``gen_metadata`` table carries each model call's model name (field 1.19),
 response id and usage (field 1.4), and covered step indices (packed varints in
-field 2). ``agy`` does not persist its base system prompt or tool declarations
-in the conversation store, so those two section kinds are reported as
-``unrecorded``.
+field 2). Antigravity clears the large prompt fields on older ``gen_metadata``
+rows and keeps the complete request snapshot on the latest row: named system
+prompt sections (field 1.16, or full system instructions in field 1.1), tool
+declarations (field 1.8), and the exact wrapped conversation messages keyed by
+step index (field 1.2, step index in field 18). When those fields are present,
+all prompt sections are captured (``unrecorded=()``); otherwise missing
+instructions or tools are reported in ``unrecorded``.
 """
 
 from __future__ import annotations
@@ -25,9 +29,11 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -78,10 +84,12 @@ _STEP_SYSTEM_MESSAGE = 101
 _STEP_TOOL_EXECUTION = 132
 _STATUS_DONE = 3
 
-_UNRECORDED: tuple[PromptSectionKind, ...] = (
-    PromptSectionKind.INSTRUCTIONS,
-    PromptSectionKind.TOOLS,
-)
+_ROLE_USER = 1
+_ROLE_TOOL = 4
+_WRAPPED_MESSAGE_ROLES = frozenset({_ROLE_USER, _ROLE_TOOL})
+_CONTEXT_SUMMARY_PREFIX = "<CONTEXT_SUMMARY>"
+_SYSTEM_MESSAGE_BLOCK_RE = re.compile(r"<SYSTEM_MESSAGE>(.*?)</SYSTEM_MESSAGE>", re.DOTALL)
+_TITLE_ACRONYMS = frozenset({"mcp", "api", "cli", "ui", "llm"})
 
 
 # --- paths -------------------------------------------------------------------
@@ -119,9 +127,54 @@ def count_turns(session_id: str, home: Path | None = None) -> int:
 @dataclass(frozen=True, slots=True)
 class _GenInfo:
     model: str | None
-    response_id: str | None
     usage: ModelCallUsage | None
-    step_indices: tuple[int, ...]
+    instructions: tuple[SectionEntry, ...]
+    tools: SectionEntry | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedCall:
+    model: str | None
+    usage: ModelCallUsage | None
+    prefix: tuple[SectionEntry, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _GenMetadataIndex:
+    by_response: dict[str, _GenInfo]
+    by_step: dict[int, _GenInfo]
+    fallback_instructions: tuple[SectionEntry, ...]
+    fallback_tools: SectionEntry | None
+    wrapped_messages: dict[tuple[int, int], str]
+
+    def resolve_call(self, response_id: str | None, step_idx: int) -> _ResolvedCall:
+        gen = (self.by_response.get(response_id) if response_id else None) or self.by_step.get(
+            step_idx
+        )
+        instructions = (
+            gen.instructions
+            if (gen is not None and gen.instructions)
+            else self.fallback_instructions
+        )
+        tools = gen.tools if (gen is not None and gen.tools is not None) else self.fallback_tools
+        prefix = (*instructions, tools) if tools is not None else instructions
+        return _ResolvedCall(
+            model=gen.model if gen is not None else None,
+            usage=gen.usage if gen is not None else None,
+            prefix=prefix,
+        )
+
+    def wrapped_text(self, step_idx: int, role: int) -> str | None:
+        return self.wrapped_messages.get((step_idx, role))
+
+    @property
+    def unrecorded(self) -> tuple[PromptSectionKind, ...]:
+        missing: list[PromptSectionKind] = []
+        if not self.fallback_instructions:
+            missing.append(PromptSectionKind.INSTRUCTIONS)
+        if self.fallback_tools is None:
+            missing.append(PromptSectionKind.TOOLS)
+        return tuple(missing)
 
 
 @dataclass(slots=True)
@@ -130,6 +183,107 @@ class _Call:
     draft: CallDraft
     done: bool
     has_tool_calls: bool
+
+
+def _entry(
+    kind: PromptSectionKind,
+    role: str | None,
+    title: str,
+    text: str,
+    recorded_at: datetime | None = None,
+) -> SectionEntry:
+    return SectionEntry(make_section(kind, role, title, text), recorded_at=recorded_at)
+
+
+def _subfields(fields: list[ProtoField], number: int) -> list[ProtoField]:
+    blob = first_bytes(fields, number)
+    return proto_fields(blob) if blob else []
+
+
+def _maybe_json(raw: str) -> Any:
+    with contextlib.suppress(ValueError):
+        return json.loads(raw)
+    return raw
+
+
+def _instruction_title(name: str) -> str:
+    cleaned = name.strip().replace("_", " ").replace("-", " ")
+    if not cleaned:
+        return "System instructions"
+    words = [w.upper() if w.lower() in _TITLE_ACRONYMS else w for w in cleaned.split()]
+    words[0] = words[0][:1].upper() + words[0][1:]
+    return " ".join(words)
+
+
+def _parse_instruction_sections(inner: list[ProtoField]) -> tuple[SectionEntry, ...]:
+    sections: list[SectionEntry] = []
+    for sec_blob in all_bytes(inner, 16):
+        sec_fields = proto_fields(sec_blob)
+        text = first_str(sec_fields, 2)
+        if not text:
+            continue
+        name = first_str(sec_fields, 1) or ""
+        sections.append(
+            _entry(PromptSectionKind.INSTRUCTIONS, "system", _instruction_title(name), text)
+        )
+    if sections:
+        return tuple(sections)
+    full_system = first_str(inner, 1)
+    if full_system:
+        return (
+            _entry(PromptSectionKind.INSTRUCTIONS, "system", "System instructions", full_system),
+        )
+    return ()
+
+
+def _parse_tools_section(inner: list[ProtoField]) -> SectionEntry | None:
+    tool_blobs = all_bytes(inner, 8)
+    if not tool_blobs:
+        return None
+    tools: list[dict[str, Any]] = []
+    for tool_blob in tool_blobs:
+        tf = proto_fields(tool_blob)
+        name = first_str(tf, 1)
+        if not name:
+            continue
+        entry: dict[str, Any] = {"name": name}
+        description = first_str(tf, 2)
+        if description:
+            entry["description"] = description
+        raw_schema = first_str(tf, 3)
+        if raw_schema:
+            entry["parameters"] = _maybe_json(raw_schema)
+        tools.append(entry)
+    if not tools:
+        return None
+    return _entry(PromptSectionKind.TOOLS, None, "Tools", to_json(tools))
+
+
+def _parse_gen_messages(inner: list[ProtoField]) -> dict[tuple[int, int], str]:
+    messages: dict[tuple[int, int], str] = {}
+    for msg_pos, msg_blob in enumerate(all_bytes(inner, 2)):
+        mf = proto_fields(msg_blob)
+        role = first_int(mf, 2)
+        text = first_str(mf, 3)
+        if role not in _WRAPPED_MESSAGE_ROLES or not text:
+            continue
+        raw_step_idx = first_int(mf, 18)
+        if raw_step_idx is None:
+            # Proto3 omits step_idx=0 on the wire, so only the opening user
+            # message maps to step 0; later field-18-less messages are synthetic.
+            if msg_pos != 0 or role != _ROLE_USER:
+                continue
+            step_idx = 0
+        else:
+            step_idx = raw_step_idx
+        if (
+            role == _ROLE_USER
+            and step_idx == 0
+            and text.lstrip().startswith(_CONTEXT_SUMMARY_PREFIX)
+        ):
+            continue
+        messages[(step_idx, role)] = text
+    return messages
 
 
 def _parse_usage(blob: bytes | None) -> tuple[str | None, ModelCallUsage | None]:
@@ -155,47 +309,101 @@ def _parse_usage(blob: bytes | None) -> tuple[str | None, ModelCallUsage | None]
     )
 
 
-def _parse_gen_metadata(rows: Sequence[bytes]) -> tuple[dict[str, _GenInfo], dict[int, _GenInfo]]:
+def _parse_gen_metadata(rows: Sequence[bytes]) -> _GenMetadataIndex:
     by_response: dict[str, _GenInfo] = {}
     by_step: dict[int, _GenInfo] = {}
+    fallback_instructions: tuple[SectionEntry, ...] = ()
+    fallback_tools: SectionEntry | None = None
+    wrapped_messages: dict[tuple[int, int], str] = {}
     for blob in rows:
         if not blob:
             continue
         top = proto_fields(blob)
-        f1 = first_bytes(top, 1)
+        inner = _subfields(top, 1)
+        if not inner:
+            continue
         f2 = first_bytes(top, 2)
         step_indices = tuple(packed_varints(f2)) if f2 else ()
-        model: str | None = None
-        response_id: str | None = None
-        usage: ModelCallUsage | None = None
-        if f1:
-            inner = proto_fields(f1)
-            model = first_str(inner, 19)
-            response_id, usage = _parse_usage(first_bytes(inner, 4))
+        model = first_str(inner, 19)
+        response_id, usage = _parse_usage(first_bytes(inner, 4))
+        instructions = _parse_instruction_sections(inner)
+        tools = _parse_tools_section(inner)
+        if instructions:
+            fallback_instructions = instructions
+        if tools is not None:
+            fallback_tools = tools
+        wrapped_messages.update(_parse_gen_messages(inner))
         info = _GenInfo(
             model=model,
-            response_id=response_id,
             usage=usage,
-            step_indices=step_indices,
+            instructions=instructions,
+            tools=tools,
         )
         if response_id:
             by_response[response_id] = info
         for step_idx in step_indices:
             by_step[step_idx] = info
-    return by_response, by_step
+    return _GenMetadataIndex(
+        by_response=by_response,
+        by_step=by_step,
+        fallback_instructions=fallback_instructions,
+        fallback_tools=fallback_tools,
+        wrapped_messages=wrapped_messages,
+    )
 
 
 def _format_tool_call(call_id: str | None, name: str, raw_args: str | None) -> str:
-    parsed_args: Any = raw_args
-    if raw_args is not None:
-        with contextlib.suppress(ValueError):
-            parsed_args = json.loads(raw_args)
     payload: dict[str, Any] = {"name": name}
     if call_id:
         payload["call_id"] = call_id
-    if parsed_args is not None:
-        payload["arguments"] = parsed_args
+    if raw_args is not None:
+        payload["arguments"] = _maybe_json(raw_args)
     return to_json(payload)
+
+
+def _user_step_text(payload_fields: list[ProtoField]) -> str | None:
+    f19 = _subfields(payload_fields, 19)
+    text = first_str(f19, 2)
+    return text if text is not None else first_str(_subfields(f19, 3), 1)
+
+
+def _tool_step_output(payload_fields: list[ProtoField]) -> str | None:
+    return first_str(_subfields(_subfields(payload_fields, 140), 2), 1)
+
+
+def _append_planner_outputs(
+    history: list[SectionEntry],
+    tool_titles: dict[str, str],
+    f20_fields: list[ProtoField],
+    tool_call_blobs: list[bytes],
+    out_at: datetime | None,
+) -> None:
+    thinking = first_str(f20_fields, 3)
+    if thinking and thinking.strip():
+        history.append(
+            _entry(PromptSectionKind.REASONING, "assistant", "Reasoning", thinking, out_at)
+        )
+    reply = first_str(f20_fields, 1) or first_str(f20_fields, 8)
+    if reply:
+        history.append(
+            _entry(PromptSectionKind.MESSAGE, "assistant", "Assistant message", reply, out_at)
+        )
+    for tc_blob in tool_call_blobs:
+        tc_fields = proto_fields(tc_blob)
+        call_id = first_str(tc_fields, 1)
+        name = first_str(tc_fields, 2) or "tool"
+        raw_args = first_str(tc_fields, 3)
+        if call_id:
+            tool_titles[call_id] = name
+        history.append(
+            _entry(
+                PromptSectionKind.TOOL_CALL,
+                "assistant",
+                name,
+                _format_tool_call(call_id, name, raw_args),
+                out_at,
+            )
+        )
 
 
 def read_turn_model_calls(
@@ -208,12 +416,25 @@ def read_turn_model_calls(
 ) -> TurnModelCallsCapture | None:
     """The model calls of 0-based turn ``turn_index`` in an agy conversation store;
     None while the store does not yet show that turn completing."""
-    by_response, by_step = _parse_gen_metadata(gen_metadata_rows)
+    gen_index = _parse_gen_metadata(gen_metadata_rows)
 
     history: list[SectionEntry] = []
     calls: list[_Call] = []
     tool_titles: dict[str, str] = {}
+    embedded_system_blocks: list[str] = []
     current_turn = -1
+
+    def _resolve_wrapped(
+        step_idx: int,
+        role: int,
+        fields: list[ProtoField],
+        fallback: Callable[[list[ProtoField]], str | None],
+    ) -> str | None:
+        wrapped = gen_index.wrapped_text(step_idx, role)
+        if wrapped is None:
+            return fallback(fields)
+        embedded_system_blocks.extend(_SYSTEM_MESSAGE_BLOCK_RE.findall(wrapped))
+        return wrapped
 
     for idx, step_type, status, meta_blob, payload_blob in steps:
         meta_fields = proto_fields(meta_blob) if meta_blob else []
@@ -222,35 +443,22 @@ def read_turn_model_calls(
 
         if step_type == _STEP_USER_INPUT:
             current_turn += 1
-            text: str | None = None
-            f19 = first_bytes(payload_fields, 19)
-            if f19:
-                f19_fields = proto_fields(f19)
-                text = first_str(f19_fields, 2)
-                if text is None:
-                    f3 = first_bytes(f19_fields, 3)
-                    if f3:
-                        text = first_str(proto_fields(f3), 1)
+            text = _resolve_wrapped(idx, _ROLE_USER, payload_fields, _user_step_text)
             if text is not None:
                 history.append(
-                    SectionEntry(
-                        section=make_section(
-                            PromptSectionKind.MESSAGE, "user", "User message", text
-                        ),
-                        recorded_at=created_at,
-                    )
+                    _entry(PromptSectionKind.MESSAGE, "user", "User message", text, created_at)
                 )
         elif step_type == _STEP_SYSTEM_MESSAGE:
-            f114 = first_bytes(payload_fields, 114)
-            text = first_str(proto_fields(f114), 1) if f114 else None
-            if text:
+            text = first_str(_subfields(payload_fields, 114), 1)
+            # When gen_metadata carries wrapped messages, agy already embeds
+            # injected SYSTEM_MESSAGE blocks inside the preceding tool/user message.
+            stripped = text.strip() if text else ""
+            already_embedded = bool(
+                stripped and any(stripped in block for block in embedded_system_blocks)
+            )
+            if text and not already_embedded:
                 history.append(
-                    SectionEntry(
-                        section=make_section(
-                            PromptSectionKind.MESSAGE, "system", "System message", text
-                        ),
-                        recorded_at=created_at,
-                    )
+                    _entry(PromptSectionKind.MESSAGE, "system", "System message", text, created_at)
                 )
         elif step_type == _STEP_PLANNER_RESPONSE:
             resp_id, usage = _parse_usage(first_bytes(meta_fields, 9))
@@ -259,86 +467,37 @@ def read_turn_model_calls(
                 or proto_timestamp(first_bytes(meta_fields, 7))
                 or proto_timestamp(first_bytes(meta_fields, 6))
             )
-            f20 = first_bytes(payload_fields, 20)
-            f20_fields: list[ProtoField] = proto_fields(f20) if f20 else []
+            f20_fields = _subfields(payload_fields, 20)
             if not resp_id:
                 resp_id = first_str(f20_fields, 6) or first_str(f20_fields, 15)
-            gen = (by_response.get(resp_id) if resp_id else None) or by_step.get(idx)
-            if usage is None and gen is not None:
-                usage = gen.usage
-            model = gen.model if gen is not None else None
+            resolved = gen_index.resolve_call(resp_id, idx)
             tool_call_blobs = all_bytes(f20_fields, 7)
 
             calls.append(
                 _Call(
                     turn_index=current_turn,
                     draft=CallDraft(
-                        input=tuple(history),
-                        model=model,
+                        input=(*resolved.prefix, *history),
+                        model=resolved.model,
                         response_id=resp_id,
                         sent_at=created_at,
                         completed_at=completed_at,
-                        usage=usage,
+                        usage=usage if usage is not None else resolved.usage,
                     ),
                     done=(status == _STATUS_DONE),
                     has_tool_calls=bool(tool_call_blobs),
                 )
             )
-
-            out_at = completed_at or created_at
-            thinking = first_str(f20_fields, 3)
-            if thinking and thinking.strip():
-                history.append(
-                    SectionEntry(
-                        section=make_section(
-                            PromptSectionKind.REASONING, "assistant", "Reasoning", thinking
-                        ),
-                        recorded_at=out_at,
-                    )
-                )
-            reply = first_str(f20_fields, 1) or first_str(f20_fields, 8)
-            if reply:
-                history.append(
-                    SectionEntry(
-                        section=make_section(
-                            PromptSectionKind.MESSAGE, "assistant", "Assistant message", reply
-                        ),
-                        recorded_at=out_at,
-                    )
-                )
-            for tc_blob in tool_call_blobs:
-                tc_fields = proto_fields(tc_blob)
-                call_id = first_str(tc_fields, 1)
-                name = first_str(tc_fields, 2) or "tool"
-                raw_args = first_str(tc_fields, 3)
-                if call_id:
-                    tool_titles[call_id] = name
-                history.append(
-                    SectionEntry(
-                        section=make_section(
-                            PromptSectionKind.TOOL_CALL,
-                            "assistant",
-                            name,
-                            _format_tool_call(call_id, name, raw_args),
-                        ),
-                        recorded_at=out_at,
-                    )
-                )
+            embedded_system_blocks.clear()
+            _append_planner_outputs(
+                history, tool_titles, f20_fields, tool_call_blobs, completed_at or created_at
+            )
         elif step_type == _STEP_TOOL_EXECUTION:
-            call_id = None
-            tool_name = None
-            f4 = first_bytes(meta_fields, 4)
-            if f4:
-                f4_fields = proto_fields(f4)
-                call_id = first_str(f4_fields, 1)
-                tool_name = first_str(f4_fields, 2)
+            f4_fields = _subfields(meta_fields, 4)
+            call_id = first_str(f4_fields, 1)
+            tool_name = first_str(f4_fields, 2)
             title = tool_name or (tool_titles.get(call_id) if call_id else None) or "Tool"
-            output_text: str | None = None
-            f140 = first_bytes(payload_fields, 140)
-            if f140:
-                f2 = first_bytes(proto_fields(f140), 2)
-                if f2:
-                    output_text = first_str(proto_fields(f2), 1)
+            output_text = _resolve_wrapped(idx, _ROLE_TOOL, payload_fields, _tool_step_output)
             if output_text is not None:
                 done_at = (
                     proto_timestamp(first_bytes(meta_fields, 8))
@@ -346,11 +505,12 @@ def read_turn_model_calls(
                     or created_at
                 )
                 history.append(
-                    SectionEntry(
-                        section=make_section(
-                            PromptSectionKind.TOOL_OUTPUT, "tool", f"{title} output", output_text
-                        ),
-                        recorded_at=done_at,
+                    _entry(
+                        PromptSectionKind.TOOL_OUTPUT,
+                        "tool",
+                        f"{title} output",
+                        output_text,
+                        done_at,
                     )
                 )
 
@@ -367,7 +527,7 @@ def read_turn_model_calls(
     return build_capture(
         turn_id,
         [call.draft for call in turn_calls],
-        unrecorded=_UNRECORDED,
+        unrecorded=gen_index.unrecorded,
         redaction_patterns=redaction_patterns,
     )
 

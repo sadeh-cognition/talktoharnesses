@@ -9,8 +9,8 @@ tags:
   - capability/adapters
   - capability/http
   - status/implemented
-last_verified: 2026-11-22
-verified_against_commit: c9a4ee22c0ab60b51ec959b5e5f3eb0dc0bc769c
+last_verified: 2026-11-23
+verified_against_commit: 1d3a77afe7e27f2b1733d7e85648530583f38cdb
 ---
 
 # Model Call Capture
@@ -111,7 +111,12 @@ on-disk session records:
   `~/.gemini/antigravity-cli`), decoding the protobuf `steps` rows
   (`USER_INPUT`, `PLANNER_RESPONSE`, `SYSTEM_MESSAGE`, `GENERIC` tool
   executions) and `gen_metadata` (model name, response id, usage with cache
-  reads folded into `input_tokens`). Reports `unrecorded=(INSTRUCTIONS, TOOLS)`.
+  reads folded into `input_tokens`, plus the full request snapshot on the
+  latest row: named system prompt sections in field 1.16 / full system prompt
+  in field 1.1, tool declarations in field 1.8, and wrapped messages keyed by
+  step index in field 1.2). Reports `unrecorded=()` when both instructions and
+  tools are present in `gen_metadata`, falling back to reporting missing kinds
+  in `unrecorded`.
 - **Grok** (`tth-grok/src/tth_grok/harness/model_calls.py`): reads
   `$GROK_HOME/sessions/*/<session_id>/` (`chat_history.jsonl`,
   `tool_definitions.json`, fallback `system_prompt.txt`, `events.jsonl` for

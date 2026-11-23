@@ -133,9 +133,31 @@ def _tool_step(
     return (idx, 132, 3, meta, payload)
 
 
-def _gen_meta(model: str, response_id: str, step_indices: list[int]) -> bytes:
+def _gen_meta(
+    model: str,
+    response_id: str,
+    step_indices: list[int],
+    *,
+    system_prompt: str | None = None,
+    instruction_sections: Sequence[tuple[str, str]] = (),
+    tools: Sequence[tuple[str, str, str]] = (),
+    messages: Sequence[tuple[int, int, str]] = (),
+) -> bytes:
     packed = b"".join(_varint(i) for i in step_indices)
     f1 = _field_bytes(4, _field_str(7, response_id)) + _field_str(19, model)
+    if system_prompt is not None:
+        f1 += _field_str(1, system_prompt)
+    for role, step_idx, text in messages:
+        msg = _field_varint(2, role) + _field_str(3, text)
+        if step_idx:
+            msg += _field_varint(18, step_idx)
+        f1 += _field_bytes(2, msg)
+    for name, desc, schema_json in tools:
+        f1 += _field_bytes(
+            8, _field_str(1, name) + _field_str(2, desc) + _field_str(3, schema_json)
+        )
+    for sec_name, sec_text in instruction_sections:
+        f1 += _field_bytes(16, _field_str(1, sec_name) + _field_str(2, sec_text))
     return _field_bytes(1, f1) + _field_bytes(2, packed)
 
 
@@ -334,3 +356,387 @@ def test_corrupt_protobuf_step_raises_value_error() -> None:
     bad_steps = [(0, 14, 3, b"\x0a\x10short", b"")]
     with pytest.raises(ValueError, match="truncated protobuf"):
         mc.read_turn_model_calls(bad_steps, [], turn_index=0, turn_id=uuid4())
+
+
+def test_reads_full_prompt_sections_tools_and_wrapped_messages_from_gen_metadata() -> None:
+    steps = [
+        _user_step(0, "hi", 1700000000),
+        _planner_step(
+            1,
+            created_s=1700000001,
+            completed_s=1700000003,
+            response_id="resp-1",
+            fresh_input=10000,
+            output=50,
+            tool_calls=[("c1", "read_file", json.dumps({"Path": "a.txt"}))],
+        ),
+        _tool_step(2, call_id="c1", name="read_file", output="file contents", seconds=1700000004),
+        _system_step(3, "Reminder: work efficiently.", 1700000005),
+        _planner_step(
+            4,
+            created_s=1700000006,
+            completed_s=1700000009,
+            response_id="resp-2",
+            fresh_input=500,
+            cached=10000,
+            output=40,
+            reply="All set.",
+        ),
+    ]
+    # Earlier gen_metadata row is compacted; latest carries the full snapshot.
+    gens = [
+        _gen_meta("gemini-4-neon", "resp-1", [1, 2]),
+        _gen_meta(
+            "gemini-4-neon",
+            "resp-2",
+            [4],
+            instruction_sections=[
+                ("identity", "<identity>You are Antigravity.</identity>"),
+                ("mcp_servers", "<mcp_servers>agentbahn</mcp_servers>"),
+                ("user_rules", "<user_rules>AGENTS.md secret=topsecret</user_rules>"),
+            ],
+            tools=[
+                ("read_file", "Read a file.", json.dumps({"type": "object"})),
+                ("run_command", "Run a command.", json.dumps({"type": "object"})),
+            ],
+            messages=[
+                (1, 0, "<USER_REQUEST>\nhi\n\n<project-knowledge>docs</project-knowledge>"),
+                (
+                    4,
+                    2,
+                    "Created At: now\nfile contents\n"
+                    "<SYSTEM_MESSAGE>\nReminder: work efficiently.\n</SYSTEM_MESSAGE>",
+                ),
+            ],
+        ),
+    ]
+
+    capture = mc.read_turn_model_calls(
+        steps,
+        gens,
+        turn_index=0,
+        turn_id=uuid4(),
+        redaction_patterns=("topsecret",),
+    )
+
+    assert capture is not None
+    assert capture.unrecorded == ()
+    assert len(capture.calls) == 2
+
+    sec = {s.digest: s for s in capture.sections}
+    c0, c1 = capture.calls
+    assert [sec[d].title for d in c0.input] == [
+        "Identity",
+        "MCP servers",
+        "User rules",
+        "Tools",
+        "User message",
+    ]
+    assert [sec[d].kind for d in c0.input[:4]] == [
+        PromptSectionKind.INSTRUCTIONS,
+        PromptSectionKind.INSTRUCTIONS,
+        PromptSectionKind.INSTRUCTIONS,
+        PromptSectionKind.TOOLS,
+    ]
+    assert [sec[d].role for d in c0.input[:4]] == ["system", "system", "system", None]
+    assert "<project-knowledge>" in sec[c0.input[4]].text
+    assert "topsecret" not in sec[c0.input[2]].text
+    assert "[REDACTED]" in sec[c0.input[2]].text
+    tools_payload = json.loads(sec[c0.input[3]].text)
+    assert [t["name"] for t in tools_payload] == ["read_file", "run_command"]
+
+    # Second call reuses the exact same instruction/tool/user digests and does not duplicate
+    # the SYSTEM_MESSAGE already embedded in the tool output message.
+    assert c1.input[:5] == c0.input[:5]
+    assert [sec[d].title for d in c1.input[5:]] == ["read_file", "read_file output"]
+    assert "Reminder: work efficiently." in sec[c1.input[-1]].text
+
+
+def test_falls_back_to_flat_system_prompt_and_protects_compacted_turn_zero() -> None:
+    steps = [
+        _user_step(0, "original turn zero", 1700000000),
+        _planner_step(
+            1,
+            created_s=1700000001,
+            completed_s=1700000002,
+            response_id="resp-1",
+            fresh_input=100,
+            output=10,
+            reply="ok",
+        ),
+    ]
+    gens = [
+        _gen_meta(
+            "gemini-4-neon",
+            "resp-1",
+            [1],
+            system_prompt="<identity>Flat system prompt</identity>",
+            messages=[(1, 0, "<CONTEXT_SUMMARY>\nCompacted later\n</CONTEXT_SUMMARY>")],
+        )
+    ]
+
+    capture = mc.read_turn_model_calls(steps, gens, turn_index=0, turn_id=uuid4())
+
+    assert capture is not None
+    assert capture.unrecorded == (PromptSectionKind.TOOLS,)
+    sec = {s.digest: s for s in capture.sections}
+    assert [sec[d].title for d in capture.calls[0].input] == ["System instructions", "User message"]
+    assert sec[capture.calls[0].input[1]].text == "original turn zero"
+
+
+def test_step_zero_survives_synthetic_and_compacted_gen_messages() -> None:
+    steps = [
+        _user_step(0, "raw prompt", 1700000000),
+        _planner_step(
+            1,
+            created_s=1700000001,
+            completed_s=1700000002,
+            response_id="resp-1",
+            fresh_input=100,
+            output=10,
+            reply="ok",
+        ),
+    ]
+    gens = [
+        _gen_meta(
+            "gemini-4-neon",
+            "resp-1",
+            [1],
+            instruction_sections=[("project-rules", "rules")],
+            messages=[
+                (1, 0, "<USER_REQUEST>\nwrapped prompt\n</USER_REQUEST>"),
+                # Later messages omitting field 18 (step_idx=0) must not clobber step 0.
+                (2, 0, "synthetic model message without step index"),
+                (1, 0, "later synthetic user message without step index"),
+            ],
+        ),
+        # Later compacted row carrying <CONTEXT_SUMMARY> must not overwrite earlier wrapped step 0.
+        _gen_meta(
+            "gemini-4-neon",
+            "resp-2",
+            [2],
+            messages=[(1, 0, "<CONTEXT_SUMMARY>\nCompacted later\n</CONTEXT_SUMMARY>")],
+        ),
+    ]
+
+    capture = mc.read_turn_model_calls(steps, gens, turn_index=0, turn_id=uuid4())
+
+    assert capture is not None
+    sec = {s.digest: s for s in capture.sections}
+    assert [sec[d].title for d in capture.calls[0].input] == ["Project rules", "User message"]
+    assert sec[capture.calls[0].input[1]].text == "<USER_REQUEST>\nwrapped prompt\n</USER_REQUEST>"
+
+
+def test_raw_tool_output_containing_system_text_does_not_drop_system_message() -> None:
+    steps = [
+        _user_step(0, "read reminder", 1700000000),
+        _planner_step(
+            1,
+            created_s=1700000001,
+            completed_s=1700000002,
+            response_id="resp-1",
+            fresh_input=100,
+            output=20,
+            tool_calls=[("c1", "read_file", json.dumps({"Path": "notes.txt"}))],
+        ),
+        _tool_step(
+            2,
+            call_id="c1",
+            name="read_file",
+            output="Notes say: Be concise.",
+            seconds=1700000003,
+        ),
+        _system_step(3, "Be concise.", 1700000004),
+        _planner_step(
+            4,
+            created_s=1700000005,
+            completed_s=1700000006,
+            response_id="resp-2",
+            fresh_input=120,
+            output=10,
+            reply="Done.",
+        ),
+    ]
+    gens = [
+        _gen_meta("gemini-4-neon", "resp-1", [1, 2]),
+        _gen_meta("gemini-4-neon", "resp-2", [4]),
+    ]
+
+    capture = mc.read_turn_model_calls(steps, gens, turn_index=0, turn_id=uuid4())
+
+    assert capture is not None
+    sec = {s.digest: s for s in capture.sections}
+    assert [sec[d].title for d in capture.calls[1].input] == [
+        "User message",
+        "read_file",
+        "read_file output",
+        "System message",
+    ]
+
+
+def test_compacted_row_with_later_synthetic_messages_does_not_hijack_step_zero() -> None:
+    steps = [
+        _user_step(0, "original turn zero", 1700000000),
+        _planner_step(
+            1,
+            created_s=1700000001,
+            completed_s=1700000002,
+            response_id="resp-1",
+            fresh_input=100,
+            output=10,
+            reply="ok",
+        ),
+    ]
+    # Single compacted row where a synthetic field-18-less user message follows <CONTEXT_SUMMARY>.
+    single_row = [
+        _gen_meta(
+            "gemini-4-neon",
+            "resp-1",
+            [1],
+            messages=[
+                (1, 0, "<CONTEXT_SUMMARY>\nCompacted\n</CONTEXT_SUMMARY>"),
+                (1, 0, "synthetic user reminder without step index"),
+                (4, 0, "synthetic tool message without step index"),
+            ],
+        )
+    ]
+    capture = mc.read_turn_model_calls(steps, single_row, turn_index=0, turn_id=uuid4())
+    assert capture is not None
+    sec = {s.digest: s for s in capture.sections}
+    assert sec[capture.calls[0].input[0]].text == "original turn zero"
+
+    # Earlier row captured real wrapped step 0; later compacted row with synthetic user message
+    # must not overwrite it via dict update.
+    two_rows = [
+        _gen_meta(
+            "gemini-4-neon",
+            "resp-1",
+            [1],
+            messages=[(1, 0, "<USER_REQUEST>\nreal wrapped step 0\n</USER_REQUEST>")],
+        ),
+        _gen_meta(
+            "gemini-4-neon",
+            "resp-2",
+            [2],
+            messages=[
+                (1, 0, "<CONTEXT_SUMMARY>\nCompacted later\n</CONTEXT_SUMMARY>"),
+                (1, 0, "synthetic user reminder without step index"),
+            ],
+        ),
+    ]
+    capture_two = mc.read_turn_model_calls(steps, two_rows, turn_index=0, turn_id=uuid4())
+    assert capture_two is not None
+    sec_two = {s.digest: s for s in capture_two.sections}
+    assert sec_two[capture_two.calls[0].input[0]].text == (
+        "<USER_REQUEST>\nreal wrapped step 0\n</USER_REQUEST>"
+    )
+
+
+def test_wrapped_tool_output_mentioning_system_tag_outside_block_keeps_system_message() -> None:
+    steps = [
+        _user_step(0, "read model_calls.py", 1700000000),
+        _planner_step(
+            1,
+            created_s=1700000001,
+            completed_s=1700000002,
+            response_id="resp-1",
+            fresh_input=100,
+            output=20,
+            tool_calls=[("c1", "read_file", json.dumps({"Path": "model_calls.py"}))],
+        ),
+        _tool_step(2, call_id="c1", name="read_file", output="ignored raw", seconds=1700000003),
+        _system_step(3, "Be concise.", 1700000004),
+        _planner_step(
+            4,
+            created_s=1700000005,
+            completed_s=1700000006,
+            response_id="resp-2",
+            fresh_input=120,
+            output=10,
+            reply="Done.",
+        ),
+    ]
+    gens = [
+        _gen_meta(
+            "gemini-4-neon",
+            "resp-2",
+            [4],
+            messages=[
+                (
+                    4,
+                    2,
+                    'Created At: now\nTAG = "<SYSTEM_MESSAGE>"\n# Notes: Be concise.\n',
+                ),
+            ],
+        )
+    ]
+
+    capture = mc.read_turn_model_calls(steps, gens, turn_index=0, turn_id=uuid4())
+
+    assert capture is not None
+    sec = {s.digest: s for s in capture.sections}
+    assert [sec[d].title for d in capture.calls[1].input] == [
+        "User message",
+        "read_file",
+        "read_file output",
+        "System message",
+    ]
+
+
+def test_per_call_gen_prefix_overrides_fallback_and_empty_inner_preserves_by_step() -> None:
+    steps = [
+        _user_step(0, "go", 1700000000),
+        _planner_step(
+            1,
+            created_s=1700000001,
+            completed_s=1700000002,
+            response_id="",
+            fresh_input=100,
+            output=20,
+            tool_calls=[("c1", "read_file", json.dumps({"Path": "a.txt"}))],
+        ),
+        _tool_step(2, call_id="c1", name="read_file", output="ok", seconds=1700000003),
+        _planner_step(
+            3,
+            created_s=1700000004,
+            completed_s=1700000005,
+            response_id="resp-2",
+            fresh_input=150,
+            output=10,
+            reply="done",
+        ),
+    ]
+    empty_inner_row = _field_bytes(2, _varint(1))
+    gens = [
+        _gen_meta(
+            "gemini-4-neon",
+            "resp-1",
+            [1],
+            instruction_sections=[("AntigravityCLI", "call-1 instructions")],
+            tools=[("tool_v1", "v1", "{}")],
+        ),
+        # An empty-inner row targeting step 1 must not clobber step 1's _GenInfo.
+        empty_inner_row,
+        _gen_meta(
+            "gemini-4-pro",
+            "resp-2",
+            [3],
+            instruction_sections=[("AntigravityCLI", "call-2 instructions")],
+            tools=[("tool_v2", "v2", "{}")],
+        ),
+    ]
+
+    capture = mc.read_turn_model_calls(steps, gens, turn_index=0, turn_id=uuid4())
+
+    assert capture is not None
+    assert capture.unrecorded == ()
+    sec = {s.digest: s for s in capture.sections}
+    c0, c1 = capture.calls
+    assert c0.model == "gemini-4-neon"
+    assert sec[c0.input[0]].title == "AntigravityCLI"
+    assert sec[c0.input[0]].text == "call-1 instructions"
+    assert json.loads(sec[c0.input[1]].text)[0]["name"] == "tool_v1"
+
+    assert c1.model == "gemini-4-pro"
+    assert sec[c1.input[0]].text == "call-2 instructions"
+    assert json.loads(sec[c1.input[1]].text)[0]["name"] == "tool_v2"
