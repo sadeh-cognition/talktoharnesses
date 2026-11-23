@@ -2967,4 +2967,23 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - Updated [Model call capture](interfaces/model-call-capture.md).
 - Evidence: `tth-antigravity/src/tth_antigravity/harness/model_calls.py`,
   `tth-antigravity/tests/harness/test_model_calls.py`.
-- Evidence baseline: `1d3a77a` plus uncommitted changes.
+
+## [2026-11-23] fix | Every sandbox gets 2048 pids; a refused process is named, not provider_incompatible
+
+- Every harness kind's sandbox gets 2048 pids by default, which operators
+  change with `TTH_SANDBOX_PIDS_LIMIT` (`SandboxConfig.pids_limit`, forwarded
+  by `deploy/run-proxy.sh`, documented in `deploy/README.md`). It replaces the
+  per-kind `pids_limit()`, which gave Grok 2048 and the rest 512. Ten concurrent Codex
+  sessions (35-40 threads each) beside another run's sessions reached the 512
+  limit (`pids.events` max 426), and model discovery failed with EAGAIN,
+  `can't start new thread`, or Codex unable to open its state database.
+- A failed Codex model listing no longer reports `provider_incompatible`: a
+  refused fork or thread (`tth_types.errors.process_limit_reached`) raises
+  `sandbox_unavailable` with reason `process_limit_reached`, anything else
+  `runtime_start_failed`.
+- Updated [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md)
+  and [Sandbox toolchain hygiene](decisions/sandbox-toolchain-hygiene.md).
+- Evidence: `src/talktoharnesses/remote/sandbox.py`, `tth-types/src/tth_types/errors.py`,
+  `tth-codex/src/tth_codex/harness/probe.py`, `tth-types/tests/test_process_limit.py`,
+  `tth-codex/tests/harness/test_probe.py`, `tests/unit/remote/test_sandbox_and_registry.py`.
+- Evidence baseline: `28cdb79` (branch `fix/codex-pids-limit`, from `1d3a77a`).

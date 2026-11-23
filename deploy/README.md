@@ -139,6 +139,11 @@ Tuning environment:
   [Running the proxy in a container](#running-the-proxy-in-a-container)); the
   in-process tests' proxy uses its paths as they are.
 - `TTH_SANDBOX_IMAGE_TAG`: tag shared by split and gateway images.
+- `TTH_SANDBOX_PIDS_LIMIT`: processes and threads one harness sandbox may run,
+  shared by all its sessions (default 2048, every kind). Harness CLIs run tens
+  of threads per session, so raise it when many sessions share a sandbox and
+  fail to start with "could not start another process or thread". A sandbox
+  created with another limit is recreated once it holds no sessions.
 - `TTH_SANDBOX_STATE_DIR`: private gateway state, default
   `$HOME/.local/state/talktoharnesses/sandboxes`; keep it outside project mounts.
 - `TTH_SANDBOX_ENV_<KIND>`: host credential environment variable names. Values

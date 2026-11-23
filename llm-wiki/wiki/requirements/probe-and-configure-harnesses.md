@@ -139,6 +139,7 @@ No gap remains against the documented floor-and-probe contract.
 - Every kind resolves through a proxy-managed Docker sandbox spawned on demand, with the image built locally when missing.
 - Spawned sandboxes are recorded in the proxy database, and a restarted proxy reattaches to running containers using the persisted split token.
 - Requests during sandbox preparation fail with the retryable `sandbox_preparing`; sandbox failures surface actionable `sandbox_unavailable` messages.
+- A Codex probe whose process could not list its models fails with `runtime_start_failed`, not `provider_incompatible`; one the sandbox's pids limit refused a process or thread fails with `sandbox_unavailable` (reason `process_limit_reached`), whose message names the limit and the concurrent sessions behind it.
 - Process-bound splits resolve their executable from the split environment override or conventional name on the split's PATH.
 - Claude Code advertises the models its CLI lists, which in a sandbox include the account's served model catalog from the first probe on.
 - Probe rejects identities older than the floor or on unpublished platforms.

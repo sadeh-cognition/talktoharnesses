@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import re
 from collections.abc import Mapping
 from typing import Any, Final, cast
@@ -111,6 +112,10 @@ _SANDBOX_UNAVAILABLE_REASONS: Final[dict[str, str]] = {
     "network_pool_exhausted": (
         "sandbox could not start: Docker has no free network address ranges; "
         "remove idle sandboxes or widen Docker's default-address-pools"
+    ),
+    "process_limit_reached": (
+        "the harness sandbox could not start another process or thread: too many "
+        "sessions run in it at once for its pids limit; retry when fewer are running"
     ),
 }
 
@@ -236,6 +241,35 @@ def _version_mismatch_message(details: Mapping[str, Any] | None) -> str | None:
     return (
         f"{provider} version {installed} is incompatible; supported versions: {', '.join(versions)}"
     )
+
+
+# How a refused fork or thread reads once a harness CLI or the Python runtime
+# has worded it: Rust's and libc's EAGAIN text, and CPython's thread error.
+_PROCESS_LIMIT_TEXTS: Final = (
+    "resource temporarily unavailable",
+    "can't start new thread",
+)
+
+
+def process_limit_reached(exc: BaseException) -> bool:
+    """Whether ``exc``, or an error it was raised from, is a refused fork or thread.
+
+    A sandbox's pids limit counts threads, so a harness CLI that spawns many
+    meets it as EAGAIN while starting, whatever it was doing at the time
+    (Codex reports it as failing to open its state database). The CLI's own
+    wording arrives as text in a transport error, so the text is checked too.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, OSError) and current.errno == errno.EAGAIN:
+            return True
+        text = str(current).lower()
+        if any(marker in text for marker in _PROCESS_LIMIT_TEXTS):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 class DomainError(Exception):

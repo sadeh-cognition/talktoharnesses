@@ -339,12 +339,13 @@ async def test_endpoint_rejects_paths_outside_mount_roots(
 @pytest.mark.parametrize(
     ("kind", "security_opt", "pids"),
     [
-        # grok's multi-threaded CLI needs more pid headroom than the other kinds.
+        # Every kind gets the same pid headroom for its multi-threaded CLI.
         (HarnessKind.GROK, ["no-new-privileges:true"], 2048),
         # Codex runs its own nested sandbox.
-        (HarnessKind.CODEX, ["no-new-privileges:true", "seccomp=unconfined"], 512),
+        (HarnessKind.CODEX, ["no-new-privileges:true", "seccomp=unconfined"], 2048),
+        (HarnessKind.CLAUDE, ["no-new-privileges:true"], 2048),
     ],
-    ids=["grok", "codex-nested-sandbox"],
+    ids=["grok", "codex-nested-sandbox", "claude"],
 )
 def test_create_unscoped_container(
     tmp_path: Path, kind: HarnessKind, security_opt: list[str], pids: int
@@ -767,7 +768,7 @@ def test_container_match_checks_managed_runtime_configuration(tmp_path: Path) ->
     assert not matches()
     container.attrs["HostConfig"]["SecurityOpt"] = ["no-new-privileges:true"]
 
-    # A container created before the per-kind pid budget is recreated.
+    # A container created with the old 512-pid budget is recreated.
     container.attrs["HostConfig"]["PidsLimit"] = 512
     assert not matches()
     container.attrs["HostConfig"]["PidsLimit"] = 2048
@@ -1584,6 +1585,41 @@ def test_from_env_reads_workspace_setup_settings() -> None:
     )
     assert tuned.workspace_setup_enabled is False
     assert tuned.workspace_setup_timeout == 120.0
+
+
+def test_from_env_reads_the_sandbox_pids_limit() -> None:
+    assert SandboxConfig.from_env({}).pids_limit == 2048
+    assert SandboxConfig.from_env({"TTH_SANDBOX_PIDS_LIMIT": " "}).pids_limit == 2048
+    assert SandboxConfig.from_env({"TTH_SANDBOX_PIDS_LIMIT": "4096"}).pids_limit == 4096
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "many", "1.5"])
+def test_from_env_refuses_a_pids_limit_that_is_no_positive_integer(raw: str) -> None:
+    with pytest.raises(ValueError, match="TTH_SANDBOX_PIDS_LIMIT must be a positive integer"):
+        SandboxConfig.from_env({"TTH_SANDBOX_PIDS_LIMIT": raw})
+
+
+def test_containers_get_the_configured_pids_limit(tmp_path: Path) -> None:
+    runs: list[dict[str, Any]] = []
+
+    class Containers:
+        def run(self, image: str, **kwargs: Any) -> None:
+            runs.append({"image": image, **kwargs})
+
+    def mount_type(**kwargs: Any) -> dict[str, Any]:
+        return kwargs
+
+    config = SandboxConfig(mount_roots=(str(tmp_path),), pids_limit=4096)
+    SandboxManager(config)._create_container(
+        SimpleNamespace(containers=Containers()),
+        mount_type,
+        kind=HarnessKind.CLAUDE,
+        name="tth-claude",
+        image="tth-claude:latest",
+        environment={"TTH_SPLIT_TOKEN": "tok"},
+    )
+
+    assert runs[0]["pids_limit"] == 4096
 
 
 def _with_setup_script(directory: Path) -> Path:

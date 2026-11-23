@@ -116,12 +116,12 @@ def security_options(kind: HarnessKind) -> list[str]:
     return options
 
 
-def pids_limit(kind: HarnessKind) -> int:
-    if kind is HarnessKind.GROK:
-        # grok is a multi-threaded Rust binary; around ten concurrent sessions
-        # exhaust 512 pids and panic with "OS can't spawn worker thread".
-        return 2048
-    return 512
+# Every harness sandbox's pids limit unless TTH_SANDBOX_PIDS_LIMIT sets one.
+# It counts threads, and harness CLIs are thread-hungry: around ten concurrent
+# grok or Codex sessions (35-40 threads each for Codex) exhausted the 512
+# these sandboxes once had.
+DEFAULT_SANDBOX_PIDS_LIMIT = 2048
+SANDBOX_PIDS_LIMIT_ENV = "TTH_SANDBOX_PIDS_LIMIT"
 
 
 class SandboxConfig(BaseModel):
@@ -143,6 +143,10 @@ class SandboxConfig(BaseModel):
     # any host credential (a free model, or a provider the project configures).
     credential_optional: frozenset[HarnessKind] = frozenset()
     forward_otel_headers: bool = False
+    # TTH_SANDBOX_PIDS_LIMIT: processes and threads one harness sandbox may
+    # run, shared by all its sessions. A sandbox created with another limit is
+    # recreated once its split holds no sessions.
+    pids_limit: int = DEFAULT_SANDBOX_PIDS_LIMIT
     health_timeout: float = 90.0
     health_poll_interval: float = 1.0
     build_timeout: float = 1800.0
@@ -212,6 +216,7 @@ class SandboxConfig(BaseModel):
             auth_files=auth_files,
             credential_optional=credential_optional,
             forward_otel_headers=env.get("TTH_SANDBOX_FORWARD_OTEL_HEADERS") == "1",
+            pids_limit=_pids_limit(env.get(SANDBOX_PIDS_LIMIT_ENV, "")),
             workspace_setup_enabled=env.get("TTH_WORKSPACE_SETUP") != "0",
             workspace_setup_timeout=(
                 float(raw_setup_timeout) if raw_setup_timeout else DEFAULT_WORKSPACE_SETUP_TIMEOUT
@@ -280,6 +285,19 @@ class SandboxConfig(BaseModel):
             HostPathMap.from_mapping(explicit) if explicit is not None else None,
             client_factory or (lambda: docker_ops.docker_client()),
         )
+
+
+def _pids_limit(raw: str) -> int:
+    """The pids limit ``TTH_SANDBOX_PIDS_LIMIT`` sets; the default when blank."""
+    if not raw.strip():
+        return DEFAULT_SANDBOX_PIDS_LIMIT
+    try:
+        limit = int(raw)
+    except ValueError:
+        limit = 0
+    if limit < 1:
+        raise ValueError(f"{SANDBOX_PIDS_LIMIT_ENV} must be a positive integer, not {raw!r}")
+    return limit
 
 
 def _harness_kind(name: str, variable: str) -> HarnessKind:
@@ -747,7 +765,7 @@ class SandboxManager:
         actual_security_options = attrs.get("HostConfig", {}).get("SecurityOpt", [])
         if set(actual_security_options) != set(security_options(kind)):
             return False
-        if attrs.get("HostConfig", {}).get("PidsLimit") != pids_limit(kind):
+        if attrs.get("HostConfig", {}).get("PidsLimit") != self.config.pids_limit:
             return False
 
         extra_hosts = cast("list[str]", attrs.get("HostConfig", {}).get("ExtraHosts") or [])
@@ -937,7 +955,7 @@ class SandboxManager:
             network_disabled=True,
             cap_drop=["ALL"],
             security_opt=security_options(kind),
-            pids_limit=pids_limit(kind),
+            pids_limit=self.config.pids_limit,
             mem_limit="4g",
         )
 
