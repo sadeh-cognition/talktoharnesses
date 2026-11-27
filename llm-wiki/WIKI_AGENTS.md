@@ -9,6 +9,10 @@ This file defines how an LLM maintains the Obsidian vault rooted at `llm-wiki/`.
 - The repository at a recorded commit, including tests and schemas, describes
   implemented behavior. Operator docs under repository `docs/` are snapshotted
   into `raw/engineering/` rather than linked from managed pages.
+- `raw/reviews/<branch-slug>/round-NN.md` records each code review round's
+  findings and the decisions taken on them (see the repository `AGENTS.md`).
+  They are primary records of review decisions, not of intended behavior, and
+  are not added to `wiki/index.md` or maps.
 - `wiki/` is a derived synthesis. Never treat an unsupported wiki statement as
   primary evidence.
 - Never silently reconcile conflicting sources. Record the intended behavior,
