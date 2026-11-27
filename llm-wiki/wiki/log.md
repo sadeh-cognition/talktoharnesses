@@ -2987,3 +2987,17 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `tth-codex/src/tth_codex/harness/probe.py`, `tth-types/tests/test_process_limit.py`,
   `tth-codex/tests/harness/test_probe.py`, `tests/unit/remote/test_sandbox_and_registry.py`.
 - Evidence baseline: `28cdb79` (branch `fix/codex-pids-limit`, from `1d3a77a`).
+
+## [2026-11-27] fix | A submit of unknown outcome ends its turn instead of hanging it
+
+- When `adapter.submit` raises after delivery started (a split's gateway
+  answering 502 or a dropped connection, `SplitDeliveryUncertain`), the
+  command worker closes the runtime and ends the turn as outcome unknown with
+  `delivery_ambiguous`, the reason recovery gives an ambiguous delivery.
+  Before, the error was only logged: the command stayed `delivery_started`
+  and the turn running until an ownership change ran recovery, so a client
+  waited for its own timeout. Agentbahn submits a `delivery_ambiguous` turn
+  again in the same conversation.
+- Evidence: `src/talktoharnesses/application/command_processor.py`
+  (`_end_ambiguously_submitted_turn`), `tests/unit/application/test_command_processor.py`
+  (`test_a_submit_of_unknown_outcome_ends_the_turn_for_its_client`).
