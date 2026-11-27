@@ -50,6 +50,7 @@ from talktoharnesses.domain.events import (
     ProviderWarningPayload,
     TurnCompletedPayload,
     TurnFailedPayload,
+    TurnOutcomeUnknownPayload,
 )
 from talktoharnesses.domain.models import (
     Command,
@@ -60,6 +61,7 @@ from talktoharnesses.domain.models import (
 )
 from talktoharnesses.domain.transitions import ConversationState
 from talktoharnesses.providers.adapter import HarnessSession, SteerRequest, TurnRequest
+from talktoharnesses.remote.split_errors import SplitDeliveryUncertain
 
 _TRANSIENT_CODES: list[ErrorCode] = sorted(TRANSIENT_STARTUP_ERRORS, key=lambda c: c.value)
 
@@ -1347,6 +1349,58 @@ async def test_submit_checkpoint_order_claim_to_delivered() -> None:
     }
     positions = [seen.index(point) for point in expected]
     assert positions == sorted(positions)
+
+
+class _UncertainSubmitAdapter(_Adapter):
+    """A split behind a proxy that answered the submit with a 502."""
+
+    async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
+        self.submissions.append(request)
+        raise SplitDeliveryUncertain(
+            ErrorCode.PROTOCOL_ERROR, "split returned HTTP 502", details={"status": 502}
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_submit_of_unknown_outcome_ends_the_turn_for_its_client() -> None:
+    """Regression: a 502 from the split's gateway left the command
+    DELIVERY_STARTED and the turn RUNNING until an ownership change, so the
+    client following it waited for its own timeout."""
+    now, state, command, persistence = _seed_submit()
+    claimed = command.model_copy(
+        update={
+            "status": CommandStatus.CLAIMED,
+            "worker_id": "worker-1",
+            "attempts": 1,
+            "lease_expires_at": now + timedelta(seconds=30),
+        }
+    )
+    persistence.commands[claimed.id] = claimed
+    adapter = _UncertainSubmitAdapter()
+    runtime = _Runtime(persistence, adapter)
+    publisher = RecordingPublisher()
+    processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
+    processor._worker_id = "worker-1"
+
+    with pytest.raises(SplitDeliveryUncertain):
+        await processor._execute_command(claimed)
+
+    assert len(adapter.submissions) == 1
+    final = await persistence.get_worker_snapshot(state.conversation.id)
+    assert final.active_turn is None
+    assert persistence.commands[claimed.id].status is CommandStatus.OUTCOME_UNKNOWN
+    # Closed, so a turn that did reach the harness cannot run on unobserved.
+    assert runtime.managed is None
+    [ended] = [
+        event.payload
+        for event in persistence.events[state.conversation.id]
+        if isinstance(event.payload, TurnOutcomeUnknownPayload)
+    ]
+    assert ended.turn_id == adapter.submissions[0].turn_id
+    # What clients resubmit a lost turn on.
+    assert ended.message == "delivery_ambiguous"
+    assert ended.delivery_phase == "delivery_started"
+    assert any(isinstance(event.payload, TurnOutcomeUnknownPayload) for event in publisher.events)
 
 
 class _ReadingAdapter(_Adapter):

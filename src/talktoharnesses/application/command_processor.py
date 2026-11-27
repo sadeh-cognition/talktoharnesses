@@ -29,7 +29,13 @@ from talktoharnesses.application.persistence import (
     Persistence,
 )
 from talktoharnesses.application.publisher import CommittedEventPublisher
-from talktoharnesses.domain.enums import CommandKind, CommandStatus, ErrorCode
+from talktoharnesses.domain.enums import (
+    CommandKind,
+    CommandStatus,
+    ErrorCode,
+    ObservedDeliveryPhase,
+    RecoveryReasonCode,
+)
 from talktoharnesses.domain.errors import DomainError, not_attempted, public_message
 from talktoharnesses.domain.events import (
     ConversationEvent,
@@ -626,15 +632,19 @@ class CommandProcessor:
             )
             if turn_id is None:
                 raise DomainError(ErrorCode.NO_ACTIVE_TURN, "submit has no target turn")
-            await adapter.submit(
-                session,
-                TurnRequest(
-                    turn_id=turn_id,
-                    command_id=command.id,
-                    prompt=queued_prompt or command.payload.prompt,
-                    model=command.payload.model,
-                ),
-            )
+            try:
+                await adapter.submit(
+                    session,
+                    TurnRequest(
+                        turn_id=turn_id,
+                        command_id=command.id,
+                        prompt=queued_prompt or command.payload.prompt,
+                        model=command.payload.model,
+                    ),
+                )
+            except Exception:
+                await self._end_ambiguously_submitted_turn(command.conversation_id)
+                raise
         elif command.kind == CommandKind.STEER:
             assert isinstance(command.payload, SteerPayload)
             turn_id = (
@@ -1388,6 +1398,28 @@ class CommandProcessor:
                         "failed to terminalize ended event stream for %s",
                         conversation_id,
                     )
+
+    async def _end_ambiguously_submitted_turn(self, conversation_id: UUID) -> None:
+        """End the active turn after its submit raised, as outcome unknown.
+
+        The harness may or may not hold the turn: a proxy in front of a split
+        answering 502, or a dropped connection, says nothing about whether the
+        request arrived. Left DELIVERY_STARTED, the command would wait for a
+        recovery that only an ownership change runs, and the turn's client
+        would follow it forever. The runtime goes first, so a turn that did
+        arrive cannot run on unobserved; the turn then ends with the reason
+        recovery gives an ambiguous delivery, on which a client may submit it
+        again.
+        """
+        if self._draining or conversation_id in self._lost_fences:
+            return
+        with contextlib.suppress(Exception):
+            await self._runtime.close(conversation_id, reason="delivery_ambiguous")
+        await self._mark_active_turn_outcome_unknown(
+            conversation_id,
+            delivery_phase=ObservedDeliveryPhase.DELIVERY_STARTED.value,
+            message=RecoveryReasonCode.DELIVERY_AMBIGUOUS.value,
+        )
 
     async def _mark_active_turn_outcome_unknown(
         self,
