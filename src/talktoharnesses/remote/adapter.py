@@ -64,14 +64,15 @@ from talktoharnesses.remote.sandbox_workspace import (
     WorkspaceSetupStarted,
 )
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
-from talktoharnesses.remote.split_errors import SplitDeliveryUncertain, raise_split_error
+from talktoharnesses.remote.split_errors import (
+    SplitDeliveryUncertain,
+    deliver_with_retries,
+    raise_split_error,
+)
 
 logger = logging.getLogger(__name__)
 
 _UNARY_TIMEOUT = httpx.Timeout(90.0, connect=10.0)
-# The waits between attempts to deliver an answer, after an attempt that may
-# not have reached the split.
-_ANSWER_RETRY_DELAYS = (0.2, 0.5, 1.0, 2.0, 4.0)
 # The waits after attempts to open a split session's stream that brought no
 # frame: the session still counts its previous subscriber as attached, the
 # split could not be reached, or the stream dropped again at once. A split
@@ -632,7 +633,11 @@ class RemoteHarnessAdapter:
 
     async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
         sid = self._require_session_id()
-        await self._post(f"/v1/sessions/{sid}/turns", request.model_dump_json())
+        await deliver_with_retries(
+            lambda: self._post(f"/v1/sessions/{sid}/turns", request.model_dump_json()),
+            self._sleep,
+            what=f"turn {request.turn_id}",
+        )
 
     async def steer(self, session: HarnessSession, request: SteerRequest) -> bool:
         sid = self._require_session_id()
@@ -744,30 +749,12 @@ class RemoteHarnessAdapter:
         session: HarnessSession,
         answer: InteractionAnswer,
     ) -> None:
-        """Deliver the answer, retrying while attempts may not reach the split.
-
-        The split replays the original outcome for duplicate answers, so a
-        lost acknowledgement can be retried without another native submission.
-        Provider refusals, including INVALID_STATE, remain failures.
-        """
         sid = self._require_session_id()
-        path = f"/v1/sessions/{sid}/answers"
-        body = answer.model_dump_json()
-        for delay in (*_ANSWER_RETRY_DELAYS, None):
-            try:
-                await self._post(path, body)
-                return
-            except SplitDeliveryUncertain as error:
-                if delay is None:
-                    raise
-                logger.warning(
-                    "answer may not have reached the split; retrying in %ss "
-                    "interaction=%s error=%s",
-                    delay,
-                    answer.interaction_id,
-                    error.message,
-                )
-                await self._sleep(delay)
+        await deliver_with_retries(
+            lambda: self._post(f"/v1/sessions/{sid}/answers", answer.model_dump_json()),
+            self._sleep,
+            what=f"answer to interaction {answer.interaction_id}",
+        )
 
     def events(
         self,

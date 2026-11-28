@@ -160,6 +160,107 @@ async def test_a_new_session_for_the_same_binding_replaces_the_orphan(
     await get_session_store().close(second.session_id)
 
 
+def _turn() -> str:
+    from tth_types.adapter import TurnRequest
+
+    return TurnRequest(turn_id=uuid4(), command_id=uuid4(), prompt="hello").model_dump_json()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+async def test_duplicate_turn_replays_original_outcome(
+    fake_adapter: FakeAdapter, tmp_path: Any, monkeypatch: pytest.MonkeyPatch, failure: bool
+) -> None:
+    from tth_types.adapter import TurnRequest
+    from tth_types.enums import ErrorCode
+    from tth_types.errors import DomainError
+
+    calls = 0
+
+    async def submit_once(session: Any, request: TurnRequest) -> None:
+        nonlocal calls
+        calls += 1
+        if failure:
+            raise DomainError(ErrorCode.CONVERSATION_BUSY, "a turn is already running")
+
+    monkeypatch.setattr(fake_adapter, "submit", submit_once)
+    client = AsyncClient()
+    sid = (await _create(client, _request(str(tmp_path)))).session_id
+    turn = _turn()
+    for _ in range(2):
+        response = await client.post(
+            f"/v1/sessions/{sid}/turns", data=turn, content_type="application/json"
+        )
+        assert response.status_code == (409 if failure else 204)
+    assert calls == 1
+    # The next turn reaches the harness.
+    response = await client.post(
+        f"/v1/sessions/{sid}/turns", data=_turn(), content_type="application/json"
+    )
+    assert response.status_code == (409 if failure else 204)
+    assert calls == 2
+    await get_session_store().close(sid, reason="closed")
+
+
+async def test_changed_duplicate_turn_is_refused(
+    fake_adapter: FakeAdapter, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tth_types.adapter import TurnRequest
+    from tth_types.enums import ErrorCode
+
+    submitted: list[TurnRequest] = []
+
+    async def record(session: Any, request: TurnRequest) -> None:
+        submitted.append(request)
+
+    monkeypatch.setattr(fake_adapter, "submit", record)
+    client = AsyncClient()
+    sid = (await _create(client, _request(str(tmp_path)))).session_id
+    turn = TurnRequest.model_validate_json(_turn())
+    path = f"/v1/sessions/{sid}/turns"
+    response = await client.post(path, data=turn.model_dump_json(), content_type="application/json")
+    assert response.status_code == 204
+    changed = turn.model_copy(update={"prompt": "something else"})
+    response = await client.post(
+        path, data=changed.model_dump_json(), content_type="application/json"
+    )
+    assert response.status_code == 409
+    assert (
+        SplitError.model_validate_json(response.content).code
+        == ErrorCode.IDEMPOTENCY_CONFLICT.value
+    )
+    assert submitted == [turn]
+    await get_session_store().close(sid, reason="closed")
+
+
+async def test_closing_a_session_cancels_its_turn_delivery(
+    fake_adapter: FakeAdapter, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tth_types.adapter import TurnRequest
+
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def hanging_submit(session: Any, request: TurnRequest) -> None:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(fake_adapter, "submit", hanging_submit)
+    client = AsyncClient()
+    sid = (await _create(client, _request(str(tmp_path)))).session_id
+    entry = get_session_store().get(sid)
+    caller = asyncio.create_task(entry.submit(TurnRequest.model_validate_json(_turn())))
+    await asyncio.wait_for(entered.wait(), 1)
+
+    await get_session_store().close(sid, reason="closed")
+
+    assert cancelled.is_set()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+
+
 @pytest.mark.parametrize("failure", [False, True])
 async def test_duplicate_answer_replays_original_outcome(
     fake_adapter: FakeAdapter, tmp_path: Any, monkeypatch: pytest.MonkeyPatch, failure: bool

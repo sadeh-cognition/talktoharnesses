@@ -2988,16 +2988,38 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `tth-codex/tests/harness/test_probe.py`, `tests/unit/remote/test_sandbox_and_registry.py`.
 - Evidence baseline: `28cdb79` (branch `fix/codex-pids-limit`, from `1d3a77a`).
 
-## [2026-11-27] fix | A submit of unknown outcome ends its turn instead of hanging it
+## [2026-11-28] fix | A submit the split may not have received is sent again, then settled at once
 
-- When `adapter.submit` raises after delivery started (a split's gateway
-  answering 502 or a dropped connection, `SplitDeliveryUncertain`), the
-  command worker closes the runtime and ends the turn as outcome unknown with
-  `delivery_ambiguous`, the reason recovery gives an ambiguous delivery.
-  Before, the error was only logged: the command stayed `delivery_started`
-  and the turn running until an ownership change ran recovery, so a client
-  waited for its own timeout. Agentbahn submits a `delivery_ambiguous` turn
-  again in the same conversation.
-- Evidence: `src/talktoharnesses/application/command_processor.py`
-  (`_end_ambiguously_submitted_turn`), `tests/unit/application/test_command_processor.py`
-  (`test_a_submit_of_unknown_outcome_ends_the_turn_for_its_client`).
+- `RemoteAdapter.submit` sends a turn again after an attempt that may not have
+  reached the split (`SplitDeliveryUncertain`: a dropped connection, or a
+  gateway 502/503/504), with the answers' waits (`deliver_with_retries` in
+  `remote/split_errors.py`). Every split
+  replays a duplicate submission's outcome and refuses a changed one with
+  `idempotency_conflict` (`_join_delivery`, shared with answers), so the turn
+  reaches its harness once; closing a session cancels a turn delivery still
+  running, as it does answer deliveries.
+- A submit that still fails no longer leaves its command `delivery_started` and
+  its turn running until an ownership change (a client waited for its own
+  timeout). A refusal the split answers before asking its harness
+  (`DELIVERY_REFUSALS`/`delivery_refused` in `domain/errors.py`, the rule
+  answers now follow too) fails the turn with its code and releases a deferred
+  next-turn submit at once. Any other failure, a split's own internal error
+  included, retires the runtime and settles the delivery as recovery settles an
+  ambiguous one (`recovery.delivery_ambiguous`, `settle_outcome_unknown`): the
+  turn ends `turn_outcome_unknown` with `delivery_ambiguous`, which Agentbahn
+  submits again.
+- A failed submit and a failed answer delivery settle through one
+  `CommandProcessor._fail_delivery`: the same refusal rule, the same metric,
+  the error raised again for the command's handler, and no turn abandoned while
+  the worker lets the conversation go (answers abandoned one while draining
+  before). Every failure that gives up on a turn retires its runtime before the
+  settlement (`CommandProcessor._end_unobservable_turn`). An event the
+  dispatcher refuses now ends the event pump, whose exit settles the turn once
+  as an ended stream does, instead of the pump settling it, reading on and
+  settling it again; a pump whose runtime was replaced leaves the new runtime
+  and its turn alone. The turn-ending transitions moved to
+  `application/turn_endings.py`.
+- Pages: [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md),
+  [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md).
+- Review records: `llm-wiki/raw/reviews/fix-uncertain-delivery-trial-retry/round-01.md`,
+  `round-02.md`, `round-03.md`.

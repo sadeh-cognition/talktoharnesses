@@ -13,12 +13,17 @@ import contextlib
 import logging
 import os
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
-from typing import Literal, NamedTuple, cast
+from typing import Any, Literal, NamedTuple, TypeVar, cast
 from uuid import UUID, uuid4
 
-from tth_types.adapter import HarnessAdapter, HarnessInteractionRequest, HarnessSession
+from tth_types.adapter import (
+    HarnessAdapter,
+    HarnessInteractionRequest,
+    HarnessSession,
+    TurnRequest,
+)
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 from tth_types.harness import InteractionAnswer, LaunchSnapshot
@@ -75,9 +80,37 @@ def process_snapshot(handle: ProcessHandle) -> ProcessSnapshot:
     )
 
 
-def _answer_finished(task: asyncio.Task[None]) -> None:
+def _delivery_finished(task: asyncio.Task[None]) -> None:
     if not task.cancelled():
         task.exception()  # Retrieve failures even if the HTTP caller disconnected.
+
+
+_Request = TypeVar("_Request", TurnRequest, InteractionAnswer)
+
+
+def _join_delivery(
+    prior: tuple[_Request, asyncio.Task[None]] | None,
+    request: _Request,
+    deliver: Callable[[], Coroutine[Any, Any, None]],
+    *,
+    what: str,
+) -> tuple[_Request, asyncio.Task[None]]:
+    """The delivery of ``request``: ``prior`` again for a duplicate, else a new one.
+
+    The proxy sends a turn or an answer again when an attempt may not have
+    reached the split (a gateway answering 502), so a duplicate joins the
+    original delivery and replays its outcome, refusals included, and the
+    request reaches the harness once; a changed one is refused. The delivery
+    runs apart from its HTTP request: a lost request leaves it running, and a
+    retry does not take a provider error for an acknowledgement.
+    """
+    if prior is None:
+        task = asyncio.create_task(deliver())
+        task.add_done_callback(_delivery_finished)
+        return request, task
+    if prior[0] != request:
+        raise DomainError(ErrorCode.IDEMPOTENCY_CONFLICT, f"{what} changed")
+    return prior
 
 
 @dataclass
@@ -102,24 +135,41 @@ class SessionEntry:
     stream_attached: bool = False
     closed: bool = False
 
+    # The latest turn submitted; the proxy submits a session's turns one at a time.
+    turn: tuple[TurnRequest, asyncio.Task[None]] | None = None
     answers: dict[UUID, tuple[InteractionAnswer, asyncio.Task[None]]] = field(default_factory=dict)
 
-    async def answer_interaction(self, answer: InteractionAnswer) -> None:
-        """Replay the original outcome, including refusals, for a duplicate answer.
+    async def submit(self, request: TurnRequest) -> None:
+        """Deliver a turn once however often it is sent (:func:`_join_delivery`)."""
+        prior = (
+            self.turn if self.turn is not None and self.turn[0].turn_id == request.turn_id else None
+        )
+        delivery = _join_delivery(
+            prior,
+            request,
+            lambda: self.adapter.submit(self.session, request),
+            what="turn submission",
+        )
+        self.turn = delivery
+        await asyncio.shield(delivery[1])
 
-        Shield delivery from a lost HTTP request so retries join the same native
-        submission instead of interpreting a provider error as acknowledgement.
-        """
-        prior = self.answers.get(answer.interaction_id)
-        if prior is None:
-            task = asyncio.create_task(self.adapter.answer_interaction(self.session, answer))
-            task.add_done_callback(_answer_finished)
-            self.answers[answer.interaction_id] = answer, task
-        else:
-            original, task = prior
-            if original != answer:
-                raise DomainError(ErrorCode.IDEMPOTENCY_CONFLICT, "interaction answer changed")
-        await asyncio.shield(task)
+    async def answer_interaction(self, answer: InteractionAnswer) -> None:
+        """Deliver an answer once however often it is sent (:func:`_join_delivery`)."""
+        delivery = _join_delivery(
+            self.answers.get(answer.interaction_id),
+            answer,
+            lambda: self.adapter.answer_interaction(self.session, answer),
+            what="interaction answer",
+        )
+        self.answers[answer.interaction_id] = delivery
+        await asyncio.shield(delivery[1])
+
+    def deliveries(self) -> list[asyncio.Task[None]]:
+        """The turn and answer deliveries started on this session."""
+        tasks = [task for _, task in self.answers.values()]
+        if self.turn is not None:
+            tasks.append(self.turn[1])
+        return tasks
 
     def frame(self, event_name: str, data_json: str) -> Frame:
         frame_id = self.next_frame_id
@@ -278,7 +328,7 @@ class SessionStore:
         if entry is None or entry.closed:
             return
         entry.closed = True
-        deliveries = [task for _, task in entry.answers.values()]
+        deliveries = entry.deliveries()
         for task in deliveries:
             task.cancel()
         await asyncio.gather(*deliveries, return_exceptions=True)

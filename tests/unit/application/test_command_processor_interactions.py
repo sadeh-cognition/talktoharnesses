@@ -18,6 +18,7 @@ from tests.unit.application.interaction_support import (
     _seed_running,
 )
 
+from talktoharnesses.application import command_processor as command_processor_module
 from talktoharnesses.application.command_processor import CommandProcessor
 from talktoharnesses.application.delta_batcher import DeltaBatcher
 from talktoharnesses.application.interaction_broker import InteractionBroker
@@ -197,6 +198,33 @@ async def test_failed_interaction_persistence_bounds_retries_and_terminalizes_tu
     assert runtime.managed is None
 
 
+async def _seed_running_with_deferred_submit(p: MemoryPersistence) -> tuple[UUID, UUID, Command]:
+    """A running turn with the next turn's submit claimed and deferred behind it."""
+    cid, turn_id = await _seed_running(p, worker_id="worker")
+    state = await p.get_worker_snapshot(cid)
+    queued = submit_turn(state, prompt="next", idempotency_key="t2", now=_now())
+    assert queued.command is not None
+    await p.commit_facade_mutation(
+        cid,
+        "owner",
+        state.conversation.version,
+        queued.state,
+        queued.events,
+        commands=(queued.command,),
+    )
+    claimed = (await p.claim_commands("worker", 1, lease_duration=30))[0].command
+    await p.commit_turn_batch(
+        cid,
+        queued.state.conversation.version,
+        queued.state.model_copy(
+            update={"commands": {**queued.state.commands, claimed.id: claimed}}
+        ),
+        (),
+        (claimed,),
+    )
+    return cid, turn_id, claimed
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream_error", [None, RuntimeError("provider disconnected")])
 async def test_ended_event_stream_marks_active_turn_outcome_unknown(
@@ -212,34 +240,7 @@ async def test_ended_event_stream_marks_active_turn_outcome_unknown(
         cast(RuntimeManager, runtime),
         clock=_now,
     )
-    cid, turn_id = await _seed_running(p, worker_id="worker")
-    state = await p.get_worker_snapshot(cid)
-    queued = submit_turn(state, prompt="next", idempotency_key="t2", now=_now())
-    assert queued.command is not None
-    await p.commit_facade_mutation(
-        cid,
-        "owner",
-        state.conversation.version,
-        queued.state,
-        queued.events,
-        commands=(queued.command,),
-    )
-    claimed = (await p.claim_commands("worker", 1, lease_duration=30))[0]
-    claimed_command = claimed.command
-    await p.commit_turn_batch(
-        cid,
-        queued.state.conversation.version,
-        queued.state.model_copy(
-            update={
-                "commands": {
-                    **queued.state.commands,
-                    claimed_command.id: claimed_command,
-                }
-            }
-        ),
-        (),
-        (claimed_command,),
-    )
+    cid, turn_id, claimed_command = await _seed_running_with_deferred_submit(p)
     await runtime.start(conversation_id=cid, owner_id="owner")
     processor._running = True
     message_id = uuid4()
@@ -270,6 +271,82 @@ async def test_ended_event_stream_marks_active_turn_outcome_unknown(
     types = [event.type for event in publisher.events]
     assert types.index("assistant_message_delta") < types.index("turn_outcome_unknown")
     assert "turn_completed" not in types
+
+
+@pytest.mark.asyncio
+async def test_an_event_the_dispatcher_refuses_ends_the_pump_and_its_turn_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pump's own exit retires the runtime and ends the turn, as for an
+    ended stream: no event after the refused one commits, and the turn ends
+    once, before the deferred submit is released."""
+    p = MemoryPersistence()
+    publisher = _Publisher()
+    adapter = _InteractionAdapter()
+    runtime = _Runtime(adapter, p)
+    processor = CommandProcessor(p, publisher, cast(RuntimeManager, runtime), clock=_now)
+    cid, turn_id, deferred = await _seed_running_with_deferred_submit(p)
+    await runtime.start(conversation_id=cid, owner_id="owner")
+    processor._running = True
+    message_id = uuid4()
+
+    def delta(text: str, sequence: int) -> AssistantMessageDeltaPayload:
+        return AssistantMessageDeltaPayload(
+            turn_id=turn_id, message_id=message_id, text=text, sequence=sequence
+        )
+
+    refused, after = delta("refused", 1), delta("after the refusal", 2)
+    dispatch = command_processor_module.dispatch_harness_event
+
+    def refusing_dispatch(state: ConversationState, event: Any, **kwargs: Any) -> Any:
+        if event == refused:
+            raise DomainError(ErrorCode.PROTOCOL_ERROR, "unexpected event")
+        return dispatch(state, event, **kwargs)
+
+    monkeypatch.setattr(command_processor_module, "dispatch_harness_event", refusing_dispatch)
+    for event in (
+        AssistantMessageStartedPayload(turn_id=turn_id, message_id=message_id),
+        delta("before", 0),
+        refused,
+        after,
+    ):
+        adapter._queue.put_nowait(event)
+
+    # Ends by itself: nothing closes the fake stream.
+    await asyncio.wait_for(processor._event_pump(cid), timeout=5)
+
+    state = await p.get_worker_snapshot(cid)
+    assert state.active_turn is None
+    assert runtime.managed is None
+    assert runtime.queued_status_at_close is CommandStatus.CLAIMED
+    assert state.commands[deferred.id].status is CommandStatus.ACCEPTED
+    [ended] = [e.payload for e in p.events[cid] if isinstance(e.payload, TurnOutcomeUnknownPayload)]
+    assert ended.delivery_phase == "event_dispatch"
+    committed = [e.payload for e in p.events[cid]]
+    assert delta("before", 0) in committed
+    assert after not in committed
+
+
+@pytest.mark.asyncio
+async def test_the_pump_of_a_replaced_runtime_leaves_the_new_one_and_its_turn() -> None:
+    p = MemoryPersistence()
+    publisher = _Publisher()
+    adapter = _InteractionAdapter()
+    runtime = _Runtime(adapter, p)
+    processor = CommandProcessor(p, publisher, cast(RuntimeManager, runtime), clock=_now)
+    cid, _ = await _seed_running(p, worker_id="worker")
+    await runtime.start(conversation_id=cid, owner_id="owner")
+    processor._running = True
+    pump = asyncio.create_task(processor._event_pump(cid))
+    await asyncio.sleep(0)
+    await runtime.start(conversation_id=cid, owner_id="owner")
+    newer = runtime.managed
+    adapter._queue.put_nowait(None)
+
+    await asyncio.wait_for(pump, timeout=5)
+
+    assert runtime.managed is newer
+    assert (await p.get_worker_snapshot(cid)).active_turn is not None
 
 
 @pytest.mark.asyncio

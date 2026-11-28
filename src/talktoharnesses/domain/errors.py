@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TypeGuard
+
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError as DomainError
 from tth_types.errors import public_message as public_message
@@ -27,6 +29,30 @@ def not_attempted(error: BaseException) -> bool:
     """Whether ``error`` says only that a session start was not attempted
     (see :data:`NOT_ATTEMPTED`)."""
     return isinstance(error, DomainError) and error.code in NOT_ATTEMPTED
+
+
+# What a split refuses a turn or an interaction answer with before its harness
+# is asked: the session cannot take it now (no pending interaction, a turn
+# already running), the harness cannot run the turn's model, or the split holds
+# a different request under the same id. Every other failure of a delivery,
+# including a split's own internal error, may come after the harness got the
+# request, so its outcome is unknown. (For a session start, CONVERSATION_BUSY
+# is in NOT_ATTEMPTED instead: no runtime slot is free, and the start is tried
+# again.)
+DELIVERY_REFUSALS = frozenset(
+    {
+        ErrorCode.INVALID_STATE,
+        ErrorCode.CONVERSATION_BUSY,
+        ErrorCode.PROVIDER_INCOMPATIBLE,
+        ErrorCode.IDEMPOTENCY_CONFLICT,
+    }
+)
+
+
+def delivery_refused(error: BaseException) -> TypeGuard[DomainError]:
+    """Whether a turn's or answer's delivery failed because the harness was
+    never asked (see :data:`DELIVERY_REFUSALS`)."""
+    return isinstance(error, DomainError) and error.code in DELIVERY_REFUSALS
 
 
 class SandboxReplacementDeferred(DomainError):

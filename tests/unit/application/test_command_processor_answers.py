@@ -20,6 +20,7 @@ from tests.unit.application.interaction_support import (
 from talktoharnesses.application.command_processor import CommandProcessor
 from talktoharnesses.application.faults import FaultPoint
 from talktoharnesses.application.interaction_broker import InteractionBroker
+from talktoharnesses.application.turn_endings import active_turn_outcome_unknown
 from talktoharnesses.application.worker_coordinator import WorkerCoordinator
 from talktoharnesses.domain import (
     ApprovalDecision,
@@ -498,7 +499,7 @@ async def test_failed_answer_does_not_end_an_unrelated_turn(interaction: str) ->
     processor = CommandProcessor(
         p, publisher, cast(RuntimeManager, _Runtime(_InteractionAdapter(), p)), clock=_now
     )
-    await processor._fail_answer_delivery(command, RuntimeError("delivery failed"))
+    await processor._fail_delivery(command, RuntimeError("delivery failed"))
     state = await p.get_worker_snapshot(cid)
     assert state.active_turn is not None and state.active_turn.id == turn_id
     assert p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
@@ -625,10 +626,13 @@ async def test_terminal_settlement_and_queued_release_are_atomic(
 
     async def settle() -> None:
         if failure == "answer":
-            await processor._fail_answer_delivery(command, RuntimeError("answer failed"))
+            await processor._fail_delivery(command, RuntimeError("answer failed"))
         else:
-            await processor._mark_active_turn_outcome_unknown(
-                cid, delivery_phase="event_stream", message="stream ended"
+            await processor._commit_turn_ending(
+                cid,
+                active_turn_outcome_unknown(
+                    now=_now(), delivery_phase="event_stream", message="stream ended"
+                ),
             )
 
     if conflicts == 3:
@@ -691,12 +695,32 @@ async def test_terminal_settlement_preserves_queued_release_eligibility(ineligib
     processor = CommandProcessor(
         p, publisher, cast(RuntimeManager, _Runtime(_InteractionAdapter(), p)), clock=_now
     )
-    await processor._fail_answer_delivery(command, RuntimeError("answer failed"))
+    await processor._fail_delivery(command, RuntimeError("answer failed"))
     state = await p.get_worker_snapshot(cid)
     assert state.active_turn is None
     assert state.commands.get(queued_command.id) == commands.get(queued_command.id)
     assert p.commands[queued_command.id] == queued_command
     assert [event.type for event in publisher.events] == ["turn_outcome_unknown"]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_failing_while_the_worker_drains_is_left_for_recovery() -> None:
+    """As for a submit, a worker letting the conversation go abandons no turn
+    waiting on an answer: the shutdown pass or the next owner settles it."""
+    p = MemoryPersistence()
+    cid, _, command = await _seed_answered_interaction(p)
+    runtime = _Runtime(_InteractionAdapter(), p)
+    await runtime.start(conversation_id=cid, owner_id="owner")
+    publisher = _Publisher()
+    processor = CommandProcessor(p, publisher, cast(RuntimeManager, runtime), clock=_now)
+    before = await p.get_worker_snapshot(cid)
+    processor.begin_shutdown()
+
+    await processor._fail_delivery(command, RuntimeError("answer failed"))
+
+    assert runtime.managed is not None
+    assert await p.get_worker_snapshot(cid) == before
+    assert not publisher.events
 
 
 @pytest.mark.asyncio
