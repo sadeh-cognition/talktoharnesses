@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -50,6 +51,7 @@ from talktoharnesses.domain.events import (
     ProviderWarningPayload,
     TurnCompletedPayload,
     TurnFailedPayload,
+    TurnOutcomeUnknownPayload,
 )
 from talktoharnesses.domain.models import (
     Command,
@@ -60,6 +62,7 @@ from talktoharnesses.domain.models import (
 )
 from talktoharnesses.domain.transitions import ConversationState
 from talktoharnesses.providers.adapter import HarnessSession, SteerRequest, TurnRequest
+from talktoharnesses.remote.split_errors import SplitDeliveryUncertain
 
 _TRANSIENT_CODES: list[ErrorCode] = sorted(TRANSIENT_STARTUP_ERRORS, key=lambda c: c.value)
 
@@ -1347,6 +1350,145 @@ async def test_submit_checkpoint_order_claim_to_delivered() -> None:
     }
     positions = [seen.index(point) for point in expected]
     assert positions == sorted(positions)
+
+
+class _FailingSubmitAdapter(_Adapter):
+    """A split whose submit raises ``error``."""
+
+    def __init__(self, error: DomainError) -> None:
+        super().__init__()
+        self.error = error
+        self.while_submitting: Callable[[], None] = lambda: None
+
+    async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
+        self.submissions.append(request)
+        self.while_submitting()
+        raise self.error
+
+
+@dataclass
+class _FailedSubmit:
+    conversation_id: UUID
+    command: Command
+    queued: Command
+    adapter: _FailingSubmitAdapter
+    runtime: _Runtime
+    publisher: RecordingPublisher
+    persistence: MemoryPersistence
+
+    async def payloads(self) -> list[Any]:
+        return [event.payload for event in self.persistence.events[self.conversation_id]]
+
+
+async def _submit_failing_with(error: DomainError, *, draining: bool = False) -> _FailedSubmit:
+    """Deliver the active turn's submit, raising ``error``, with the next
+    turn's submit deferred behind it (and the worker beginning to drain while
+    the submit is under way, with ``draining``)."""
+    now, state = _bound_state()
+    first = submit_turn(state, prompt="one", idempotency_key="one", now=now)
+    started = start_turn(first.state, now=now)
+    second = submit_turn(started.state, prompt="two", idempotency_key="two", now=now)
+    assert first.command is not None and second.command is not None
+    persistence = MemoryPersistence()
+    persistence.seed(second.state)
+    claimed, queued = _claimed(first.command, now), _claimed(second.command, now)
+    persistence.commands[claimed.id] = claimed
+    persistence.commands[queued.id] = queued
+    adapter = _FailingSubmitAdapter(error)
+    runtime = _Runtime(persistence, adapter)
+    publisher = RecordingPublisher()
+    processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
+    processor._worker_id = "worker-1"
+    if draining:
+        adapter.while_submitting = processor.begin_shutdown
+    # Settled, then raised again for the command's handler to log.
+    with pytest.raises(DomainError) as excinfo:
+        await processor._execute_command(claimed)
+    assert excinfo.value is error
+    assert len(adapter.submissions) == 1
+    return _FailedSubmit(
+        state.conversation.id, claimed, queued, adapter, runtime, publisher, persistence
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        SplitDeliveryUncertain(
+            ErrorCode.PROTOCOL_ERROR, "split returned HTTP 502", details={"status": 502}
+        ),
+        # What raise_split_error makes of a split's 500 internal_error body:
+        # the split may have failed after its harness took the turn.
+        DomainError(ErrorCode.PROTOCOL_ERROR, "internal server error"),
+    ],
+    ids=["gateway-502", "split-internal-error"],
+)
+async def test_a_submit_of_unknown_outcome_ends_the_turn_for_its_client(
+    error: DomainError,
+) -> None:
+    """Regression: a 502 from the split's gateway left the command
+    DELIVERY_STARTED and the turn RUNNING until an ownership change, so the
+    client following it waited for its own timeout."""
+    failed = await _submit_failing_with(error)
+
+    final = await failed.persistence.get_worker_snapshot(failed.conversation_id)
+    assert final.active_turn is None
+    row = failed.persistence.commands[failed.command.id]
+    # Settled as recovery settles an ambiguous delivery: no worker holds it.
+    assert row.status is CommandStatus.OUTCOME_UNKNOWN
+    assert row.worker_id is None and row.lease_expires_at is None
+    # Closed, so a turn that did reach the harness cannot run on unobserved.
+    assert failed.runtime.managed is None
+    [ended] = [p for p in await failed.payloads() if isinstance(p, TurnOutcomeUnknownPayload)]
+    assert ended.turn_id == failed.adapter.submissions[0].turn_id
+    # What clients resubmit a lost turn on.
+    assert ended.message == "delivery_ambiguous"
+    assert ended.delivery_phase == "delivery_started"
+    assert any(isinstance(e.payload, TurnOutcomeUnknownPayload) for e in failed.publisher.events)
+    # The next turn is claimable at once.
+    assert failed.persistence.commands[failed.queued.id].status is CommandStatus.ACCEPTED
+
+
+@pytest.mark.asyncio
+async def test_a_refused_submit_fails_the_turn_with_the_refusal() -> None:
+    """The split refused the turn before asking its harness: it fails with
+    that code instead of ending as outcome unknown, which a client resubmits."""
+    failed = await _submit_failing_with(
+        DomainError(ErrorCode.CONVERSATION_BUSY, "a turn is already running")
+    )
+
+    final = await failed.persistence.get_worker_snapshot(failed.conversation_id)
+    assert final.active_turn is None
+    row = failed.persistence.commands[failed.command.id]
+    assert row.status is CommandStatus.SETTLED
+    assert row.worker_id is None and row.lease_expires_at is None
+    assert row.delivered_at is None
+    # The runtime is fine: only the turn was refused.
+    assert failed.runtime.managed is not None
+    payloads = await failed.payloads()
+    assert not any(isinstance(p, TurnOutcomeUnknownPayload) for p in payloads)
+    [turn_failed] = [p for p in payloads if isinstance(p, TurnFailedPayload)]
+    assert turn_failed.turn_id == failed.adapter.submissions[0].turn_id
+    assert turn_failed.error_code == ErrorCode.CONVERSATION_BUSY.value
+    # The next turn is claimable at once, not after its lease lapses.
+    assert failed.persistence.commands[failed.queued.id].status is CommandStatus.ACCEPTED
+
+
+@pytest.mark.asyncio
+async def test_a_submit_failing_while_the_worker_drains_is_left_for_recovery() -> None:
+    """A worker letting the conversation go abandons no turn: the shutdown
+    pass or the conversation's next owner settles the delivery."""
+    failed = await _submit_failing_with(
+        SplitDeliveryUncertain(ErrorCode.PROTOCOL_ERROR, "split returned HTTP 502"),
+        draining=True,
+    )
+
+    final = await failed.persistence.get_worker_snapshot(failed.conversation_id)
+    assert final.active_turn is not None
+    assert failed.persistence.commands[failed.command.id].status is CommandStatus.DELIVERY_STARTED
+    assert failed.runtime.managed is not None
+    assert not failed.publisher.events
 
 
 class _ReadingAdapter(_Adapter):

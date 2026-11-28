@@ -81,7 +81,7 @@ async def session_events(
 async def submit_turn(request: HttpRequest, session_id: UUID) -> tuple[int, None]:
     body = TurnRequest.model_validate_json(request.body)
     entry = get_session_store().get(session_id)
-    await entry.adapter.submit(entry.session, body)
+    await entry.submit(body)
     return 204, None
 
 

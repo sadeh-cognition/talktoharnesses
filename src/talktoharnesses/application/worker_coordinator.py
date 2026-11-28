@@ -28,13 +28,13 @@ from talktoharnesses.application.recovery import (
     RecoveryDecision,
     RecoveryDecisionKind,
     classify_conversation,
+    delivery_ambiguous,
     settle_outcome_unknown,
 )
 from talktoharnesses.domain.enums import (
     ActivityStatus,
     CommandStatus,
     ErrorCode,
-    ObservedDeliveryPhase,
     RecoveryAction,
     RecoveryReasonCode,
     RecoveryResultCode,
@@ -328,23 +328,7 @@ class WorkerCoordinator:
                 command = candidates[0]
                 await self._apply_outcome_unknown(
                     state,
-                    RecoveryDecision(
-                        kind=RecoveryDecisionKind.OUTCOME_UNKNOWN,
-                        action=RecoveryAction.OUTCOME_UNKNOWN,
-                        reason_code=RecoveryReasonCode.DELIVERY_AMBIGUOUS,
-                        observed_delivery_phase=(
-                            ObservedDeliveryPhase.DELIVERED
-                            if command.status is CommandStatus.DELIVERED
-                            else ObservedDeliveryPhase.DELIVERY_STARTED
-                        ),
-                        command_id=command.id,
-                        turn_id=(
-                            state.active_turn.id
-                            if state.active_turn is not None
-                            and state.active_turn.command_id == command.id
-                            else command.target_turn_id
-                        ),
-                    ),
+                    delivery_ambiguous(command, state),
                     fence=fence,
                     attempt_id=None,
                     trigger=RecoveryTrigger.SHUTDOWN,

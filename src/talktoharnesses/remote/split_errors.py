@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Awaitable, Callable
 
 import httpx
 from tth_types.enums import ErrorCode
@@ -16,6 +17,9 @@ logger = logging.getLogger(__name__)
 # when it cannot get the split's own response, for example when the split
 # closed a kept-alive connection just as the proxy reused it.
 _PROXY_FAILURE_STATUSES = frozenset({502, 503, 504})
+# The waits between attempts to deliver a turn or an answer, after an attempt
+# that may not have reached the split.
+DELIVERY_RETRY_DELAYS = (0.2, 0.5, 1.0, 2.0, 4.0)
 
 # Pydantic quotes each rejected value as ``input_value=...`` before its
 # ``input_type``; the field path and the error type are what diagnose drift.
@@ -29,6 +33,35 @@ def _without_input_values(message: str) -> str:
 class SplitDeliveryUncertain(DomainError):
     """A request the split may not have received: the connection failed, or a
     proxy in front of the split answered instead of it."""
+
+
+async def deliver_with_retries(
+    post: Callable[[], Awaitable[object]],
+    sleep: Callable[[float], Awaitable[None]],
+    *,
+    what: str,
+) -> None:
+    """Send a turn or an answer (``post``), again while attempts may not reach the split.
+
+    The split replays the first attempt's outcome for a duplicate, so a lost
+    acknowledgement can be retried without another native submission. Only
+    :class:`SplitDeliveryUncertain` is retried: provider refusals, including
+    INVALID_STATE, remain failures.
+    """
+    for delay in (*DELIVERY_RETRY_DELAYS, None):
+        try:
+            await post()
+            return
+        except SplitDeliveryUncertain as error:
+            if delay is None:
+                raise
+            logger.warning(
+                "%s may not have reached the split; retrying in %ss error=%s",
+                what,
+                delay,
+                error.message,
+            )
+            await sleep(delay)
 
 
 def raise_split_error(response: httpx.Response) -> None:

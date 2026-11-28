@@ -1000,20 +1000,22 @@ def test_split_errors_are_logged_without_request_text(
         assert "prompt" in text and "type=string_type" in text
 
 
-class _AnswerSplit(FakeSplit):
-    """A split session behind a gateway that answers ``/answers`` with the
-    scripted responses, one per attempt; other requests succeed."""
+class _DeliverySplit(FakeSplit):
+    """A split session behind a gateway that answers a delivery (``/turns`` or
+    ``/answers``) with the scripted responses, one per attempt; other requests
+    succeed."""
 
-    def __init__(self, *responses: httpx.Response | Exception) -> None:
+    def __init__(self, delivery: str, *responses: httpx.Response | Exception) -> None:
         super().__init__()
+        self.delivery = delivery
         self.responses = list(responses)
-        self.answer_attempts = 0
+        self.attempts = 0
         self.sleeps: list[float] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
-        if not request.url.path.endswith("/answers"):
+        if not request.url.path.endswith(f"/{self.delivery}"):
             return super().handler(request)
-        self.answer_attempts += 1
+        self.attempts += 1
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
@@ -1022,10 +1024,15 @@ class _AnswerSplit(FakeSplit):
     async def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
 
-    async def answer(self) -> None:
+    async def deliver(self) -> None:
         adapter = _adapter(self, sleep=self.sleep)
         session = await adapter.start(_start_request())
-        await adapter.answer_interaction(session, InteractionAnswer(interaction_id=uuid4()))
+        if self.delivery == "turns":
+            await adapter.submit(
+                session, TurnRequest(turn_id=uuid4(), command_id=uuid4(), prompt="hello")
+            )
+        else:
+            await adapter.answer_interaction(session, InteractionAnswer(interaction_id=uuid4()))
 
 
 def _gateway_failure() -> httpx.Response:
@@ -1045,7 +1052,7 @@ def _no_pending_interaction() -> httpx.Response:
             [0.2],
             id="gateway-failure-is-sent-again",
         ),
-        # The split replays a duplicate answer's outcome, so a lost
+        # The split replays a duplicate turn's or answer's outcome, so a lost
         # acknowledgement is retried.
         pytest.param(
             [httpx.ReadError("connection reset"), httpx.Response(204)],
@@ -1089,24 +1096,26 @@ def _no_pending_interaction() -> httpx.Response:
         ),
     ],
 )
-async def test_answer_delivery_retries_only_uncertain_attempts(
+@pytest.mark.parametrize("delivery", ["turns", "answers"])
+async def test_delivery_retries_only_uncertain_attempts(
+    delivery: str,
     responses: list[httpx.Response | Exception],
     raised: tuple[type[DomainError], ErrorCode, str] | None,
     sleeps: list[float],
 ) -> None:
-    split = _AnswerSplit(*responses)
+    split = _DeliverySplit(delivery, *responses)
 
     if raised is None:
-        await split.answer()
+        await split.deliver()
     else:
         error, code, message = raised
         with pytest.raises(DomainError) as excinfo:
-            await split.answer()
+            await split.deliver()
         assert type(excinfo.value) is error
         assert excinfo.value.code is code
         assert excinfo.value.message == message
 
-    assert split.answer_attempts == len(responses)
+    assert split.attempts == len(responses)
     assert split.sleeps == sleeps
 
 

@@ -9,7 +9,7 @@ tags:
   - type/requirement
   - capability/interactions
   - status/partially-implemented
-last_verified: 2026-11-08
+last_verified: 2026-11-28
 verified_against_commit: 02ae68c43ab0ae65745b953f794f966db7ba0a83
 ---
 
@@ -131,7 +131,7 @@ An `invalid_state` refusal remains a failure, including after an uncertain
 transport attempt; it never acknowledges an earlier answer. When delivery still fails, the answer
 command's outcome is unknown. The interaction's turn ends as `outcome_unknown`
 (delivery phase `answer_delivery`) only while it is still the active turn, and
-not after an `invalid_state` refusal or a cancellation. The public message says
+not after a refusal the split answers before asking its harness (`invalid_state` or `idempotency_conflict` for an answer: `DELIVERY_REFUSALS` in `src/talktoharnesses/domain/errors.py`, the rule turn submissions follow) or a cancellation. The public message says
 the answer may not have reached the harness, since delivery is uncertain. The first answer stays the interaction's resolution. On
 2026-11-05 an Agentbahn Strict Code Review run hung: the gateway answered an
 auto-approved `allow_once` with a 502 about five seconds after the previous
@@ -222,8 +222,8 @@ finish and enough interaction requests appear. Deterministic closed-loop test ev
 
 - `tests/e2e/test_phase6_approvals_gate.py`
 - `tests/property/test_interaction_resolution.py`
-- `tests/unit/remote/test_remote_adapter.py` (`test_answer_delivery_retries_only_uncertain_attempts`,
-  whose cases cover an answer the gateway failed to forward, a lost
+- `tests/unit/remote/test_remote_adapter.py` (`test_delivery_retries_only_uncertain_attempts`,
+  whose cases, run for answers and turn submissions alike, cover an answer the gateway failed to forward, a lost
   acknowledgement sent again, an `invalid_state` refusal after an uncertain
   attempt that stays a failure, a first refusal and a split failure that are not
   sent again, and the last retry) and `tests/unit/application/test_command_processor_answers.py`

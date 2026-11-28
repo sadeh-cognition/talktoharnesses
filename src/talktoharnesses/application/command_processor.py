@@ -7,7 +7,7 @@ import contextlib
 import logging
 from collections.abc import Callable, Coroutine, Sequence
 from datetime import UTC, datetime
-from typing import Any, TypedDict
+from typing import Any, NamedTuple, TypedDict
 from uuid import UUID, uuid4
 
 from talktoharnesses.application.conflict_retry import retry_on_conflict
@@ -15,7 +15,6 @@ from talktoharnesses.application.delta_batcher import DeltaBatcher
 from talktoharnesses.application.event_dispatcher import (
     NO_ORIGIN,
     EventOrigin,
-    apply_outcome_unknown,
     dispatch_harness_event,
     mark_command_delivered,
     mark_command_delivery_started,
@@ -29,8 +28,23 @@ from talktoharnesses.application.persistence import (
     Persistence,
 )
 from talktoharnesses.application.publisher import CommittedEventPublisher
+from talktoharnesses.application.turn_endings import (
+    TurnEnding,
+    active_turn_outcome_unknown,
+    answer_delivery_failed,
+    answer_holds_active_turn,
+    answer_outcome_unknown,
+    delivery_outcome_unknown,
+    refused_delivery,
+    release_queued_submit,
+)
 from talktoharnesses.domain.enums import CommandKind, CommandStatus, ErrorCode
-from talktoharnesses.domain.errors import DomainError, not_attempted, public_message
+from talktoharnesses.domain.errors import (
+    DomainError,
+    delivery_refused,
+    not_attempted,
+    public_message,
+)
 from talktoharnesses.domain.events import (
     ConversationEvent,
     HarnessEvent,
@@ -68,42 +82,24 @@ from talktoharnesses.runtime.manager import ManagedRuntime, RuntimeManager
 logger = logging.getLogger(__name__)
 
 
-def _with_answer_outcome_unknown(
-    state: ConversationState, command: Command
-) -> ConversationState | None:
-    current = state.commands.get(command.id, command)
-    if current.status in {CommandStatus.SETTLED, CommandStatus.OUTCOME_UNKNOWN}:
-        return None
-    failed = current.model_copy(
-        update={
-            "status": CommandStatus.OUTCOME_UNKNOWN,
-            "recovery_attempt_id": None,
-            "worker_id": None,
-            "lease_expires_at": None,
-        }
-    )
-    return state.model_copy(update={"commands": {**state.commands, failed.id: failed}})
+class _Abandonment(NamedTuple):
+    """Giving up on the active turn: its runtime is closed with
+    ``close_reason``, then ``ending`` commits."""
+
+    ending: TurnEnding
+    close_reason: str
 
 
-def _release_queued_submit(state: ConversationState) -> tuple[ConversationState, Command | None]:
-    """Re-accept an undelivered queued submit once the conversation is idle."""
-    if state.active_turn is not None or state.queued_turn is None:
-        return state, None
-    command_id = state.queued_turn.command_id
-    command = state.commands.get(command_id) if command_id is not None else None
-    if (
-        command is None
-        or command.kind != CommandKind.SUBMIT_TURN
-        or command.status != CommandStatus.CLAIMED
-        or command.delivery_started_at is not None
-    ):
-        return state, None
-    released = command.model_copy(
-        update={"status": CommandStatus.ACCEPTED, "worker_id": None, "lease_expires_at": None}
-    )
-    return state.model_copy(
-        update={"commands": {**state.commands, released.id: released}}
-    ), released
+class _TurnUnobservable(Exception):
+    """Ends the event pump from inside, and with it the active turn.
+
+    The pump's own exit carries out ``abandonment`` once, as it does for a
+    stream that ended (``CommandProcessor._event_pump``).
+    """
+
+    def __init__(self, abandonment: _Abandonment) -> None:
+        super().__init__(abandonment.close_reason)
+        self.abandonment = abandonment
 
 
 # Transport failures and startup timeouts are usually transient (a split
@@ -144,7 +140,7 @@ class _FenceCommitKwargs(TypedDict, total=False):
 _PendingHarnessInput = tuple[HarnessEvent, datetime, EventOrigin]
 
 
-async def _finish_answer_cleanup(cleanup: Coroutine[Any, Any, None]) -> None:
+async def _finish_delivery_cleanup(cleanup: Coroutine[Any, Any, None]) -> None:
     """Keep cleanup owned by the command, including across repeated cancellation."""
     task = asyncio.create_task(cleanup)
     cancellation = None
@@ -626,15 +622,19 @@ class CommandProcessor:
             )
             if turn_id is None:
                 raise DomainError(ErrorCode.NO_ACTIVE_TURN, "submit has no target turn")
-            await adapter.submit(
-                session,
-                TurnRequest(
-                    turn_id=turn_id,
-                    command_id=command.id,
-                    prompt=queued_prompt or command.payload.prompt,
-                    model=command.payload.model,
-                ),
-            )
+            try:
+                await adapter.submit(
+                    session,
+                    TurnRequest(
+                        turn_id=turn_id,
+                        command_id=command.id,
+                        prompt=queued_prompt or command.payload.prompt,
+                        model=command.payload.model,
+                    ),
+                )
+            except Exception as exc:
+                await _finish_delivery_cleanup(self._fail_delivery(started_cmd, exc))
+                raise
         elif command.kind == CommandKind.STEER:
             assert isinstance(command.payload, SteerPayload)
             turn_id = (
@@ -733,16 +733,16 @@ class CommandProcessor:
                     submitted_at=self._clock(),
                 )
         except BaseException:
-            await _finish_answer_cleanup(self._mark_answer_outcome_unknown(command))
+            await _finish_delivery_cleanup(self._mark_answer_outcome_unknown(command))
             raise
 
         try:
             await adapter.answer_interaction(session, answer)
         except BaseException as exc:
-            if isinstance(exc, Exception) and not _is_invalid_state(exc):
-                await _finish_answer_cleanup(self._fail_answer_delivery(command, exc))
+            if isinstance(exc, Exception):
+                await _finish_delivery_cleanup(self._fail_delivery(command, exc))
             else:
-                await _finish_answer_cleanup(self._mark_answer_outcome_unknown(command))
+                await _finish_delivery_cleanup(self._mark_answer_outcome_unknown(command))
             raise
 
         try:
@@ -787,66 +787,79 @@ class CommandProcessor:
             await retry_on_conflict(_settle)
             await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERED)
         except BaseException:
-            await _finish_answer_cleanup(self._mark_answer_outcome_unknown(command))
+            await _finish_delivery_cleanup(self._mark_answer_outcome_unknown(command))
             raise
 
-    async def _fail_answer_delivery(self, command: Command, exc: Exception) -> None:
-        """Save the failed answer and the waiting turn's outcome atomically."""
-        assert isinstance(command.payload, AnswerInteractionPayload)
-        interaction_id = command.payload.interaction_id
-        snapshot = await self._persistence.get_worker_snapshot(command.conversation_id)
-        interaction = snapshot.interactions.get(interaction_id)
-        if (
-            _with_answer_outcome_unknown(snapshot, command) is not None
-            and snapshot.active_turn is not None
-            and interaction is not None
-            and interaction.turn_id == snapshot.active_turn.id
-        ):
-            # Stop all old events and retire the busy native session before
-            # durable settlement can release another submit.
-            await self._quiesce_pump(command.conversation_id)
-            await self._runtime.close(command.conversation_id, reason="answer_delivery_failed")
-        now = self._clock()
-        message = (
-            "the answer to an approval or question may not have reached the harness: "
-            + _public_failure_message(exc, ErrorCode.PROTOCOL_ERROR)
+    async def _fail_delivery(self, command: Command, exc: Exception) -> None:
+        """Settle a turn's or an answer's delivery that raised ``exc`` (which
+        the caller raises again for the command's handler to log).
+
+        After a refusal (:func:`delivery_refused`) the runtime stays: a turn
+        fails with the split's code, an answer is left outcome unknown and its
+        turn goes on. Any other failure (a gateway 502 outlasting the adapter's
+        retries, a split's internal error) may come after the harness got the
+        delivery, so the turn it carries or that waits on it is abandoned: the
+        pump stops, the runtime is retired and the turn ends outcome unknown.
+        A worker letting the conversation go leaves that to recovery.
+        """
+        conversation_id = command.conversation_id
+        refused = delivery_refused(exc)
+        logger.warning(
+            "delivery failed command=%s kind=%s refused=%s",
+            command.id,
+            command.kind.value,
+            refused,
+        )
+        settlement = await self._delivery_settlement(command, exc, now=self._clock())
+        if not isinstance(settlement, _Abandonment):
+            await self._commit_turn_ending(conversation_id, settlement)
+        elif self._letting_go(conversation_id):
+            logger.warning(
+                "delivery failed while the conversation is let go; left for recovery command=%s",
+                command.id,
+            )
+            return
+        else:
+            await self._quiesce_pump(conversation_id)
+            await self._end_unobservable_turn(conversation_id, settlement)
+        get_observability().record_command(
+            kind=command.kind,
+            outcome="failed" if refused else CommandStatus.OUTCOME_UNKNOWN.value,
         )
 
-        def transition(
-            state: ConversationState,
-        ) -> tuple[ConversationState, Sequence[ConversationEvent]] | None:
-            failed_state = _with_answer_outcome_unknown(state, command)
-            if failed_state is None:
-                return
-            events: Sequence[ConversationEvent] = ()
-            interaction = state.interactions.get(interaction_id)
-            if (
-                state.active_turn is not None
-                and interaction is not None
-                and interaction.turn_id == state.active_turn.id
-            ):
-                result = apply_outcome_unknown(
-                    failed_state,
-                    now=now,
-                    delivery_phase="answer_delivery",
-                    message=message,
-                )
-                failed_state, events = result.state, result.events
-            return failed_state, events
+    async def _delivery_settlement(
+        self, command: Command, exc: Exception, *, now: datetime
+    ) -> TurnEnding | _Abandonment:
+        """What settles ``command`` after its delivery raised ``exc``: an ending
+        to commit, or the turn to abandon (:meth:`_fail_delivery`)."""
+        if command.kind is not CommandKind.ANSWER_INTERACTION:
+            if delivery_refused(exc):
+                return refused_delivery(command.id, exc, now=now)
+            return _Abandonment(
+                delivery_outcome_unknown(command.id, now=now), close_reason="delivery_ambiguous"
+            )
+        if delivery_refused(exc):
+            return answer_outcome_unknown(command)
+        ending = answer_delivery_failed(
+            command,
+            now=now,
+            message=(
+                "the answer to an approval or question may not have reached the harness: "
+                + _public_failure_message(exc, ErrorCode.PROTOCOL_ERROR)
+            ),
+        )
+        snapshot = await self._persistence.get_worker_snapshot(command.conversation_id)
+        if answer_holds_active_turn(snapshot, command):
+            return _Abandonment(ending, close_reason="answer_delivery_failed")
+        return ending
 
-        await self._commit_outcome_unknown(command.conversation_id, transition)
+    def _letting_go(self, conversation_id: UUID) -> bool:
+        """Whether the worker hands the conversation over (draining, or its fence
+        lost), leaving its runtime and turn to whoever owns it next."""
+        return self._draining or conversation_id in self._lost_fences
 
-    async def _mark_answer_outcome_unknown(
-        self,
-        command: Command,
-    ) -> None:
-        def transition(
-            state: ConversationState,
-        ) -> tuple[ConversationState, Sequence[ConversationEvent]] | None:
-            failed_state = _with_answer_outcome_unknown(state, command)
-            return (failed_state, ()) if failed_state is not None else None
-
-        await self._commit_outcome_unknown(command.conversation_id, transition)
+    async def _mark_answer_outcome_unknown(self, command: Command) -> None:
+        await self._commit_turn_ending(command.conversation_id, answer_outcome_unknown(command))
 
     async def _fallback_failed_steer(self, command: Command) -> None:
         """Queue the steer prompt and release the command for later submit."""
@@ -1316,7 +1329,9 @@ class CommandProcessor:
             snapshot = await self._persistence.get_worker_snapshot(conversation_id)
             managed.adapter.import_seen(snapshot.seen_native_ids, snapshot.seen_stream_offsets)
 
-        stream_ended = False
+        # How the turn ends once the pump stopped reading: set when the stream
+        # ended or failed, or an event made the turn unobservable.
+        abandonment: _Abandonment | None = None
         try:
             async for event in managed.adapter.events(managed.session):
                 if not await self._on_harness_event(
@@ -1328,11 +1343,14 @@ class CommandProcessor:
                 ):
                     stale_runtime = True
                     break
-            stream_ended = True
+            else:
+                abandonment = self._stream_ended()
         except asyncio.CancelledError:
             raise
+        except _TurnUnobservable as error:
+            abandonment = error.abandonment
         except Exception:
-            stream_ended = True
+            abandonment = self._stream_ended()
             if conversation_id in self._lost_fences:
                 # A write found the conversation owned by someone else; the
                 # runtime was let go where that was noticed.
@@ -1353,81 +1371,76 @@ class CommandProcessor:
             if self._batchers.get(conversation_id) is batcher:
                 self._batchers.pop(conversation_id, None)
             if stale_runtime and self._running and not self._draining:
-                try:
-                    snapshot = await self._persistence.get_worker_snapshot(conversation_id)
-                    current = await self._runtime.ensure_binding_current(
-                        conversation_id,
-                        snapshot,
-                    )
-                    if current is None:
-                        await self._ensure_runtime(snapshot)
-                    self._ensure_pump(conversation_id)
-                except Exception:
-                    logger.exception("failed to replace stale runtime for %s", conversation_id)
+                await self._replace_stale_runtime(conversation_id)
             elif (
-                stream_ended
-                and self._running
-                and not self._draining
-                # Without the fence nothing here may settle the turn, and its
-                # split session is left for whoever owns the conversation now.
-                and conversation_id not in self._lost_fences
+                abandonment is not None and self._running and not self._letting_go(conversation_id)
             ):
-                try:
-                    async with self._lock_for(conversation_id):
-                        await self._runtime.close(
-                            conversation_id,
-                            reason="event_stream_closed",
-                        )
-                        await self._mark_active_turn_outcome_unknown(
-                            conversation_id,
-                            delivery_phase="event_stream",
-                            message="provider event stream ended before the turn completed",
-                        )
-                except Exception:
-                    logger.exception(
-                        "failed to terminalize ended event stream for %s",
-                        conversation_id,
-                    )
+                await self._end_turn_of_ended_pump(conversation_id, managed, abandonment)
 
-    async def _mark_active_turn_outcome_unknown(
-        self,
-        conversation_id: UUID,
-        *,
-        delivery_phase: str,
-        message: str,
+    def _stream_ended(self) -> _Abandonment:
+        return _Abandonment(
+            active_turn_outcome_unknown(
+                now=self._clock(),
+                delivery_phase="event_stream",
+                message="provider event stream ended before the turn completed",
+            ),
+            close_reason="event_stream_closed",
+        )
+
+    async def _replace_stale_runtime(self, conversation_id: UUID) -> None:
+        """Bring the runtime back in line with the conversation's binding after
+        its pump found it stale, and pump the runtime that serves it."""
+        try:
+            snapshot = await self._persistence.get_worker_snapshot(conversation_id)
+            current = await self._runtime.ensure_binding_current(conversation_id, snapshot)
+            if current is None:
+                await self._ensure_runtime(snapshot)
+            self._ensure_pump(conversation_id)
+        except Exception:
+            logger.exception("failed to replace stale runtime for %s", conversation_id)
+
+    async def _end_turn_of_ended_pump(
+        self, conversation_id: UUID, managed: ManagedRuntime, abandonment: _Abandonment
     ) -> None:
-        """End the active turn as outcome_unknown."""
-        now = self._clock()
+        """Carry out ``abandonment`` for a pump that stopped reading ``managed``,
+        unless a newer runtime, with its own pump and turn, replaced it."""
+        try:
+            async with self._lock_for(conversation_id):
+                current = self._runtime.get_runtime(conversation_id)
+                if current is not None and current is not managed:
+                    logger.info("event pump of a replaced runtime ended for %s", conversation_id)
+                    return
+                await self._end_unobservable_turn(conversation_id, abandonment)
+        except Exception:
+            logger.exception("failed to terminalize ended event stream for %s", conversation_id)
 
-        def transition(
-            state: ConversationState,
-        ) -> tuple[ConversationState, Sequence[ConversationEvent]] | None:
-            if state.active_turn is None:
-                return None
-            result = apply_outcome_unknown(
-                state,
-                now=now,
-                delivery_phase=delivery_phase,
-                message=message,
-            )
-            return result.state, result.events
-
-        await self._commit_outcome_unknown(conversation_id, transition)
-
-    async def _commit_outcome_unknown(
-        self,
-        conversation_id: UUID,
-        transition: Callable[
-            [ConversationState], tuple[ConversationState, Sequence[ConversationEvent]] | None
-        ],
+    async def _end_unobservable_turn(
+        self, conversation_id: UUID, abandonment: _Abandonment
     ) -> None:
-        async def commit() -> tuple[ConversationState, Sequence[ConversationEvent]] | None:
+        """Retire the runtime of a turn nothing can observe any more, then end it.
+
+        The native session closes before the commit can release a queued
+        submit onto it. A failed close still ends the turn.
+        """
+        try:
+            await self._runtime.close(conversation_id, reason=abandonment.close_reason)
+        except Exception:
+            logger.exception("runtime close failed conversation=%s", conversation_id)
+        await self._commit_turn_ending(conversation_id, abandonment.ending)
+
+    async def _commit_turn_ending(self, conversation_id: UUID, ending: TurnEnding) -> None:
+        """Commit ``ending`` on the latest snapshot together with the release
+        of a deferred queued submit, which the claim loop is woken for."""
+
+        async def commit() -> (
+            tuple[ConversationState, Sequence[ConversationEvent], Command | None] | None
+        ):
             state = await self._persistence.get_worker_snapshot(conversation_id)
-            result = transition(state)
+            result = ending(state)
             if result is None:
                 return None
             next_state, events = result
-            next_state, _ = _release_queued_submit(next_state)
+            next_state, released = release_queued_submit(next_state)
             committed = await self._persistence.commit_turn_batch(
                 conversation_id,
                 state.conversation.version,
@@ -1440,12 +1453,14 @@ class CommandProcessor:
                 ),
                 **self._fence_kwargs(conversation_id),
             )
-            return next_state, committed
+            return next_state, committed, released
 
         result = await retry_on_conflict(commit)
         if result is not None:
-            state, committed = result
+            state, committed, released = result
             await self._safe_publish(committed, state=state)
+            if released is not None:
+                self.wake()
 
     async def _on_harness_event(
         self,
@@ -1514,13 +1529,16 @@ class CommandProcessor:
                 result = dispatch_harness_event(state, event, now=now, origin=origin)
             except DomainError as exc:
                 logger.warning("dispatch failed code=%s", exc.code.value)
-                await self._mark_active_turn_outcome_unknown(
-                    conversation_id,
-                    delivery_phase="event_dispatch",
-                    message=public_message(exc.code),
-                )
-                await self._runtime.close(conversation_id, reason="protocol_error")
-                return True
+                raise _TurnUnobservable(
+                    _Abandonment(
+                        active_turn_outcome_unknown(
+                            now=now,
+                            delivery_phase="event_dispatch",
+                            message=public_message(exc.code),
+                        ),
+                        close_reason="protocol_error",
+                    )
+                ) from exc
 
             if pending_inputs is not None:
                 source = (event, now, origin)
@@ -1591,7 +1609,7 @@ class CommandProcessor:
 
         async def wake() -> None:
             state = await self._persistence.get_worker_snapshot(conversation_id)
-            next_state, released = _release_queued_submit(state)
+            next_state, released = release_queued_submit(state)
             if released is None:
                 return
             await self._persistence.commit_turn_batch(
@@ -1668,10 +1686,6 @@ class CommandProcessor:
             await checkpoint(self._fault_callback, FaultPoint.AFTER_PUBLICATION)
         except Exception:
             logger.exception("publisher failed after commit; events remain durable")
-
-
-def _is_invalid_state(exc: Exception) -> bool:
-    return isinstance(exc, DomainError) and exc.code is ErrorCode.INVALID_STATE
 
 
 def _public_failure_message(exc: BaseException, default_code: ErrorCode) -> str:

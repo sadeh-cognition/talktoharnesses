@@ -166,6 +166,29 @@ def _ambiguous_delivery(command: Command) -> bool:
     return command.status is CommandStatus.CLAIMED and command.delivery_started_at is not None
 
 
+def turn_of_command(command: Command, state: ConversationState) -> UUID | None:
+    if state.active_turn is not None and state.active_turn.command_id == command.id:
+        return state.active_turn.id
+    return command.target_turn_id
+
+
+def delivery_ambiguous(command: Command, state: ConversationState) -> RecoveryDecision:
+    """Settle ``command`` as outcome unknown: its delivery started, and nothing
+    can tell whether the harness holds it (see :func:`settle_outcome_unknown`)."""
+    return RecoveryDecision(
+        kind=RecoveryDecisionKind.OUTCOME_UNKNOWN,
+        action=RecoveryAction.OUTCOME_UNKNOWN,
+        reason_code=RecoveryReasonCode.DELIVERY_AMBIGUOUS,
+        observed_delivery_phase=(
+            ObservedDeliveryPhase.DELIVERED
+            if command.status is CommandStatus.DELIVERED
+            else ObservedDeliveryPhase.DELIVERY_STARTED
+        ),
+        command_id=command.id,
+        turn_id=turn_of_command(command, state),
+    )
+
+
 def classify_command(
     command: Command,
     state: ConversationState,
@@ -175,9 +198,7 @@ def classify_command(
 ) -> RecoveryDecision:
     """Classify recovery for one durable command against conversation state."""
     phase = _phase_for(command)
-    turn_id = command.target_turn_id
-    if state.active_turn is not None and state.active_turn.command_id == command.id:
-        turn_id = state.active_turn.id
+    turn_id = turn_of_command(command, state)
 
     if command.status in {
         CommandStatus.SETTLED,
