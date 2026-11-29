@@ -69,6 +69,8 @@ def test_the_bare_words_do_not_name_an_overloaded_provider(message: str) -> None
     "message",
     [
         '⚠ request failed (code 429): {"error": "provider_request_failed", "status": 429}',
+        '{"error": "provider_request_failed", "status": 429}',
+        '{"statusCode": "429"}',
         "API Error: 429 Too Many Requests",
         "HTTP 429",
         "status_code=429",
@@ -129,21 +131,42 @@ def test_a_server_error_is_overloaded_when_its_words_say_so(http_status: int) ->
     )
 
 
+@pytest.mark.parametrize("http_status", [0, 8, 14, 200, 500, 502, 503])
+def test_non_decisive_status_does_not_suppress_wording_or_detail(http_status: int) -> None:
+    assert (
+        provider_failure_code(
+            "provider_request_failed", detail={"status": 429}, http_status=http_status
+        )
+        == PROVIDER_RATE_LIMITED
+    )
+    assert (
+        provider_failure_code("The server is overloaded", http_status=http_status)
+        == PROVIDER_OVERLOADED
+    )
+
+
 @pytest.mark.parametrize(
     ("detail", "expected"),
     [
         ({"details": "The model is overloaded. Please try again later."}, PROVIDER_OVERLOADED),
         ({"error": {"type": "overloaded_error", "retry": [1, 2]}}, PROVIDER_OVERLOADED),
         ({"error": "provider_request_failed", "status": 429}, PROVIDER_RATE_LIMITED),
+        ({"status": 200, "error": {"status": 429}}, PROVIDER_RATE_LIMITED),
+        ({"status": 500, "error": {"status": 429}}, PROVIDER_RATE_LIMITED),
+        ({"status": 400, "error": {"status": 429}}, PROVIDER_ERROR),
+        ({"status_code": 429}, PROVIDER_RATE_LIMITED),
+        ({"http_status_code": 429}, PROVIDER_RATE_LIMITED),
         ({"nested": {"statusCode": 429}}, PROVIDER_RATE_LIMITED),
         ({"httpStatusCode": 529}, PROVIDER_OVERLOADED),
+        ({"status": 404, "message": "model foo not found"}, MODEL_UNAVAILABLE),
         ("Overloaded", PROVIDER_OVERLOADED),
         (["upstream", {"message": "Overloaded"}], PROVIDER_OVERLOADED),
         ({"details": "the prompt is too long"}, PROVIDER_ERROR),
         ({"overloaded": True, "code": 7}, PROVIDER_ERROR),
         (None, PROVIDER_ERROR),
-        # Strings nested deeper than an error's data goes are not looked for.
+        # Strings and status fields nested deeper than an error's data goes are not looked for.
         ({"a": {"b": {"c": {"d": {"e": "Overloaded"}}}}}, PROVIDER_ERROR),
+        ({"a": {"b": {"c": {"d": {"status": 429}}}}}, PROVIDER_ERROR),
     ],
 )
 def test_the_data_attached_to_an_error_is_read_like_its_message(

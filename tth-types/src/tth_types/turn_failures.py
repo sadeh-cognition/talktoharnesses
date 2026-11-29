@@ -13,7 +13,7 @@ worded: never the text of an exception the split raised itself.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import cast
 
 # Any failure of the provider that has no more specific code.
@@ -27,12 +27,22 @@ PROVIDER_RATE_LIMITED = "provider_rate_limited"
 # missing resource) keeps the split's own code.
 MODEL_UNAVAILABLE = "model_unavailable"
 
+_HTTP_CLIENT_ERRORS = 400
 _HTTP_NOT_FOUND = 404
 _HTTP_TOO_MANY_REQUESTS = 429
 _HTTP_OVERLOADED = 529
 _HTTP_SERVER_ERRORS = 500
-_HTTP_STATUS_KEYS = frozenset(
-    {"status", "statusCode", "httpStatusCode", "http_status", "httpStatus"}
+# Structured mapping keys that carry an HTTP status integer in error payloads.
+HTTP_STATUS_KEYS: frozenset[str] = frozenset(
+    {
+        "status",
+        "statusCode",
+        "status_code",
+        "httpStatusCode",
+        "http_status_code",
+        "http_status",
+        "httpStatus",
+    }
 )
 
 # How deep the strings of an error's attached data are looked for.
@@ -80,9 +90,9 @@ _RATE_LIMITED = re.compile(
         | resource_exhausted
       ) {_END}
     # Explicit HTTP 429 status wording: "HTTP 429", "API Error: 429", "code 429",
-    # "status_code=429", "429 Too Many Requests".
-    | {_START} (?: HTTP | API \s+ Error: | code | status(?:_code)? ) \s* [:=]? \s* 429 {_END}
-    | {_START} 429 \W+ too \s+ many \s+ requests {_END}
+    # "status_code=429", JSON `"status": 429` / `"statusCode": 429`.
+    | {_START} (?: HTTP | API \s+ Error: | code | (?:http_?)?status(?:_?code)? )
+      (?: ["'] \s* [:=] | \s* [:=]? ) \s* ["']? 429 {_END}
     # Explicit phrases from model providers and harnesses.
     | {_START} (?:
           rate [\s-]+ limit (?:ed | \s+ (?:exceeded | reached))
@@ -118,8 +128,11 @@ def provider_failure_code(
     wording does not overturn. ``otherwise`` is the split's code for a
     failure that is none of these.
     """
-    reasons = (message, *_strings(detail, _DETAIL_DEPTH))
-    status = http_status if http_status is not None else _detail_http_status(detail, _DETAIL_DEPTH)
+    reasons = [message]
+    detail_status = _walk_detail(detail, _DETAIL_DEPTH, reasons)
+    status = _decisive_http_status(http_status)
+    if status is None:
+        status = detail_status
     if status == _HTTP_TOO_MANY_REQUESTS:
         return PROVIDER_RATE_LIMITED
     if status == _HTTP_OVERLOADED:
@@ -127,7 +140,7 @@ def provider_failure_code(
     if status == _HTTP_NOT_FOUND:
         named = any(_NAMES_A_MODEL.search(reason) for reason in reasons)
         return MODEL_UNAVAILABLE if named else otherwise
-    if status is not None and status < _HTTP_SERVER_ERRORS:
+    if status is not None:
         return otherwise
     if any(_RATE_LIMITED.search(reason) for reason in reasons):
         return PROVIDER_RATE_LIMITED
@@ -136,39 +149,40 @@ def provider_failure_code(
     return otherwise
 
 
-def _detail_http_status(detail: object, depth: int) -> int | None:
-    """First structured HTTP status integer in ``detail``, down to ``depth``."""
-    if isinstance(detail, Mapping):
-        mapping = cast(Mapping[object, object], detail)
-        for key, value in mapping.items():
-            if (
-                isinstance(key, str)
-                and key in _HTTP_STATUS_KEYS
-                and isinstance(value, int)
-                and not isinstance(value, bool)
-                and 100 <= value < 600
-            ):
-                return value
-        if depth:
-            for value in mapping.values():
-                found = _detail_http_status(value, depth - 1)
-                if found is not None:
-                    return found
-    elif depth and isinstance(detail, Sequence) and not isinstance(detail, (str, bytes, bytearray)):
-        for value in cast(Sequence[object], detail):
-            found = _detail_http_status(value, depth - 1)
-            if found is not None:
-                return found
+def _decisive_http_status(value: object) -> int | None:
+    """Return ``value`` if it is an HTTP status that settles classification (4xx or 529)."""
+    if (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and (
+            _HTTP_CLIENT_ERRORS <= value < _HTTP_SERVER_ERRORS
+            or value == _HTTP_OVERLOADED
+        )
+    ):
+        return value
     return None
 
 
-def _strings(detail: object, depth: int) -> Iterator[str]:
-    """Every string in ``detail``, an error's attached data, down to ``depth``."""
+def _walk_detail(detail: object, depth: int, strings: list[str]) -> int | None:
+    """Collect strings in ``detail`` and return its first decisive HTTP status."""
     if isinstance(detail, str):
-        yield detail
-    elif depth and isinstance(detail, Mapping):
-        for value in cast(Mapping[object, object], detail).values():
-            yield from _strings(value, depth - 1)
-    elif depth and isinstance(detail, Sequence) and not isinstance(detail, (bytes, bytearray)):
+        strings.append(detail)
+        return None
+    if not depth:
+        return None
+    status: int | None = None
+    if isinstance(detail, Mapping):
+        mapping = cast(Mapping[object, object], detail)
+        for key, value in mapping.items():
+            if status is None and isinstance(key, str) and key in HTTP_STATUS_KEYS:
+                status = _decisive_http_status(value)
+        for value in mapping.values():
+            found = _walk_detail(value, depth - 1, strings)
+            if status is None:
+                status = found
+    elif isinstance(detail, Sequence) and not isinstance(detail, (bytes, bytearray)):
         for value in cast(Sequence[object], detail):
-            yield from _strings(value, depth - 1)
+            found = _walk_detail(value, depth - 1, strings)
+            if status is None:
+                status = found
+    return status

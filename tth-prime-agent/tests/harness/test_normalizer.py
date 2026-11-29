@@ -164,6 +164,11 @@ def test_errors_and_tool_arguments_are_redacted() -> None:
             "provider_rate_limited",
             "429 Too Many Requests",
         ),
+        (
+            {"error": {"message": "429 Too Many Requests", "status": 429}},
+            "provider_rate_limited",
+            "429 Too Many Requests",
+        ),
         (None, "provider_error", "prime agent turn failed"),
         ("The model is overloaded. Please try again later.", "provider_overloaded", None),
         ('529 {"type":"error","error":{"type":"overloaded_error"}}', "provider_overloaded", None),
@@ -182,6 +187,8 @@ def test_failed_turn_names_its_reason_and_an_overloaded_provider(
             "assistantMessageEvent": {"type": "error", "reason": "error", "error": error},
         }
     )
+    # A trailing message_end without stopReason must not wipe the pending failure.
+    normalizer.on_event({"type": "message_end", "message": {"role": "assistant"}})
     terminal = normalizer.on_event({"type": "agent_end"})
 
     failed = terminal[-1]
@@ -200,7 +207,8 @@ def test_message_end_with_error_stop_reason_fails_turn() -> None:
                 "id": "m1",
                 "role": "assistant",
                 "stopReason": "error",
-                "errorMessage": "HTTP 429 Too Many Requests",
+                "errorMessage": "provider_request_failed",
+                "status_code": 429,
             },
         }
     )
@@ -209,8 +217,69 @@ def test_message_end_with_error_stop_reason_fails_turn() -> None:
     assert isinstance(failed, TurnFailedPayload)
     assert (failed.error_code, failed.message) == (
         "provider_rate_limited",
-        "HTTP 429 Too Many Requests",
+        "provider_request_failed",
     )
+
+
+def test_message_end_with_explicit_stop_clears_earlier_failed_terminal() -> None:
+    normalizer = PrimeAgentNormalizer()
+    normalizer.begin_turn(uuid4())
+    normalizer.prompt_accepted()
+    normalizer.on_event(
+        {
+            "type": "message_end",
+            "message": {
+                "id": "m1",
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "HTTP 429 Too Many Requests",
+            },
+        }
+    )
+    normalizer.on_event(
+        {
+            "type": "message_end",
+            "message": {"id": "m2", "role": "assistant", "stopReason": "stop"},
+        }
+    )
+    terminal = normalizer.on_event({"type": "agent_end"})
+    assert terminal[-1].type == "turn_completed"
+
+
+def test_message_end_error_ignores_assistant_content_prose_and_residual_frames() -> None:
+    normalizer = PrimeAgentNormalizer()
+    normalizer.begin_turn(uuid4())
+    # Residual error from a previous turn before prompt_accepted must not poison this turn.
+    normalizer.on_event(
+        {
+            "type": "message_end",
+            "message": {
+                "id": "m0",
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "HTTP 429 Too Many Requests",
+            },
+        }
+    )
+    normalizer.prompt_accepted()
+    normalizer.on_event(
+        {
+            "type": "message_end",
+            "message": {
+                "id": "m1",
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "upstream connection reset",
+                "content": [
+                    {"type": "text", "text": "The provider was rate limited and overloaded."}
+                ],
+            },
+        }
+    )
+    terminal = normalizer.on_event({"type": "agent_end"})
+    failed = terminal[-1]
+    assert isinstance(failed, TurnFailedPayload)
+    assert (failed.error_code, failed.message) == ("provider_error", "upstream connection reset")
 
 
 def test_auto_retry_keeps_turn_active_until_success() -> None:

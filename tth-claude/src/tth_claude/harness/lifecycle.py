@@ -235,7 +235,7 @@ class TurnLifecycle:
         """End the turn on a native turn's result, or hold it while its messages run."""
         if (
             self._interrupted
-            or result.is_error
+            or self._normalizer.is_error_result(result)
             or not self._turn_commands
             or not self._turn_reported
         ):

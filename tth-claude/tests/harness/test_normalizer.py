@@ -323,6 +323,64 @@ def test_assistant_message_error_tag_fails_turn_as_rate_limited() -> None:
     assert (failed.error_code, failed.message) == ("provider_rate_limited", "You've hit your limit")
 
 
+def test_continue_after_clears_previous_assistant_error_tag() -> None:
+    n = ClaudeNormalizer()
+    n.set_session("sess-1")
+    n.begin_turn(uuid4())
+    n.on_message(
+        ClaudeAssistantMessage(
+            session_id="sess-1",
+            content=[ClaudeTextBlock(text="You've hit your limit")],
+            error="rate_limit",
+        )
+    )
+    n.continue_after(
+        ClaudeResultMessage(subtype="success", session_id="sess-1", is_error=False, result="")
+    )
+    events = n.finish_turn(
+        ClaudeResultMessage(subtype="success", session_id="sess-1", is_error=False, result="ok"),
+        interrupted=False,
+    )
+    assert isinstance(events[-1], TurnCompletedPayload)
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_ends_turn_immediately_on_synthetic_assistant_error() -> None:
+    from tth_claude.harness.lifecycle import TurnLifecycle
+    from tth_claude.harness.schemas import ClaudeCommandLifecycle
+
+    emitted: list[object] = []
+    n = ClaudeNormalizer()
+    n.set_session("sess-1")
+    lifecycle = TurnLifecycle(
+        n,
+        emit=emitted.extend,
+        retire=lambda exc: (_ for _ in ()).throw(exc),
+        stop=lambda: (_ for _ in ()).throw(AssertionError("unexpected stop")),
+    )
+    lifecycle.begin(uuid4(), "cmd-1")
+    await lifecycle.on_native(ClaudeCommandLifecycle(command_uuid="cmd-1", state="started"))
+    await lifecycle.on_native(
+        ClaudeAssistantMessage(
+            session_id="sess-1",
+            content=[ClaudeTextBlock(text="You've hit your limit")],
+            error="rate_limit",
+        )
+    )
+    await lifecycle.on_native(
+        ClaudeResultMessage(
+            subtype="success",
+            session_id="sess-1",
+            is_error=False,
+            result="You've hit your limit",
+        )
+    )
+    assert not lifecycle.active
+    failed = emitted[-1]
+    assert isinstance(failed, TurnFailedPayload)
+    assert failed.error_code == "provider_rate_limited"
+
+
 def test_permission_request_mapping() -> None:
     n = ClaudeNormalizer()
     n.set_session("s")

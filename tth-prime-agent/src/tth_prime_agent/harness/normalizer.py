@@ -20,7 +20,7 @@ from tth_types.events import (
     TurnInterruptedPayload,
     TurnOutcomeUnknownPayload,
 )
-from tth_types.turn_failures import provider_failure_code
+from tth_types.turn_failures import HTTP_STATUS_KEYS, provider_failure_code
 from tth_types.usage import TurnUsage, input_with_cache_reads
 
 from tth_prime_agent.shared.redaction import redact, redact_value
@@ -40,6 +40,9 @@ def _stable_uuid(value: str) -> UUID:
     return uuid5(_NS, value)
 
 
+_MESSAGE_ERROR_KEYS = frozenset({"errorMessage", "error", "message"}) | HTTP_STATUS_KEYS
+
+
 def _extract_error_detail(raw_error: object) -> tuple[str, object]:
     """Message and structured detail from a Prime Agent error payload."""
     if isinstance(raw_error, dict):
@@ -49,6 +52,9 @@ def _extract_error_detail(raw_error: object) -> tuple[str, object]:
             if isinstance(value, str) and value.strip():
                 return value.strip(), typed
         nested = typed.get("error")
+        if isinstance(nested, dict):
+            nested_message, _ = _extract_error_detail(nested)
+            return nested_message, typed
         if isinstance(nested, str) and nested.strip():
             return nested.strip(), typed
         return "prime agent turn failed", typed
@@ -107,6 +113,7 @@ class PrimeAgentNormalizer:
         not terminate the new turn.
         """
         self._awaiting_prompt_ack = False
+        self._pending_terminal = None
 
     def note_interrupt_requested(self) -> None:
         """Record that the adapter sent ``abort`` for the active turn.
@@ -256,12 +263,7 @@ class PrimeAgentNormalizer:
             if reason == "aborted":
                 self._pending_terminal = TurnInterruptedPayload(turn_id=turn_id, reason=reason)
             else:
-                raw_message, detail = _extract_error_detail(event.get("error"))
-                self._pending_terminal = TurnFailedPayload(
-                    turn_id=turn_id,
-                    error_code=provider_failure_code(raw_message, detail=detail),
-                    message=self._redact(raw_message),
-                )
+                self._pending_terminal = self._failed_turn(turn_id, event.get("error"))
             return events
         raise DomainError(
             ErrorCode.UNSUPPORTED_NATIVE_EVENT,
@@ -398,21 +400,37 @@ class PrimeAgentNormalizer:
         self._steer_deferred = False
         return events
 
+    def _failed_turn(self, turn_id: UUID, raw_error: object) -> TurnFailedPayload:
+        raw_message, detail = _extract_error_detail(raw_error)
+        return TurnFailedPayload(
+            turn_id=turn_id,
+            error_code=provider_failure_code(raw_message, detail=detail),
+            message=self._redact(raw_message),
+        )
+
     def _record_message_error(self, message: dict[str, Any]) -> None:
         """Fail the turn if Prime Agent ended an assistant message with stopReason=error."""
         if (
             self._active_turn_id is None
-            or self._pending_terminal is not None
+            or self._awaiting_prompt_ack
             or message.get("role") != "assistant"
-            or message.get("stopReason") != "error"
         ):
             return
-        raw_message, detail = _extract_error_detail(message)
-        self._pending_terminal = TurnFailedPayload(
-            turn_id=self._active_turn_id,
-            error_code=provider_failure_code(raw_message, detail=detail),
-            message=self._redact(raw_message),
-        )
+        stop_reason = message.get("stopReason")
+        if stop_reason != "error":
+            if (
+                isinstance(stop_reason, str)
+                and stop_reason != "aborted"
+                and isinstance(self._pending_terminal, TurnFailedPayload)
+            ):
+                self._pending_terminal = None
+            return
+        if self._pending_terminal is not None:
+            return
+        # Pass only error-scoped fields so assistant content/thinking/model prose
+        # cannot be scanned as provider error wording.
+        error_fields = {k: v for k, v in message.items() if k in _MESSAGE_ERROR_KEYS}
+        self._pending_terminal = self._failed_turn(self._active_turn_id, error_fields)
 
     def _record_usage(self, message: dict[str, Any]) -> None:
         if message.get("role") != "assistant":

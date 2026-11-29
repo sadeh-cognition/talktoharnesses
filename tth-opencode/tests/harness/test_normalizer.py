@@ -486,7 +486,10 @@ def test_session_error_code_names_what_the_provider_answered(
     assert [e.error_code for e in failed if isinstance(e, TurnFailedPayload)] == [expected]
 
 
-def test_assistant_message_error_fails_turn_on_idle_without_session_error() -> None:
+@pytest.mark.parametrize("terminal_status", ["idle", "error"])
+def test_assistant_message_error_fails_turn_on_terminal_status_without_session_error(
+    terminal_status: str,
+) -> None:
     n = OpenCodeNormalizer()
     n.set_session("sess-1")
     n.begin_turn(uuid4())
@@ -506,7 +509,9 @@ def test_assistant_message_error_fails_turn_on_idle_without_session_error() -> N
             },
         }
     )
-    terminal = n.on_server_event(_status(status="idle"))
+    # A non-terminal status before completion must not clear the pending message error.
+    assert n.on_server_event(_status(status="busy")) == []
+    terminal = n.on_server_event(_status(status=terminal_status))
     assert not any(isinstance(e, TurnCompletedPayload) for e in terminal)
     assert [(e.error_code, e.message) for e in terminal if isinstance(e, TurnFailedPayload)] == [
         ("provider_rate_limited", "APIError: Rate limit exceeded")

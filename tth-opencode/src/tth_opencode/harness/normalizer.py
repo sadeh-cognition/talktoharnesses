@@ -181,8 +181,7 @@ class OpenCodeNormalizer:
         if event.type == "message.part.updated":
             return self._part_updated(props)
         if event.type == "message.updated":
-            self._record_message_model(props)
-            self._record_message_error(props)
+            self._record_assistant_message(props)
             self._steer_answered(props)
             return []
         if event.type == "session.error":
@@ -223,18 +222,18 @@ class OpenCodeNormalizer:
         return self._error_events(typed)
 
     def _error_events(self, typed: dict[str, object]) -> list[HarnessEvent]:
-        self._pending_message_error = None
+        if self._active_turn_id is None:
+            return []
         name = str(typed.get("name") or "UnknownError")
         if name == "MessageAbortedError":
-            return self._session_status({"status": "aborted"})
+            return self._interrupt_turn("aborted")
         # An ``APIError`` carries the provider's answer: the HTTP status and
         # the response body beside OpenCode's own wording of it.
         data = _mapping(typed.get("data"))
         detail = data.get("message")
         status = data.get("statusCode")
-        return self._session_status(
-            {"status": "error"},
-            failure=f"{name}: {detail}" if detail else name,
+        return self._fail_turn(
+            f"{name}: {detail}" if detail else name,
             # The provider's words without OpenCode's error name before them.
             failure_detail=[detail, data.get("responseBody")],
             http_status=status
@@ -242,7 +241,12 @@ class OpenCodeNormalizer:
             else None,
         )
 
-    def _record_message_error(self, props: dict[str, Any]) -> None:
+    def _record_assistant_message(self, props: dict[str, Any]) -> None:
+        """Note the root session's assistant message model and any attached error.
+
+        OpenCode names the model ``providerID/modelID``, the form a harness or
+        turn selects a model with.
+        """
         if self._active_turn_id is None or self._resync_mode:
             return
         info = _mapping(props.get("info"))
@@ -251,36 +255,14 @@ class OpenCodeNormalizer:
             isinstance(session_id, str) and self.accepts_terminal_session(session_id)
         ):
             return
+        provider_id = info.get("providerID")
+        model_id = info.get("modelID")
+        if isinstance(provider_id, str) and provider_id and isinstance(model_id, str) and model_id:
+            self._message_model = f"{provider_id}/{model_id}"
         error = info.get("error")
         self._pending_message_error = (
             cast(dict[str, object], error) if isinstance(error, dict) else None
         )
-
-    def _record_message_model(self, props: dict[str, Any]) -> None:
-        """Note which model wrote the root session's assistant message.
-
-        OpenCode names it ``providerID/modelID``, the form a harness or turn
-        selects a model with.
-        """
-        if self._active_turn_id is None or self._resync_mode:
-            return
-        info = props.get("info")
-        if not isinstance(info, dict):
-            return
-        typed = cast(dict[str, object], info)
-        session_id = typed.get("sessionID")
-        provider_id = typed.get("providerID")
-        model_id = typed.get("modelID")
-        if (
-            typed.get("role") == "assistant"
-            and isinstance(session_id, str)
-            and self.accepts_terminal_session(session_id)
-            and isinstance(provider_id, str)
-            and provider_id
-            and isinstance(model_id, str)
-            and model_id
-        ):
-            self._message_model = f"{provider_id}/{model_id}"
 
     def _steer_answered(self, props: dict[str, Any]) -> None:
         info = _mapping(props.get("info"))
@@ -556,14 +538,7 @@ class OpenCodeNormalizer:
             cached_input_tokens=part.tokens.cache.read,
         )
 
-    def _session_status(
-        self,
-        props: dict[str, Any],
-        *,
-        failure: str = "opencode session status failed",
-        failure_detail: object = None,
-        http_status: int | None = None,
-    ) -> list[HarnessEvent]:
+    def _session_status(self, props: dict[str, Any]) -> list[HarnessEvent]:
         if self._active_turn_id is None:
             return []
         status_obj = props.get("status")
@@ -574,53 +549,70 @@ class OpenCodeNormalizer:
             status = str(status_obj or "").lower()
         if status == "retry":
             return self._retry(_mapping(status_obj))
-        if status in {"idle", "completed", "done"} and self._steers and not self._held:
-            # A steer posted as the session went idle runs in the next busy
-            # period, whose idle ends the turn.
-            self._held = True
-            return []
+        if status in {"idle", "completed", "done"}:
+            if self._steers and not self._held:
+                # A steer posted as the session went idle runs in the next busy
+                # period, whose idle ends the turn.
+                self._held = True
+                return []
+            if self._pending_message_error is not None:
+                return self._error_events(self._pending_message_error)
+            return self._complete_turn(status)
+        if status in {"aborted", "interrupted", "cancelled"}:
+            return self._interrupt_turn(status)
+        if status in {"error", "failed"}:
+            if self._pending_message_error is not None:
+                return self._error_events(self._pending_message_error)
+            return self._fail_turn("opencode session status failed")
+        return []
+
+    def _finish_turn_state(self) -> tuple[UUID, list[HarnessEvent]]:
+        assert self._active_turn_id is not None
+        turn_id = self._active_turn_id
+        events = self._close_streams()
         self._steers.clear()
         self._held = False
-        if status in {"idle", "completed", "done"} and self._pending_message_error is not None:
-            return self._error_events(self._pending_message_error)
         self._pending_message_error = None
-        events = self._close_streams()
-        if status in {"idle", "completed", "done"}:
-            if self._usage.reported:
-                events.extend(self._usage.report(self._active_turn_id))
-                # OpenCode qualifies its native message/step costs as USD in ACP usage.
-                events.append(
-                    CostUpdatedPayload(
-                        turn_id=self._active_turn_id, cost=str(self._cost), currency="USD"
-                    )
-                )
-            events.append(
-                TurnCompletedPayload(
-                    turn_id=self._active_turn_id,
-                    terminal_reason=status,
-                    has_assistant_message=self._has_assistant_message,
-                )
+        self._active_turn_id = None
+        return turn_id, events
+
+    def _complete_turn(self, status: str) -> list[HarnessEvent]:
+        turn_id, events = self._finish_turn_state()
+        if self._usage.reported:
+            events.extend(self._usage.report(turn_id))
+            # OpenCode qualifies its native message/step costs as USD in ACP usage.
+            events.append(CostUpdatedPayload(turn_id=turn_id, cost=str(self._cost), currency="USD"))
+        events.append(
+            TurnCompletedPayload(
+                turn_id=turn_id,
+                terminal_reason=status,
+                has_assistant_message=self._has_assistant_message,
             )
-            self._active_turn_id = None
-        elif status in {"aborted", "interrupted", "cancelled"}:
-            events.append(
-                TurnInterruptedPayload(
-                    turn_id=self._active_turn_id,
-                    reason=status,
-                )
+        )
+        return events
+
+    def _interrupt_turn(self, reason: str) -> list[HarnessEvent]:
+        turn_id, events = self._finish_turn_state()
+        events.append(TurnInterruptedPayload(turn_id=turn_id, reason=reason))
+        return events
+
+    def _fail_turn(
+        self,
+        failure: str,
+        *,
+        failure_detail: object = None,
+        http_status: int | None = None,
+    ) -> list[HarnessEvent]:
+        turn_id, events = self._finish_turn_state()
+        events.append(
+            TurnFailedPayload(
+                turn_id=turn_id,
+                error_code=provider_failure_code(
+                    failure, detail=failure_detail, http_status=http_status
+                ),
+                message=str(self._redact(failure)),
             )
-            self._active_turn_id = None
-        elif status in {"error", "failed"}:
-            events.append(
-                TurnFailedPayload(
-                    turn_id=self._active_turn_id,
-                    error_code=provider_failure_code(
-                        failure, detail=failure_detail, http_status=http_status
-                    ),
-                    message=str(self._redact(failure)),
-                )
-            )
-            self._active_turn_id = None
+        )
         return events
 
     def _retry(self, status: dict[str, Any]) -> list[HarnessEvent]:

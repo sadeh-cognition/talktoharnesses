@@ -197,10 +197,15 @@ class ClaudeNormalizer:
         assert self._active_turn_id is not None
         self._check_session(msg)
         events = self._close_open_streams()
+        self._last_assistant_error = None
         self._carried = _summed(self._carried, _normalized_usage(msg))
         if self._carried is not None:
             events.extend(self._usage.replace(self._active_turn_id, final=False, **self._carried))
         return events
+
+    def is_error_result(self, msg: ClaudeResultMessage) -> bool:
+        """Whether ``msg`` ends the active turn as a failure."""
+        return msg.is_error or self._last_assistant_error is not None
 
     def close_streams(self) -> list[HarnessEvent]:
         """Complete the turn's open message and reasoning, as a native turn's end does.
@@ -342,6 +347,7 @@ class ClaudeNormalizer:
                 )
             )
         self._active_turn_id = None
+        self._last_assistant_error = None
         return events
 
     def _assistant(self, msg: ClaudeAssistantMessage) -> list[HarnessEvent]:
@@ -572,7 +578,7 @@ class ClaudeNormalizer:
             events.append(
                 TurnInterruptedPayload(turn_id=self._active_turn_id, reason="interrupted")
             )
-        elif msg.is_error or self._last_assistant_error is not None:
+        elif self.is_error_result(msg):
             reason = _failure_reason(msg)
             events.append(
                 TurnFailedPayload(
@@ -599,6 +605,7 @@ class ClaudeNormalizer:
                 )
             )
         self._active_turn_id = None
+        self._last_assistant_error = None
         return events
 
     def _check_session(self, msg: ClaudeResultMessage) -> None:
