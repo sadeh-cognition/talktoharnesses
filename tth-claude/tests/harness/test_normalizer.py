@@ -263,6 +263,8 @@ _MODEL_NOT_FOUND = (
         (_MODEL_NOT_FOUND, 404, "model_unavailable"),
         # A wrong gateway path is answered 404 too, and names no model.
         ("API Error: 404 Not Found", 404, "provider_error"),
+        ("the provider's reason", 429, "provider_rate_limited"),
+        ("API Error: 429 Too Many Requests", None, "provider_rate_limited"),
         ("the provider's reason", 529, "provider_overloaded"),
         ("the provider's reason", 500, "provider_error"),
         ("the provider's reason", None, "provider_error"),
@@ -292,6 +294,33 @@ def test_failed_turn_code_names_a_request_the_provider_turned_away(
     failed = events[-1]
     assert isinstance(failed, TurnFailedPayload)
     assert failed.error_code == expected
+
+
+def test_assistant_message_error_tag_fails_turn_as_rate_limited() -> None:
+    """Claude CLI attaches error='rate_limit' on synthetic error assistant messages."""
+    n = ClaudeNormalizer()
+    n.set_session("sess-1")
+    n.begin_turn(uuid4())
+    n.on_message(
+        ClaudeAssistantMessage(
+            session_id="sess-1",
+            content=[ClaudeTextBlock(text="You've hit your limit")],
+            error="rate_limit",
+        )
+    )
+    # Even if the CLI does not mark is_error=True on the result, the turn fails.
+    events = n.finish_turn(
+        ClaudeResultMessage(
+            subtype="success",
+            session_id="sess-1",
+            is_error=False,
+            result="You've hit your limit",
+        ),
+        interrupted=False,
+    )
+    failed = events[-1]
+    assert isinstance(failed, TurnFailedPayload)
+    assert (failed.error_code, failed.message) == ("provider_rate_limited", "You've hit your limit")
 
 
 def test_permission_request_mapping() -> None:

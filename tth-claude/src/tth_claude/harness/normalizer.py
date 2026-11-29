@@ -162,6 +162,8 @@ class ClaudeNormalizer:
         self._usage = TurnUsage()
         # Usage of the turn's earlier queries, when a steer continued the turn.
         self._carried: UsageFields | None = None
+        # Error tag on the last root assistant message, if Claude CLI marked it as an error.
+        self._last_assistant_error: str | None = None
 
     def set_redaction_patterns(self, patterns: Sequence[str]) -> None:
         self._redaction_patterns = tuple(sorted((p for p in patterns if p), key=len, reverse=True))
@@ -178,6 +180,7 @@ class ClaudeNormalizer:
         self._stream = None
         self._usage.reset()
         self._carried = None
+        self._last_assistant_error = None
 
     @property
     def active_turn_id(self) -> UUID | None:
@@ -344,6 +347,8 @@ class ClaudeNormalizer:
     def _assistant(self, msg: ClaudeAssistantMessage) -> list[HarnessEvent]:
         if self._active_turn_id is None or self._resync_mode:
             return []
+        if msg.parent_tool_use_id is None:
+            self._last_assistant_error = msg.error
         events: list[HarnessEvent] = list(self._assistant_usage(msg))
         streamed = self._streamed_runs(msg)
         for block in msg.content:
@@ -567,15 +572,22 @@ class ClaudeNormalizer:
             events.append(
                 TurnInterruptedPayload(turn_id=self._active_turn_id, reason="interrupted")
             )
-        elif msg.is_error:
+        elif msg.is_error or self._last_assistant_error is not None:
             reason = _failure_reason(msg)
             events.append(
                 TurnFailedPayload(
                     turn_id=self._active_turn_id,
                     # The result names the provider's HTTP status when the
-                    # provider's answer ended the turn.
-                    error_code=provider_failure_code(reason, http_status=msg.api_error_status),
-                    message=self._redact(reason or _unworded_failure(msg)),
+                    # provider's answer ended the turn; a synthetic error
+                    # assistant message may also name the error category.
+                    error_code=provider_failure_code(
+                        reason,
+                        detail=self._last_assistant_error,
+                        http_status=msg.api_error_status,
+                    ),
+                    message=self._redact(
+                        reason or self._last_assistant_error or _unworded_failure(msg)
+                    ),
                 )
             )
         else:

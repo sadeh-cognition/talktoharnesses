@@ -865,3 +865,115 @@ def test_context_window_usage_outside_a_turn_is_dropped() -> None:
     n.begin_turn(uuid4())
     in_turn = {**window, "update": {**window["update"], "used": 8669}}
     assert n.on_session_update(in_turn) == []
+
+
+def test_agy_provider_request_failure_banner_fails_the_turn() -> None:
+    """agy emits provider failures (like HTTP 429) as a message banner before end_turn."""
+    n = _n()
+    banner = '\n⚠ request failed (code 429): {"error": "provider_request_failed", "status": 429}\n'
+    n.on_session_update(
+        {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": banner},
+            },
+        }
+    )
+    terminal = n.on_prompt_terminal("end_turn")
+
+    assert not any(isinstance(e, TurnCompletedPayload) for e in terminal)
+    assert [(e.error_code, e.message) for e in terminal if isinstance(e, TurnFailedPayload)] == [
+        ("provider_rate_limited", banner.strip())
+    ]
+
+    n2 = _n()
+    uncoded = "\n⚠ request failed: RESOURCE_EXHAUSTED\n"
+    n2.on_session_update(
+        {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": uncoded},
+            },
+        }
+    )
+    terminal2 = n2.on_prompt_terminal("end_turn")
+    assert [(e.error_code, e.message) for e in terminal2 if isinstance(e, TurnFailedPayload)] == [
+        ("provider_rate_limited", uncoded.strip())
+    ]
+
+
+def test_agy_provider_failure_banner_classifies_http_status_and_redacts() -> None:
+    n = _n()
+    n.set_redaction_patterns(("SECRET",))
+    banner = '\n⚠ request failed (code 529): {"error": "overloaded", "token": "SECRET"}\n'
+    n.on_session_update(
+        {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": banner},
+            },
+        }
+    )
+    terminal = n.on_prompt_terminal("end_turn")
+
+    assert [(e.error_code, e.message) for e in terminal if isinstance(e, TurnFailedPayload)] == [
+        (
+            "provider_overloaded",
+            '⚠ request failed (code 529): {"error": "overloaded", "token": "[REDACTED]"}',
+        )
+    ]
+
+
+def test_agy_provider_failure_banner_after_earlier_text_still_fails_the_turn() -> None:
+    n = _n()
+    banner = '\n⚠ request failed (code 429): {"error": "provider_request_failed", "status": 429}\n'
+    n.on_session_update(
+        {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Looking at the files."},
+            },
+        }
+    )
+    n.on_session_update(
+        {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": banner},
+            },
+        }
+    )
+    terminal = n.on_prompt_terminal("end_turn")
+
+    assert not any(isinstance(e, TurnCompletedPayload) for e in terminal)
+    assert [(e.error_code, e.message) for e in terminal if isinstance(e, TurnFailedPayload)] == [
+        ("provider_rate_limited", banner.strip())
+    ]
+
+
+def test_prose_mentioning_request_failed_banner_still_completes() -> None:
+    n = _n()
+    n.on_session_update(
+        {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": (
+                        "The harness printed ⚠ request failed (code 429): "
+                        '{"error": "provider_request_failed", "status": 429} in the log.'
+                    ),
+                },
+            },
+        }
+    )
+    terminal = n.on_prompt_terminal("end_turn")
+
+    assert any(isinstance(e, TurnCompletedPayload) for e in terminal)
+    assert not any(isinstance(e, TurnFailedPayload) for e in terminal)

@@ -114,6 +114,12 @@ def test_usage_is_per_turn_and_uses_counted_once_provider_values() -> None:
             "provider_overloaded",
             None,
         ),
+        (
+            {"error": {"message": "provider_request_failed", "status": 429}},
+            "provider_rate_limited",
+            None,
+        ),
+        ({"error": {"message": "429 Too Many Requests"}}, "provider_rate_limited", None),
         ({"error": {"message": "401 for key SECRET"}}, "provider_error", "401 for key [REDACTED]"),
     ],
 )

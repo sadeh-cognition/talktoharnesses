@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Sequence
 from typing import Any, cast
 from uuid import UUID, uuid4, uuid5
@@ -37,7 +38,7 @@ from tth_types.harness import (
     StructuredQuestionPayload,
     limit_tool_output_tail,
 )
-from tth_types.turn_failures import provider_failure_code
+from tth_types.turn_failures import PROVIDER_ERROR, provider_failure_code
 from tth_types.usage import TurnUsage
 
 from tth_antigravity.acp.jsonrpc import JsonRpcRemoteError
@@ -93,6 +94,7 @@ class AcpSessionNormalizer:
         self._seen_offsets: set[str] = set()
         self._redaction_patterns: tuple[str, ...] = ()
         self._usage = TurnUsage()
+        self._last_message_chunk: str | None = None
 
     def set_redaction_patterns(self, patterns: Sequence[str]) -> None:
         self._redaction_patterns = tuple(sorted((p for p in patterns if p), key=len, reverse=True))
@@ -108,6 +110,7 @@ class AcpSessionNormalizer:
         self._streams.clear()
         self._plan_id = None
         self._usage.reset()
+        self._last_message_chunk = None
 
     def on_question(
         self,
@@ -129,6 +132,7 @@ class AcpSessionNormalizer:
         self._active_turn_id = None
         self._clear_tools()
         self._streams.clear()
+        self._last_message_chunk = None
 
     def _clear_tools(self) -> None:
         self._tools.clear()
@@ -267,9 +271,12 @@ class AcpSessionNormalizer:
 
     def _message_chunk(self, update: dict[str, Any]) -> list[HarnessEvent]:
         native_key = update.get("messageId")
+        text = self._extract_text(update)
+        if text.strip():
+            self._last_message_chunk = text
         return self._streams.message_chunk(
             self._require_turn(),
-            self._extract_text(update),
+            text,
             native_key if isinstance(native_key, str) else None,
             self._message_id,
             self._redaction_patterns,
@@ -299,6 +306,7 @@ class AcpSessionNormalizer:
             raise DomainError(ErrorCode.PROTOCOL_ERROR, "tool_call missing toolCallId")
         if self.note_seen_native(tool_call_id):
             return []
+        self._last_message_chunk = None
         tool_id = _stable_uuid(f"tool:{self._native_session_id}:{tool_call_id}")
         # agy names its tool (``run_command``, ``write_file``) next to an ACP
         # title that is a summary (the command line, "File notes.txt").
@@ -651,13 +659,30 @@ class AcpSessionNormalizer:
         events.extend(self._streams.complete())
         has_assistant = any(isinstance(e, AssistantMessageCompletedPayload) for e in events)
         if stop_reason in {"end_turn", "max_tokens", "max_turn_requests"}:
-            events.append(
-                TurnCompletedPayload(
-                    turn_id=turn_id,
-                    terminal_reason=stop_reason,
-                    has_assistant_message=has_assistant,
+            banner_failure = self._provider_request_failure(events)
+            if banner_failure is not None:
+                http_status, banner, detail = banner_failure
+                error_code = provider_failure_code(
+                    banner,
+                    detail=detail,
+                    http_status=http_status,
+                    otherwise=PROVIDER_ERROR,
                 )
-            )
+                events.append(
+                    TurnFailedPayload(
+                        turn_id=turn_id,
+                        error_code=error_code,
+                        message=str(self._redact(banner)),
+                    )
+                )
+            else:
+                events.append(
+                    TurnCompletedPayload(
+                        turn_id=turn_id,
+                        terminal_reason=stop_reason,
+                        has_assistant_message=has_assistant,
+                    )
+                )
         elif stop_reason == "cancelled":
             events.append(TurnInterruptedPayload(turn_id=turn_id, reason=stop_reason))
         elif stop_reason == "refusal":
@@ -685,6 +710,26 @@ class AcpSessionNormalizer:
             )
         self.end_turn_context()
         return events
+
+    def _provider_request_failure(
+        self, events: Sequence[HarnessEvent]
+    ) -> tuple[int | None, str, object] | None:
+        """Detect an agy provider failure emitted as an assistant message banner.
+
+        When an upstream model request fails (for example HTTP 429), ``agy``
+        streams ``⚠ request failed (code <status>): <detail>`` as an
+        ``agent_message_chunk`` and resolves ``session/prompt`` with
+        ``stopReason: "end_turn"`` instead of a JSON-RPC error.
+        """
+        for event in reversed(events):
+            if isinstance(event, AssistantMessageCompletedPayload):
+                parsed = _parse_agy_request_failure(event.text)
+                if parsed is not None:
+                    return parsed
+                break
+        if self._last_message_chunk is not None:
+            return _parse_agy_request_failure(self._last_message_chunk)
+        return None
 
     def on_prompt_outcome_unknown(self, message: str) -> list[HarnessEvent]:
         turn_id = self._require_turn()
@@ -784,6 +829,29 @@ def _tool_content_text(content: object) -> str:
             if inner.get("type") == "text" and isinstance(text, str):
                 parts.append(text)
     return "".join(parts)
+
+
+# agy's ACP provider-failure banner, emitted as an agent_message_chunk before end_turn.
+_AGY_REQUEST_FAILED_RE = re.compile(
+    r"\A⚠\s*request failed(?:\s*\(code (\d+)\))?:\s*(.+)\Z",
+    re.DOTALL,
+)
+
+
+def _parse_agy_request_failure(text: str) -> tuple[int | None, str, object] | None:
+    stripped = text.strip()
+    match = _AGY_REQUEST_FAILED_RE.match(stripped)
+    if match is None:
+        return None
+    http_status = int(match.group(1)) if match.group(1) is not None else None
+    body = match.group(2).strip()
+    detail: object = None
+    if body.startswith("{") or body.startswith("["):
+        try:
+            detail = json.loads(body)
+        except ValueError:
+            detail = None
+    return http_status, stripped, detail
 
 
 def _first(mapping: dict[str, Any], *keys: str) -> Any:

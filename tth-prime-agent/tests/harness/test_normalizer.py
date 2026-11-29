@@ -158,14 +158,19 @@ def test_errors_and_tool_arguments_are_redacted() -> None:
 @pytest.mark.parametrize(
     ("error", "code", "message"),
     [
-        ("rate limited", "provider_error", "rate limited"),
+        ("rate limited", "provider_rate_limited", "rate limited"),
+        (
+            {"errorMessage": "429 Too Many Requests", "status": 429},
+            "provider_rate_limited",
+            "429 Too Many Requests",
+        ),
         (None, "provider_error", "prime agent turn failed"),
         ("The model is overloaded. Please try again later.", "provider_overloaded", None),
         ('529 {"type":"error","error":{"type":"overloaded_error"}}', "provider_overloaded", None),
     ],
 )
 def test_failed_turn_names_its_reason_and_an_overloaded_provider(
-    error: str | None, code: str, message: str | None
+    error: object, code: str, message: str | None
 ) -> None:
     normalizer = PrimeAgentNormalizer()
     normalizer.begin_turn(uuid4())
@@ -182,6 +187,30 @@ def test_failed_turn_names_its_reason_and_an_overloaded_provider(
     failed = terminal[-1]
     assert isinstance(failed, TurnFailedPayload)
     assert (failed.error_code, failed.message) == (code, message if message is not None else error)
+
+
+def test_message_end_with_error_stop_reason_fails_turn() -> None:
+    normalizer = PrimeAgentNormalizer()
+    normalizer.begin_turn(uuid4())
+    normalizer.prompt_accepted()
+    normalizer.on_event(
+        {
+            "type": "message_end",
+            "message": {
+                "id": "m1",
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "HTTP 429 Too Many Requests",
+            },
+        }
+    )
+    terminal = normalizer.on_event({"type": "agent_end"})
+    failed = terminal[-1]
+    assert isinstance(failed, TurnFailedPayload)
+    assert (failed.error_code, failed.message) == (
+        "provider_rate_limited",
+        "HTTP 429 Too Many Requests",
+    )
 
 
 def test_auto_retry_keeps_turn_active_until_success() -> None:

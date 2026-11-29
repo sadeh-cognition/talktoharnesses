@@ -79,6 +79,9 @@ class ClaudeAssistantMessage(BaseModel):
     # What this one API request spent; the turn's total is the sum of them,
     # and the terminal result reports it authoritatively.
     usage: dict[str, Any] | None = None
+    # Error code Claude CLI attaches to synthetic error assistant messages
+    # (for example ``rate_limit``, ``billing_error``, ``server_error``).
+    error: str | None = None
 
 
 class ClaudeUserMessage(BaseModel):

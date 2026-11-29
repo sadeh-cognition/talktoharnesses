@@ -90,11 +90,13 @@ def parse_native_frame(raw: dict[str, Any]) -> NativeMessage | None:
                 "session_id": raw.get("session_id"),
             }
             if kind == "assistant":
+                raw_error = raw.get("error")
                 projected.update(
                     model=message.get("model", ""),
                     message_id=message.get("id"),
                     usage=message.get("usage"),
                     parent_tool_use_id=raw.get("parent_tool_use_id"),
+                    error=raw_error if isinstance(raw_error, str) and raw_error else None,
                 )
             return parse_claude_message(projected)
         if kind == "result":

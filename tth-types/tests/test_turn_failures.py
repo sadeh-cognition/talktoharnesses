@@ -8,6 +8,7 @@ from tth_types.turn_failures import (
     MODEL_UNAVAILABLE,
     PROVIDER_ERROR,
     PROVIDER_OVERLOADED,
+    PROVIDER_RATE_LIMITED,
     provider_failure_code,
 )
 
@@ -48,7 +49,6 @@ def test_the_message_tells_an_overloaded_provider(message: str) -> None:
     "message",
     [
         "provider failed",
-        "You've hit your usage limit.",
         "",
         # The bare words in a failure that is not the provider's capacity.
         "call of overloaded 'f(int)' is ambiguous",
@@ -56,6 +56,9 @@ def test_the_message_tells_an_overloaded_provider(message: str) -> None:
         "Running at capacity of the context window",
         "The model is at capacity of its context window",
         "The model is running at capacity of the context window",
+        # Bare 429 or limit words that are not a provider rate limit.
+        "failed at line 429",
+        "rate_limit_config is missing",
     ],
 )
 def test_the_bare_words_do_not_name_an_overloaded_provider(message: str) -> None:
@@ -63,8 +66,31 @@ def test_the_bare_words_do_not_name_an_overloaded_provider(message: str) -> None
 
 
 @pytest.mark.parametrize(
+    "message",
+    [
+        '⚠ request failed (code 429): {"error": "provider_request_failed", "status": 429}',
+        "API Error: 429 Too Many Requests",
+        "HTTP 429",
+        "status_code=429",
+        '{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}',
+        "rate_limit_exceeded",
+        "rate limited",
+        "You've hit your usage limit.",
+        "You've hit your limit · resets 3pm",
+        "RESOURCE_EXHAUSTED: quota exceeded",
+        "too_many_requests",
+        "usageLimitExceeded",
+    ],
+)
+def test_the_message_tells_a_rate_limited_provider(message: str) -> None:
+    assert provider_failure_code(message) == PROVIDER_RATE_LIMITED
+
+
+@pytest.mark.parametrize(
     ("message", "http_status", "expected"),
     [
+        ("the provider's reason", 429, PROVIDER_RATE_LIMITED),
+        ("The server is overloaded", 429, PROVIDER_RATE_LIMITED),
         ("the provider's reason", 529, PROVIDER_OVERLOADED),
         ("the provider's reason", 500, PROVIDER_ERROR),
         ("the provider's reason", None, PROVIDER_ERROR),
@@ -89,7 +115,7 @@ def test_the_http_status_names_a_request_the_provider_turned_away(
     assert provider_failure_code(message, http_status=http_status) == expected
 
 
-@pytest.mark.parametrize("http_status", [400, 401, 403, 404, 429])
+@pytest.mark.parametrize("http_status", [400, 401, 403, 404])
 def test_a_request_at_fault_is_not_overloaded_whatever_its_words(http_status: int) -> None:
     assert provider_failure_code("The server is overloaded", http_status=http_status) == (
         PROVIDER_ERROR
@@ -108,6 +134,9 @@ def test_a_server_error_is_overloaded_when_its_words_say_so(http_status: int) ->
     [
         ({"details": "The model is overloaded. Please try again later."}, PROVIDER_OVERLOADED),
         ({"error": {"type": "overloaded_error", "retry": [1, 2]}}, PROVIDER_OVERLOADED),
+        ({"error": "provider_request_failed", "status": 429}, PROVIDER_RATE_LIMITED),
+        ({"nested": {"statusCode": 429}}, PROVIDER_RATE_LIMITED),
+        ({"httpStatusCode": 529}, PROVIDER_OVERLOADED),
         ("Overloaded", PROVIDER_OVERLOADED),
         (["upstream", {"message": "Overloaded"}], PROVIDER_OVERLOADED),
         ({"details": "the prompt is too long"}, PROVIDER_ERROR),

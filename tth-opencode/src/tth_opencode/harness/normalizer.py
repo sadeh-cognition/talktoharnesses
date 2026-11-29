@@ -86,6 +86,9 @@ class OpenCodeNormalizer:
         # Steer messages sent for the active turn that no assistant message answers yet.
         self._steers: set[str] = set()
         self._held = False
+        # Error attached to the root session's last assistant message, in case
+        # OpenCode goes idle without emitting a separate ``session.error``.
+        self._pending_message_error: dict[str, object] | None = None
 
     @property
     def turn_active(self) -> bool:
@@ -129,6 +132,7 @@ class OpenCodeNormalizer:
         self._cost = Decimal(0)
         self._steers.clear()
         self._held = False
+        self._pending_message_error = None
 
     def import_seen(
         self,
@@ -178,6 +182,7 @@ class OpenCodeNormalizer:
             return self._part_updated(props)
         if event.type == "message.updated":
             self._record_message_model(props)
+            self._record_message_error(props)
             self._steer_answered(props)
             return []
         if event.type == "session.error":
@@ -215,6 +220,10 @@ class OpenCodeNormalizer:
             return []
         error = props.get("error")
         typed: dict[str, object] = cast(dict[str, object], error) if isinstance(error, dict) else {}
+        return self._error_events(typed)
+
+    def _error_events(self, typed: dict[str, object]) -> list[HarnessEvent]:
+        self._pending_message_error = None
         name = str(typed.get("name") or "UnknownError")
         if name == "MessageAbortedError":
             return self._session_status({"status": "aborted"})
@@ -231,6 +240,20 @@ class OpenCodeNormalizer:
             http_status=status
             if isinstance(status, int) and not isinstance(status, bool)
             else None,
+        )
+
+    def _record_message_error(self, props: dict[str, Any]) -> None:
+        if self._active_turn_id is None or self._resync_mode:
+            return
+        info = _mapping(props.get("info"))
+        session_id = info.get("sessionID")
+        if info.get("role") != "assistant" or not (
+            isinstance(session_id, str) and self.accepts_terminal_session(session_id)
+        ):
+            return
+        error = info.get("error")
+        self._pending_message_error = (
+            cast(dict[str, object], error) if isinstance(error, dict) else None
         )
 
     def _record_message_model(self, props: dict[str, Any]) -> None:
@@ -558,6 +581,9 @@ class OpenCodeNormalizer:
             return []
         self._steers.clear()
         self._held = False
+        if status in {"idle", "completed", "done"} and self._pending_message_error is not None:
+            return self._error_events(self._pending_message_error)
+        self._pending_message_error = None
         events = self._close_streams()
         if status in {"idle", "completed", "done"}:
             if self._usage.reported:

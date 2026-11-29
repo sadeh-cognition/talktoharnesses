@@ -40,6 +40,23 @@ def _stable_uuid(value: str) -> UUID:
     return uuid5(_NS, value)
 
 
+def _extract_error_detail(raw_error: object) -> tuple[str, object]:
+    """Message and structured detail from a Prime Agent error payload."""
+    if isinstance(raw_error, dict):
+        typed = cast(dict[str, Any], raw_error)
+        for key in ("errorMessage", "message"):
+            value = typed.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip(), typed
+        nested = typed.get("error")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip(), typed
+        return "prime agent turn failed", typed
+    if isinstance(raw_error, str) and raw_error.strip():
+        return raw_error, None
+    return "prime agent turn failed", None
+
+
 def _mapping(value: object) -> dict[str, Any]:
     if not isinstance(value, dict):
         return {}
@@ -160,7 +177,9 @@ class PrimeAgentNormalizer:
         if event_type == "session_action_update":
             return self._session_actions(_mapping(raw.get("actions")))
         if event_type == "message_end":
-            self._record_usage(_mapping(raw.get("message")))
+            message = _mapping(raw.get("message"))
+            self._record_usage(message)
+            self._record_message_error(message)
             return self._close_streams()
         if event_type == "tool_execution_start":
             return self._tool_start(raw)
@@ -237,11 +256,11 @@ class PrimeAgentNormalizer:
             if reason == "aborted":
                 self._pending_terminal = TurnInterruptedPayload(turn_id=turn_id, reason=reason)
             else:
-                message = self._redact(str(event.get("error") or "prime agent turn failed"))
+                raw_message, detail = _extract_error_detail(event.get("error"))
                 self._pending_terminal = TurnFailedPayload(
                     turn_id=turn_id,
-                    error_code=provider_failure_code(message),
-                    message=message,
+                    error_code=provider_failure_code(raw_message, detail=detail),
+                    message=self._redact(raw_message),
                 )
             return events
         raise DomainError(
@@ -378,6 +397,22 @@ class PrimeAgentNormalizer:
         self._steers.clear()
         self._steer_deferred = False
         return events
+
+    def _record_message_error(self, message: dict[str, Any]) -> None:
+        """Fail the turn if Prime Agent ended an assistant message with stopReason=error."""
+        if (
+            self._active_turn_id is None
+            or self._pending_terminal is not None
+            or message.get("role") != "assistant"
+            or message.get("stopReason") != "error"
+        ):
+            return
+        raw_message, detail = _extract_error_detail(message)
+        self._pending_terminal = TurnFailedPayload(
+            turn_id=self._active_turn_id,
+            error_code=provider_failure_code(raw_message, detail=detail),
+            message=self._redact(raw_message),
+        )
 
     def _record_usage(self, message: dict[str, Any]) -> None:
         if message.get("role") != "assistant":
