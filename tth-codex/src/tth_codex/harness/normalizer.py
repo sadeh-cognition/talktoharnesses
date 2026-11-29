@@ -22,7 +22,11 @@ from tth_types.events import (
     TurnFailedPayload,
     TurnInterruptedPayload,
 )
-from tth_types.turn_failures import PROVIDER_OVERLOADED, provider_failure_code
+from tth_types.turn_failures import (
+    PROVIDER_OVERLOADED,
+    PROVIDER_RATE_LIMITED,
+    provider_failure_code,
+)
 from tth_types.usage import TurnUsage
 
 from tth_codex.harness.schemas import (
@@ -43,8 +47,9 @@ from tth_codex.shared.streamed_text import StreamedMessage, StreamedReasoning
 _NS = UUID("b8d4f0a2-3c5e-4f7a-9b1d-2e3f4a5b6c7d")
 
 _ITEM_TOOL_NAMES = {"command": "commandExecution", "file": "fileChange"}
-# What Codex names an overloaded provider in a failed turn's ``codexErrorInfo``.
+# What Codex names an overloaded provider or usage limit in a failed turn's ``codexErrorInfo``.
 _SERVER_OVERLOADED = "serverOverloaded"
+_USAGE_LIMIT_EXCEEDED = "usageLimitExceeded"
 
 
 def _difference(totals: dict[str, Any], baseline: dict[str, Any]) -> dict[str, int | None]:
@@ -68,6 +73,8 @@ def _failed_turn_code(note: CodexTurnCompleted, reason: str) -> str:
     """
     if note.error_info == _SERVER_OVERLOADED:
         return PROVIDER_OVERLOADED
+    if note.error_info == _USAGE_LIMIT_EXCEEDED:
+        return PROVIDER_RATE_LIMITED
     return provider_failure_code(reason, http_status=note.error_http_status)
 
 

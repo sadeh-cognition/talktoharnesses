@@ -543,3 +543,25 @@ def test_malformed_stream_events_are_refused(frame: dict[str, object]) -> None:
     with pytest.raises(DomainError) as failure:
         parse_native_frame(frame)
     assert failure.value.code is ErrorCode.UNSUPPORTED_NATIVE_EVENT
+
+
+@pytest.mark.parametrize(
+    ("raw_error", "expected"),
+    [
+        ("rate_limit", "rate_limit"),
+        ("", None),
+        (429, None),
+        ({"code": "rate_limit"}, None),
+        (None, None),
+    ],
+)
+def test_assistant_frame_projects_string_error_tag(raw_error: object, expected: str | None) -> None:
+    frame = {
+        "type": "assistant",
+        "session_id": "s1",
+        "error": raw_error,
+        "message": {"content": [{"type": "text", "text": "You've hit your limit"}]},
+    }
+    msg = parse_native_frame(frame)
+    assert isinstance(msg, ClaudeAssistantMessage)
+    assert msg.error == expected

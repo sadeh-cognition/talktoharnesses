@@ -607,6 +607,14 @@ def test_resumed_process_does_not_reuse_offset_derived_message_ids() -> None:
             JsonRpcRemoteError(-32603, "Internal error", {"error": {"type": "overloaded_error"}}),
             "provider_overloaded",
         ),
+        (
+            JsonRpcRemoteError(-32603, "Internal error", {"status": 429}),
+            "provider_rate_limited",
+        ),
+        (
+            JsonRpcRemoteError(-32603, "API Error: 429 Too Many Requests"),
+            "provider_rate_limited",
+        ),
         (JsonRpcRemoteError(-32603, "Internal error", {"details": "bad prompt"}), "prompt_error"),
         (JsonRpcRemoteError(-32602, "Invalid params"), "prompt_error"),
     ],

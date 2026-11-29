@@ -25,7 +25,12 @@ from tth_types.events import (
     TurnCompletedPayload,
     TurnFailedPayload,
 )
-from tth_types.turn_failures import MODEL_UNAVAILABLE, PROVIDER_ERROR, PROVIDER_OVERLOADED
+from tth_types.turn_failures import (
+    MODEL_UNAVAILABLE,
+    PROVIDER_ERROR,
+    PROVIDER_OVERLOADED,
+    PROVIDER_RATE_LIMITED,
+)
 
 from tth_codex.harness.adapter import CodexAdapter
 
@@ -163,8 +168,15 @@ def _failed(adapter: CodexAdapter) -> TurnFailedPayload:
             PROVIDER_ERROR,
         ),
         (
+            {
+                "message": "Too many requests",
+                "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 429}},
+            },
+            PROVIDER_RATE_LIMITED,
+        ),
+        (
             {"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"},
-            PROVIDER_ERROR,
+            PROVIDER_RATE_LIMITED,
         ),
         ({"message": "something else", "codexErrorInfo": "other"}, PROVIDER_ERROR),
     ],

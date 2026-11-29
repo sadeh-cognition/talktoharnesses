@@ -865,3 +865,104 @@ def test_context_window_usage_outside_a_turn_is_dropped() -> None:
     n.begin_turn(uuid4())
     in_turn = {**window, "update": {**window["update"], "used": 8669}}
     assert n.on_session_update(in_turn) == []
+
+
+def _agent_chunk(text: str) -> dict[str, object]:
+    return {
+        "sessionId": "sess-1",
+        "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": text},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected_code", "expected_message"),
+    [
+        (
+            [
+                "\n⚠ request failed (code 429): "
+                '{"error": "provider_request_failed", "status": 429}\n'
+            ],
+            "provider_rate_limited",
+            '⚠ request failed (code 429): {"error": "provider_request_failed", "status": 429}',
+        ),
+        (
+            ["\n⚠ request failed: RESOURCE_EXHAUSTED\n"],
+            "provider_rate_limited",
+            "⚠ request failed: RESOURCE_EXHAUSTED",
+        ),
+        (
+            ["\n⚠ request failed (code 8): RESOURCE_EXHAUSTED\n"],
+            "provider_rate_limited",
+            "⚠ request failed (code 8): RESOURCE_EXHAUSTED",
+        ),
+        (
+            [
+                "Looking at the files.",
+                "\n⚠ request failed (code 429): ",
+                '{"error": "provider_request_failed", "status": 429}\n',
+            ],
+            "provider_rate_limited",
+            '⚠ request failed (code 429): {"error": "provider_request_failed", "status": 429}',
+        ),
+    ],
+)
+def test_agy_provider_request_failure_banner_fails_the_turn(
+    chunks: list[str], expected_code: str, expected_message: str
+) -> None:
+    """agy emits provider failures (like HTTP 429) as a message banner before end_turn."""
+    n = _n()
+    for chunk in chunks:
+        n.on_session_update(_agent_chunk(chunk))
+    terminal = n.on_prompt_terminal("end_turn")
+
+    assert not any(isinstance(e, TurnCompletedPayload) for e in terminal)
+    assert [(e.error_code, e.message) for e in terminal if isinstance(e, TurnFailedPayload)] == [
+        (expected_code, expected_message)
+    ]
+
+
+def test_agy_provider_failure_banner_classifies_http_status_and_redacts() -> None:
+    n = _n()
+    n.set_redaction_patterns(("SECRET",))
+    banner = '\n⚠ request failed (code 529): {"error": "overloaded", "token": "SECRET"}\n'
+    n.on_session_update(_agent_chunk(banner))
+    terminal = n.on_prompt_terminal("end_turn")
+
+    assert [(e.error_code, e.message) for e in terminal if isinstance(e, TurnFailedPayload)] == [
+        (
+            "provider_overloaded",
+            '⚠ request failed (code 529): {"error": "overloaded", "token": "[REDACTED]"}',
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [
+            "The harness printed ⚠ request failed (code 429): "
+            '{"error": "provider_request_failed", "status": 429} in the log.'
+        ],
+        [
+            "The harness printed ",
+            '⚠ request failed (code 429): {"error": "provider_request_failed", "status": 429}',
+        ],
+        [
+            'Observed:\n⚠ request failed (code 429): {"status": 429}\nThat was fixed.',
+        ],
+        [
+            '⚠ request failed (code 429): {"status": 429}\nThat came from rate limiting.',
+        ],
+    ],
+)
+def test_prose_mentioning_request_failed_banner_still_completes(chunks: list[str]) -> None:
+    n = _n()
+    for chunk in chunks:
+        n.on_session_update(_agent_chunk(chunk))
+    terminal = n.on_prompt_terminal("end_turn")
+
+    assert any(isinstance(e, TurnCompletedPayload) for e in terminal)
+    assert not any(isinstance(e, TurnFailedPayload) for e in terminal)

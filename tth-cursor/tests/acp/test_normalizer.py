@@ -616,6 +616,14 @@ def test_an_mcp_call_takes_its_name_from_the_permission_request() -> None:
             JsonRpcRemoteError(-32603, "Internal error", {"error": {"type": "overloaded_error"}}),
             "provider_overloaded",
         ),
+        (
+            JsonRpcRemoteError(-32603, "Internal error", {"status": 429}),
+            "provider_rate_limited",
+        ),
+        (
+            JsonRpcRemoteError(-32603, "API Error: 429 Too Many Requests"),
+            "provider_rate_limited",
+        ),
         (JsonRpcRemoteError(-32603, "Internal error", {"details": "bad prompt"}), "prompt_error"),
         (JsonRpcRemoteError(-32602, "Invalid params"), "prompt_error"),
     ],

@@ -441,6 +441,10 @@ def test_session_error_ends_the_turn_an_abort_as_interrupted() -> None:
     [
         # OpenCode 1.19's APIError: the provider's status and body beside the message.
         (
+            _session_error("APIError", message="Too many requests", statusCode=429),
+            "provider_rate_limited",
+        ),
+        (
             _session_error("APIError", message="Service unavailable", statusCode=529),
             "provider_overloaded",
         ),
@@ -480,6 +484,38 @@ def test_session_error_code_names_what_the_provider_answered(
     failed = n.on_server_event(error)
 
     assert [e.error_code for e in failed if isinstance(e, TurnFailedPayload)] == [expected]
+
+
+@pytest.mark.parametrize("terminal_status", ["idle", "error"])
+def test_assistant_message_error_fails_turn_on_terminal_status_without_session_error(
+    terminal_status: str,
+) -> None:
+    n = OpenCodeNormalizer()
+    n.set_session("sess-1")
+    n.begin_turn(uuid4())
+    n.on_server_event(
+        {
+            "type": "message.updated",
+            "properties": {
+                "info": {
+                    "id": "m1",
+                    "sessionID": "sess-1",
+                    "role": "assistant",
+                    "error": {
+                        "name": "APIError",
+                        "data": {"message": "Rate limit exceeded", "statusCode": 429},
+                    },
+                }
+            },
+        }
+    )
+    # A non-terminal status before completion must not clear the pending message error.
+    assert n.on_server_event(_status(status="busy")) == []
+    terminal = n.on_server_event(_status(status=terminal_status))
+    assert not any(isinstance(e, TurnCompletedPayload) for e in terminal)
+    assert [(e.error_code, e.message) for e in terminal if isinstance(e, TurnFailedPayload)] == [
+        ("provider_rate_limited", "APIError: Rate limit exceeded")
+    ]
 
 
 def test_session_error_message_is_redacted() -> None:

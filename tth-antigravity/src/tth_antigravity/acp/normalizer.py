@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Sequence
 from typing import Any, cast
 from uuid import UUID, uuid4, uuid5
@@ -37,7 +38,7 @@ from tth_types.harness import (
     StructuredQuestionPayload,
     limit_tool_output_tail,
 )
-from tth_types.turn_failures import provider_failure_code
+from tth_types.turn_failures import PROVIDER_ERROR, provider_failure_code
 from tth_types.usage import TurnUsage
 
 from tth_antigravity.acp.jsonrpc import JsonRpcRemoteError
@@ -649,15 +650,24 @@ class AcpSessionNormalizer:
         if usage_map is not None:
             events.extend(self._usage_update(usage_map))
         events.extend(self._streams.complete())
-        has_assistant = any(isinstance(e, AssistantMessageCompletedPayload) for e in events)
+        completed = next(
+            (e for e in reversed(events) if isinstance(e, AssistantMessageCompletedPayload)),
+            None,
+        )
         if stop_reason in {"end_turn", "max_tokens", "max_turn_requests"}:
-            events.append(
-                TurnCompletedPayload(
-                    turn_id=turn_id,
-                    terminal_reason=stop_reason,
-                    has_assistant_message=has_assistant,
-                )
+            banner_failure = (
+                _agy_request_failure(turn_id, completed.text) if completed is not None else None
             )
+            if banner_failure is not None:
+                events.append(banner_failure)
+            else:
+                events.append(
+                    TurnCompletedPayload(
+                        turn_id=turn_id,
+                        terminal_reason=stop_reason,
+                        has_assistant_message=completed is not None,
+                    )
+                )
         elif stop_reason == "cancelled":
             events.append(TurnInterruptedPayload(turn_id=turn_id, reason=stop_reason))
         elif stop_reason == "refusal":
@@ -784,6 +794,43 @@ def _tool_content_text(content: object) -> str:
             if inner.get("type") == "text" and isinstance(text, str):
                 parts.append(text)
     return "".join(parts)
+
+
+# agy's ACP provider-failure banner, emitted as an agent_message_chunk before end_turn.
+_AGY_REQUEST_FAILED_RE = re.compile(r"\A⚠\s*request failed(?:\s*\(code (\d+)\))?:\s*(.+)\Z")
+
+
+def _agy_request_failure(turn_id: UUID, text: str) -> TurnFailedPayload | None:
+    """Detect an agy provider failure emitted as a standalone or trailing message banner.
+
+    When an upstream model request fails (for example HTTP 429), ``agy``
+    streams ``⚠ request failed (code <status>): <detail>`` as an
+    ``agent_message_chunk`` and resolves ``session/prompt`` with
+    ``stopReason: "end_turn"`` instead of a JSON-RPC error. ``text`` is the
+    already-redacted completed assistant message.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return None
+    candidate = stripped.rsplit("\n", 1)[-1].strip()
+    match = _AGY_REQUEST_FAILED_RE.match(candidate)
+    if match is None:
+        return None
+    code = int(match.group(1)) if match.group(1) is not None else None
+    body = match.group(2).strip()
+    detail: object = None
+    if body.startswith(("{", "[")):
+        try:
+            detail = json.loads(body)
+        except ValueError:
+            detail = None
+    error_code = provider_failure_code(
+        candidate,
+        detail=detail,
+        http_status=code,
+        otherwise=PROVIDER_ERROR,
+    )
+    return TurnFailedPayload(turn_id=turn_id, error_code=error_code, message=candidate)
 
 
 def _first(mapping: dict[str, Any], *keys: str) -> Any:
