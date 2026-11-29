@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -123,6 +124,33 @@ def security_options(kind: HarnessKind) -> list[str]:
 DEFAULT_SANDBOX_PIDS_LIMIT = 2048
 SANDBOX_PIDS_LIMIT_ENV = "TTH_SANDBOX_PIDS_LIMIT"
 
+# Every harness sandbox's memory limit unless TTH_SANDBOX_MEMORY_LIMIT sets one.
+DEFAULT_SANDBOX_MEMORY_LIMIT = 4 * 1024**3
+MIN_SANDBOX_MEMORY_LIMIT = 64 * 1024**2
+SANDBOX_MEMORY_LIMIT_ENV = "TTH_SANDBOX_MEMORY_LIMIT"
+
+_MEMORY_LIMIT_RE = re.compile(r"^\s*(\d+)\s*([kmgt]i?b?|b)?\s*$", re.IGNORECASE)
+_MEMORY_MULTIPLIERS = {
+    "": 1,
+    "b": 1,
+    "k": 1024,
+    "kb": 1024,
+    "ki": 1024,
+    "kib": 1024,
+    "m": 1024**2,
+    "mb": 1024**2,
+    "mi": 1024**2,
+    "mib": 1024**2,
+    "g": 1024**3,
+    "gb": 1024**3,
+    "gi": 1024**3,
+    "gib": 1024**3,
+    "t": 1024**4,
+    "tb": 1024**4,
+    "ti": 1024**4,
+    "tib": 1024**4,
+}
+
 
 class SandboxConfig(BaseModel):
     model_config = FROZEN
@@ -147,6 +175,10 @@ class SandboxConfig(BaseModel):
     # run, shared by all its sessions. A sandbox created with another limit is
     # recreated once its split holds no sessions.
     pids_limit: int = DEFAULT_SANDBOX_PIDS_LIMIT
+    # TTH_SANDBOX_MEMORY_LIMIT: memory one harness sandbox may use (in bytes),
+    # shared by all its sessions. A sandbox created with another limit is
+    # recreated once its split holds no sessions.
+    memory_limit: int = DEFAULT_SANDBOX_MEMORY_LIMIT
     health_timeout: float = 90.0
     health_poll_interval: float = 1.0
     build_timeout: float = 1800.0
@@ -217,6 +249,7 @@ class SandboxConfig(BaseModel):
             credential_optional=credential_optional,
             forward_otel_headers=env.get("TTH_SANDBOX_FORWARD_OTEL_HEADERS") == "1",
             pids_limit=_pids_limit(env.get(SANDBOX_PIDS_LIMIT_ENV, "")),
+            memory_limit=_memory_limit(env.get(SANDBOX_MEMORY_LIMIT_ENV, "")),
             workspace_setup_enabled=env.get("TTH_WORKSPACE_SETUP") != "0",
             workspace_setup_timeout=(
                 float(raw_setup_timeout) if raw_setup_timeout else DEFAULT_WORKSPACE_SETUP_TIMEOUT
@@ -297,6 +330,27 @@ def _pids_limit(raw: str) -> int:
         limit = 0
     if limit < 1:
         raise ValueError(f"{SANDBOX_PIDS_LIMIT_ENV} must be a positive integer, not {raw!r}")
+    return limit
+
+
+def _memory_limit(raw: str) -> int:
+    """The memory limit in bytes ``TTH_SANDBOX_MEMORY_LIMIT`` sets; the default when blank."""
+    if not raw.strip():
+        return DEFAULT_SANDBOX_MEMORY_LIMIT
+    match = _MEMORY_LIMIT_RE.match(raw)
+    if match is None:
+        raise ValueError(
+            f"{SANDBOX_MEMORY_LIMIT_ENV} must be a memory size of at least 64m "
+            f"(for example '4g' or '6144m'), not {raw!r}"
+        )
+    amount = int(match.group(1))
+    unit = (match.group(2) or "").lower()
+    limit = amount * _MEMORY_MULTIPLIERS[unit]
+    if limit < MIN_SANDBOX_MEMORY_LIMIT:
+        raise ValueError(
+            f"{SANDBOX_MEMORY_LIMIT_ENV} must be a memory size of at least 64m "
+            f"(for example '4g' or '6144m'), not {raw!r}"
+        )
     return limit
 
 
@@ -767,6 +821,8 @@ class SandboxManager:
             return False
         if attrs.get("HostConfig", {}).get("PidsLimit") != self.config.pids_limit:
             return False
+        if attrs.get("HostConfig", {}).get("Memory") != self.config.memory_limit:
+            return False
 
         extra_hosts = cast("list[str]", attrs.get("HostConfig", {}).get("ExtraHosts") or [])
         if extra_hosts or attrs.get("HostConfig", {}).get("NetworkMode") != "none":
@@ -956,7 +1012,7 @@ class SandboxManager:
             cap_drop=["ALL"],
             security_opt=security_options(kind),
             pids_limit=self.config.pids_limit,
-            mem_limit="4g",
+            mem_limit=self.config.memory_limit,
         )
 
     async def _wait_healthy(self, kind: HarnessKind, base_url: str) -> None:

@@ -4,6 +4,7 @@ import json
 import subprocess
 from collections.abc import Generator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, PropertyMock
 from uuid import uuid4
@@ -167,6 +168,7 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
                     "CapDrop": kwargs["cap_drop"],
                     "SecurityOpt": kwargs["security_opt"],
                     "PidsLimit": kwargs["pids_limit"],
+                    "Memory": kwargs["mem_limit"],
                     "Dns": kwargs["dns"],
                 },
             }
@@ -1296,3 +1298,89 @@ async def test_workspace_setup_runs_only_where_the_scope_binds_writable(
 
     assert outcome is not None and outcome.status == "succeeded"
     assert ran_in == [str(project)]
+
+
+def test_isolated_sandbox_uses_configured_memory_limit_and_detects_drift(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    state_root = tmp_path / "private"
+    manager = IsolatedSandbox(
+        SandboxConfig(memory_limit=8 * 1024**3),
+        store=None,
+        revision=SandboxPolicyRevision(
+            ref=SandboxPolicyRef(id=uuid4(), revision=1),
+            policy=SandboxPolicy(project_root=str(project)),
+        ),
+        name="scope",
+        mount_plan=MountPlan.for_roots((str(project),), ()),
+        state_root=state_root,
+    )
+    manager.state.mkdir(parents=True, exist_ok=True)
+    (manager.state / "ca-public.pem").write_text("cert")
+
+    runs: list[dict[str, Any]] = []
+    created: list[Any] = []
+
+    class Containers:
+        def run(self, image: str, **kwargs: Any) -> Any:
+            runs.append({"image": image, **kwargs})
+            container = SimpleNamespace(
+                id="cid-1",
+                image=SimpleNamespace(tags=[image]),
+                reload=lambda: None,
+                attrs={
+                    "Config": {
+                        "Env": [f"{key}={value}" for key, value in kwargs["environment"].items()]
+                    },
+                    "Mounts": [
+                        {
+                            "Destination": mount["target"],
+                            "Source": mount["source"],
+                            "Type": mount["type"],
+                            "RW": not mount.get("read_only", False),
+                            "Name": mount["source"],
+                        }
+                        for mount in kwargs["mounts"]
+                    ],
+                    "NetworkSettings": {"Networks": {manager.layout.network: {}}},
+                    "HostConfig": {
+                        "CapDrop": kwargs["cap_drop"],
+                        "SecurityOpt": kwargs["security_opt"],
+                        "PidsLimit": kwargs["pids_limit"],
+                        "Memory": kwargs["mem_limit"],
+                        "Dns": kwargs["dns"],
+                    },
+                },
+            )
+            created.append(container)
+            return container
+
+    def mount_type(**kwargs: Any) -> dict[str, Any]:
+        return kwargs
+
+    env = {"TTH_SPLIT_TOKEN": "tok"}
+    manager._create_container(
+        SimpleNamespace(containers=Containers()),
+        mount_type,
+        kind=HarnessKind.CLAUDE,
+        name="scope",
+        image="tth-claude:latest",
+        environment=env,
+    )
+
+    assert runs[0]["mem_limit"] == 8 * 1024**3
+    assert manager._container_matches(
+        created[0],
+        HarnessKind.CLAUDE,
+        image="tth-claude:latest",
+        name="scope",
+        environment=env,
+    )
+    created[0].attrs["HostConfig"]["Memory"] = 4 * 1024**3
+    assert not manager._container_matches(
+        created[0],
+        HarnessKind.CLAUDE,
+        image="tth-claude:latest",
+        name="scope",
+        environment=env,
+    )

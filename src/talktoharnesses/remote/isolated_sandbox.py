@@ -710,6 +710,7 @@ class IsolatedSandbox(SandboxManager):
             and set(attrs["HostConfig"].get("CapDrop", [])) == {"ALL"}
             and set(attrs["HostConfig"].get("SecurityOpt", [])) == set(security_options(kind))
             and attrs["HostConfig"].get("PidsLimit") == self.config.pids_limit
+            and attrs["HostConfig"].get("Memory") == self.config.memory_limit
             and attrs["HostConfig"].get("Dns") == ["127.0.0.1"]
             and not attrs["HostConfig"].get("PortBindings")
             and all(
@@ -787,7 +788,7 @@ class IsolatedSandbox(SandboxManager):
             cap_drop=["ALL"],
             security_opt=security_options(kind),
             pids_limit=self.config.pids_limit,
-            mem_limit="4g",
+            mem_limit=self.config.memory_limit,
             restart_policy={"Name": "unless-stopped"},
             labels={SCOPE_LABEL: name},
         )

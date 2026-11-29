@@ -705,6 +705,7 @@ def test_container_match_checks_managed_runtime_configuration(tmp_path: Path) ->
                 "PortBindings": {"8010/tcp": [{"HostIp": "127.0.0.1", "HostPort": "9111"}]},
                 "SecurityOpt": ["no-new-privileges:true"],
                 "PidsLimit": 2048,
+                "Memory": 4 * 1024**3,
                 "ExtraHosts": [],
                 "NetworkMode": "none",
             },
@@ -772,6 +773,11 @@ def test_container_match_checks_managed_runtime_configuration(tmp_path: Path) ->
     container.attrs["HostConfig"]["PidsLimit"] = 512
     assert not matches()
     container.attrs["HostConfig"]["PidsLimit"] = 2048
+
+    # A container created with a different memory budget is recreated.
+    container.attrs["HostConfig"]["Memory"] = 8 * 1024**3
+    assert not matches()
+    container.attrs["HostConfig"]["Memory"] = 4 * 1024**3
 
     assert not matches(token="changed")
 
@@ -1620,6 +1626,48 @@ def test_containers_get_the_configured_pids_limit(tmp_path: Path) -> None:
     )
 
     assert runs[0]["pids_limit"] == 4096
+
+
+def test_from_env_reads_the_sandbox_memory_limit() -> None:
+    gib = 1024**3
+    mib = 1024**2
+    assert SandboxConfig.from_env({}).memory_limit == 4 * gib
+    assert SandboxConfig.from_env({"TTH_SANDBOX_MEMORY_LIMIT": " "}).memory_limit == 4 * gib
+    assert SandboxConfig.from_env({"TTH_SANDBOX_MEMORY_LIMIT": "8g"}).memory_limit == 8 * gib
+    assert SandboxConfig.from_env({"TTH_SANDBOX_MEMORY_LIMIT": "8GiB"}).memory_limit == 8 * gib
+    assert SandboxConfig.from_env({"TTH_SANDBOX_MEMORY_LIMIT": "6144m"}).memory_limit == 6144 * mib
+    assert SandboxConfig.from_env({"TTH_SANDBOX_MEMORY_LIMIT": str(6 * gib)}).memory_limit == (
+        6 * gib
+    )
+
+
+@pytest.mark.parametrize("raw", ["0", "-4g", "8", "32m", "many", "1.5g"])
+def test_from_env_refuses_an_invalid_memory_limit(raw: str) -> None:
+    with pytest.raises(ValueError, match="TTH_SANDBOX_MEMORY_LIMIT must be a memory size"):
+        SandboxConfig.from_env({"TTH_SANDBOX_MEMORY_LIMIT": raw})
+
+
+def test_containers_get_the_configured_memory_limit(tmp_path: Path) -> None:
+    runs: list[dict[str, Any]] = []
+
+    class Containers:
+        def run(self, image: str, **kwargs: Any) -> None:
+            runs.append({"image": image, **kwargs})
+
+    def mount_type(**kwargs: Any) -> dict[str, Any]:
+        return kwargs
+
+    config = SandboxConfig(mount_roots=(str(tmp_path),), memory_limit=8 * 1024**3)
+    SandboxManager(config)._create_container(
+        SimpleNamespace(containers=Containers()),
+        mount_type,
+        kind=HarnessKind.CLAUDE,
+        name="tth-claude",
+        image="tth-claude:latest",
+        environment={"TTH_SPLIT_TOKEN": "tok"},
+    )
+
+    assert runs[0]["mem_limit"] == 8 * 1024**3
 
 
 def _with_setup_script(directory: Path) -> Path:
