@@ -19,16 +19,26 @@ from talktoharnesses.gateway.server import GatewayConfig, PolicyGateway
 FRONTED = "attacker.example"
 
 
-def gateway(tmp_path: Path) -> PolicyGateway:
+def gateway(
+    tmp_path: Path,
+    *,
+    kind: HarnessKind = HarnessKind.CODEX,
+    auth_data: dict[str, Any] | None = None,
+) -> PolicyGateway:
     auth = tmp_path / "auth.json"
-    atomic_json(auth, {"tokens": {"access_token": "real-access", "refresh_token": "real-refresh"}})
+    atomic_json(
+        auth,
+        auth_data
+        if auth_data is not None
+        else {"tokens": {"access_token": "real-access", "refresh_token": "real-refresh"}},
+    )
     return PolicyGateway(
         GatewayConfig(
             revision=SandboxPolicyRevision(
                 ref=SandboxPolicyRef(id=uuid4(), revision=1),
                 policy=SandboxPolicy(project_root="/repo"),
             ),
-            kind=HarnessKind.CODEX,
+            kind=kind,
             seed="scope",
             control_token="host-only",
             split_token="split-only",
@@ -1088,3 +1098,84 @@ def test_local_services_cannot_take_the_gateway_name_or_ports() -> None:
     ):
         with pytest.raises(ValidationError):
             LocalService.model_validate({"host": "localhost", **fields})
+
+
+async def test_gateway_credential_denial_is_not_overwritten_by_response_hook(
+    tmp_path: Path,
+) -> None:
+    proxy = gateway(tmp_path)
+    # _request() denial on a malformed token exchange must survive response().
+    bad_refresh = tunnelled("auth.openai.com", "/oauth/token", "POST")
+    bad_refresh.request.text = "not-json"
+    await proxy.requestheaders(bad_refresh)
+    proxy.request(bad_refresh)
+    assert bad_refresh.response is not None and bad_refresh.response.status_code == 403
+    assert "provider_route" not in bad_refresh.metadata
+    proxy.response(bad_refresh)
+    assert bad_refresh.response.json()["error"] == "credential_proxy_unsupported"
+
+    # Remove the host credential file after startup so vault.snapshot() raises OSError.
+    assert proxy.config.auth_file is not None
+    Path(proxy.config.auth_file).unlink()
+    request = tunnelled("api.openai.com", "/v1/responses", "POST")
+    await proxy.requestheaders(request)
+    assert request.response is not None and request.response.status_code == 403
+    assert "provider_route" not in request.metadata
+    # mitmproxy still invokes response() on flows answered locally in requestheaders().
+    proxy.response(request)
+    assert request.response.json()["error"] == "credential_or_gateway_unavailable"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_error"),
+    [
+        (
+            json.dumps({"error": "invalid_grant", "error_description": "secret-upstream-detail"}),
+            "invalid_grant",
+        ),
+        (json.dumps({"error": "internal_secret_code"}), "provider_request_failed"),
+        ("<html>Bad Gateway</html>", "provider_request_failed"),
+    ],
+)
+async def test_oauth_token_exchange_error_preserves_allowlisted_code_only(
+    tmp_path: Path, body: str, expected_error: str
+) -> None:
+    proxy = gateway(
+        tmp_path,
+        kind=HarnessKind.GROK,
+        auth_data={"https://auth.x.ai::client": {"key": "k", "refresh_token": "rt"}},
+    )
+    _, virtual = proxy.vault.snapshot()
+    assert isinstance(virtual, dict)
+    refresh_handle = virtual["https://auth.x.ai::client"]["refresh_token"]
+
+    exchange = tunnelled(
+        "auth.x.ai",
+        "/oauth2/token",
+        "POST",
+        headers=(("Content-Type", "application/x-www-form-urlencoded"),),
+    )
+    exchange.request.text = f"grant_type=refresh_token&refresh_token={refresh_handle}"
+    await proxy.requestheaders(exchange)
+    proxy.request(exchange)
+    exchange.response = http.Response.make(400, body.encode(), {"Content-Type": "application/json"})
+    proxy.response(exchange)
+    assert exchange.response.json() == {"error": expected_error, "status": 400}
+    assert "refresh_lock" not in exchange.metadata
+
+
+async def test_non_refresh_routes_still_mask_oauth_error_codes(tmp_path: Path) -> None:
+    proxy = gateway(
+        tmp_path,
+        kind=HarnessKind.GROK,
+        auth_data={"https://auth.x.ai::client": {"key": "k", "refresh_token": "rt"}},
+    )
+    inference = tunnelled("cli-chat-proxy.grok.com", "/v1/responses", "POST")
+    await proxy.requestheaders(inference)
+    inference.response = http.Response.make(
+        400,
+        json.dumps({"error": "invalid_grant"}).encode(),
+        {"Content-Type": "application/json"},
+    )
+    proxy.response(inference)
+    assert inference.response.json() == {"error": "provider_request_failed", "status": 400}

@@ -593,41 +593,62 @@ def test_resumed_process_does_not_reuse_offset_derived_message_ids() -> None:
 
 
 @pytest.mark.parametrize(
-    ("error", "expected"),
+    ("error", "expected_code", "expected_message"),
     [
-        (JsonRpcRemoteError(-32603, "The model is overloaded"), "provider_overloaded"),
+        (
+            JsonRpcRemoteError(-32603, "The model is overloaded"),
+            "provider_overloaded",
+            "The model is overloaded",
+        ),
         # The reason an agent words only in the error's data.
         (
             JsonRpcRemoteError(
                 -32603, "Internal error", {"details": "The model is overloaded. Try again."}
             ),
             "provider_overloaded",
+            "The model is overloaded. Try again.",
         ),
         (
             JsonRpcRemoteError(-32603, "Internal error", {"error": {"type": "overloaded_error"}}),
             "provider_overloaded",
+            "overloaded_error",
         ),
         (
             JsonRpcRemoteError(-32603, "Internal error", {"status": 429}),
             "provider_rate_limited",
+            "HTTP 429",
         ),
         (
             JsonRpcRemoteError(-32603, "API Error: 429 Too Many Requests"),
             "provider_rate_limited",
+            "API Error: 429 Too Many Requests",
         ),
-        (JsonRpcRemoteError(-32603, "Internal error", {"details": "bad prompt"}), "prompt_error"),
-        (JsonRpcRemoteError(-32602, "Invalid params"), "prompt_error"),
+        (
+            JsonRpcRemoteError(
+                -32603,
+                "Internal error",
+                {"details": "API error (status 403 Forbidden): credential_or_gateway_unavailable"},
+            ),
+            "credential_unavailable",
+            "API error (status 403 Forbidden): credential_or_gateway_unavailable",
+        ),
+        (
+            JsonRpcRemoteError(-32603, "Internal error", {"details": "bad prompt"}),
+            "prompt_error",
+            "bad prompt",
+        ),
+        (JsonRpcRemoteError(-32602, "Invalid params"), "prompt_error", "Invalid params"),
     ],
 )
 def test_a_prompt_the_agent_failed_names_an_overloaded_provider(
-    error: JsonRpcRemoteError, expected: str
+    error: JsonRpcRemoteError, expected_code: str, expected_message: str
 ) -> None:
     n = _n()
 
     failed = n.on_prompt_terminal("error", remote_error=error)
 
     assert [(e.error_code, e.message) for e in failed if isinstance(e, TurnFailedPayload)] == [
-        (expected, error.message)
+        (expected_code, expected_message)
     ]
 
 
@@ -637,6 +658,12 @@ def test_a_failed_prompt_message_is_redacted() -> None:
     remote = n.on_prompt_terminal(
         "error", remote_error=JsonRpcRemoteError(-32000, "401 for key SECRET")
     )
+    n_data = _n()
+    n_data.set_redaction_patterns(("SECRET",))
+    remote_data = n_data.on_prompt_terminal(
+        "error",
+        remote_error=JsonRpcRemoteError(-32603, "Internal error", {"details": "key SECRET"}),
+    )
     n2 = _n()
     n2.set_redaction_patterns(("SECRET",))
     other = n2.on_prompt_terminal("error", error_message="bad header SECRET")
@@ -644,8 +671,13 @@ def test_a_failed_prompt_message_is_redacted() -> None:
     n3.set_redaction_patterns(("SECRET",))
     refused = n3.on_prompt_terminal("refusal", error_message="refused SECRET")
 
-    assert [e.message for e in (*remote, *other, *refused) if isinstance(e, TurnFailedPayload)] == [
+    assert [
+        e.message
+        for e in (*remote, *remote_data, *other, *refused)
+        if isinstance(e, TurnFailedPayload)
+    ] == [
         "401 for key [REDACTED]",
+        "key [REDACTED]",
         "bad header [REDACTED]",
         "refused [REDACTED]",
     ]

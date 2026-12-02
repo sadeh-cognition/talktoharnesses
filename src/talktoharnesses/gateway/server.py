@@ -60,6 +60,32 @@ RECORDED_PATH_LIMIT = 200
 # A normal connect answers in well under a second; a lost SYN is resent at 1 s.
 CONNECT_RETRY_DELAY = 1.0
 CONNECT_ATTEMPTS = 4
+# Standard RFC 6749 OAuth error codes safe to forward on a failed token
+# exchange so native clients recognize expired/revoked refresh tokens instead
+# of retrying blindly. Arbitrary upstream descriptions are never forwarded.
+_OAUTH_ERROR_CODES = frozenset(
+    {
+        "invalid_grant",
+        "invalid_client",
+        "invalid_request",
+        "invalid_token",
+        "unauthorized_client",
+        "access_denied",
+        "expired_token",
+    }
+)
+
+
+def _upstream_oauth_error(response: http.Response) -> str | None:
+    try:
+        document = json.loads(response.get_text() or "")
+    except (ValueError, UnicodeError):
+        return None
+    if isinstance(document, dict):
+        code = document.get("error")
+        if isinstance(code, str) and code in _OAUTH_ERROR_CODES:
+            return code
+    return None
 
 
 class GatewayConfig(BaseModel):
@@ -151,6 +177,9 @@ class PolicyGateway:
             logger.warning("denial_record_failed error=%s", type(error).__name__)
 
     def _deny(self, flow: http.HTTPFlow, reason: str = "egress_denied") -> None:
+        # Clear provider_route so _response() does not overwrite the gateway's
+        # own denial body with a masked upstream provider_request_failed error.
+        flow.metadata.pop("provider_route", None)
         # The response first: whatever recording the denial raises, it stays denied.
         flow.response = http.Response.make(
             403,
@@ -426,8 +455,13 @@ class PolicyGateway:
         route: ProviderRoute | None = flow.metadata.get("provider_route")
         try:
             if route is not None and flow.response.status_code >= 400:
+                error_code = (
+                    _upstream_oauth_error(flow.response)
+                    if route.exchange is TokenExchange.REFRESH
+                    else None
+                ) or "provider_request_failed"
                 flow.response.content = json.dumps(
-                    {"error": "provider_request_failed", "status": flow.response.status_code}
+                    {"error": error_code, "status": flow.response.status_code}
                 ).encode()
                 cast(Any, flow.response.headers)["Content-Type"] = "application/json"
             elif route is not None and route.exchange is not None:

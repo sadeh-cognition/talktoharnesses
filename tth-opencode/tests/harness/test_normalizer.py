@@ -466,8 +466,12 @@ def test_session_error_ends_the_turn_an_abort_as_interrupted() -> None:
         (_session_error("APIError", message="Overloaded"), "provider_overloaded"),
         # A status that puts the request at fault is not overturned by the words.
         (
-            _session_error("APIError", message="The server is overloaded", statusCode=401),
+            _session_error("APIError", message="The server is overloaded", statusCode=400),
             "provider_error",
+        ),
+        (
+            _session_error("APIError", message="The server is overloaded", statusCode=401),
+            "authentication_failed",
         ),
         (_session_error("APIError", message="Not Found", statusCode=404), "provider_error"),
         (_session_error("APIError", message="boom", statusCode="529"), "provider_error"),

@@ -602,41 +602,53 @@ def test_an_mcp_call_takes_its_name_from_the_permission_request() -> None:
 
 
 @pytest.mark.parametrize(
-    ("error", "expected"),
+    ("error", "expected_code", "expected_message"),
     [
-        (JsonRpcRemoteError(-32603, "The model is overloaded"), "provider_overloaded"),
+        (
+            JsonRpcRemoteError(-32603, "The model is overloaded"),
+            "provider_overloaded",
+            "The model is overloaded",
+        ),
         # The reason an agent words only in the error's data.
         (
             JsonRpcRemoteError(
                 -32603, "Internal error", {"details": "The model is overloaded. Try again."}
             ),
             "provider_overloaded",
+            "The model is overloaded. Try again.",
         ),
         (
             JsonRpcRemoteError(-32603, "Internal error", {"error": {"type": "overloaded_error"}}),
             "provider_overloaded",
+            "overloaded_error",
         ),
         (
             JsonRpcRemoteError(-32603, "Internal error", {"status": 429}),
             "provider_rate_limited",
+            "HTTP 429",
         ),
         (
             JsonRpcRemoteError(-32603, "API Error: 429 Too Many Requests"),
             "provider_rate_limited",
+            "API Error: 429 Too Many Requests",
         ),
-        (JsonRpcRemoteError(-32603, "Internal error", {"details": "bad prompt"}), "prompt_error"),
-        (JsonRpcRemoteError(-32602, "Invalid params"), "prompt_error"),
+        (
+            JsonRpcRemoteError(-32603, "Internal error", {"details": "bad prompt"}),
+            "prompt_error",
+            "bad prompt",
+        ),
+        (JsonRpcRemoteError(-32602, "Invalid params"), "prompt_error", "Invalid params"),
     ],
 )
 def test_a_prompt_the_agent_failed_names_an_overloaded_provider(
-    error: JsonRpcRemoteError, expected: str
+    error: JsonRpcRemoteError, expected_code: str, expected_message: str
 ) -> None:
     n = _n()
 
     failed = n.on_prompt_terminal("error", remote_error=error)
 
     assert [(e.error_code, e.message) for e in failed if isinstance(e, TurnFailedPayload)] == [
-        (expected, error.message)
+        (expected_code, expected_message)
     ]
 
 

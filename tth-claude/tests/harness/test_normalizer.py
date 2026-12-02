@@ -270,7 +270,8 @@ _MODEL_NOT_FOUND = (
         ("the provider's reason", None, "provider_error"),
         ("API Error: Repeated 529 Overloaded errors", None, "provider_overloaded"),
         # A status that puts the request at fault is not overturned by the words.
-        ("API Error: 401 the server is overloaded", 401, "provider_error"),
+        ("API Error: 400 the server is overloaded", 400, "provider_error"),
+        ("API Error: 401 the server is overloaded", 401, "authentication_failed"),
     ],
 )
 def test_failed_turn_code_names_a_request_the_provider_turned_away(

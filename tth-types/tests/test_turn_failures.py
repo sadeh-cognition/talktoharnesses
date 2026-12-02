@@ -5,10 +5,13 @@ from __future__ import annotations
 import pytest
 
 from tth_types.turn_failures import (
+    AUTHENTICATION_FAILED,
+    CREDENTIAL_UNAVAILABLE,
     MODEL_UNAVAILABLE,
     PROVIDER_ERROR,
     PROVIDER_OVERLOADED,
     PROVIDER_RATE_LIMITED,
+    format_remote_error_message,
     provider_failure_code,
 )
 
@@ -117,11 +120,19 @@ def test_the_http_status_names_a_request_the_provider_turned_away(
     assert provider_failure_code(message, http_status=http_status) == expected
 
 
-@pytest.mark.parametrize("http_status", [400, 401, 403, 404])
-def test_a_request_at_fault_is_not_overloaded_whatever_its_words(http_status: int) -> None:
-    assert provider_failure_code("The server is overloaded", http_status=http_status) == (
-        PROVIDER_ERROR
-    )
+@pytest.mark.parametrize(
+    ("http_status", "expected"),
+    [
+        (400, PROVIDER_ERROR),
+        (401, AUTHENTICATION_FAILED),
+        (403, PROVIDER_ERROR),
+        (404, PROVIDER_ERROR),
+    ],
+)
+def test_a_request_at_fault_is_not_overloaded_whatever_its_words(
+    http_status: int, expected: str
+) -> None:
+    assert provider_failure_code("The server is overloaded", http_status=http_status) == expected
 
 
 @pytest.mark.parametrize("http_status", [500, 502, 503])
@@ -189,3 +200,167 @@ def test_a_split_keeps_its_own_code_for_every_other_failure() -> None:
         "prompt_error"
     )
     assert provider_failure_code("Overloaded", otherwise="prompt_error") == PROVIDER_OVERLOADED
+
+
+@pytest.mark.parametrize(
+    ("message", "detail", "http_status", "expected"),
+    [
+        (
+            "API error (status 403 Forbidden): credential_or_gateway_unavailable",
+            None,
+            403,
+            CREDENTIAL_UNAVAILABLE,
+        ),
+        (
+            "Internal error",
+            {"error": "credential_or_gateway_unavailable", "status": 403},
+            None,
+            CREDENTIAL_UNAVAILABLE,
+        ),
+        ("credential_proxy_unsupported", None, None, CREDENTIAL_UNAVAILABLE),
+        (
+            "Unauthorized (401) from https://cli-chat-proxy.grok.com/v1/responses",
+            None,
+            None,
+            AUTHENTICATION_FAILED,
+        ),
+        ("provider_request_failed", {"status": 401}, None, AUTHENTICATION_FAILED),
+        ("OIDC token refresh failed: HTTP 400 — invalid_grant", None, 400, AUTHENTICATION_FAILED),
+        (
+            "provider_request_failed",
+            {"error": "invalid_client", "status": 400},
+            None,
+            AUTHENTICATION_FAILED,
+        ),
+        (
+            "provider_request_failed",
+            {"error": "unauthorized_client", "status": 400},
+            None,
+            AUTHENTICATION_FAILED,
+        ),
+        (
+            "Authentication could not be refreshed. Run `grok login` to sign in again.",
+            None,
+            None,
+            AUTHENTICATION_FAILED,
+        ),
+        (
+            "Your session has expired. Run `grok login` to sign in again.",
+            None,
+            None,
+            AUTHENTICATION_FAILED,
+        ),
+        ("authentication_error: invalid_api_key", None, 403, AUTHENTICATION_FAILED),
+        # Generic 403 (e.g. egress_denied) does not become an auth or credential error.
+        ("API error (status 403 Forbidden): egress_denied", None, 403, PROVIDER_ERROR),
+        # Bare 401 without HTTP context does not falsely match.
+        ("failed at line 401", None, None, PROVIDER_ERROR),
+    ],
+)
+def test_auth_and_credential_failures_are_classified(
+    message: str, detail: object, http_status: int | None, expected: str
+) -> None:
+    assert provider_failure_code(message, detail=detail, http_status=http_status) == expected
+
+
+@pytest.mark.parametrize(
+    ("message", "detail", "expected"),
+    [
+        (
+            "Internal error",
+            {"details": "API error (status 403 Forbidden): credential_or_gateway_unavailable"},
+            "API error (status 403 Forbidden): credential_or_gateway_unavailable",
+        ),
+        (
+            "Internal error",
+            {"error": {"type": "overloaded_error"}},
+            "overloaded_error",
+        ),
+        (
+            "Internal error",
+            {"error": {"type": "overloaded_error", "message": "Overloaded"}},
+            "Overloaded",
+        ),
+        (
+            "Internal error",
+            {"status": 429},
+            "HTTP 429",
+        ),
+        (
+            "Internal error",
+            {"status": 502},
+            "HTTP 502",
+        ),
+        (
+            "Internal error",
+            {"error": "provider_request_failed", "status": 503},
+            "provider_request_failed (HTTP 503)",
+        ),
+        (
+            "Internal error",
+            {"error": "provider_request_failed", "status": 403},
+            "provider_request_failed (HTTP 403)",
+        ),
+        (
+            "Internal error",
+            {"error": {"code": "model_not_found"}},
+            "model_not_found",
+        ),
+        # Non-error metadata scalars do not become the message or shadow nested error payloads.
+        (
+            "Internal error",
+            {"request_id": "req_123", "status": 429},
+            "HTTP 429",
+        ),
+        (
+            "Internal error",
+            {"request_id": "req_123", "data": {"details": "Rate limit exceeded"}},
+            "Rate limit exceeded",
+        ),
+        (
+            "Internal error",
+            {"type": "error", "data": {"details": "Rate limit exceeded"}},
+            "Rate limit exceeded",
+        ),
+        # Depth matches _walk_detail (4 container hops before a string).
+        (
+            "Internal error",
+            {"a": {"b": {"c": {"details": "The model is overloaded"}}}},
+            "The model is overloaded",
+        ),
+        (
+            "Internal error",
+            {"a": {"b": {"c": {"d": {"details": "The model is overloaded"}}}}},
+            "Internal error",
+        ),
+        (
+            "Bad request",
+            {"details": "Bad request: missing field"},
+            "Bad request: missing field",
+        ),
+        (
+            "Invalid params",
+            None,
+            "Invalid params",
+        ),
+        (
+            "Prompt rejected",
+            {"details": "context too long"},
+            "Prompt rejected: context too long",
+        ),
+        (
+            "API Error: 429 Too Many Requests",
+            {"details": "429 Too Many Requests"},
+            "API Error: 429 Too Many Requests",
+        ),
+        (
+            "Internal error",
+            None,
+            "Internal error",
+        ),
+    ],
+)
+def test_format_remote_error_message_surfaces_data_detail(
+    message: str, detail: object, expected: str
+) -> None:
+    assert format_remote_error_message(message, detail=detail) == expected

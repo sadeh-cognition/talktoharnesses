@@ -38,7 +38,11 @@ from tth_types.harness import (
     StructuredQuestionPayload,
     limit_tool_output_tail,
 )
-from tth_types.turn_failures import PROVIDER_ERROR, provider_failure_code
+from tth_types.turn_failures import (
+    PROVIDER_ERROR,
+    format_remote_error_message,
+    provider_failure_code,
+)
 from tth_types.usage import TurnUsage
 
 from tth_antigravity.acp.jsonrpc import JsonRpcRemoteError
@@ -643,7 +647,9 @@ class AcpSessionNormalizer:
         is the text of any other.
         """
         if remote_error is not None:
-            error_message = remote_error.message
+            error_message = format_remote_error_message(
+                remote_error.message, detail=remote_error.data
+            )
         turn_id = self._require_turn()
         events: list[HarnessEvent] = []
         usage_map = _as_dict(usage)

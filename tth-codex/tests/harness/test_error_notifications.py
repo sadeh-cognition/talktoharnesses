@@ -156,9 +156,16 @@ def _failed(adapter: CodexAdapter) -> TurnFailedPayload:
         (
             {
                 "message": "The server is overloaded",
-                "codexErrorInfo": {"responseStreamConnectionFailed": {"httpStatusCode": 401}},
+                "codexErrorInfo": {"responseStreamConnectionFailed": {"httpStatusCode": 400}},
             },
             PROVIDER_ERROR,
+        ),
+        (
+            {
+                "message": "The server is overloaded",
+                "codexErrorInfo": {"responseStreamConnectionFailed": {"httpStatusCode": 401}},
+            },
+            "authentication_failed",
         ),
         (
             {
