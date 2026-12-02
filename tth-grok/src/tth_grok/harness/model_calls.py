@@ -122,10 +122,12 @@ def _user_texts(content: object) -> list[str]:
     return texts
 
 
-def _is_turn_user_texts(texts: list[str]) -> bool:
+def _is_turn_user_entry(item: Mapping[str, Any], texts: list[str]) -> bool:
     if not texts:
         return False
-    return not texts[0].lstrip().startswith("<user_info>")
+    if item.get("synthetic_reason"):
+        return False
+    return not texts[0].lstrip().startswith(("<user_info>", "<system-reminder>"))
 
 
 def _reasoning_text(entry: Mapping[str, Any]) -> str:
@@ -307,7 +309,7 @@ def read_turn_model_calls(
                 )
         elif itype == "user":
             texts = _user_texts(item.get("content"))
-            if _is_turn_user_texts(texts):
+            if _is_turn_user_entry(item, texts):
                 chat_turn += 1
                 turn_loop_idx = 0
             for text in texts:

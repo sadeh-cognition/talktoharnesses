@@ -56,6 +56,7 @@ class _FakeAcpProcess:
         load_session: bool = True,
         auth_methods: tuple[str, ...] = (),
         reject_auth: bool = False,
+        init_meta: dict[str, Any] | None = None,
     ) -> None:
         self.process_id = uuid4()
         self.pid = 12345
@@ -74,6 +75,7 @@ class _FakeAcpProcess:
         self._load_session = load_session
         self._auth_methods = auth_methods
         self._reject_auth = reject_auth
+        self._init_meta = init_meta
         self._authenticated = not auth_methods
         self._task: asyncio.Task[None] | None = None
         self.requests: list[dict[str, Any]] = []
@@ -199,15 +201,15 @@ class _FakeAcpProcess:
             await self._reply_error(req_id, -32000, "Authentication required")
             return
         if method == "initialize":
-            await self._reply(
-                req_id,
-                {
-                    "protocolVersion": 1,
-                    "agentInfo": {"name": self._agent_name, "version": self._agent_version},
-                    "agentCapabilities": {"loadSession": self._load_session},
-                    "authMethods": [{"id": method_id} for method_id in self._auth_methods],
-                },
-            )
+            init_payload: dict[str, Any] = {
+                "protocolVersion": 1,
+                "agentInfo": {"name": self._agent_name, "version": self._agent_version},
+                "agentCapabilities": {"loadSession": self._load_session},
+                "authMethods": [{"id": method_id} for method_id in self._auth_methods],
+            }
+            if self._init_meta is not None:
+                init_payload["_meta"] = self._init_meta
+            await self._reply(req_id, init_payload)
         elif method == "authenticate":
             if self._reject_auth:
                 await self._reply_error(req_id, -32000, "Authentication required")

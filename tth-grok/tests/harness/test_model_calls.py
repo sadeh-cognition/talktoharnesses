@@ -253,3 +253,87 @@ def test_aborted_earlier_turn_loop_does_not_shift_later_turn_alignment() -> None
     assert capture.calls[0].sent_at is not None
     assert capture.calls[0].sent_at.second == 11
     assert capture.calls[0].usage is None
+
+
+def test_synthetic_system_reminder_user_entries_do_not_shift_turn_indices() -> None:
+    """Grok 1.0.98 writes synthetic_reason=system_reminder user entries before turns."""
+    chat: list[dict[str, Any]] = [
+        {"type": "system", "content": "You are Grok 4.7."},
+        {"type": "user", "content": [{"type": "text", "text": "<user_info>\nLinux\n</user_info>"}]},
+        {
+            "type": "user",
+            "content": [
+                {"type": "text", "text": "<system-reminder>\nWorkflows\n</system-reminder>"}
+            ],
+            "synthetic_reason": "system_reminder",
+        },
+        {
+            "type": "user",
+            "content": [{"type": "text", "text": "Injected context note"}],
+            "synthetic_reason": "context_injection",
+        },
+        {
+            "type": "user",
+            "content": [{"type": "text", "text": "<user_query>\nFirst\n</user_query>"}],
+            "prompt_index": 0,
+        },
+        {"type": "assistant", "content": "ONE", "model_id": "grok-4.7-build"},
+        {
+            # Untagged synthetic_reason absent: <system-reminder> prefix alone is non-turn.
+            "type": "user",
+            "content": [{"type": "text", "text": "<system-reminder>\nSkills\n</system-reminder>"}],
+        },
+        {
+            "type": "user",
+            "content": [{"type": "text", "text": "<user_query>\nSecond\n</user_query>"}],
+            "prompt_index": 1,
+        },
+        {"type": "assistant", "content": "TWO", "model_id": "grok-4.7-build"},
+    ]
+    events = [
+        {
+            "ts": "2026-12-02T21:42:14Z",
+            "type": "turn_started",
+            "turn_number": 0,
+            "model_id": "grok-4.7",
+        },
+        {"ts": "2026-12-02T21:42:15Z", "type": "loop_started", "loop_index": 0},
+        {"ts": "2026-12-02T21:42:17Z", "type": "turn_ended", "outcome": "completed"},
+        {
+            "ts": "2026-12-02T21:42:18Z",
+            "type": "turn_started",
+            "turn_number": 1,
+            "model_id": "grok-4.7",
+        },
+        {"ts": "2026-12-02T21:42:19Z", "type": "loop_started", "loop_index": 0},
+        {"ts": "2026-12-02T21:42:20Z", "type": "turn_ended", "outcome": "completed"},
+    ]
+
+    turn0 = mc.read_turn_model_calls(chat, events, turn_index=0, turn_id=uuid4())
+    assert turn0 is not None
+    assert len(turn0.calls) == 1
+    sec0 = {s.digest: s for s in turn0.sections}
+    assert [sec0[d].title for d in turn0.calls[0].input] == [
+        "Base instructions",
+        "User info",
+        "System reminder",
+        "User message",
+        "User message",
+    ]
+    assert any("First" in sec0[d].text for d in turn0.calls[0].input)
+
+    turn1 = mc.read_turn_model_calls(chat, events, turn_index=1, turn_id=uuid4())
+    assert turn1 is not None
+    assert len(turn1.calls) == 1
+    sec1 = {s.digest: s for s in turn1.sections}
+    assert [sec1[d].title for d in turn1.calls[0].input] == [
+        "Base instructions",
+        "User info",
+        "System reminder",
+        "User message",
+        "User message",
+        "Assistant message",
+        "System reminder",
+        "User message",
+    ]
+    assert any("Second" in sec1[d].text for d in turn1.calls[0].input)

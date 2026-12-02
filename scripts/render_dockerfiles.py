@@ -87,16 +87,32 @@ RUN npm install --prefix /home/agent/.config/opencode --ignore-scripts --no-audi
       @opencode-ai/plugin@${OPENCODE_VERSION} \\
     && chown -R ${UID}:${GID} /home/agent/.config"""
 
+# Pinned versioned binary, checked against its SHA-256: x.ai/cli/install.sh
+# installs the latest release by default, but the adapter validates Grok's ACP
+# messages strictly, so an unverified release could break it on a rebuild.
+# TTH refuses executables not owned by the effective UID, so the install is
+# chowned to the service user.
 GROK_INSTALL = """\
-# Installer writes under $HOME; runtime $HOME is the credentials volume, so
-# install with HOME=/opt/harness. TTH refuses executables not owned by the
-# effective UID, so the install is chowned to the service user.
-ARG GROK_INSTALL_URL=https://x.ai/cli/install.sh
-RUN mkdir -p /opt/harness \\
-    && HOME=/opt/harness bash -c "curl -fsSL ${GROK_INSTALL_URL} | bash" \\
-    && chown -R ${UID}:${GID} /opt/harness \\
-    && chmod -R a+rX /opt/harness
-ENV TALKTOHARNESSES_GROK_EXECUTABLE=/opt/harness/.grok/bin/grok"""
+ARG GROK_VERSION=1.0.98
+ARG GROK_DOWNLOADS=https://x.ai/cli
+ARG GROK_SHA256_X86_64=769966e8394bd69cbb2c940c0ac83811838c6b9080480d86ad8aa5b045d84f30
+ARG GROK_SHA256_AARCH64=5b9dffe50a9dce3228e1ecc6896262e3d3abb535806eee5a2fa1a600114a6ff2
+RUN set -eu; case "$(uname -m)" in \\
+      x86_64)  grok_arch=x86_64; grok_sha256="${GROK_SHA256_X86_64}" ;; \\
+      aarch64) grok_arch=aarch64; grok_sha256="${GROK_SHA256_AARCH64}" ;; \\
+      *) echo "unsupported architecture for grok: $(uname -m)" >&2; exit 1 ;; \\
+    esac; \\
+    mkdir -p /opt/harness/grok \\
+    && curl -fSL -o /tmp/grok.gz \\
+       "${GROK_DOWNLOADS}/grok-${GROK_VERSION}-linux-${grok_arch}.gz" \\
+    && echo "${grok_sha256}  /tmp/grok.gz" | sha256sum -c - \\
+    && gzip -dc /tmp/grok.gz > /opt/harness/grok/grok \\
+    && rm /tmp/grok.gz \\
+    && chmod 0755 /opt/harness/grok/grok \\
+    && chown -R ${UID}:${GID} /opt/harness/grok \\
+    && chmod -R a+rX /opt/harness/grok \\
+    && /opt/harness/grok/grok --version | grep -qF "grok ${GROK_VERSION} "
+ENV TALKTOHARNESSES_GROK_EXECUTABLE=/opt/harness/grok/grok"""
 
 PRIME_AGENT_INSTALL = """\
 # prime-agent is not published to the npm registry; releases ship as tarballs.

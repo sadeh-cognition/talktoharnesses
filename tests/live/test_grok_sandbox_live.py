@@ -32,9 +32,9 @@ def proxy_environment() -> ProxyEnvironment:
     return provider_environment(HarnessKind.GROK)
 
 
-# What Grok 1.0.70 fetches besides inference; every step passes with each
-# denied (2026-10-26). Its account settings would turn on session sync and
-# telemetry uploads, and bundles may carry remote content.
+# What Grok 1.0.98 (and 1.0.70) fetches besides inference; every step passes with
+# each denied. Its account settings would turn on session sync and telemetry
+# uploads, and bundles may carry remote content.
 _EXPECTED_DENIALS = tuple(
     ExpectedDenial("cli-chat-proxy.grok.com", path, why, method="GET")
     for path, why in (

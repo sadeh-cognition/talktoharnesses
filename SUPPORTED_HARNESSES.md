@@ -14,7 +14,7 @@ are accepted; `latest_verified` is advisory only.
 
 - Adapter version: `2026.8.5`
 - Floor: CLI `>= 1.0.0` on linux
-- Latest verified: `1.0.70 (f50904eaee6c)` on linux
+- Latest verified: `1.0.98 (11c359439e88)` on linux
 - Models and efforts are discovered at probe from the installed CLI.
 - Modes: none; any mode other than `default` is rejected.
 - ACP: v1

@@ -3033,3 +3033,30 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `credential_proxy_unsupported`. A gateway image built before the change keeps
   refusing them until it is rebuilt.
 - Page: [Project sandbox policies](requirements/project-sandbox-policies.md).
+
+## [2026-12-02] upgrade | Pin and verify Grok CLI 1.0.98
+
+- Pinned the `tth-grok` split image to Grok CLI `1.0.98` (`11c359439e88`) in
+  `scripts/render_dockerfiles.py` (regenerating `tth-grok/Dockerfile`),
+  downloading the versioned `.gz` binary directly with SHA-256 verification for
+  both `linux-x86_64` and `linux-aarch64` instead of running the unpinned
+  `install.sh` script.
+- Fixed `tth_grok.harness.model_calls` after the initial live gate failed
+  `model calls` on both default and yolo tests: Grok `1.0.98` writes synthetic
+  `user` records (`synthetic_reason: "system_reminder"`, `<system-reminder>`)
+  ahead of turns in `chat_history.jsonl`, which previously incremented the turn
+  counter and misaligned every turn's calls. Synthetic user entries are now kept
+  as prompt sections without advancing the turn index.
+- Updated `tth_grok.harness.probe` to read per-model labels and reasoning
+  efforts (including `xhigh`) from `initialize._meta.modelState`, falling back
+  to `grok.json` when absent.
+- Live gates (`tests/live/test_grok_sandbox_live.py`, default and yolo) passed
+  end to end on `tth-grok:grok-1.0.98` with every step verified and only
+  expected gateway denials (an intermediate default run hit a transient upstream
+  HTTP 429 during `per-turn model`; the confirming run verified all 22 steps).
+- Updated `latest_verified` in
+  `tth-grok/src/tth_grok/data/compatibility/grok.json` to `1.0.98 (11c359439e88)`
+  and regenerated `SUPPORTED_HARNESSES.md`.
+- Pages: [Testing guidelines](operations/testing-guidelines.md),
+  [Compatibility and adapters](maps/compatibility-and-adapters.md),
+  [Project sandbox policies](requirements/project-sandbox-policies.md).

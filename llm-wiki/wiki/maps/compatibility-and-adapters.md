@@ -35,6 +35,11 @@ Antigravity owns its ACP v1 floor (`agy` 1.4.12, the first release whose
 `latest_verified` is `agy-1.5.14`, which passed its live gate end to end on 2026-11-21
 (1.4.12 passed on 2026-11-01).
 
+Grok owns its ACP v1 floor (`>= 1.0.0`) in
+`tth-grok/src/tth_grok/data/compatibility/grok.json`; since 2026-12-02 its split
+image pins the CLI binary by version and SHA-256, and `latest_verified` is
+`1.0.98 (11c359439e88)`, which passed both default and yolo live gates end to end.
+
 Codex brokers MCP tool confirmation elicitations through its existing approval
 interactions. See [supported shapes and limitations](../requirements/resolve-approvals-and-structured-questions.md).
 Its [adapter](../architecture/provider-adapters.md) preserves native error

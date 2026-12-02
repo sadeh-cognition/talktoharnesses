@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sys
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 
 from tth_types.enums import ErrorCode
@@ -14,6 +16,7 @@ from tth_types.errors import DomainError
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
+    HarnessEffortInfo,
     HarnessModelInfo,
 )
 
@@ -30,6 +33,13 @@ from tth_grok.runtime.supervisor import ProcessSupervisor
 from tth_grok.shared.effort import validate_effort
 from tth_grok.shared.model_discovery import run_model_command
 from tth_grok.shared.paths import resolve_kind_executable
+
+
+@dataclass(frozen=True, slots=True)
+class _InitializeProbe:
+    load_session: bool
+    models: dict[str, HarnessModelInfo] = field(default_factory=dict)
+    default_efforts: tuple[HarnessEffortInfo, ...] | None = None
 
 
 async def probe_grok(config: HarnessConfiguration) -> tuple[HarnessCapabilities, GrokReleaseRecord]:
@@ -69,20 +79,29 @@ async def probe_grok(config: HarnessConfiguration) -> tuple[HarnessCapabilities,
         )
     )
     capabilities = release.to_harness_capabilities()
-    load_session = await _probe_load_session(executable, config, release, capabilities)
+    init_probe = await _probe_initialize(executable, config, release, capabilities)
+    models = tuple(init_probe.models.get(model.id, model) for model in models)
     capabilities = capabilities.model_copy(
-        update={"models": models, "supports_resume": load_session}
+        update={
+            "models": models,
+            "supports_resume": init_probe.load_session,
+            "efforts": (
+                init_probe.default_efforts
+                if init_probe.default_efforts is not None
+                else capabilities.efforts
+            ),
+        }
     )
     validate_effort(config, capabilities)
     return capabilities, release
 
 
-async def _probe_load_session(
+async def _probe_initialize(
     executable: Path,
     config: HarnessConfiguration,
     release: GrokReleaseRecord,
     capabilities: HarnessCapabilities,
-) -> bool:
+) -> _InitializeProbe:
     supervisor = ProcessSupervisor()
     launch = supervisor.build_launch_snapshot(
         executable_path=str(executable),
@@ -111,16 +130,79 @@ async def _probe_load_session(
     try:
         await connection.start()
         init_result = await initialize_grok(connection, release)
-        return (
-            isinstance(init_result.get("agentCapabilities"), dict)
-            and cast(dict[object, object], init_result["agentCapabilities"]).get("loadSession")
-            is True
-        )
+        return _parse_initialize_result(init_result)
     finally:
         with contextlib.suppress(Exception):
             await connection.close()
         with contextlib.suppress(Exception):
             await handle.close()
+
+
+def _as_dict(value: object) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    return {str(key): item for key, item in cast(dict[object, object], value).items()}
+
+
+def _nonempty_str(value: object) -> str | None:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped:
+            return stripped
+    return None
+
+
+def _parse_initialize_result(init_result: Mapping[str, Any]) -> _InitializeProbe:
+    """Read session loading, per-model metadata, and default efforts from ``initialize``."""
+    load_session = _as_dict(init_result.get("agentCapabilities")).get("loadSession") is True
+    model_state = _as_dict(_as_dict(init_result.get("_meta")).get("modelState"))
+    available = model_state.get("availableModels")
+    if not isinstance(available, list):
+        return _InitializeProbe(load_session=load_session)
+    models: dict[str, HarnessModelInfo] = {}
+    for entry in cast(list[object], available):
+        item = _as_dict(entry)
+        model_id = _nonempty_str(item.get("modelId"))
+        if model_id is None:
+            continue
+        models[model_id] = HarnessModelInfo(
+            id=model_id,
+            label=_nonempty_str(item.get("name")),
+            efforts=_parse_model_efforts(item.get("_meta")),
+        )
+    current_id = _nonempty_str(model_state.get("currentModelId"))
+    default_efforts: tuple[HarnessEffortInfo, ...] | None = None
+    if current_id is not None and current_id in models:
+        default_efforts = models[current_id].efforts
+    if default_efforts is None:
+        default_efforts = next((m.efforts for m in models.values() if m.efforts), None)
+    return _InitializeProbe(
+        load_session=load_session,
+        models=models,
+        default_efforts=default_efforts,
+    )
+
+
+def _parse_model_efforts(meta: object) -> tuple[HarnessEffortInfo, ...] | None:
+    meta_map = _as_dict(meta)
+    if not meta_map:
+        return None
+    if meta_map.get("supportsReasoningEffort") is False:
+        return ()
+    raw_efforts = meta_map.get("reasoningEfforts")
+    if not isinstance(raw_efforts, list):
+        return None
+    parsed: list[HarnessEffortInfo] = []
+    seen: set[str] = set()
+    for entry in cast(list[object], raw_efforts):
+        item = _as_dict(entry)
+        effort_id = _nonempty_str(item.get("id")) or _nonempty_str(item.get("value"))
+        if effort_id is None or effort_id in seen:
+            continue
+        seen.add(effort_id)
+        label = _nonempty_str(item.get("label")) or effort_id.title()
+        parsed.append(HarnessEffortInfo(id=effort_id, label=label))
+    return tuple(parsed) if parsed else None
 
 
 def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:

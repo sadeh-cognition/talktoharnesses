@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
@@ -25,6 +27,30 @@ class _Proc:
 
     async def communicate(self) -> tuple[bytes, bytes]:
         return self._stdout, b"err"
+
+
+def _fake_supervisor(
+    process_factory: Callable[[], _FakeAcpProcess],
+    *,
+    version: str = "1.0.0 (3cd0d0cbce) [stable]",
+) -> type[object]:
+    class _Supervisor:
+        def build_launch_snapshot(
+            self, *, capabilities: HarnessCapabilities | None = None, **_kwargs: object
+        ) -> LaunchSnapshot:
+            caps = capabilities or HarnessCapabilities(kind=HarnessKind.GROK, version=version)
+            return LaunchSnapshot(
+                resolved_executable="/tmp/grok",
+                harness_version=caps.version,
+                working_directory="/tmp",
+                adapter_version="grok-capability-probe",
+                capabilities=caps,
+            )
+
+        async def spawn(self, _spec: object) -> _FakeAcpProcess:
+            return process_factory()
+
+    return _Supervisor
 
 
 @pytest.mark.parametrize(
@@ -63,10 +89,10 @@ async def test_probe_grok_success_and_error_paths(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", ok_exec)
     monkeypatch.setattr(probe_mod, "run_model_command", models)
 
-    async def no_resume(*_args: object) -> bool:
-        return False
+    async def no_resume(*_args: object) -> probe_mod._InitializeProbe:
+        return probe_mod._InitializeProbe(load_session=False)
 
-    monkeypatch.setattr(probe_mod, "_probe_load_session", no_resume)
+    monkeypatch.setattr(probe_mod, "_probe_initialize", no_resume)
     caps, release = await probe_mod.probe_grok(
         HarnessConfiguration(
             kind=HarnessKind.GROK,
@@ -119,21 +145,8 @@ async def test_grok_resume_probe_reads_initialize_capability(
         version="1.0.0 (3cd0d0cbce) [stable]",
     )
 
-    class _Supervisor:
-        def build_launch_snapshot(self, **_kwargs: object) -> LaunchSnapshot:
-            return LaunchSnapshot(
-                resolved_executable="/tmp/grok",
-                harness_version=capabilities.version,
-                working_directory="/tmp",
-                adapter_version="grok-capability-probe",
-                capabilities=capabilities,
-            )
-
-        async def spawn(self, _spec: object) -> _FakeAcpProcess:
-            return process
-
-    monkeypatch.setattr(probe_mod, "ProcessSupervisor", _Supervisor)
-    probe = probe_mod._probe_load_session(
+    monkeypatch.setattr(probe_mod, "ProcessSupervisor", _fake_supervisor(lambda: process))
+    probe = await probe_mod._probe_initialize(
         Path("/tmp/grok"),
         HarnessConfiguration(
             kind=HarnessKind.GROK,
@@ -143,7 +156,183 @@ async def test_grok_resume_probe_reads_initialize_capability(
         capabilities,
     )
 
-    assert await probe is False
+    assert probe.load_session is False
+    assert probe.models == {}
+    assert probe.default_efforts is None
     methods = [request["method"] for request in process.requests]
     assert methods == ["initialize"]
     assert process.returncode == 0
+
+
+@pytest.mark.asyncio
+async def test_probe_grok_reads_per_model_efforts_and_labels_from_initialize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Grok 1.0.98 advertises per-model reasoning efforts (including xhigh) in initialize._meta."""
+    executable = Path("/tmp/grok")
+
+    def _resolve_kind(_kind: object) -> Path:
+        return executable
+
+    monkeypatch.setattr(probe_mod, "resolve_kind_executable", _resolve_kind)
+
+    async def ok_exec(*_a: object, **_k: object) -> _Proc:
+        return _Proc(b"grok 1.0.98 (11c359439e88) [stable]")
+
+    async def models(*_a: object, **_k: object) -> str:
+        return (
+            "You are logged in with grok.com.\n\n"
+            "Default model: grok-4.7\n\n"
+            "Available models:\n"
+            "  * grok-4.7 (default)\n"
+            "  - grok-4.5\n"
+            "  - grok-fast\n"
+            "  - grok-legacy\n"
+        )
+
+    init_meta: dict[str, Any] = {
+        "agentVersion": "1.0.98",
+        "modelState": {
+            "currentModelId": " grok-4.7 ",
+            "availableModels": [
+                {
+                    "modelId": " grok-4.7 ",
+                    "name": "Grok 4.7",
+                    "_meta": {
+                        "supportsReasoningEffort": True,
+                        "reasoningEfforts": [
+                            {"id": "xhigh", "value": "xhigh", "label": "Extra High"},
+                            {"id": "high", "value": "high", "label": "High"},
+                            {"id": "medium", "value": "medium", "label": "Medium"},
+                            {"id": "low", "value": "low", "label": "Low"},
+                        ],
+                    },
+                },
+                {
+                    "modelId": "grok-4.5",
+                    "name": "Grok 4.5",
+                    "_meta": {
+                        "supportsReasoningEffort": True,
+                        "reasoningEfforts": [
+                            {"id": "high", "value": "high", "label": "High"},
+                            {"id": "medium", "value": "medium", "label": "Medium"},
+                            {"id": "low", "value": "low", "label": "Low"},
+                        ],
+                    },
+                },
+                {
+                    "modelId": "grok-fast",
+                    "name": "Grok Fast",
+                    "_meta": {
+                        "supportsReasoningEffort": False,
+                        "reasoningEfforts": [{"id": "high", "label": "High"}],
+                    },
+                },
+            ],
+        },
+    }
+
+    spawned: list[_FakeAcpProcess] = []
+
+    def make_process() -> _FakeAcpProcess:
+        proc = _FakeAcpProcess(
+            agent_version="1.0.98",
+            load_session=True,
+            init_meta=init_meta,
+        )
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", ok_exec)
+    monkeypatch.setattr(probe_mod, "run_model_command", models)
+    monkeypatch.setattr(
+        probe_mod,
+        "ProcessSupervisor",
+        _fake_supervisor(make_process, version="1.0.98 (11c359439e88) [stable]"),
+    )
+
+    caps, release = await probe_mod.probe_grok(
+        HarnessConfiguration(
+            kind=HarnessKind.GROK,
+            working_directory="/tmp",
+            model="grok-4.7",
+            effort="xhigh",
+        )
+    )
+    assert release.cli_version == "1.0.98"
+    assert caps.supports_resume is True
+    assert [e.id for e in caps.efforts] == ["xhigh", "high", "medium", "low"]
+    by_id = {m.id: m for m in caps.models}
+    assert by_id["grok-4.7"].label == "Grok 4.7"
+    assert by_id["grok-4.7"].efforts is not None
+    assert [e.id for e in by_id["grok-4.7"].efforts] == ["xhigh", "high", "medium", "low"]
+    assert by_id["grok-4.5"].label == "Grok 4.5"
+    assert by_id["grok-4.5"].efforts is not None
+    assert [e.id for e in by_id["grok-4.5"].efforts] == ["high", "medium", "low"]
+    # Explicit supportsReasoningEffort=False yields empty tuple, even if reasoningEfforts is set.
+    assert by_id["grok-fast"].label == "Grok Fast"
+    assert by_id["grok-fast"].efforts == ()
+    # A model absent from initialize._meta.modelState keeps None (inherits provider efforts).
+    assert by_id["grok-legacy"].label is None
+    assert by_id["grok-legacy"].efforts is None
+    assert spawned[-1].returncode == 0
+
+    for rejected_model, rejected_effort in (("grok-4.5", "xhigh"), ("grok-fast", "low")):
+        with pytest.raises(DomainError) as exc:
+            await probe_mod.probe_grok(
+                HarnessConfiguration(
+                    kind=HarnessKind.GROK,
+                    working_directory="/tmp",
+                    model=rejected_model,
+                    effort=rejected_effort,
+                )
+            )
+        assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+
+
+def test_parse_initialize_result_handles_effort_fallbacks_and_edge_cases() -> None:
+    parsed = probe_mod._parse_initialize_result(
+        {
+            "agentCapabilities": {"loadSession": True},
+            "_meta": {
+                "modelState": {
+                    "currentModelId": "unknown-model",
+                    "availableModels": [
+                        "not-a-dict",
+                        {"modelId": "   ", "name": "Blank"},
+                        {
+                            "modelId": "grok-no-effort",
+                            "_meta": {"supportsReasoningEffort": False},
+                        },
+                        {
+                            "modelId": "grok-custom",
+                            "name": "   ",
+                            "_meta": {
+                                "reasoningEfforts": [
+                                    "not-a-dict",
+                                    {"id": "   ", "value": "high", "label": "   "},
+                                    {"id": 123, "value": "medium"},
+                                    {"value": "high", "label": "Duplicate High"},
+                                    {"id": "low", "label": "Low Effort"},
+                                ]
+                            },
+                        },
+                    ],
+                }
+            },
+        }
+    )
+
+    assert parsed.load_session is True
+    assert set(parsed.models) == {"grok-no-effort", "grok-custom"}
+    assert parsed.models["grok-no-effort"].efforts == ()
+    custom = parsed.models["grok-custom"]
+    assert custom.label is None
+    assert custom.efforts is not None
+    assert [(e.id, e.label) for e in custom.efforts] == [
+        ("high", "High"),
+        ("medium", "Medium"),
+        ("low", "Low Effort"),
+    ]
+    # Missing/unknown currentModelId falls back to the first model with non-empty efforts.
+    assert parsed.default_efforts == custom.efforts
