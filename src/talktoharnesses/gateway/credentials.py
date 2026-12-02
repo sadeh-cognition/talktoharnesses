@@ -84,6 +84,9 @@ _METADATA_KEYS = frozenset(
         "subscriptiontype",
         # Claude Code 2.1.310 records how the subscription was found ("sign_in").
         "subscriptiontypesource",
+        # Claude Code 2.1.334 records the account's and organization's ids.
+        "accountuuid",
+        "organizationuuid",
         "subscription",
         "ratelimittier",
         "billingtype",

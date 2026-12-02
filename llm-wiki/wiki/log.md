@@ -3023,3 +3023,13 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md).
 - Review records: `llm-wiki/raw/reviews/fix-uncertain-delivery-trial-retry/round-01.md`,
   `round-02.md`, `round-03.md`.
+
+## [2026-12-02] fix | Admit Claude Code 2.1.334's account and organization ids
+
+- The credential vault admits `accountUuid` and `organizationUuid`, which
+  Claude Code 2.1.334 writes to its login file (`_METADATA_KEYS` in
+  `src/talktoharnesses/gateway/credentials.py`); before, every Claude Code
+  sandbox from such a login failed to prepare with
+  `credential_proxy_unsupported`. A gateway image built before the change keeps
+  refusing them until it is rebuilt.
+- Page: [Project sandbox policies](requirements/project-sandbox-policies.md).

@@ -367,6 +367,8 @@ def test_unknown_secret_format_fails_closed(tmp_path: Path) -> None:
                 "subscriptionType": "max",
                 "subscriptionTypeSource": "sign_in",
                 "rateLimitTier": "default_claude_max_20x",
+                "accountUuid": "0b6f2a4e-8c1d-4f3a-9e2b-5d7c6a1f0e93",
+                "organizationUuid": "7e3c9d1a-2b4f-4a6e-8d5c-1f0a9b3e6c72",
             },
             {"accessToken", "refreshToken"},
             id="claude-oauth",
