@@ -29,9 +29,9 @@ The fork is created as an [import](export-and-import-transcripts.md) is: a candi
 
 The fork has its own binding, native session, turns and event log, and no link to its source: TalkToHarnesses stores none. It has no manual title; `title_derived` comes from the first prompt it received itself, and from its earliest copied prompt until then, so a new fork is titled as its source's first prompt and takes its own title with its first turn. `approval_subject`, when given, is the fork's.
 
-An `Idempotency-Key` works as for an import, per source: a retry returns the fork the first attempt made, without reading the source again, and a retry naming another harness is an idempotency conflict. The official client's `fork_conversation` sends a key (a generated one when none is given) and waits at least `IMPORT_TIMEOUT_SECONDS`.
+An `Idempotency-Key` works as for an import, per source (in a namespace disjoint from imports): a retry returns the fork the first attempt made, without reading the source again, and a retry naming another harness or `approval_subject` is an idempotency conflict. The official client's `fork_conversation` sends a key (a generated one when none is given) and waits at least `IMPORT_TIMEOUT_SECONDS`.
 
-`transcript_imported` carries `turn_ids`, the copied turns in conversation order (empty on events stored before the field existed), for imports and forks alike. `TurnProjection` carries `copied` (from `TurnRecord.copied`) so snapshot-only readers can identify copied turns without replaying the log. `MessageProjection` and `ToolProjection` carry `order_index`, the place of a row among its turn's messages and tools; a copied turn's rows share one timestamp, so it is their only order.
+`transcript_imported` remains a bounded count notification (`turn_count`, `message_count`, `tool_count`) for imports and forks alike. `TurnProjection` carries `copied` (from `TurnRecord.copied`) so snapshot and turn-page readers can identify copied turns without replaying the log. `MessageProjection` and `ToolProjection` carry conversation-wide monotonic `order_index` shared across messages and tools (and snapshots return rows in canonical order directly); live turns written after a fork continue strictly above copied items.
 
 A copied turn is marked (`TurnRecord.copied`, migration 0010) as history the conversation began with rather than a turn it ran. The conversation shows it, exports it and hands it off as any turn, but `POST /turns/query` and `GET /conversations/usage` leave it out, so a client that lists the turns agents ran, or counts them, does not see a source's turns again under each fork. This holds for imports from this change on; turns imported before it are not marked.
 
@@ -46,18 +46,18 @@ A fork copies every ended turn; forking up to an earlier turn is not built. This
 - The source is unchanged and stays usable; the fork has its own native session.
 - The fork is titled by its first copied prompt until it receives one of its own.
 - A keyed retry returns the first fork; an unknown or foreign source is not found.
-- `transcript_imported` names the copied turns, and message and tool projections carry `order_index`.
+- `TurnProjection.copied` marks copied turns, and message and tool projections carry conversation-wide `order_index` in canonical snapshot order.
 - Copied turns are left out of turn summaries and of a conversation's turn count.
 
 ## Implementation evidence
 
-- `src/talktoharnesses/application/service.py` (`fork_conversation`, `_seeded_once`, `_seed_conversation`, which `import_transcript` shares)
+- `src/talktoharnesses/application/seeding.py` (`ConversationSeeder`, delegated from `application/service.py`)
 - `src/talktoharnesses/application/transcripts.py` (`copied_handoff`)
-- `src/talktoharnesses/application/persistence.py`, `src/talktoharnesses/django/persistence.py` (`read_retained_handoff(..., ended_only=True)`)
-- `src/talktoharnesses/django/materialize.py` (`_recompute_derived_title`)
+- `src/talktoharnesses/application/persistence.py`, `src/talktoharnesses/django/persistence.py` (`read_retained_handoff(..., ended_only=True)`, bulk-materialized import/fork rows, canonical snapshot ordering)
+- `src/talktoharnesses/django/materialize.py` (`_recompute_derived_title`, `_next_item_order_index`)
 - `src/talktoharnesses/django/models.py`, `migrations/0010_turn_copied.py` (`TurnRecord.copied`), which `_query_turn_summaries` and `_conversation_usage` in `django/persistence.py` leave out
 - `src/talktoharnesses/django/api/routes.py`, `schemas.py` (`fork_conversation`, `ForkConversationBody`), `src/talktoharnesses/client.py` (`fork_conversation`)
-- `tth-types/src/tth_types/events.py` (`TranscriptImportedPayload.turn_ids`), `src/talktoharnesses/domain/models.py` and `src/talktoharnesses/django/projections.py` (`order_index`)
+- `src/talktoharnesses/domain/models.py` and `src/talktoharnesses/django/projections.py` (`TurnProjection.copied`, `order_index`)
 
 ## Test evidence
 

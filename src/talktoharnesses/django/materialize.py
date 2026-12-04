@@ -185,14 +185,36 @@ def _upsert_turn(conversation_id: UUID, turn: Turn) -> None:
     )
 
 
-def _message_order_index(message_id: UUID, event_sequence: int) -> int:
+def _next_item_order_index(conversation_id: UUID, event_sequence: int) -> int:
+    """Conversation-wide canonical order shared by messages and tools.
+
+    Follows ``event_sequence`` on fresh conversations and stays strictly above
+    any already-materialized (for instance copied) message or tool rows.
+    """
+    last_message = (
+        MessageRecord.objects.filter(conversation_id=conversation_id)
+        .order_by("-order_index")
+        .values_list("order_index", flat=True)
+        .first()
+    )
+    last_tool = (
+        ToolRecord.objects.filter(conversation_id=conversation_id)
+        .order_by("-order_index")
+        .values_list("order_index", flat=True)
+        .first()
+    )
+    highest = max(int(last_message or 0), int(last_tool or 0))
+    return max(event_sequence, highest + 1)
+
+
+def _message_order_index(conversation_id: UUID, message_id: UUID, event_sequence: int) -> int:
     """Conversation-wide message order from the event that first created it."""
     existing = (
         MessageRecord.objects.filter(message_id=message_id)
         .values_list("order_index", flat=True)
         .first()
     )
-    return int(existing) if existing else event_sequence
+    return int(existing) if existing else _next_item_order_index(conversation_id, event_sequence)
 
 
 def _ensure_turn(conversation_id: UUID, turn_id: UUID, *, at: datetime) -> None:
@@ -232,7 +254,7 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
                     "text": payload.prompt,
                     "sequence": 0,
                     "created_at": ts,
-                    "order_index": _message_order_index(msg_id, event.sequence),
+                    "order_index": _message_order_index(conversation_id, msg_id, event.sequence),
                 },
             )
             TurnRecord.objects.filter(turn_id=payload.turn_id).update(user_message_id=msg_id)
@@ -299,7 +321,9 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
                 "sequence": 0,
                 "completed": False,
                 "created_at": ts,
-                "order_index": _message_order_index(payload.message_id, event.sequence),
+                "order_index": _message_order_index(
+                    conversation_id, payload.message_id, event.sequence
+                ),
             },
         )
         return
@@ -356,7 +380,11 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
                 "conversation_id": conversation_id,
                 "turn_id": payload.turn_id,
                 "items": items,
-                "order_index": existing.order_index if existing else event.sequence,
+                "order_index": (
+                    existing.order_index
+                    if existing
+                    else _next_item_order_index(conversation_id, event.sequence)
+                ),
             },
         )
         return
@@ -372,7 +400,11 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
                 "tool_name": payload.tool_name,
                 "arguments": dict(payload.arguments),
                 "outcome": ToolOutcome.UNKNOWN.value,
-                "order_index": existing.order_index if existing else event.sequence,
+                "order_index": (
+                    existing.order_index
+                    if existing
+                    else _next_item_order_index(conversation_id, event.sequence)
+                ),
             },
         )
         return
@@ -540,10 +572,11 @@ def _recompute_derived_title(state: ConversationState) -> ConversationState:
     observe one title. Native and manual titles are never rewritten.
     """
     cid = state.conversation.id
-    prompts = MessageRecord.objects.filter(
-        conversation_id=cid, role=MessageRole.USER.value
-    ).order_by("turn__order_index", "order_index", "message_id")
-    earliest = prompts.filter(turn__copied=False).first() or prompts.first()
+    earliest = (
+        MessageRecord.objects.filter(conversation_id=cid, role=MessageRole.USER.value)
+        .order_by("turn__copied", "turn__order_index", "order_index", "message_id")
+        .first()
+    )
     derived = derive_title_from_user_message(earliest.text) if earliest is not None else None
     if derived == state.conversation.title_derived:
         return state

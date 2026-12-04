@@ -108,28 +108,41 @@ def test_fork_route_makes_a_conversation_with_the_sources_history(
     assert detail["conversation"]["approval_subject"] == "person:1"
     assert detail["conversation"]["title_manual"] is None
     assert detail["conversation"]["title_derived"] == "build the thing"
-    # Copied rows share one time: ``order_index`` is the order they read in.
-    messages = sorted(detail["messages"], key=lambda message: message["order_index"])
-    assert [(message["order_index"], message["role"], message["text"]) for message in messages] == [
+    # Copied rows arrive in canonical conversation-wide order directly.
+    assert [
+        (message["order_index"], message["role"], message["text"]) for message in detail["messages"]
+    ] == [
         (1, "user", "build the thing"),
         (2, "assistant", "done"),
     ]
-    # Its turn is its own, and its first event names it.
+    # Its turn is its own and marked copied.
     (turn,) = detail["turns"]
+    assert turn["copied"] is True
     source = client.get(f"/api/v1/conversations/{source_id}", HTTP_AUTHORIZATION=auth_header)
     assert turn["id"] not in {item["id"] for item in source.json()["detail"]["turns"]}
     assert len(source.json()["detail"]["messages"]) == 2
 
-    # A repeated request answers with the same fork.
+    # A repeated request with the same payload answers with the same fork.
     again = _fork(
+        client,
+        source_id,
+        {"harness_id": str(harness_id), "approval_subject": "person:1"},
+        HTTP_AUTHORIZATION=auth_header,
+        HTTP_IDEMPOTENCY_KEY="fork-1",
+    )
+    assert again.status_code == 201
+    assert again.json()["detail"]["conversation"]["id"] == fork_id
+
+    # Reusing the key with a different or omitted approval_subject is a conflict.
+    mismatch = _fork(
         client,
         source_id,
         {"harness_id": str(harness_id)},
         HTTP_AUTHORIZATION=auth_header,
         HTTP_IDEMPOTENCY_KEY="fork-1",
     )
-    assert again.status_code == 201
-    assert again.json()["detail"]["conversation"]["id"] == fork_id
+    assert mismatch.status_code == 409
+    assert mismatch.json()["code"] == "idempotency_conflict"
 
     unknown = _fork(
         client, uuid4(), {"harness_id": str(harness_id)}, HTTP_AUTHORIZATION=auth_header

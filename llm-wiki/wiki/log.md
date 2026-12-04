@@ -3067,8 +3067,9 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   and the requirement [Fork conversations](requirements/fork-conversations.md):
   `POST /conversations/{id}/fork` makes a new conversation on a harness that
   begins with a copy of the source's ended turns and a fresh session told
-  them, built on the transcript import path; `transcript_imported` names the
-  copied turns and message and tool projections carry `order_index`.
+  them, built on the transcript import path; `TurnProjection.copied` marks
+  copied turns and message and tool projections carry conversation-wide
+  `order_index`.
 - Pages: [HTTP API map](maps/http-api.md),
   [Export and import transcripts](requirements/export-and-import-transcripts.md),
   [Persistent conversations](capabilities/persistent-conversations.md),

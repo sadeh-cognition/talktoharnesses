@@ -8,10 +8,10 @@ from uuid import uuid4
 import pytest
 from tests.phase8_fixtures import NOW, PROMPT, commit_turn, idle_state
 
-from talktoharnesses.application.handoff import HandoffDocument, HandoffMessage
+from talktoharnesses.application.handoff import HandoffDocument, HandoffMessage, HandoffTool
 from talktoharnesses.django.models import ConversationAggregate, TurnRecord
 from talktoharnesses.django.persistence import DjangoPersistence
-from talktoharnesses.domain import DomainError, ErrorCode, MessageRole, TurnStatus
+from talktoharnesses.domain import DomainError, ErrorCode, MessageRole, ToolOutcome, TurnStatus
 from talktoharnesses.domain.events import TranscriptImportedPayload
 from talktoharnesses.domain.transitions import append_events
 from talktoharnesses.domain.turn_summaries import TurnSummaryQuery
@@ -45,11 +45,7 @@ async def test_copied_turns_title_a_conversation_until_its_own_first_prompt() ->
     state, events = append_events(
         idle_state(),
         NOW,
-        [
-            TranscriptImportedPayload(
-                turn_count=1, message_count=2, tool_count=0, turn_ids=(turn_id,)
-            )
-        ],
+        [TranscriptImportedPayload(turn_count=1, message_count=2, tool_count=0)],
     )
 
     await persistence.commit_transcript_import(state, copied, events)
@@ -60,11 +56,16 @@ async def test_copied_turns_title_a_conversation_until_its_own_first_prompt() ->
     assert loaded.conversation.title_derived == "the source asked this first"
     shell = await ConversationAggregate.objects.aget(conversation_id=cid)
     assert shell.title == "the source asked this first"
-    # The projections carry the one order the copied rows were written in,
+    # Snapshot rows already arrive in canonical conversation order without re-sorting,
     # and mark the copied turn so snapshot-only readers know it is copied.
     snapshot = await persistence.get_conversation_snapshot(cid, "owner")
     assert [turn.copied for turn in snapshot.detail.turns] == [True]
-    assert sorted(message.order_index for message in snapshot.detail.messages) == [1, 2]
+    assert [
+        (message.order_index, message.role, message.text) for message in snapshot.detail.messages
+    ] == [
+        (1, MessageRole.USER, "the source asked this first"),
+        (2, MessageRole.ASSISTANT, "and was answered"),
+    ]
     page = await persistence.page_messages(cid, "owner")
     assert sorted(message.order_index for message in page.items) == [1, 2]
     # A copied turn is the conversation's history, and no run of its own:
@@ -129,3 +130,117 @@ async def test_a_fork_reads_the_turns_that_ended_and_no_other() -> None:
     with pytest.raises(DomainError) as missing:
         await persistence.read_retained_handoff(uuid4(), owner_id="owner", ended_only=True)
     assert missing.value.code is ErrorCode.NOT_FOUND
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.asyncio
+async def test_multi_turn_fork_and_subsequent_live_turn_keep_conversation_wide_order() -> None:
+    """Multi-turn copied history and later live turns stay strictly ordered across
+    snapshots and tool pagination."""
+    persistence = DjangoPersistence()
+    turn_one, turn_two = uuid4(), uuid4()
+    copied = HandoffDocument(
+        entries=(
+            HandoffMessage(
+                id=uuid4(),
+                turn_id=turn_one,
+                role=MessageRole.USER,
+                text="first prompt",
+                turn_order_index=1,
+                order_index=1,
+            ),
+            HandoffTool(
+                id=uuid4(),
+                turn_id=turn_one,
+                tool_name="tool-1a",
+                outcome=ToolOutcome.SUCCESS,
+                turn_order_index=1,
+                order_index=2,
+            ),
+            HandoffTool(
+                id=uuid4(),
+                turn_id=turn_one,
+                tool_name="tool-1b",
+                outcome=ToolOutcome.SUCCESS,
+                turn_order_index=1,
+                order_index=3,
+            ),
+            HandoffMessage(
+                id=uuid4(),
+                turn_id=turn_one,
+                role=MessageRole.ASSISTANT,
+                text="first answer",
+                turn_order_index=1,
+                order_index=4,
+            ),
+            HandoffMessage(
+                id=uuid4(),
+                turn_id=turn_two,
+                role=MessageRole.USER,
+                text="second prompt",
+                turn_order_index=2,
+                order_index=5,
+            ),
+            HandoffTool(
+                id=uuid4(),
+                turn_id=turn_two,
+                tool_name="tool-2",
+                outcome=ToolOutcome.SUCCESS,
+                turn_order_index=2,
+                order_index=6,
+            ),
+            HandoffMessage(
+                id=uuid4(),
+                turn_id=turn_two,
+                role=MessageRole.ASSISTANT,
+                text="second answer",
+                turn_order_index=2,
+                order_index=7,
+            ),
+        )
+    )
+    state, events = append_events(
+        idle_state(),
+        NOW,
+        [TranscriptImportedPayload(turn_count=2, message_count=4, tool_count=3)],
+    )
+    await persistence.commit_transcript_import(state, copied, events)
+
+    cid = state.conversation.id
+    snapshot = await persistence.get_conversation_snapshot(cid, "owner")
+    assert [m.text for m in snapshot.detail.messages] == [
+        "first prompt",
+        "first answer",
+        "second prompt",
+        "second answer",
+    ]
+    assert [t.tool_name for t in snapshot.detail.tools] == ["tool-1a", "tool-1b", "tool-2"]
+    paged_before = await persistence.page_tools(cid, "owner")
+    assert [t.tool_name for t in paged_before.items] == ["tool-2", "tool-1b", "tool-1a"]
+
+    # Now run the fork's own turn with a tool (event sequences 2..7 <= copied max 7).
+    loaded = await persistence.get_snapshot(cid, "owner")
+    await commit_turn(
+        persistence,
+        loaded,
+        prompt="live prompt",
+        key="own-1",
+        now=NOW,
+        assistant_text="live answer",
+        tool=True,
+    )
+
+    after = await persistence.get_conversation_snapshot(cid, "owner")
+    assert [m.text for m in after.detail.messages] == [
+        "first prompt",
+        "first answer",
+        "second prompt",
+        "second answer",
+        "live prompt",
+        "live answer",
+    ]
+    assert [t.tool_name for t in after.detail.tools] == ["tool-1a", "tool-1b", "tool-2", "bash"]
+    assert after.detail.tools[-1].order_index > 7
+    assert after.detail.messages[-2].order_index > 7
+    paged_after = await persistence.page_tools(cid, "owner")
+    assert [t.tool_name for t in paged_after.items] == ["bash", "tool-2", "tool-1b", "tool-1a"]

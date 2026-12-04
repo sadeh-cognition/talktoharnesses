@@ -402,7 +402,7 @@ async def test_concurrent_keyed_imports_seed_once(tmp_path: Path) -> None:
     assert len({snapshot.detail.conversation.id for snapshot in snapshots}) == 1
     assert len(persistence.states) == 1
     assert len(adapters[created:]) == 1
-    assert service._import_locks == {}
+    assert service._seeder._locks == {}
     await service.stop()
 
 
@@ -456,16 +456,16 @@ async def test_keyed_import_losing_a_cross_worker_race_returns_the_winner(
     first = await service.import_transcript(
         "owner", harness.id, _sample_document(), idempotency_key="import-1"
     )
-    lookup = service._imported_conversation
+    lookup = service._seeder._replayed_conversation
     lookups = 0
 
-    async def not_yet_committed(*args: Any) -> ConversationSnapshot | None:
+    async def not_yet_committed(*args: Any, **kwargs: Any) -> ConversationSnapshot | None:
         # Another worker commits only after this one checked for a replay.
         nonlocal lookups
         lookups += 1
-        return None if lookups == 1 else await lookup(*args)
+        return None if lookups == 1 else await lookup(*args, **kwargs)
 
-    monkeypatch.setattr(service, "_imported_conversation", not_yet_committed)
+    monkeypatch.setattr(service._seeder, "_replayed_conversation", not_yet_committed)
     created = len(adapters)
 
     retry = await service.import_transcript(

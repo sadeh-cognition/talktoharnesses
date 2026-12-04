@@ -143,18 +143,19 @@ async def test_fork_copies_the_ended_turns_into_a_conversation_of_its_own(
     conversation = snapshot.detail.conversation
     assert conversation.title_manual is None
     assert conversation.approval_subject == "person:1"
-    # Its first event names the copied turns, in order.
+    # Its first event is a bounded import count notification.
     (imported,) = [event for event in publisher.events if event.type == "transcript_imported"]
     assert imported.conversation_id == fork_id
-    assert imported.payload.turn_ids == tuple(persistence.turn_order[fork_id])  # type: ignore[union-attr]
     assert imported.payload.turn_count == 1  # type: ignore[union-attr]
     assert (imported.payload.message_count, imported.payload.tool_count) == (2, 1)  # type: ignore[union-attr]
-    # Its rows read in the one order they were copied in.
-    orders = sorted(
-        [message.order_index for message in snapshot.detail.messages]
-        + [tool.order_index for tool in snapshot.detail.tools]
-    )
-    assert orders == [1, 2, 3]
+    # Snapshot rows already arrive in conversation-wide canonical order.
+    assert [
+        (message.order_index, message.role, message.text) for message in snapshot.detail.messages
+    ] == [
+        (1, MessageRole.USER, "build the thing"),
+        (3, MessageRole.ASSISTANT, "done"),
+    ]
+    assert [(tool.order_index, tool.tool_name) for tool in snapshot.detail.tools] == [(2, "shell")]
     # The copied turn is the fork's history, and no run of its own.
     assert [turn.copied for turn in snapshot.detail.turns] == [True]
     assert set(persistence.turn_order[fork_id]) <= persistence.copied_turns
@@ -187,7 +188,11 @@ async def test_fork_of_a_conversation_without_ended_turns_starts_empty(tmp_path:
     (adapter,) = adapters[created:]
     assert adapter.submissions == []
     (imported,) = [event for event in publisher.events if event.type == "transcript_imported"]
-    assert imported.payload.turn_ids == ()  # type: ignore[union-attr]
+    assert (
+        imported.payload.turn_count,  # type: ignore[union-attr]
+        imported.payload.message_count,  # type: ignore[union-attr]
+        imported.payload.tool_count,  # type: ignore[union-attr]
+    ) == (0, 0, 0)
     await service.stop()
 
 
@@ -199,14 +204,41 @@ async def test_keyed_fork_retry_returns_the_first_fork_even_once_the_source_is_g
     harness_id, source_id = await _source(service, persistence, tmp_path)
     created = len(adapters)
 
-    first = await service.fork_conversation("owner", source_id, harness_id, idempotency_key="k")
-    retry = await service.fork_conversation("owner", source_id, harness_id, idempotency_key="k")
+    first = await service.fork_conversation(
+        "owner", source_id, harness_id, approval_subject="person:1", idempotency_key="k"
+    )
+    retry = await service.fork_conversation(
+        "owner", source_id, harness_id, approval_subject="person:1", idempotency_key="k"
+    )
     other = await service.fork_conversation("owner", source_id, harness_id, idempotency_key="k2")
 
     assert retry.detail.conversation.id == first.detail.conversation.id
     assert other.detail.conversation.id != first.detail.conversation.id
     # Only the two forks started and seeded a session.
     assert len(adapters[created:]) == 2
+
+    # Reusing the key with another approval subject (or omitting it) is a conflict.
+    for wrong_subject in ("person:2", None):
+        with pytest.raises(DomainError) as conflict:
+            await service.fork_conversation(
+                "owner",
+                source_id,
+                harness_id,
+                approval_subject=wrong_subject,
+                idempotency_key="k",
+            )
+        assert conflict.value.code is ErrorCode.IDEMPOTENCY_CONFLICT
+
+    # Fork and import namespaces are disjoint even for crafted keys containing NUL.
+    from tests.unit.application.test_transcript_import import _sample_document
+
+    imported = await service.import_transcript(
+        "owner",
+        harness_id,
+        _sample_document(),
+        idempotency_key=f"{source_id}\0k",
+    )
+    assert imported.detail.conversation.id != first.detail.conversation.id
 
     # The same key forks another conversation anew.
     elsewhere = await service.create_conversation("owner", harness_id)
@@ -219,11 +251,14 @@ async def test_keyed_fork_retry_returns_the_first_fork_even_once_the_source_is_g
     assert blank.value.code is ErrorCode.INVALID_STATE
 
     persistence.states.pop(source_id)
-    again = await service.fork_conversation("owner", source_id, harness_id, idempotency_key="k")
+    again = await service.fork_conversation(
+        "owner", source_id, harness_id, approval_subject="person:1", idempotency_key="k"
+    )
     assert again.detail.conversation.id == first.detail.conversation.id
     with pytest.raises(DomainError) as missing:
         await service.fork_conversation("owner", source_id, harness_id, idempotency_key="new")
     assert missing.value.code is ErrorCode.NOT_FOUND
+    assert service._seeder._locks == {}
     await service.stop()
 
 
@@ -284,8 +319,8 @@ def test_a_copied_handoff_keeps_content_and_order_under_new_ids() -> None:
         (1, 1, "first prompt"),
         (1, 2, "tool"),
         (1, 3, "first answer"),
-        (2, 1, "second prompt"),
-        (2, 2, "second answer"),
+        (2, 4, "second prompt"),
+        (2, 5, "second answer"),
     ]
     assert len({entry.turn_id for entry in copy.entries}) == 2
     assert not {entry.turn_id for entry in copy.entries} & {first, second}

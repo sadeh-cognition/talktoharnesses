@@ -461,12 +461,7 @@ class RetentionExemptionChangedPayload(BaseModel):
 
 
 class TranscriptImportedPayload(BaseModel):
-    """Notification that imported or forked history was committed.
-
-    ``turn_ids`` names the turns materialized from the copied history, in
-    conversation order, so a reader can tell them from the turns the
-    conversation ran itself. Empty on events stored before the field existed.
-    """
+    """Bounded notification that imported or forked history was committed."""
 
     model_config = FROZEN
 
@@ -474,7 +469,6 @@ class TranscriptImportedPayload(BaseModel):
     turn_count: int
     message_count: int
     tool_count: int
-    turn_ids: tuple[UUID, ...] = ()
 
 
 class InteractionRequestedPayload(BaseModel):

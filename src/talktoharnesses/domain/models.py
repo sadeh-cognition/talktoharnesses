@@ -739,9 +739,9 @@ class MessageProjection(BaseModel):
     sequence: int = 0
     interrupted: bool = False
     created_at: UtcDateTime
-    # Where the message stands among its turn's messages and tools, which share
-    # one order (``ToolProjection.order_index``). An imported or forked turn's
-    # messages all carry the same ``created_at``, so this is their only order.
+    # Conversation-wide canonical order shared by messages and tools
+    # (``ToolProjection.order_index``). An imported or forked conversation's
+    # copied rows share one ``created_at``, so this preserves their order.
     order_index: int = 0
 
 
@@ -756,7 +756,7 @@ class ToolProjection(BaseModel):
     exit_status: int | None = None
     paths: tuple[str, ...] = ()
     output_tail: str = ""
-    # Shares one order with the turn's messages (``MessageProjection.order_index``).
+    # Conversation-wide canonical order shared with messages (``MessageProjection.order_index``).
     order_index: int = 0
 
 

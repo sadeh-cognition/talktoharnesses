@@ -1724,6 +1724,9 @@ class DjangoPersistence:
                 turn_order.append(entry.turn_id)
             turns[entry.turn_id].append(entry)
 
+        turn_rows: list[TurnRecord] = []
+        message_rows: list[MessageRecord] = []
+        tool_rows: list[ToolRecord] = []
         for turn_id in turn_order:
             entries = turns[turn_id]
             turn_order_index = entries[0].turn_order_index
@@ -1735,44 +1738,56 @@ class DjangoPersistence:
                 ),
                 None,
             )
-            TurnRecord.objects.create(
-                turn_id=turn_id,
-                conversation_id=conversation_id,
-                status=TurnStatus.COMPLETED.value,
-                user_message_id=user_message_id,
-                created_at=at,
-                started_at=at,
-                completed_at=at,
-                order_index=turn_order_index,
-                copied=True,
+            turn_rows.append(
+                TurnRecord(
+                    turn_id=turn_id,
+                    conversation_id=conversation_id,
+                    status=TurnStatus.COMPLETED.value,
+                    user_message_id=user_message_id,
+                    created_at=at,
+                    started_at=at,
+                    completed_at=at,
+                    order_index=turn_order_index,
+                    copied=True,
+                )
             )
             for entry in entries:
                 if isinstance(entry, HandoffMessage):
-                    MessageRecord.objects.create(
-                        message_id=entry.id,
-                        conversation_id=conversation_id,
-                        turn_id=turn_id,
-                        role=entry.role.value,
-                        text=entry.text,
-                        sequence=0,
-                        interrupted=entry.interrupted,
-                        completed=True,
-                        created_at=at,
-                        order_index=entry.order_index,
+                    message_rows.append(
+                        MessageRecord(
+                            message_id=entry.id,
+                            conversation_id=conversation_id,
+                            turn_id=turn_id,
+                            role=entry.role.value,
+                            text=entry.text,
+                            sequence=0,
+                            interrupted=entry.interrupted,
+                            completed=True,
+                            created_at=at,
+                            order_index=entry.order_index,
+                        )
                     )
                 else:
-                    ToolRecord.objects.create(
-                        tool_id=entry.id,
-                        conversation_id=conversation_id,
-                        turn_id=turn_id,
-                        tool_name=entry.tool_name,
-                        arguments=dict(entry.arguments),
-                        outcome=entry.outcome.value,
-                        exit_status=entry.exit_status,
-                        paths=list(entry.paths),
-                        output_tail=entry.output_tail,
-                        order_index=entry.order_index,
+                    tool_rows.append(
+                        ToolRecord(
+                            tool_id=entry.id,
+                            conversation_id=conversation_id,
+                            turn_id=turn_id,
+                            tool_name=entry.tool_name,
+                            arguments=dict(entry.arguments),
+                            outcome=entry.outcome.value,
+                            exit_status=entry.exit_status,
+                            paths=list(entry.paths),
+                            output_tail=entry.output_tail,
+                            order_index=entry.order_index,
+                        )
                     )
+        if turn_rows:
+            TurnRecord.objects.bulk_create(turn_rows)
+        if message_rows:
+            MessageRecord.objects.bulk_create(message_rows)
+        if tool_rows:
+            ToolRecord.objects.bulk_create(tool_rows)
 
     @_db_thread
     async def prepare_harness_switch(self, conversation_id: UUID) -> SwitchPreparation: ...
@@ -3435,13 +3450,13 @@ class DjangoPersistence:
         messages = tuple(
             message_from_row(message)
             for message in MessageRecord.objects.filter(turn_id__in=turn_ids).order_by(
-                "created_at", "message_id"
+                "turn__order_index", "order_index", "created_at", "message_id"
             )
         )
         tools = tuple(
             tool_from_row(tool)
             for tool in ToolRecord.objects.filter(turn_id__in=turn_ids).order_by(
-                "order_index", "tool_id"
+                "turn__order_index", "order_index", "tool_id"
             )
         )
         plans = tuple(
