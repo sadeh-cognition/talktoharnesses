@@ -31,7 +31,7 @@ The fork has its own binding, native session, turns and event log, and no link t
 
 An `Idempotency-Key` works as for an import, per source: a retry returns the fork the first attempt made, without reading the source again, and a retry naming another harness is an idempotency conflict. The official client's `fork_conversation` sends a key (a generated one when none is given) and waits at least `IMPORT_TIMEOUT_SECONDS`.
 
-`transcript_imported` carries `turn_ids`, the copied turns in conversation order (empty on events stored before the field existed), for imports and forks alike. `MessageProjection` and `ToolProjection` carry `order_index`, the place of a row among its turn's messages and tools; a copied turn's rows share one timestamp, so it is their only order.
+`transcript_imported` carries `turn_ids`, the copied turns in conversation order (empty on events stored before the field existed), for imports and forks alike. `TurnProjection` carries `copied` (from `TurnRecord.copied`) so snapshot-only readers can identify copied turns without replaying the log. `MessageProjection` and `ToolProjection` carry `order_index`, the place of a row among its turn's messages and tools; a copied turn's rows share one timestamp, so it is their only order.
 
 A copied turn is marked (`TurnRecord.copied`, migration 0010) as history the conversation began with rather than a turn it ran. The conversation shows it, exports it and hands it off as any turn, but `POST /turns/query` and `GET /conversations/usage` leave it out, so a client that lists the turns agents ran, or counts them, does not see a source's turns again under each fork. This holds for imports from this change on; turns imported before it are not marked.
 

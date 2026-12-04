@@ -60,8 +60,10 @@ async def test_copied_turns_title_a_conversation_until_its_own_first_prompt() ->
     assert loaded.conversation.title_derived == "the source asked this first"
     shell = await ConversationAggregate.objects.aget(conversation_id=cid)
     assert shell.title == "the source asked this first"
-    # The projections carry the one order the copied rows were written in.
+    # The projections carry the one order the copied rows were written in,
+    # and mark the copied turn so snapshot-only readers know it is copied.
     snapshot = await persistence.get_conversation_snapshot(cid, "owner")
+    assert [turn.copied for turn in snapshot.detail.turns] == [True]
     assert sorted(message.order_index for message in snapshot.detail.messages) == [1, 2]
     page = await persistence.page_messages(cid, "owner")
     assert sorted(message.order_index for message in page.items) == [1, 2]
@@ -77,6 +79,8 @@ async def test_copied_turns_title_a_conversation_until_its_own_first_prompt() ->
 
     loaded = await persistence.get_snapshot(cid, "owner")
     assert loaded.conversation.title_derived == "one two three four five six seven eight"
+    after_own = await persistence.get_conversation_snapshot(cid, "owner")
+    assert [turn.copied for turn in after_own.detail.turns] == [True, False]
     shell = await ConversationAggregate.objects.aget(conversation_id=cid)
     assert shell.title == "one two three four five six seven eight"
     (own,) = (await persistence.query_turn_summaries("owner", query)).items

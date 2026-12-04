@@ -724,6 +724,9 @@ class TurnProjection(BaseModel):
     started_at: UtcDateTime | None = None
     completed_at: UtcDateTime | None = None
     terminal_reason: str | None = None
+    # True for turns materialized from an import or fork's copied history,
+    # rather than turns this conversation ran itself.
+    copied: bool = False
 
 
 class MessageProjection(BaseModel):

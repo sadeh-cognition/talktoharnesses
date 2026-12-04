@@ -156,6 +156,7 @@ async def test_fork_copies_the_ended_turns_into_a_conversation_of_its_own(
     )
     assert orders == [1, 2, 3]
     # The copied turn is the fork's history, and no run of its own.
+    assert [turn.copied for turn in snapshot.detail.turns] == [True]
     assert set(persistence.turn_order[fork_id]) <= persistence.copied_turns
     summaries = await service.query_turn_summaries(
         "owner", TurnSummaryQuery(conversation_ids=(fork_id,))

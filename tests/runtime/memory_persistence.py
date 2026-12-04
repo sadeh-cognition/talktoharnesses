@@ -2773,6 +2773,7 @@ class MemoryPersistence:
             started_at=turn.started_at,
             completed_at=turn.completed_at,
             terminal_reason=turn.terminal_reason,
+            copied=turn.id in self.copied_turns,
         )
 
     def _interaction_proj(self, interaction: PendingInteraction) -> InteractionProjection:

@@ -124,6 +124,7 @@ def turn_from_row(row: TurnRecord) -> TurnProjection:
         started_at=row.started_at,
         completed_at=row.completed_at,
         terminal_reason=row.terminal_reason,
+        copied=row.copied,
     )
 
 
