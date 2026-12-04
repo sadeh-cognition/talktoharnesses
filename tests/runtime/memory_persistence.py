@@ -927,9 +927,16 @@ class MemoryPersistence:
         conversation_id: UUID,
         *,
         owner_id: str | None = None,
+        ended_only: bool = False,
     ) -> HandoffDocument:
         if owner_id is not None:
             await self._require_owned(conversation_id, owner_id)
+        allowed_turns: set[UUID] | None = None
+        if ended_only:
+            turns = self.turns.get(conversation_id, {})
+            allowed_turns = {
+                turn_id for turn_id, turn in turns.items() if turn.status in TERMINAL_TURN_STATUSES
+            }
         turn_order = {
             turn_id: index
             for index, turn_id in enumerate(self.turn_order.get(conversation_id, []), start=1)
@@ -937,6 +944,8 @@ class MemoryPersistence:
         item_order = self.item_order_index.get(conversation_id, {})
         entries: list[HandoffMessage | HandoffTool] = []
         for index, message in enumerate(self.messages.get(conversation_id, {}).values(), start=1):
+            if allowed_turns is not None and message.turn_id not in allowed_turns:
+                continue
             entries.append(
                 HandoffMessage(
                     id=message.id,
@@ -949,6 +958,8 @@ class MemoryPersistence:
                 )
             )
         for index, tool in enumerate(self.tools.get(conversation_id, {}).values(), start=1):
+            if allowed_turns is not None and tool.turn_id not in allowed_turns:
+                continue
             entries.append(
                 HandoffTool(
                     **tool.model_dump(exclude={"full_output"}),
@@ -966,21 +977,6 @@ class MemoryPersistence:
         state = await self._require_owned(conversation_id, owner_id)
         handoff = await self.read_retained_handoff(conversation_id)
         return handoff, state.conversation.display_title
-
-    async def read_retained_fork(
-        self,
-        conversation_id: UUID,
-        owner_id: str,
-    ) -> HandoffDocument:
-        await self._require_owned(conversation_id, owner_id)
-        handoff = await self.read_retained_handoff(conversation_id)
-        turns = self.turns.get(conversation_id, {})
-        ended = {
-            turn_id for turn_id, turn in turns.items() if turn.status in TERMINAL_TURN_STATUSES
-        }
-        return HandoffDocument(
-            entries=tuple(entry for entry in handoff.entries if entry.turn_id in ended)
-        )
 
     def _item_order(self, conversation_id: UUID, item_id: UUID) -> int:
         """A message's or tool's place among its turn's, 0 where none was kept."""

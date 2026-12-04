@@ -53,7 +53,7 @@ A fork copies every ended turn; forking up to an earlier turn is not built. This
 
 - `src/talktoharnesses/application/service.py` (`fork_conversation`, `_seeded_once`, `_seed_conversation`, which `import_transcript` shares)
 - `src/talktoharnesses/application/transcripts.py` (`copied_handoff`)
-- `src/talktoharnesses/application/persistence.py`, `src/talktoharnesses/django/persistence.py` (`read_retained_fork`)
+- `src/talktoharnesses/application/persistence.py`, `src/talktoharnesses/django/persistence.py` (`read_retained_handoff(..., ended_only=True)`)
 - `src/talktoharnesses/django/materialize.py` (`_recompute_derived_title`)
 - `src/talktoharnesses/django/models.py`, `migrations/0010_turn_copied.py` (`TurnRecord.copied`), which `_query_turn_summaries` and `_conversation_usage` in `django/persistence.py` leave out
 - `src/talktoharnesses/django/api/routes.py`, `schemas.py` (`fork_conversation`, `ForkConversationBody`), `src/talktoharnesses/client.py` (`fork_conversation`)

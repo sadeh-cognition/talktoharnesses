@@ -758,7 +758,9 @@ class TalkToHarnessesService:
         """
 
         async def fork(fork_id: UUID) -> ConversationSnapshot:
-            copied = await self._persistence.read_retained_fork(conversation_id, owner_id)
+            copied = await self._persistence.read_retained_handoff(
+                conversation_id, owner_id=owner_id, ended_only=True
+            )
             return await self._seed_conversation(
                 owner_id,
                 harness_id,
@@ -770,9 +772,9 @@ class TalkToHarnessesService:
         return await self._seeded_once(
             owner_id,
             harness_id,
-            None if idempotency_key is None else f"fork\0{conversation_id}\0{idempotency_key}",
+            idempotency_key,
             fork,
-            blank=idempotency_key is not None and not idempotency_key.strip(),
+            scope=f"fork\0{conversation_id}",
         )
 
     async def _seeded_once(
@@ -782,16 +784,21 @@ class TalkToHarnessesService:
         idempotency_key: str | None,
         create: Callable[[UUID], Awaitable[ConversationSnapshot]],
         *,
-        blank: bool = False,
+        scope: str | None = None,
     ) -> ConversationSnapshot:
-        """``create`` a seeded conversation, once per owner and key: the id it
-        is given is new, or derived from them, and a keyed repeat returns the
-        conversation the first attempt created."""
+        """``create`` a seeded conversation, once per owner, optional scope, and
+        key: the id it is given is new, or derived from them, and a keyed repeat
+        returns the conversation the first attempt created."""
         if idempotency_key is None:
             return await create(uuid4())
-        if blank or not idempotency_key.strip():
+        if not idempotency_key.strip():
             raise DomainError(ErrorCode.INVALID_STATE, "Idempotency-Key must not be blank")
-        conversation_id = uuid5(_IMPORT_KEY_NAMESPACE, f"{owner_id}\0{idempotency_key}")
+        scoped_key = (
+            f"{owner_id}\0{idempotency_key}"
+            if scope is None
+            else f"{owner_id}\0{scope}\0{idempotency_key}"
+        )
+        conversation_id = uuid5(_IMPORT_KEY_NAMESPACE, scoped_key)
         lock, waiters = self._import_locks.get(conversation_id, (asyncio.Lock(), 0))
         self._import_locks[conversation_id] = (lock, waiters + 1)
         try:

@@ -103,7 +103,7 @@ async def test_a_fork_reads_the_turns_that_ended_and_no_other() -> None:
         async for turn in TurnRecord.objects.filter(conversation_id=cid).order_by("order_index")
     ]
 
-    both = await persistence.read_retained_fork(cid, "owner")
+    both = await persistence.read_retained_handoff(cid, owner_id="owner", ended_only=True)
     assert [entry.text for entry in both.entries if isinstance(entry, HandoffMessage)] == [
         "first prompt",
         "first answer",
@@ -113,15 +113,15 @@ async def test_a_fork_reads_the_turns_that_ended_and_no_other() -> None:
 
     # A turn that has not ended is left out, with everything it has so far.
     await TurnRecord.objects.filter(turn_id=second).aupdate(status=TurnStatus.RUNNING.value)
-    ended = await persistence.read_retained_fork(cid, "owner")
+    ended = await persistence.read_retained_handoff(cid, owner_id="owner", ended_only=True)
     assert {entry.turn_id for entry in ended.entries} == {first}
     # The export still reads every retained row.
     exported, _title = await persistence.read_retained_export(cid, "owner")
     assert {entry.turn_id for entry in exported.entries} == {first, second}
 
     with pytest.raises(DomainError) as foreign:
-        await persistence.read_retained_fork(cid, "someone-else")
+        await persistence.read_retained_handoff(cid, owner_id="someone-else", ended_only=True)
     assert foreign.value.code is ErrorCode.NOT_FOUND
     with pytest.raises(DomainError) as missing:
-        await persistence.read_retained_fork(uuid4(), "owner")
+        await persistence.read_retained_handoff(uuid4(), owner_id="owner", ended_only=True)
     assert missing.value.code is ErrorCode.NOT_FOUND

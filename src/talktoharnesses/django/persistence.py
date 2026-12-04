@@ -1555,7 +1555,22 @@ class DjangoPersistence:
         conversation_id: UUID,
         *,
         owner_id: str | None = None,
+        ended_only: bool = False,
     ) -> HandoffDocument: ...
+
+    def _lock_owned_aggregate(self, conversation_id: UUID, owner_id: str) -> ConversationAggregate:
+        row = (
+            ConversationAggregate.objects.select_for_update()
+            .filter(
+                conversation_id=conversation_id,
+                owner_id=owner_id,
+                deleted_at__isnull=True,
+            )
+            .first()
+        )
+        if row is None:
+            raise not_found("conversation")
+        return row
 
     def _read_retained_handoff(
         self,
@@ -1564,7 +1579,10 @@ class DjangoPersistence:
         ended_only: bool = False,
     ) -> HandoffDocument:
         if owner_id is not None:
-            self._require_owned_conversation(conversation_id, owner_id)
+            with transaction.atomic():
+                # Lock so every row read belongs to one committed version.
+                self._lock_owned_aggregate(conversation_id, owner_id)
+                return self._read_retained_handoff(conversation_id, None, ended_only=ended_only)
         # A fork copies the turns that have ended, and nothing of the others.
         rows: dict[str, Any] = {"conversation_id": conversation_id}
         if ended_only:
@@ -1617,46 +1635,9 @@ class DjangoPersistence:
         conversation_id: UUID,
         owner_id: str,
     ) -> tuple[HandoffDocument, str]:
-        row = (
-            ConversationAggregate.objects.select_for_update()
-            .filter(
-                conversation_id=conversation_id,
-                owner_id=owner_id,
-                deleted_at__isnull=True,
-            )
-            .first()
-        )
-        if row is None:
-            raise not_found("conversation")
+        row = self._lock_owned_aggregate(conversation_id, owner_id)
         state = _load(ConversationState, row.state)
         return self._read_retained_handoff(conversation_id, None), state.conversation.display_title
-
-    @_db_thread
-    async def read_retained_fork(
-        self,
-        conversation_id: UUID,
-        owner_id: str,
-    ) -> HandoffDocument: ...
-
-    @transaction.atomic
-    def _read_retained_fork(
-        self,
-        conversation_id: UUID,
-        owner_id: str,
-    ) -> HandoffDocument:
-        # Locked as an export is: the rows read are one committed version's.
-        row = (
-            ConversationAggregate.objects.select_for_update()
-            .filter(
-                conversation_id=conversation_id,
-                owner_id=owner_id,
-                deleted_at__isnull=True,
-            )
-            .first()
-        )
-        if row is None:
-            raise not_found("conversation")
-        return self._read_retained_handoff(conversation_id, None, ended_only=True)
 
     @_db_thread
     async def commit_transcript_import(

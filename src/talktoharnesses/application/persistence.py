@@ -569,14 +569,17 @@ class Persistence(Protocol):
         conversation_id: UUID,
         *,
         owner_id: str | None = None,
+        ended_only: bool = False,
     ) -> HandoffDocument:
         """Read the ordered retained canonical handoff for one conversation.
 
-        Owner-scoped (cross-owner ≡ missing) when ``owner_id`` is given;
-        worker-scoped when omitted, for switch/rotation use from the command
-        processor. Merges rows by ``(turn.order_index, item.order_index,
-        id)``. Reasoning, plans, raw events, and full tool output are never
-        read here — see ``application.handoff``.
+        Owner-scoped (cross-owner ≡ missing) and locked to one committed version
+        when ``owner_id`` is given; worker-scoped when omitted, for
+        switch/rotation use from the command processor. When ``ended_only`` is
+        set (as for a fork), turns still queued, running or waiting are left
+        out with every row of theirs. Merges rows by ``(turn.order_index,
+        item.order_index, id)``. Reasoning, plans, raw events, and full tool
+        output are never read here — see ``application.handoff``.
         """
         ...
 
@@ -586,17 +589,6 @@ class Persistence(Protocol):
         owner_id: str,
     ) -> tuple[HandoffDocument, str]:
         """Read retained handoff and effective title from one committed version."""
-        ...
-
-    async def read_retained_fork(
-        self,
-        conversation_id: UUID,
-        owner_id: str,
-    ) -> HandoffDocument:
-        """Read what a fork copies of the owner's conversation: the retained
-        handoff of its turns that have ended. A turn still queued, running or
-        waiting is left out, with every row of it; a deleted or foreign
-        conversation is missing."""
         ...
 
     async def commit_transcript_import(
