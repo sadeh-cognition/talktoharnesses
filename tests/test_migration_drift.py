@@ -26,6 +26,7 @@ COMMITTED_MIGRATIONS = (
     "0007_policy_companion_directories",
     "0008_remove_policy_companion_directories",
     "0009_model_calls",
+    "0010_turn_copied",
 )
 
 

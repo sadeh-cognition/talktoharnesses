@@ -588,6 +588,17 @@ class Persistence(Protocol):
         """Read retained handoff and effective title from one committed version."""
         ...
 
+    async def read_retained_fork(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+    ) -> HandoffDocument:
+        """Read what a fork copies of the owner's conversation: the retained
+        handoff of its turns that have ended. A turn still queued, running or
+        waiting is left out, with every row of it; a deleted or foreign
+        conversation is missing."""
+        ...
+
     async def commit_transcript_import(
         self,
         state: ConversationState,

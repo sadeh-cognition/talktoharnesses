@@ -530,16 +530,20 @@ def sync_active_binding(state: ConversationState) -> None:
 def _recompute_derived_title(state: ConversationState) -> ConversationState:
     """Refresh ``title_derived`` from the earliest retained user message.
 
+    A conversation that began with copied turns (an import's or a fork's,
+    ``TurnRecord.copied``) is titled by the first prompt it received itself,
+    and by its earliest copied one until then: a fork starts under its
+    source's title and takes its own with its first turn.
+
     Writes the derived value back into aggregate JSON and copies
     ``display_title`` to the shell column so list, detail, search, and SSE
     observe one title. Native and manual titles are never rewritten.
     """
     cid = state.conversation.id
-    earliest = (
-        MessageRecord.objects.filter(conversation_id=cid, role=MessageRole.USER.value)
-        .order_by("turn__order_index", "order_index", "message_id")
-        .first()
-    )
+    prompts = MessageRecord.objects.filter(
+        conversation_id=cid, role=MessageRole.USER.value
+    ).order_by("turn__order_index", "order_index", "message_id")
+    earliest = prompts.filter(turn__copied=False).first() or prompts.first()
     derived = derive_title_from_user_message(earliest.text) if earliest is not None else None
     if derived == state.conversation.title_derived:
         return state

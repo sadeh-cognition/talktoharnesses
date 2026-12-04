@@ -1561,13 +1561,16 @@ class DjangoPersistence:
         self,
         conversation_id: UUID,
         owner_id: str | None = None,
+        ended_only: bool = False,
     ) -> HandoffDocument:
         if owner_id is not None:
             self._require_owned_conversation(conversation_id, owner_id)
+        # A fork copies the turns that have ended, and nothing of the others.
+        rows: dict[str, Any] = {"conversation_id": conversation_id}
+        if ended_only:
+            rows["turn__status__in"] = [status.value for status in TERMINAL_TURN_STATUSES]
         entries: list[HandoffMessage | HandoffTool] = []
-        for message in MessageRecord.objects.filter(conversation_id=conversation_id).select_related(
-            "turn"
-        ):
+        for message in MessageRecord.objects.filter(**rows).select_related("turn"):
             entries.append(
                 HandoffMessage(
                     id=message.message_id,
@@ -1579,9 +1582,7 @@ class DjangoPersistence:
                     order_index=message.order_index,
                 )
             )
-        for tool in ToolRecord.objects.filter(conversation_id=conversation_id).select_related(
-            "turn"
-        ):
+        for tool in ToolRecord.objects.filter(**rows).select_related("turn"):
             # CanonicalToolResult owns the UTF-8-safe 2 KiB tail rule; full
             # output is dropped rather than handed to another harness.
             canonical = CanonicalToolResult(
@@ -1629,6 +1630,33 @@ class DjangoPersistence:
             raise not_found("conversation")
         state = _load(ConversationState, row.state)
         return self._read_retained_handoff(conversation_id, None), state.conversation.display_title
+
+    @_db_thread
+    async def read_retained_fork(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+    ) -> HandoffDocument: ...
+
+    @transaction.atomic
+    def _read_retained_fork(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+    ) -> HandoffDocument:
+        # Locked as an export is: the rows read are one committed version's.
+        row = (
+            ConversationAggregate.objects.select_for_update()
+            .filter(
+                conversation_id=conversation_id,
+                owner_id=owner_id,
+                deleted_at__isnull=True,
+            )
+            .first()
+        )
+        if row is None:
+            raise not_found("conversation")
+        return self._read_retained_handoff(conversation_id, None, ended_only=True)
 
     @_db_thread
     async def commit_transcript_import(
@@ -1735,6 +1763,7 @@ class DjangoPersistence:
                 started_at=at,
                 completed_at=at,
                 order_index=turn_order_index,
+                copied=True,
             )
             for entry in entries:
                 if isinstance(entry, HandoffMessage):
@@ -3546,6 +3575,9 @@ class DjangoPersistence:
             conversation_id__in=list(query.conversation_ids),
             conversation__owner_id=owner_id,
             conversation__deleted_at__isnull=True,
+            # The turns the conversations ran: one an import or a fork copied
+            # is their history, and no run of theirs.
+            copied=False,
         )
         if query.before is not None:
             keyset = models.Q(created_at__lt=query.before)
@@ -3641,7 +3673,8 @@ class DjangoPersistence:
             return ()
         turn_totals = {
             row["conversation_id"]: row
-            for row in TurnRecord.objects.filter(conversation_id__in=owned)
+            # Its own turns: the ones an import or a fork copied are not counted.
+            for row in TurnRecord.objects.filter(conversation_id__in=owned, copied=False)
             .values("conversation_id")
             .annotate(
                 turns=models.Count("turn_id"),

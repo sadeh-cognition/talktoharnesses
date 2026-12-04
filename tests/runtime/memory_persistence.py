@@ -60,6 +60,7 @@ from talktoharnesses.domain.approval_matching import (
     select_matching_rule,
 )
 from talktoharnesses.domain.enums import (
+    TERMINAL_TURN_STATUSES,
     ApprovalDecision,
     ApprovalRuleDecision,
     CommandStatus,
@@ -199,6 +200,8 @@ class MemoryPersistence:
         self.usage: dict[UUID, dict[UUID, TurnUsageProjection]] = {}
         # Retained item order for handoff export (message/tool id -> order_index).
         self.item_order_index: dict[UUID, dict[UUID, int]] = {}
+        # The turns an import or a fork copied in (``TurnRecord.copied``).
+        self.copied_turns: set[UUID] = set()
         # Phase 9 ownership / recovery doubles.
         self.ownership: dict[UUID, tuple[str, int, datetime]] = {}
         self.worker_leases: dict[str, dict[str, object]] = {}
@@ -964,6 +967,25 @@ class MemoryPersistence:
         handoff = await self.read_retained_handoff(conversation_id)
         return handoff, state.conversation.display_title
 
+    async def read_retained_fork(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+    ) -> HandoffDocument:
+        await self._require_owned(conversation_id, owner_id)
+        handoff = await self.read_retained_handoff(conversation_id)
+        turns = self.turns.get(conversation_id, {})
+        ended = {
+            turn_id for turn_id, turn in turns.items() if turn.status in TERMINAL_TURN_STATUSES
+        }
+        return HandoffDocument(
+            entries=tuple(entry for entry in handoff.entries if entry.turn_id in ended)
+        )
+
+    def _item_order(self, conversation_id: UUID, item_id: UUID) -> int:
+        """A message's or tool's place among its turn's, 0 where none was kept."""
+        return self.item_order_index.get(conversation_id, {}).get(item_id, 0)
+
     async def commit_transcript_import(
         self,
         state: ConversationState,
@@ -1010,6 +1032,7 @@ class MemoryPersistence:
             )
             if turn_id not in order:
                 order.append(turn_id)
+            self.copied_turns.add(turn_id)
             for entry in entries:
                 item_order[entry.id] = entry.order_index
                 if isinstance(entry, HandoffMessage):
@@ -2121,6 +2144,7 @@ class MemoryPersistence:
                 sequence=message.sequence,
                 interrupted=message.interrupted,
                 created_at=message.created_at,
+                order_index=self._item_order(conversation_id, message.id),
             )
             for message in selected_messages
         )
@@ -2134,6 +2158,7 @@ class MemoryPersistence:
                 exit_status=tool.exit_status,
                 paths=tool.paths,
                 output_tail=tool.output_tail,
+                order_index=self._item_order(conversation_id, tool.id),
             )
             for tool in self.tools.get(conversation_id, {}).values()
             if tool.turn_id in selected_ids
@@ -2280,6 +2305,9 @@ class MemoryPersistence:
             ):
                 continue
             for turn in self.turns.get(conversation_id, {}).values():
+                if turn.id in self.copied_turns:
+                    # Copied by an import or a fork: no run of this conversation's.
+                    continue
                 if query.before is not None and not (
                     turn.created_at < query.before
                     or (
@@ -2338,7 +2366,11 @@ class MemoryPersistence:
                 or state.conversation.deleted_at is not None
             ):
                 continue
-            created = [turn.created_at for turn in self.turns.get(conversation_id, {}).values()]
+            created = [
+                turn.created_at
+                for turn in self.turns.get(conversation_id, {}).values()
+                if turn.id not in self.copied_turns
+            ]
             summaries.append(
                 summarize_conversation_usage(
                     conversation_id,
@@ -2484,6 +2516,7 @@ class MemoryPersistence:
                     sequence=m.sequence,
                     interrupted=m.interrupted,
                     created_at=m.created_at,
+                    order_index=self._item_order(conversation_id, m.id),
                 )
                 for m in page
             ),
@@ -2526,6 +2559,7 @@ class MemoryPersistence:
                     exit_status=t.exit_status,
                     paths=t.paths,
                     output_tail=t.output_tail,
+                    order_index=self._item_order(conversation_id, t.id),
                 )
                 for _, t in page
             ),

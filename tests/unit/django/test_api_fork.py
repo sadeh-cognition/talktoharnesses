@@ -1,0 +1,139 @@
+"""The fork route, over HTTP against the Django persistence."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+from django.contrib.auth import get_user_model
+from django.test import Client
+from tests.http_service import install_service
+from tests.phase8_fixtures import commit_turn
+from tests.runtime.fakes import FakeAdapter
+from tests.worker_fixtures import mark_worker_ready
+
+from talktoharnesses.application.service import TalkToHarnessesService
+from talktoharnesses.django.auth import (
+    authenticate_bearer_sync,
+    issue_token_sync,
+    owner_id_for_user,
+)
+from talktoharnesses.django.persistence import DjangoPersistence
+from talktoharnesses.domain import HarnessConfiguration, HarnessKind
+from talktoharnesses.providers.registry import AdapterRegistry
+
+
+def _now() -> datetime:
+    return datetime(2026, 8, 8, 16, 0, 0, tzinfo=UTC)
+
+
+class _SeededAdapter(FakeAdapter):
+    """Starts a session and takes the copied history, as a fork needs."""
+
+    sdk_managed = True
+    kind = HarnessKind.GROK
+
+
+@pytest.fixture
+def service(db: Any) -> Iterator[TalkToHarnessesService]:
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.GROK, _SeededAdapter)  # type: ignore[arg-type]
+    yield from install_service(registry, clock=_now, worker_id="test", prepare=mark_worker_ready)
+
+
+@pytest.fixture
+def auth_header(db: Any) -> str:
+    User: Any = get_user_model()
+    user = User.objects.create_user(username="fork-user", password="x")
+    return f"Bearer {issue_token_sync(user).token}"
+
+
+def _fork(client: Client, conversation_id: UUID, payload: dict[str, Any], **headers: str) -> Any:
+    post: Any = client.post
+    return post(
+        f"/api/v1/conversations/{conversation_id}/fork",
+        data=json.dumps(payload),
+        content_type="application/json",
+        **headers,
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_fork_route_makes_a_conversation_with_the_sources_history(
+    service: TalkToHarnessesService, auth_header: str, tmp_path: Any
+) -> None:
+    owner = owner_id_for_user(authenticate_bearer_sync(auth_header))
+
+    async def setup() -> tuple[UUID, UUID]:
+        harness = await service.create_harness(
+            owner,
+            name="h",
+            configuration=HarnessConfiguration(
+                kind=HarnessKind.GROK, working_directory=str(tmp_path)
+            ),
+        )
+        snapshot = await service.create_conversation(owner, harness.id)
+        persistence = DjangoPersistence()
+        state = await persistence.get_snapshot(snapshot.detail.conversation.id, owner)
+        await commit_turn(
+            persistence,
+            state,
+            prompt="build the thing",
+            key="t1",
+            now=_now(),
+            assistant_text="done",
+        )
+        return harness.id, snapshot.detail.conversation.id
+
+    harness_id, source_id = asyncio.run(setup())
+    client = Client()
+
+    forked = _fork(
+        client,
+        source_id,
+        {"harness_id": str(harness_id), "approval_subject": "person:1"},
+        HTTP_AUTHORIZATION=auth_header,
+        HTTP_IDEMPOTENCY_KEY="fork-1",
+    )
+
+    assert forked.status_code == 201, forked.content
+    detail = forked.json()["detail"]
+    fork_id = detail["conversation"]["id"]
+    assert fork_id != str(source_id)
+    assert detail["conversation"]["approval_subject"] == "person:1"
+    assert detail["conversation"]["title_manual"] is None
+    assert detail["conversation"]["title_derived"] == "build the thing"
+    # Copied rows share one time: ``order_index`` is the order they read in.
+    messages = sorted(detail["messages"], key=lambda message: message["order_index"])
+    assert [(message["order_index"], message["role"], message["text"]) for message in messages] == [
+        (1, "user", "build the thing"),
+        (2, "assistant", "done"),
+    ]
+    # Its turn is its own, and its first event names it.
+    (turn,) = detail["turns"]
+    source = client.get(f"/api/v1/conversations/{source_id}", HTTP_AUTHORIZATION=auth_header)
+    assert turn["id"] not in {item["id"] for item in source.json()["detail"]["turns"]}
+    assert len(source.json()["detail"]["messages"]) == 2
+
+    # A repeated request answers with the same fork.
+    again = _fork(
+        client,
+        source_id,
+        {"harness_id": str(harness_id)},
+        HTTP_AUTHORIZATION=auth_header,
+        HTTP_IDEMPOTENCY_KEY="fork-1",
+    )
+    assert again.status_code == 201
+    assert again.json()["detail"]["conversation"]["id"] == fork_id
+
+    unknown = _fork(
+        client, uuid4(), {"harness_id": str(harness_id)}, HTTP_AUTHORIZATION=auth_header
+    )
+    assert unknown.status_code == 404
+    assert unknown.json()["code"] == "not_found"
+    assert _fork(client, source_id, {"harness_id": str(harness_id)}).status_code == 401

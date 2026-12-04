@@ -618,6 +618,40 @@ class AsyncTalkToHarnessesClient:
         )
         return self._parse_model(ConversationSnapshot, response)
 
+    async def fork_conversation(
+        self,
+        conversation_id: UUID,
+        harness_id: UUID,
+        *,
+        approval_subject: str | None = None,
+        idempotency_key: str | None = None,
+        timeout: _Timeout = _UNSET,
+    ) -> ConversationSnapshot:
+        """Fork a conversation: a new one on ``harness_id`` that begins with a
+        copy of its turns that have ended and a fresh session told them.
+
+        Neither conversation changes the other afterwards. The server tells
+        the new session the history as a full model turn before it answers,
+        so an unset ``timeout`` waits at least ``IMPORT_TIMEOUT_SECONDS``.
+        Retrying with the same ``idempotency_key`` (one is generated when none
+        is given) returns the fork the first attempt made instead of forking
+        twice; pass a stable key to make re-submissions safe.
+        """
+        if isinstance(timeout, _UnsetType):
+            timeout = None if self._timeout is None else max(self._timeout, IMPORT_TIMEOUT_SECONDS)
+        body: dict[str, Any] = {"harness_id": str(harness_id)}
+        if approval_subject is not None:
+            body["approval_subject"] = approval_subject
+        response = await self._request(
+            "POST",
+            f"conversations/{conversation_id}/fork",
+            accepted=201,
+            json=body,
+            headers={"Idempotency-Key": idempotency_key or str(uuid4())},
+            timeout=timeout,
+        )
+        return self._parse_model(ConversationSnapshot, response)
+
     async def search_conversations(
         self,
         query: str,

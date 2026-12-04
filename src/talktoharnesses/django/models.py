@@ -125,6 +125,11 @@ class TurnRecord(models.Model):
     )
     # Stable canonical order within a conversation (monotonic insert counter).
     order_index: models.PositiveBigIntegerField[int, int] = models.PositiveBigIntegerField()
+    # A turn the conversation began with rather than ran: copied in by an
+    # import or a fork. It is history the conversation shows and hands off,
+    # not a run of its own, so turn summaries and usage counts leave it out.
+    # False for the turns imported before the column existed.
+    copied: models.BooleanField[bool, bool] = models.BooleanField(default=False)
 
     class Meta:
         db_table = "talktoharnesses_turn"

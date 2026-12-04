@@ -20,13 +20,20 @@ from talktoharnesses.application.command_processor import CommandProcessor
 from talktoharnesses.application.conflict_retry import retry_on_conflict
 from talktoharnesses.application.cursors import check_id_count
 from talktoharnesses.application.faults import FaultCallback
-from talktoharnesses.application.handoff import render_handoff
+from talktoharnesses.application.handoff import (
+    HandoffDocument,
+    HandoffMessage,
+    HandoffTool,
+    handoff_sort_key,
+    render_handoff,
+)
 from talktoharnesses.application.interaction_broker import InteractionBroker
 from talktoharnesses.application.observability import get_observability
 from talktoharnesses.application.persistence import Persistence
 from talktoharnesses.application.publisher import CommittedEventPublisher
 from talktoharnesses.application.readiness import ProbeAdapterFactory, ReadinessProbeMonitor
 from talktoharnesses.application.transcripts import (
+    copied_handoff,
     handoff_to_transcript,
     redact_transcript,
     transcript_to_handoff,
@@ -77,8 +84,6 @@ from talktoharnesses.domain.models import (
 )
 from talktoharnesses.domain.transcripts import (
     TranscriptDocument,
-    TranscriptMessage,
-    TranscriptTool,
     load_transcript_document,
 )
 from talktoharnesses.domain.transitions import (
@@ -719,9 +724,72 @@ class TalkToHarnessesService:
         worker) instead of seeding a second one; a retry naming another harness
         is an idempotency conflict.
         """
+        return await self._seeded_once(
+            owner_id,
+            harness_id,
+            idempotency_key,
+            lambda conversation_id: self._import_transcript(
+                owner_id, harness_id, document, conversation_id
+            ),
+        )
+
+    async def fork_conversation(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        harness_id: UUID,
+        *,
+        approval_subject: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> ConversationSnapshot:
+        """Fork the owner's conversation: a new conversation on ``harness_id``
+        that begins with a copy of its history and a fresh session told it.
+
+        The copy is the retained messages and tool results of the turns that
+        have ended, under new ids; a turn still queued, running or waiting is
+        left out. The source is not changed, and nothing links the two
+        afterwards: each has its own session, turns and events. The fork has
+        no manual title, so it is titled by its first copied prompt until it
+        receives one of its own (``_recompute_derived_title``).
+
+        Seeding is a full model turn, as for an import, and ``idempotency_key``
+        works as there, for this source: a retry returns the fork the first
+        attempt made, without reading the source again.
+        """
+
+        async def fork(fork_id: UUID) -> ConversationSnapshot:
+            copied = await self._persistence.read_retained_fork(conversation_id, owner_id)
+            return await self._seed_conversation(
+                owner_id,
+                harness_id,
+                copied_handoff(copied),
+                fork_id,
+                approval_subject=approval_subject,
+            )
+
+        return await self._seeded_once(
+            owner_id,
+            harness_id,
+            None if idempotency_key is None else f"fork\0{conversation_id}\0{idempotency_key}",
+            fork,
+            blank=idempotency_key is not None and not idempotency_key.strip(),
+        )
+
+    async def _seeded_once(
+        self,
+        owner_id: str,
+        harness_id: UUID,
+        idempotency_key: str | None,
+        create: Callable[[UUID], Awaitable[ConversationSnapshot]],
+        *,
+        blank: bool = False,
+    ) -> ConversationSnapshot:
+        """``create`` a seeded conversation, once per owner and key: the id it
+        is given is new, or derived from them, and a keyed repeat returns the
+        conversation the first attempt created."""
         if idempotency_key is None:
-            return await self._import_transcript(owner_id, harness_id, document, uuid4())
-        if not idempotency_key.strip():
+            return await create(uuid4())
+        if blank or not idempotency_key.strip():
             raise DomainError(ErrorCode.INVALID_STATE, "Idempotency-Key must not be blank")
         conversation_id = uuid5(_IMPORT_KEY_NAMESPACE, f"{owner_id}\0{idempotency_key}")
         lock, waiters = self._import_locks.get(conversation_id, (asyncio.Lock(), 0))
@@ -732,9 +800,7 @@ class TalkToHarnessesService:
                 if replay is not None:
                     return replay
                 try:
-                    return await self._import_transcript(
-                        owner_id, harness_id, document, conversation_id
-                    )
+                    return await create(conversation_id)
                 except DomainError:
                     # Another worker committed the same import first.
                     replay = await self._imported_conversation(
@@ -784,7 +850,28 @@ class TalkToHarnessesService:
             raise DomainError(ErrorCode.INVALID_STATE, "invalid transcript document") from exc
         patterns = getattr(self._runtime, "_redaction_patterns", ())
         validated = redact_transcript(validated, patterns)
-        handoff = transcript_to_handoff(validated)
+        return await self._seed_conversation(
+            owner_id,
+            harness_id,
+            transcript_to_handoff(validated),
+            conversation_id,
+            title=validated.title,
+        )
+
+    async def _seed_conversation(
+        self,
+        owner_id: str,
+        harness_id: UUID,
+        handoff: HandoffDocument,
+        conversation_id: UUID,
+        *,
+        title: str | None = None,
+        approval_subject: str | None = None,
+    ) -> ConversationSnapshot:
+        """Create ``conversation_id`` on the harness with ``handoff`` as its
+        history: a fresh session is told it, its rows are written as completed
+        turns, and ``transcript_imported`` names them. An import's ``title``
+        is its manual title; a fork has none."""
         harness = await self._persistence.get_harness(harness_id, owner_id)
         configuration = await self._sandbox_configuration(
             owner_id, harness.configuration, latest=True
@@ -826,32 +913,30 @@ class TalkToHarnessesService:
                 update={
                     "conversation": state.conversation.model_copy(
                         update={
-                            "title_manual": validated.title,
+                            "title_manual": title,
+                            "approval_subject": approval_subject or None,
                             "current_binding_id": active.id,
                         }
                     )
                 }
             )
-            message_count = sum(
-                1
-                for turn in validated.turns
-                for entry in turn.entries
-                if isinstance(entry, TranscriptMessage)
-            )
-            tool_count = sum(
-                1
-                for turn in validated.turns
-                for entry in turn.entries
-                if isinstance(entry, TranscriptTool)
+            # The turns as the commit writes them, in conversation order.
+            turn_ids = tuple(
+                dict.fromkeys(
+                    entry.turn_id for entry in sorted(handoff.entries, key=handoff_sort_key)
+                )
             )
             state, events = append_events(
                 state,
                 now,
                 [
                     TranscriptImportedPayload(
-                        turn_count=len(validated.turns),
-                        message_count=message_count,
-                        tool_count=tool_count,
+                        turn_count=len(turn_ids),
+                        message_count=sum(
+                            isinstance(entry, HandoffMessage) for entry in handoff.entries
+                        ),
+                        tool_count=sum(isinstance(entry, HandoffTool) for entry in handoff.entries),
+                        turn_ids=turn_ids,
                     )
                 ],
             )

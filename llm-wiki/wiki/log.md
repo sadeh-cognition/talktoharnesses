@@ -3060,3 +3060,17 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - Pages: [Testing guidelines](operations/testing-guidelines.md),
   [Compatibility and adapters](maps/compatibility-and-adapters.md),
   [Project sandbox policies](requirements/project-sandbox-policies.md).
+
+## [2026-12-04] feature | Fork conversations
+
+- Added the approved source `raw/product/fork-conversations-requirements.md`
+  and the requirement [Fork conversations](requirements/fork-conversations.md):
+  `POST /conversations/{id}/fork` makes a new conversation on a harness that
+  begins with a copy of the source's ended turns and a fresh session told
+  them, built on the transcript import path; `transcript_imported` names the
+  copied turns and message and tool projections carry `order_index`.
+- Pages: [HTTP API map](maps/http-api.md),
+  [Export and import transcripts](requirements/export-and-import-transcripts.md),
+  [Persistent conversations](capabilities/persistent-conversations.md),
+  [Product overview](maps/product-overview.md),
+  [Requirements by status](maps/requirements-by-status.md) and the index.

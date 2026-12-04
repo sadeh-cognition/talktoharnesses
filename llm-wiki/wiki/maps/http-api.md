@@ -19,7 +19,7 @@ The Django Ninja API is mounted at `/api/v1`. Health, readiness, and OpenAPI doc
 
 - Auth: rotate and revoke tokens.
 - Harnesses: create, list, probe, capabilities, models, modes, delete, and their sandbox's status and preparation without waiting (`GET /harnesses/{id}/sandbox`, `POST /harnesses/{id}/sandbox/prepare`).
-- Conversations: create, list, archive, pin, snooze, soft-delete, transcript export/import.
+- Conversations: create, list, archive, pin, snooze, soft-delete, transcript export/import, fork (`POST /conversations/{id}/fork` makes a new conversation that begins with a copy of the turns that have ended).
 - Turns: submit, queue edit/cancel, steer, interrupt, switch, sandbox policy refresh (`POST /conversations/{id}/sandbox-policy/refresh` switches an idle conversation onto its policy's latest revision, 204 when it already runs it), runtime close (`POST /conversations/{id}/runtime/close` releases an idle harness process; the next turn resumes it; `?release_sandbox=true` also stops the unused sandbox scope, keeping volumes).
 - Reads across conversations: `POST /turns/query` pages turns of the given
   conversations newest first (`created_at`, then id) with each turn's prompt

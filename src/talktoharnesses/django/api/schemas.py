@@ -157,6 +157,15 @@ class ImportTranscriptBody(BaseModel):
     document: dict[str, Any]
 
 
+class ForkConversationBody(BaseModel):
+    model_config = _REQUEST
+
+    # The harness the fork runs on.
+    harness_id: UUID
+    # Whose standing approval rules apply in the fork (``SubjectRuleScope``).
+    approval_subject: str | None = Field(default=None, min_length=1, max_length=255)
+
+
 class SnoozeBody(BaseModel):
     model_config = _REQUEST
 
