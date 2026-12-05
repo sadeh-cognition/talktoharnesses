@@ -2514,21 +2514,24 @@ class MemoryPersistence:
     ) -> Page[MessageProjection]:
         await self._require_owned(conversation_id, owner_id)
         page_size = clamp_page_limit(limit)
-        messages = list(self.messages.get(conversation_id, {}).values())
-        messages.sort(key=lambda m: (m.created_at, m.id), reverse=True)
+        messages = [
+            (self._item_order(conversation_id, message.id) or idx, message)
+            for idx, message in enumerate(self.messages.get(conversation_id, {}).values(), start=1)
+        ]
+        messages.sort(key=lambda item: (item[0], item[1].id), reverse=True)
         if cursor is not None:
             sort, item_id = decode_cursor(cursor)
-            sort_dt = datetime.fromisoformat(sort)
+            order_index = int(sort)
             messages = [
-                m
-                for m in messages
-                if m.created_at < sort_dt or (m.created_at == sort_dt and m.id < item_id)
+                item
+                for item in messages
+                if item[0] < order_index or (item[0] == order_index and item[1].id < item_id)
             ]
         page = messages[:page_size]
         next_cursor = None
         if len(messages) > page_size and page:
-            last = page[-1]
-            next_cursor = encode_cursor(sort=last.created_at.isoformat(), id=last.id)
+            order_index, last = page[-1]
+            next_cursor = encode_cursor(sort=str(order_index), id=last.id)
         return Page(
             items=tuple(
                 MessageProjection(
@@ -2541,7 +2544,7 @@ class MemoryPersistence:
                     created_at=m.created_at,
                     order_index=self._item_order(conversation_id, m.id),
                 )
-                for m in page
+                for _, m in page
             ),
             next_cursor=next_cursor,
         )

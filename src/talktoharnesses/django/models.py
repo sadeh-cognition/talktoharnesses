@@ -169,6 +169,10 @@ class MessageRecord(models.Model):
                 fields=["conversation", "created_at", "message_id"],
                 name="tth_message_page_idx",
             ),
+            models.Index(
+                fields=["conversation", "-order_index", "-message_id"],
+                name="tth_message_order_idx",
+            ),
             models.Index(fields=["turn", "sequence"], name="tth_message_turn_idx"),
         ]
 

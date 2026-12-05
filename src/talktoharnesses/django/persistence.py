@@ -171,6 +171,9 @@ from .projections import (
     usage_from_row,
 )
 
+# Chunk size for bulk-inserting copied turns/messages/tools on import or fork.
+# Stays well below PostgreSQL's 65,535 bind-parameter limit per statement.
+_IMPORT_BULK_BATCH_SIZE = 500
 _SQLITE_SUPERVISOR_SLOT = "sqlite-supervisor"
 _ACTIVE_RECOVERY_STATUSES = (
     ConversationStatus.RUNNING.value,
@@ -1783,11 +1786,11 @@ class DjangoPersistence:
                         )
                     )
         if turn_rows:
-            TurnRecord.objects.bulk_create(turn_rows)
+            TurnRecord.objects.bulk_create(turn_rows, batch_size=_IMPORT_BULK_BATCH_SIZE)
         if message_rows:
-            MessageRecord.objects.bulk_create(message_rows)
+            MessageRecord.objects.bulk_create(message_rows, batch_size=_IMPORT_BULK_BATCH_SIZE)
         if tool_rows:
-            ToolRecord.objects.bulk_create(tool_rows)
+            ToolRecord.objects.bulk_create(tool_rows, batch_size=_IMPORT_BULK_BATCH_SIZE)
 
     @_db_thread
     async def prepare_harness_switch(self, conversation_id: UUID) -> SwitchPreparation: ...
@@ -3782,15 +3785,15 @@ class DjangoPersistence:
         self._require_owned_conversation(conversation_id, owner_id)
         page_size = clamp_page_limit(limit)
         qs = MessageRecord.objects.filter(conversation_id=conversation_id).order_by(
-            "-created_at", "-message_id"
+            "-order_index", "-message_id"
         )
-        qs = apply_desc_datetime_cursor(qs, cursor, "created_at", "message_id")
+        qs = apply_desc_int_cursor(qs, cursor, "order_index", "message_id")
         rows = list(qs[: page_size + 1])
         items = rows[:page_size]
         next_cursor = None
         if len(rows) > page_size and items:
             last = items[-1]
-            next_cursor = encode_cursor(sort=last.created_at.isoformat(), id=last.message_id)
+            next_cursor = encode_cursor(sort=str(last.order_index), id=last.message_id)
         return Page(items=tuple(message_from_row(r) for r in items), next_cursor=next_cursor)
 
     @_db_thread

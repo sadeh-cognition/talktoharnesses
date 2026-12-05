@@ -185,35 +185,40 @@ def _upsert_turn(conversation_id: UUID, turn: Turn) -> None:
     )
 
 
+_ORDERED_ITEM_MODELS: tuple[type[MessageRecord | ToolRecord | PlanRecord], ...] = (
+    MessageRecord,
+    ToolRecord,
+    PlanRecord,
+)
+
+
 def _next_item_order_index(conversation_id: UUID, event_sequence: int) -> int:
-    """Conversation-wide canonical order shared by messages and tools.
+    """Conversation-wide canonical order shared by messages, tools, and plans.
 
     Follows ``event_sequence`` on fresh conversations and stays strictly above
-    any already-materialized (for instance copied) message or tool rows.
+    any already-materialized (for instance copied) item rows.
     """
-    last_message = (
-        MessageRecord.objects.filter(conversation_id=conversation_id)
-        .order_by("-order_index")
-        .values_list("order_index", flat=True)
-        .first()
-    )
-    last_tool = (
-        ToolRecord.objects.filter(conversation_id=conversation_id)
-        .order_by("-order_index")
-        .values_list("order_index", flat=True)
-        .first()
-    )
-    highest = max(int(last_message or 0), int(last_tool or 0))
+    highest = 0
+    for model in _ORDERED_ITEM_MODELS:
+        last = (
+            model.objects.filter(conversation_id=conversation_id)
+            .order_by("-order_index")
+            .values_list("order_index", flat=True)
+            .first()
+        )
+        if last is not None and int(last) > highest:
+            highest = int(last)
     return max(event_sequence, highest + 1)
 
 
-def _message_order_index(conversation_id: UUID, message_id: UUID, event_sequence: int) -> int:
-    """Conversation-wide message order from the event that first created it."""
-    existing = (
-        MessageRecord.objects.filter(message_id=message_id)
-        .values_list("order_index", flat=True)
-        .first()
-    )
+def _item_order_index(
+    model: type[MessageRecord | ToolRecord | PlanRecord],
+    conversation_id: UUID,
+    item_id: UUID,
+    event_sequence: int,
+) -> int:
+    """Preserve an item's existing ``order_index`` or allocate the next one."""
+    existing = model.objects.filter(pk=item_id).values_list("order_index", flat=True).first()
     return int(existing) if existing else _next_item_order_index(conversation_id, event_sequence)
 
 
@@ -254,7 +259,9 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
                     "text": payload.prompt,
                     "sequence": 0,
                     "created_at": ts,
-                    "order_index": _message_order_index(conversation_id, msg_id, event.sequence),
+                    "order_index": _item_order_index(
+                        MessageRecord, conversation_id, msg_id, event.sequence
+                    ),
                 },
             )
             TurnRecord.objects.filter(turn_id=payload.turn_id).update(user_message_id=msg_id)
@@ -321,8 +328,8 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
                 "sequence": 0,
                 "completed": False,
                 "created_at": ts,
-                "order_index": _message_order_index(
-                    conversation_id, payload.message_id, event.sequence
+                "order_index": _item_order_index(
+                    MessageRecord, conversation_id, payload.message_id, event.sequence
                 ),
             },
         )
@@ -373,17 +380,14 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
     if isinstance(payload, (PlanCreatedPayload, PlanUpdatedPayload)):
         _ensure_turn(conversation_id, payload.turn_id, at=ts)
         items = [item.model_dump(mode="json") for item in payload.items]
-        existing = PlanRecord.objects.filter(plan_id=payload.plan_id).first()
         PlanRecord.objects.update_or_create(
             plan_id=payload.plan_id,
             defaults={
                 "conversation_id": conversation_id,
                 "turn_id": payload.turn_id,
                 "items": items,
-                "order_index": (
-                    existing.order_index
-                    if existing
-                    else _next_item_order_index(conversation_id, event.sequence)
+                "order_index": _item_order_index(
+                    PlanRecord, conversation_id, payload.plan_id, event.sequence
                 ),
             },
         )
@@ -391,7 +395,6 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
 
     if isinstance(payload, ToolRequestedPayload):
         _ensure_turn(conversation_id, payload.turn_id, at=ts)
-        existing = ToolRecord.objects.filter(tool_id=payload.tool_id).first()
         ToolRecord.objects.update_or_create(
             tool_id=payload.tool_id,
             defaults={
@@ -400,10 +403,8 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
                 "tool_name": payload.tool_name,
                 "arguments": dict(payload.arguments),
                 "outcome": ToolOutcome.UNKNOWN.value,
-                "order_index": (
-                    existing.order_index
-                    if existing
-                    else _next_item_order_index(conversation_id, event.sequence)
+                "order_index": _item_order_index(
+                    ToolRecord, conversation_id, payload.tool_id, event.sequence
                 ),
             },
         )
