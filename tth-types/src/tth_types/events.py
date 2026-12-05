@@ -461,7 +461,7 @@ class RetentionExemptionChangedPayload(BaseModel):
 
 
 class TranscriptImportedPayload(BaseModel):
-    """Bounded notification that imported history was committed."""
+    """Bounded notification that imported or forked history was committed."""
 
     model_config = FROZEN
 

@@ -185,14 +185,41 @@ def _upsert_turn(conversation_id: UUID, turn: Turn) -> None:
     )
 
 
-def _message_order_index(message_id: UUID, event_sequence: int) -> int:
-    """Conversation-wide message order from the event that first created it."""
-    existing = (
-        MessageRecord.objects.filter(message_id=message_id)
-        .values_list("order_index", flat=True)
-        .first()
-    )
-    return int(existing) if existing else event_sequence
+_ORDERED_ITEM_MODELS: tuple[type[MessageRecord | ToolRecord | PlanRecord], ...] = (
+    MessageRecord,
+    ToolRecord,
+    PlanRecord,
+)
+
+
+def _next_item_order_index(conversation_id: UUID, event_sequence: int) -> int:
+    """Conversation-wide canonical order shared by messages, tools, and plans.
+
+    Follows ``event_sequence`` on fresh conversations and stays strictly above
+    any already-materialized (for instance copied) item rows.
+    """
+    highest = 0
+    for model in _ORDERED_ITEM_MODELS:
+        last = (
+            model.objects.filter(conversation_id=conversation_id)
+            .order_by("-order_index")
+            .values_list("order_index", flat=True)
+            .first()
+        )
+        if last is not None and int(last) > highest:
+            highest = int(last)
+    return max(event_sequence, highest + 1)
+
+
+def _item_order_index(
+    model: type[MessageRecord | ToolRecord | PlanRecord],
+    conversation_id: UUID,
+    item_id: UUID,
+    event_sequence: int,
+) -> int:
+    """Preserve an item's existing ``order_index`` or allocate the next one."""
+    existing = model.objects.filter(pk=item_id).values_list("order_index", flat=True).first()
+    return int(existing) if existing else _next_item_order_index(conversation_id, event_sequence)
 
 
 def _ensure_turn(conversation_id: UUID, turn_id: UUID, *, at: datetime) -> None:
@@ -232,7 +259,9 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
                     "text": payload.prompt,
                     "sequence": 0,
                     "created_at": ts,
-                    "order_index": _message_order_index(msg_id, event.sequence),
+                    "order_index": _item_order_index(
+                        MessageRecord, conversation_id, msg_id, event.sequence
+                    ),
                 },
             )
             TurnRecord.objects.filter(turn_id=payload.turn_id).update(user_message_id=msg_id)
@@ -299,7 +328,9 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
                 "sequence": 0,
                 "completed": False,
                 "created_at": ts,
-                "order_index": _message_order_index(payload.message_id, event.sequence),
+                "order_index": _item_order_index(
+                    MessageRecord, conversation_id, payload.message_id, event.sequence
+                ),
             },
         )
         return
@@ -349,21 +380,21 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
     if isinstance(payload, (PlanCreatedPayload, PlanUpdatedPayload)):
         _ensure_turn(conversation_id, payload.turn_id, at=ts)
         items = [item.model_dump(mode="json") for item in payload.items]
-        existing = PlanRecord.objects.filter(plan_id=payload.plan_id).first()
         PlanRecord.objects.update_or_create(
             plan_id=payload.plan_id,
             defaults={
                 "conversation_id": conversation_id,
                 "turn_id": payload.turn_id,
                 "items": items,
-                "order_index": existing.order_index if existing else event.sequence,
+                "order_index": _item_order_index(
+                    PlanRecord, conversation_id, payload.plan_id, event.sequence
+                ),
             },
         )
         return
 
     if isinstance(payload, ToolRequestedPayload):
         _ensure_turn(conversation_id, payload.turn_id, at=ts)
-        existing = ToolRecord.objects.filter(tool_id=payload.tool_id).first()
         ToolRecord.objects.update_or_create(
             tool_id=payload.tool_id,
             defaults={
@@ -372,7 +403,9 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
                 "tool_name": payload.tool_name,
                 "arguments": dict(payload.arguments),
                 "outcome": ToolOutcome.UNKNOWN.value,
-                "order_index": existing.order_index if existing else event.sequence,
+                "order_index": _item_order_index(
+                    ToolRecord, conversation_id, payload.tool_id, event.sequence
+                ),
             },
         )
         return
@@ -530,6 +563,11 @@ def sync_active_binding(state: ConversationState) -> None:
 def _recompute_derived_title(state: ConversationState) -> ConversationState:
     """Refresh ``title_derived`` from the earliest retained user message.
 
+    A conversation that began with copied turns (an import's or a fork's,
+    ``TurnRecord.copied``) is titled by the first prompt it received itself,
+    and by its earliest copied one until then: a fork starts under its
+    source's title and takes its own with its first turn.
+
     Writes the derived value back into aggregate JSON and copies
     ``display_title`` to the shell column so list, detail, search, and SSE
     observe one title. Native and manual titles are never rewritten.
@@ -537,7 +575,7 @@ def _recompute_derived_title(state: ConversationState) -> ConversationState:
     cid = state.conversation.id
     earliest = (
         MessageRecord.objects.filter(conversation_id=cid, role=MessageRole.USER.value)
-        .order_by("turn__order_index", "order_index", "message_id")
+        .order_by("turn__copied", "turn__order_index", "order_index", "message_id")
         .first()
     )
     derived = derive_title_from_user_message(earliest.text) if earliest is not None else None

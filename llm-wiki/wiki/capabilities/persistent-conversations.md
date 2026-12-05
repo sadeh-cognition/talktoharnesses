@@ -31,6 +31,7 @@ Clients can reconnect, page history, export transcripts, and resume work after p
 - [Submit turns and stream events](../requirements/submit-turns-and-stream-events.md)
 - [Queue and edit prompts](../requirements/queue-and-edit-prompts.md)
 - [Export and import transcripts](../requirements/export-and-import-transcripts.md)
+- [Fork conversations](../requirements/fork-conversations.md)
 
 ## Related
 

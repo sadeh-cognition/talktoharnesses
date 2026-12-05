@@ -724,6 +724,9 @@ class TurnProjection(BaseModel):
     started_at: UtcDateTime | None = None
     completed_at: UtcDateTime | None = None
     terminal_reason: str | None = None
+    # True for turns materialized from an import or fork's copied history,
+    # rather than turns this conversation ran itself.
+    copied: bool = False
 
 
 class MessageProjection(BaseModel):
@@ -736,6 +739,10 @@ class MessageProjection(BaseModel):
     sequence: int = 0
     interrupted: bool = False
     created_at: UtcDateTime
+    # Conversation-wide canonical order shared by messages and tools
+    # (``ToolProjection.order_index``). An imported or forked conversation's
+    # copied rows share one ``created_at``, so this preserves their order.
+    order_index: int = 0
 
 
 class ToolProjection(BaseModel):
@@ -749,6 +756,8 @@ class ToolProjection(BaseModel):
     exit_status: int | None = None
     paths: tuple[str, ...] = ()
     output_tail: str = ""
+    # Conversation-wide canonical order shared with messages (``MessageProjection.order_index``).
+    order_index: int = 0
 
 
 class PlanProjection(BaseModel):

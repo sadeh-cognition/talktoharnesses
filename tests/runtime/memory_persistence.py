@@ -60,6 +60,7 @@ from talktoharnesses.domain.approval_matching import (
     select_matching_rule,
 )
 from talktoharnesses.domain.enums import (
+    TERMINAL_TURN_STATUSES,
     ApprovalDecision,
     ApprovalRuleDecision,
     CommandStatus,
@@ -199,6 +200,8 @@ class MemoryPersistence:
         self.usage: dict[UUID, dict[UUID, TurnUsageProjection]] = {}
         # Retained item order for handoff export (message/tool id -> order_index).
         self.item_order_index: dict[UUID, dict[UUID, int]] = {}
+        # The turns an import or a fork copied in (``TurnRecord.copied``).
+        self.copied_turns: set[UUID] = set()
         # Phase 9 ownership / recovery doubles.
         self.ownership: dict[UUID, tuple[str, int, datetime]] = {}
         self.worker_leases: dict[str, dict[str, object]] = {}
@@ -924,9 +927,16 @@ class MemoryPersistence:
         conversation_id: UUID,
         *,
         owner_id: str | None = None,
+        ended_only: bool = False,
     ) -> HandoffDocument:
         if owner_id is not None:
             await self._require_owned(conversation_id, owner_id)
+        allowed_turns: set[UUID] | None = None
+        if ended_only:
+            turns = self.turns.get(conversation_id, {})
+            allowed_turns = {
+                turn_id for turn_id, turn in turns.items() if turn.status in TERMINAL_TURN_STATUSES
+            }
         turn_order = {
             turn_id: index
             for index, turn_id in enumerate(self.turn_order.get(conversation_id, []), start=1)
@@ -934,6 +944,8 @@ class MemoryPersistence:
         item_order = self.item_order_index.get(conversation_id, {})
         entries: list[HandoffMessage | HandoffTool] = []
         for index, message in enumerate(self.messages.get(conversation_id, {}).values(), start=1):
+            if allowed_turns is not None and message.turn_id not in allowed_turns:
+                continue
             entries.append(
                 HandoffMessage(
                     id=message.id,
@@ -946,6 +958,8 @@ class MemoryPersistence:
                 )
             )
         for index, tool in enumerate(self.tools.get(conversation_id, {}).values(), start=1):
+            if allowed_turns is not None and tool.turn_id not in allowed_turns:
+                continue
             entries.append(
                 HandoffTool(
                     **tool.model_dump(exclude={"full_output"}),
@@ -963,6 +977,21 @@ class MemoryPersistence:
         state = await self._require_owned(conversation_id, owner_id)
         handoff = await self.read_retained_handoff(conversation_id)
         return handoff, state.conversation.display_title
+
+    def _item_order(self, conversation_id: UUID, item_id: UUID) -> int:
+        """A message's or tool's place in the conversation's canonical order, 0 if unset."""
+        return self.item_order_index.get(conversation_id, {}).get(item_id, 0)
+
+    def _assign_item_order(self, conversation_id: UUID, item_id: UUID, event_sequence: int) -> int:
+        """Assign conversation-wide monotonic order above any already-retained items."""
+        item_order = self.item_order_index.setdefault(conversation_id, {})
+        existing = item_order.get(item_id)
+        if existing:
+            return existing
+        highest = max(item_order.values(), default=0)
+        assigned = max(event_sequence, highest + 1)
+        item_order[item_id] = assigned
+        return assigned
 
     async def commit_transcript_import(
         self,
@@ -1010,6 +1039,7 @@ class MemoryPersistence:
             )
             if turn_id not in order:
                 order.append(turn_id)
+            self.copied_turns.add(turn_id)
             for entry in entries:
                 item_order[entry.id] = entry.order_index
                 if isinstance(entry, HandoffMessage):
@@ -2110,7 +2140,12 @@ class MemoryPersistence:
                 for message in self.messages.get(conversation_id, {}).values()
                 if message.turn_id in selected_ids
             ),
-            key=lambda message: (message.created_at, message.id),
+            key=lambda message: (
+                order.get(message.turn_id, 0),
+                self._item_order(conversation_id, message.id),
+                message.created_at,
+                message.id,
+            ),
         )
         messages = tuple(
             MessageProjection(
@@ -2121,8 +2156,21 @@ class MemoryPersistence:
                 sequence=message.sequence,
                 interrupted=message.interrupted,
                 created_at=message.created_at,
+                order_index=self._item_order(conversation_id, message.id),
             )
             for message in selected_messages
+        )
+        selected_tools = sorted(
+            (
+                tool
+                for tool in self.tools.get(conversation_id, {}).values()
+                if tool.turn_id in selected_ids
+            ),
+            key=lambda tool: (
+                order.get(tool.turn_id, 0),
+                self._item_order(conversation_id, tool.id),
+                tool.id,
+            ),
         )
         tools = tuple(
             ToolProjection(
@@ -2134,9 +2182,9 @@ class MemoryPersistence:
                 exit_status=tool.exit_status,
                 paths=tool.paths,
                 output_tail=tool.output_tail,
+                order_index=self._item_order(conversation_id, tool.id),
             )
-            for tool in self.tools.get(conversation_id, {}).values()
-            if tool.turn_id in selected_ids
+            for tool in selected_tools
         )
         plans = tuple(
             PlanProjection(id=plan.id, turn_id=plan.turn_id, items=plan.items)
@@ -2280,6 +2328,9 @@ class MemoryPersistence:
             ):
                 continue
             for turn in self.turns.get(conversation_id, {}).values():
+                if turn.id in self.copied_turns:
+                    # Copied by an import or a fork: no run of this conversation's.
+                    continue
                 if query.before is not None and not (
                     turn.created_at < query.before
                     or (
@@ -2338,7 +2389,11 @@ class MemoryPersistence:
                 or state.conversation.deleted_at is not None
             ):
                 continue
-            created = [turn.created_at for turn in self.turns.get(conversation_id, {}).values()]
+            created = [
+                turn.created_at
+                for turn in self.turns.get(conversation_id, {}).values()
+                if turn.id not in self.copied_turns
+            ]
             summaries.append(
                 summarize_conversation_usage(
                     conversation_id,
@@ -2459,21 +2514,24 @@ class MemoryPersistence:
     ) -> Page[MessageProjection]:
         await self._require_owned(conversation_id, owner_id)
         page_size = clamp_page_limit(limit)
-        messages = list(self.messages.get(conversation_id, {}).values())
-        messages.sort(key=lambda m: (m.created_at, m.id), reverse=True)
+        messages = [
+            (self._item_order(conversation_id, message.id) or idx, message)
+            for idx, message in enumerate(self.messages.get(conversation_id, {}).values(), start=1)
+        ]
+        messages.sort(key=lambda item: (item[0], item[1].id), reverse=True)
         if cursor is not None:
             sort, item_id = decode_cursor(cursor)
-            sort_dt = datetime.fromisoformat(sort)
+            order_index = int(sort)
             messages = [
-                m
-                for m in messages
-                if m.created_at < sort_dt or (m.created_at == sort_dt and m.id < item_id)
+                item
+                for item in messages
+                if item[0] < order_index or (item[0] == order_index and item[1].id < item_id)
             ]
         page = messages[:page_size]
         next_cursor = None
         if len(messages) > page_size and page:
-            last = page[-1]
-            next_cursor = encode_cursor(sort=last.created_at.isoformat(), id=last.id)
+            order_index, last = page[-1]
+            next_cursor = encode_cursor(sort=str(order_index), id=last.id)
         return Page(
             items=tuple(
                 MessageProjection(
@@ -2484,8 +2542,9 @@ class MemoryPersistence:
                     sequence=m.sequence,
                     interrupted=m.interrupted,
                     created_at=m.created_at,
+                    order_index=self._item_order(conversation_id, m.id),
                 )
-                for m in page
+                for _, m in page
             ),
             next_cursor=next_cursor,
         )
@@ -2500,8 +2559,11 @@ class MemoryPersistence:
     ) -> Page[ToolProjection]:
         await self._require_owned(conversation_id, owner_id)
         page_size = clamp_page_limit(limit)
-        tools = list(enumerate(self.tools.get(conversation_id, {}).values(), start=1))
-        tools.reverse()
+        tools = [
+            (self._item_order(conversation_id, tool.id) or idx, tool)
+            for idx, tool in enumerate(self.tools.get(conversation_id, {}).values(), start=1)
+        ]
+        tools.sort(key=lambda item: (item[0], item[1].id), reverse=True)
         if cursor is not None:
             sort, item_id = decode_cursor(cursor)
             order_index = int(sort)
@@ -2526,6 +2588,7 @@ class MemoryPersistence:
                     exit_status=t.exit_status,
                     paths=t.paths,
                     output_tail=t.output_tail,
+                    order_index=self._item_order(conversation_id, t.id),
                 )
                 for _, t in page
             ),
@@ -2743,6 +2806,7 @@ class MemoryPersistence:
             started_at=turn.started_at,
             completed_at=turn.completed_at,
             terminal_reason=turn.terminal_reason,
+            copied=turn.id in self.copied_turns,
         )
 
     def _interaction_proj(self, interaction: PendingInteraction) -> InteractionProjection:
@@ -2829,6 +2893,7 @@ class MemoryPersistence:
                         text=payload.prompt,
                         created_at=event.timestamp,
                     )
+                    self._assign_item_order(conversation_id, msg_id, event.sequence)
             elif isinstance(payload, TurnStartedPayload):
                 existing = turns.get(payload.turn_id)
                 if existing is None:
@@ -2908,6 +2973,7 @@ class MemoryPersistence:
                     text="",
                     created_at=event.timestamp,
                 )
+                self._assign_item_order(conversation_id, payload.message_id, event.sequence)
             elif isinstance(payload, AssistantMessageCompletedPayload):
                 existing = messages.get(payload.message_id)
                 if existing is not None:
@@ -2948,6 +3014,7 @@ class MemoryPersistence:
                     arguments=dict(payload.arguments),
                     outcome=ToolOutcome.UNKNOWN,
                 )
+                self._assign_item_order(conversation_id, payload.tool_id, event.sequence)
             elif isinstance(payload, ToolCompletedPayload):
                 existing = tools.get(payload.tool_id)
                 base = existing or CanonicalToolResult(

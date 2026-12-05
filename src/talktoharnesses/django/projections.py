@@ -124,6 +124,7 @@ def turn_from_row(row: TurnRecord) -> TurnProjection:
         started_at=row.started_at,
         completed_at=row.completed_at,
         terminal_reason=row.terminal_reason,
+        copied=row.copied,
     )
 
 
@@ -171,6 +172,7 @@ def message_from_row(row: MessageRecord) -> MessageProjection:
         sequence=row.sequence,
         interrupted=row.interrupted,
         created_at=row.created_at,
+        order_index=row.order_index,
     )
 
 
@@ -186,6 +188,7 @@ def tool_from_row(row: ToolRecord) -> ToolProjection:
         exit_status=row.exit_status,
         paths=paths,
         output_tail=row.output_tail,
+        order_index=row.order_index,
     )
 
 

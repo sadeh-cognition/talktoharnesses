@@ -171,6 +171,9 @@ from .projections import (
     usage_from_row,
 )
 
+# Chunk size for bulk-inserting copied turns/messages/tools on import or fork.
+# Stays well below PostgreSQL's 65,535 bind-parameter limit per statement.
+_IMPORT_BULK_BATCH_SIZE = 500
 _SQLITE_SUPERVISOR_SLOT = "sqlite-supervisor"
 _ACTIVE_RECOVERY_STATUSES = (
     ConversationStatus.RUNNING.value,
@@ -1555,19 +1558,40 @@ class DjangoPersistence:
         conversation_id: UUID,
         *,
         owner_id: str | None = None,
+        ended_only: bool = False,
     ) -> HandoffDocument: ...
+
+    def _lock_owned_aggregate(self, conversation_id: UUID, owner_id: str) -> ConversationAggregate:
+        row = (
+            ConversationAggregate.objects.select_for_update()
+            .filter(
+                conversation_id=conversation_id,
+                owner_id=owner_id,
+                deleted_at__isnull=True,
+            )
+            .first()
+        )
+        if row is None:
+            raise not_found("conversation")
+        return row
 
     def _read_retained_handoff(
         self,
         conversation_id: UUID,
         owner_id: str | None = None,
+        ended_only: bool = False,
     ) -> HandoffDocument:
         if owner_id is not None:
-            self._require_owned_conversation(conversation_id, owner_id)
+            with transaction.atomic():
+                # Lock so every row read belongs to one committed version.
+                self._lock_owned_aggregate(conversation_id, owner_id)
+                return self._read_retained_handoff(conversation_id, None, ended_only=ended_only)
+        # A fork copies the turns that have ended, and nothing of the others.
+        rows: dict[str, Any] = {"conversation_id": conversation_id}
+        if ended_only:
+            rows["turn__status__in"] = [status.value for status in TERMINAL_TURN_STATUSES]
         entries: list[HandoffMessage | HandoffTool] = []
-        for message in MessageRecord.objects.filter(conversation_id=conversation_id).select_related(
-            "turn"
-        ):
+        for message in MessageRecord.objects.filter(**rows).select_related("turn"):
             entries.append(
                 HandoffMessage(
                     id=message.message_id,
@@ -1579,9 +1603,7 @@ class DjangoPersistence:
                     order_index=message.order_index,
                 )
             )
-        for tool in ToolRecord.objects.filter(conversation_id=conversation_id).select_related(
-            "turn"
-        ):
+        for tool in ToolRecord.objects.filter(**rows).select_related("turn"):
             # CanonicalToolResult owns the UTF-8-safe 2 KiB tail rule; full
             # output is dropped rather than handed to another harness.
             canonical = CanonicalToolResult(
@@ -1616,17 +1638,7 @@ class DjangoPersistence:
         conversation_id: UUID,
         owner_id: str,
     ) -> tuple[HandoffDocument, str]:
-        row = (
-            ConversationAggregate.objects.select_for_update()
-            .filter(
-                conversation_id=conversation_id,
-                owner_id=owner_id,
-                deleted_at__isnull=True,
-            )
-            .first()
-        )
-        if row is None:
-            raise not_found("conversation")
+        row = self._lock_owned_aggregate(conversation_id, owner_id)
         state = _load(ConversationState, row.state)
         return self._read_retained_handoff(conversation_id, None), state.conversation.display_title
 
@@ -1715,6 +1727,9 @@ class DjangoPersistence:
                 turn_order.append(entry.turn_id)
             turns[entry.turn_id].append(entry)
 
+        turn_rows: list[TurnRecord] = []
+        message_rows: list[MessageRecord] = []
+        tool_rows: list[ToolRecord] = []
         for turn_id in turn_order:
             entries = turns[turn_id]
             turn_order_index = entries[0].turn_order_index
@@ -1726,43 +1741,56 @@ class DjangoPersistence:
                 ),
                 None,
             )
-            TurnRecord.objects.create(
-                turn_id=turn_id,
-                conversation_id=conversation_id,
-                status=TurnStatus.COMPLETED.value,
-                user_message_id=user_message_id,
-                created_at=at,
-                started_at=at,
-                completed_at=at,
-                order_index=turn_order_index,
+            turn_rows.append(
+                TurnRecord(
+                    turn_id=turn_id,
+                    conversation_id=conversation_id,
+                    status=TurnStatus.COMPLETED.value,
+                    user_message_id=user_message_id,
+                    created_at=at,
+                    started_at=at,
+                    completed_at=at,
+                    order_index=turn_order_index,
+                    copied=True,
+                )
             )
             for entry in entries:
                 if isinstance(entry, HandoffMessage):
-                    MessageRecord.objects.create(
-                        message_id=entry.id,
-                        conversation_id=conversation_id,
-                        turn_id=turn_id,
-                        role=entry.role.value,
-                        text=entry.text,
-                        sequence=0,
-                        interrupted=entry.interrupted,
-                        completed=True,
-                        created_at=at,
-                        order_index=entry.order_index,
+                    message_rows.append(
+                        MessageRecord(
+                            message_id=entry.id,
+                            conversation_id=conversation_id,
+                            turn_id=turn_id,
+                            role=entry.role.value,
+                            text=entry.text,
+                            sequence=0,
+                            interrupted=entry.interrupted,
+                            completed=True,
+                            created_at=at,
+                            order_index=entry.order_index,
+                        )
                     )
                 else:
-                    ToolRecord.objects.create(
-                        tool_id=entry.id,
-                        conversation_id=conversation_id,
-                        turn_id=turn_id,
-                        tool_name=entry.tool_name,
-                        arguments=dict(entry.arguments),
-                        outcome=entry.outcome.value,
-                        exit_status=entry.exit_status,
-                        paths=list(entry.paths),
-                        output_tail=entry.output_tail,
-                        order_index=entry.order_index,
+                    tool_rows.append(
+                        ToolRecord(
+                            tool_id=entry.id,
+                            conversation_id=conversation_id,
+                            turn_id=turn_id,
+                            tool_name=entry.tool_name,
+                            arguments=dict(entry.arguments),
+                            outcome=entry.outcome.value,
+                            exit_status=entry.exit_status,
+                            paths=list(entry.paths),
+                            output_tail=entry.output_tail,
+                            order_index=entry.order_index,
+                        )
                     )
+        if turn_rows:
+            TurnRecord.objects.bulk_create(turn_rows, batch_size=_IMPORT_BULK_BATCH_SIZE)
+        if message_rows:
+            MessageRecord.objects.bulk_create(message_rows, batch_size=_IMPORT_BULK_BATCH_SIZE)
+        if tool_rows:
+            ToolRecord.objects.bulk_create(tool_rows, batch_size=_IMPORT_BULK_BATCH_SIZE)
 
     @_db_thread
     async def prepare_harness_switch(self, conversation_id: UUID) -> SwitchPreparation: ...
@@ -3425,13 +3453,13 @@ class DjangoPersistence:
         messages = tuple(
             message_from_row(message)
             for message in MessageRecord.objects.filter(turn_id__in=turn_ids).order_by(
-                "created_at", "message_id"
+                "turn__order_index", "order_index", "created_at", "message_id"
             )
         )
         tools = tuple(
             tool_from_row(tool)
             for tool in ToolRecord.objects.filter(turn_id__in=turn_ids).order_by(
-                "order_index", "tool_id"
+                "turn__order_index", "order_index", "tool_id"
             )
         )
         plans = tuple(
@@ -3546,6 +3574,9 @@ class DjangoPersistence:
             conversation_id__in=list(query.conversation_ids),
             conversation__owner_id=owner_id,
             conversation__deleted_at__isnull=True,
+            # The turns the conversations ran: one an import or a fork copied
+            # is their history, and no run of theirs.
+            copied=False,
         )
         if query.before is not None:
             keyset = models.Q(created_at__lt=query.before)
@@ -3641,7 +3672,8 @@ class DjangoPersistence:
             return ()
         turn_totals = {
             row["conversation_id"]: row
-            for row in TurnRecord.objects.filter(conversation_id__in=owned)
+            # Its own turns: the ones an import or a fork copied are not counted.
+            for row in TurnRecord.objects.filter(conversation_id__in=owned, copied=False)
             .values("conversation_id")
             .annotate(
                 turns=models.Count("turn_id"),
@@ -3753,15 +3785,15 @@ class DjangoPersistence:
         self._require_owned_conversation(conversation_id, owner_id)
         page_size = clamp_page_limit(limit)
         qs = MessageRecord.objects.filter(conversation_id=conversation_id).order_by(
-            "-created_at", "-message_id"
+            "-order_index", "-message_id"
         )
-        qs = apply_desc_datetime_cursor(qs, cursor, "created_at", "message_id")
+        qs = apply_desc_int_cursor(qs, cursor, "order_index", "message_id")
         rows = list(qs[: page_size + 1])
         items = rows[:page_size]
         next_cursor = None
         if len(rows) > page_size and items:
             last = items[-1]
-            next_cursor = encode_cursor(sort=last.created_at.isoformat(), id=last.message_id)
+            next_cursor = encode_cursor(sort=str(last.order_index), id=last.message_id)
         return Page(items=tuple(message_from_row(r) for r in items), next_cursor=next_cursor)
 
     @_db_thread

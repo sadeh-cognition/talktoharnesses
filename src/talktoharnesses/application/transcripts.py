@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from talktoharnesses.application.handoff import (
     HandoffDocument,
@@ -76,9 +76,11 @@ def handoff_to_transcript(handoff: HandoffDocument, title: str) -> TranscriptDoc
 def transcript_to_handoff(document: TranscriptDocument) -> HandoffDocument:
     """Allocate prospective local UUIDs and flatten turns into a handoff document."""
     entries: list[HandoffMessage | HandoffTool] = []
+    order_index = 0
     for turn_order_index, turn in enumerate(document.turns, start=1):
         turn_id = uuid4()
-        for order_index, entry in enumerate(turn.entries, start=1):
+        for entry in turn.entries:
+            order_index += 1
             if isinstance(entry, TranscriptMessage):
                 entries.append(
                     HandoffMessage(
@@ -106,6 +108,34 @@ def transcript_to_handoff(document: TranscriptDocument) -> HandoffDocument:
                         order_index=order_index,
                     )
                 )
+    return HandoffDocument(entries=tuple(entries))
+
+
+def copied_handoff(handoff: HandoffDocument) -> HandoffDocument:
+    """A conversation's retained handoff as another conversation's own
+    history, as a fork copies it: the same turns and entries in the same
+    order, under new ids, with turns and conversation-wide entries numbered
+    from 1 as an import numbers them.
+
+    System messages, which no transcript carries either, are left out; a
+    turn left with nothing is dropped. A tool retained before names were
+    limited gets its name limited, as an export does.
+    """
+    turns: dict[UUID, tuple[UUID, int]] = {}
+    entries: list[HandoffMessage | HandoffTool] = []
+    for entry in sorted(handoff.entries, key=handoff_sort_key):
+        if isinstance(entry, HandoffMessage) and entry.role is MessageRole.SYSTEM:
+            continue
+        turn_id, turn_order_index = turns.setdefault(entry.turn_id, (uuid4(), len(turns) + 1))
+        update: dict[str, object] = {
+            "id": uuid4(),
+            "turn_id": turn_id,
+            "turn_order_index": turn_order_index,
+            "order_index": len(entries) + 1,
+        }
+        if isinstance(entry, HandoffTool):
+            update["tool_name"] = limit_tool_name(entry.tool_name)
+        entries.append(entry.model_copy(update=update))
     return HandoffDocument(entries=tuple(entries))
 
 
