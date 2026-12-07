@@ -28,6 +28,7 @@ COMMITTED_MIGRATIONS = (
     "0009_model_calls",
     "0010_turn_copied",
     "0011_message_order_index",
+    "0012_command_claim_index",
 )
 
 

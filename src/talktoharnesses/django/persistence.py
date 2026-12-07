@@ -617,26 +617,35 @@ class DjangoPersistence:
         limit: int,
         lease_duration: float,
     ) -> tuple[ClaimedCommand, ...]:
-        now = _db_now()
-        lease_expires = now + timedelta(seconds=lease_duration)
-        query = CommandRecord.objects.filter(
-            models.Q(status=CommandStatus.ACCEPTED.value)
-            | models.Q(
-                status=CommandStatus.CLAIMED.value,
-                lease_expires_at__lt=now,
-                data__delivery_started_at=None,
+        # The poll reads the database clock with its candidates, so an idle
+        # poll is this one query; the claim index serves both status terms.
+        query = (
+            CommandRecord.objects.filter(
+                models.Q(status=CommandStatus.ACCEPTED.value)
+                | models.Q(
+                    status=CommandStatus.CLAIMED.value,
+                    lease_expires_at__lt=Now(),
+                    data__delivery_started_at=None,
+                )
             )
-        ).order_by("command_id")
+            .annotate(db_now=Now())
+            .order_by("command_id")
+        )
         if connection.vendor == "postgresql":
             query = query.select_for_update(skip_locked=True)
         else:
             query = query.select_for_update()
+        rows = list(query[:limit])
+        if not rows:
+            return ()
+        now = _db_datetime(getattr(rows[0], "db_now", None))
+        lease_expires = now + timedelta(seconds=lease_duration)
         claimed: list[ClaimedCommand] = []
         claimed_rows: list[CommandRecord] = []
         # Commands of one conversation share its ownership: it is settled
         # once per batch (a second claim would only renew the same lease).
         fences: dict[UUID, int | None] = {}
-        for row in query[:limit]:
+        for row in rows:
             if row.conversation_id not in fences:
                 fences[row.conversation_id] = self._acquire_conversation_owner(
                     row.conversation_id,

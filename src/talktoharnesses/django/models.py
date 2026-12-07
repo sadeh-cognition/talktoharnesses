@@ -621,6 +621,13 @@ class CommandRecord(models.Model):
                 name="talktoharnesses_unique_command_key",
             )
         ]
+        indexes = [
+            # The claim poll seeks its few accepted and claimed rows here
+            # instead of scanning every command ever accepted. Not a partial
+            # index: SQLite only matches a partial index's condition against
+            # literal values, and Django binds them as parameters.
+            models.Index(fields=["status", "command_id"], name="tth_command_claim_idx"),
+        ]
 
 
 class WorkerLeaseRecord(models.Model):
