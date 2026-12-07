@@ -76,6 +76,12 @@ class ConversationAggregate(models.Model):
                 fields=["status", "runtime_lease_expires_at"],
                 name="tth_conv_recovery_scan_idx",
             ),
+            # Every worker heartbeat renews, and every shutdown releases, the
+            # leases of one worker's conversations, in conversation order.
+            models.Index(
+                fields=["runtime_worker_id", "conversation_id"],
+                name="tth_conv_worker_idx",
+            ),
         ]
 
 
