@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -62,6 +62,24 @@ from talktoharnesses.domain.events import (
 )
 from talktoharnesses.domain.models import Turn, limit_tool_output_tail
 from talktoharnesses.domain.transitions import ConversationState
+
+
+def upsert_row(
+    model: type[models.Model], key: str, value: object, defaults: Mapping[str, Any]
+) -> None:
+    """Insert the row whose ``key`` is ``value``, or update its ``defaults`` columns.
+
+    Stores what ``update_or_create`` would, in one INSERT ... ON CONFLICT DO
+    UPDATE instead of a savepoint, a locking read of the row and a second
+    write. Columns outside ``defaults`` keep their stored values.
+    """
+    model._default_manager.bulk_create(
+        [model(**{key: value, **defaults})],
+        update_conflicts=True,
+        unique_fields=(key,),
+        update_fields=tuple(defaults),
+    )
+
 
 # Payloads that never change searchable text (title, message text, tool names,
 # arguments, paths, output tails). A batch made only of these skips the
@@ -512,9 +530,11 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
 
     if isinstance(payload, ReasoningStartedPayload):
         _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
-        ReasoningRecord.objects.update_or_create(
-            reasoning_id=payload.reasoning_id,
-            defaults={
+        upsert_row(
+            ReasoningRecord,
+            "reasoning_id",
+            payload.reasoning_id,
+            {
                 "conversation_id": conversation_id,
                 "turn_id": payload.turn_id,
                 "text": "",
@@ -581,9 +601,11 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
         return
 
     if isinstance(payload, InteractionRequestedPayload):
-        InteractionRecord.objects.update_or_create(
-            interaction_id=payload.interaction_id,
-            defaults={
+        upsert_row(
+            InteractionRecord,
+            "interaction_id",
+            payload.interaction_id,
+            {
                 "conversation_id": conversation_id,
                 "turn_id": payload.turn_id,
                 "kind": payload.kind.value,
@@ -616,9 +638,11 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
         return
 
     if isinstance(payload, ActivityStartedPayload):
-        ActivityRecord.objects.update_or_create(
-            activity_id=payload.activity_id,
-            defaults={
+        upsert_row(
+            ActivityRecord,
+            "activity_id",
+            payload.activity_id,
+            {
                 "conversation_id": conversation_id,
                 "parent_turn_id": payload.parent_turn_id,
                 "parent_activity_id": payload.parent_activity_id,
@@ -641,9 +665,11 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
 
     if isinstance(payload, UsageUpdatedPayload) and payload.turn_id is not None:
         _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
-        UsageRecordRow.objects.update_or_create(
-            turn_id=payload.turn_id,
-            defaults={
+        upsert_row(
+            UsageRecordRow,
+            "turn_id",
+            payload.turn_id,
+            {
                 "conversation_id": conversation_id,
                 "input_tokens": payload.input_tokens,
                 "output_tokens": payload.output_tokens,
@@ -654,9 +680,11 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
         return
 
     if isinstance(payload, CostUpdatedPayload) and payload.turn_id is not None:
-        UsageRecordRow.objects.update_or_create(
-            turn_id=payload.turn_id,
-            defaults={
+        upsert_row(
+            UsageRecordRow,
+            "turn_id",
+            payload.turn_id,
+            {
                 "conversation_id": conversation_id,
                 "cost": payload.cost,
                 "currency": payload.currency,
@@ -678,9 +706,11 @@ def sync_active_binding(state: ConversationState) -> None:
     ConversationBindingRecord.objects.filter(conversation_id=cid, is_active=True).exclude(
         binding_id=binding.id
     ).update(is_active=False, closed_at=state.conversation.updated_at)
-    ConversationBindingRecord.objects.update_or_create(
-        binding_id=binding.id,
-        defaults={
+    upsert_row(
+        ConversationBindingRecord,
+        "binding_id",
+        binding.id,
+        {
             "conversation_id": cid,
             "kind": binding.kind.value,
             "configuration": binding.configuration.model_dump(mode="json"),
@@ -716,9 +746,10 @@ def _recompute_derived_title(state: ConversationState) -> ConversationState:
     earliest = (
         MessageRecord.objects.filter(conversation_id=cid, role=MessageRole.USER.value)
         .order_by("turn__copied", "turn__order_index", "order_index", "message_id")
+        .values_list("text", flat=True)
         .first()
     )
-    derived = derive_title_from_user_message(earliest.text) if earliest is not None else None
+    derived = derive_title_from_user_message(earliest) if earliest is not None else None
     if derived == state.conversation.title_derived:
         return state
     conversation = state.conversation.model_copy(update={"title_derived": derived})
@@ -752,9 +783,11 @@ def _refresh_search_document(state: ConversationState) -> None:
         tool_paths=[str(p) for _, _, paths, _ in tools for p in (paths or [])],
         tool_output_tails=[tail for _, _, _, tail in tools if tail],
     )
-    SearchDocument.objects.update_or_create(
-        conversation_id=cid,
-        defaults={
+    upsert_row(
+        SearchDocument,
+        "conversation_id",
+        cid,
+        {
             "owner_id": state.conversation.owner_id,
             "normalized_text": fields.normalized_text,
             "search_title": fields.search_title,

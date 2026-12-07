@@ -240,13 +240,41 @@ def test_materialize_usage_preserves_cost_currency() -> None:
         ),
     )
 
-    materialize_projections(state, events)
+    with CaptureQueriesContext(connection) as queries:
+        materialize_projections(state, events)
 
     usage = UsageRecordRow.objects.get(turn_id=turn_id)
     assert usage.input_tokens == 10
     assert usage.cached_input_tokens == 2
     assert usage.cost == "0.0123"
     assert usage.currency == "USD"
+    # Each event is one upsert: no savepoint and no locking read first.
+    usage_statements = [
+        query["sql"]
+        for query in queries.captured_queries
+        if "talktoharnesses_usage" in query["sql"]
+    ]
+    assert len(usage_statements) == 2
+    assert all(sql.lstrip().upper().startswith("INSERT") for sql in usage_statements)
+    assert not [q for q in queries.captured_queries if q["sql"].upper().startswith("SAVEPOINT")]
+
+    # A later token update leaves the cost it does not carry as it was.
+    later = events[0].model_copy(
+        update={
+            "sequence": 3,
+            "payload": UsageUpdatedPayload(
+                turn_id=turn_id,
+                input_tokens=20,
+                output_tokens=9,
+                total_tokens=29,
+                cached_input_tokens=4,
+            ),
+        }
+    )
+    materialize_projections(state, (later,))
+    usage = UsageRecordRow.objects.get(turn_id=turn_id)
+    assert (usage.input_tokens, usage.total_tokens) == (20, 29)
+    assert (usage.cost, usage.currency) == ("0.0123", "USD")
 
 
 def _running_turn(
