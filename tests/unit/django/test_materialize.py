@@ -18,6 +18,7 @@ from talktoharnesses.django.models import (
     MessageRecord,
     PlanRecord,
     ReasoningRecord,
+    SearchDocument,
     ToolRecord,
     TurnRecord,
     UsageRecordRow,
@@ -440,3 +441,37 @@ def test_transcript_import_materializes_active_binding() -> None:
     )
     assert binding_row.is_active is True
     assert binding_row.kind == state.binding.kind.value
+
+
+def _search_text(conversation_id: UUID) -> str:
+    return SearchDocument.objects.get(conversation_id=conversation_id).normalized_text
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_running_turns_text_is_indexed_when_the_turn_ends() -> None:
+    persistence = DjangoPersistence()
+    state, turn_id = _running_turn(persistence)
+    cid = state.conversation.id
+    message_id, tool_id = uuid4(), uuid4()
+
+    with CaptureQueriesContext(connection) as queries:
+        state = _commit(
+            persistence,
+            state,
+            [
+                AssistantMessageStartedPayload(turn_id=turn_id, message_id=message_id),
+                AssistantMessageCompletedPayload(
+                    turn_id=turn_id, message_id=message_id, text="zebracrossing"
+                ),
+                ToolRequestedPayload(
+                    turn_id=turn_id, tool_id=tool_id, tool_name="shell", arguments={}
+                ),
+            ],
+        )
+    # Mid-turn completions leave the search document for the turn's end.
+    assert not [q for q in queries.captured_queries if "search_document" in q["sql"]]
+    assert "zebracrossing" not in _search_text(cid)
+    assert "stream please" in _search_text(cid)
+
+    _commit(persistence, state, [TurnCompletedPayload(turn_id=turn_id)])
+    assert "zebracrossing" in _search_text(cid)

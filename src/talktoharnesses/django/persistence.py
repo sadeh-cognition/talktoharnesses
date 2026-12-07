@@ -2204,7 +2204,7 @@ class DjangoPersistence:
         ConversationEventRecord.objects.filter(
             conversation_id=conversation_id, turn_id__in=expired
         ).delete()
-        materialize_projections(state, events)
+        materialize_projections(state, events, history_removed=True)
         return PruneResult(
             conversation_id=conversation_id,
             owner_id=state.conversation.owner_id,

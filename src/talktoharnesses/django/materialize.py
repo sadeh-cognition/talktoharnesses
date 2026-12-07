@@ -32,6 +32,7 @@ from talktoharnesses.domain.events import (
     AssistantMessageDeltaPayload,
     AssistantMessageStartedPayload,
     ConversationEvent,
+    ConversationTitleUpdatedPayload,
     CostUpdatedPayload,
     HarnessSwitchedPayload,
     InteractionDraftUpdatedPayload,
@@ -81,35 +82,28 @@ def upsert_row(
     )
 
 
-# Payloads that never change searchable text (title, message text, tool names,
-# arguments, paths, output tails). A batch made only of these skips the
-# O(history) search-document rebuild; the next text-bearing event (message or
-# tool completion, turn end, title change, transcript import) rebuilds it.
-_SEARCH_NEUTRAL_PAYLOADS: tuple[type[object], ...] = (
-    AssistantMessageStartedPayload,
-    AssistantMessageDeltaPayload,
-    ReasoningStartedPayload,
-    ReasoningDeltaPayload,
-    ReasoningCompletedPayload,
-    PlanCreatedPayload,
-    PlanUpdatedPayload,
-    ToolStartedPayload,
-    ToolOutputDeltaPayload,
-    ActivityStartedPayload,
-    ActivityCompletedPayload,
-    UsageUpdatedPayload,
-    CostUpdatedPayload,
-    InteractionRequestedPayload,
-    InteractionDraftUpdatedPayload,
-    InteractionResolvedPayload,
-    TurnStartedPayload,
+# Payloads after which the search document is rebuilt. The rebuild reads every
+# message and tool of the conversation, so a running turn's messages and tools
+# are indexed once, when it ends, rather than on each completion: search does
+# not see a turn's text until then. A queued prompt is indexed (and titles the
+# conversation) at once, as are title changes and imported transcripts.
+# Eventless commits (snapshots, imports) and pruned history rebuild too.
+_SEARCH_TEXT_PAYLOADS: tuple[type[object], ...] = (
+    TurnQueuedPayload,
+    TurnCompletedPayload,
+    TurnInterruptedPayload,
+    TurnFailedPayload,
+    TurnOutcomeUnknownPayload,
+    TurnCancelledPayload,
+    ConversationTitleUpdatedPayload,
+    TranscriptImportedPayload,
 )
 
 
 def _touches_search_text(events: Sequence[ConversationEvent]) -> bool:
     if not events:
         return True
-    return any(not isinstance(event.payload, _SEARCH_NEUTRAL_PAYLOADS) for event in events)
+    return any(isinstance(event.payload, _SEARCH_TEXT_PAYLOADS) for event in events)
 
 
 # Payloads that introduce or change the active binding row (session
@@ -134,6 +128,8 @@ def _touches_binding(events: Sequence[ConversationEvent]) -> bool:
 def materialize_projections(
     state: ConversationState,
     events: Sequence[ConversationEvent],
+    *,
+    history_removed: bool = False,
 ) -> None:
     """Upsert history rows for one commit.
 
@@ -142,7 +138,9 @@ def materialize_projections(
     the projection is incremental: every interaction, activity, and binding
     mutation emits an event, so ``_apply_event`` and ``_touches_binding`` cover
     them. Without events (snapshot save, transcript import) the full state is
-    synced instead.
+    synced instead. ``history_removed`` marks a commit that deleted turns
+    without an event saying so (retention), so search and the derived title
+    drop their text.
     """
     cid = state.conversation.id
 
@@ -171,7 +169,7 @@ def materialize_projections(
 
     if _touches_binding(events):
         sync_active_binding(state)
-    if _touches_search_text(events):
+    if history_removed or _touches_search_text(events):
         _refresh_search_document(_recompute_derived_title(state))
 
 

@@ -3075,3 +3075,11 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   [Persistent conversations](capabilities/persistent-conversations.md),
   [Product overview](maps/product-overview.md),
   [Requirements by status](maps/requirements-by-status.md) and the index.
+
+## [2026-12-07] update | Index a turn's text when it ends
+
+- A conversation's search document is now rebuilt when a turn is queued or
+  ends, on title changes, transcript imports and retention pruning, instead of
+  on every tool and assistant-message completion: each rebuild reads the whole
+  conversation. Search finds a running turn's replies and tools once it ends.
+- Pages: [Search conversations](requirements/search-conversations.md).
