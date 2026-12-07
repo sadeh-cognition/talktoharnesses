@@ -63,22 +63,6 @@ def test_materialize_reasoning_tool_plan_and_terminal_branches() -> None:
     tool_id = uuid4()
     plan_id = uuid4()
 
-    # Missing aggregate short-circuits.
-    materialize_projections(
-        idle_state(),
-        (
-            ConversationEvent(
-                conversation_id=uuid4(),
-                sequence=1,
-                timestamp=now,
-                type="turn_completed",
-                payload=TurnCompletedPayload(
-                    turn_id=turn_id, terminal_reason="end_turn", has_assistant_message=False
-                ),
-            ),
-        ),
-    )
-
     seq = 1
 
     def ev(type_: str, payload: object) -> ConversationEvent:

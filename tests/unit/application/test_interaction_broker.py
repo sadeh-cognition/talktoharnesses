@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from tests.runtime.memory_persistence import MemoryPersistence
@@ -385,7 +385,7 @@ class _CountingSnapshots(MemoryPersistence):
 
 
 @pytest.mark.asyncio
-async def test_interrupt_cancels_only_open_interactions_reading_once_per_cancellation() -> None:
+async def test_interrupt_cancels_only_open_interactions_reading_snapshot_once() -> None:
     p = _CountingSnapshots()
     publisher = RecordingPublisher()
     _service, cid, turn_id = await _seed_running_turn(p)
@@ -408,9 +408,9 @@ async def test_interrupt_cancels_only_open_interactions_reading_once_per_cancell
 
     await broker.cancel_open_for_interrupt(cid)
 
-    # One read to find the open ones, one more per further cancellation; the
-    # closed interaction costs nothing.
-    assert p.worker_snapshots == 2
+    # One read to find the open ones; each winning cancellation carries its own
+    # committed state forward and the closed interaction costs nothing.
+    assert p.worker_snapshots == 1
     resolved = [
         event.payload.interaction_id  # type: ignore[attr-defined]
         for event in publisher.events
@@ -421,4 +421,60 @@ async def test_interrupt_cancels_only_open_interactions_reading_once_per_cancell
     assert all(
         after.interactions[i.id].status is InteractionStatus.CANCELLED
         for i in (closed, first, second)
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolve_manual_race_loser_publishes_winning_event() -> None:
+    """When another writer resolves first after ``resolve_manual`` reads the
+    snapshot, the loser must publish the winning stored event, not its own
+    uncommitted rejection."""
+
+    class _RacingPersistence(MemoryPersistence):
+        def __init__(self, interaction_id: UUID) -> None:
+            super().__init__()
+            self.winning_broker: InteractionBroker | None = None
+            self._interaction_id = interaction_id
+            self._raced = True
+
+        async def get_snapshot(self, conversation_id: UUID, owner_id: str) -> ConversationState:
+            snap = await super().get_snapshot(conversation_id, owner_id)
+            if not self._raced and self.winning_broker is not None:
+                self._raced = True
+                # Commit a winning DENY before the caller reaches commit_interaction_resolution.
+                await self.winning_broker.resolve_manual(
+                    owner_id,
+                    conversation_id,
+                    self._interaction_id,
+                    decision=ApprovalDecision.DENY,
+                )
+            return snap
+
+    winner_publisher = RecordingPublisher()
+    loser_publisher = RecordingPublisher()
+    iid = uuid4()
+    p = _RacingPersistence(iid)
+    winner_broker = InteractionBroker(p, winner_publisher, clock=_now)
+    p.winning_broker = winner_broker
+    loser_broker = InteractionBroker(p, loser_publisher, clock=_now)
+    _service, cid, turn_id = await _seed_running_turn(p)
+    interaction = _interaction(cid, turn_id, argv=("git", "push")).model_copy(update={"id": iid})
+    p._raced = True
+    await winner_broker.accept_request(cid, interaction)
+    winner_publisher.events.clear()
+    p._raced = False
+
+    await loser_broker.resolve_manual(
+        "owner",
+        cid,
+        iid,
+        decision=ApprovalDecision.ALLOW_ONCE,
+    )
+
+    resolved_events = [e for e in loser_publisher.events if e.type == "interaction_resolved"]
+    assert len(resolved_events) == 1
+    assert resolved_events[0].payload.decision is ApprovalDecision.DENY  # type: ignore[attr-defined]
+    assert (
+        resolved_events[0].event_id
+        == [e for e in winner_publisher.events if e.type == "interaction_resolved"][0].event_id
     )

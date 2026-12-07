@@ -18,8 +18,8 @@ from talktoharnesses.django.models import ConversationAggregate
 from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.domain.events import ReasoningStartedPayload
 
-# The blob as a selected column; a JSON key read of it is inside parentheses.
-_STATE_COLUMN = re.compile(r'(?<!\()"talktoharnesses_conversation"\."state"')
+# Any reference to the state blob in a SELECT (including JSON key extracts).
+_STATE_COLUMN = re.compile(r'"talktoharnesses_conversation"\."state"')
 
 
 def _statements(queries: CaptureQueriesContext) -> list[str]:
@@ -126,3 +126,37 @@ def test_lease_release_reads_lease_columns_only() -> None:
         3,
     )
     assert _reads_state(queries) == []
+
+
+@pytest.mark.django_db(transaction=True)
+def test_subsecond_lease_acquired_by_db_now_passes_fenced_commit() -> None:
+    """``_db_now()`` and ``Now()`` must agree on sub-second precision so a short
+    lease does not appear immediately expired on SQLite."""
+    from uuid import uuid4
+
+    from talktoharnesses.domain import submit_turn
+    from talktoharnesses.domain.transitions import append_events
+
+    persistence = DjangoPersistence()
+    state = idle_state("owner")
+    async_to_sync(persistence.save_snapshot)(state)
+    queued = submit_turn(state, prompt="fast", idempotency_key="k-subsec", now=NOW)
+    assert queued.command is not None
+    async_to_sync(persistence.accept_command)(queued.command)
+
+    claimed = async_to_sync(persistence.claim_commands)("w-subsec", 1, lease_duration=0.5)
+    assert len(claimed) == 1
+    fence = claimed[0].fence
+
+    next_state, events = append_events(
+        state, NOW, [ReasoningStartedPayload(turn_id=uuid4(), reasoning_id=uuid4())]
+    )
+    # Must succeed without STALE_OWNER even with a 0.5s lease on SQLite.
+    async_to_sync(persistence.commit_event_batch)(
+        state.conversation.id,
+        state.conversation.version,
+        next_state,
+        events,
+        worker_id="w-subsec",
+        fence=fence,
+    )

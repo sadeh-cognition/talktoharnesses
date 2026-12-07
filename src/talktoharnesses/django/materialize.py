@@ -33,6 +33,7 @@ from talktoharnesses.domain.events import (
     AssistantMessageStartedPayload,
     ConversationEvent,
     CostUpdatedPayload,
+    HarnessSwitchedPayload,
     InteractionDraftUpdatedPayload,
     InteractionRequestedPayload,
     InteractionResolvedPayload,
@@ -41,6 +42,9 @@ from talktoharnesses.domain.events import (
     ReasoningCompletedPayload,
     ReasoningDeltaPayload,
     ReasoningStartedPayload,
+    SessionResumedPayload,
+    SessionRotatedPayload,
+    SessionStartedPayload,
     ToolCompletedPayload,
     ToolFailedPayload,
     ToolOutputDeltaPayload,
@@ -89,33 +93,37 @@ def _touches_search_text(events: Sequence[ConversationEvent]) -> bool:
     return any(not isinstance(event.payload, _SEARCH_NEUTRAL_PAYLOADS) for event in events)
 
 
+# Payloads that change the active binding row (session start/resume/rotate and
+# harness switch). Eventless commits (snapshot save, mode change, import) sync
+# the binding too; all other event batches leave binding history untouched.
+_BINDING_PAYLOADS: tuple[type[object], ...] = (
+    SessionStartedPayload,
+    SessionResumedPayload,
+    SessionRotatedPayload,
+    HarnessSwitchedPayload,
+)
+
+
+def _touches_binding(events: Sequence[ConversationEvent]) -> bool:
+    if not events:
+        return True
+    return any(isinstance(event.payload, _BINDING_PAYLOADS) for event in events)
+
+
 def materialize_projections(
     state: ConversationState,
     events: Sequence[ConversationEvent],
-    *,
-    aggregate_locked: bool = False,
-    binding_changed: bool = True,
 ) -> None:
     """Upsert history rows for one commit.
 
     Shell columns on ``ConversationAggregate`` are written by the caller's
     aggregate store, so only projection rows are touched here. With events,
-    the projection is incremental: every interaction and activity mutation
-    emits an event, so ``_apply_event`` covers them. Without events (snapshot
-    save, transcript import) the full state is synced instead.
-
-    ``aggregate_locked`` says the caller holds the aggregate row in this
-    transaction, so its existence need not be checked again.
-    ``binding_changed=False`` says the aggregate's binding is the one the
-    previous commit stored, so the binding history rows are already in step.
+    the projection is incremental: every interaction, activity, and binding
+    mutation emits an event, so ``_apply_event`` and ``_touches_binding`` cover
+    them. Without events (snapshot save, transcript import) the full state is
+    synced instead.
     """
-    conversation = state.conversation
-    cid = conversation.id
-    if (
-        not aggregate_locked
-        and not ConversationAggregate.objects.filter(conversation_id=cid).exists()
-    ):
-        return
+    cid = state.conversation.id
 
     # Turn rows this commit has written or seen, so item events need not
     # check for them again.
@@ -140,7 +148,7 @@ def materialize_projections(
     else:
         _sync_interactions_and_activities(state)
 
-    if binding_changed:
+    if _touches_binding(events):
         sync_active_binding(state)
     if _touches_search_text(events):
         _refresh_search_document(_recompute_derived_title(state))

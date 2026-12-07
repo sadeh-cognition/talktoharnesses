@@ -10,7 +10,6 @@ from uuid import UUID, uuid4
 
 from asgiref.sync import sync_to_async
 from django.db import connection, models, transaction
-from django.db.models.fields.json import KeyTransform
 from django.db.models.functions import Now, StrIndex, Substr
 from django.utils.dateparse import parse_datetime
 from pydantic import BaseModel
@@ -310,7 +309,7 @@ def _db_now() -> datetime:
         cursor.execute(
             "SELECT statement_timestamp()"
             if connection.vendor == "postgresql"
-            else "SELECT CURRENT_TIMESTAMP"
+            else "SELECT STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW')"
         )
         value = cursor.fetchone()[0]
     return _db_datetime(value)
@@ -340,6 +339,13 @@ _LEASE_COLUMNS = (
     "runtime_lease_expires_at",
 )
 
+_COMMIT_COLUMNS = (
+    *_LEASE_COLUMNS,
+    "version",
+    "next_event_sequence",
+    "deleted_at",
+)
+
 
 def _locked_leases() -> models.QuerySet[ConversationAggregate]:
     """Locked aggregate rows with only their lease columns, for owner checks
@@ -348,24 +354,9 @@ def _locked_leases() -> models.QuerySet[ConversationAggregate]:
 
 
 def _locked_for_commit() -> models.QuerySet[ConversationAggregate]:
-    """Locked aggregate rows for a commit, which rewrites the state blob but
-    reads only its binding (``stored_binding``), not the whole blob."""
-    return (
-        _locked_aggregates()
-        .defer("state")
-        .annotate(stored_binding=KeyTransform("binding", "state"))
-    )
-
-
-def _binding_changed(row: ConversationAggregate, state: ConversationState) -> bool:
-    """Whether ``state`` carries another binding than the row stores (read
-    before the row is overwritten)."""
-    if hasattr(row, "stored_binding"):
-        stored = row.stored_binding
-    else:
-        stored = row.state.get("binding") if isinstance(row.state, dict) else None
-    new = state.binding.model_dump(mode="json") if state.binding is not None else None
-    return stored != new
+    """Locked aggregate rows with only the columns commit checks need:
+    neither the state blob nor unused shell columns are read."""
+    return _locked_aggregates().only(*_COMMIT_COLUMNS)
 
 
 def _upsert_command_rows(conversation_id: UUID, commands: Sequence[Command]) -> None:
@@ -403,10 +394,11 @@ def _stale_owner(*, conversation_id: UUID | None = None) -> DomainError:
     return DomainError(ErrorCode.STALE_OWNER, "stale conversation owner", details=details)
 
 
-def mark_processes_orphaned(conversation_id: UUID, *, now: datetime) -> None:
+def mark_processes_orphaned(conversation_ids: UUID | Collection[UUID], *, now: datetime) -> None:
     """Mark starting/running process incarnations orphaned on takeover."""
+    ids = (conversation_ids,) if isinstance(conversation_ids, UUID) else conversation_ids
     RuntimeProcess.objects.filter(
-        conversation_id=conversation_id,
+        conversation_id__in=ids,
         status__in=(ProcessStatus.STARTING.value, ProcessStatus.RUNNING.value),
     ).update(status=ProcessStatus.ORPHANED.value, orphaned_at=now)
 
@@ -577,7 +569,7 @@ class DjangoPersistence:
         row = ConversationAggregate.objects.select_for_update().filter(conversation_id=cid).first()
         if row is None:
             ConversationAggregate.objects.create(**self._aggregate_values(state))
-            materialize_projections(state, (), aggregate_locked=True)
+            materialize_projections(state, ())
             return state
         expected = state.conversation.version - 1
         if row.version != expected:
@@ -585,7 +577,7 @@ class DjangoPersistence:
                 return state
             raise _conflict(expected, row.version)
         self._store_aggregate(row, state)
-        materialize_projections(state, (), aggregate_locked=True)
+        materialize_projections(state, ())
         return state
 
     @_db_thread
@@ -874,7 +866,6 @@ class DjangoPersistence:
         row = self._lock_aggregate_for_commit(
             conversation_id, expected_version, state, events, worker_id, fence, locked_row
         )
-        binding_changed = _binding_changed(row, state)
         self._store_aggregate(row, state)
         if process is not None:
             process_row, _ = RuntimeProcess.objects.update_or_create(
@@ -909,9 +900,7 @@ class DjangoPersistence:
         _upsert_command_rows(conversation_id, commands)
         from talktoharnesses.django.materialize import materialize_projections
 
-        materialize_projections(
-            state, events, aggregate_locked=True, binding_changed=binding_changed
-        )
+        materialize_projections(state, events)
         return events
 
     @_db_thread
@@ -1793,7 +1782,7 @@ class DjangoPersistence:
         _insert_events(cid, events, state)
         from talktoharnesses.django.materialize import materialize_projections
 
-        materialize_projections(state, events, aggregate_locked=True)
+        materialize_projections(state, events)
         return events
 
     def _materialize_imported_handoff(
@@ -2172,7 +2161,7 @@ class DjangoPersistence:
         ConversationEventRecord.objects.filter(
             conversation_id=conversation_id, turn_id__in=expired
         ).delete()
-        materialize_projections(state, events, aggregate_locked=True)
+        materialize_projections(state, events)
         return PruneResult(
             conversation_id=conversation_id,
             owner_id=state.conversation.owner_id,
@@ -2729,10 +2718,7 @@ class DjangoPersistence:
         # orphan their processes and abandon their open attempts, then open
         # one attempt each and move their leases.
         taken_ids = [row.conversation_id for row, _ in taken]
-        RuntimeProcess.objects.filter(
-            conversation_id__in=taken_ids,
-            status__in=(ProcessStatus.STARTING.value, ProcessStatus.RUNNING.value),
-        ).update(status=ProcessStatus.ORPHANED.value, orphaned_at=now)
+        mark_processes_orphaned(taken_ids, now=now)
         RecoveryAttemptRecord.objects.filter(
             conversation_id__in=taken_ids,
             result__isnull=True,
@@ -4085,25 +4071,17 @@ class DjangoPersistence:
                 raise not_found("conversation")
             if row.deleted_at is not None and state.conversation.deleted_at is None:
                 raise not_found("conversation")
-        if row.version != expected_version:
-            raise _conflict(expected_version, row.version)
-        if state.conversation.id != conversation_id:
-            raise DomainError(ErrorCode.INVALID_STATE, "aggregate belongs to another conversation")
         if state.conversation.owner_id != owner_id:
             raise not_found("conversation")
 
-        expected_sequence = row.next_event_sequence
-        for event in events:
-            if event.conversation_id != conversation_id or event.sequence != expected_sequence:
-                raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "event sequence conflict")
-            expected_sequence += 1
-        if state.conversation.next_event_sequence != expected_sequence:
-            raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "aggregate sequence conflict")
-
-        binding_changed = _binding_changed(row, state)
-        self._store_aggregate(row, state)
-        _insert_events(conversation_id, events, state)
-        _upsert_command_rows(conversation_id, commands)
+        committed = self._commit_batch(
+            conversation_id,
+            expected_version,
+            state,
+            events,
+            commands=commands,
+            locked_row=row,
+        )
         if interaction_answers:
             # An answer already stored stays as it is.
             InteractionAnswerRecord.objects.bulk_create(
@@ -4117,12 +4095,7 @@ class DjangoPersistence:
                 ],
                 ignore_conflicts=True,
             )
-        from talktoharnesses.django.materialize import materialize_projections
-
-        materialize_projections(
-            state, events, aggregate_locked=True, binding_changed=binding_changed
-        )
-        return events
+        return committed
 
     def _require_owned_conversation(self, conversation_id: UUID, owner_id: str) -> None:
         exists = ConversationAggregate.objects.filter(

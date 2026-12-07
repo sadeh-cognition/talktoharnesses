@@ -224,7 +224,7 @@ class InteractionBroker:
 
         submitted = result.state.answers[interaction_id]
         resolution_seq = result.events[-1].sequence
-        await self._persistence.commit_interaction_resolution(
+        resolution = await self._persistence.commit_interaction_resolution(
             conversation_id,
             owner_id,
             state.conversation.version,
@@ -236,13 +236,17 @@ class InteractionBroker:
             deciding_rule=create_rule,
             resolution_event_sequence=resolution_seq,
         )
-        await self._publish_resolution(
-            conversation_id,
-            interaction_id,
-            committed_state=result.state,
-            committed_events=result.events,
-        )
-        state = await self._persistence.get_snapshot(conversation_id, owner_id)
+        if resolution.was_first_write:
+            await self._publish_resolution(
+                conversation_id,
+                interaction_id,
+                committed_state=result.state,
+                committed_events=result.events,
+            )
+            state = result.state
+        else:
+            await self._publish_resolution(conversation_id, interaction_id)
+            state = await self._persistence.get_snapshot(conversation_id, owner_id)
         existing = self._find_answer_command(state, interaction_id)
         if existing is not None:
             return CommandProjection.from_command(existing)
@@ -272,10 +276,7 @@ class InteractionBroker:
             if interaction.status in {InteractionStatus.PENDING, InteractionStatus.DRAFT}
             and interaction.id not in state.answers
         ]
-        for index, interaction_id in enumerate(open_ids):
-            if index > 0:
-                # The previous cancellation committed a new version.
-                state = await self._persistence.get_worker_snapshot(conversation_id)
+        for interaction_id in open_ids:
             if interaction_id in state.answers:
                 continue
             result = cancel_interaction(
@@ -300,6 +301,7 @@ class InteractionBroker:
                 fence=fence,
             )
             if resolution.was_first_write:
+                state = result.state
                 await self._publish_resolution(
                     conversation_id,
                     interaction_id,
@@ -310,6 +312,8 @@ class InteractionBroker:
                     interaction_id,
                     self._clock(),
                 )
+            else:
+                state = await self._persistence.get_worker_snapshot(conversation_id)
 
     async def reconcile_on_startup(self) -> None:
         """Republish/evaluate unevaluated requests and release unreleased answers."""
