@@ -70,7 +70,8 @@ from talktoharnesses.domain.transitions import ConversationState
 # are indexed once, when it ends, rather than on each completion: search does
 # not see a turn's text until then. A queued prompt is indexed (and titles the
 # conversation) at once, as are title changes and imported transcripts.
-# Eventless commits (snapshots, imports) and pruned history rebuild too.
+# Snapshot saves call ``sync_snapshot_projections`` directly; pruned history
+# passes ``history_removed=True``.
 _SEARCH_TEXT_PAYLOADS: tuple[type[object], ...] = (
     TurnQueuedPayload,
     TurnCompletedPayload,
@@ -82,17 +83,27 @@ _SEARCH_TEXT_PAYLOADS: tuple[type[object], ...] = (
     TranscriptImportedPayload,
 )
 
+# Payloads that can add, edit, or import a user message (the only source of
+# ``title_derived``). Turn completions and native title updates never change
+# the earliest user message, so they skip the MessageRecord/TurnRecord join.
+_DERIVED_TITLE_PAYLOADS: tuple[type[object], ...] = (
+    TurnQueuedPayload,
+    TranscriptImportedPayload,
+)
+
 
 def _touches_search_text(events: Sequence[ConversationEvent]) -> bool:
-    if not events:
-        return True
     return any(isinstance(event.payload, _SEARCH_TEXT_PAYLOADS) for event in events)
 
 
+def _touches_derived_title(events: Sequence[ConversationEvent]) -> bool:
+    return any(isinstance(event.payload, _DERIVED_TITLE_PAYLOADS) for event in events)
+
+
 # Payloads that introduce or change the active binding row (session
-# start/resume/rotate, harness switch, and transcript import/fork). Eventless
-# commits (snapshot save, mode change) sync the binding too; all other event
-# batches leave binding history untouched.
+# start/resume/rotate, harness switch, and transcript import/fork). All other
+# event batches leave binding history untouched; snapshot saves call
+# ``sync_snapshot_projections`` explicitly.
 _BINDING_PAYLOADS: tuple[type[object], ...] = (
     SessionStartedPayload,
     SessionResumedPayload,
@@ -103,9 +114,32 @@ _BINDING_PAYLOADS: tuple[type[object], ...] = (
 
 
 def _touches_binding(events: Sequence[ConversationEvent]) -> bool:
-    if not events:
-        return True
     return any(isinstance(event.payload, _BINDING_PAYLOADS) for event in events)
+
+
+def _upsert_state_turns(conversation_id: UUID, state: ConversationState) -> set[UUID]:
+    """Upsert active/queued turns from ``state`` and return their IDs."""
+    known_turns: set[UUID] = set()
+    if state.active_turn is not None:
+        _upsert_turn(conversation_id, state.active_turn)
+        known_turns.add(state.active_turn.id)
+    if state.queued_turn is not None:
+        _upsert_turn(conversation_id, state.queued_turn)
+        known_turns.add(state.queued_turn.id)
+    return known_turns
+
+
+def sync_snapshot_projections(state: ConversationState) -> None:
+    """Sync every projection table from an eventless ``ConversationState`` snapshot.
+
+    Used by ``save_snapshot`` and raw-row fixtures, where no events describe
+    what changed. Transactional commits call ``materialize_projections`` so
+    eventless command commits do not rewrite bindings or rebuild search.
+    """
+    _upsert_state_turns(state.conversation.id, state)
+    _sync_interactions_and_activities(state)
+    sync_active_binding(state)
+    _refresh_search_document(_recompute_derived_title(state))
 
 
 def materialize_projections(
@@ -114,28 +148,23 @@ def materialize_projections(
     *,
     history_removed: bool = False,
 ) -> None:
-    """Upsert history rows for one commit.
+    """Apply one commit's events incrementally to relational projection rows.
 
     Shell columns on ``ConversationAggregate`` are written by the caller's
-    aggregate store, so only projection rows are touched here. With events,
-    the projection is incremental: every interaction, activity, and binding
-    mutation emits an event, so ``_apply_event`` and ``_touches_binding`` cover
-    them. Without events (snapshot save, transcript import) the full state is
-    synced instead. ``history_removed`` marks a commit that deleted turns
-    without an event saying so (retention), so search and the derived title
-    drop their text.
+    aggregate store, so only projection rows are touched here. An eventless
+    commit with ``history_removed=False`` (e.g. command settlement) leaves
+    projections untouched; full snapshot saves call
+    ``sync_snapshot_projections`` explicitly. ``history_removed`` marks a
+    commit that deleted turns without an event saying so (retention), so
+    search and the derived title drop their text.
     """
+    if not events and not history_removed:
+        return
     cid = state.conversation.id
 
     # Turn rows this commit has written or seen, so item events need not
     # check for them again.
-    known_turns: set[UUID] = set()
-    if state.active_turn is not None:
-        _upsert_turn(cid, state.active_turn)
-        known_turns.add(state.active_turn.id)
-    if state.queued_turn is not None:
-        _upsert_turn(cid, state.queued_turn)
-        known_turns.add(state.queued_turn.id)
+    known_turns = _upsert_state_turns(cid, state)
 
     if events:
         deltas = _DeltaAppends()
@@ -147,13 +176,13 @@ def materialize_projections(
             deltas.write()
             _apply_event(cid, event, known_turns)
         deltas.write()
-    else:
-        _sync_interactions_and_activities(state)
 
     if _touches_binding(events):
         sync_active_binding(state)
     if history_removed or _touches_search_text(events):
-        _refresh_search_document(_recompute_derived_title(state))
+        if history_removed or _touches_derived_title(events):
+            state = _recompute_derived_title(state)
+        _refresh_search_document(state)
 
 
 def _sync_interactions_and_activities(state: ConversationState) -> None:

@@ -299,7 +299,9 @@ def test_pruned_turns_take_their_calls_and_hand_their_sections_on() -> None:
     _record(persistence, conversation_id, second, _capture(second, (BASE, CALL_1, ASK_2)))
     state = persistence._get_worker_snapshot(conversation_id)
 
-    persistence._delete_turn_history(conversation_id, state, {first})
+    from talktoharnesses.django import retention_store
+
+    retention_store.delete_turn_history(conversation_id, state, {first})
 
     assert not ModelCallRecord.objects.filter(turn_id=first).exists()
     assert not TurnModelCallsRecord.objects.filter(turn_id=first).exists()
