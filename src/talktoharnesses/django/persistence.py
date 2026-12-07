@@ -190,6 +190,15 @@ _IN_FLIGHT_COMMAND_STATUSES = (
     CommandStatus.DELIVERY_STARTED.value,
     CommandStatus.DELIVERED.value,
 )
+# The command row's columns that follow its data (all but the key).
+_SETTLED_COMMAND_FIELDS = (
+    "status",
+    "worker_id",
+    "lease_expires_at",
+    "target_turn_id",
+    "recovery_attempt_id",
+    "data",
+)
 
 
 _AsyncMethodT = TypeVar("_AsyncMethodT", bound=Callable[..., Coroutine[Any, Any, Any]])
@@ -766,8 +775,7 @@ class DjangoPersistence:
         committed = self._commit_batch(
             conversation_id, expected_version, state, events, worker_id=worker_id, fence=fence
         )
-        for command in commands:
-            self._settle_command(command)
+        self._settle_commands(commands)
         return committed
 
     @_db_thread
@@ -1974,15 +1982,41 @@ class DjangoPersistence:
         )
 
     def _settle_command(self, command: Command) -> None:
-        row = CommandRecord.objects.select_for_update().filter(command_id=command.id).first()
-        if row is None:
-            raise DomainError(
-                ErrorCode.INVALID_STATE,
-                "command not found",
-                details={"command_id": str(command.id)},
-            )
-        merged = merge_command_progress(_load(Command, row.data), command)
-        CommandRecord.objects.filter(command_id=command.id).update(**self._command_values(merged))
+        self._settle_commands((command,))
+
+    def _settle_commands(self, commands: Sequence[Command]) -> None:
+        """Merge ``commands`` into their rows: one locking read, one write.
+
+        Rows the merge leaves as they are are not written.
+        """
+        if not commands:
+            return
+        rows = {
+            row.command_id: row
+            for row in CommandRecord.objects.select_for_update()
+            .filter(command_id__in={command.id for command in commands})
+            .order_by("command_id")
+            .only("command_id", "data")
+        }
+        changed: dict[UUID, CommandRecord] = {}
+        for command in commands:
+            row = rows.get(command.id)
+            if row is None:
+                raise DomainError(
+                    ErrorCode.INVALID_STATE,
+                    "command not found",
+                    details={"command_id": str(command.id)},
+                )
+            stored = _load(Command, row.data)
+            merged = merge_command_progress(stored, command)
+            if merged == stored:
+                continue
+            values = self._command_values(merged)
+            for field in _SETTLED_COMMAND_FIELDS:
+                setattr(row, field, values[field])
+            changed[row.command_id] = row
+        if changed:
+            CommandRecord.objects.bulk_update(changed.values(), _SETTLED_COMMAND_FIELDS)
 
     @_db_thread
     async def get_retention_policy(self, owner_id: str) -> RetentionPolicyProjection: ...

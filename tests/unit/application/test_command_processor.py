@@ -360,6 +360,56 @@ async def test_lazy_start_delivers_coalesced_prompt_with_claim_and_dedupe_state(
     assert final.seen_stream_offsets == frozenset({"session-1:1"})
 
 
+class _TurnBatchRecorder(MemoryPersistence):
+    def __init__(self) -> None:
+        super().__init__()
+        self.settled: list[tuple[UUID, ...]] = []
+
+    async def commit_turn_batch(self, *args: Any, **kwargs: Any) -> Any:
+        commands = args[4] if len(args) > 4 else kwargs.get("commands", ())
+        self.settled.append(tuple(command.id for command in commands))
+        return await super().commit_turn_batch(*args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_turn_start_settles_only_the_commands_it_changed() -> None:
+    now, state = _bound_state()
+    earlier = submit_turn(state, prompt="earlier", idempotency_key="earlier", now=now)
+    assert earlier.command is not None
+    finished = earlier.command.model_copy(
+        update={"status": CommandStatus.SETTLED, "settled_at": now}
+    )
+    state = state.model_copy(update={"commands": {finished.id: finished}})
+    queued = submit_turn(state, prompt="next", idempotency_key="next", now=now)
+    assert queued.command is not None
+
+    persistence = _TurnBatchRecorder()
+    persistence.seed(queued.state)
+    await persistence.accept_command(finished)
+    await persistence.accept_command(queued.command)
+    claimed = queued.command.model_copy(
+        update={
+            "status": CommandStatus.CLAIMED,
+            "worker_id": "worker-1",
+            "attempts": 1,
+            "lease_expires_at": now + timedelta(seconds=30),
+        }
+    )
+    persistence.commands[claimed.id] = claimed
+    runtime = _Runtime(persistence, _Adapter())
+    processor = CommandProcessor(persistence, RecordingPublisher(), runtime)  # type: ignore[arg-type]
+    processor._worker_id = "worker-1"
+
+    await processor._execute_command(claimed)
+    await processor.stop()
+
+    # The turn start writes the command it starts; the settled one from an
+    # earlier turn is left as it is instead of being settled again.
+    turn_start = persistence.settled[0]
+    assert claimed.id in turn_start
+    assert finished.id not in turn_start
+
+
 @pytest.mark.asyncio
 async def test_event_batch_rebases_after_concurrent_lifecycle_commit() -> None:
     now, state = _bound_state()

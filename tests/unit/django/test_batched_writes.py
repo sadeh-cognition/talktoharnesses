@@ -111,6 +111,55 @@ def test_claiming_several_commands_of_one_conversation_shares_one_fence() -> Non
 
 
 @pytest.mark.django_db(transaction=True)
+def test_settling_many_commands_takes_one_read_and_one_write() -> None:
+    persistence = DjangoPersistence()
+    state = idle_state("o")
+    async_to_sync(persistence.save_snapshot)(state)
+    queued = submit_turn(state, prompt="hi", idempotency_key="k0", now=NOW)
+    assert queued.command is not None
+    commands = [
+        queued.command.model_copy(update={"id": uuid4(), "idempotency_key": f"k{index}"})
+        for index in range(6)
+    ]
+    for command in commands:
+        async_to_sync(persistence.accept_command)(command)
+    first, second, *unchanged = commands
+    started = second.model_copy(
+        update={"status": CommandStatus.DELIVERY_STARTED, "delivery_started_at": NOW}
+    )
+    async_to_sync(persistence.update_command)(started)
+    settled = first.model_copy(update={"status": CommandStatus.SETTLED, "settled_at": NOW})
+    # A stale copy of ``second`` from before its delivery started.
+    stale = second.model_copy(update={"status": CommandStatus.CLAIMED, "worker_id": "w"})
+
+    with CaptureQueriesContext(connection) as queries:
+        async_to_sync(persistence.commit_turn_batch)(
+            state.conversation.id,
+            state.conversation.version,
+            state,
+            (),
+            (settled, stale, *unchanged),
+        )
+
+    command_statements = [
+        query["sql"]
+        for query in queries.captured_queries
+        if '"talktoharnesses_command"' in query["sql"]
+    ]
+    assert len(command_statements) == 2
+    rows = {
+        row.command_id: row
+        for row in CommandRecord.objects.filter(command_id__in=[c.id for c in commands])
+    }
+    assert rows[first.id].status == CommandStatus.SETTLED.value
+    # The merge keeps the stored delivery progress over the stale copy.
+    assert rows[second.id].status == CommandStatus.DELIVERY_STARTED.value
+    assert rows[second.id].data["delivery_started_at"] is not None
+    assert rows[second.id].worker_id == "w"
+    assert {rows[c.id].status for c in unchanged} == {CommandStatus.ACCEPTED.value}
+
+
+@pytest.mark.django_db(transaction=True)
 def test_soft_delete_purge_applies_each_owners_retention() -> None:
     persistence = DjangoPersistence()
     now = datetime.now(UTC)
