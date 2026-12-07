@@ -202,6 +202,7 @@ class CommandProcessor:
         claim_limit: int = 8,
         lease_seconds: float = 30.0,
         poll_interval: float = 0.05,
+        idle_poll_interval: float = 0.25,
         clock: Callable[[], datetime] | None = None,
         interaction_broker: object | None = None,
         fault_callback: FaultCallback = None,
@@ -212,6 +213,10 @@ class CommandProcessor:
         self._claim_limit = claim_limit
         self._lease_seconds = lease_seconds
         self._poll_interval = poll_interval
+        # Empty claims double the wait up to this. Commands accepted in this
+        # process wake the loop at once; only another worker's commands, or an
+        # expired lease, wait for a poll.
+        self._idle_poll_interval = max(poll_interval, idle_poll_interval)
         self._clock = clock or (lambda: datetime.now(UTC))
         self._broker = interaction_broker
         self._fault_callback = fault_callback
@@ -346,7 +351,9 @@ class CommandProcessor:
 
     async def _claim_loop(self) -> None:
         assert self._worker_id is not None
+        wait = self._poll_interval
         while self._running:
+            claimed_any = False
             try:
                 if self._claims_enabled:
                     claimed = await self._persistence.claim_commands(
@@ -354,6 +361,7 @@ class CommandProcessor:
                         self._claim_limit,
                         lease_duration=self._lease_seconds,
                     )
+                    claimed_any = bool(claimed)
                     for claimed_command in claimed:
                         command = claimed_command.command
                         existing = self._command_tasks.get(command.id)
@@ -384,10 +392,14 @@ class CommandProcessor:
                         )
             except Exception:
                 logger.exception("command claim failed")
+            wait = self._poll_interval if claimed_any else min(wait * 2, self._idle_poll_interval)
             # Cleared only after the wait: a wake that arrives while a claim
             # is running makes the next claim follow at once.
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._claim_wake.wait(), timeout=self._poll_interval)
+                await asyncio.wait_for(self._claim_wake.wait(), timeout=wait)
+            if self._claim_wake.is_set():
+                # Work was announced: poll briskly again.
+                wait = self._poll_interval
             self._claim_wake.clear()
 
     async def _handle_command(self, command: Command) -> None:

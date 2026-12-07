@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from asgiref.sync import async_to_sync
-from tests.phase8_fixtures import idle_state
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+from tests.phase8_fixtures import NOW, idle_state
 
 from talktoharnesses.django.materialize import materialize_projections
 from talktoharnesses.django.models import (
@@ -19,6 +21,7 @@ from talktoharnesses.django.models import (
     UsageRecordRow,
 )
 from talktoharnesses.django.persistence import DjangoPersistence
+from talktoharnesses.domain import append_events, start_turn, submit_turn
 from talktoharnesses.domain.enums import ToolOutcome, TurnStatus
 from talktoharnesses.domain.events import (
     AssistantMessageCompletedPayload,
@@ -26,6 +29,7 @@ from talktoharnesses.domain.events import (
     AssistantMessageStartedPayload,
     ConversationEvent,
     CostUpdatedPayload,
+    EventPayload,
     PlanCreatedPayload,
     PlanUpdatedPayload,
     ReasoningCompletedPayload,
@@ -42,7 +46,8 @@ from talktoharnesses.domain.events import (
     TurnOutcomeUnknownPayload,
     UsageUpdatedPayload,
 )
-from talktoharnesses.domain.models import PlanItem
+from talktoharnesses.domain.models import PlanItem, limit_tool_output_tail
+from talktoharnesses.domain.transitions import ConversationState
 
 
 @pytest.mark.django_db(transaction=True)
@@ -255,3 +260,145 @@ def test_materialize_usage_preserves_cost_currency() -> None:
     assert usage.cached_input_tokens == 2
     assert usage.cost == "0.0123"
     assert usage.currency == "USD"
+
+
+def _running_turn(
+    persistence: DjangoPersistence,
+) -> tuple[ConversationState, UUID]:
+    """A saved conversation whose committed turn is running."""
+    state = idle_state()
+    async_to_sync(persistence.save_snapshot)(state)
+    queued = submit_turn(state, prompt="stream please", idempotency_key="k", now=NOW)
+    assert queued.command is not None
+    async_to_sync(persistence.accept_command)(queued.command)
+    running = start_turn(queued.state, now=NOW)
+    assert running.state.active_turn is not None
+    async_to_sync(persistence.commit_event_batch)(
+        state.conversation.id,
+        state.conversation.version,
+        running.state,
+        (*queued.events, *running.events),
+    )
+    return running.state, running.state.active_turn.id
+
+
+def _commit(
+    persistence: DjangoPersistence, state: ConversationState, payloads: list[EventPayload]
+) -> ConversationState:
+    current, events = append_events(state, NOW, payloads)
+    async_to_sync(persistence.commit_event_batch)(
+        state.conversation.id, state.conversation.version, current, events
+    )
+    return current
+
+
+@pytest.mark.django_db(transaction=True)
+def test_deltas_append_in_order_across_and_within_commits() -> None:
+    persistence = DjangoPersistence()
+    state, turn_id = _running_turn(persistence)
+    message_id, reasoning_id, tool_id = uuid4(), uuid4(), uuid4()
+
+    state = _commit(
+        persistence,
+        state,
+        [
+            AssistantMessageStartedPayload(turn_id=turn_id, message_id=message_id),
+            AssistantMessageDeltaPayload(
+                turn_id=turn_id, message_id=message_id, sequence=1, text="a"
+            ),
+            ReasoningStartedPayload(turn_id=turn_id, reasoning_id=reasoning_id),
+            ReasoningDeltaPayload(turn_id=turn_id, reasoning_id=reasoning_id, text="x"),
+            AssistantMessageDeltaPayload(
+                turn_id=turn_id, message_id=message_id, sequence=2, text="b"
+            ),
+            ToolRequestedPayload(turn_id=turn_id, tool_id=tool_id, tool_name="shell", arguments={}),
+        ],
+    )
+    state = _commit(
+        persistence,
+        state,
+        [
+            AssistantMessageDeltaPayload(
+                turn_id=turn_id, message_id=message_id, sequence=3, text="c"
+            ),
+            ReasoningDeltaPayload(turn_id=turn_id, reasoning_id=reasoning_id, text="y"),
+        ],
+    )
+    message = MessageRecord.objects.get(message_id=message_id)
+    assert (message.text, message.sequence) == ("abc", 3)
+    assert ReasoningRecord.objects.get(reasoning_id=reasoning_id).text == "xy"
+
+    # A completion after deltas in the same batch replaces the streamed text.
+    _commit(
+        persistence,
+        state,
+        [
+            AssistantMessageDeltaPayload(
+                turn_id=turn_id, message_id=message_id, sequence=4, text="d"
+            ),
+            AssistantMessageCompletedPayload(turn_id=turn_id, message_id=message_id, text="final"),
+        ],
+    )
+    message = MessageRecord.objects.get(message_id=message_id)
+    assert (message.text, message.completed) == ("final", True)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_tool_output_tail_matches_tail_of_whole_output() -> None:
+    persistence = DjangoPersistence()
+    state, turn_id = _running_turn(persistence)
+    tool_id = uuid4()
+    state = _commit(
+        persistence,
+        state,
+        [ToolRequestedPayload(turn_id=turn_id, tool_id=tool_id, tool_name="shell", arguments={})],
+    )
+    # Multi-byte characters put the 2 KiB cut inside a character, across commits.
+    chunks = ["é" * 700, "€" * 333, "z", "😀" * 200, "q" * 5, "ü"]
+    for sequence, chunk in enumerate(chunks, start=1):
+        state = _commit(
+            persistence,
+            state,
+            [
+                ToolOutputDeltaPayload(
+                    turn_id=turn_id, tool_id=tool_id, sequence=sequence, text=chunk[:1]
+                ),
+                ToolOutputDeltaPayload(
+                    turn_id=turn_id, tool_id=tool_id, sequence=sequence, text=chunk[1:]
+                ),
+            ],
+        )
+        whole = "".join(chunks[:sequence])
+        tool = ToolRecord.objects.get(tool_id=tool_id)
+        assert tool.full_output == whole
+        assert tool.output_tail == limit_tool_output_tail(whole)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_streaming_commit_writes_each_row_once_and_leaves_binding_alone() -> None:
+    persistence = DjangoPersistence()
+    state, turn_id = _running_turn(persistence)
+    message_id = uuid4()
+    state = _commit(
+        persistence,
+        state,
+        [AssistantMessageStartedPayload(turn_id=turn_id, message_id=message_id)],
+    )
+    deltas: list[EventPayload] = [
+        AssistantMessageDeltaPayload(
+            turn_id=turn_id, message_id=message_id, sequence=index, text=f"{index} "
+        )
+        for index in range(1, 21)
+    ]
+
+    with CaptureQueriesContext(connection) as queries:
+        _commit(persistence, state, deltas)
+
+    statements = [query["sql"] for query in queries.captured_queries]
+    assert not [sql for sql in statements if "talktoharnesses_binding" in sql]
+    message_statements = [sql for sql in statements if '"talktoharnesses_message"' in sql]
+    assert len(message_statements) == 1
+    assert message_statements[0].startswith("UPDATE")
+    assert MessageRecord.objects.get(message_id=message_id).text == "".join(
+        f"{index} " for index in range(1, 21)
+    )

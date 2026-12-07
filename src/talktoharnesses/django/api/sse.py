@@ -95,17 +95,15 @@ async def _bounded_replay(
     after: int,
 ) -> tuple[list[str], int, bool]:
     """Return frames and new last_sent after replay-or-snapshot (no sync)."""
-    high_water = await service.get_stream_high_water_sequence(owner_id, conversation_id)
+    high_water, replayed = await service.replay_stream(
+        owner_id,
+        conversation_id,
+        after_sequence=after,
+        event_count_limit=_EVENT_COUNT_LIMIT + 1,
+        byte_limit=_BYTE_LIMIT + 1,
+    )
     if after <= high_water:
-        events = list(
-            await service.replay_stream_events(
-                owner_id,
-                conversation_id,
-                after_sequence=after,
-                event_count_limit=_EVENT_COUNT_LIMIT + 1,
-                byte_limit=_BYTE_LIMIT + 1,
-            )
-        )
+        events = list(replayed)
         # Serialize once: the same JSON feeds the byte cap and the frame body.
         encoded = [event.model_dump_json() for event in events]
         if not _exceeds_caps(events, encoded, after=after, high_water=high_water):

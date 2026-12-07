@@ -92,6 +92,27 @@ class _Service:
             return ()
         return tuple(event for event in self.events if event.sequence > after_sequence)
 
+    async def replay_stream(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        *,
+        after_sequence: int,
+        event_count_limit: int,
+        byte_limit: int,
+    ) -> tuple[int, Sequence[ConversationEvent]]:
+        # The service's composition of the two reads above, which tests patch.
+        high_water = await self.get_stream_high_water_sequence(owner_id, conversation_id)
+        if after_sequence > high_water:
+            return high_water, ()
+        return high_water, await self.replay_stream_events(
+            owner_id,
+            conversation_id,
+            after_sequence=after_sequence,
+            event_count_limit=event_count_limit,
+            byte_limit=byte_limit,
+        )
+
     async def get_stream_snapshot(
         self,
         owner_id: str,

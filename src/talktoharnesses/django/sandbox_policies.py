@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 from pathlib import Path
 
 from asgiref.sync import sync_to_async
-from django.db import transaction
+from django.db import models, transaction
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 from tth_types.sandbox import (
@@ -27,6 +27,14 @@ from talktoharnesses.remote.sandbox_paths import (
 )
 
 
+def _revision(policy_id: UUID, row: SandboxPolicyRevisionRecord) -> SandboxPolicyRevision:
+    return SandboxPolicyRevision(
+        ref=SandboxPolicyRef(id=policy_id, revision=row.revision),
+        policy=SandboxPolicy.model_validate(row.rules),
+        repository_directory=row.repository_directory,
+    )
+
+
 class DjangoSandboxPolicyStore:
     async def get(
         self, owner_id: str, policy_id: UUID, revision: int | None = None
@@ -34,10 +42,22 @@ class DjangoSandboxPolicyStore:
         return await sync_to_async(self._get, thread_sensitive=True)(owner_id, policy_id, revision)
 
     def _get(self, owner_id: str, policy_id: UUID, revision: int | None) -> SandboxPolicyRevision:
-        policy = SandboxPolicyRecord.objects.filter(pk=policy_id, owner_id=owner_id).first()
-        if policy is None:
-            raise DomainError(ErrorCode.NOT_FOUND, "Sandbox policy not found.")
-        return self.resolve_sync(policy_id, revision or policy.latest_revision)
+        # The owner's policy and the revision asked for (its latest when none
+        # is) in one query.
+        rows = SandboxPolicyRevisionRecord.objects.filter(
+            policy_id=policy_id, policy__owner_id=owner_id
+        )
+        rows = (
+            rows.filter(revision=revision)
+            if revision
+            else rows.filter(revision=models.F("policy__latest_revision"))
+        )
+        row = rows.first()
+        if row is None:
+            if not SandboxPolicyRecord.objects.filter(pk=policy_id, owner_id=owner_id).exists():
+                raise DomainError(ErrorCode.NOT_FOUND, "Sandbox policy not found.")
+            raise DomainError(ErrorCode.NOT_FOUND, "Sandbox policy revision not found.")
+        return _revision(policy_id, row)
 
     async def resolve(self, policy_id: UUID, revision: int) -> SandboxPolicyRevision:
         return await sync_to_async(self.resolve_sync, thread_sensitive=True)(policy_id, revision)
@@ -48,11 +68,7 @@ class DjangoSandboxPolicyStore:
         ).first()
         if row is None:
             raise DomainError(ErrorCode.NOT_FOUND, "Sandbox policy revision not found.")
-        return SandboxPolicyRevision(
-            ref=SandboxPolicyRef(id=policy_id, revision=revision),
-            policy=SandboxPolicy.model_validate(row.rules),
-            repository_directory=row.repository_directory,
-        )
+        return _revision(policy_id, row)
 
     async def save(
         self, owner_id: str, policy_id: UUID, request: SaveSandboxPolicy

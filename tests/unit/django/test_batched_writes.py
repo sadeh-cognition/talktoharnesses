@@ -1,0 +1,155 @@
+"""Writes batched across rows give the per-row results in a bounded number of queries."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+import pytest
+from asgiref.sync import async_to_sync
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+from tests.phase8_fixtures import NOW, idle_state
+
+from talktoharnesses.django.models import CommandRecord, ConversationAggregate, TurnRecord
+from talktoharnesses.django.persistence import DjangoPersistence
+from talktoharnesses.domain import submit_turn
+from talktoharnesses.domain.enums import CommandStatus, TurnStatus
+
+
+def _saved(persistence: DjangoPersistence, owner: str) -> UUID:
+    state = idle_state(owner)
+    async_to_sync(persistence.save_snapshot)(state)
+    return state.conversation.id
+
+
+def _lease(ids: list[UUID], worker: str, fence: int, expires_at: datetime) -> None:
+    ConversationAggregate.objects.filter(conversation_id__in=ids).update(
+        runtime_worker_id=worker, runtime_fence=fence, runtime_lease_expires_at=expires_at
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_lease_renewal_reports_lost_and_renews_the_rest_in_fixed_statements() -> None:
+    persistence = DjangoPersistence()
+    now = datetime.now(UTC)
+    live = [_saved(persistence, "o") for _ in range(3)]
+    expired = [_saved(persistence, "o") for _ in range(2)]
+    foreign = _saved(persistence, "o")
+    _lease(live, "w", 4, now + timedelta(seconds=20))
+    _lease(expired, "w", 7, now - timedelta(seconds=20))
+    _lease([foreign], "other", 1, now + timedelta(seconds=20))
+
+    with CaptureQueriesContext(connection) as queries:
+        lost = async_to_sync(persistence.renew_owned_conversation_leases)("w", lease_duration=600)
+
+    assert sorted((item.conversation_id, item.fence) for item in lost) == sorted(
+        (cid, 7) for cid in expired
+    )
+    rows = {row.conversation_id: row for row in ConversationAggregate.objects.all()}
+    renewed_beyond = now + timedelta(seconds=300)
+    for cid in live:
+        expires_at = rows[cid].runtime_lease_expires_at
+        assert rows[cid].runtime_worker_id == "w"
+        assert expires_at is not None and expires_at > renewed_beyond
+    for cid in expired:
+        assert (rows[cid].runtime_worker_id, rows[cid].runtime_lease_expires_at) == (None, None)
+    foreign_expires_at = rows[foreign].runtime_lease_expires_at
+    assert rows[foreign].runtime_worker_id == "other"
+    assert foreign_expires_at is not None and foreign_expires_at < renewed_beyond
+    # The locked read, one UPDATE for the lost leases and one for the renewed;
+    # none of them carries the state blob.
+    statements = [
+        query["sql"]
+        for query in queries.captured_queries
+        if '"talktoharnesses_conversation"' in query["sql"]
+    ]
+    assert len(statements) == 3
+    assert not [sql for sql in statements if '."state"' in sql]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_claiming_several_commands_of_one_conversation_shares_one_fence() -> None:
+    persistence = DjangoPersistence()
+    state = idle_state("o")
+    async_to_sync(persistence.save_snapshot)(state)
+    queued = submit_turn(state, prompt="hi", idempotency_key="k1", now=NOW)
+    assert queued.command is not None
+    commands = [
+        queued.command,
+        queued.command.model_copy(update={"id": uuid4(), "idempotency_key": "k2"}),
+        queued.command.model_copy(update={"id": uuid4(), "idempotency_key": "k3"}),
+    ]
+    for command in commands:
+        async_to_sync(persistence.accept_command)(command)
+
+    claimed = async_to_sync(persistence.claim_commands)("w", 8, lease_duration=30.0)
+
+    assert {item.command.id for item in claimed} == {command.id for command in commands}
+    assert {item.fence for item in claimed} == {1}
+    rows = CommandRecord.objects.filter(command_id__in=[command.id for command in commands])
+    assert {(row.status, row.worker_id) for row in rows} == {(CommandStatus.CLAIMED.value, "w")}
+    assert all(row.data["attempts"] == 1 for row in rows)
+    aggregate = ConversationAggregate.objects.get(conversation_id=state.conversation.id)
+    assert (aggregate.runtime_worker_id, aggregate.runtime_fence) == ("w", 1)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_soft_delete_purge_applies_each_owners_retention() -> None:
+    persistence = DjangoPersistence()
+    now = datetime.now(UTC)
+    for owner, months in (("one-a", 1), ("one-b", 1), ("year", 12)):
+        async_to_sync(persistence.replace_retention_policy)(owner, months, now=now)
+    deleted_ago = {
+        "one-a": 40,  # past its one month: purged
+        "one-b": 40,  # shares one-a's cutoff: purged
+        "year": 40,  # within twelve months: kept
+        "default-old": 400,  # past the default six months: purged
+        "default-new": 30,  # within them: kept
+    }
+    ids = {owner: _saved(persistence, owner) for owner in (*deleted_ago, "live")}
+    for owner, days in deleted_ago.items():
+        ConversationAggregate.objects.filter(conversation_id=ids[owner]).update(
+            deleted_at=now - timedelta(days=days)
+        )
+
+    assert async_to_sync(persistence.purge_soft_deleted)(now) == 3
+
+    remaining = set(ConversationAggregate.objects.values_list("owner_id", flat=True))
+    assert remaining == {"year", "default-new", "live"}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_retention_preview_counts_expired_turns_per_conversation() -> None:
+    persistence = DjangoPersistence()
+    now = datetime.now(UTC)
+    async_to_sync(persistence.replace_retention_policy)("p", 1, now=now)
+    async_to_sync(persistence.replace_retention_policy)("q", 1, now=now)
+    first, second, recent = (_saved(persistence, "p") for _ in range(3))
+    other_owner = _saved(persistence, "q")
+    old, new = now - timedelta(days=60), now - timedelta(days=1)
+    for order, (cid, status, completed_at) in enumerate(
+        (
+            (first, TurnStatus.COMPLETED, old),
+            (first, TurnStatus.INTERRUPTED, old),
+            (first, TurnStatus.COMPLETED, new),
+            (first, TurnStatus.RUNNING, None),
+            (second, TurnStatus.FAILED, old),
+            (recent, TurnStatus.COMPLETED, new),
+            (other_owner, TurnStatus.COMPLETED, old),
+        ),
+        start=1,
+    ):
+        TurnRecord.objects.create(
+            turn_id=uuid4(),
+            conversation_id=cid,
+            status=status.value,
+            created_at=old,
+            started_at=old,
+            completed_at=completed_at,
+            order_index=order,
+        )
+
+    preview = async_to_sync(persistence.preview_retention)("p", now=now)
+
+    assert (preview.history_conversations, preview.terminal_turns) == (2, 3)

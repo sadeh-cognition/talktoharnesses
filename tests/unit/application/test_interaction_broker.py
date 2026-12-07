@@ -25,9 +25,16 @@ from talktoharnesses.domain import (
     InteractionKind,
     PrincipalGlobalRuleScope,
 )
+from talktoharnesses.domain.enums import InteractionStatus
 from talktoharnesses.domain.events import ConversationEvent
 from talktoharnesses.domain.models import ApprovalRequestPayload, PendingInteraction
-from talktoharnesses.domain.transitions import request_interaction, start_turn, submit_turn
+from talktoharnesses.domain.transitions import (
+    ConversationState,
+    cancel_interaction,
+    request_interaction,
+    start_turn,
+    submit_turn,
+)
 
 
 def _now() -> datetime:
@@ -365,3 +372,53 @@ async def test_manual_only_request_not_auto_resolved() -> None:
     await broker.accept_request(cid, interaction)
     assert not any(e.type == "interaction_resolved" for e in publisher.events)
     assert p.interaction_meta[interaction.id].get("policy_evaluated_at") is not None
+
+
+class _CountingSnapshots(MemoryPersistence):
+    def __init__(self) -> None:
+        super().__init__()
+        self.worker_snapshots = 0
+
+    async def get_worker_snapshot(self, conversation_id: UUID) -> ConversationState:
+        self.worker_snapshots += 1
+        return await super().get_worker_snapshot(conversation_id)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_cancels_only_open_interactions_reading_once_per_cancellation() -> None:
+    p = _CountingSnapshots()
+    publisher = RecordingPublisher()
+    _service, cid, turn_id = await _seed_running_turn(p)
+    broker = InteractionBroker(p, publisher, clock=_now)
+    closed, first, second = (
+        _interaction(cid, turn_id, argv=("tool", name)) for name in ("closed", "one", "two")
+    )
+    state = await p.get_snapshot(cid, "owner")
+    for interaction in (closed, first, second):
+        requested = request_interaction(state, interaction, now=_now())
+        await p.commit_facade_mutation(
+            cid, "owner", state.conversation.version, requested.state, requested.events
+        )
+        state = requested.state
+    cancelled = cancel_interaction(state, interaction_id=closed.id, now=_now())
+    await p.commit_facade_mutation(
+        cid, "owner", state.conversation.version, cancelled.state, cancelled.events
+    )
+    p.worker_snapshots = 0
+
+    await broker.cancel_open_for_interrupt(cid)
+
+    # One read to find the open ones, one more per further cancellation; the
+    # closed interaction costs nothing.
+    assert p.worker_snapshots == 2
+    resolved = [
+        event.payload.interaction_id  # type: ignore[attr-defined]
+        for event in publisher.events
+        if event.type == "interaction_resolved"
+    ]
+    assert sorted(resolved) == sorted((first.id, second.id))
+    after = await p.get_worker_snapshot(cid)
+    assert all(
+        after.interactions[i.id].status is InteractionStatus.CANCELLED
+        for i in (closed, first, second)
+    )

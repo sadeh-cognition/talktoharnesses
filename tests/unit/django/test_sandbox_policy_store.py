@@ -97,3 +97,33 @@ def test_runtime_policy_resolution_queries_one_revision_and_keeps_public_project
     assert resolved.ref == SandboxPolicyRef(id=policy_id, revision=1)
     assert resolved.policy.companion_repositories == ((str(sdk),) if companions else ())
     assert set(resolved.model_dump()) == {"ref", "policy", "repository_directory"}
+
+
+@pytest.mark.django_db
+def test_owner_lookup_reads_policy_and_revision_in_one_query() -> None:
+    policy_id = uuid4()
+    policy = SandboxPolicyRecord.objects.create(id=policy_id, owner_id="owner", latest_revision=2)
+    for revision in (1, 2):
+        SandboxPolicyRevisionRecord.objects.create(
+            policy=policy,
+            revision=revision,
+            rules=SandboxPolicy(project_root=f"/project-{revision}").model_dump(mode="json"),
+        )
+    store = DjangoSandboxPolicyStore()
+
+    with CaptureQueriesContext(connection) as queries:
+        latest = store._get("owner", policy_id, None)
+    assert len(queries) == 1
+    assert latest.ref == SandboxPolicyRef(id=policy_id, revision=2)
+    assert latest.policy.project_root == "/project-2"
+    assert store._get("owner", policy_id, 1).policy.project_root == "/project-1"
+
+    # Another owner's policy looks missing; a missing revision of one's own says so.
+    for owner, revision, message in (
+        ("intruder", None, "Sandbox policy not found."),
+        ("intruder", 1, "Sandbox policy not found."),
+        ("owner", 3, "Sandbox policy revision not found."),
+    ):
+        with pytest.raises(DomainError) as raised:
+            store._get(owner, policy_id, revision)
+        assert (raised.value.code, raised.value.message) == (ErrorCode.NOT_FOUND, message)

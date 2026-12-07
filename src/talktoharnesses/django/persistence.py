@@ -10,7 +10,8 @@ from uuid import UUID, uuid4
 
 from asgiref.sync import sync_to_async
 from django.db import connection, models, transaction
-from django.db.models.functions import StrIndex, Substr
+from django.db.models.fields.json import KeyTransform
+from django.db.models.functions import Now, StrIndex, Substr
 from django.utils.dateparse import parse_datetime
 from pydantic import BaseModel
 from tth_types.model_calls import ModelCallSections, TurnModelCalls, TurnModelCallsReport
@@ -312,12 +313,87 @@ def _db_now() -> datetime:
             else "SELECT CURRENT_TIMESTAMP"
         )
         value = cursor.fetchone()[0]
+    return _db_datetime(value)
+
+
+def _db_datetime(value: object) -> datetime:
     if isinstance(value, datetime):
         return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
     parsed = parse_datetime(str(value))
     if parsed is None:
         raise RuntimeError("database returned an invalid timestamp")
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _locked_aggregates() -> models.QuerySet[ConversationAggregate]:
+    """Aggregate rows locked for update, each read with the database clock.
+
+    ``db_now`` lets the owner check compare leases without a second query.
+    """
+    return ConversationAggregate.objects.select_for_update().annotate(db_now=Now())
+
+
+_LEASE_COLUMNS = (
+    "conversation_id",
+    "runtime_worker_id",
+    "runtime_fence",
+    "runtime_lease_expires_at",
+)
+
+
+def _locked_leases() -> models.QuerySet[ConversationAggregate]:
+    """Locked aggregate rows with only their lease columns, for owner checks
+    and lease writes: the state blob stays in the database."""
+    return _locked_aggregates().only(*_LEASE_COLUMNS)
+
+
+def _locked_for_commit() -> models.QuerySet[ConversationAggregate]:
+    """Locked aggregate rows for a commit, which rewrites the state blob but
+    reads only its binding (``stored_binding``), not the whole blob."""
+    return (
+        _locked_aggregates()
+        .defer("state")
+        .annotate(stored_binding=KeyTransform("binding", "state"))
+    )
+
+
+def _binding_changed(row: ConversationAggregate, state: ConversationState) -> bool:
+    """Whether ``state`` carries another binding than the row stores (read
+    before the row is overwritten)."""
+    if hasattr(row, "stored_binding"):
+        stored = row.stored_binding
+    else:
+        stored = row.state.get("binding") if isinstance(row.state, dict) else None
+    new = state.binding.model_dump(mode="json") if state.binding is not None else None
+    return stored != new
+
+
+def _upsert_command_rows(conversation_id: UUID, commands: Sequence[Command]) -> None:
+    """Insert or overwrite command rows by id in one statement."""
+    if not commands:
+        return
+    CommandRecord.objects.bulk_create(
+        [
+            CommandRecord(
+                conversation_id=conversation_id,
+                idempotency_key=command.idempotency_key,
+                **DjangoPersistence._command_values(command),
+            )
+            for command in commands
+        ],
+        update_conflicts=True,
+        unique_fields=("command_id",),
+        update_fields=(
+            "conversation",
+            "idempotency_key",
+            "status",
+            "worker_id",
+            "lease_expires_at",
+            "target_turn_id",
+            "recovery_attempt_id",
+            "data",
+        ),
+    )
 
 
 def _stale_owner(*, conversation_id: UUID | None = None) -> DomainError:
@@ -501,7 +577,7 @@ class DjangoPersistence:
         row = ConversationAggregate.objects.select_for_update().filter(conversation_id=cid).first()
         if row is None:
             ConversationAggregate.objects.create(**self._aggregate_values(state))
-            materialize_projections(state, ())
+            materialize_projections(state, (), aggregate_locked=True)
             return state
         expected = state.conversation.version - 1
         if row.version != expected:
@@ -509,7 +585,7 @@ class DjangoPersistence:
                 return state
             raise _conflict(expected, row.version)
         self._store_aggregate(row, state)
-        materialize_projections(state, ())
+        materialize_projections(state, (), aggregate_locked=True)
         return state
 
     @_db_thread
@@ -555,13 +631,19 @@ class DjangoPersistence:
         else:
             query = query.select_for_update()
         claimed: list[ClaimedCommand] = []
+        claimed_rows: list[CommandRecord] = []
+        # Commands of one conversation share its ownership: it is settled
+        # once per batch (a second claim would only renew the same lease).
+        fences: dict[UUID, int | None] = {}
         for row in query[:limit]:
-            fence = self._acquire_conversation_owner(
-                row.conversation_id,
-                worker_id,
-                lease_duration=lease_duration,
-                now=now,
-            )
+            if row.conversation_id not in fences:
+                fences[row.conversation_id] = self._acquire_conversation_owner(
+                    row.conversation_id,
+                    worker_id,
+                    lease_duration=lease_duration,
+                    now=now,
+                )
+            fence = fences[row.conversation_id]
             if fence is None:
                 continue
             stored = _load(Command, row.data)
@@ -577,8 +659,12 @@ class DjangoPersistence:
             row.worker_id = worker_id
             row.lease_expires_at = lease_expires
             row.data = _json(command)
-            row.save(update_fields=("status", "worker_id", "lease_expires_at", "data"))
+            claimed_rows.append(row)
             claimed.append(ClaimedCommand(command=command, fence=fence))
+        if claimed_rows:
+            CommandRecord.objects.bulk_update(
+                claimed_rows, ("status", "worker_id", "lease_expires_at", "data")
+            )
         return tuple(claimed)
 
     async def renew_command_lease(
@@ -737,12 +823,17 @@ class DjangoPersistence:
         events: Sequence[ConversationEvent],
         worker_id: str | None,
         fence: int | None,
+        locked_row: ConversationAggregate | None = None,
     ) -> ConversationAggregate:
-        """Lock the aggregate row and run every optimistic-concurrency check."""
+        """Lock the aggregate row and run every optimistic-concurrency check.
+
+        ``locked_row`` is the row when the caller holds its lock already in
+        this transaction; it is checked without being read again.
+        """
         row = (
-            ConversationAggregate.objects.select_for_update()
-            .filter(conversation_id=conversation_id)
-            .first()
+            locked_row
+            if locked_row is not None
+            else _locked_for_commit().filter(conversation_id=conversation_id).first()
         )
         if row is None:
             raise DomainError(ErrorCode.INVALID_STATE, "conversation not found")
@@ -772,15 +863,18 @@ class DjangoPersistence:
         launch_history_entry: LaunchSnapshot | None = None,
         worker_id: str | None = None,
         fence: int | None = None,
+        locked_row: ConversationAggregate | None = None,
     ) -> Sequence[ConversationEvent]:
         """Shared commit body: OCC checks, aggregate, process/launch, events, projections.
 
         Must run inside a transaction. ``commands`` are upserted as-is; callers
         that need progress merging settle them separately via ``_settle_command``.
+        ``locked_row`` is the aggregate row when the caller locked it already.
         """
         row = self._lock_aggregate_for_commit(
-            conversation_id, expected_version, state, events, worker_id, fence
+            conversation_id, expected_version, state, events, worker_id, fence, locked_row
         )
+        binding_changed = _binding_changed(row, state)
         self._store_aggregate(row, state)
         if process is not None:
             process_row, _ = RuntimeProcess.objects.update_or_create(
@@ -812,18 +906,12 @@ class DjangoPersistence:
             raise DomainError(ErrorCode.INVALID_STATE, "launch history requires a process")
 
         _insert_events(conversation_id, events, state)
-        for command in commands:
-            CommandRecord.objects.update_or_create(
-                command_id=command.id,
-                defaults={
-                    "conversation_id": conversation_id,
-                    "idempotency_key": command.idempotency_key,
-                    **self._command_values(command),
-                },
-            )
+        _upsert_command_rows(conversation_id, commands)
         from talktoharnesses.django.materialize import materialize_projections
 
-        materialize_projections(state, events)
+        materialize_projections(
+            state, events, aggregate_locked=True, binding_changed=binding_changed
+        )
         return events
 
     @_db_thread
@@ -959,9 +1047,7 @@ class DjangoPersistence:
             )
 
         row = (
-            ConversationAggregate.objects.select_for_update()
-            .filter(conversation_id=conversation_id, owner_id=owner_id)
-            .first()
+            _locked_aggregates().filter(conversation_id=conversation_id, owner_id=owner_id).first()
         )
         if row is None:
             raise not_found("conversation")
@@ -1129,6 +1215,7 @@ class DjangoPersistence:
                 events,
                 worker_id=worker_id,
                 fence=fence,
+                locked_row=row,
             )
         elif mark_policy_evaluated:
             InteractionRecord.objects.filter(interaction_id=iid).update(
@@ -1278,9 +1365,7 @@ class DjangoPersistence:
         if answer_row.command is not None:
             return _load(Command, answer_row.command.data)
         row = (
-            ConversationAggregate.objects.select_for_update()
-            .filter(conversation_id=conversation_id, owner_id=owner_id)
-            .first()
+            _locked_aggregates().filter(conversation_id=conversation_id, owner_id=owner_id).first()
         )
         if row is None:
             raise not_found("conversation")
@@ -1314,15 +1399,15 @@ class DjangoPersistence:
         conversation_id: UUID,
         interaction_id: UUID,
     ) -> ConversationEvent:
-        answer = InteractionAnswerRecord.objects.filter(
-            interaction_id=interaction_id,
-            conversation_id=conversation_id,
-        ).first()
-        if answer is None or answer.resolution_event_sequence is None:
-            raise DomainError(ErrorCode.INVALID_STATE, "interaction resolution event missing")
+        # The answer's recorded sequence picks the event in the same query.
         row = ConversationEventRecord.objects.filter(
             conversation_id=conversation_id,
-            sequence=answer.resolution_event_sequence,
+            sequence=models.Subquery(
+                InteractionAnswerRecord.objects.filter(
+                    interaction_id=interaction_id,
+                    conversation_id=conversation_id,
+                ).values("resolution_event_sequence")[:1]
+            ),
         ).first()
         if row is None:
             raise DomainError(ErrorCode.INVALID_STATE, "interaction resolution event missing")
@@ -1346,15 +1431,15 @@ class DjangoPersistence:
         conversation_id: UUID,
         interaction_id: UUID,
     ) -> ConversationEvent:
-        interaction = InteractionRecord.objects.filter(
-            interaction_id=interaction_id,
-            conversation_id=conversation_id,
-        ).first()
-        if interaction is None or interaction.request_event_sequence is None:
-            raise DomainError(ErrorCode.INVALID_STATE, "interaction request event missing")
+        # The interaction's recorded sequence picks the event in the same query.
         row = ConversationEventRecord.objects.filter(
             conversation_id=conversation_id,
-            sequence=interaction.request_event_sequence,
+            sequence=models.Subquery(
+                InteractionRecord.objects.filter(
+                    interaction_id=interaction_id,
+                    conversation_id=conversation_id,
+                ).values("request_event_sequence")[:1]
+            ),
         ).first()
         if row is None:
             raise DomainError(ErrorCode.INVALID_STATE, "interaction request event missing")
@@ -1603,7 +1688,7 @@ class DjangoPersistence:
                     order_index=message.order_index,
                 )
             )
-        for tool in ToolRecord.objects.filter(**rows).select_related("turn"):
+        for tool in ToolRecord.objects.filter(**rows).select_related("turn").defer("full_output"):
             # CanonicalToolResult owns the UTF-8-safe 2 KiB tail rule; full
             # output is dropped rather than handed to another harness.
             canonical = CanonicalToolResult(
@@ -1708,7 +1793,7 @@ class DjangoPersistence:
         _insert_events(cid, events, state)
         from talktoharnesses.django.materialize import materialize_projections
 
-        materialize_projections(state, events)
+        materialize_projections(state, events, aggregate_locked=True)
         return events
 
     def _materialize_imported_handoff(
@@ -1954,7 +2039,6 @@ class DjangoPersistence:
     def _preview_retention(self, owner_id: str, now: datetime) -> RetentionPreviewProjection:
         from talktoharnesses.application.retention import (
             classify_history_eligibility,
-            is_terminal_turn_expired,
             months_before,
             soft_delete_purge_eligible,
         )
@@ -1965,6 +2049,17 @@ class DjangoPersistence:
         history_conversations = 0
         terminal_turns = 0
         waiting_turns = 0
+        # ``is_terminal_turn_expired`` per conversation, counted in one query.
+        expired_turns: dict[UUID, int] = dict(
+            TurnRecord.objects.filter(
+                conversation__owner_id=owner_id,
+                status__in=[status.value for status in TERMINAL_TURN_STATUSES],
+                completed_at__lte=cutoff,
+            )
+            .values("conversation_id")
+            .annotate(expired=models.Count("turn_id"))
+            .values_list("conversation_id", "expired")
+        )
         for row in ConversationAggregate.objects.filter(owner_id=owner_id).iterator():
             state = _load(ConversationState, row.state)
             if soft_delete_purge_eligible(state.conversation.deleted_at, cutoff):
@@ -1975,13 +2070,7 @@ class DjangoPersistence:
             eligibility = classify_history_eligibility(state, cutoff)
             if eligibility.blocked:
                 continue
-            terminal = 0
-            for turn_row in TurnRecord.objects.filter(conversation_id=row.conversation_id).only(
-                "turn_id", "status", "completed_at"
-            ):
-                status = TurnStatus(turn_row.status)
-                if is_terminal_turn_expired(status, turn_row.completed_at, cutoff):
-                    terminal += 1
+            terminal = expired_turns.get(row.conversation_id, 0)
             waiting = 1 if eligibility.waiting_expired else 0
             if terminal == 0 and waiting == 0:
                 continue
@@ -2083,7 +2172,7 @@ class DjangoPersistence:
         ConversationEventRecord.objects.filter(
             conversation_id=conversation_id, turn_id__in=expired
         ).delete()
-        materialize_projections(state, events)
+        materialize_projections(state, events, aggregate_locked=True)
         return PruneResult(
             conversation_id=conversation_id,
             owner_id=state.conversation.owner_id,
@@ -2239,11 +2328,7 @@ class DjangoPersistence:
         worker_id: str | None = None,
         fence: int | None = None,
     ) -> tuple[ConversationAggregate, ConversationState]:
-        row = (
-            ConversationAggregate.objects.select_for_update()
-            .filter(conversation_id=conversation_id)
-            .first()
-        )
+        row = _locked_aggregates().filter(conversation_id=conversation_id).first()
         if row is None:
             raise not_found("conversation")
         self._require_owner_on_row(row, worker_id, fence)
@@ -2268,26 +2353,35 @@ class DjangoPersistence:
     async def purge_soft_deleted(self, now: datetime) -> int: ...
 
     def _purge_soft_deleted(self, now: datetime) -> int:
-        from talktoharnesses.application.retention import months_before
+        from talktoharnesses.application.retention import DEFAULT_RETENTION_MONTHS, months_before
 
         # Per-owner cutoffs; ``<=`` keeps boundary rows idempotent on rerun.
         # Exemption never blocks soft-delete purge.
-        owners = (
+        owners = list(
             ConversationAggregate.objects.filter(deleted_at__isnull=False)
             .values_list("owner_id", flat=True)
             .distinct()
         )
-        total = 0
-        for owner_id in owners:
-            cutoff = months_before(now, self._get_retention_policy(owner_id).months)
-            rows = ConversationAggregate.objects.filter(
-                owner_id=owner_id,
-                deleted_at__lte=cutoff,
+        if not owners:
+            return 0
+        months = dict(
+            RetentionPolicyRecord.objects.filter(owner_id__in=owners).values_list(
+                "owner_id", "months"
             )
-            count = rows.count()
-            if count:
-                rows.delete()
-                total += count
+        )
+        # Owners with the same retention share a cutoff, and one delete.
+        owners_by_months: dict[int, list[str]] = {}
+        for owner_id in owners:
+            owners_by_months.setdefault(months.get(owner_id, DEFAULT_RETENTION_MONTHS), []).append(
+                owner_id
+            )
+        total = 0
+        for owner_months, owner_ids in owners_by_months.items():
+            _, deleted = ConversationAggregate.objects.filter(
+                owner_id__in=owner_ids,
+                deleted_at__lte=months_before(now, owner_months),
+            ).delete()
+            total += deleted.get(ConversationAggregate._meta.label, 0)
         return total
 
     @staticmethod
@@ -2374,7 +2468,9 @@ class DjangoPersistence:
             return
         if worker_id is None or fence is None:
             raise _stale_owner(conversation_id=row.conversation_id)
-        now = _db_now()
+        # Rows from ``_locked_aggregates`` carry the clock of their own read.
+        db_now = getattr(row, "db_now", None)
+        now = _db_datetime(db_now) if db_now is not None else _db_now()
         if (
             row.runtime_worker_id != worker_id
             or row.runtime_fence != fence
@@ -2389,11 +2485,7 @@ class DjangoPersistence:
         worker_id: str | None,
         fence: int | None,
     ) -> None:
-        row = (
-            ConversationAggregate.objects.select_for_update()
-            .filter(conversation_id=conversation_id)
-            .first()
-        )
+        row = _locked_leases().filter(conversation_id=conversation_id).first()
         if row is None:
             raise DomainError(ErrorCode.INVALID_STATE, "conversation not found")
         self._require_owner_on_row(row, worker_id, fence)
@@ -2419,6 +2511,7 @@ class DjangoPersistence:
         row = (
             ConversationAggregate.objects.select_for_update()
             .filter(conversation_id=conversation_id)
+            .only(*_LEASE_COLUMNS)
             .first()
         )
         if row is None:
@@ -2607,7 +2700,7 @@ class DjangoPersistence:
         else:
             query = query.select_for_update()
 
-        claimed: list[ConversationOwnership] = []
+        taken: list[tuple[ConversationAggregate, UUID]] = []
         for row in query[:limit]:
             if (
                 row.runtime_worker_id is not None
@@ -2616,16 +2709,6 @@ class DjangoPersistence:
                 and row.runtime_lease_expires_at >= now
             ):
                 continue
-            fence = int(row.runtime_fence) + 1
-            mark_processes_orphaned(row.conversation_id, now=now)
-            RecoveryAttemptRecord.objects.filter(
-                conversation_id=row.conversation_id,
-                result__isnull=True,
-            ).update(
-                result=RecoveryResultCode.ABANDONED.value,
-                reason_code=RecoveryReasonCode.WORKER_LOST.value,
-                completed_at=now,
-            )
             state = _load(ConversationState, row.state)
             binding_id = (
                 state.binding.id
@@ -2638,33 +2721,52 @@ class DjangoPersistence:
                     "active conversation missing binding for recovery",
                     details={"conversation_id": str(row.conversation_id)},
                 )
+            taken.append((row, binding_id))
+        if not taken:
+            return ()
+
+        # One statement per kind of write for every conversation taken over:
+        # orphan their processes and abandon their open attempts, then open
+        # one attempt each and move their leases.
+        taken_ids = [row.conversation_id for row, _ in taken]
+        RuntimeProcess.objects.filter(
+            conversation_id__in=taken_ids,
+            status__in=(ProcessStatus.STARTING.value, ProcessStatus.RUNNING.value),
+        ).update(status=ProcessStatus.ORPHANED.value, orphaned_at=now)
+        RecoveryAttemptRecord.objects.filter(
+            conversation_id__in=taken_ids,
+            result__isnull=True,
+        ).update(
+            result=RecoveryResultCode.ABANDONED.value,
+            reason_code=RecoveryReasonCode.WORKER_LOST.value,
+            completed_at=now,
+        )
+        claimed: list[ConversationOwnership] = []
+        attempts: list[RecoveryAttemptRecord] = []
+        for row, binding_id in taken:
+            fence = int(row.runtime_fence) + 1
             attempt_id = uuid4()
-            RecoveryAttemptRecord.objects.create(
-                attempt_id=attempt_id,
-                conversation_id=row.conversation_id,
-                binding_id=binding_id,
-                command_id=None,
-                turn_id=None,
-                worker_id=worker_id,
-                fence=fence,
-                trigger=trigger,
-                observed_delivery_phase=ObservedDeliveryPhase.NONE.value,
-                action=RecoveryAction.NO_ACTION.value,
-                result=None,
-                reason_code=RecoveryReasonCode.WORKER_LOST.value,
-                started_at=now,
-                completed_at=None,
+            attempts.append(
+                RecoveryAttemptRecord(
+                    attempt_id=attempt_id,
+                    conversation_id=row.conversation_id,
+                    binding_id=binding_id,
+                    command_id=None,
+                    turn_id=None,
+                    worker_id=worker_id,
+                    fence=fence,
+                    trigger=trigger,
+                    observed_delivery_phase=ObservedDeliveryPhase.NONE.value,
+                    action=RecoveryAction.NO_ACTION.value,
+                    result=None,
+                    reason_code=RecoveryReasonCode.WORKER_LOST.value,
+                    started_at=now,
+                    completed_at=None,
+                )
             )
             row.runtime_worker_id = worker_id
             row.runtime_fence = fence
             row.runtime_lease_expires_at = lease_expires
-            row.save(
-                update_fields=(
-                    "runtime_worker_id",
-                    "runtime_fence",
-                    "runtime_lease_expires_at",
-                )
-            )
             claimed.append(
                 ConversationOwnership(
                     conversation_id=row.conversation_id,
@@ -2674,6 +2776,11 @@ class DjangoPersistence:
                     recovery_attempt_id=attempt_id,
                 )
             )
+        RecoveryAttemptRecord.objects.bulk_create(attempts)
+        ConversationAggregate.objects.bulk_update(
+            [row for row, _ in taken],
+            ("runtime_worker_id", "runtime_fence", "runtime_lease_expires_at"),
+        )
         return tuple(claimed)
 
     @_db_thread
@@ -2692,23 +2799,29 @@ class DjangoPersistence:
     ) -> tuple[LostLease, ...]:
         now = _db_now()
         lease_expires = now + timedelta(seconds=lease_duration)
+        # Locked in conversation order, as before; only the lease columns are
+        # read, and every row is written by one of two statements.
         rows = list(
             ConversationAggregate.objects.select_for_update()
             .filter(runtime_worker_id=worker_id)
             .order_by("conversation_id")
+            .values_list("conversation_id", "runtime_fence", "runtime_lease_expires_at")
         )
         lost: list[LostLease] = []
-        for row in rows:
-            if row.runtime_lease_expires_at is None or row.runtime_lease_expires_at < now:
-                lost.append(
-                    LostLease(conversation_id=row.conversation_id, fence=int(row.runtime_fence))
-                )
-                row.runtime_worker_id = None
-                row.runtime_lease_expires_at = None
-                row.save(update_fields=("runtime_worker_id", "runtime_lease_expires_at"))
-                continue
-            row.runtime_lease_expires_at = lease_expires
-            row.save(update_fields=("runtime_lease_expires_at",))
+        renewed: list[UUID] = []
+        for conversation_id, fence, expires_at in rows:
+            if expires_at is None or expires_at < now:
+                lost.append(LostLease(conversation_id=conversation_id, fence=int(fence)))
+            else:
+                renewed.append(conversation_id)
+        if lost:
+            ConversationAggregate.objects.filter(
+                conversation_id__in=[item.conversation_id for item in lost]
+            ).update(runtime_worker_id=None, runtime_lease_expires_at=None)
+        if renewed:
+            ConversationAggregate.objects.filter(conversation_id__in=renewed).update(
+                runtime_lease_expires_at=lease_expires
+            )
         return tuple(lost)
 
     async def expire_conversation_leases(self, worker_id: str) -> int:
@@ -2741,11 +2854,7 @@ class DjangoPersistence:
         worker_id: str,
         fence: int,
     ) -> None:
-        row = (
-            ConversationAggregate.objects.select_for_update()
-            .filter(conversation_id=conversation_id)
-            .first()
-        )
+        row = _locked_leases().filter(conversation_id=conversation_id).first()
         if row is None:
             raise DomainError(ErrorCode.INVALID_STATE, "conversation not found")
         self._require_owner_on_row(row, worker_id, fence)
@@ -2761,9 +2870,7 @@ class DjangoPersistence:
     def _get_conversation_ownership(self, conversation_id: UUID) -> ConversationOwnership | None:
         row = (
             ConversationAggregate.objects.filter(conversation_id=conversation_id)
-            .only(
-                "conversation_id", "runtime_worker_id", "runtime_fence", "runtime_lease_expires_at"
-            )
+            .only(*_LEASE_COLUMNS)
             .first()
         )
         if row is None or row.runtime_worker_id is None or row.runtime_lease_expires_at is None:
@@ -2840,7 +2947,7 @@ class DjangoPersistence:
         worker_id: str,
         fence: int,
     ) -> Sequence[ConversationEvent]:
-        row = ConversationAggregate.objects.select_for_update().get(conversation_id=conversation_id)
+        row = _locked_aggregates().get(conversation_id=conversation_id)
         self._require_owner_on_row(row, worker_id, fence)
         previous = _load(ConversationState, row.state)
         committed = self._commit_batch(
@@ -2851,6 +2958,7 @@ class DjangoPersistence:
             commands=commands,
             worker_id=worker_id,
             fence=fence,
+            locked_row=row,
         )
         if interrupted_turn_id is not None:
             MessageRecord.objects.filter(
@@ -2984,9 +3092,7 @@ class DjangoPersistence:
         fence: int,
     ) -> None:
         attempt = RecoveryAttemptRecord.objects.select_for_update().get(attempt_id=attempt_id)
-        row = ConversationAggregate.objects.select_for_update().get(
-            conversation_id=attempt.conversation_id
-        )
+        row = _locked_leases().get(conversation_id=attempt.conversation_id)
         self._require_owner_on_row(row, worker_id, fence)
         if attempt.worker_id != worker_id or attempt.fence != fence or attempt.result is not None:
             raise _stale_owner(conversation_id=attempt.conversation_id)
@@ -3224,7 +3330,8 @@ class DjangoPersistence:
         ids: Collection[UUID] | None = None,
     ) -> Page[ConversationShell]:
         page_size = clamp_page_limit(limit)
-        qs = ConversationAggregate.objects.filter(
+        # The shell columns: ``shell_from_row`` never reads the state blob.
+        qs = ConversationAggregate.objects.defer("state").filter(
             owner_id=owner_id,
             deleted_at__isnull=True,
         )
@@ -3363,11 +3470,16 @@ class DjangoPersistence:
         selected_ids = [conversation_id for conversation_id, _score in selected]
         rows = {
             row.conversation_id: row
-            for row in ConversationAggregate.objects.filter(conversation_id__in=selected_ids)
+            for row in ConversationAggregate.objects.defer("state").filter(
+                conversation_id__in=selected_ids
+            )
         }
         docs = {
             cast(UUID, doc.pk): doc
-            for doc in SearchDocument.objects.filter(conversation_id__in=selected_ids)
+            # The snippet only, not the indexed text.
+            for doc in SearchDocument.objects.filter(conversation_id__in=selected_ids).only(
+                "snippet_text"
+            )
         }
         page_rows = [
             (score, rows[conversation_id], docs[conversation_id])
@@ -3458,9 +3570,9 @@ class DjangoPersistence:
         )
         tools = tuple(
             tool_from_row(tool)
-            for tool in ToolRecord.objects.filter(turn_id__in=turn_ids).order_by(
-                "turn__order_index", "order_index", "tool_id"
-            )
+            for tool in ToolRecord.objects.filter(turn_id__in=turn_ids)
+            .defer("full_output")
+            .order_by("turn__order_index", "order_index", "tool_id")
         )
         plans = tuple(
             plan_from_row(plan)
@@ -3525,10 +3637,12 @@ class DjangoPersistence:
         )
         if not include_deleted:
             query = query.filter(deleted_at__isnull=True)
-        row = query.first()
-        if row is None:
+        # One column, not the row with its state blob: streams read this on
+        # every wakeup.
+        next_sequence = query.values_list("next_event_sequence", flat=True).first()
+        if next_sequence is None:
             raise not_found("conversation")
-        return max(0, row.next_event_sequence - 1)
+        return max(0, next_sequence - 1)
 
     @_db_thread
     async def page_turns(
@@ -3755,13 +3869,20 @@ class DjangoPersistence:
         return model_call_store.get_model_call_sections(conversation_id, turn_id, index)
 
     def _owned_turn_status(self, conversation_id: UUID, owner_id: str, turn_id: UUID) -> TurnStatus:
-        self._require_owned_conversation(conversation_id, owner_id)
+        # Ownership and the turn in one query; when it finds nothing, the
+        # ownership check alone says which of the two is missing.
         status = (
-            TurnRecord.objects.filter(conversation_id=conversation_id, turn_id=turn_id)
+            TurnRecord.objects.filter(
+                conversation_id=conversation_id,
+                turn_id=turn_id,
+                conversation__owner_id=owner_id,
+                conversation__deleted_at__isnull=True,
+            )
             .values_list("status", flat=True)
             .first()
         )
         if status is None:
+            self._require_owned_conversation(conversation_id, owner_id)
             raise not_found("turn")
         return TurnStatus(status)
 
@@ -3815,9 +3936,8 @@ class DjangoPersistence:
     ) -> Page[ToolProjection]:
         self._require_owned_conversation(conversation_id, owner_id)
         page_size = clamp_page_limit(limit)
-        qs = ToolRecord.objects.filter(conversation_id=conversation_id).order_by(
-            "-order_index", "-tool_id"
-        )
+        qs = ToolRecord.objects.filter(conversation_id=conversation_id).defer("full_output")
+        qs = qs.order_by("-order_index", "-tool_id")
         qs = apply_desc_int_cursor(qs, cursor, "order_index", "tool_id")
         rows = list(qs[: page_size + 1])
         items = rows[:page_size]
@@ -3945,7 +4065,7 @@ class DjangoPersistence:
         interaction_answers: Sequence[InteractionAnswer] = (),
     ) -> Sequence[ConversationEvent]:
         row = (
-            ConversationAggregate.objects.select_for_update()
+            _locked_for_commit()
             .filter(
                 conversation_id=conversation_id,
                 owner_id=owner_id,
@@ -3957,7 +4077,7 @@ class DjangoPersistence:
         if row is None:
             # Allow soft-delete mutation when the aggregate exists but is not yet deleted.
             row = (
-                ConversationAggregate.objects.select_for_update()
+                _locked_for_commit()
                 .filter(conversation_id=conversation_id, owner_id=owner_id)
                 .first()
             )
@@ -3980,25 +4100,28 @@ class DjangoPersistence:
         if state.conversation.next_event_sequence != expected_sequence:
             raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "aggregate sequence conflict")
 
+        binding_changed = _binding_changed(row, state)
         self._store_aggregate(row, state)
         _insert_events(conversation_id, events, state)
-        for command in commands:
-            CommandRecord.objects.update_or_create(
-                command_id=command.id,
-                defaults={
-                    "conversation_id": conversation_id,
-                    "idempotency_key": command.idempotency_key,
-                    **self._command_values(command),
-                },
-            )
-        for answer in interaction_answers:
-            InteractionAnswerRecord.objects.get_or_create(
-                interaction_id=answer.interaction_id,
-                defaults={"data": _json(answer), "submitted_at": answer.submitted_at},
+        _upsert_command_rows(conversation_id, commands)
+        if interaction_answers:
+            # An answer already stored stays as it is.
+            InteractionAnswerRecord.objects.bulk_create(
+                [
+                    InteractionAnswerRecord(
+                        interaction_id=answer.interaction_id,
+                        data=_json(answer),
+                        submitted_at=answer.submitted_at,
+                    )
+                    for answer in interaction_answers
+                ],
+                ignore_conflicts=True,
             )
         from talktoharnesses.django.materialize import materialize_projections
 
-        materialize_projections(state, events)
+        materialize_projections(
+            state, events, aggregate_locked=True, binding_changed=binding_changed
+        )
         return events
 
     def _require_owned_conversation(self, conversation_id: UUID, owner_id: str) -> None:

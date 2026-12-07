@@ -1562,6 +1562,33 @@ class TalkToHarnessesService:
             byte_limit,
         )
 
+    async def replay_stream(
+        self,
+        owner_id: str,
+        conversation_id: UUID,
+        *,
+        after_sequence: int,
+        event_count_limit: int = 5000,
+        byte_limit: int = 5 * 1024 * 1024,
+    ) -> tuple[int, Sequence[ConversationEvent]]:
+        """High water and the events after ``after_sequence`` for a stream
+        authorized before a possible soft delete.
+
+        The high-water read is the ownership check too, so the conversation
+        row is read once; nothing is replayed when ``after_sequence`` is past
+        the high water.
+        """
+        high_water = await self.get_stream_high_water_sequence(owner_id, conversation_id)
+        if after_sequence > high_water:
+            return high_water, ()
+        events = await self._persistence.replay(
+            conversation_id,
+            after_sequence,
+            event_count_limit,
+            byte_limit,
+        )
+        return high_water, events
+
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
