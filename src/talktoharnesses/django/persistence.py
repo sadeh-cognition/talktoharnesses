@@ -2235,15 +2235,21 @@ class DjangoPersistence:
                 conversation_id=conversation_id, turn_id__in=expired
             ).values_list("interaction_id", flat=True)
         ) | {i.id for i in state.interactions.values() if i.turn_id in expired}
+        # Rows with dependants are read before they are deleted, to cascade:
+        # ``only("pk")`` leaves their JSON columns in the database.
         InteractionAnswerRecord.objects.filter(interaction_id__in=removed_interactions).delete()
-        InteractionRecord.objects.filter(interaction_id__in=removed_interactions).delete()
+        InteractionRecord.objects.filter(interaction_id__in=removed_interactions).only(
+            "pk"
+        ).delete()
         ActivityRecord.objects.filter(
             conversation_id=conversation_id, parent_turn_id__in=expired
         ).delete()
         CommandRecord.objects.filter(
             conversation_id=conversation_id, target_turn_id__in=expired
+        ).only("pk").delete()
+        TurnRecord.objects.filter(conversation_id=conversation_id, turn_id__in=expired).only(
+            "pk"
         ).delete()
-        TurnRecord.objects.filter(conversation_id=conversation_id, turn_id__in=expired).delete()
         # Their model calls went with them; the sections they sent first move on.
         model_call_store.rehome_prompt_sections(conversation_id, expired)
         return state.model_copy(
@@ -2409,10 +2415,15 @@ class DjangoPersistence:
             )
         total = 0
         for owner_months, owner_ids in owners_by_months.items():
-            _, deleted = ConversationAggregate.objects.filter(
-                owner_id__in=owner_ids,
-                deleted_at__lte=months_before(now, owner_months),
-            ).delete()
+            # The cascade reads the purged rows first; not their state blobs.
+            _, deleted = (
+                ConversationAggregate.objects.filter(
+                    owner_id__in=owner_ids,
+                    deleted_at__lte=months_before(now, owner_months),
+                )
+                .only("pk")
+                .delete()
+            )
             total += deleted.get(ConversationAggregate._meta.label, 0)
         return total
 
