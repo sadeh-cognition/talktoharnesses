@@ -78,7 +78,7 @@ class _Service:
             return self.high_waters.pop(0)
         return self.high_waters[0]
 
-    async def replay_stream_events(
+    async def replay_stream(
         self,
         owner_id: str,
         conversation_id: UUID,
@@ -86,11 +86,12 @@ class _Service:
         after_sequence: int,
         event_count_limit: int,
         byte_limit: int,
-    ) -> Sequence[ConversationEvent]:
+    ) -> tuple[int, Sequence[ConversationEvent]]:
+        high_water = await self.get_stream_high_water_sequence(owner_id, conversation_id)
         self.replay_calls += 1
-        if self.defer_first_replay and self.replay_calls == 1:
-            return ()
-        return tuple(event for event in self.events if event.sequence > after_sequence)
+        if after_sequence >= high_water or (self.defer_first_replay and self.replay_calls == 1):
+            return high_water, ()
+        return high_water, tuple(event for event in self.events if event.sequence > after_sequence)
 
     async def get_stream_snapshot(
         self,
@@ -278,11 +279,14 @@ def _two_batch_stream(
         after_sequence: int,
         event_count_limit: int,
         byte_limit: int,
-    ) -> Sequence[ConversationEvent]:
+    ) -> tuple[int, Sequence[ConversationEvent]]:
+        high_water = await service.get_stream_high_water_sequence(owner_id, conversation_id)
         service.replay_calls += 1
-        return tuple(e for e in events if after_sequence < e.sequence <= service.replay_calls)
+        return high_water, tuple(
+            e for e in events if after_sequence < e.sequence <= service.replay_calls
+        )
 
-    service.replay_stream_events = replay  # type: ignore[method-assign]
+    service.replay_stream = replay  # type: ignore[method-assign]
     service.subscribe = lambda _conversation_id: _OneWakeup(conversation_id, gate)  # type: ignore[method-assign]
     stream = cast(
         AsyncGenerator[str, None],
@@ -363,14 +367,14 @@ async def test_only_sqlite_drops_the_request_s_connection_before_the_stream_repl
 ) -> None:
     connections = _Connections(monkeypatch, vendor=vendor)
     service, stream = _two_batch_stream(uuid4(), asyncio.Event())
-    replay = service.replay_stream_events
+    replay = service.replay_stream
     closed_before: list[int] = []
 
-    async def counted(*args: Any, **kwargs: Any) -> Sequence[ConversationEvent]:
+    async def counted(*args: Any, **kwargs: Any) -> tuple[int, Sequence[ConversationEvent]]:
         closed_before.append(connections.closes)
         return await replay(*args, **kwargs)
 
-    service.replay_stream_events = counted  # type: ignore[method-assign]
+    service.replay_stream = counted  # type: ignore[method-assign]
     assert "id: 1" in await anext(stream)
     assert closed_before == [closes]
     await stream.aclose()

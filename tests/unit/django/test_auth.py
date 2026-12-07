@@ -234,3 +234,15 @@ def test_rotation_race_exactly_one_winner(user: Any) -> None:
     # Only the new token is active.
     assert authenticate_bearer_sync(f"Bearer {first.token}").pk == user.pk
     assert ApiToken.objects.filter(user_id=user.pk).count() == 1
+
+
+@pytest.mark.django_db
+def test_bearer_authentication_reads_token_and_user_in_one_query(user: Any) -> None:
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    token = issue_token_sync(user)
+    with CaptureQueriesContext(connection) as queries:
+        authenticated = authenticate_bearer_sync(f"Bearer {token.token}")
+    assert authenticated.pk == user.pk
+    assert len(queries) == 1

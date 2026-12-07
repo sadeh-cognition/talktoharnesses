@@ -207,13 +207,12 @@ def authenticate_token_sync(raw_token: str) -> tuple[Any, datetime]:
     jti = str(claims["jti"])
     digest = _digest(jti)
 
-    User = _user_model()
-    user = User.objects.filter(pk=sub).first()
-    if user is None or not user.is_active:
-        raise AuthenticationFailed()
-
-    row = ApiToken.objects.filter(user_id=user.pk).first()
+    # The token and its user in one query: every API request runs this.
+    row = ApiToken.objects.select_related("user").filter(user_id=sub).first()
     if row is None:
+        raise AuthenticationFailed()
+    user = row.user
+    if not user.is_active:
         raise AuthenticationFailed()
     if not hmac.compare_digest(row.jti_digest, digest):
         raise AuthenticationFailed()

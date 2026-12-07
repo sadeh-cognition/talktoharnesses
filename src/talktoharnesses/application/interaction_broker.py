@@ -7,7 +7,7 @@ resolution, and publication-gated answer_interaction command release.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -27,8 +27,10 @@ from talktoharnesses.domain.enums import (
     CommandKind,
     CommandStatus,
     ErrorCode,
+    InteractionStatus,
 )
 from talktoharnesses.domain.errors import DomainError
+from talktoharnesses.domain.events import ConversationEvent, InteractionResolvedPayload
 from talktoharnesses.domain.models import (
     AnswerInteractionPayload,
     ApprovalRequestPayload,
@@ -40,6 +42,7 @@ from talktoharnesses.domain.models import (
     PendingInteraction,
 )
 from talktoharnesses.domain.transitions import (
+    ConversationState,
     cancel_interaction,
     request_interaction,
     submit_interaction_answer,
@@ -120,6 +123,7 @@ class InteractionBroker:
             interaction.id,
             worker_id=worker_id,
             fence=fence,
+            state=result.state,
         )
 
     async def update_draft(
@@ -220,7 +224,7 @@ class InteractionBroker:
 
         submitted = result.state.answers[interaction_id]
         resolution_seq = result.events[-1].sequence
-        await self._persistence.commit_interaction_resolution(
+        resolution = await self._persistence.commit_interaction_resolution(
             conversation_id,
             owner_id,
             state.conversation.version,
@@ -232,10 +236,17 @@ class InteractionBroker:
             deciding_rule=create_rule,
             resolution_event_sequence=resolution_seq,
         )
-        await self._publish_resolution(
-            conversation_id, interaction_id, committed_state=result.state
-        )
-        state = await self._persistence.get_snapshot(conversation_id, owner_id)
+        if resolution.was_first_write:
+            await self._publish_resolution(
+                conversation_id,
+                interaction_id,
+                committed_state=result.state,
+                committed_events=result.events,
+            )
+            state = result.state
+        else:
+            await self._publish_resolution(conversation_id, interaction_id)
+            state = await self._persistence.get_snapshot(conversation_id, owner_id)
         existing = self._find_answer_command(state, interaction_id)
         if existing is not None:
             return CommandProjection.from_command(existing)
@@ -257,9 +268,15 @@ class InteractionBroker:
         """Durably cancel open interactions and publish before adapter interrupt."""
         state = await self._persistence.get_worker_snapshot(conversation_id)
         owner_id = state.conversation.owner_id
-        open_ids = [interaction.id for interaction in state.interactions.values()]
+        # Resolved and cancelled interactions stay in the aggregate until
+        # retention prunes them, and never reopen: only open ones need a pass.
+        open_ids = [
+            interaction.id
+            for interaction in state.interactions.values()
+            if interaction.status in {InteractionStatus.PENDING, InteractionStatus.DRAFT}
+            and interaction.id not in state.answers
+        ]
         for interaction_id in open_ids:
-            state = await self._persistence.get_worker_snapshot(conversation_id)
             if interaction_id in state.answers:
                 continue
             result = cancel_interaction(
@@ -284,13 +301,19 @@ class InteractionBroker:
                 fence=fence,
             )
             if resolution.was_first_write:
+                state = result.state
                 await self._publish_resolution(
-                    conversation_id, interaction_id, committed_state=result.state
+                    conversation_id,
+                    interaction_id,
+                    committed_state=result.state,
+                    committed_events=result.events,
                 )
                 await self._persistence.complete_suppressed_interaction_resolution(
                     interaction_id,
                     self._clock(),
                 )
+            else:
+                state = await self._persistence.get_worker_snapshot(conversation_id)
 
     async def reconcile_on_startup(self) -> None:
         """Republish/evaluate unevaluated requests and release unreleased answers."""
@@ -337,8 +360,12 @@ class InteractionBroker:
         *,
         worker_id: str | None = None,
         fence: int | None = None,
+        state: ConversationState | None = None,
     ) -> None:
-        state = await self._persistence.get_worker_snapshot(conversation_id)
+        """``state`` is the one the caller has just committed, if any; the
+        automatic resolution decides on the locked aggregate either way."""
+        if state is None:
+            state = await self._persistence.get_worker_snapshot(conversation_id)
         interaction = state.interactions.get(interaction_id)
         if interaction is None:
             return
@@ -378,11 +405,24 @@ class InteractionBroker:
         interaction_id: UUID,
         *,
         committed_state: Any | None = None,
+        committed_events: Sequence[ConversationEvent] = (),
     ) -> None:
-        event = await self._persistence.get_interaction_resolution_event(
-            conversation_id,
-            interaction_id,
+        """Publish the interaction's resolution event: from ``committed_events``
+        when the caller committed it just now, else as stored."""
+        event = next(
+            (
+                committed
+                for committed in committed_events
+                if isinstance(committed.payload, InteractionResolvedPayload)
+                and committed.payload.interaction_id == interaction_id
+            ),
+            None,
         )
+        if event is None:
+            event = await self._persistence.get_interaction_resolution_event(
+                conversation_id,
+                interaction_id,
+            )
         if committed_state is not None:
             get_observability().observe_committed_events((event,), state=committed_state)
         await self._publisher.publish((event,))

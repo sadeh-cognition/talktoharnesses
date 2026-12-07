@@ -211,10 +211,12 @@ def get_model_call_sections(conversation_id: UUID, turn_id: UUID, index: int) ->
 def rehome_prompt_sections(conversation_id: UUID, removed: set[UUID]) -> None:
     """After turns are removed, move the sections they sent first to the
     first remaining call that sent them, and drop the ones no call sends."""
-    orphaned = PromptSectionRecord.objects.filter(
-        conversation_id=conversation_id, first_turn_id__in=removed
+    orphaned = list(
+        PromptSectionRecord.objects.filter(
+            conversation_id=conversation_id, first_turn_id__in=removed
+        ).values_list("id", "digest")
     )
-    if not orphaned.exists():
+    if not orphaned:
         return
     remaining = (
         ModelCallRecord.objects.filter(conversation_id=conversation_id)
@@ -225,12 +227,18 @@ def rehome_prompt_sections(conversation_id: UUID, removed: set[UUID]) -> None:
         ((turn_id, turn_order, call_index), digests)
         for turn_id, turn_order, call_index, digests in remaining
     )
-    for section_id, digest in list(orphaned.values_list("id", "digest")):
+    # One DELETE for the sections no call sends, one UPDATE per first use.
+    unused: list[int] = []
+    moves: defaultdict[tuple[UUID, int, int], list[int]] = defaultdict(list)
+    for section_id, digest in orphaned:
         use = first.get(digest)
         if use is None:
-            PromptSectionRecord.objects.filter(id=section_id).delete()
-            continue
-        turn_id, turn_order, call_index = use
-        PromptSectionRecord.objects.filter(id=section_id).update(
+            unused.append(section_id)
+        else:
+            moves[use].append(section_id)
+    if unused:
+        PromptSectionRecord.objects.filter(id__in=unused).delete()
+    for (turn_id, turn_order, call_index), section_ids in moves.items():
+        PromptSectionRecord.objects.filter(id__in=section_ids).update(
             first_turn_id=turn_id, first_turn_order=turn_order, first_call_index=call_index
         )

@@ -753,7 +753,8 @@ async def conversation_events(request: HttpRequest, conversation_id: UUID) -> St
     if request.headers.get("Last-Event-ID") is not None:
         get_observability().record_sse_reconnect()
     service = get_service()
-    await service.get_conversation(owner_id, conversation_id)
+    # Ownership and existence only: the stream replays or snapshots itself.
+    await service.get_high_water_sequence(owner_id, conversation_id)
     stream = iter_sse(
         service,
         owner_id=owner_id,

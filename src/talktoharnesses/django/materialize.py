@@ -7,6 +7,9 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
+from django.db import models
+from django.db.models.functions import Coalesce, Concat
+
 from talktoharnesses.application.titles import derive_title_from_user_message
 from talktoharnesses.django.models import (
     ActivityRecord,
@@ -30,6 +33,7 @@ from talktoharnesses.domain.events import (
     AssistantMessageStartedPayload,
     ConversationEvent,
     CostUpdatedPayload,
+    HarnessSwitchedPayload,
     InteractionDraftUpdatedPayload,
     InteractionRequestedPayload,
     InteractionResolvedPayload,
@@ -38,11 +42,15 @@ from talktoharnesses.domain.events import (
     ReasoningCompletedPayload,
     ReasoningDeltaPayload,
     ReasoningStartedPayload,
+    SessionResumedPayload,
+    SessionRotatedPayload,
+    SessionStartedPayload,
     ToolCompletedPayload,
     ToolFailedPayload,
     ToolOutputDeltaPayload,
     ToolRequestedPayload,
     ToolStartedPayload,
+    TranscriptImportedPayload,
     TurnCancelledPayload,
     TurnCompletedPayload,
     TurnFailedPayload,
@@ -86,6 +94,25 @@ def _touches_search_text(events: Sequence[ConversationEvent]) -> bool:
     return any(not isinstance(event.payload, _SEARCH_NEUTRAL_PAYLOADS) for event in events)
 
 
+# Payloads that introduce or change the active binding row (session
+# start/resume/rotate, harness switch, and transcript import/fork). Eventless
+# commits (snapshot save, mode change) sync the binding too; all other event
+# batches leave binding history untouched.
+_BINDING_PAYLOADS: tuple[type[object], ...] = (
+    SessionStartedPayload,
+    SessionResumedPayload,
+    SessionRotatedPayload,
+    HarnessSwitchedPayload,
+    TranscriptImportedPayload,
+)
+
+
+def _touches_binding(events: Sequence[ConversationEvent]) -> bool:
+    if not events:
+        return True
+    return any(isinstance(event.payload, _BINDING_PAYLOADS) for event in events)
+
+
 def materialize_projections(
     state: ConversationState,
     events: Sequence[ConversationEvent],
@@ -94,60 +121,105 @@ def materialize_projections(
 
     Shell columns on ``ConversationAggregate`` are written by the caller's
     aggregate store, so only projection rows are touched here. With events,
-    the projection is incremental: every interaction and activity mutation
-    emits an event, so ``_apply_event`` covers them. Without events (snapshot
-    save, transcript import) the full state is synced instead.
+    the projection is incremental: every interaction, activity, and binding
+    mutation emits an event, so ``_apply_event`` and ``_touches_binding`` cover
+    them. Without events (snapshot save, transcript import) the full state is
+    synced instead.
     """
-    conversation = state.conversation
-    cid = conversation.id
-    if not ConversationAggregate.objects.filter(conversation_id=cid).exists():
-        return
+    cid = state.conversation.id
 
+    # Turn rows this commit has written or seen, so item events need not
+    # check for them again.
+    known_turns: set[UUID] = set()
     if state.active_turn is not None:
         _upsert_turn(cid, state.active_turn)
+        known_turns.add(state.active_turn.id)
     if state.queued_turn is not None:
         _upsert_turn(cid, state.queued_turn)
+        known_turns.add(state.queued_turn.id)
 
     if events:
+        deltas = _DeltaAppends()
         for event in events:
-            _apply_event(cid, event)
+            if deltas.add(event.payload):
+                continue
+            # Deltas only commute with each other: anything else touching the
+            # same row sees every delta queued before it.
+            deltas.write()
+            _apply_event(cid, event, known_turns)
+        deltas.write()
     else:
         _sync_interactions_and_activities(state)
 
-    sync_active_binding(state)
+    if _touches_binding(events):
+        sync_active_binding(state)
     if _touches_search_text(events):
         _refresh_search_document(_recompute_derived_title(state))
 
 
 def _sync_interactions_and_activities(state: ConversationState) -> None:
+    """Upsert every interaction and activity row: one statement per table.
+
+    Columns the state does not carry (the broker's correlation, request
+    sequence and policy mark) keep their stored values.
+    """
     cid = state.conversation.id
-    for interaction in state.interactions.values():
-        InteractionRecord.objects.update_or_create(
-            interaction_id=interaction.id,
-            defaults={
-                "conversation_id": cid,
-                "turn_id": interaction.turn_id,
-                "kind": interaction.kind.value,
-                "status": interaction.status.value,
-                "request": interaction.request.model_dump(mode="json"),
-                "draft": interaction.draft,
-                "created_at": interaction.created_at,
-            },
+    if state.interactions:
+        InteractionRecord.objects.bulk_create(
+            [
+                InteractionRecord(
+                    interaction_id=interaction.id,
+                    conversation_id=cid,
+                    turn_id=interaction.turn_id,
+                    kind=interaction.kind.value,
+                    status=interaction.status.value,
+                    request=interaction.request.model_dump(mode="json"),
+                    draft=interaction.draft,
+                    created_at=interaction.created_at,
+                )
+                for interaction in state.interactions.values()
+            ],
+            update_conflicts=True,
+            unique_fields=("interaction_id",),
+            update_fields=(
+                "conversation",
+                "turn_id",
+                "kind",
+                "status",
+                "request",
+                "draft",
+                "created_at",
+            ),
         )
 
-    for activity in state.activities.values():
-        ActivityRecord.objects.update_or_create(
-            activity_id=activity.id,
-            defaults={
-                "conversation_id": cid,
-                "parent_turn_id": activity.parent_turn_id,
-                "parent_activity_id": activity.parent_activity_id,
-                "status": activity.status.value,
-                "title": activity.title,
-                "summary": activity.summary,
-                "created_at": activity.created_at,
-                "completed_at": activity.completed_at,
-            },
+    if state.activities:
+        ActivityRecord.objects.bulk_create(
+            [
+                ActivityRecord(
+                    activity_id=activity.id,
+                    conversation_id=cid,
+                    parent_turn_id=activity.parent_turn_id,
+                    parent_activity_id=activity.parent_activity_id,
+                    status=activity.status.value,
+                    title=activity.title,
+                    summary=activity.summary,
+                    created_at=activity.created_at,
+                    completed_at=activity.completed_at,
+                )
+                for activity in state.activities.values()
+            ],
+            update_conflicts=True,
+            unique_fields=("activity_id",),
+            update_fields=(
+                "conversation",
+                "parent_turn_id",
+                "parent_activity_id",
+                "status",
+                "title",
+                "summary",
+                "created_at",
+                "completed_at",
+            ),
         )
 
 
@@ -162,26 +234,25 @@ def _next_order_index(conversation_id: UUID) -> int:
 
 
 def _upsert_turn(conversation_id: UUID, turn: Turn) -> None:
-    existing = TurnRecord.objects.filter(turn_id=turn.id).first()
-    if existing is not None:
-        order_index = existing.order_index
-        user_message_id = turn.user_message_id or existing.user_message_id
-    else:
-        order_index = _next_order_index(conversation_id)
-        user_message_id = turn.user_message_id
-    TurnRecord.objects.update_or_create(
+    """Write a turn row, keeping its ``order_index`` and a user message id the
+    turn itself no longer carries. One UPDATE when the row exists."""
+    values: dict[str, Any] = {
+        "conversation_id": conversation_id,
+        "status": turn.status.value,
+        "command_id": turn.command_id,
+        "terminal_reason": turn.terminal_reason,
+        "created_at": turn.created_at,
+        "started_at": turn.started_at,
+        "completed_at": turn.completed_at,
+    }
+    if turn.user_message_id is not None:
+        values["user_message_id"] = turn.user_message_id
+    if TurnRecord.objects.filter(turn_id=turn.id).update(**values):
+        return
+    TurnRecord.objects.create(
         turn_id=turn.id,
-        defaults={
-            "conversation_id": conversation_id,
-            "status": turn.status.value,
-            "user_message_id": user_message_id,
-            "command_id": turn.command_id,
-            "terminal_reason": turn.terminal_reason,
-            "created_at": turn.created_at,
-            "started_at": turn.started_at,
-            "completed_at": turn.completed_at,
-            "order_index": order_index,
-        },
+        order_index=_next_order_index(conversation_id),
+        **values,
     )
 
 
@@ -196,45 +267,137 @@ def _next_item_order_index(conversation_id: UUID, event_sequence: int) -> int:
     """Conversation-wide canonical order shared by messages, tools, and plans.
 
     Follows ``event_sequence`` on fresh conversations and stays strictly above
-    any already-materialized (for instance copied) item rows.
+    any already-materialized (for instance copied) item rows. The three
+    highest indexes are read in one query.
     """
-    highest = 0
-    for model in _ORDERED_ITEM_MODELS:
-        last = (
-            model.objects.filter(conversation_id=conversation_id)
+    highest_per_model = {
+        f"last_{index}": models.Subquery(
+            model.objects.filter(conversation_id=models.OuterRef("conversation_id"))
             .order_by("-order_index")
-            .values_list("order_index", flat=True)
-            .first()
+            .values("order_index")[:1]
         )
-        if last is not None and int(last) > highest:
-            highest = int(last)
+        for index, model in enumerate(_ORDERED_ITEM_MODELS)
+    }
+    row = (
+        ConversationAggregate.objects.filter(conversation_id=conversation_id)
+        .annotate(**highest_per_model)
+        .values_list(*highest_per_model)
+        .first()
+    )
+    highest = max((int(last) for last in row or () if last is not None), default=0)
     return max(event_sequence, highest + 1)
 
 
-def _item_order_index(
+def _upsert_ordered_item(
     model: type[MessageRecord | ToolRecord | PlanRecord],
     conversation_id: UUID,
     item_id: UUID,
     event_sequence: int,
-) -> int:
-    """Preserve an item's existing ``order_index`` or allocate the next one."""
-    existing = model.objects.filter(pk=item_id).values_list("order_index", flat=True).first()
-    return int(existing) if existing else _next_item_order_index(conversation_id, event_sequence)
-
-
-def _ensure_turn(conversation_id: UUID, turn_id: UUID, *, at: datetime) -> None:
-    if TurnRecord.objects.filter(turn_id=turn_id).exists():
+    values: dict[str, Any],
+) -> None:
+    """Write an item row, preserving an existing ``order_index`` or allocating
+    the next one. One UPDATE when the row exists."""
+    if model.objects.filter(pk=item_id).update(**values):
         return
-    TurnRecord.objects.create(
-        turn_id=turn_id,
-        conversation_id=conversation_id,
-        status=TurnStatus.RUNNING.value,
-        created_at=at,
-        order_index=_next_order_index(conversation_id),
+    model.objects.create(
+        pk=item_id,
+        order_index=_next_item_order_index(conversation_id, event_sequence),
+        **values,
     )
 
 
-def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
+def _ensure_turn(
+    conversation_id: UUID, turn_id: UUID, known_turns: set[UUID], *, at: datetime
+) -> None:
+    if turn_id in known_turns:
+        return
+    if not TurnRecord.objects.filter(turn_id=turn_id).exists():
+        TurnRecord.objects.create(
+            turn_id=turn_id,
+            conversation_id=conversation_id,
+            status=TurnStatus.RUNNING.value,
+            created_at=at,
+            order_index=_next_order_index(conversation_id),
+        )
+    known_turns.add(turn_id)
+
+
+class _DeltaAppends:
+    """Text deltas of one commit, merged per row and appended in SQL.
+
+    A row's deltas become one UPDATE that appends their joined text to the
+    stored text, instead of a read and a full rewrite per delta.
+    """
+
+    def __init__(self) -> None:
+        self._messages: dict[UUID, tuple[str, int]] = {}
+        self._reasoning: dict[UUID, str] = {}
+        self._tool_output: dict[UUID, str] = {}
+
+    def add(self, payload: object) -> bool:
+        if isinstance(payload, AssistantMessageDeltaPayload):
+            text, _ = self._messages.get(payload.message_id, ("", 0))
+            self._messages[payload.message_id] = (text + payload.text, payload.sequence)
+            return True
+        if isinstance(payload, ReasoningDeltaPayload):
+            self._reasoning[payload.reasoning_id] = (
+                self._reasoning.get(payload.reasoning_id, "") + payload.text
+            )
+            return True
+        if isinstance(payload, ToolOutputDeltaPayload):
+            self._tool_output[payload.tool_id] = (
+                self._tool_output.get(payload.tool_id, "") + payload.text
+            )
+            return True
+        return False
+
+    def write(self) -> None:
+        for message_id, (text, sequence) in self._messages.items():
+            MessageRecord.objects.filter(message_id=message_id).update(
+                text=Concat(models.F("text"), models.Value(text), output_field=models.TextField()),
+                sequence=sequence,
+            )
+        for reasoning_id, text in self._reasoning.items():
+            ReasoningRecord.objects.filter(reasoning_id=reasoning_id).update(
+                text=Concat(models.F("text"), models.Value(text), output_field=models.TextField())
+            )
+        for tool_id, text in self._tool_output.items():
+            _append_tool_output(tool_id, text)
+        self._messages.clear()
+        self._reasoning.clear()
+        self._tool_output.clear()
+
+
+def _append_tool_output(tool_id: UUID, text: str) -> None:
+    """Append streamed output without reading the full output back.
+
+    The tail keeps the newest bytes from a character boundary, so the tail of
+    (previous tail + text) equals the tail of the whole output.
+    """
+    row = (
+        ToolRecord.objects.filter(tool_id=tool_id)
+        .annotate(
+            no_output=models.ExpressionWrapper(
+                models.Q(full_output__isnull=True), output_field=models.BooleanField()
+            )
+        )
+        .values_list("output_tail", "no_output")
+        .first()
+    )
+    if row is None:
+        return
+    previous_tail, no_output = row
+    ToolRecord.objects.filter(tool_id=tool_id).update(
+        full_output=Concat(
+            Coalesce(models.F("full_output"), models.Value(""), output_field=models.TextField()),
+            models.Value(text),
+            output_field=models.TextField(),
+        ),
+        output_tail=limit_tool_output_tail(("" if no_output else previous_tail) + text),
+    )
+
+
+def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: set[UUID]) -> None:
     payload = event.payload
     ts = event.timestamp
 
@@ -247,28 +410,33 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
             created_at=ts,
         )
         _upsert_turn(conversation_id, turn)
+        known_turns.add(payload.turn_id)
         if payload.prompt:
-            existing = TurnRecord.objects.filter(turn_id=payload.turn_id).first()
-            msg_id = existing.user_message_id if existing and existing.user_message_id else uuid4()
-            MessageRecord.objects.update_or_create(
-                message_id=msg_id,
-                defaults={
+            existing_id = (
+                TurnRecord.objects.filter(turn_id=payload.turn_id)
+                .values_list("user_message_id", flat=True)
+                .first()
+            )
+            msg_id = existing_id or uuid4()
+            _upsert_ordered_item(
+                MessageRecord,
+                conversation_id,
+                msg_id,
+                event.sequence,
+                {
                     "conversation_id": conversation_id,
                     "turn_id": payload.turn_id,
                     "role": MessageRole.USER.value,
                     "text": payload.prompt,
                     "sequence": 0,
                     "created_at": ts,
-                    "order_index": _item_order_index(
-                        MessageRecord, conversation_id, msg_id, event.sequence
-                    ),
                 },
             )
             TurnRecord.objects.filter(turn_id=payload.turn_id).update(user_message_id=msg_id)
         return
 
     if isinstance(payload, TurnStartedPayload):
-        _ensure_turn(conversation_id, payload.turn_id, at=ts)
+        _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
         TurnRecord.objects.filter(turn_id=payload.turn_id).update(
             status=TurnStatus.RUNNING.value,
             started_at=ts,
@@ -317,10 +485,13 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
         return
 
     if isinstance(payload, AssistantMessageStartedPayload):
-        _ensure_turn(conversation_id, payload.turn_id, at=ts)
-        MessageRecord.objects.update_or_create(
-            message_id=payload.message_id,
-            defaults={
+        _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
+        _upsert_ordered_item(
+            MessageRecord,
+            conversation_id,
+            payload.message_id,
+            event.sequence,
+            {
                 "conversation_id": conversation_id,
                 "turn_id": payload.turn_id,
                 "role": MessageRole.ASSISTANT.value,
@@ -328,19 +499,8 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
                 "sequence": 0,
                 "completed": False,
                 "created_at": ts,
-                "order_index": _item_order_index(
-                    MessageRecord, conversation_id, payload.message_id, event.sequence
-                ),
             },
         )
-        return
-
-    if isinstance(payload, AssistantMessageDeltaPayload):
-        row = MessageRecord.objects.filter(message_id=payload.message_id).first()
-        if row is not None:
-            row.text = row.text + payload.text
-            row.sequence = payload.sequence
-            row.save(update_fields=("text", "sequence"))
         return
 
     if isinstance(payload, AssistantMessageCompletedPayload):
@@ -351,7 +511,7 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
         return
 
     if isinstance(payload, ReasoningStartedPayload):
-        _ensure_turn(conversation_id, payload.turn_id, at=ts)
+        _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
         ReasoningRecord.objects.update_or_create(
             reasoning_id=payload.reasoning_id,
             defaults={
@@ -363,13 +523,6 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
         )
         return
 
-    if isinstance(payload, ReasoningDeltaPayload):
-        row = ReasoningRecord.objects.filter(reasoning_id=payload.reasoning_id).first()
-        if row is not None:
-            row.text = row.text + payload.text
-            row.save(update_fields=("text",))
-        return
-
     if isinstance(payload, ReasoningCompletedPayload):
         ReasoningRecord.objects.filter(reasoning_id=payload.reasoning_id).update(
             text=payload.text,
@@ -378,49 +531,36 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
         return
 
     if isinstance(payload, (PlanCreatedPayload, PlanUpdatedPayload)):
-        _ensure_turn(conversation_id, payload.turn_id, at=ts)
+        _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
         items = [item.model_dump(mode="json") for item in payload.items]
-        PlanRecord.objects.update_or_create(
-            plan_id=payload.plan_id,
-            defaults={
-                "conversation_id": conversation_id,
-                "turn_id": payload.turn_id,
-                "items": items,
-                "order_index": _item_order_index(
-                    PlanRecord, conversation_id, payload.plan_id, event.sequence
-                ),
-            },
+        _upsert_ordered_item(
+            PlanRecord,
+            conversation_id,
+            payload.plan_id,
+            event.sequence,
+            {"conversation_id": conversation_id, "turn_id": payload.turn_id, "items": items},
         )
         return
 
     if isinstance(payload, ToolRequestedPayload):
-        _ensure_turn(conversation_id, payload.turn_id, at=ts)
-        ToolRecord.objects.update_or_create(
-            tool_id=payload.tool_id,
-            defaults={
+        _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
+        _upsert_ordered_item(
+            ToolRecord,
+            conversation_id,
+            payload.tool_id,
+            event.sequence,
+            {
                 "conversation_id": conversation_id,
                 "turn_id": payload.turn_id,
                 "tool_name": payload.tool_name,
                 "arguments": dict(payload.arguments),
                 "outcome": ToolOutcome.UNKNOWN.value,
-                "order_index": _item_order_index(
-                    ToolRecord, conversation_id, payload.tool_id, event.sequence
-                ),
             },
         )
         return
 
     if isinstance(payload, ToolStartedPayload):
         ToolRecord.objects.filter(tool_id=payload.tool_id).update(tool_name=payload.tool_name)
-        return
-
-    if isinstance(payload, ToolOutputDeltaPayload):
-        row = ToolRecord.objects.filter(tool_id=payload.tool_id).first()
-        if row is not None:
-            full = (row.full_output or "") + payload.text
-            row.full_output = full
-            row.output_tail = limit_tool_output_tail(full)
-            row.save(update_fields=("full_output", "output_tail"))
         return
 
     if isinstance(payload, ToolCompletedPayload):
@@ -500,7 +640,7 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent) -> None:
         return
 
     if isinstance(payload, UsageUpdatedPayload) and payload.turn_id is not None:
-        _ensure_turn(conversation_id, payload.turn_id, at=ts)
+        _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
         UsageRecordRow.objects.update_or_create(
             turn_id=payload.turn_id,
             defaults={
@@ -598,14 +738,19 @@ def _refresh_search_document(state: ConversationState) -> None:
     message_texts = list(
         MessageRecord.objects.filter(conversation_id=cid).values_list("text", flat=True)
     )
-    tools = list(ToolRecord.objects.filter(conversation_id=cid))
+    # Only the searchable columns: ``full_output`` is unbounded and unused here.
+    tools = list(
+        ToolRecord.objects.filter(conversation_id=cid).values_list(
+            "tool_name", "arguments", "paths", "output_tail"
+        )
+    )
     fields = build_search_document_from_parts(
         title=state.conversation.display_title,
         message_texts=message_texts,
-        tool_names=[t.tool_name for t in tools],
-        tool_arguments=[dict(t.arguments) for t in tools],
-        tool_paths=[str(p) for t in tools for p in (t.paths or [])],
-        tool_output_tails=[t.output_tail for t in tools if t.output_tail],
+        tool_names=[name for name, _, _, _ in tools],
+        tool_arguments=[dict(arguments) for _, arguments, _, _ in tools],
+        tool_paths=[str(p) for _, _, paths, _ in tools for p in (paths or [])],
+        tool_output_tails=[tail for _, _, _, tail in tools if tail],
     )
     SearchDocument.objects.update_or_create(
         conversation_id=cid,

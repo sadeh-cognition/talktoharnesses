@@ -625,8 +625,18 @@ async def test_queued_prompt_steer_readiness_and_history_pages() -> None:
     assert stream_hw >= 0
     stream_snap = await service.get_stream_snapshot("owner", cid)
     assert stream_snap.detail.conversation.id == cid
-    replay = await service.replay_stream_events("owner", cid, after_sequence=0)
+    # One high-water read serves as the ownership check and the replay bound.
+    replayed_hw, replay = await service.replay_stream("owner", cid, after_sequence=0)
+    assert replayed_hw == stream_hw
     assert isinstance(replay, (tuple, list))
+    assert await service.replay_stream("owner", cid, after_sequence=stream_hw) == (stream_hw, ())
+    assert await service.replay_stream("owner", cid, after_sequence=stream_hw + 1) == (
+        stream_hw,
+        (),
+    )
+    assert await service.replay_events("owner", cid, after_sequence=hw) == ()
+    with pytest.raises(DomainError):
+        await service.replay_stream("intruder", cid, after_sequence=0)
 
 
 @pytest.mark.asyncio

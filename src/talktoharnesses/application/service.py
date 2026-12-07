@@ -1536,7 +1536,9 @@ class TalkToHarnessesService:
         byte_limit: int = 5 * 1024 * 1024,
     ) -> Sequence[ConversationEvent]:
         # Owner-scope first (cross-owner / deleted look like missing).
-        await self._persistence.get_conversation_snapshot(conversation_id, owner_id)
+        high_water = await self._persistence.get_high_water_sequence(conversation_id, owner_id)
+        if after_sequence >= high_water:
+            return ()
         return await self._persistence.replay(
             conversation_id,
             after_sequence,
@@ -1544,7 +1546,7 @@ class TalkToHarnessesService:
             byte_limit,
         )
 
-    async def replay_stream_events(
+    async def replay_stream(
         self,
         owner_id: str,
         conversation_id: UUID,
@@ -1552,15 +1554,24 @@ class TalkToHarnessesService:
         after_sequence: int,
         event_count_limit: int = 5000,
         byte_limit: int = 5 * 1024 * 1024,
-    ) -> Sequence[ConversationEvent]:
-        """Replay for a stream authorized before a possible soft delete."""
-        await self.get_stream_high_water_sequence(owner_id, conversation_id)
-        return await self._persistence.replay(
+    ) -> tuple[int, Sequence[ConversationEvent]]:
+        """High water and the events after ``after_sequence`` for a stream
+        authorized before a possible soft delete.
+
+        The high-water read is the ownership check too, so the conversation
+        row is read once; nothing is replayed when ``after_sequence`` is at or
+        past the high water.
+        """
+        high_water = await self.get_stream_high_water_sequence(owner_id, conversation_id)
+        if after_sequence >= high_water:
+            return high_water, ()
+        events = await self._persistence.replay(
             conversation_id,
             after_sequence,
             event_count_limit,
             byte_limit,
         )
+        return high_water, events
 
     # ------------------------------------------------------------------
     # Internals
