@@ -685,8 +685,14 @@ class Persistence(Protocol):
         """Return distinct owner IDs that have any conversation (live or deleted)."""
         ...
 
-    async def list_cleanup_conversation_ids(self) -> Sequence[tuple[UUID, str]]:
-        """Return ``(conversation_id, owner_id)`` for every non-soft-deleted conversation."""
+    async def list_prune_candidates(self, now: datetime) -> Sequence[tuple[UUID, datetime]]:
+        """Return ``(conversation_id, cutoff)`` for conversations that may hold expired history.
+
+        ``cutoff`` is the owner's retention cutoff at ``now``. Listed are live,
+        non-exempt conversations with an ended turn completed at or before it,
+        or a waiting turn begun at or before it; ``prune_expired_history``
+        re-checks each one under its lock.
+        """
         ...
 
     async def prune_expired_history(

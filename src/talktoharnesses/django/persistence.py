@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from asgiref.sync import sync_to_async
 from django.db import connection, models, transaction
-from django.db.models.functions import Now, StrIndex, Substr
+from django.db.models.functions import Coalesce, Now, StrIndex, Substr
 from django.utils.dateparse import parse_datetime
 from pydantic import BaseModel
 from tth_types.model_calls import ModelCallSections, TurnModelCalls, TurnModelCallsReport
@@ -354,6 +354,27 @@ _COMMIT_COLUMNS = (
     "next_event_sequence",
     "deleted_at",
 )
+
+
+def _holds_expired_history(cutoff: datetime) -> models.Exists:
+    """Whether a conversation row holds a turn retention would prune at ``cutoff``.
+
+    An ended turn completed at or before it (``is_terminal_turn_expired``),
+    or a waiting turn begun at or before it (``is_waiting_turn_expired``):
+    the active turn's row carries its status. Callers still classify the
+    state, which may block the prune.
+    """
+    return models.Exists(
+        TurnRecord.objects.filter(conversation_id=models.OuterRef("conversation_id"))
+        .annotate(began=Coalesce("started_at", "created_at"))
+        .filter(
+            models.Q(
+                status__in=[status.value for status in TERMINAL_TURN_STATUSES],
+                completed_at__lte=cutoff,
+            )
+            | models.Q(status=TurnStatus.WAITING.value, began__lte=cutoff)
+        )
+    )
 
 
 def _locked_leases() -> models.QuerySet[ConversationAggregate]:
@@ -2072,12 +2093,10 @@ class DjangoPersistence:
         from talktoharnesses.application.retention import (
             classify_history_eligibility,
             months_before,
-            soft_delete_purge_eligible,
         )
 
         policy = self._get_retention_policy(owner_id)
         cutoff = months_before(now, policy.months)
-        soft_deleted = 0
         history_conversations = 0
         terminal_turns = 0
         waiting_turns = 0
@@ -2092,13 +2111,23 @@ class DjangoPersistence:
             .annotate(expired=models.Count("turn_id"))
             .values_list("conversation_id", "expired")
         )
-        for row in ConversationAggregate.objects.filter(owner_id=owner_id).iterator():
+        # ``soft_delete_purge_eligible``, on the column the aggregate keeps.
+        soft_deleted = ConversationAggregate.objects.filter(
+            owner_id=owner_id, deleted_at__lte=cutoff
+        ).count()
+        # Only conversations holding an expired turn can count, so only their
+        # state is read and classified.
+        for row in (
+            ConversationAggregate.objects.filter(
+                _holds_expired_history(cutoff),
+                owner_id=owner_id,
+                deleted_at__isnull=True,
+                retention_exempt=False,
+            )
+            .only("conversation_id", "state")
+            .iterator()
+        ):
             state = _load(ConversationState, row.state)
-            if soft_delete_purge_eligible(state.conversation.deleted_at, cutoff):
-                soft_deleted += 1
-                continue
-            if state.conversation.deleted_at is not None:
-                continue
             eligibility = classify_history_eligibility(state, cutoff)
             if eligibility.blocked:
                 continue
@@ -2128,14 +2157,34 @@ class DjangoPersistence:
         )
 
     @_db_thread
-    async def list_cleanup_conversation_ids(self) -> Sequence[tuple[UUID, str]]: ...
+    async def list_prune_candidates(self, now: datetime) -> Sequence[tuple[UUID, datetime]]: ...
 
-    def _list_cleanup_conversation_ids(self) -> Sequence[tuple[UUID, str]]:
-        return list(
-            ConversationAggregate.objects.filter(deleted_at__isnull=True)
-            .order_by("conversation_id")
-            .values_list("conversation_id", "owner_id")
-        )
+    def _list_prune_candidates(self, now: datetime) -> Sequence[tuple[UUID, datetime]]:
+        from talktoharnesses.application.retention import DEFAULT_RETENTION_MONTHS, months_before
+
+        # One query per retention length in use: owners sharing it share a
+        # cutoff. Owners without a policy row get the default.
+        policies = RetentionPolicyRecord.objects.filter(owner_id=models.OuterRef("owner_id"))
+        groups: list[tuple[int, models.Q]] = [
+            (months, models.Q(models.Exists(policies.filter(months=months))))
+            for months in RetentionPolicyRecord.objects.values_list("months", flat=True)
+            .order_by("months")
+            .distinct()
+        ]
+        groups.append((DEFAULT_RETENTION_MONTHS, ~models.Q(models.Exists(policies))))
+        candidates: list[tuple[UUID, datetime]] = []
+        for months, owners in groups:
+            cutoff = months_before(now, months)
+            candidates.extend(
+                (conversation_id, cutoff)
+                for conversation_id in ConversationAggregate.objects.filter(
+                    owners,
+                    _holds_expired_history(cutoff),
+                    deleted_at__isnull=True,
+                    retention_exempt=False,
+                ).values_list("conversation_id", flat=True)
+            )
+        return sorted(candidates, key=lambda candidate: candidate[0])
 
     @_db_thread
     async def prune_expired_history(
