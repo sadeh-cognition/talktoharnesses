@@ -173,6 +173,18 @@ def _switch_basis(state: ConversationState) -> dict[str, Any]:
     return state.model_dump(exclude=_SWITCH_INDIFFERENT)
 
 
+def _changed_commands(before: ConversationState, after: ConversationState) -> tuple[Command, ...]:
+    """The commands a transition from ``before`` to ``after`` wrote.
+
+    Commands stay in the state for the conversation's lifetime, so settling
+    them all on each commit costs queries that grow with its history; the
+    unchanged ones would only rewrite their rows with what is already there.
+    """
+    return tuple(
+        command for command in after.commands.values() if command != before.commands.get(command.id)
+    )
+
+
 def _event_origin(managed: ManagedRuntime | None, state: ConversationState) -> EventOrigin:
     """Where the adapter's current event came from, relative to committed state."""
     adapter = managed.adapter if managed is not None else None
@@ -601,7 +613,7 @@ class CommandProcessor:
                 state.conversation.version,
                 result.state,
                 result.events,
-                tuple(result.state.commands.values()),
+                _changed_commands(state, result.state),
                 **self._fence_kwargs(command.conversation_id),
             )
             await self._safe_publish(committed, state=result.state)
@@ -1458,11 +1470,7 @@ class CommandProcessor:
                 state.conversation.version,
                 next_state,
                 events,
-                tuple(
-                    command
-                    for command in next_state.commands.values()
-                    if command != state.commands.get(command.id)
-                ),
+                _changed_commands(state, next_state),
                 **self._fence_kwargs(conversation_id),
             )
             return next_state, committed, released

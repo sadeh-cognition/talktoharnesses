@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -12,14 +12,15 @@ from django.test.utils import CaptureQueriesContext
 from tests.phase8_fixtures import NOW, idle_state
 
 from talktoharnesses.django.models import (
+    CommandRecord,
     ConversationAggregate,
     ConversationEventRecord,
     InteractionAnswerRecord,
     TurnRecord,
 )
 from talktoharnesses.django.persistence import DjangoPersistence
-from talktoharnesses.domain import DomainError
-from talktoharnesses.domain.enums import ApprovalDecision, ErrorCode, TurnStatus
+from talktoharnesses.domain import DomainError, submit_turn
+from talktoharnesses.domain.enums import ApprovalDecision, CommandStatus, ErrorCode, TurnStatus
 from talktoharnesses.domain.events import ConversationEvent, InteractionResolvedPayload
 
 
@@ -171,3 +172,49 @@ def test_facade_mutation_checks_missing_and_deleted_in_one_select() -> None:
         and '"talktoharnesses_conversation"' in query["sql"]
     ]
     assert len(aggregate_selects) == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_claim_poll_reads_the_clock_with_its_candidates() -> None:
+    persistence = DjangoPersistence()
+    state = idle_state("owner")
+    async_to_sync(persistence.save_snapshot)(state)
+    queued = submit_turn(state, prompt="hi", idempotency_key="accepted", now=NOW)
+    assert queued.command is not None
+    accepted, expired, live, settled = (
+        queued.command.model_copy(update={"id": uuid4(), "idempotency_key": key})
+        for key in ("accepted", "expired", "live", "settled")
+    )
+    for command in (accepted, expired, live, settled):
+        async_to_sync(persistence.accept_command)(command)
+    now = datetime.now(UTC)
+    CommandRecord.objects.filter(command_id=expired.id).update(
+        status=CommandStatus.CLAIMED.value, lease_expires_at=now - timedelta(minutes=1)
+    )
+    CommandRecord.objects.filter(command_id=live.id).update(
+        status=CommandStatus.CLAIMED.value, lease_expires_at=now + timedelta(minutes=10)
+    )
+    CommandRecord.objects.filter(command_id=settled.id).update(status=CommandStatus.SETTLED.value)
+
+    claimed = async_to_sync(persistence.claim_commands)("w", 8, lease_duration=30.0)
+
+    assert {item.command.id for item in claimed} == {accepted.id, expired.id}
+    for item in claimed:
+        expires_at = item.command.lease_expires_at
+        assert expires_at is not None
+        assert now < expires_at < now + timedelta(seconds=60)
+
+    # Nothing left to claim: the idle poll is one query, no separate clock read.
+    with CaptureQueriesContext(connection) as queries:
+        assert async_to_sync(persistence.claim_commands)("w", 8, lease_duration=30.0) == ()
+    statements = [
+        query["sql"]
+        for query in queries.captured_queries
+        if not query["sql"].lstrip().upper().startswith(("BEGIN", "COMMIT", "SAVEPOINT", "RELEASE"))
+    ]
+    assert len(statements) == 1
+    if connection.vendor == "sqlite":
+        with connection.cursor() as cursor:
+            cursor.execute(f"EXPLAIN QUERY PLAN {statements[0]}")
+            plan = " ".join(str(row[-1]) for row in cursor.fetchall())
+        assert "tth_command_claim_idx" in plan

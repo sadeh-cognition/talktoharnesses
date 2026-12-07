@@ -1197,8 +1197,8 @@ async def test_retention_preview_and_cleanup_listings() -> None:
     assert preview.cutoff is not None
     owners = await persistence.list_retention_owner_ids()
     assert "owner-ret" in owners
-    cleanup = await persistence.list_cleanup_conversation_ids()
-    assert any(cid == state.conversation.id for cid, _ in cleanup)
+    # A conversation with no turns holds no history to prune.
+    assert await persistence.list_prune_candidates(now) == []
 
 
 @pytest.mark.django_db(transaction=True)

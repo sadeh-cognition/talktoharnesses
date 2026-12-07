@@ -1203,12 +1203,26 @@ class MemoryPersistence:
     async def list_retention_owner_ids(self) -> Sequence[str]:
         return sorted({state.conversation.owner_id for state in self.states.values()})
 
-    async def list_cleanup_conversation_ids(self) -> Sequence[tuple[UUID, str]]:
-        return [
-            (cid, state.conversation.owner_id)
-            for cid, state in self.states.items()
-            if state.conversation.deleted_at is None
-        ]
+    async def list_prune_candidates(self, now: datetime) -> Sequence[tuple[UUID, datetime]]:
+        from talktoharnesses.application.retention import (
+            is_terminal_turn_expired,
+            is_waiting_turn_expired,
+            months_before,
+        )
+
+        candidates: list[tuple[UUID, datetime]] = []
+        for cid, state in sorted(self.states.items()):
+            conversation = state.conversation
+            if conversation.deleted_at is not None or conversation.retention_exempt:
+                continue
+            policy = await self.get_retention_policy(conversation.owner_id)
+            cutoff = months_before(now, policy.months)
+            if is_waiting_turn_expired(state.active_turn, cutoff) or any(
+                is_terminal_turn_expired(turn.status, turn.completed_at, cutoff)
+                for turn in self.turns.get(cid, {}).values()
+            ):
+                candidates.append((cid, cutoff))
+        return candidates
 
     async def prune_expired_history(
         self,

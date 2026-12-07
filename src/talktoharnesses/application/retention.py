@@ -158,8 +158,8 @@ async def run_cleanup(
 ) -> CleanupCounts:
     """Run one retention pass and return counts for the caller to print.
 
-    Captures one UTC ``now``, resolves each owner's effective month count, then
-    processes short per-conversation transactions: soft-delete purge,
+    Captures one UTC ``now``, lists the conversations holding turns past their
+    owner's cutoff, then processes short per-conversation transactions: soft-delete purge,
     terminal-turn pruning, waiting-turn cancellation, and candidate-runtime
     session rotation. Pruning already committed the ``session_rotated`` event
     and cleared the native session ID, so a failed replacement session only
@@ -172,13 +172,8 @@ async def run_cleanup(
     cancelled_waiting = 0
     rotated = 0
     requires_recreation = 0
-    policy_months: dict[str, int] = {}
-    for conversation_id, owner_id in await persistence.list_cleanup_conversation_ids():
-        months = policy_months.get(owner_id)
-        if months is None:
-            months = (await persistence.get_retention_policy(owner_id)).months
-            policy_months[owner_id] = months
-        cutoff = months_before(now, months)
+    # Only conversations holding an expired turn are visited, not every one.
+    for conversation_id, cutoff in await persistence.list_prune_candidates(now):
         result = await persistence.prune_expired_history(conversation_id, cutoff)
         if result is None:
             continue

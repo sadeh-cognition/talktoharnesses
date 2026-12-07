@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from asgiref.sync import sync_to_async
 from django.db import connection, models, transaction
-from django.db.models.functions import Now, StrIndex, Substr
+from django.db.models.functions import Coalesce, Now, StrIndex, Substr
 from django.utils.dateparse import parse_datetime
 from pydantic import BaseModel
 from tth_types.model_calls import ModelCallSections, TurnModelCalls, TurnModelCallsReport
@@ -130,6 +130,7 @@ from talktoharnesses.domain.turn_summaries import (
 )
 
 from . import model_call_store
+from ._orm import upsert_row
 from .models import (
     ActivityRecord,
     ApprovalRuleRecord,
@@ -189,6 +190,15 @@ _RENEWABLE_COMMAND_STATUSES = (
 _IN_FLIGHT_COMMAND_STATUSES = (
     CommandStatus.DELIVERY_STARTED.value,
     CommandStatus.DELIVERED.value,
+)
+# The command row's columns that follow its data (all but the key).
+_SETTLED_COMMAND_FIELDS = (
+    "status",
+    "worker_id",
+    "lease_expires_at",
+    "target_turn_id",
+    "recovery_attempt_id",
+    "data",
 )
 
 
@@ -347,6 +357,27 @@ _COMMIT_COLUMNS = (
 )
 
 
+def _holds_expired_history(cutoff: datetime) -> models.Exists:
+    """Whether a conversation row holds a turn retention would prune at ``cutoff``.
+
+    An ended turn completed at or before it (``is_terminal_turn_expired``),
+    or a waiting turn begun at or before it (``is_waiting_turn_expired``):
+    the active turn's row carries its status. Callers still classify the
+    state, which may block the prune.
+    """
+    return models.Exists(
+        TurnRecord.objects.filter(conversation_id=models.OuterRef("conversation_id"))
+        .annotate(began=Coalesce("started_at", "created_at"))
+        .filter(
+            models.Q(
+                status__in=[status.value for status in TERMINAL_TURN_STATUSES],
+                completed_at__lte=cutoff,
+            )
+            | models.Q(status=TurnStatus.WAITING.value, began__lte=cutoff)
+        )
+    )
+
+
 def _locked_leases() -> models.QuerySet[ConversationAggregate]:
     """Locked aggregate rows with only their lease columns, for owner checks
     and lease writes: the state blob stays in the database."""
@@ -374,17 +405,47 @@ def _upsert_command_rows(conversation_id: UUID, commands: Sequence[Command]) -> 
         ],
         update_conflicts=True,
         unique_fields=("command_id",),
-        update_fields=(
-            "conversation",
-            "idempotency_key",
-            "status",
-            "worker_id",
-            "lease_expires_at",
-            "target_turn_id",
-            "recovery_attempt_id",
-            "data",
-        ),
+        update_fields=("conversation", "idempotency_key", *_SETTLED_COMMAND_FIELDS),
     )
+
+
+def _store_process_and_launch(
+    conversation_id: UUID,
+    process: ProcessRecord | None,
+    launch_history_entry: LaunchSnapshot | None,
+) -> None:
+    """Upsert a runtime process row and record its immutable launch snapshot."""
+    if process is None:
+        if launch_history_entry is not None:
+            raise DomainError(ErrorCode.INVALID_STATE, "launch history requires a process")
+        return
+    upsert_row(
+        RuntimeProcess,
+        "process_id",
+        process.id,
+        {
+            "conversation_id": process.conversation_id,
+            "binding_id": process.binding_id,
+            "status": process.status.value,
+            "pid": process.pid,
+            "started_at": process.started_at,
+            "exited_at": process.exited_at,
+            "orphaned_at": process.orphaned_at,
+            "exit_code": process.exit_code,
+            "redacted_stderr_tail": process.redacted_stderr_tail,
+        },
+    )
+    if launch_history_entry is not None:
+        launch_json = _json(launch_history_entry)
+        launch, created = LaunchHistory.objects.get_or_create(
+            process_id=process.id,
+            defaults={
+                "conversation_id": conversation_id,
+                "launch": launch_json,
+            },
+        )
+        if not created and launch.launch != launch_json:
+            raise DomainError(ErrorCode.INVALID_STATE, "launch history is immutable")
 
 
 def _stale_owner(*, conversation_id: UUID | None = None) -> DomainError:
@@ -608,26 +669,35 @@ class DjangoPersistence:
         limit: int,
         lease_duration: float,
     ) -> tuple[ClaimedCommand, ...]:
-        now = _db_now()
-        lease_expires = now + timedelta(seconds=lease_duration)
-        query = CommandRecord.objects.filter(
-            models.Q(status=CommandStatus.ACCEPTED.value)
-            | models.Q(
-                status=CommandStatus.CLAIMED.value,
-                lease_expires_at__lt=now,
-                data__delivery_started_at=None,
+        # The poll reads the database clock with its candidates, so an idle
+        # poll is this one query; the claim index serves both status terms.
+        query = (
+            CommandRecord.objects.filter(
+                models.Q(status=CommandStatus.ACCEPTED.value)
+                | models.Q(
+                    status=CommandStatus.CLAIMED.value,
+                    lease_expires_at__lt=Now(),
+                    data__delivery_started_at=None,
+                )
             )
-        ).order_by("command_id")
+            .annotate(db_now=Now())
+            .order_by("command_id")
+        )
         if connection.vendor == "postgresql":
             query = query.select_for_update(skip_locked=True)
         else:
             query = query.select_for_update()
+        rows = list(query[:limit])
+        if not rows:
+            return ()
+        now = _db_datetime(getattr(rows[0], "db_now", None))
+        lease_expires = now + timedelta(seconds=lease_duration)
         claimed: list[ClaimedCommand] = []
         claimed_rows: list[CommandRecord] = []
         # Commands of one conversation share its ownership: it is settled
         # once per batch (a second claim would only renew the same lease).
         fences: dict[UUID, int | None] = {}
-        for row in query[:limit]:
+        for row in rows:
             if row.conversation_id not in fences:
                 fences[row.conversation_id] = self._acquire_conversation_owner(
                     row.conversation_id,
@@ -766,8 +836,7 @@ class DjangoPersistence:
         committed = self._commit_batch(
             conversation_id, expected_version, state, events, worker_id=worker_id, fence=fence
         )
-        for command in commands:
-            self._settle_command(command)
+        self._settle_commands(commands)
         return committed
 
     @_db_thread
@@ -867,34 +936,7 @@ class DjangoPersistence:
             conversation_id, expected_version, state, events, worker_id, fence, locked_row
         )
         self._store_aggregate(row, state)
-        if process is not None:
-            process_row, _ = RuntimeProcess.objects.update_or_create(
-                process_id=process.id,
-                defaults={
-                    "conversation_id": process.conversation_id,
-                    "binding_id": process.binding_id,
-                    "status": process.status.value,
-                    "pid": process.pid,
-                    "started_at": process.started_at,
-                    "exited_at": process.exited_at,
-                    "orphaned_at": process.orphaned_at,
-                    "exit_code": process.exit_code,
-                    "redacted_stderr_tail": process.redacted_stderr_tail,
-                },
-            )
-            if launch_history_entry is not None:
-                launch_json = _json(launch_history_entry)
-                launch, created = LaunchHistory.objects.get_or_create(
-                    process=process_row,
-                    defaults={
-                        "conversation_id": conversation_id,
-                        "launch": launch_json,
-                    },
-                )
-                if not created and launch.launch != launch_json:
-                    raise DomainError(ErrorCode.INVALID_STATE, "launch history is immutable")
-        elif launch_history_entry is not None:
-            raise DomainError(ErrorCode.INVALID_STATE, "launch history requires a process")
+        _store_process_and_launch(conversation_id, process, launch_history_entry)
 
         _insert_events(conversation_id, events, state)
         _upsert_command_rows(conversation_id, commands)
@@ -1360,17 +1402,11 @@ class DjangoPersistence:
             raise not_found("conversation")
         self._require_owner_on_row(row, worker_id, fence)
         current_state = _load(ConversationState, row.state)
-        command_row, _ = CommandRecord.objects.update_or_create(
+        _upsert_command_rows(conversation_id, (command,))
+        InteractionAnswerRecord.objects.filter(interaction_id=interaction_id).update(
             command_id=command.id,
-            defaults={
-                "conversation_id": conversation_id,
-                "idempotency_key": command.idempotency_key,
-                **self._command_values(command),
-            },
+            released_at=command.created_at,
         )
-        answer_row.command = command_row
-        answer_row.released_at = command.created_at
-        answer_row.save(update_fields=["command", "released_at"])
         commands = dict(current_state.commands)
         commands[command.id] = command
         self._store_aggregate(row, current_state.model_copy(update={"commands": commands}))
@@ -1749,35 +1785,7 @@ class DjangoPersistence:
 
         ConversationAggregate.objects.create(**self._aggregate_values(state))
         self._materialize_imported_handoff(cid, handoff, at=state.conversation.created_at)
-
-        if process is not None:
-            process_row, _ = RuntimeProcess.objects.update_or_create(
-                process_id=process.id,
-                defaults={
-                    "conversation_id": process.conversation_id,
-                    "binding_id": process.binding_id,
-                    "status": process.status.value,
-                    "pid": process.pid,
-                    "started_at": process.started_at,
-                    "exited_at": process.exited_at,
-                    "orphaned_at": process.orphaned_at,
-                    "exit_code": process.exit_code,
-                    "redacted_stderr_tail": process.redacted_stderr_tail,
-                },
-            )
-            if launch_history_entry is not None:
-                launch_json = _json(launch_history_entry)
-                launch, created = LaunchHistory.objects.get_or_create(
-                    process=process_row,
-                    defaults={
-                        "conversation_id": cid,
-                        "launch": launch_json,
-                    },
-                )
-                if not created and launch.launch != launch_json:
-                    raise DomainError(ErrorCode.INVALID_STATE, "launch history is immutable")
-        elif launch_history_entry is not None:
-            raise DomainError(ErrorCode.INVALID_STATE, "launch history requires a process")
+        _store_process_and_launch(cid, process, launch_history_entry)
 
         _insert_events(cid, events, state)
         from talktoharnesses.django.materialize import materialize_projections
@@ -1974,15 +1982,41 @@ class DjangoPersistence:
         )
 
     def _settle_command(self, command: Command) -> None:
-        row = CommandRecord.objects.select_for_update().filter(command_id=command.id).first()
-        if row is None:
-            raise DomainError(
-                ErrorCode.INVALID_STATE,
-                "command not found",
-                details={"command_id": str(command.id)},
-            )
-        merged = merge_command_progress(_load(Command, row.data), command)
-        CommandRecord.objects.filter(command_id=command.id).update(**self._command_values(merged))
+        self._settle_commands((command,))
+
+    def _settle_commands(self, commands: Sequence[Command]) -> None:
+        """Merge ``commands`` into their rows: one locking read, one write.
+
+        Rows the merge leaves as they are are not written.
+        """
+        if not commands:
+            return
+        rows = {
+            row.command_id: row
+            for row in CommandRecord.objects.select_for_update()
+            .filter(command_id__in={command.id for command in commands})
+            .order_by("command_id")
+            .only("command_id", "data")
+        }
+        changed: dict[UUID, CommandRecord] = {}
+        for command in commands:
+            row = rows.get(command.id)
+            if row is None:
+                raise DomainError(
+                    ErrorCode.INVALID_STATE,
+                    "command not found",
+                    details={"command_id": str(command.id)},
+                )
+            stored = _load(Command, row.data)
+            merged = merge_command_progress(stored, command)
+            if merged == stored:
+                continue
+            values = self._command_values(merged)
+            for field in _SETTLED_COMMAND_FIELDS:
+                setattr(row, field, values[field])
+            changed[row.command_id] = row
+        if changed:
+            CommandRecord.objects.bulk_update(changed.values(), _SETTLED_COMMAND_FIELDS)
 
     @_db_thread
     async def get_retention_policy(self, owner_id: str) -> RetentionPolicyProjection: ...
@@ -2011,9 +2045,11 @@ class DjangoPersistence:
         now: datetime,
     ) -> RetentionPolicyProjection:
         policy = RetentionPolicyProjection(months=months, updated_at=now)
-        RetentionPolicyRecord.objects.update_or_create(
-            owner_id=owner_id,
-            defaults={"months": policy.months, "updated_at": policy.updated_at},
+        upsert_row(
+            RetentionPolicyRecord,
+            "owner_id",
+            owner_id,
+            {"months": policy.months, "updated_at": policy.updated_at},
         )
         return policy
 
@@ -2029,37 +2065,49 @@ class DjangoPersistence:
         from talktoharnesses.application.retention import (
             classify_history_eligibility,
             months_before,
-            soft_delete_purge_eligible,
         )
 
         policy = self._get_retention_policy(owner_id)
         cutoff = months_before(now, policy.months)
-        soft_deleted = 0
         history_conversations = 0
         terminal_turns = 0
         waiting_turns = 0
-        # ``is_terminal_turn_expired`` per conversation, counted in one query.
-        expired_turns: dict[UUID, int] = dict(
-            TurnRecord.objects.filter(
-                conversation__owner_id=owner_id,
-                status__in=[status.value for status in TERMINAL_TURN_STATUSES],
-                completed_at__lte=cutoff,
-            )
-            .values("conversation_id")
-            .annotate(expired=models.Count("turn_id"))
-            .values_list("conversation_id", "expired")
+        # ``soft_delete_purge_eligible``, on the column the aggregate keeps.
+        soft_deleted = ConversationAggregate.objects.filter(
+            owner_id=owner_id, deleted_at__lte=cutoff
+        ).count()
+        # ``is_terminal_turn_expired`` per matched candidate, evaluated only
+        # for conversations holding an expired turn in the same snapshot.
+        expired_terminal_count = Coalesce(
+            models.Subquery(
+                TurnRecord.objects.filter(
+                    conversation_id=models.OuterRef("conversation_id"),
+                    status__in=[status.value for status in TERMINAL_TURN_STATUSES],
+                    completed_at__lte=cutoff,
+                )
+                .values("conversation_id")
+                .annotate(expired=models.Count("turn_id"))
+                .values("expired")[:1]
+            ),
+            models.Value(0),
         )
-        for row in ConversationAggregate.objects.filter(owner_id=owner_id).iterator():
-            state = _load(ConversationState, row.state)
-            if soft_delete_purge_eligible(state.conversation.deleted_at, cutoff):
-                soft_deleted += 1
-                continue
-            if state.conversation.deleted_at is not None:
-                continue
+        # Only conversations holding an expired turn can count, so only their
+        # state is read and classified.
+        for state_json, terminal in (
+            ConversationAggregate.objects.filter(
+                _holds_expired_history(cutoff),
+                owner_id=owner_id,
+                deleted_at__isnull=True,
+                retention_exempt=False,
+            )
+            .annotate(expired_turns=expired_terminal_count)
+            .values_list("state", "expired_turns")
+            .iterator()
+        ):
+            state = _load(ConversationState, state_json)
             eligibility = classify_history_eligibility(state, cutoff)
             if eligibility.blocked:
                 continue
-            terminal = expired_turns.get(row.conversation_id, 0)
             waiting = 1 if eligibility.waiting_expired else 0
             if terminal == 0 and waiting == 0:
                 continue
@@ -2085,14 +2133,58 @@ class DjangoPersistence:
         )
 
     @_db_thread
-    async def list_cleanup_conversation_ids(self) -> Sequence[tuple[UUID, str]]: ...
+    async def list_prune_candidates(self, now: datetime) -> Sequence[tuple[UUID, datetime]]: ...
 
-    def _list_cleanup_conversation_ids(self) -> Sequence[tuple[UUID, str]]:
-        return list(
-            ConversationAggregate.objects.filter(deleted_at__isnull=True)
-            .order_by("conversation_id")
-            .values_list("conversation_id", "owner_id")
+    def _list_prune_candidates(self, now: datetime) -> Sequence[tuple[UUID, datetime]]:
+        from talktoharnesses.application.retention import DEFAULT_RETENTION_MONTHS, months_before
+
+        # Constant two queries in one snapshot: read the distinct non-default
+        # retention lengths, then find every candidate in one aggregate scan.
+        # Owners without a policy row and owners saved at the default share it.
+        custom_months = list(
+            RetentionPolicyRecord.objects.exclude(months=DEFAULT_RETENTION_MONTHS)
+            .values_list("months", flat=True)
+            .order_by("months")
+            .distinct()
         )
+        default_cutoff = months_before(now, DEFAULT_RETENTION_MONTHS)
+        if not custom_months:
+            return [
+                (conversation_id, default_cutoff)
+                for conversation_id in ConversationAggregate.objects.filter(
+                    _holds_expired_history(default_cutoff),
+                    deleted_at__isnull=True,
+                    retention_exempt=False,
+                )
+                .order_by("conversation_id")
+                .values_list("conversation_id", flat=True)
+            ]
+        policies = RetentionPolicyRecord.objects.filter(owner_id=models.OuterRef("owner_id"))
+        cutoffs = {DEFAULT_RETENTION_MONTHS: default_cutoff}
+        predicate = ~models.Q(
+            models.Exists(policies.exclude(months=DEFAULT_RETENTION_MONTHS))
+        ) & _holds_expired_history(default_cutoff)
+        for months in custom_months:
+            cutoff = months_before(now, months)
+            cutoffs[months] = cutoff
+            predicate |= models.Q(
+                models.Exists(policies.filter(months=months))
+            ) & _holds_expired_history(cutoff)
+        owner_months = Coalesce(
+            models.Subquery(policies.values("months")[:1]),
+            models.Value(DEFAULT_RETENTION_MONTHS),
+        )
+        return [
+            (conversation_id, cutoffs.get(months, default_cutoff))
+            for conversation_id, months in ConversationAggregate.objects.filter(
+                predicate,
+                deleted_at__isnull=True,
+                retention_exempt=False,
+            )
+            .annotate(owner_months=owner_months)
+            .order_by("conversation_id")
+            .values_list("conversation_id", "owner_months")
+        ]
 
     @_db_thread
     async def prune_expired_history(
@@ -2161,7 +2253,7 @@ class DjangoPersistence:
         ConversationEventRecord.objects.filter(
             conversation_id=conversation_id, turn_id__in=expired
         ).delete()
-        materialize_projections(state, events)
+        materialize_projections(state, events, history_removed=True)
         return PruneResult(
             conversation_id=conversation_id,
             owner_id=state.conversation.owner_id,
@@ -2197,10 +2289,14 @@ class DjangoPersistence:
         ActivityRecord.objects.filter(
             conversation_id=conversation_id, parent_turn_id__in=expired
         ).delete()
+        # Rows with dependants are read before they are deleted, to cascade:
+        # ``only("pk")`` leaves their non-PK / JSON columns in the database.
         CommandRecord.objects.filter(
             conversation_id=conversation_id, target_turn_id__in=expired
+        ).only("pk").delete()
+        TurnRecord.objects.filter(conversation_id=conversation_id, turn_id__in=expired).only(
+            "pk"
         ).delete()
-        TurnRecord.objects.filter(conversation_id=conversation_id, turn_id__in=expired).delete()
         # Their model calls went with them; the sections they sent first move on.
         model_call_store.rehome_prompt_sections(conversation_id, expired)
         return state.model_copy(
@@ -2366,10 +2462,15 @@ class DjangoPersistence:
             )
         total = 0
         for owner_months, owner_ids in owners_by_months.items():
-            _, deleted = ConversationAggregate.objects.filter(
-                owner_id__in=owner_ids,
-                deleted_at__lte=months_before(now, owner_months),
-            ).delete()
+            # The cascade reads the purged rows first; not their state blobs.
+            _, deleted = (
+                ConversationAggregate.objects.filter(
+                    owner_id__in=owner_ids,
+                    deleted_at__lte=months_before(now, owner_months),
+                )
+                .only("pk")
+                .delete()
+            )
             total += deleted.get(ConversationAggregate._meta.label, 0)
         return total
 

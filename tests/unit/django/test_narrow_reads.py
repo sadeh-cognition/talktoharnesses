@@ -160,3 +160,63 @@ def test_subsecond_lease_acquired_by_db_now_passes_fenced_commit() -> None:
         worker_id="w-subsec",
         fence=fence,
     )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_purging_soft_deleted_conversations_leaves_their_state_unread() -> None:
+    persistence = DjangoPersistence()
+    state = idle_state("owner")
+    async_to_sync(persistence.save_snapshot)(state)
+    state = async_to_sync(commit_turn)(
+        persistence, state, prompt="old", key="k", now=NOW, tool=True
+    )
+    cid = state.conversation.id
+    ConversationAggregate.objects.filter(conversation_id=cid).update(
+        deleted_at=NOW - timedelta(days=400)
+    )
+
+    with CaptureQueriesContext(connection) as queries:
+        assert async_to_sync(persistence.purge_soft_deleted)(NOW) == 1
+
+    assert not ConversationAggregate.objects.filter(conversation_id=cid).exists()
+    assert _reads_state(queries) == []
+    # Nor the JSON of the turn and command rows the cascade reads.
+    assert not [
+        sql
+        for sql in _statements(queries)
+        if sql.lstrip().upper().startswith("SELECT")
+        and re.search(r'"talktoharnesses_command"\."data"', sql)
+    ]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_pruning_expired_history_leaves_deleted_row_json_unread() -> None:
+    from talktoharnesses.django.models import CommandRecord, TurnRecord
+
+    persistence = DjangoPersistence()
+    state = idle_state("owner")
+    async_to_sync(persistence.save_snapshot)(state)
+    state = async_to_sync(commit_turn)(
+        persistence, state, prompt="old", key="k-old", now=NOW, tool=True
+    )
+    cid = state.conversation.id
+    cutoff = NOW + timedelta(days=1)
+
+    with CaptureQueriesContext(connection) as queries:
+        pruned = async_to_sync(persistence.prune_expired_history)(cid, cutoff)
+
+    assert pruned is not None
+    assert pruned.pruned_turn_count == 1
+    assert not TurnRecord.objects.filter(conversation_id=cid).exists()
+    assert not CommandRecord.objects.filter(conversation_id=cid).exists()
+    selects = [sql for sql in _statements(queries) if sql.lstrip().upper().startswith("SELECT")]
+    assert not [sql for sql in selects if re.search(r'"talktoharnesses_command"\."data"', sql)]
+    assert not [
+        sql for sql in selects if re.search(r'"talktoharnesses_interaction"\."request"', sql)
+    ]
+    assert not [
+        sql
+        for sql in selects
+        if 'FROM "talktoharnesses_turn"' in sql
+        and re.search(r'"talktoharnesses_turn"\."terminal_reason"', sql)
+    ]

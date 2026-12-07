@@ -35,6 +35,7 @@ from tth_types.model_calls import (
 from talktoharnesses.application.model_calls import first_uses, recorded_answer, turn_model_calls
 from talktoharnesses.domain.enums import TurnStatus
 
+from ._orm import upsert_row
 from .models import ModelCallRecord, PromptSectionRecord, TurnModelCallsRecord, TurnRecord
 from .projections import not_found
 
@@ -52,9 +53,11 @@ def record_turn_model_calls(
         if turn_order is None:
             return
         capture = report.capture
-        TurnModelCallsRecord.objects.update_or_create(
-            turn_id=turn_id,
-            defaults={
+        upsert_row(
+            TurnModelCallsRecord,
+            "turn_id",
+            turn_id,
+            {
                 "conversation_id": conversation_id,
                 "status": report.status.value,
                 "reason": report.reason,

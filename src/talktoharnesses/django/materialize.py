@@ -11,6 +11,7 @@ from django.db import models
 from django.db.models.functions import Coalesce, Concat
 
 from talktoharnesses.application.titles import derive_title_from_user_message
+from talktoharnesses.django._orm import upsert_row
 from talktoharnesses.django.models import (
     ActivityRecord,
     ConversationAggregate,
@@ -32,6 +33,7 @@ from talktoharnesses.domain.events import (
     AssistantMessageDeltaPayload,
     AssistantMessageStartedPayload,
     ConversationEvent,
+    ConversationTitleUpdatedPayload,
     CostUpdatedPayload,
     HarnessSwitchedPayload,
     InteractionDraftUpdatedPayload,
@@ -63,35 +65,28 @@ from talktoharnesses.domain.events import (
 from talktoharnesses.domain.models import Turn, limit_tool_output_tail
 from talktoharnesses.domain.transitions import ConversationState
 
-# Payloads that never change searchable text (title, message text, tool names,
-# arguments, paths, output tails). A batch made only of these skips the
-# O(history) search-document rebuild; the next text-bearing event (message or
-# tool completion, turn end, title change, transcript import) rebuilds it.
-_SEARCH_NEUTRAL_PAYLOADS: tuple[type[object], ...] = (
-    AssistantMessageStartedPayload,
-    AssistantMessageDeltaPayload,
-    ReasoningStartedPayload,
-    ReasoningDeltaPayload,
-    ReasoningCompletedPayload,
-    PlanCreatedPayload,
-    PlanUpdatedPayload,
-    ToolStartedPayload,
-    ToolOutputDeltaPayload,
-    ActivityStartedPayload,
-    ActivityCompletedPayload,
-    UsageUpdatedPayload,
-    CostUpdatedPayload,
-    InteractionRequestedPayload,
-    InteractionDraftUpdatedPayload,
-    InteractionResolvedPayload,
-    TurnStartedPayload,
+# Payloads after which the search document is rebuilt. The rebuild reads every
+# message and tool of the conversation, so a running turn's messages and tools
+# are indexed once, when it ends, rather than on each completion: search does
+# not see a turn's text until then. A queued prompt is indexed (and titles the
+# conversation) at once, as are title changes and imported transcripts.
+# Eventless commits (snapshots, imports) and pruned history rebuild too.
+_SEARCH_TEXT_PAYLOADS: tuple[type[object], ...] = (
+    TurnQueuedPayload,
+    TurnCompletedPayload,
+    TurnInterruptedPayload,
+    TurnFailedPayload,
+    TurnOutcomeUnknownPayload,
+    TurnCancelledPayload,
+    ConversationTitleUpdatedPayload,
+    TranscriptImportedPayload,
 )
 
 
 def _touches_search_text(events: Sequence[ConversationEvent]) -> bool:
     if not events:
         return True
-    return any(not isinstance(event.payload, _SEARCH_NEUTRAL_PAYLOADS) for event in events)
+    return any(isinstance(event.payload, _SEARCH_TEXT_PAYLOADS) for event in events)
 
 
 # Payloads that introduce or change the active binding row (session
@@ -116,6 +111,8 @@ def _touches_binding(events: Sequence[ConversationEvent]) -> bool:
 def materialize_projections(
     state: ConversationState,
     events: Sequence[ConversationEvent],
+    *,
+    history_removed: bool = False,
 ) -> None:
     """Upsert history rows for one commit.
 
@@ -124,7 +121,9 @@ def materialize_projections(
     the projection is incremental: every interaction, activity, and binding
     mutation emits an event, so ``_apply_event`` and ``_touches_binding`` cover
     them. Without events (snapshot save, transcript import) the full state is
-    synced instead.
+    synced instead. ``history_removed`` marks a commit that deleted turns
+    without an event saying so (retention), so search and the derived title
+    drop their text.
     """
     cid = state.conversation.id
 
@@ -153,7 +152,7 @@ def materialize_projections(
 
     if _touches_binding(events):
         sync_active_binding(state)
-    if _touches_search_text(events):
+    if history_removed or _touches_search_text(events):
         _refresh_search_document(_recompute_derived_title(state))
 
 
@@ -512,9 +511,11 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
 
     if isinstance(payload, ReasoningStartedPayload):
         _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
-        ReasoningRecord.objects.update_or_create(
-            reasoning_id=payload.reasoning_id,
-            defaults={
+        upsert_row(
+            ReasoningRecord,
+            "reasoning_id",
+            payload.reasoning_id,
+            {
                 "conversation_id": conversation_id,
                 "turn_id": payload.turn_id,
                 "text": "",
@@ -581,9 +582,11 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
         return
 
     if isinstance(payload, InteractionRequestedPayload):
-        InteractionRecord.objects.update_or_create(
-            interaction_id=payload.interaction_id,
-            defaults={
+        upsert_row(
+            InteractionRecord,
+            "interaction_id",
+            payload.interaction_id,
+            {
                 "conversation_id": conversation_id,
                 "turn_id": payload.turn_id,
                 "kind": payload.kind.value,
@@ -616,9 +619,11 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
         return
 
     if isinstance(payload, ActivityStartedPayload):
-        ActivityRecord.objects.update_or_create(
-            activity_id=payload.activity_id,
-            defaults={
+        upsert_row(
+            ActivityRecord,
+            "activity_id",
+            payload.activity_id,
+            {
                 "conversation_id": conversation_id,
                 "parent_turn_id": payload.parent_turn_id,
                 "parent_activity_id": payload.parent_activity_id,
@@ -641,9 +646,11 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
 
     if isinstance(payload, UsageUpdatedPayload) and payload.turn_id is not None:
         _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
-        UsageRecordRow.objects.update_or_create(
-            turn_id=payload.turn_id,
-            defaults={
+        upsert_row(
+            UsageRecordRow,
+            "turn_id",
+            payload.turn_id,
+            {
                 "conversation_id": conversation_id,
                 "input_tokens": payload.input_tokens,
                 "output_tokens": payload.output_tokens,
@@ -654,9 +661,11 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
         return
 
     if isinstance(payload, CostUpdatedPayload) and payload.turn_id is not None:
-        UsageRecordRow.objects.update_or_create(
-            turn_id=payload.turn_id,
-            defaults={
+        upsert_row(
+            UsageRecordRow,
+            "turn_id",
+            payload.turn_id,
+            {
                 "conversation_id": conversation_id,
                 "cost": payload.cost,
                 "currency": payload.currency,
@@ -678,9 +687,11 @@ def sync_active_binding(state: ConversationState) -> None:
     ConversationBindingRecord.objects.filter(conversation_id=cid, is_active=True).exclude(
         binding_id=binding.id
     ).update(is_active=False, closed_at=state.conversation.updated_at)
-    ConversationBindingRecord.objects.update_or_create(
-        binding_id=binding.id,
-        defaults={
+    upsert_row(
+        ConversationBindingRecord,
+        "binding_id",
+        binding.id,
+        {
             "conversation_id": cid,
             "kind": binding.kind.value,
             "configuration": binding.configuration.model_dump(mode="json"),
@@ -716,9 +727,10 @@ def _recompute_derived_title(state: ConversationState) -> ConversationState:
     earliest = (
         MessageRecord.objects.filter(conversation_id=cid, role=MessageRole.USER.value)
         .order_by("turn__copied", "turn__order_index", "order_index", "message_id")
+        .values_list("text", flat=True)
         .first()
     )
-    derived = derive_title_from_user_message(earliest.text) if earliest is not None else None
+    derived = derive_title_from_user_message(earliest) if earliest is not None else None
     if derived == state.conversation.title_derived:
         return state
     conversation = state.conversation.model_copy(update={"title_derived": derived})
@@ -752,9 +764,11 @@ def _refresh_search_document(state: ConversationState) -> None:
         tool_paths=[str(p) for _, _, paths, _ in tools for p in (paths or [])],
         tool_output_tails=[tail for _, _, _, tail in tools if tail],
     )
-    SearchDocument.objects.update_or_create(
-        conversation_id=cid,
-        defaults={
+    upsert_row(
+        SearchDocument,
+        "conversation_id",
+        cid,
+        {
             "owner_id": state.conversation.owner_id,
             "normalized_text": fields.normalized_text,
             "search_title": fields.search_title,

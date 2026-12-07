@@ -76,6 +76,12 @@ class ConversationAggregate(models.Model):
                 fields=["status", "runtime_lease_expires_at"],
                 name="tth_conv_recovery_scan_idx",
             ),
+            # Every worker heartbeat renews, and every shutdown releases, the
+            # leases of one worker's conversations, in conversation order.
+            models.Index(
+                fields=["runtime_worker_id", "conversation_id"],
+                name="tth_conv_worker_idx",
+            ),
         ]
 
 
@@ -620,6 +626,13 @@ class CommandRecord(models.Model):
                 fields=("conversation", "idempotency_key"),
                 name="talktoharnesses_unique_command_key",
             )
+        ]
+        indexes = [
+            # The claim poll seeks its few accepted and claimed rows here
+            # instead of scanning every command ever accepted. Not a partial
+            # index: SQLite only matches a partial index's condition against
+            # literal values, and Django binds them as parameters.
+            models.Index(fields=["status", "command_id"], name="tth_command_claim_idx"),
         ]
 
 
