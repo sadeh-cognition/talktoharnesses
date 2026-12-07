@@ -473,5 +473,12 @@ def test_a_running_turns_text_is_indexed_when_the_turn_ends() -> None:
     assert "zebracrossing" not in _search_text(cid)
     assert "stream please" in _search_text(cid)
 
-    _commit(persistence, state, [TurnCompletedPayload(turn_id=turn_id)])
+    with CaptureQueriesContext(connection) as end_queries:
+        _commit(persistence, state, [TurnCompletedPayload(turn_id=turn_id)])
     assert "zebracrossing" in _search_text(cid)
+    # Turn completion rebuilds search without re-deriving title from user messages.
+    assert not [
+        q
+        for q in end_queries.captured_queries
+        if "talktoharnesses_message" in q["sql"] and "JOIN" in q["sql"].upper()
+    ]

@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from asgiref.sync import sync_to_async
 from django.db import connection, models, transaction
-from django.db.models.functions import Coalesce, Now, StrIndex, Substr
+from django.db.models.functions import Now, StrIndex, Substr
 from django.utils.dateparse import parse_datetime
 from pydantic import BaseModel
 from tth_types.model_calls import ModelCallSections, TurnModelCalls, TurnModelCallsReport
@@ -117,9 +117,7 @@ from talktoharnesses.domain.models import (
 )
 from talktoharnesses.domain.transitions import (
     ConversationState,
-    interrupt_turn,
     mark_requires_recreation,
-    rotate_session,
     submit_interaction_answer,
 )
 from talktoharnesses.domain.turn_summaries import (
@@ -129,7 +127,7 @@ from talktoharnesses.domain.turn_summaries import (
     TurnSummaryQuery,
 )
 
-from . import model_call_store
+from . import model_call_store, retention_store
 from ._orm import upsert_row
 from .models import (
     ActivityRecord,
@@ -146,7 +144,6 @@ from .models import (
     MessageRecord,
     PlanRecord,
     RecoveryAttemptRecord,
-    RetentionPolicyRecord,
     RuntimeProcess,
     SearchDocument,
     ToolRecord,
@@ -355,27 +352,6 @@ _COMMIT_COLUMNS = (
     "next_event_sequence",
     "deleted_at",
 )
-
-
-def _holds_expired_history(cutoff: datetime) -> models.Exists:
-    """Whether a conversation row holds a turn retention would prune at ``cutoff``.
-
-    An ended turn completed at or before it (``is_terminal_turn_expired``),
-    or a waiting turn begun at or before it (``is_waiting_turn_expired``):
-    the active turn's row carries its status. Callers still classify the
-    state, which may block the prune.
-    """
-    return models.Exists(
-        TurnRecord.objects.filter(conversation_id=models.OuterRef("conversation_id"))
-        .annotate(began=Coalesce("started_at", "created_at"))
-        .filter(
-            models.Q(
-                status__in=[status.value for status in TERMINAL_TURN_STATUSES],
-                completed_at__lte=cutoff,
-            )
-            | models.Q(status=TurnStatus.WAITING.value, began__lte=cutoff)
-        )
-    )
 
 
 def _locked_leases() -> models.QuerySet[ConversationAggregate]:
@@ -624,13 +600,13 @@ class DjangoPersistence:
 
     @transaction.atomic
     def _save_snapshot(self, state: ConversationState) -> ConversationState:
-        from talktoharnesses.django.materialize import materialize_projections
+        from talktoharnesses.django.materialize import sync_snapshot_projections
 
         cid = state.conversation.id
         row = ConversationAggregate.objects.select_for_update().filter(conversation_id=cid).first()
         if row is None:
             ConversationAggregate.objects.create(**self._aggregate_values(state))
-            materialize_projections(state, ())
+            sync_snapshot_projections(state)
             return state
         expected = state.conversation.version - 1
         if row.version != expected:
@@ -638,7 +614,7 @@ class DjangoPersistence:
                 return state
             raise _conflict(expected, row.version)
         self._store_aggregate(row, state)
-        materialize_projections(state, ())
+        sync_snapshot_projections(state)
         return state
 
     @_db_thread
@@ -782,12 +758,7 @@ class DjangoPersistence:
     ) -> Command:
         if worker_id is not None or fence is not None:
             self._require_conversation_owner(command.conversation_id, worker_id, fence)
-        row = CommandRecord.objects.select_for_update().filter(command_id=command.id).first()
-        if row is None:
-            raise DomainError(ErrorCode.INVALID_STATE, "command not found")
-        merged = merge_command_progress(_load(Command, row.data), command)
-        CommandRecord.objects.filter(command_id=command.id).update(**self._command_values(merged))
-        return merged
+        return self._settle_commands((command,))[0]
 
     async def commit_event_batch(
         self,
@@ -929,7 +900,7 @@ class DjangoPersistence:
         """Shared commit body: OCC checks, aggregate, process/launch, events, projections.
 
         Must run inside a transaction. ``commands`` are upserted as-is; callers
-        that need progress merging settle them separately via ``_settle_command``.
+        that need progress merging settle them separately via ``_settle_commands``.
         ``locked_row`` is the aggregate row when the caller locked it already.
         """
         row = self._lock_aggregate_for_commit(
@@ -940,9 +911,10 @@ class DjangoPersistence:
 
         _insert_events(conversation_id, events, state)
         _upsert_command_rows(conversation_id, commands)
-        from talktoharnesses.django.materialize import materialize_projections
+        if events:
+            from talktoharnesses.django.materialize import materialize_projections
 
-        materialize_projections(state, events)
+            materialize_projections(state, events)
         return events
 
     @_db_thread
@@ -1788,9 +1760,15 @@ class DjangoPersistence:
         _store_process_and_launch(cid, process, launch_history_entry)
 
         _insert_events(cid, events, state)
-        from talktoharnesses.django.materialize import materialize_projections
+        from talktoharnesses.django.materialize import (
+            materialize_projections,
+            sync_snapshot_projections,
+        )
 
-        materialize_projections(state, events)
+        if events:
+            materialize_projections(state, events)
+        else:
+            sync_snapshot_projections(state)
         return events
 
     def _materialize_imported_handoff(
@@ -1956,7 +1934,7 @@ class DjangoPersistence:
             worker_id=worker_id,
             fence=fence,
         )
-        self._settle_command(command)
+        self._settle_commands((command,))
         return committed
 
     async def commit_harness_switch_failure(
@@ -1981,16 +1959,14 @@ class DjangoPersistence:
             fence=fence,
         )
 
-    def _settle_command(self, command: Command) -> None:
-        self._settle_commands((command,))
-
-    def _settle_commands(self, commands: Sequence[Command]) -> None:
+    def _settle_commands(self, commands: Sequence[Command]) -> tuple[Command, ...]:
         """Merge ``commands`` into their rows: one locking read, one write.
 
-        Rows the merge leaves as they are are not written.
+        Rows the merge leaves as they are are not written. Returns the merged
+        commands in input order.
         """
         if not commands:
-            return
+            return ()
         rows = {
             row.command_id: row
             for row in CommandRecord.objects.select_for_update()
@@ -1999,6 +1975,7 @@ class DjangoPersistence:
             .only("command_id", "data")
         }
         changed: dict[UUID, CommandRecord] = {}
+        merged_commands: list[Command] = []
         for command in commands:
             row = rows.get(command.id)
             if row is None:
@@ -2009,6 +1986,7 @@ class DjangoPersistence:
                 )
             stored = _load(Command, row.data)
             merged = merge_command_progress(stored, command)
+            merged_commands.append(merged)
             if merged == stored:
                 continue
             values = self._command_values(merged)
@@ -2017,17 +1995,13 @@ class DjangoPersistence:
             changed[row.command_id] = row
         if changed:
             CommandRecord.objects.bulk_update(changed.values(), _SETTLED_COMMAND_FIELDS)
+        return tuple(merged_commands)
 
     @_db_thread
     async def get_retention_policy(self, owner_id: str) -> RetentionPolicyProjection: ...
 
     def _get_retention_policy(self, owner_id: str) -> RetentionPolicyProjection:
-        from talktoharnesses.application.retention import DEFAULT_RETENTION_MONTHS
-
-        row = RetentionPolicyRecord.objects.filter(owner_id=owner_id).first()
-        if row is None:
-            return RetentionPolicyProjection(months=DEFAULT_RETENTION_MONTHS, updated_at=None)
-        return RetentionPolicyProjection(months=row.months, updated_at=row.updated_at)
+        return retention_store.get_retention_policy(owner_id)
 
     @_db_thread
     async def replace_retention_policy(
@@ -2044,14 +2018,7 @@ class DjangoPersistence:
         months: int,
         now: datetime,
     ) -> RetentionPolicyProjection:
-        policy = RetentionPolicyProjection(months=months, updated_at=now)
-        upsert_row(
-            RetentionPolicyRecord,
-            "owner_id",
-            owner_id,
-            {"months": policy.months, "updated_at": policy.updated_at},
-        )
-        return policy
+        return retention_store.replace_retention_policy(owner_id, months, now=now)
 
     @_db_thread
     async def preview_retention(
@@ -2062,129 +2029,19 @@ class DjangoPersistence:
     ) -> RetentionPreviewProjection: ...
 
     def _preview_retention(self, owner_id: str, now: datetime) -> RetentionPreviewProjection:
-        from talktoharnesses.application.retention import (
-            classify_history_eligibility,
-            months_before,
-        )
-
-        policy = self._get_retention_policy(owner_id)
-        cutoff = months_before(now, policy.months)
-        history_conversations = 0
-        terminal_turns = 0
-        waiting_turns = 0
-        # ``soft_delete_purge_eligible``, on the column the aggregate keeps.
-        soft_deleted = ConversationAggregate.objects.filter(
-            owner_id=owner_id, deleted_at__lte=cutoff
-        ).count()
-        # ``is_terminal_turn_expired`` per matched candidate, evaluated only
-        # for conversations holding an expired turn in the same snapshot.
-        expired_terminal_count = Coalesce(
-            models.Subquery(
-                TurnRecord.objects.filter(
-                    conversation_id=models.OuterRef("conversation_id"),
-                    status__in=[status.value for status in TERMINAL_TURN_STATUSES],
-                    completed_at__lte=cutoff,
-                )
-                .values("conversation_id")
-                .annotate(expired=models.Count("turn_id"))
-                .values("expired")[:1]
-            ),
-            models.Value(0),
-        )
-        # Only conversations holding an expired turn can count, so only their
-        # state is read and classified.
-        for state_json, terminal in (
-            ConversationAggregate.objects.filter(
-                _holds_expired_history(cutoff),
-                owner_id=owner_id,
-                deleted_at__isnull=True,
-                retention_exempt=False,
-            )
-            .annotate(expired_turns=expired_terminal_count)
-            .values_list("state", "expired_turns")
-            .iterator()
-        ):
-            state = _load(ConversationState, state_json)
-            eligibility = classify_history_eligibility(state, cutoff)
-            if eligibility.blocked:
-                continue
-            waiting = 1 if eligibility.waiting_expired else 0
-            if terminal == 0 and waiting == 0:
-                continue
-            history_conversations += 1
-            terminal_turns += terminal
-            waiting_turns += waiting
-        return RetentionPreviewProjection(
-            cutoff=cutoff,
-            soft_deleted_conversations=soft_deleted,
-            history_conversations=history_conversations,
-            terminal_turns=terminal_turns,
-            waiting_turns=waiting_turns,
-        )
+        return retention_store.preview_retention(owner_id, now=now)
 
     @_db_thread
     async def list_retention_owner_ids(self) -> Sequence[str]: ...
 
     def _list_retention_owner_ids(self) -> Sequence[str]:
-        return list(
-            ConversationAggregate.objects.order_by("owner_id")
-            .values_list("owner_id", flat=True)
-            .distinct()
-        )
+        return retention_store.list_retention_owner_ids()
 
     @_db_thread
     async def list_prune_candidates(self, now: datetime) -> Sequence[tuple[UUID, datetime]]: ...
 
     def _list_prune_candidates(self, now: datetime) -> Sequence[tuple[UUID, datetime]]:
-        from talktoharnesses.application.retention import DEFAULT_RETENTION_MONTHS, months_before
-
-        # Constant two queries in one snapshot: read the distinct non-default
-        # retention lengths, then find every candidate in one aggregate scan.
-        # Owners without a policy row and owners saved at the default share it.
-        custom_months = list(
-            RetentionPolicyRecord.objects.exclude(months=DEFAULT_RETENTION_MONTHS)
-            .values_list("months", flat=True)
-            .order_by("months")
-            .distinct()
-        )
-        default_cutoff = months_before(now, DEFAULT_RETENTION_MONTHS)
-        if not custom_months:
-            return [
-                (conversation_id, default_cutoff)
-                for conversation_id in ConversationAggregate.objects.filter(
-                    _holds_expired_history(default_cutoff),
-                    deleted_at__isnull=True,
-                    retention_exempt=False,
-                )
-                .order_by("conversation_id")
-                .values_list("conversation_id", flat=True)
-            ]
-        policies = RetentionPolicyRecord.objects.filter(owner_id=models.OuterRef("owner_id"))
-        cutoffs = {DEFAULT_RETENTION_MONTHS: default_cutoff}
-        predicate = ~models.Q(
-            models.Exists(policies.exclude(months=DEFAULT_RETENTION_MONTHS))
-        ) & _holds_expired_history(default_cutoff)
-        for months in custom_months:
-            cutoff = months_before(now, months)
-            cutoffs[months] = cutoff
-            predicate |= models.Q(
-                models.Exists(policies.filter(months=months))
-            ) & _holds_expired_history(cutoff)
-        owner_months = Coalesce(
-            models.Subquery(policies.values("months")[:1]),
-            models.Value(DEFAULT_RETENTION_MONTHS),
-        )
-        return [
-            (conversation_id, cutoffs.get(months, default_cutoff))
-            for conversation_id, months in ConversationAggregate.objects.filter(
-                predicate,
-                deleted_at__isnull=True,
-                retention_exempt=False,
-            )
-            .annotate(owner_months=owner_months)
-            .order_by("conversation_id")
-            .values_list("conversation_id", "owner_months")
-        ]
+        return retention_store.list_prune_candidates(now)
 
     @_db_thread
     async def prune_expired_history(
@@ -2193,135 +2050,17 @@ class DjangoPersistence:
         cutoff: datetime,
     ) -> PruneResult | None: ...
 
-    @transaction.atomic
     def _prune_expired_history(
         self,
         conversation_id: UUID,
         cutoff: datetime,
     ) -> PruneResult | None:
-        from talktoharnesses.application.retention import classify_history_eligibility
-        from talktoharnesses.django.materialize import materialize_projections
-
-        row = (
-            ConversationAggregate.objects.select_for_update()
-            .filter(conversation_id=conversation_id)
-            .first()
-        )
-        if row is None:
-            return None
-        state = _load(ConversationState, row.state)
-        eligibility = classify_history_eligibility(state, cutoff)
-        if eligibility.blocked:
-            return None
-        waiting_expired = eligibility.waiting_expired
-        active = state.active_turn
-
-        expired = set(
-            TurnRecord.objects.filter(
-                conversation_id=conversation_id,
-                status__in=TERMINAL_TURN_STATUSES,
-                completed_at__lte=cutoff,
-            ).values_list("turn_id", flat=True)
-        )
-        if active is not None and waiting_expired:
-            expired.add(active.id)
-        if not expired:
-            return None
-
-        now = datetime.now(UTC)
-        events: tuple[ConversationEvent, ...] = ()
-        if waiting_expired:
-            # Cancels the turn's open interactions and settles its command
-            # before the answer could reach a session about to be invalidated.
-            interrupted = interrupt_turn(state, now=now, reason="retention")
-            state = interrupted.state
-            events += interrupted.events
-
-        state = self._delete_turn_history(conversation_id, state, expired)
-
-        binding = state.binding
-        assert binding is not None
-        previous_native_session_id = binding.native_session_id
-        rotated = rotate_session(state, now=now)
-        state = rotated.state
-        events += rotated.events
-
-        self._store_aggregate(row, state)
-        _insert_events(conversation_id, events, state)
-        # Events of deleted turns leave valid sequence gaps; new events never
-        # reuse them.
-        ConversationEventRecord.objects.filter(
-            conversation_id=conversation_id, turn_id__in=expired
-        ).delete()
-        materialize_projections(state, events, history_removed=True)
-        return PruneResult(
-            conversation_id=conversation_id,
-            owner_id=state.conversation.owner_id,
-            binding_id=binding.id,
-            previous_native_session_id=previous_native_session_id,
-            configuration=binding.configuration,
-            handoff=self._read_retained_handoff(conversation_id, None),
-            version=state.conversation.version,
-            session_rotated_events=events,
-            pruned_turn_count=len(expired),
-            cancelled_waiting_count=1 if waiting_expired else 0,
-        )
-
-    def _delete_turn_history(
-        self,
-        conversation_id: UUID,
-        state: ConversationState,
-        expired: set[UUID],
-    ) -> ConversationState:
-        """Delete every turn-owned row and drop the same turns from aggregate JSON.
-
-        Messages, reasoning, plans, tools, and usage carry real ``TurnRecord``
-        foreign keys and are removed by the cascade; rows linked by turn UUID
-        are deleted explicitly.
-        """
-        removed_interactions = set(
-            InteractionRecord.objects.filter(
-                conversation_id=conversation_id, turn_id__in=expired
-            ).values_list("interaction_id", flat=True)
-        ) | {i.id for i in state.interactions.values() if i.turn_id in expired}
-        InteractionAnswerRecord.objects.filter(interaction_id__in=removed_interactions).delete()
-        InteractionRecord.objects.filter(interaction_id__in=removed_interactions).delete()
-        ActivityRecord.objects.filter(
-            conversation_id=conversation_id, parent_turn_id__in=expired
-        ).delete()
-        # Rows with dependants are read before they are deleted, to cascade:
-        # ``only("pk")`` leaves their non-PK / JSON columns in the database.
-        CommandRecord.objects.filter(
-            conversation_id=conversation_id, target_turn_id__in=expired
-        ).only("pk").delete()
-        TurnRecord.objects.filter(conversation_id=conversation_id, turn_id__in=expired).only(
-            "pk"
-        ).delete()
-        # Their model calls went with them; the sections they sent first move on.
-        model_call_store.rehome_prompt_sections(conversation_id, expired)
-        return state.model_copy(
-            update={
-                "commands": {
-                    command_id: command
-                    for command_id, command in state.commands.items()
-                    if command.target_turn_id not in expired
-                },
-                "interactions": {
-                    interaction_id: interaction
-                    for interaction_id, interaction in state.interactions.items()
-                    if interaction_id not in removed_interactions
-                },
-                "answers": {
-                    interaction_id: answer
-                    for interaction_id, answer in state.answers.items()
-                    if interaction_id not in removed_interactions
-                },
-                "activities": {
-                    activity_id: activity
-                    for activity_id, activity in state.activities.items()
-                    if activity.parent_turn_id not in expired
-                },
-            }
+        return retention_store.prune_expired_history(
+            conversation_id,
+            cutoff,
+            store_aggregate=self._store_aggregate,
+            insert_events=_insert_events,
+            read_retained_handoff=self._read_retained_handoff,
         )
 
     async def commit_session_rotation(
@@ -2438,41 +2177,7 @@ class DjangoPersistence:
     async def purge_soft_deleted(self, now: datetime) -> int: ...
 
     def _purge_soft_deleted(self, now: datetime) -> int:
-        from talktoharnesses.application.retention import DEFAULT_RETENTION_MONTHS, months_before
-
-        # Per-owner cutoffs; ``<=`` keeps boundary rows idempotent on rerun.
-        # Exemption never blocks soft-delete purge.
-        owners = list(
-            ConversationAggregate.objects.filter(deleted_at__isnull=False)
-            .values_list("owner_id", flat=True)
-            .distinct()
-        )
-        if not owners:
-            return 0
-        months = dict(
-            RetentionPolicyRecord.objects.filter(owner_id__in=owners).values_list(
-                "owner_id", "months"
-            )
-        )
-        # Owners with the same retention share a cutoff, and one delete.
-        owners_by_months: dict[int, list[str]] = {}
-        for owner_id in owners:
-            owners_by_months.setdefault(months.get(owner_id, DEFAULT_RETENTION_MONTHS), []).append(
-                owner_id
-            )
-        total = 0
-        for owner_months, owner_ids in owners_by_months.items():
-            # The cascade reads the purged rows first; not their state blobs.
-            _, deleted = (
-                ConversationAggregate.objects.filter(
-                    owner_id__in=owner_ids,
-                    deleted_at__lte=months_before(now, owner_months),
-                )
-                .only("pk")
-                .delete()
-            )
-            total += deleted.get(ConversationAggregate._meta.label, 0)
-        return total
+        return retention_store.purge_soft_deleted(now)
 
     @staticmethod
     def _aggregate_values(state: ConversationState) -> dict[str, object]:

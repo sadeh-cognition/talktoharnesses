@@ -1524,7 +1524,7 @@ async def test_interaction_event_lookup_harness_probe_and_search_phrase() -> Non
         is False
     )
 
-    from talktoharnesses.django.materialize import materialize_projections
+    from talktoharnesses.django.materialize import sync_snapshot_projections
     from talktoharnesses.django.models import MessageRecord, TurnRecord
     from talktoharnesses.domain.enums import MessageRole, TurnStatus
 
@@ -1552,7 +1552,7 @@ async def test_interaction_event_lookup_harness_probe_and_search_phrase() -> Non
     )
     from asgiref.sync import sync_to_async
 
-    await sync_to_async(materialize_projections, thread_sensitive=True)(state, ())
+    await sync_to_async(sync_snapshot_projections, thread_sensitive=True)(state)
     hits = await persistence.search_conversations("owner-evt", '"exact phrase"', limit=10)
     assert isinstance(hits.items, tuple)
 

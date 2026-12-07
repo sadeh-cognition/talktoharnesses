@@ -147,6 +147,18 @@ def test_settling_many_commands_takes_one_read_and_one_write() -> None:
         if '"talktoharnesses_command"' in query["sql"]
     ]
     assert len(command_statements) == 2
+    # An eventless command commit leaves bindings, history, and search untouched.
+    projection_tables = (
+        "talktoharnesses_binding",
+        "talktoharnesses_message",
+        "talktoharnesses_tool",
+        "talktoharnesses_search_document",
+    )
+    assert not [
+        query["sql"]
+        for query in queries.captured_queries
+        if any(table in query["sql"] for table in projection_tables)
+    ]
     rows = {
         row.command_id: row
         for row in CommandRecord.objects.filter(command_id__in=[c.id for c in commands])
