@@ -35,7 +35,7 @@ from tth_types.model_calls import (
 from talktoharnesses.application.model_calls import first_uses, recorded_answer, turn_model_calls
 from talktoharnesses.domain.enums import TurnStatus
 
-from .materialize import upsert_row
+from ._orm import upsert_row
 from .models import ModelCallRecord, PromptSectionRecord, TurnModelCallsRecord, TurnRecord
 from .projections import not_found
 

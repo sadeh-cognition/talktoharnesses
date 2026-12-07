@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -11,6 +11,7 @@ from django.db import models
 from django.db.models.functions import Coalesce, Concat
 
 from talktoharnesses.application.titles import derive_title_from_user_message
+from talktoharnesses.django._orm import upsert_row
 from talktoharnesses.django.models import (
     ActivityRecord,
     ConversationAggregate,
@@ -63,24 +64,6 @@ from talktoharnesses.domain.events import (
 )
 from talktoharnesses.domain.models import Turn, limit_tool_output_tail
 from talktoharnesses.domain.transitions import ConversationState
-
-
-def upsert_row(
-    model: type[models.Model], key: str, value: object, defaults: Mapping[str, Any]
-) -> None:
-    """Insert the row whose ``key`` is ``value``, or update its ``defaults`` columns.
-
-    Stores what ``update_or_create`` would, in one INSERT ... ON CONFLICT DO
-    UPDATE instead of a savepoint, a locking read of the row and a second
-    write. Columns outside ``defaults`` keep their stored values.
-    """
-    model._default_manager.bulk_create(
-        [model(**{key: value, **defaults})],
-        update_conflicts=True,
-        unique_fields=(key,),
-        update_fields=tuple(defaults),
-    )
-
 
 # Payloads after which the search document is rebuilt. The rebuild reads every
 # message and tool of the conversation, so a running turn's messages and tools

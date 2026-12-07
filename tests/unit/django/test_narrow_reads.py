@@ -187,3 +187,36 @@ def test_purging_soft_deleted_conversations_leaves_their_state_unread() -> None:
         if sql.lstrip().upper().startswith("SELECT")
         and re.search(r'"talktoharnesses_command"\."data"', sql)
     ]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_pruning_expired_history_leaves_deleted_row_json_unread() -> None:
+    from talktoharnesses.django.models import CommandRecord, TurnRecord
+
+    persistence = DjangoPersistence()
+    state = idle_state("owner")
+    async_to_sync(persistence.save_snapshot)(state)
+    state = async_to_sync(commit_turn)(
+        persistence, state, prompt="old", key="k-old", now=NOW, tool=True
+    )
+    cid = state.conversation.id
+    cutoff = NOW + timedelta(days=1)
+
+    with CaptureQueriesContext(connection) as queries:
+        pruned = async_to_sync(persistence.prune_expired_history)(cid, cutoff)
+
+    assert pruned is not None
+    assert pruned.pruned_turn_count == 1
+    assert not TurnRecord.objects.filter(conversation_id=cid).exists()
+    assert not CommandRecord.objects.filter(conversation_id=cid).exists()
+    selects = [sql for sql in _statements(queries) if sql.lstrip().upper().startswith("SELECT")]
+    assert not [sql for sql in selects if re.search(r'"talktoharnesses_command"\."data"', sql)]
+    assert not [
+        sql for sql in selects if re.search(r'"talktoharnesses_interaction"\."request"', sql)
+    ]
+    assert not [
+        sql
+        for sql in selects
+        if 'FROM "talktoharnesses_turn"' in sql
+        and re.search(r'"talktoharnesses_turn"\."terminal_reason"', sql)
+    ]

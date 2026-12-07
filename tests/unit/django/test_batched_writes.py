@@ -223,9 +223,9 @@ def test_retention_preview_counts_expired_turns_per_conversation() -> None:
 
     assert (preview.history_conversations, preview.terminal_turns) == (2, 3)
     assert preview.soft_deleted_conversations == 1
-    # Policy, expired-turn counts, soft-deleted count and the candidates'
-    # state: the same four queries however many conversations the owner has.
-    assert len(queries.captured_queries) == 4
+    # Policy, soft-deleted count, and the candidates' state with inline
+    # expired-turn counts: three queries however many conversations exist.
+    assert len(queries.captured_queries) == 3
     [state_read] = [q["sql"] for q in queries.captured_queries if '."state"' in q["sql"]]
     assert "EXISTS" in state_read.upper()
 
@@ -237,11 +237,18 @@ def test_prune_candidates_are_the_conversations_holding_expired_turns() -> None:
     persistence = DjangoPersistence()
     now = datetime.now(UTC)
     async_to_sync(persistence.replace_retention_policy)("short", 1, now=now)
+    async_to_sync(persistence.replace_retention_policy)("medium", 3, now=now)
+    # Explicit default shares the cutoff with owners that have no policy row.
+    async_to_sync(persistence.replace_retention_policy)(
+        "explicit-default", DEFAULT_RETENTION_MONTHS, now=now
+    )
     # "default" has no policy row: six months.
     two_months, a_day, a_year = (now - timedelta(days=d) for d in (60, 1, 400))
     expired_ended, recent_ended, waiting, running, exempt, deleted = (
         _saved(persistence, "short") for _ in range(6)
     )
+    medium_expired = _saved(persistence, "medium")
+    explicit_default_expired = _saved(persistence, "explicit-default")
     default_within, default_expired = (_saved(persistence, "default") for _ in range(2))
     for order, (cid, status, began, completed_at) in enumerate(
         (
@@ -252,6 +259,8 @@ def test_prune_candidates_are_the_conversations_holding_expired_turns() -> None:
             (running, TurnStatus.RUNNING, two_months, None),
             (exempt, TurnStatus.COMPLETED, two_months, two_months),
             (deleted, TurnStatus.COMPLETED, two_months, two_months),
+            (medium_expired, TurnStatus.COMPLETED, a_year, a_year),
+            (explicit_default_expired, TurnStatus.COMPLETED, a_year, a_year),
             (default_within, TurnStatus.COMPLETED, two_months, two_months),
             (default_expired, TurnStatus.FAILED, a_year, a_year),
         ),
@@ -272,11 +281,52 @@ def test_prune_candidates_are_the_conversations_holding_expired_turns() -> None:
     with CaptureQueriesContext(connection) as queries:
         candidates = async_to_sync(persistence.list_prune_candidates)(now)
 
-    short, default = months_before(now, 1), months_before(now, DEFAULT_RETENTION_MONTHS)
+    short = months_before(now, 1)
+    medium = months_before(now, 3)
+    default = months_before(now, DEFAULT_RETENTION_MONTHS)
     assert candidates == sorted(
-        [(expired_ended, short), (waiting, short), (default_expired, default)]
+        [
+            (expired_ended, short),
+            (waiting, short),
+            (medium_expired, medium),
+            (explicit_default_expired, default),
+            (default_expired, default),
+        ]
     )
-    # The retention lengths in use, then one query for each: no state blob,
-    # and no query per conversation.
-    assert len(queries.captured_queries) == 3
+    # Constant two queries regardless of policy count: distinct custom lengths,
+    # then one single-snapshot candidate query without reading state blobs.
+    assert len(queries.captured_queries) == 2
     assert not [q for q in queries.captured_queries if '."state"' in q["sql"]]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_prune_candidates_skips_policy_subqueries_when_only_default_is_in_use() -> None:
+    from talktoharnesses.application.retention import DEFAULT_RETENTION_MONTHS, months_before
+
+    persistence = DjangoPersistence()
+    now = datetime.now(UTC)
+    async_to_sync(persistence.replace_retention_policy)(
+        "explicit-default", DEFAULT_RETENTION_MONTHS, now=now
+    )
+    old = now - timedelta(days=400)
+    explicit_cid = _saved(persistence, "explicit-default")
+    implicit_cid = _saved(persistence, "implicit-default")
+    for order, cid in enumerate((explicit_cid, implicit_cid), start=1):
+        TurnRecord.objects.create(
+            turn_id=uuid4(),
+            conversation_id=cid,
+            status=TurnStatus.COMPLETED.value,
+            created_at=old,
+            started_at=old,
+            completed_at=old,
+            order_index=order,
+        )
+
+    with CaptureQueriesContext(connection) as queries:
+        candidates = async_to_sync(persistence.list_prune_candidates)(now)
+
+    default_cutoff = months_before(now, DEFAULT_RETENTION_MONTHS)
+    assert candidates == sorted([(explicit_cid, default_cutoff), (implicit_cid, default_cutoff)])
+    assert len(queries.captured_queries) == 2
+    # The candidate scan does not touch retention_policy when no custom length exists.
+    assert "talktoharnesses_retention_policy" not in queries.captured_queries[1]["sql"]
