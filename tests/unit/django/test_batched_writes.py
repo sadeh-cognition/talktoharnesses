@@ -57,15 +57,31 @@ def test_lease_renewal_reports_lost_and_renews_the_rest_in_fixed_statements() ->
     foreign_expires_at = rows[foreign].runtime_lease_expires_at
     assert rows[foreign].runtime_worker_id == "other"
     assert foreign_expires_at is not None and foreign_expires_at < renewed_beyond
-    # The locked read, one UPDATE for the lost leases and one for the renewed;
-    # none of them carries the state blob.
+    # The locked read (carrying db_now), one UPDATE for the lost leases and one
+    # for the renewed; no separate clock query and no state blob.
     statements = [
         query["sql"]
         for query in queries.captured_queries
-        if '"talktoharnesses_conversation"' in query["sql"]
+        if not query["sql"].lstrip().upper().startswith(("BEGIN", "COMMIT", "SAVEPOINT", "RELEASE"))
     ]
     assert len(statements) == 3
+    assert all('"talktoharnesses_conversation"' in sql for sql in statements)
     assert not [sql for sql in statements if '."state"' in sql]
+
+    # An idle worker owning no conversations reads once (no separate clock query, no UPDATE).
+    with CaptureQueriesContext(connection) as idle_queries:
+        assert (
+            async_to_sync(persistence.renew_owned_conversation_leases)("idle-w", lease_duration=600)
+            == ()
+        )
+    idle_statements = [
+        query["sql"]
+        for query in idle_queries.captured_queries
+        if not query["sql"].lstrip().upper().startswith(("BEGIN", "COMMIT", "SAVEPOINT", "RELEASE"))
+    ]
+    assert len(idle_statements) == 1
+    assert '"talktoharnesses_conversation"' in idle_statements[0]
+    assert '."state"' not in idle_statements[0]
 
 
 @pytest.mark.django_db(transaction=True)

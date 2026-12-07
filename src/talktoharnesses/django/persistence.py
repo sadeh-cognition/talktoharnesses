@@ -2783,19 +2783,22 @@ class DjangoPersistence:
         worker_id: str,
         lease_duration: float,
     ) -> tuple[LostLease, ...]:
-        now = _db_now()
-        lease_expires = now + timedelta(seconds=lease_duration)
-        # Locked in conversation order, as before; only the lease columns are
-        # read, and every row is written by one of two statements.
+        # Locked in conversation order with the database clock on the same
+        # read; only the lease columns are read, and every row is written by
+        # one of two statements.
         rows = list(
-            ConversationAggregate.objects.select_for_update()
+            _locked_aggregates()
             .filter(runtime_worker_id=worker_id)
             .order_by("conversation_id")
-            .values_list("conversation_id", "runtime_fence", "runtime_lease_expires_at")
+            .values_list("conversation_id", "runtime_fence", "runtime_lease_expires_at", "db_now")
         )
+        if not rows:
+            return ()
+        now = _db_datetime(rows[0][3])
+        lease_expires = now + timedelta(seconds=lease_duration)
         lost: list[LostLease] = []
         renewed: list[UUID] = []
-        for conversation_id, fence, expires_at in rows:
+        for conversation_id, fence, expires_at, _ in rows:
             if expires_at is None or expires_at < now:
                 lost.append(LostLease(conversation_id=conversation_id, fence=int(fence)))
             else:
@@ -4051,27 +4054,15 @@ class DjangoPersistence:
         interaction_answers: Sequence[InteractionAnswer] = (),
     ) -> Sequence[ConversationEvent]:
         row = (
-            _locked_for_commit()
-            .filter(
-                conversation_id=conversation_id,
-                owner_id=owner_id,
-                deleted_at__isnull=True,
-            )
-            .first()
+            _locked_for_commit().filter(conversation_id=conversation_id, owner_id=owner_id).first()
         )
-        # Soft-deleted or cross-owner rows look like missing resources.
-        if row is None:
-            # Allow soft-delete mutation when the aggregate exists but is not yet deleted.
-            row = (
-                _locked_for_commit()
-                .filter(conversation_id=conversation_id, owner_id=owner_id)
-                .first()
-            )
-            if row is None:
-                raise not_found("conversation")
-            if row.deleted_at is not None and state.conversation.deleted_at is None:
-                raise not_found("conversation")
-        if state.conversation.owner_id != owner_id:
+        # Soft-deleted or cross-owner rows look like missing resources; an
+        # already-deleted row is allowed only when the mutation keeps it deleted.
+        if (
+            row is None
+            or (row.deleted_at is not None and state.conversation.deleted_at is None)
+            or state.conversation.owner_id != owner_id
+        ):
             raise not_found("conversation")
 
         committed = self._commit_batch(

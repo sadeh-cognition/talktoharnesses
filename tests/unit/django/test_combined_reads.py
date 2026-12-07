@@ -125,3 +125,49 @@ def test_turn_status_checks_ownership_in_the_same_query() -> None:
             persistence._owned_turn_status(cid, owner, turn)
         assert raised.value.code is ErrorCode.NOT_FOUND
         assert missing in raised.value.message
+
+
+@pytest.mark.django_db(transaction=True)
+def test_facade_mutation_checks_missing_and_deleted_in_one_select() -> None:
+    persistence = DjangoPersistence()
+    state = idle_state("owner")
+    async_to_sync(persistence.save_snapshot)(state)
+    cid = state.conversation.id
+    ConversationAggregate.objects.filter(conversation_id=cid).update(deleted_at=NOW)
+
+    for owner, target_id, next_state in (
+        ("intruder", cid, state),
+        ("owner", uuid4(), state),
+        ("owner", cid, state),
+    ):
+        with CaptureQueriesContext(connection) as queries, pytest.raises(DomainError) as raised:
+            async_to_sync(persistence.commit_facade_mutation)(
+                target_id, owner, state.conversation.version, next_state, ()
+            )
+        assert raised.value.code is ErrorCode.NOT_FOUND
+        selects = [
+            query["sql"]
+            for query in queries.captured_queries
+            if query["sql"].lstrip().upper().startswith("SELECT")
+        ]
+        assert len(selects) == 1
+
+    # Keeping deleted_at set on an already-deleted row succeeds in one locked SELECT.
+    kept_deleted = state.model_copy(
+        update={
+            "conversation": state.conversation.model_copy(
+                update={"version": state.conversation.version + 1, "deleted_at": NOW}
+            )
+        }
+    )
+    with CaptureQueriesContext(connection) as queries:
+        async_to_sync(persistence.commit_facade_mutation)(
+            cid, "owner", state.conversation.version, kept_deleted, ()
+        )
+    aggregate_selects = [
+        query["sql"]
+        for query in queries.captured_queries
+        if query["sql"].lstrip().upper().startswith("SELECT")
+        and '"talktoharnesses_conversation"' in query["sql"]
+    ]
+    assert len(aggregate_selects) == 1

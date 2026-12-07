@@ -11,8 +11,10 @@ from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from tests.phase8_fixtures import NOW, idle_state
 
+from talktoharnesses.application.handoff import HandoffDocument
 from talktoharnesses.django.materialize import materialize_projections
 from talktoharnesses.django.models import (
+    ConversationBindingRecord,
     MessageRecord,
     PlanRecord,
     ReasoningRecord,
@@ -39,6 +41,7 @@ from talktoharnesses.domain.events import (
     ToolFailedPayload,
     ToolOutputDeltaPayload,
     ToolRequestedPayload,
+    TranscriptImportedPayload,
     TurnCancelledPayload,
     TurnCompletedPayload,
     TurnFailedPayload,
@@ -386,3 +389,26 @@ def test_streaming_commit_writes_each_row_once_and_leaves_binding_alone() -> Non
     assert MessageRecord.objects.get(message_id=message_id).text == "".join(
         f"{index} " for index in range(1, 21)
     )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_transcript_import_materializes_active_binding() -> None:
+    """Imported and forked conversations commit with ``TranscriptImportedPayload``;
+    their active binding row must be written so binding history and harness
+    deletion guards see it."""
+    persistence = DjangoPersistence()
+    state, events = append_events(
+        idle_state("owner"),
+        NOW,
+        [TranscriptImportedPayload(turn_count=0, message_count=0, tool_count=0)],
+    )
+    assert state.binding is not None
+
+    async_to_sync(persistence.commit_transcript_import)(state, HandoffDocument(), events)
+
+    binding_row = ConversationBindingRecord.objects.get(
+        conversation_id=state.conversation.id,
+        binding_id=state.binding.id,
+    )
+    assert binding_row.is_active is True
+    assert binding_row.kind == state.binding.kind.value

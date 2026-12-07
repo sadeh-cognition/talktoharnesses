@@ -50,6 +50,7 @@ from talktoharnesses.domain.events import (
     ToolOutputDeltaPayload,
     ToolRequestedPayload,
     ToolStartedPayload,
+    TranscriptImportedPayload,
     TurnCancelledPayload,
     TurnCompletedPayload,
     TurnFailedPayload,
@@ -93,14 +94,16 @@ def _touches_search_text(events: Sequence[ConversationEvent]) -> bool:
     return any(not isinstance(event.payload, _SEARCH_NEUTRAL_PAYLOADS) for event in events)
 
 
-# Payloads that change the active binding row (session start/resume/rotate and
-# harness switch). Eventless commits (snapshot save, mode change, import) sync
-# the binding too; all other event batches leave binding history untouched.
+# Payloads that introduce or change the active binding row (session
+# start/resume/rotate, harness switch, and transcript import/fork). Eventless
+# commits (snapshot save, mode change) sync the binding too; all other event
+# batches leave binding history untouched.
 _BINDING_PAYLOADS: tuple[type[object], ...] = (
     SessionStartedPayload,
     SessionResumedPayload,
     SessionRotatedPayload,
     HarnessSwitchedPayload,
+    TranscriptImportedPayload,
 )
 
 
