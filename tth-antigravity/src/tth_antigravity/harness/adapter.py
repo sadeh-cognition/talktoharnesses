@@ -181,7 +181,7 @@ class AntigravityAdapter:
             methods=auth_methods(init_result),
         )
         session_id = require_session_id(result)
-        self._normalizer.set_session(session_id, resync=False)
+        self._normalizer.set_session(session_id)
         await self._apply_session_configuration(
             session_id=session_id,
             session_result=result,
@@ -190,7 +190,6 @@ class AntigravityAdapter:
         )
         # What the session reports after the configured model is what it runs.
         self._models.opened(configured=request.configuration.model, reported=self._current_model())
-        self._normalizer.set_session(session_id, resync=False)
         self._turns.reset()
         return self._bind_session(request, session_id)
 
@@ -208,7 +207,7 @@ class AntigravityAdapter:
         # session/resume reattaches without replaying prior turns as
         # session/update frames (agy streams session/load replay asynchronously
         # past its response, racing the normalizer and later turns).
-        self._normalizer.set_session(request.native_session_id, resync=False)
+        self._normalizer.set_session(request.native_session_id)
         result = await request_with_authentication(
             self._connection,
             "session/resume",
@@ -220,7 +219,7 @@ class AntigravityAdapter:
             methods=auth_methods(init_result),
         )
         session_id = require_session_id(result, fallback=request.native_session_id)
-        self._normalizer.set_session(session_id, resync=False)
+        self._normalizer.set_session(session_id)
         # agy keeps a resumed conversation's model; a resume switches back to
         # the baseline the proxy recorded rather than re-applying the
         # configured model over a session that already runs its own.

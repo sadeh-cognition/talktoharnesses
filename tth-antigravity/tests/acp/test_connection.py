@@ -368,6 +368,12 @@ async def test_antigravity_protocol_allows_resume_config_and_close() -> None:
     proc = FakeProcess()
     conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
     await conn.start()
+    with pytest.raises(DomainError) as exc:
+        await conn.request(
+            "session/load",
+            {"sessionId": "s", "cwd": "/workspace", "mcpServers": []},
+        )
+    assert exc.value.code is ErrorCode.UNSUPPORTED_NATIVE_EVENT
     future, _ = await conn.request(
         "session/resume",
         {"sessionId": "s", "cwd": "/workspace", "mcpServers": []},
@@ -448,8 +454,33 @@ def test_fault_details_include_protocol_kind_without_logging_values() -> None:
 
     assert _describe_fault_details({"kind": "tool_call"}) == "kind=tool_call"
     summary = _describe_fault_details(
-        {"params": {"kind": "execute", "rawInput": {"content": "TOP SECRET"}}}
+        {
+            "params": {
+                "toolCall": {
+                    "kind": "execute",
+                    "rawInput": {
+                        "variant": "UseTool",
+                        "kind": "SECRET_KIND",
+                        "content": "TOP SECRET",
+                        "tool_input": {"kind": "SECRET_NESTED", "variant": "SECRET_VAR"},
+                    },
+                },
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "kind": "edit",
+                    "args": {"kind": "SECRET_ARG"},
+                },
+            }
+        }
     )
-    assert "params.kind=execute" in summary
-    assert "params.rawInput.content" in summary
-    assert "TOP SECRET" not in summary
+    assert "params.toolCall.kind=execute" in summary
+    assert "params.toolCall.rawInput.variant=UseTool" in summary
+    assert "params.update.sessionUpdate=tool_call" in summary
+    assert "params.update.kind=edit" in summary
+    assert "params.toolCall.rawInput.kind" in summary
+    assert "params.toolCall.rawInput.content" in summary
+    assert "params.toolCall.rawInput.tool_input.kind" in summary
+    assert "params.toolCall.rawInput.tool_input.variant" in summary
+    assert "params.update.args.kind" in summary
+    for secret in ("TOP SECRET", "SECRET_KIND", "SECRET_NESTED", "SECRET_VAR", "SECRET_ARG"):
+        assert secret not in summary

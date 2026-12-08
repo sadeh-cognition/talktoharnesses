@@ -3096,8 +3096,10 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `1.4.12` floor) reattaches without history replay while returning the same
   `configOptions`.
 - Updated `_describe_fault_details` across all three vendored ACP splits
-  (`tth-antigravity`, `tth-cursor`, `tth-grok`) to log protocol-enum `kind`
-  values alongside `variant` without logging user content or secrets.
+  (`tth-antigravity`, `tth-cursor`, `tth-grok`) to log explicit protocol-enum
+  tag paths (`kind`, `params.toolCall.kind`, `params.update.kind`,
+  `params.update.sessionUpdate`, `params.toolCall.rawInput.variant`) without
+  logging user content or arbitrary tool arguments.
 - Verified with split unit suites (`tth-antigravity` 241, `tth-cursor` 205,
   `tth-grok` 256), `scripts/check_split_drift.py`, `make lint`, and the live
   Antigravity sandbox gate (`tests/live/test_antigravity_sandbox_live.py` on
@@ -3105,4 +3107,7 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   29 gateway denials all expected).
 - Pages: [Provider adapters](architecture/provider-adapters.md),
   [Compatibility and adapters](maps/compatibility-and-adapters.md),
-  [Testing guidelines](operations/testing-guidelines.md).
+  [Testing guidelines](operations/testing-guidelines.md),
+  [Unified harness adapters](capabilities/unified-harness-adapters.md),
+  [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Floor-and-probe compatibility](capabilities/floor-and-probe-compatibility.md).

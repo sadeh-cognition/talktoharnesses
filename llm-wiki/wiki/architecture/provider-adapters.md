@@ -74,8 +74,10 @@ response and even past subsequent configuration responses, which raced the
 normalizer into `session/update without an active turn` and closed the ACP
 connection. `session/resume` reattaches without history replay while returning
 the same `configOptions` payload. Across all three ACP splits (`tth-antigravity`,
-`tth-cursor`, `tth-grok`), `_describe_fault_details` also logs the protocol-enum
-`kind` value alongside `variant` without logging user content or secrets.
+`tth-cursor`, `tth-grok`), `_describe_fault_details` logs explicit
+protocol-enum tag paths (`kind`, `params.toolCall.kind`, `params.update.kind`,
+`params.update.sessionUpdate`, and `params.toolCall.rawInput.variant`) without
+logging user content or arbitrary tool arguments.
 Implementation evidence: `tth-antigravity/src/tth_antigravity/` and the three
 ACP splits' `acp/connection.py`. Tests: `tth-antigravity/tests/` (fake `agy acp`
 process and recorded 1.4.12 and 1.5.14 frames) and each ACP split's

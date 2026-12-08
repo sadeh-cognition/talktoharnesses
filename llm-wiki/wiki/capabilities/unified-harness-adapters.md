@@ -9,8 +9,8 @@ tags:
   - type/capability
   - capability/adapters
   - status/implemented
-last_verified: 2026-11-21
-verified_against_commit: 9948509a31d816b1815ccccda6d357f2b4f85027
+last_verified: 2026-12-08
+verified_against_commit: 186f237fa278f96166c6f9e08bba0cadde250818
 ---
 
 # Unified Harness Adapters
@@ -51,7 +51,7 @@ edits (and, in `auto`, commands it judges safe) without asking TTH, and `plan`
 hands its plan to an execution model that edits, so no agy mode is read-only.
 Approvals arrive as `session/request_permission`,
 `ask_question` as an `elicitation/create` form that becomes a structured
-question, interrupt is `session/cancel`, resume is `session/load`, and usage
+question, interrupt is `session/cancel`, resume is `session/resume`, and usage
 comes from the prompt response. ACP has no mid-turn message, so steer is not
 published. Evidence: `tth-antigravity/src/tth_antigravity/harness/adapter.py`,
 `tth-antigravity/tests/harness/test_adapter.py`, the recorded agy 1.4.12 and 1.5.14 frames

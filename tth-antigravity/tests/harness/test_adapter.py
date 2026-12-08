@@ -891,18 +891,18 @@ async def test_close_and_interrupt_callers_keep_the_captured_cleanup_owner(
     await proc.close()
 
 
-@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("before_bind", [False, True])
 async def test_typed_configuration_checks_session_before_mutating_options(
-    monkeypatch: pytest.MonkeyPatch, replay: bool
+    monkeypatch: pytest.MonkeyPatch, before_bind: bool
 ) -> None:
     from tth_antigravity.acp.jsonrpc import JsonRpcNotification
     from tth_antigravity.acp.protocol import antigravity_acp_protocol
 
     proc = FakeAgyProcess()
     adapter = await _adapter(monkeypatch, proc)
-    if replay:
+    if before_bind:
         # session/resume establishes this identity before binding.
-        adapter._normalizer.set_session(proc.session_id, resync=False)
+        adapter._normalizer.set_session(proc.session_id)
     else:
         await _start(adapter)
     before = adapter._config_options

@@ -83,12 +83,11 @@ class AcpSessionNormalizer:
     def __init__(self) -> None:
         self._native_session_id: str | None = None
         self._active_turn_id: UUID | None = None
-        self._resync_mode = False
         self._stream_offset = 0
         # Offsets count this process's update stream. A resumed session runs
-        # in a new process whose ``session/load`` replay need not match the old
-        # stream's length, so its offsets get their own epoch rather than
-        # colliding with (and being dropped as) the old process's seen offsets.
+        # in a new process whose offset counter restarts from 1, so its offsets
+        # get their own epoch rather than colliding with (and being dropped as)
+        # the old process's seen offsets.
         self._offset_epoch = uuid4().hex[:12]
         self._streams = AcpTextStreams()
         self._plan_id: UUID | None = None
@@ -102,13 +101,11 @@ class AcpSessionNormalizer:
     def set_redaction_patterns(self, patterns: Sequence[str]) -> None:
         self._redaction_patterns = tuple(sorted((p for p in patterns if p), key=len, reverse=True))
 
-    def set_session(self, native_session_id: str, *, resync: bool = False) -> None:
+    def set_session(self, native_session_id: str) -> None:
         self._native_session_id = native_session_id
-        self._resync_mode = resync
 
     def begin_turn(self, turn_id: UUID) -> None:
         self._active_turn_id = turn_id
-        self._resync_mode = False
         self._clear_tools()
         self._streams.clear()
         self._plan_id = None
@@ -181,11 +178,6 @@ class AcpSessionNormalizer:
         if self.note_seen_offset(offset_key):
             return []
 
-        if self._resync_mode:
-            # History replay on load: record ids/offsets only, no canonical events.
-            self._record_resync(update)
-            return []
-
         if kind in {
             "session_info_update",
             "available_commands_update",
@@ -232,11 +224,6 @@ class AcpSessionNormalizer:
                 "session/update for mismatched session",
                 details={"expected": self._native_session_id, "got": session_id},
             )
-
-    def _record_resync(self, update: dict[str, Any]) -> None:
-        native = update.get("toolCallId") or update.get("messageId")
-        if isinstance(native, str):
-            self.note_seen_native(native)
 
     def _require_turn(self) -> UUID:
         if self._active_turn_id is None:
