@@ -354,6 +354,7 @@ def test_fault_details_are_summarized_as_key_paths_only() -> None:
 
     summary = _describe_fault_details(
         {
+            "kind": "tool_call",
             "params": {
                 "sessionId": "s",
                 "toolCall": {
@@ -364,9 +365,10 @@ def test_fault_details_are_summarized_as_key_paths_only() -> None:
                     }
                 },
                 "options": [{"optionId": "allow-once"}],
-            }
+            },
         }
     )
+    assert "kind=tool_call" in summary
     assert "params.toolCall.rawInput.variant=Write" in summary
     assert "params.toolCall.rawInput.file_path" in summary
     assert "params.toolCall.rawInput.content" in summary

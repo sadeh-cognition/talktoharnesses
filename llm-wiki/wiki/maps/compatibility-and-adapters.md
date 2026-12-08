@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/map
   - audience/developer
-last_verified: 2026-11-21
-verified_against_commit: 9948509a31d816b1815ccccda6d357f2b4f85027
+last_verified: 2026-12-08
+verified_against_commit: 7a015bca401e5699f891f547518ef61a2da99311
 ---
 
 # Compatibility and Adapters
@@ -33,7 +33,8 @@ Antigravity owns its ACP v1 floor (`agy` 1.4.12, the first release whose
 `agy acp` server was verified) in
 `tth-antigravity/src/tth_antigravity/data/compatibility/antigravity.json`;
 `latest_verified` is `agy-1.5.14`, which passed its live gate end to end on 2026-11-21
-(1.4.12 passed on 2026-11-01).
+(1.4.12 passed on 2026-11-01) and again on 2026-12-08 after switching resume from
+`session/load` to `session/resume`.
 
 Grok owns its ACP v1 floor (`>= 1.0.0`) in
 `tth-grok/src/tth_grok/data/compatibility/grok.json`; since 2026-12-02 its split
@@ -50,7 +51,7 @@ retaining the workspace sandbox's other protections.
 
 ## Capability flags
 
-Resume, interrupt, steer, multi-interaction, and nested activity are adapter-owned flags. Resume is claimed only when the live agent advertises session loading. `latest_verified` is advisory.
+Resume, interrupt, steer, multi-interaction, and nested activity are adapter-owned flags. Resume is claimed only when the live agent advertises session loading (or, on Antigravity, `sessionCapabilities.resume`). `latest_verified` is advisory.
 
 Muse Code `1.0.3-R2198.1` passes the live create/resume usage checks, but
 approval delivery after resume can fail with MSP `-32603` and an approval

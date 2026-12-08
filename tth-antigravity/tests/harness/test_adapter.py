@@ -632,18 +632,17 @@ async def test_a_turn_model_is_switched_back_before_the_next_turn_and_on_close(
     assert proc.requests[-1]["method"] == "session/close"
 
 
-async def test_resume_replays_history_silently_and_switches_back_to_the_recorded_model(
+async def test_resume_uses_session_resume_and_switches_back_to_the_recorded_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     proc = FakeAgyProcess(
         model="gemini-4-argon",
-        history=[
-            {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "old"}},
-            run_command_call("call_old", "echo old"),
-            {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}},
+        resume_updates=[
+            {"sessionUpdate": "available_commands_update", "availableCommands": []},
+            {"sessionUpdate": "session_info_update", "title": "Prior title"},
         ],
     )
-    proc.history.append(
+    proc.resume_updates.append(
         {"sessionUpdate": "config_option_update", "configOptions": proc._config_options()}
     )
     adapter = await _adapter(monkeypatch, proc)
@@ -659,19 +658,20 @@ async def test_resume_replays_history_silently_and_switches_back_to_the_recorded
         )
     )
 
+    assert "session/resume" in proc.methods()
+    assert "session/load" not in proc.methods()
     assert session.native_session_id == proc.session_id
     assert session.session_model == "gemini-3.8-flash"
     assert proc.model == "gemini-3.8-flash"
     stream = adapter.events(session)
     await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="new"))
     seen = await _until(stream, TurnCompletedPayload)
-    # Nothing from the replayed history reaches the new turn.
     assert not any(isinstance(item, ToolRequestedPayload) for item in seen)
     await adapter.close(session)
 
 
-async def test_resume_requires_session_loading(monkeypatch: pytest.MonkeyPatch) -> None:
-    proc = FakeAgyProcess(load_session=False)
+async def test_resume_requires_session_resuming(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = FakeAgyProcess(resume_session=False)
     adapter = await _adapter(monkeypatch, proc)
     with pytest.raises(DomainError) as exc:
         await adapter.resume(
@@ -684,6 +684,8 @@ async def test_resume_requires_session_loading(monkeypatch: pytest.MonkeyPatch) 
             )
         )
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert "session/resume" not in proc.methods()
+    assert "session/load" not in proc.methods()
 
 
 async def test_a_second_turn_while_one_runs_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -899,8 +901,8 @@ async def test_typed_configuration_checks_session_before_mutating_options(
     proc = FakeAgyProcess()
     adapter = await _adapter(monkeypatch, proc)
     if replay:
-        # session/load establishes this identity before replay and before binding.
-        adapter._normalizer.set_session(proc.session_id, resync=True)
+        # session/resume establishes this identity before binding.
+        adapter._normalizer.set_session(proc.session_id, resync=False)
     else:
         await _start(adapter)
     before = adapter._config_options

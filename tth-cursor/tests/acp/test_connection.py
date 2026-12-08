@@ -340,3 +340,15 @@ async def test_cursor_update_todos_rejects_unallowlisted_shape() -> None:
         await asyncio.wait_for(pending, timeout=1)
     assert exc.value.code is ErrorCode.UNSUPPORTED_NATIVE_EVENT
     await conn.close()
+
+
+def test_fault_details_include_protocol_kind_without_logging_values() -> None:
+    from tth_cursor.acp.connection import _describe_fault_details
+
+    assert _describe_fault_details({"kind": "tool_call"}) == "kind=tool_call"
+    summary = _describe_fault_details(
+        {"params": {"kind": "execute", "rawInput": {"content": "TOP SECRET"}}}
+    )
+    assert "params.kind=execute" in summary
+    assert "params.rawInput.content" in summary
+    assert "TOP SECRET" not in summary

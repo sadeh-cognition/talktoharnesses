@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/architecture
   - audience/developer
-last_verified: 2026-11-21
-verified_against_commit: 9948509a31d816b1815ccccda6d357f2b4f85027
+last_verified: 2026-12-08
+verified_against_commit: 7a015bca401e5699f891f547518ef61a2da99311
 ---
 
 # Provider Adapters
@@ -66,8 +66,20 @@ request answered `-32000` authenticates once with `gemini-api-key` when
 `GEMINI_API_KEY` is set (a seeded Google login signs in silently before that).
 Allow-for-session grants ignore agy's per-call `toolSummary` and
 `WaitMsBeforeAsync`, so the same command is covered when asked again.
-Implementation evidence: `tth-antigravity/src/tth_antigravity/`. Tests:
-`tth-antigravity/tests/` (fake `agy acp` process and recorded 1.4.12 and 1.5.14 frames).
+Since 2026-12-08 Antigravity resumes sessions with ACP `session/resume`
+(requiring `agentCapabilities.sessionCapabilities.resume`, advertised since
+1.4.12) rather than `session/load`: on large sessions `agy 1.5.14` streams
+`session/load` history replay notifications asynchronously past its JSON-RPC
+response and even past subsequent configuration responses, which raced the
+normalizer into `session/update without an active turn` and closed the ACP
+connection. `session/resume` reattaches without history replay while returning
+the same `configOptions` payload. Across all three ACP splits (`tth-antigravity`,
+`tth-cursor`, `tth-grok`), `_describe_fault_details` also logs the protocol-enum
+`kind` value alongside `variant` without logging user content or secrets.
+Implementation evidence: `tth-antigravity/src/tth_antigravity/` and the three
+ACP splits' `acp/connection.py`. Tests: `tth-antigravity/tests/` (fake `agy acp`
+process and recorded 1.4.12 and 1.5.14 frames) and each ACP split's
+`tests/acp/test_connection.py`.
 
 Codex's MCP tool confirmation elicitations are parsed in its adapter-owned
 schemas and normalized into existing approval interactions. Responses use the

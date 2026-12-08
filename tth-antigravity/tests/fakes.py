@@ -3,7 +3,7 @@
 The fake speaks the ACP shapes agy 1.4.12 sent (see ``tests/fixtures``): select
 ``configOptions`` for ``model`` and ``thought_level``, ``-32000`` until a login,
 agy's tool-call variant, ``session/request_permission`` and ``elicitation/create``
-reverse requests, and a ``session/load`` that replays the conversation.
+reverse requests, and ``session/resume`` (reattaching without replaying history).
 """
 
 from __future__ import annotations
@@ -161,12 +161,14 @@ class FakeAgyProcess:
     agent_name: str = AGENT_NAME
     agent_version: str = AGY_VERSION
     load_session: bool = True
+    resume_session: bool = True
     # Until ``authenticate``, session requests fail with -32000.
     requires_auth: bool = False
     # Prompt text -> scripted steps; unscripted prompts answer "ok" and end.
     script: dict[str, list[Step]] = field(default_factory=dict)
-    # Updates replayed by session/load before it answers.
-    history: list[dict[str, Any]] = field(default_factory=list)
+    # Idle updates emitted right after session/resume answers (e.g.
+    # available_commands_update, session_info_update, config_option_update).
+    resume_updates: list[dict[str, Any]] = field(default_factory=list)
     model: str = "gemini-4-argon"
     thought_level: str = "medium"
     modes: tuple[tuple[str, str], ...] = ()
@@ -286,6 +288,11 @@ class FakeAgyProcess:
         method = msg["method"]
         params: dict[str, Any] = msg.get("params") or {}
         if method == "initialize":
+            session_capabilities: dict[str, dict[str, Any]] = (
+                {"resume": {}, "close": {}, "load": {}}
+                if self.resume_session
+                else {"close": {}, "load": {}}
+            )
             await self._reply(
                 req_id,
                 {
@@ -293,7 +300,7 @@ class FakeAgyProcess:
                     "agentInfo": {"name": self.agent_name, "version": self.agent_version},
                     "agentCapabilities": {
                         "loadSession": self.load_session,
-                        "sessionCapabilities": {"resume": {}, "close": {}, "load": {}},
+                        "sessionCapabilities": session_capabilities,
                         "_meta": {"antigravity": {"tier": True}},
                     },
                     "authMethods": [
@@ -306,7 +313,7 @@ class FakeAgyProcess:
             self._authenticated = True
             await self._reply(req_id, {})
         elif (
-            method in ("session/new", "session/load")
+            method in ("session/new", "session/resume")
             and self.requires_auth
             and not self._authenticated
         ):
@@ -315,12 +322,12 @@ class FakeAgyProcess:
             await self._reply(
                 req_id, {"sessionId": self.session_id, "configOptions": self._config_options()}
             )
-        elif method == "session/load":
-            for update in self.history:
-                await self._notify(update)
+        elif method == "session/resume":
             await self._reply(
                 req_id, {"sessionId": params["sessionId"], "configOptions": self._config_options()}
             )
+            for update in self.resume_updates:
+                await self._notify(update)
         elif method == "session/set_config_option":
             config_id, value = params["configId"], params["value"]
             if config_id == "model" and value in dict(MODELS):

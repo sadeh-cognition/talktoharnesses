@@ -16,7 +16,7 @@ from tth_antigravity.acp.schemas.base import (
     ALLOWED_OUTBOUND_METHODS,
 )
 
-# agy may be sent session/set_config_option and session/close.
+# agy may be sent session/resume, session/set_config_option and session/close.
 ANTIGRAVITY_ALLOWED_OUTBOUND_METHODS: frozenset[str] = (
     ALLOWED_OUTBOUND_METHODS | ANTIGRAVITY_EXTRA_OUTBOUND_METHODS
 )

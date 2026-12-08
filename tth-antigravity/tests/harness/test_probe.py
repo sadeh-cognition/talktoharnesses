@@ -131,6 +131,14 @@ async def test_probe_authenticates_with_an_api_key_when_asked(
     assert "authenticate" in spawned[0].methods()
 
 
+async def test_probe_reports_supports_resume_from_session_capabilities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, make_process=lambda: FakeAgyProcess(resume_session=False))
+    capabilities, _release = await probe_mod.probe_antigravity(_config())
+    assert capabilities.supports_resume is False
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [

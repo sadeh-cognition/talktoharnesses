@@ -363,19 +363,25 @@ async def test_inbound_request_without_handler_and_control_notification() -> Non
 
 
 @pytest.mark.asyncio
-async def test_antigravity_protocol_allows_config_and_close() -> None:
+async def test_antigravity_protocol_allows_resume_config_and_close() -> None:
 
     proc = FakeProcess()
     conn = AcpConnection(proc, protocol=antigravity_acp_protocol())  # type: ignore[arg-type]
     await conn.start()
     future, _ = await conn.request(
+        "session/resume",
+        {"sessionId": "s", "cwd": "/workspace", "mcpServers": []},
+    )
+    await proc.feed('{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s","configOptions":[]}}')
+    assert await future == {"sessionId": "s", "configOptions": []}
+    future, _ = await conn.request(
         "session/set_config_option",
         {"sessionId": "s", "configId": "model", "value": "gemini-3.8-flash"},
     )
-    await proc.feed('{"jsonrpc":"2.0","id":1,"result":{"configOptions":[]}}')
+    await proc.feed('{"jsonrpc":"2.0","id":2,"result":{"configOptions":[]}}')
     assert await future == {"configOptions": []}
     future, _ = await conn.request("session/close", {"sessionId": "s"})
-    await proc.feed('{"jsonrpc":"2.0","id":2,"result":{}}')
+    await proc.feed('{"jsonrpc":"2.0","id":3,"result":{}}')
     assert await future == {}
     await conn.close()
 
@@ -435,3 +441,15 @@ async def test_antigravity_rejects_an_unallowlisted_elicitation_shape() -> None:
         await asyncio.wait_for(pending, timeout=1)
     assert exc.value.code is ErrorCode.UNSUPPORTED_NATIVE_EVENT
     await conn.close()
+
+
+def test_fault_details_include_protocol_kind_without_logging_values() -> None:
+    from tth_antigravity.acp.connection import _describe_fault_details
+
+    assert _describe_fault_details({"kind": "tool_call"}) == "kind=tool_call"
+    summary = _describe_fault_details(
+        {"params": {"kind": "execute", "rawInput": {"content": "TOP SECRET"}}}
+    )
+    assert "params.kind=execute" in summary
+    assert "params.rawInput.content" in summary
+    assert "TOP SECRET" not in summary

@@ -11,7 +11,7 @@ Shapes here were captured from agy 1.4.12's ACP server (``agy acp``):
 * ``ask_question`` arrives as an ``elicitation/create`` form request whose
   ``requestedSchema`` has one property per question (``q1``, ``q2``, ...)
   plus an optional free-form ``<key>_other`` property.
-* ``session/new``, ``session/load`` and ``session/set_config_option`` results
+* ``session/new``, ``session/resume`` and ``session/set_config_option`` results
   carry select-typed ``configOptions`` (``model``, ``thought_level``).
 """
 
@@ -31,7 +31,7 @@ ANTIGRAVITY_CONTROL_NOTIFICATIONS: frozenset[str] = frozenset()
 
 # agy-only outbound methods beyond the shared ACP allowlist.
 ANTIGRAVITY_EXTRA_OUTBOUND_METHODS: frozenset[str] = frozenset(
-    {"session/set_config_option", "session/close"}
+    {"session/resume", "session/set_config_option", "session/close"}
 )
 
 # agy-only inbound requests beyond the shared ACP allowlist.
@@ -224,7 +224,7 @@ def decode_antigravity_session_update(
 def parse_antigravity_config_options(
     result: object,
 ) -> tuple[AntigravitySelectConfigOption, ...]:
-    """Strictly parse ``configOptions`` from session/new, session/load, or a setter result."""
+    """Strictly parse ``configOptions`` from session/new, session/resume, or a setter result."""
     if not isinstance(result, dict):
         raise DomainError(
             ErrorCode.PROTOCOL_ERROR,

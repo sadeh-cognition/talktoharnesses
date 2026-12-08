@@ -41,7 +41,7 @@ from tth_antigravity.harness.control import (
     require_model_option,
     require_session_id,
     set_config_option,
-    supports_load_session,
+    supports_resume_session,
     thought_level_option,
 )
 from tth_antigravity.runtime.handle import ProcessHandle
@@ -66,7 +66,7 @@ class _Discovery:
     models: tuple[HarnessModelInfo, ...]
     efforts: tuple[HarnessEffortInfo, ...]
     modes: tuple[HarnessModeInfo, ...]
-    load_session: bool
+    resume_session: bool
 
 
 _CacheKey = tuple[str, str, str]
@@ -121,7 +121,7 @@ async def probe_antigravity(
             "models": discovery.models,
             "modes": discovery.modes,
             "efforts": discovery.efforts,
-            "supports_resume": capabilities.supports_resume and discovery.load_session,
+            "supports_resume": capabilities.supports_resume and discovery.resume_session,
         }
     )
     validate_effort(config, capabilities)
@@ -264,7 +264,7 @@ async def _discover(
     try:
         await connection.start()
         init_result = await initialize_antigravity(connection, release)
-        load_session = supports_load_session(init_result)
+        resume_session = supports_resume_session(init_result)
         result = await request_with_authentication(
             connection,
             "session/new",
@@ -296,7 +296,7 @@ async def _discover(
             models=tuple(models),
             efforts=default_efforts,
             modes=modes_from_options(options),
-            load_session=load_session,
+            resume_session=resume_session,
         )
     finally:
         try:
