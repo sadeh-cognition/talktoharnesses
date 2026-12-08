@@ -22,7 +22,7 @@ its own runtime and only authenticates with a Gemini API key or Vertex AI.
   even before the first turn; they carry no token counts and are dropped.
 - Approvals arrive as `session/request_permission`, and `ask_question` as an
   `elicitation/create` form. Interrupt is `session/cancel`, and resume is
-  `session/load`.
+  `session/resume` (reattaching without `session/load`'s async history replay).
 - agy signs in silently from `~/.gemini/antigravity-cli/antigravity-oauth-token`.
   Failing that, a session request answered `-32000` authenticates with
   `gemini-api-key` from `GEMINI_API_KEY`.

@@ -354,23 +354,35 @@ def test_fault_details_are_summarized_as_key_paths_only() -> None:
 
     summary = _describe_fault_details(
         {
+            "kind": "tool_call",
             "params": {
                 "sessionId": "s",
                 "toolCall": {
+                    "kind": "edit",
                     "rawInput": {
                         "variant": "Write",
+                        "kind": "SECRET_KIND",
                         "file_path": "/secret/path.md",
                         "content": "TOP SECRET",
-                    }
+                        "tool_input": {"variant": "SECRET_VAR", "kind": "SECRET_NESTED"},
+                    },
                 },
+                "update": {"sessionUpdate": "tool_call", "kind": "execute"},
                 "options": [{"optionId": "allow-once"}],
-            }
+            },
         }
     )
+    assert "kind=tool_call" in summary
+    assert "params.toolCall.kind=edit" in summary
     assert "params.toolCall.rawInput.variant=Write" in summary
+    assert "params.update.sessionUpdate=tool_call" in summary
+    assert "params.update.kind=execute" in summary
+    assert "params.toolCall.rawInput.kind" in summary
     assert "params.toolCall.rawInput.file_path" in summary
     assert "params.toolCall.rawInput.content" in summary
+    assert "params.toolCall.rawInput.tool_input.variant" in summary
+    assert "params.toolCall.rawInput.tool_input.kind" in summary
     assert "params.options[1]" in summary
-    assert "TOP SECRET" not in summary
-    assert "/secret/path.md" not in summary
+    for secret in ("TOP SECRET", "/secret/path.md", "SECRET_KIND", "SECRET_VAR", "SECRET_NESTED"):
+        assert secret not in summary
     assert _describe_fault_details(None) == ""

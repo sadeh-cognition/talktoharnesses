@@ -9,8 +9,8 @@ tags:
   - type/capability
   - capability/compatibility
   - status/implemented
-last_verified: 2026-09-05
-verified_against_commit: 92bdf81138628204f7b58df5f1f80545abdbbde3
+last_verified: 2026-12-08
+verified_against_commit: 186f237fa278f96166c6f9e08bba0cadde250818
 ---
 
 # Floor-and-Probe Compatibility
@@ -23,7 +23,7 @@ Consumers get a hard contract without a patch grid. A new CLI patch above the fl
 
 ## Current implementation
 
-Packaged JSON under each `tth-<kind>/src/tth_<kind>/data/compatibility/` directory stores floors and last-verified notes. The split computes the version advisory at probe and copies adapter-owned flags onto the live identity. Resume is claimed only when the live agent advertises session loading. Missing split dependencies, malformed version output, protocol mismatch, and unsupported operations fail closed.
+Packaged JSON under each `tth-<kind>/src/tth_<kind>/data/compatibility/` directory stores floors and last-verified notes. The split computes the version advisory at probe and copies adapter-owned flags onto the live identity. Resume is claimed only when the live agent advertises session loading (or, on Antigravity, `sessionCapabilities.resume`). Missing split dependencies, malformed version output, protocol mismatch, and unsupported operations fail closed.
 
 ## Requirements
 

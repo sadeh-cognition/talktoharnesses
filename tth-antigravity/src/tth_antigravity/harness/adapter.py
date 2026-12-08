@@ -58,7 +58,7 @@ from tth_antigravity.harness.control import (
     require_model_option,
     require_session_id,
     set_config_option,
-    supports_load_session,
+    supports_resume_session,
     thought_level_option,
 )
 from tth_antigravity.harness.model_calls import (
@@ -181,7 +181,7 @@ class AntigravityAdapter:
             methods=auth_methods(init_result),
         )
         session_id = require_session_id(result)
-        self._normalizer.set_session(session_id, resync=False)
+        self._normalizer.set_session(session_id)
         await self._apply_session_configuration(
             session_id=session_id,
             session_result=result,
@@ -190,27 +190,27 @@ class AntigravityAdapter:
         )
         # What the session reports after the configured model is what it runs.
         self._models.opened(configured=request.configuration.model, reported=self._current_model())
-        self._normalizer.set_session(session_id, resync=False)
         self._turns.reset()
         return self._bind_session(request, session_id)
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
         self.preflight_operation("resume")
         init_result = await self._open()
-        if not supports_load_session(init_result):
+        if not supports_resume_session(init_result):
             raise DomainError(
                 ErrorCode.PROVIDER_INCOMPATIBLE,
-                "initialize result does not advertise session loading",
+                "initialize result does not advertise session resuming",
                 details={"release_id": self._release.id if self._release is not None else None},
             )
         cwd = request.launch.working_directory or request.configuration.working_directory
         assert self._connection is not None
-        # session/load replays the conversation as session/update frames
-        # before it answers; resync mode records them without re-emitting.
-        self._normalizer.set_session(request.native_session_id, resync=True)
+        # session/resume reattaches without replaying prior turns as
+        # session/update frames (agy streams session/load replay asynchronously
+        # past its response, racing the normalizer and later turns).
+        self._normalizer.set_session(request.native_session_id)
         result = await request_with_authentication(
             self._connection,
-            "session/load",
+            "session/resume",
             {
                 "sessionId": request.native_session_id,
                 "cwd": cwd,
@@ -219,7 +219,8 @@ class AntigravityAdapter:
             methods=auth_methods(init_result),
         )
         session_id = require_session_id(result, fallback=request.native_session_id)
-        # agy keeps a loaded conversation's model; a resume switches back to
+        self._normalizer.set_session(session_id)
+        # agy keeps a resumed conversation's model; a resume switches back to
         # the baseline the proxy recorded rather than re-applying the
         # configured model over a session that already runs its own.
         await self._apply_session_configuration(
@@ -234,7 +235,6 @@ class AntigravityAdapter:
             recorded=request.session_model,
         )
         await self._models.switch_back(lambda model: self._set_model(session_id, model))
-        self._normalizer.set_session(session_id, resync=False)
         self._turns.reset()
         self._turns.seed(await asyncio.to_thread(count_turns, session_id))
         return self._bind_session(request, session_id)

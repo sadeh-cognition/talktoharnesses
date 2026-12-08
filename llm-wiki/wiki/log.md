@@ -3083,3 +3083,31 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   on every tool and assistant-message completion: each rebuild reads the whole
   conversation. Search finds a running turn's replies and tools once it ends.
 - Pages: [Search conversations](requirements/search-conversations.md).
+
+## [2026-12-08] fix | Resume Antigravity sessions with session/resume and log ACP fault kind
+
+- Switched `tth-antigravity` from ACP `session/load` to `session/resume`
+  (`antigravity_ext.py`, `control.py`, `probe.py`, `adapter.py`,
+  `antigravity.json`, `README.md`): on large sessions `agy 1.5.14` streams
+  `session/load` history replay notifications asynchronously past its response
+  and subsequent responses, which raced `AcpSessionNormalizer` into
+  `session/update without an active turn` and closed the ACP connection.
+  `session/resume` (advertised via `sessionCapabilities.resume` since the
+  `1.4.12` floor) reattaches without history replay while returning the same
+  `configOptions`.
+- Updated `_describe_fault_details` across all three vendored ACP splits
+  (`tth-antigravity`, `tth-cursor`, `tth-grok`) to log explicit protocol-enum
+  tag paths (`kind`, `params.toolCall.kind`, `params.update.kind`,
+  `params.update.sessionUpdate`, `params.toolCall.rawInput.variant`) without
+  logging user content or arbitrary tool arguments.
+- Verified with split unit suites (`tth-antigravity` 241, `tth-cursor` 205,
+  `tth-grok` 256), `scripts/check_split_drift.py`, `make lint`, and the live
+  Antigravity sandbox gate (`tests/live/test_antigravity_sandbox_live.py` on
+  `tth-antigravity:fix-agy-resume` with `gemini-4-neon`: all 23 steps verified,
+  29 gateway denials all expected).
+- Pages: [Provider adapters](architecture/provider-adapters.md),
+  [Compatibility and adapters](maps/compatibility-and-adapters.md),
+  [Testing guidelines](operations/testing-guidelines.md),
+  [Unified harness adapters](capabilities/unified-harness-adapters.md),
+  [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Floor-and-probe compatibility](capabilities/floor-and-probe-compatibility.md).

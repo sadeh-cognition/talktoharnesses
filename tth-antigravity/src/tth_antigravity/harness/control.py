@@ -39,12 +39,17 @@ def _map_dict(value: object) -> dict[str, Any]:
     return {str(key): item for key, item in raw.items()}
 
 
-def supports_load_session(init_result: dict[str, Any]) -> bool:
-    return _map_dict(init_result.get("agentCapabilities")).get("loadSession") is True
+def supports_resume_session(init_result: dict[str, Any]) -> bool:
+    """Whether ``agy`` advertises ``session/resume`` (reattach without history replay)."""
+    capabilities = _map_dict(init_result.get("agentCapabilities"))
+    sessions = _map_dict(capabilities.get("sessionCapabilities"))
+    if not sessions:
+        sessions = _map_dict(capabilities.get("session_capabilities"))
+    return isinstance(sessions.get("resume"), dict)
 
 
 def require_session_id(result: object, *, fallback: str | None = None) -> str:
-    """Read a session id; session/load may omit it and keep the requested id."""
+    """Read a session id; session/resume may omit it and keep the requested id."""
     result_map = _map_dict(result)
     session_id = result_map.get("sessionId") or result_map.get("session_id")
     if isinstance(session_id, str) and session_id:

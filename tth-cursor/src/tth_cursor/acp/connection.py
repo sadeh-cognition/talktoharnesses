@@ -33,12 +33,27 @@ RequestHandler = Callable[[JsonRpcRequest], Awaitable[Any | None]]
 NotificationHandler = Callable[[JsonRpcNotification], Awaitable[None]]
 
 
+# Protocol-enum tag paths safe to include as ``path=value`` in fault logs.
+# Matching exact paths keeps arbitrary tool arguments (e.g. ``rawInput.kind``
+# or ``tool_input.variant``) from logging user content or secrets.
+_LOGGED_VALUE_PATHS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "params.toolCall.kind",
+        "params.update.kind",
+        "params.update.sessionUpdate",
+        "params.toolCall.rawInput.variant",
+    }
+)
+
+
 def _describe_fault_details(details: object) -> str:
     """Summarize rejected-frame details as key paths only.
 
     Values are never logged: a rejected permission ``rawInput`` may carry file
-    contents or command lines. Key paths (plus the ``variant`` tag Grok uses
-    to label its tool inputs) are enough to pin the missing fixture.
+    contents or command lines. Key paths (plus explicit protocol-enum tag
+    paths in ``_LOGGED_VALUE_PATHS``) are enough to pin the missing fixture or
+    fault cause.
     """
     if not isinstance(details, dict):
         return ""
@@ -49,7 +64,7 @@ def _describe_fault_details(details: object) -> str:
             mapping = cast(dict[object, object], value)
             for key, item in mapping.items():
                 path = f"{prefix}.{key}" if prefix else str(key)
-                if key == "variant" and isinstance(item, str):
+                if path in _LOGGED_VALUE_PATHS and isinstance(item, str):
                     parts.append(f"{path}={item}")
                 else:
                     walk(item, path)

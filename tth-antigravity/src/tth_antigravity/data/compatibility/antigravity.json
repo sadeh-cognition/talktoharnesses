@@ -17,7 +17,7 @@
     "acp_protocol_version": 1,
     "required_agent_methods": [
       "session/new",
-      "session/load",
+      "session/resume",
       "session/prompt",
       "session/cancel",
       "session/set_config_option"
