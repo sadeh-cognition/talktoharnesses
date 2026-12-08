@@ -545,6 +545,7 @@ class AntigravityAdapter:
     ) -> None:
         options = parse_antigravity_config_options(session_result)
         require_model_option(options)
+        self._normalizer.set_mcp_servers(server.name for server in configuration.mcp_servers)
         self._config_options = options
         self._effort = configuration.effort
         if set_model and configuration.model is not None:

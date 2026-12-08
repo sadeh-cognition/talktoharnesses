@@ -47,7 +47,7 @@ from tth_types.usage import TurnUsage
 
 from tth_antigravity.acp.jsonrpc import JsonRpcRemoteError
 from tth_antigravity.acp.text_streams import AcpTextStreams
-from tth_antigravity.acp.tool_calls import ToolCallState
+from tth_antigravity.acp.tool_calls import McpToolNameNormalizer, ToolCallState
 from tth_antigravity.shared.redaction import redact_value
 
 # Namespace for deriving stable UUIDs from native IDs within a session.
@@ -96,10 +96,24 @@ class AcpSessionNormalizer:
         self._seen_native_ids: set[str] = set()
         self._seen_offsets: set[str] = set()
         self._redaction_patterns: tuple[str, ...] = ()
+        self._mcp_tools = McpToolNameNormalizer()
         self._usage = TurnUsage()
 
     def set_redaction_patterns(self, patterns: Sequence[str]) -> None:
         self._redaction_patterns = tuple(sorted((p for p in patterns if p), key=len, reverse=True))
+
+    def set_mcp_servers(self, server_names: Iterable[str]) -> None:
+        """Register configured MCP server names so agy's ``mcp_<server>_<tool>``
+        names normalize to canonical ``mcp__<server>__<tool>``."""
+        self._mcp_tools = McpToolNameNormalizer.from_servers(server_names)
+
+    def _tool_name(self, payload: dict[str, Any], *, include_kind: bool = True) -> str:
+        raw = (
+            payload.get("name")
+            or payload.get("title")
+            or (payload.get("kind") if include_kind else None)
+        )
+        return self._mcp_tools.normalize(str(raw or "tool"))
 
     def set_session(self, native_session_id: str) -> None:
         self._native_session_id = native_session_id
@@ -294,7 +308,7 @@ class AcpSessionNormalizer:
         tool_id = _stable_uuid(f"tool:{self._native_session_id}:{tool_call_id}")
         # agy names its tool (``run_command``, ``write_file``) next to an ACP
         # title that is a summary (the command line, "File notes.txt").
-        name = str(update.get("name") or update.get("title") or update.get("kind") or "tool")
+        name = self._tool_name(update)
         state = self._tools.setdefault(tool_call_id, ToolCallState(tool_id, name))
         state.name = name
         raw_input = update.get("rawInput") or update.get("arguments")
@@ -331,7 +345,7 @@ class AcpSessionNormalizer:
                 return []
             state = ToolCallState(
                 _stable_uuid(f"tool:{self._native_session_id}:{tool_call_id}"),
-                str(update.get("name") or update.get("title") or "tool"),
+                self._tool_name(update, include_kind=False),
             )
             self._tools[tool_call_id] = state
         tool_id, name = state.id, state.name
@@ -475,9 +489,7 @@ class AcpSessionNormalizer:
         tool_name: str | None = None
         tool_call = _as_dict(params.get("toolCall"))
         if tool_call is not None:
-            tool_name = _as_str(
-                tool_call.get("name") or tool_call.get("title") or tool_call.get("kind"), "tool"
-            )
+            tool_name = self._tool_name(tool_call)
             tool_call_id = tool_call.get("toolCallId")
             if isinstance(tool_call_id, str):
                 self._asked_tool_calls[interaction_id] = tool_call_id
