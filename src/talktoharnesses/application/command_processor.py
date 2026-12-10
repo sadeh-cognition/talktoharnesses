@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Callable, Coroutine, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, NamedTuple, TypedDict
 from uuid import UUID, uuid4
 
@@ -589,26 +589,13 @@ class CommandProcessor:
                 command.conversation_id,
                 command.id,
             )
-            deferred_cmd = (
-                command.model_copy(
-                    update={"lease_expires_at": now + timedelta(seconds=self._lease_seconds)}
-                )
-                if self._worker_id is not None
-                else command
-            )
-            deferred_state = (
-                state.model_copy(
-                    update={"commands": {**state.commands, deferred_cmd.id: deferred_cmd}}
-                )
-                if deferred_cmd is not command
-                else state
-            )
             await self._persistence.commit_turn_batch(
                 command.conversation_id,
                 state.conversation.version,
-                deferred_state,
+                state,
                 (),
-                (deferred_cmd,),
+                (command,),
+                lease_duration=self._lease_seconds if self._worker_id is not None else None,
                 **self._fence_kwargs(command.conversation_id),
             )
             return
@@ -634,12 +621,9 @@ class CommandProcessor:
 
         now = self._clock()
         state, started_cmd = mark_command_delivery_started(state, command.id, now=now)
-        if self._worker_id is not None:
-            started_cmd = started_cmd.model_copy(
-                update={"lease_expires_at": now + timedelta(seconds=self._lease_seconds)}
-            )
-        await self._persistence.update_command(
+        started_cmd = await self._persistence.update_command(
             started_cmd,
+            lease_duration=self._lease_seconds if self._worker_id is not None else None,
             **self._fence_kwargs(command.conversation_id),
         )
         await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERY_STARTED)
@@ -1294,7 +1278,6 @@ class CommandProcessor:
             return
 
         pending_inputs: dict[UUID, _PendingHarnessInput] = {}
-        last_committed: list[ConversationState | None] = [None]
         stale_runtime = False
 
         async def flush(
@@ -1353,7 +1336,7 @@ class CommandProcessor:
                     events = rebased_events
                     commands = rebased_commands
             forget_pending_inputs()
-            last_committed[0] = state
+            batcher.note_committed_state(state)
             await checkpoint(self._fault_callback, FaultPoint.AFTER_EVENT_COMMIT)
             await self._safe_publish(committed, state=state)
             return committed
@@ -1376,7 +1359,6 @@ class CommandProcessor:
                     batcher,
                     managed_runtime=managed,
                     pending_inputs=pending_inputs,
-                    last_committed=last_committed,
                 ):
                     stale_runtime = True
                     break
@@ -1503,7 +1485,6 @@ class CommandProcessor:
         *,
         managed_runtime: ManagedRuntime | None = None,
         pending_inputs: dict[UUID, _PendingHarnessInput] | None = None,
-        last_committed: list[ConversationState | None] | None = None,
     ) -> bool:
         async with self._lock_for(conversation_id):
             # Chain from pending batcher state when present so version stays coherent.
@@ -1578,8 +1559,6 @@ class CommandProcessor:
                 source = (event, now, origin)
                 for pending_event in result.events:
                     pending_inputs[pending_event.event_id] = source
-            if last_committed is not None:
-                last_committed[0] = None
             await batcher.add(
                 base_version=base_version,
                 state=result.state,
@@ -1592,8 +1571,7 @@ class CommandProcessor:
                     # The turn's terminal events are committed and published:
                     # reading its model calls delays nothing a client sees.
                     self._read_model_calls(conversation_id, managed, active_turn_id)
-                committed_state = last_committed[0] if last_committed is not None else None
-                await self._wake_queued_submit(conversation_id, state=committed_state)
+                await self._wake_queued_submit(conversation_id, state=batcher.last_committed_state)
             return True
 
     def _read_model_calls(
@@ -1667,17 +1645,6 @@ class CommandProcessor:
 
         await retry_on_conflict(wake)
         self.wake()
-
-    async def _renew_lease(self, command: Command) -> None:
-        if self._worker_id is None:
-            return
-        with contextlib.suppress(Exception):
-            await self._persistence.renew_command_lease(
-                command.id,
-                self._worker_id,
-                lease_duration=self._lease_seconds,
-                fence=self._fences.get(command.conversation_id),
-            )
 
     def _spawn_lease_keepalive(self, command: Command) -> asyncio.Task[None] | None:
         """Renew the command lease periodically while a long delivery step runs.

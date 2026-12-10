@@ -15,6 +15,7 @@ from django.test.utils import CaptureQueriesContext
 from tests.phase8_fixtures import NOW, commit_turn, idle_state
 from tests.unit.django.test_materialize import _commit, _running_turn
 
+from talktoharnesses.application.persistence import DryRunCounts
 from talktoharnesses.django.models import (
     ActivityRecord,
     CommandRecord,
@@ -39,6 +40,7 @@ from talktoharnesses.domain.events import (
     ConversationTitleUpdatedPayload,
     PlanCreatedPayload,
     ToolRequestedPayload,
+    TurnStartedPayload,
 )
 from talktoharnesses.domain.models import (
     AnyActionMatcher,
@@ -48,6 +50,7 @@ from talktoharnesses.domain.models import (
     HarnessConfiguration,
     HarnessInstance,
     SubmitTurnPayload,
+    Turn,
     UserRuleScope,
 )
 
@@ -573,11 +576,14 @@ def test_preview_all_retention_uses_constant_queries_without_state_blob() -> Non
     )
 
     with CaptureQueriesContext(connection) as queries:
-        soft_deleted, history_conversations, terminal_turns, waiting_turns = async_to_sync(
-            persistence.preview_all_retention
-        )(now=now)
+        counts = async_to_sync(persistence.preview_all_retention)(now=now)
 
-    assert (soft_deleted, history_conversations, terminal_turns, waiting_turns) == (4, 5, 5, 1)
+    assert counts == DryRunCounts(
+        soft_deleted_conversations=4,
+        history_conversations=5,
+        terminal_turns=5,
+        waiting_turns=1,
+    )
     assert _reads_state(queries) == []
     # Constant query count regardless of owner count (distinct policies + 2 SQL aggregates).
     assert len(queries.captured_queries) <= 5
@@ -619,3 +625,72 @@ def test_migration_0015_backfills_delivery_started_at() -> None:
         .get()
     )
     assert backfilled == NOW
+
+
+@pytest.mark.django_db(transaction=True)
+def test_turn_started_materializes_missing_turn_even_when_active_turn_is_set() -> None:
+    persistence = DjangoPersistence()
+    state = idle_state("owner-start")
+    async_to_sync(persistence.save_snapshot)(state)
+    turn_id = uuid4()
+    active_turn = Turn(
+        id=turn_id,
+        conversation_id=state.conversation.id,
+        status=TurnStatus.RUNNING,
+        created_at=NOW,
+        started_at=NOW,
+    )
+    state_with_active = state.model_copy(
+        update={
+            "active_turn": active_turn,
+            "conversation": state.conversation.model_copy(
+                update={"active_turn_id": turn_id, "status": ConversationStatus.RUNNING}
+            ),
+        }
+    )
+    _commit(
+        persistence,
+        state_with_active,
+        [
+            TurnStartedPayload(turn_id=turn_id, command_id=None),
+            AssistantMessageStartedPayload(turn_id=turn_id, message_id=uuid4()),
+        ],
+    )
+    row = TurnRecord.objects.filter(turn_id=turn_id).first()
+    assert row is not None
+    assert row.status == TurnStatus.RUNNING.value
+
+
+@pytest.mark.django_db(transaction=True)
+def test_command_lease_extension_uses_db_clock() -> None:
+    persistence = DjangoPersistence()
+    state = idle_state("owner-lease")
+    async_to_sync(persistence.save_snapshot)(state)
+    stale_past = datetime(2020, 1, 1, tzinfo=UTC)
+    cmd = Command(
+        id=uuid4(),
+        conversation_id=state.conversation.id,
+        kind=CommandKind.SUBMIT_TURN,
+        idempotency_key="lease-db-clock",
+        status=CommandStatus.ACCEPTED,
+        payload=SubmitTurnPayload(prompt="go"),
+        created_at=stale_past,
+    )
+    async_to_sync(persistence.accept_command)(cmd)
+    claimed = async_to_sync(persistence.claim_commands)("w-clock", 5, lease_duration=30.0)
+    assert len(claimed) == 1
+    before = datetime.now(UTC)
+    updated = async_to_sync(persistence.update_command)(
+        claimed[0].command.model_copy(
+            update={
+                "status": CommandStatus.DELIVERY_STARTED,
+                "delivery_started_at": stale_past,
+                "lease_expires_at": stale_past,
+            }
+        ),
+        worker_id="w-clock",
+        fence=claimed[0].fence,
+        lease_duration=60.0,
+    )
+    assert updated.lease_expires_at is not None
+    assert updated.lease_expires_at >= before + timedelta(seconds=55)

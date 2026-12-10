@@ -813,11 +813,6 @@ class InteractionResolutionResult(BaseModel):
     command: CommandProjection | None = None
     was_first_write: bool
     audit: InteractionAuditProjection | None = None
-    # Private in-process handoff from commit_interaction_resolution to
-    # InteractionBroker so callers need not re-read the aggregate and event
-    # right after committing them; never serialized.
-    committed_state: Any = Field(default=None, exclude=True)
-    committed_events: tuple[Any, ...] = Field(default=(), exclude=True)
 
 
 class InteractionProjection(BaseModel):

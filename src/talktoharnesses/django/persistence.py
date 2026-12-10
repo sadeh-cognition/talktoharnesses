@@ -5,22 +5,19 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
-from typing import Any, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 from uuid import UUID, uuid4
 
 from asgiref.sync import sync_to_async
 from django.db import connection, models, transaction
-from django.db.models.functions import Now, StrIndex, Substr
+from django.db.models.functions import Now
 from django.utils.dateparse import parse_datetime
 from pydantic import BaseModel, TypeAdapter
 from tth_types.model_calls import ModelCallSections, TurnModelCalls, TurnModelCallsReport
 
 from talktoharnesses.application.cursors import (
     clamp_page_limit,
-    decode_search_cursor,
     encode_cursor,
-    encode_search_cursor,
 )
 from talktoharnesses.application.handoff import (
     HandoffDocument,
@@ -32,29 +29,14 @@ from talktoharnesses.application.handoff import (
 from talktoharnesses.application.persistence import (
     TERMINAL_COMMAND_STATUSES,
     ClaimedCommand,
+    CommittedInteractionResolution,
     ConversationOwnership,
+    DryRunCounts,
     LostLease,
     PruneResult,
     RecoveryAttempt,
     SwitchPreparation,
     merge_command_progress,
-)
-from talktoharnesses.application.search_query import (
-    BODY_PHRASE_CAP,
-    BODY_PHRASE_POINTS,
-    BODY_TERM_CAP,
-    BODY_TERM_POINTS,
-    TITLE_CLAUSE_POINTS,
-    TITLE_TERM_CAP,
-    TITLE_TERM_POINTS,
-    SearchQuery,
-    build_snippet,
-    escape_fts5_token,
-    parse_search_query,
-)
-from talktoharnesses.application.usage_totals import (
-    TOKEN_FIELDS,
-    parse_cost,
 )
 from talktoharnesses.domain.approval_matching import (
     InteractionMatchContext,
@@ -93,8 +75,6 @@ from talktoharnesses.domain.models import (
     ApprovalRuleScope,
     CanonicalToolResult,
     Command,
-    CommandProjection,
-    ConversationDetail,
     ConversationSearchHit,
     ConversationShell,
     ConversationSnapshot,
@@ -105,7 +85,6 @@ from talktoharnesses.domain.models import (
     InteractionAnswer,
     InteractionAuditProjection,
     InteractionProjection,
-    InteractionResolutionResult,
     LaunchSnapshot,
     MessageProjection,
     Page,
@@ -113,7 +92,6 @@ from talktoharnesses.domain.models import (
     ProcessRecord,
     RetentionPolicyProjection,
     RetentionPreviewProjection,
-    TokenCounts,
     ToolProjection,
     TurnProjection,
 )
@@ -123,54 +101,38 @@ from talktoharnesses.domain.transitions import (
     submit_interaction_answer,
 )
 from talktoharnesses.domain.turn_summaries import (
-    TURN_SUMMARY_PROMPT_CHARS,
     ConversationUsage,
-    CostTotal,
     TurnSummaries,
     TurnSummaryQuery,
 )
 
-from . import model_call_store, retention_store
+from . import harness_store, model_call_store, projection_store, retention_store
 from ._orm import upsert_row
 from .models import (
-    ActivityRecord,
     ApprovalRuleRecord,
     CommandRecord,
     ConversationAggregate,
     ConversationBindingRecord,
     ConversationEventRecord,
-    HarnessRecord,
     InteractionAnswerRecord,
     InteractionAuditRecord,
     InteractionRecord,
     LaunchHistory,
     MessageRecord,
-    PlanRecord,
     RecoveryAttemptRecord,
     RuntimeProcess,
-    SearchDocument,
     ToolRecord,
     TurnRecord,
-    UsageRecordRow,
     WorkerLeaseRecord,
 )
 from .projections import (
     UNTITLED_CONVERSATION,
-    activity_from_row,
-    apply_asc_datetime_cursor,
     apply_desc_datetime_cursor,
-    apply_desc_int_cursor,
-    harness_from_row,
-    interaction_from_row,
-    message_from_row,
     not_found,
-    plan_from_row,
-    probe_from_row,
-    shell_from_row,
-    tool_from_row,
-    turn_from_row,
-    turn_summary_from_row,
 )
+
+if TYPE_CHECKING:
+    from .materialize import InteractionProjectionMeta
 
 # Chunk size for bulk-inserting copied turns/messages/tools on import or fork.
 # Stays well below PostgreSQL's 65,535 bind-parameter limit per statement.
@@ -244,9 +206,6 @@ def _json(model: BaseModel) -> dict[str, object]:
     return model.model_dump(mode="json")
 
 
-_SNAPSHOT_READ_ATTEMPTS = 3
-
-
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 
@@ -281,32 +240,6 @@ def _insert_events(
             for event in events
         ]
     )
-
-
-def _sql_occurrences(column: str, value: str, params: list[Any]) -> str:
-    """Compile the shared complete-token occurrence definition."""
-    target = f" {value} "
-    params.extend((target, target))
-    padded = f"(' ' || COALESCE({column}, '') || ' ')"
-    return f"((LENGTH({padded}) - LENGTH(REPLACE({padded}, %s, ''))) / LENGTH(%s))"
-
-
-def _sql_rank(query: SearchQuery, params: list[Any]) -> str:
-    """Compile the fixed public rank formula from its shared constants."""
-    cap = "LEAST" if connection.vendor == "postgresql" else "MIN"
-    terms: list[str] = []
-    for clause in query.positive:
-        title_clause = _sql_occurrences("d.search_title", clause.normalized, params)
-        terms.append(f"CASE WHEN {title_clause} > 0 THEN {TITLE_CLAUSE_POINTS} ELSE 0 END")
-        for token in clause.tokens:
-            title_term = _sql_occurrences("d.search_title", token, params)
-            terms.append(f"{TITLE_TERM_POINTS} * {cap}({TITLE_TERM_CAP}, {title_term})")
-            body_term = _sql_occurrences("d.search_body", token, params)
-            terms.append(f"{BODY_TERM_POINTS} * {cap}({BODY_TERM_CAP}, {body_term})")
-        if clause.is_phrase:
-            body_phrase = _sql_occurrences("d.search_body", clause.normalized, params)
-            terms.append(f"{BODY_PHRASE_POINTS} * {cap}({BODY_PHRASE_CAP}, {body_phrase})")
-    return " + ".join(terms)
 
 
 def _conflict(expected: int, actual: int) -> DomainError:
@@ -358,53 +291,6 @@ _COMMIT_COLUMNS = (
     "version",
     "next_event_sequence",
     "deleted_at",
-)
-
-_SHELL_COLUMNS = (
-    "conversation_id",
-    "title",
-    "status",
-    "harness_kind",
-    "model",
-    "mode",
-    "has_pending_interactions",
-    "pinned_at",
-    "archived_at",
-    "snoozed_until",
-    "updated_at",
-    "latest_activity_at",
-)
-
-_SNAPSHOT_COLUMNS = (
-    "conversation_id",
-    "version",
-    "next_event_sequence",
-    "state",
-)
-
-_HARNESS_PROJECTION_COLUMNS = (
-    "harness_id",
-    "owner_id",
-    "name",
-    "kind",
-    "configuration",
-    "created_at",
-)
-
-_HARNESS_PROBE_COLUMNS = (
-    "harness_id",
-    "last_probe",
-    "last_probed_at",
-)
-
-_INTERACTION_PROJECTION_COLUMNS = (
-    "interaction_id",
-    "turn_id",
-    "kind",
-    "status",
-    "request",
-    "draft",
-    "created_at",
 )
 
 _SCOPE_ADAPTER: TypeAdapter[ApprovalRuleScope] = TypeAdapter(ApprovalRuleScope)
@@ -830,6 +716,7 @@ class DjangoPersistence:
         *,
         worker_id: str | None = None,
         fence: int | None = None,
+        lease_duration: float | None = None,
     ) -> Command: ...
 
     @transaction.atomic
@@ -838,9 +725,17 @@ class DjangoPersistence:
         command: Command,
         worker_id: str | None = None,
         fence: int | None = None,
+        lease_duration: float | None = None,
     ) -> Command:
+        row: ConversationAggregate | None = None
         if worker_id is not None or fence is not None:
-            self._require_conversation_owner(command.conversation_id, worker_id, fence)
+            row = self._require_conversation_owner(command.conversation_id, worker_id, fence)
+        if lease_duration is not None:
+            db_now = getattr(row, "db_now", None) if row is not None else None
+            now = _db_datetime(db_now) if db_now is not None else _db_now()
+            command = command.model_copy(
+                update={"lease_expires_at": now + timedelta(seconds=lease_duration)}
+            )
         return self._settle_commands((command,))[0]
 
     async def commit_event_batch(
@@ -874,6 +769,7 @@ class DjangoPersistence:
         *,
         worker_id: str | None = None,
         fence: int | None = None,
+        lease_duration: float | None = None,
     ) -> Sequence[ConversationEvent]: ...
 
     @transaction.atomic
@@ -886,9 +782,30 @@ class DjangoPersistence:
         commands: Sequence[Command] = (),
         worker_id: str | None = None,
         fence: int | None = None,
+        lease_duration: float | None = None,
     ) -> Sequence[ConversationEvent]:
+        locked_row: ConversationAggregate | None = None
+        if lease_duration is not None and commands:
+            locked_row = _locked_for_commit().filter(conversation_id=conversation_id).first()
+            if locked_row is None:
+                raise DomainError(ErrorCode.INVALID_STATE, "conversation not found")
+            expires = _db_datetime(getattr(locked_row, "db_now", None)) + timedelta(
+                seconds=lease_duration
+            )
+            commands = tuple(
+                cmd.model_copy(update={"lease_expires_at": expires}) for cmd in commands
+            )
+            state = state.model_copy(
+                update={"commands": {**state.commands, **{cmd.id: cmd for cmd in commands}}}
+            )
         committed = self._commit_batch(
-            conversation_id, expected_version, state, events, worker_id=worker_id, fence=fence
+            conversation_id,
+            expected_version,
+            state,
+            events,
+            worker_id=worker_id,
+            fence=fence,
+            locked_row=locked_row,
         )
         self._settle_commands(commands)
         return committed
@@ -979,8 +896,7 @@ class DjangoPersistence:
         worker_id: str | None = None,
         fence: int | None = None,
         locked_row: ConversationAggregate | None = None,
-        interaction_request_meta: Mapping[UUID, tuple[dict[str, str], int]] | None = None,
-        interaction_policy_evaluated: Mapping[UUID, datetime] | None = None,
+        interaction_meta: InteractionProjectionMeta | None = None,
     ) -> Sequence[ConversationEvent]:
         """Shared commit body: OCC checks, aggregate, process/launch, events, projections.
 
@@ -996,14 +912,13 @@ class DjangoPersistence:
 
         _insert_events(conversation_id, events, state)
         _upsert_command_rows(conversation_id, commands)
-        if events:
+        if events or interaction_meta is not None:
             from talktoharnesses.django.materialize import materialize_projections
 
             materialize_projections(
                 state,
                 events,
-                interaction_request_meta=interaction_request_meta,
-                interaction_policy_evaluated=interaction_policy_evaluated,
+                interaction_meta=interaction_meta,
             )
         return events
 
@@ -1074,22 +989,21 @@ class DjangoPersistence:
         worker_id: str | None = None,
         fence: int | None = None,
     ) -> Sequence[ConversationEvent]:
-        meta = {interaction_id: (provider_correlation or {}, request_event_sequence)}
-        committed = self._commit_batch(
+        from talktoharnesses.django.materialize import InteractionProjectionMeta
+
+        return self._commit_batch(
             conversation_id,
             expected_version,
             state,
             events,
             worker_id=worker_id,
             fence=fence,
-            interaction_request_meta=meta,
-        )
-        if not any(event.type == "interaction_requested" for event in events):
-            InteractionRecord.objects.filter(interaction_id=interaction_id).update(
+            interaction_meta=InteractionProjectionMeta(
+                interaction_id=interaction_id,
                 provider_correlation=provider_correlation or {},
                 request_event_sequence=request_event_sequence,
-            )
-        return committed
+            ),
+        )
 
     @_db_thread
     async def commit_interaction_resolution(
@@ -1112,7 +1026,7 @@ class DjangoPersistence:
         suppress_answer_command: bool = False,
         worker_id: str | None = None,
         fence: int | None = None,
-    ) -> InteractionResolutionResult: ...
+    ) -> CommittedInteractionResolution: ...
 
     @transaction.atomic
     def _commit_interaction_resolution(
@@ -1135,7 +1049,7 @@ class DjangoPersistence:
         suppress_answer_command: bool = False,
         worker_id: str | None = None,
         fence: int | None = None,
-    ) -> InteractionResolutionResult:
+    ) -> CommittedInteractionResolution:
         iid = interaction_id or answer.interaction_id
         row = (
             _locked_aggregates()
@@ -1153,7 +1067,7 @@ class DjangoPersistence:
         )
         if existing_data is not None:
             stored = _load(InteractionAnswer, existing_data)
-            return InteractionResolutionResult(
+            return CommittedInteractionResolution(
                 answer=stored,
                 command=None,
                 was_first_write=False,
@@ -1186,38 +1100,24 @@ class DjangoPersistence:
             raise DomainError(
                 ErrorCode.SANDBOX_POLICY_DENIED, "The project command guard denied this command."
             )
-        locked_rule_from_auto = False
+        live_rule: ApprovalRule | None = None
         if automatic:
             interaction = current_state.interactions.get(iid)
-            action = _request_action(interaction)
-            rules = [
-                _rule_domain_from_row(rule_row)
-                for rule_row in ApprovalRuleRecord.objects.filter(principal_id=owner_id)
-            ]
-            working_directory = (
-                current_state.binding.launch_snapshot.working_directory
-                if current_state.binding and current_state.binding.launch_snapshot
-                else None
-            )
-            match = select_matching_rule(
-                rules,
-                action=action,
-                tool_name=_request_tool_name(interaction),
-                ctx=InteractionMatchContext(
-                    principal_id=owner_id,
-                    conversation_id=conversation_id,
+            if blocked:
+                matched_rule, matched_decision = None, None
+            else:
+                matched_rule, matched_decision = self._match_and_lock_automatic_rule(
                     owner_id=owner_id,
-                    binding=current_state.binding,
-                    working_directory=working_directory,
-                    approval_subject=current_state.conversation.approval_subject,
-                ),
-            )
+                    conversation_id=conversation_id,
+                    state=current_state,
+                    interaction=interaction,
+                )
             immediate = None
             if blocked:
                 immediate = ApprovalDecision.DENY
-            elif match.decision is ApprovalRuleDecision.ALLOW:
+            elif matched_decision is ApprovalRuleDecision.ALLOW:
                 immediate = ApprovalDecision.ALLOW_ONCE
-            elif match.decision is ApprovalRuleDecision.DENY:
+            elif matched_decision is ApprovalRuleDecision.DENY:
                 immediate = ApprovalDecision.DENY
             available = (
                 interaction.request.available_decisions
@@ -1228,31 +1128,17 @@ class DjangoPersistence:
             if (
                 immediate is None
                 or immediate not in available
-                or (match.rule is None and not blocked)
+                or (matched_rule is None and not blocked)
             ):
                 interaction_row.policy_evaluated_at = current_state.conversation.updated_at
                 interaction_row.save(update_fields=("policy_evaluated_at",))
-                return InteractionResolutionResult(
+                return CommittedInteractionResolution(
                     answer=answer,
                     command=None,
                     was_first_write=False,
                     audit=None,
                 )
-            # Lock only the matched rule (not every rule of this principal) so
-            # concurrent approvals across conversations never serialize on each
-            # other, and re-verify it still exists before committing.
-            if not blocked and match.rule is not None:
-                rule_row = (
-                    ApprovalRuleRecord.objects.select_for_update()
-                    .filter(rule_id=match.rule.id, principal_id=owner_id)
-                    .first()
-                )
-                if rule_row is None:
-                    raise not_found("approval rule")
-                deciding_rule = _rule_domain_from_row(rule_row)
-                locked_rule_from_auto = True
-            else:
-                deciding_rule = None
+            live_rule = matched_rule
             automatic_result = submit_interaction_answer(
                 current_state,
                 InteractionAnswer(interaction_id=iid, decision=immediate),
@@ -1268,7 +1154,6 @@ class DjangoPersistence:
         if row.version != expected_version:
             raise _conflict(expected_version, row.version)
 
-        live_rule: ApprovalRule | None = deciding_rule
         if create_rule is not None:
             ApprovalRuleRecord.objects.create(
                 rule_id=create_rule.id,
@@ -1282,7 +1167,7 @@ class DjangoPersistence:
                 updated_at=create_rule.updated_at,
             )
             live_rule = create_rule
-        elif deciding_rule is not None and not locked_rule_from_auto:
+        elif not automatic and deciding_rule is not None:
             rule_row = (
                 ApprovalRuleRecord.objects.select_for_update()
                 .filter(rule_id=deciding_rule.id, principal_id=owner_id)
@@ -1321,12 +1206,13 @@ class DjangoPersistence:
                     "create-and-allow rule does not match the locked interaction",
                 )
 
+        from talktoharnesses.django.materialize import InteractionProjectionMeta
+
         evaluated_at = (
             answer.submitted_at or state.conversation.updated_at
             if (mark_policy_evaluated or automatic)
             else None
         )
-        policy_evaluated_map = {iid: evaluated_at} if evaluated_at is not None else None
         if events:
             self._commit_batch(
                 conversation_id,
@@ -1336,13 +1222,17 @@ class DjangoPersistence:
                 worker_id=worker_id,
                 fence=fence,
                 locked_row=row,
-                interaction_policy_evaluated=policy_evaluated_map,
+                interaction_meta=(
+                    InteractionProjectionMeta(interaction_id=iid, policy_evaluated_at=evaluated_at)
+                    if evaluated_at is not None
+                    else None
+                ),
             )
         elif mark_policy_evaluated:
             InteractionRecord.objects.filter(interaction_id=iid).update(
                 policy_evaluated_at=state.conversation.updated_at
             )
-            return InteractionResolutionResult(
+            return CommittedInteractionResolution(
                 answer=answer,
                 command=None,
                 was_first_write=False,
@@ -1363,13 +1253,11 @@ class DjangoPersistence:
             resolution_event_sequence=resolution_event_sequence,
             suppress_answer_command=suppress_answer_command,
         )
-        if evaluated_at is not None and not any(
-            event.type == "interaction_resolved" for event in events
-        ):
+        if evaluated_at is not None and not events:
             InteractionRecord.objects.filter(interaction_id=iid).update(
                 policy_evaluated_at=evaluated_at
             )
-        return InteractionResolutionResult(
+        return CommittedInteractionResolution(
             answer=answer,
             command=None,
             was_first_write=True,
@@ -1378,27 +1266,80 @@ class DjangoPersistence:
             committed_events=tuple(events),
         )
 
-    def _persist_interaction_answer(
-        self,
+    @staticmethod
+    def _match_and_lock_automatic_rule(
+        *,
+        owner_id: str,
+        conversation_id: UUID,
+        state: ConversationState,
+        interaction: Any,
+    ) -> tuple[ApprovalRule | None, ApprovalRuleDecision | None]:
+        """Match principal rules unlocked, then lock and verify the winner.
+
+        Locking only the winning rule keeps concurrent approvals across
+        conversations from serializing on every rule of the principal. If the
+        winning rule was concurrently edited or deleted before we locked it,
+        fall back to locking the principal's rules and re-evaluating so the
+        audited rule and committed decision always match.
+        """
+        action = _request_action(interaction)
+        tool_name = _request_tool_name(interaction)
+        working_directory = (
+            state.binding.launch_snapshot.working_directory
+            if state.binding and state.binding.launch_snapshot
+            else None
+        )
+        ctx = InteractionMatchContext(
+            principal_id=owner_id,
+            conversation_id=conversation_id,
+            owner_id=owner_id,
+            binding=state.binding,
+            working_directory=working_directory,
+            approval_subject=state.conversation.approval_subject,
+        )
+        rules = [
+            _rule_domain_from_row(rule_row)
+            for rule_row in ApprovalRuleRecord.objects.filter(principal_id=owner_id)
+        ]
+        match = select_matching_rule(rules, action=action, tool_name=tool_name, ctx=ctx)
+        if match.rule is None:
+            return None, match.decision
+        rule_row = (
+            ApprovalRuleRecord.objects.select_for_update()
+            .filter(rule_id=match.rule.id, principal_id=owner_id)
+            .first()
+        )
+        if rule_row is not None:
+            locked = _rule_domain_from_row(rule_row)
+            if locked.decision is match.rule.decision and rule_matches_request(
+                locked, action=action, tool_name=tool_name, ctx=ctx
+            ):
+                return locked, match.decision
+        locked_rules = [
+            _rule_domain_from_row(row)
+            for row in ApprovalRuleRecord.objects.select_for_update().filter(principal_id=owner_id)
+        ]
+        rechecked = select_matching_rule(locked_rules, action=action, tool_name=tool_name, ctx=ctx)
+        return rechecked.rule, rechecked.decision
+
+    @staticmethod
+    def _build_interaction_answer_and_audit(
         *,
         conversation_id: UUID,
         owner_id: str,
         state: ConversationState,
         interaction_id: UUID,
         answer: InteractionAnswer,
-        interaction_row: InteractionRecord,
+        raw_correlation: Mapping[object, object] | None,
         automatic: bool,
         live_rule: ApprovalRule | None,
         provider_kind: str | None,
         provider_request_ids: dict[str, str] | None,
         resolution_event_sequence: int,
         suppress_answer_command: bool,
-    ) -> InteractionAuditProjection:
+    ) -> tuple[InteractionAnswerRecord, InteractionAuditRecord, InteractionAuditProjection]:
         interaction = state.interactions.get(interaction_id)
-        correlation = {
-            str(key): str(value)
-            for key, value in (interaction_row.provider_correlation or {}).items()
-        }
+        correlation = {str(key): str(value) for key, value in (raw_correlation or {}).items()}
         if provider_request_ids:
             correlation.update(provider_request_ids)
         resolved_provider_kind = provider_kind
@@ -1423,7 +1364,7 @@ class DjangoPersistence:
             rule_matcher=live_rule.matcher if live_rule else None,
             request_action=_request_action(interaction),
         )
-        InteractionAnswerRecord.objects.create(
+        answer_row = InteractionAnswerRecord(
             interaction_id=interaction_id,
             conversation_id=conversation_id,
             data=_json(answer),
@@ -1432,7 +1373,7 @@ class DjangoPersistence:
             released_at=None,
             answer_command_suppressed=suppress_answer_command,
         )
-        InteractionAuditRecord.objects.create(
+        audit_row = InteractionAuditRecord(
             audit_id=audit.id,
             principal_id=audit.principal_id,
             interaction_id=audit.interaction_id,
@@ -1452,6 +1393,40 @@ class DjangoPersistence:
             rule_matcher=_json(live_rule.matcher) if live_rule else None,
             request_action=_json(audit.request_action) if audit.request_action else None,
         )
+        return answer_row, audit_row, audit
+
+    def _persist_interaction_answer(
+        self,
+        *,
+        conversation_id: UUID,
+        owner_id: str,
+        state: ConversationState,
+        interaction_id: UUID,
+        answer: InteractionAnswer,
+        interaction_row: InteractionRecord,
+        automatic: bool,
+        live_rule: ApprovalRule | None,
+        provider_kind: str | None,
+        provider_request_ids: dict[str, str] | None,
+        resolution_event_sequence: int,
+        suppress_answer_command: bool,
+    ) -> InteractionAuditProjection:
+        answer_row, audit_row, audit = self._build_interaction_answer_and_audit(
+            conversation_id=conversation_id,
+            owner_id=owner_id,
+            state=state,
+            interaction_id=interaction_id,
+            answer=answer,
+            raw_correlation=interaction_row.provider_correlation,
+            automatic=automatic,
+            live_rule=live_rule,
+            provider_kind=provider_kind,
+            provider_request_ids=provider_request_ids,
+            resolution_event_sequence=resolution_event_sequence,
+            suppress_answer_command=suppress_answer_command,
+        )
+        answer_row.save(force_insert=True)
+        audit_row.save(force_insert=True)
         return audit
 
     @_db_thread
@@ -2245,9 +2220,9 @@ class DjangoPersistence:
         self,
         *,
         now: datetime,
-    ) -> tuple[int, int, int, int]: ...
+    ) -> DryRunCounts: ...
 
-    def _preview_all_retention(self, now: datetime) -> tuple[int, int, int, int]:
+    def _preview_all_retention(self, now: datetime) -> DryRunCounts:
         return retention_store.preview_all_retention(now=now)
 
     @_db_thread
@@ -2499,11 +2474,12 @@ class DjangoPersistence:
         conversation_id: UUID,
         worker_id: str | None,
         fence: int | None,
-    ) -> None:
+    ) -> ConversationAggregate:
         row = _locked_leases().filter(conversation_id=conversation_id).first()
         if row is None:
             raise DomainError(ErrorCode.INVALID_STATE, "conversation not found")
         self._require_owner_on_row(row, worker_id, fence)
+        return row
 
     def _acquire_conversation_owners(
         self,
@@ -3135,53 +3111,25 @@ class DjangoPersistence:
                     for event in events
                     if event.type == "interaction_resolved"
                 }
-                resolved_provider_kind = (
-                    state.binding.kind.value if state.binding is not None else None
-                )
                 answer_rows: list[InteractionAnswerRecord] = []
                 audit_rows: list[InteractionAuditRecord] = []
                 for interaction_id, answer in missing:
-                    interaction = state.interactions.get(interaction_id)
-                    raw_correlation = correlations.get(interaction_id) or {}
-                    correlation = {str(key): str(value) for key, value in raw_correlation.items()}
-                    action_obj = _request_action(interaction)
-                    answer_rows.append(
-                        InteractionAnswerRecord(
-                            interaction_id=interaction_id,
-                            conversation_id=conversation_id,
-                            data=_json(answer),
-                            submitted_at=answer.submitted_at,
-                            resolution_event_sequence=resolution_sequences[interaction_id],
-                            released_at=None,
-                            answer_command_suppressed=True,
-                        )
+                    answer_row, audit_row, _ = self._build_interaction_answer_and_audit(
+                        conversation_id=conversation_id,
+                        owner_id=state.conversation.owner_id,
+                        state=state,
+                        interaction_id=interaction_id,
+                        answer=answer,
+                        raw_correlation=correlations.get(interaction_id),
+                        automatic=False,
+                        live_rule=None,
+                        provider_kind=None,
+                        provider_request_ids=None,
+                        resolution_event_sequence=resolution_sequences[interaction_id],
+                        suppress_answer_command=True,
                     )
-                    audit_rows.append(
-                        InteractionAuditRecord(
-                            audit_id=uuid4(),
-                            principal_id=state.conversation.owner_id,
-                            interaction_id=interaction_id,
-                            conversation_id=conversation_id,
-                            turn_id=interaction.turn_id if interaction else uuid4(),
-                            kind=(
-                                interaction.kind.value
-                                if interaction
-                                else InteractionKind.APPROVAL.value
-                            ),
-                            decision=answer.decision.value if answer.decision else None,
-                            answers=answer.answers,
-                            automatic=False,
-                            created_at=answer.submitted_at or state.conversation.updated_at,
-                            provider_kind=resolved_provider_kind,
-                            provider_request_ids=correlation,
-                            deciding_rule_id=None,
-                            deciding_rule_id_copy=None,
-                            rule_decision=None,
-                            rule_scope=None,
-                            rule_matcher=None,
-                            request_action=_json(action_obj) if action_obj else None,
-                        )
-                    )
+                    answer_rows.append(answer_row)
+                    audit_rows.append(audit_row)
                 InteractionAnswerRecord.objects.bulk_create(answer_rows)
                 InteractionAuditRecord.objects.bulk_create(audit_rows)
 
@@ -3361,17 +3309,8 @@ class DjangoPersistence:
     @_db_thread
     async def create_harness(self, harness: HarnessInstance) -> HarnessProjection: ...
 
-    @transaction.atomic
     def _create_harness(self, harness: HarnessInstance) -> HarnessProjection:
-        row = HarnessRecord.objects.create(
-            harness_id=harness.id,
-            owner_id=harness.owner_id,
-            name=harness.name,
-            kind=harness.kind.value,
-            configuration=_json(harness.configuration),
-            created_at=harness.created_at,
-        )
-        return harness_from_row(row)
+        return harness_store.create_harness(harness)
 
     @_db_thread
     async def list_harnesses(
@@ -3388,33 +3327,13 @@ class DjangoPersistence:
         cursor: str | None = None,
         limit: int = 50,
     ) -> Page[HarnessProjection]:
-        page_size = clamp_page_limit(limit)
-        qs = (
-            HarnessRecord.objects.filter(owner_id=owner_id)
-            .only(*_HARNESS_PROJECTION_COLUMNS)
-            .order_by("-created_at", "-harness_id")
-        )
-        qs = apply_desc_datetime_cursor(qs, cursor, "created_at", "harness_id")
-        rows = list(qs[: page_size + 1])
-        items = rows[:page_size]
-        next_cursor = None
-        if len(rows) > page_size and items:
-            last = items[-1]
-            next_cursor = encode_cursor(sort=last.created_at.isoformat(), id=last.harness_id)
-        return Page(items=tuple(harness_from_row(r) for r in items), next_cursor=next_cursor)
+        return harness_store.list_harnesses(owner_id, cursor=cursor, limit=limit)
 
     @_db_thread
     async def get_harness(self, harness_id: UUID, owner_id: str) -> HarnessProjection: ...
 
     def _get_harness(self, harness_id: UUID, owner_id: str) -> HarnessProjection:
-        row = (
-            HarnessRecord.objects.filter(harness_id=harness_id, owner_id=owner_id)
-            .only(*_HARNESS_PROJECTION_COLUMNS)
-            .first()
-        )
-        if row is None:
-            raise not_found("harness")
-        return harness_from_row(row)
+        return harness_store.get_harness(harness_id, owner_id)
 
     @_db_thread
     async def get_harness_with_probe(
@@ -3424,56 +3343,24 @@ class DjangoPersistence:
     def _get_harness_with_probe(
         self, harness_id: UUID, owner_id: str
     ) -> tuple[HarnessProjection, HarnessProbeProjection | None]:
-        row = HarnessRecord.objects.filter(harness_id=harness_id, owner_id=owner_id).first()
-        if row is None:
-            raise not_found("harness")
-        probe = (
-            probe_from_row(row)
-            if row.last_probe is not None and row.last_probed_at is not None
-            else None
-        )
-        return harness_from_row(row), probe
+        return harness_store.get_harness_with_probe(harness_id, owner_id)
 
     @_db_thread
     async def harness_exists(self, harness_id: UUID, owner_id: str) -> bool: ...
 
     def _harness_exists(self, harness_id: UUID, owner_id: str) -> bool:
-        return HarnessRecord.objects.filter(harness_id=harness_id, owner_id=owner_id).exists()
+        return harness_store.harness_exists(harness_id, owner_id)
 
     @_db_thread
     async def conversation_exists(self, conversation_id: UUID, owner_id: str) -> bool: ...
 
     def _conversation_exists(self, conversation_id: UUID, owner_id: str) -> bool:
-        return ConversationAggregate.objects.filter(
-            conversation_id=conversation_id,
-            owner_id=owner_id,
-            deleted_at__isnull=True,
-        ).exists()
+        return projection_store.conversation_exists(conversation_id, owner_id)
 
     async def delete_harness(self, harness_id: UUID, owner_id: str) -> None:
-        await sync_to_async(self._delete_harness, thread_sensitive=True)(harness_id, owner_id)
-
-    @transaction.atomic
-    def _delete_harness(self, harness_id: UUID, owner_id: str) -> None:
-        row = (
-            HarnessRecord.objects.select_for_update()
-            .filter(harness_id=harness_id, owner_id=owner_id)
-            .only("harness_id")
-            .first()
+        await sync_to_async(harness_store.delete_harness, thread_sensitive=True)(
+            harness_id, owner_id
         )
-        if row is None:
-            raise not_found("harness")
-        if ConversationBindingRecord.objects.filter(
-            harness_instance_id=harness_id,
-            is_active=True,
-            conversation__status__in=(
-                ConversationStatus.RUNNING.value,
-                ConversationStatus.WAITING.value,
-                ConversationStatus.BACKGROUND_ACTIVE.value,
-            ),
-        ).exists():
-            raise DomainError(ErrorCode.HARNESS_IN_USE, "harness has an active turn")
-        row.delete()
 
     @_db_thread
     async def save_harness_probe(
@@ -3485,7 +3372,6 @@ class DjangoPersistence:
         probed_at: datetime,
     ) -> HarnessProbeProjection: ...
 
-    @transaction.atomic
     def _save_harness_probe(
         self,
         harness_id: UUID,
@@ -3493,16 +3379,8 @@ class DjangoPersistence:
         capabilities: HarnessCapabilities,
         probed_at: datetime,
     ) -> HarnessProbeProjection:
-        updated = HarnessRecord.objects.filter(harness_id=harness_id, owner_id=owner_id).update(
-            last_probe=_json(capabilities),
-            last_probed_at=probed_at,
-        )
-        if not updated:
-            raise not_found("harness")
-        return HarnessProbeProjection(
-            harness_id=harness_id,
-            capabilities=capabilities,
-            probed_at=probed_at,
+        return harness_store.save_harness_probe(
+            harness_id, owner_id, capabilities, probed_at=probed_at
         )
 
     @_db_thread
@@ -3513,21 +3391,13 @@ class DjangoPersistence:
     ) -> HarnessProbeProjection: ...
 
     def _get_harness_probe(self, harness_id: UUID, owner_id: str) -> HarnessProbeProjection:
-        row = (
-            HarnessRecord.objects.filter(harness_id=harness_id, owner_id=owner_id)
-            .only(*_HARNESS_PROBE_COLUMNS)
-            .first()
-        )
-        if row is None:
-            raise not_found("harness")
-        return probe_from_row(row)
+        return harness_store.get_harness_probe(harness_id, owner_id)
 
     @_db_thread
     async def list_configured_harnesses_for_readiness(self) -> Sequence[HarnessProjection]: ...
 
     def _list_configured_harnesses_for_readiness(self) -> Sequence[HarnessProjection]:
-        rows = HarnessRecord.objects.only(*_HARNESS_PROJECTION_COLUMNS).order_by("harness_id")
-        return tuple(harness_from_row(row) for row in rows)
+        return harness_store.list_configured_harnesses_for_readiness()
 
     @_db_thread
     async def has_fresh_harness_probe(
@@ -3538,8 +3408,7 @@ class DjangoPersistence:
     ) -> bool: ...
 
     def _has_fresh_harness_probe(self, now: datetime, max_age_seconds: int = 300) -> bool:
-        cutoff = now - timedelta(seconds=max_age_seconds)
-        return HarnessRecord.objects.filter(last_probed_at__gt=cutoff).exists()
+        return harness_store.has_fresh_harness_probe(now, max_age_seconds=max_age_seconds)
 
     @_db_thread
     async def list_conversations(
@@ -3560,25 +3429,13 @@ class DjangoPersistence:
         include_archived: bool = True,
         ids: Collection[UUID] | None = None,
     ) -> Page[ConversationShell]:
-        page_size = clamp_page_limit(limit)
-        # Only the 12 shell columns ``shell_from_row`` reads.
-        qs = ConversationAggregate.objects.only(*_SHELL_COLUMNS).filter(
-            owner_id=owner_id,
-            deleted_at__isnull=True,
+        return projection_store.list_conversations(
+            owner_id,
+            cursor=cursor,
+            limit=limit,
+            include_archived=include_archived,
+            ids=ids,
         )
-        if not include_archived:
-            qs = qs.filter(archived_at__isnull=True)
-        if ids is not None:
-            qs = qs.filter(conversation_id__in=list(ids))
-        qs = qs.order_by("-updated_at", "-conversation_id")
-        qs = apply_desc_datetime_cursor(qs, cursor, "updated_at", "conversation_id")
-        rows = list(qs[: page_size + 1])
-        items = rows[:page_size]
-        next_cursor = None
-        if len(rows) > page_size and items:
-            last = items[-1]
-            next_cursor = encode_cursor(sort=last.updated_at.isoformat(), id=last.conversation_id)
-        return Page(items=tuple(shell_from_row(r) for r in items), next_cursor=next_cursor)
 
     @_db_thread
     async def search_conversations(
@@ -3597,137 +3454,7 @@ class DjangoPersistence:
         cursor: str | None = None,
         limit: int = 50,
     ) -> Page[ConversationSearchHit]:
-        page_size = clamp_page_limit(limit)
-        parsed = parse_search_query(query)
-        cursor_values = (
-            decode_search_cursor(cursor, digest=parsed.digest) if cursor is not None else None
-        )
-
-        score_params: list[Any] = []
-        score_sql = _sql_rank(parsed, score_params)
-        joins = ""
-        predicates = [
-            "c.owner_id = %s",
-            "d.owner_id = %s",
-            "c.deleted_at IS NULL",
-        ]
-        predicate_params: list[Any] = [owner_id, owner_id]
-        if connection.vendor == "postgresql":
-            for clause in parsed.positive:
-                function = (
-                    "phraseto_tsquery"
-                    if clause.is_phrase or len(clause.tokens) > 1
-                    else "plainto_tsquery"
-                )
-                predicates.append(f"d.search_vector @@ {function}('simple', %s)")
-                predicate_params.append(clause.normalized)
-        else:
-            joins = " JOIN talktoharnesses_search_document_fts f ON f.rowid = d.rowid"
-            fts_terms: list[str] = []
-            for clause in parsed.positive:
-                if clause.is_phrase or len(clause.tokens) > 1:
-                    fts_terms.append(escape_fts5_token(clause.normalized))
-                else:
-                    fts_terms.extend(escape_fts5_token(token) for token in clause.tokens)
-            predicates.append("talktoharnesses_search_document_fts MATCH %s")
-            predicate_params.append(" AND ".join(fts_terms))
-
-        filters = parsed.filters
-        if filters.pinned is True:
-            predicates.append("c.pinned_at IS NOT NULL")
-        if filters.archived is True:
-            predicates.append("c.archived_at IS NOT NULL")
-        if filters.has_interaction is True:
-            predicates.append("c.has_pending_interactions = %s")
-            predicate_params.append(True)
-        if filters.harness is not None:
-            predicates.append("c.harness_kind = %s")
-            predicate_params.append(filters.harness.value)
-        if filters.before is not None:
-            predicates.append("c.updated_at < %s")
-            predicate_params.append(filters.before)
-        if filters.after is not None:
-            predicates.append("c.updated_at >= %s")
-            predicate_params.append(filters.after)
-        for clause in parsed.exclusions:
-            exclusion = _sql_occurrences("d.normalized_text", clause.normalized, predicate_params)
-            predicates.append(f"{exclusion} = 0")
-
-        inner_sql = (
-            "SELECT c.conversation_id, c.updated_at, "
-            f"{score_sql} AS search_rank "
-            "FROM talktoharnesses_search_document d "
-            "JOIN talktoharnesses_conversation c "
-            f"ON c.conversation_id = d.conversation_id{joins} "
-            f"WHERE {' AND '.join(predicates)}"
-        )
-        params = score_params + predicate_params
-        outer_predicate = ""
-        if cursor_values is not None:
-            cursor_rank, cursor_updated, cursor_id = cursor_values
-            database_cursor_updated = connection.ops.adapt_datetimefield_value(cursor_updated)
-            database_cursor_id: Any = (
-                cursor_id if connection.vendor == "postgresql" else cursor_id.hex
-            )
-            outer_predicate = (
-                "WHERE (search_rank < %s "
-                "OR (search_rank = %s AND updated_at < %s) "
-                "OR (search_rank = %s AND updated_at = %s AND conversation_id < %s)) "
-            )
-            params.extend(
-                (
-                    cursor_rank,
-                    cursor_rank,
-                    database_cursor_updated,
-                    cursor_rank,
-                    database_cursor_updated,
-                    database_cursor_id,
-                )
-            )
-        sql = (
-            "SELECT conversation_id, search_rank "
-            f"FROM ({inner_sql}) ranked {outer_predicate}"
-            "ORDER BY search_rank DESC, updated_at DESC, conversation_id DESC "
-            "LIMIT %s"
-        )
-        params.append(page_size + 1)
-        with connection.cursor() as db_cursor:
-            db_cursor.execute(sql, params)
-            ranked_ids = [(UUID(str(row[0])), int(row[1])) for row in db_cursor.fetchall()]
-        if not ranked_ids:
-            return Page(items=(), next_cursor=None)
-
-        selected = ranked_ids[:page_size]
-        selected_ids = [conversation_id for conversation_id, _score in selected]
-        # Fetch shell columns and snippet text in one joined query; state and
-        # indexed search text stay in the database.
-        rows = {
-            row.conversation_id: row
-            for row in ConversationAggregate.objects.select_related("search")
-            .filter(conversation_id__in=selected_ids)
-            .only(*_SHELL_COLUMNS, "search__snippet_text")
-        }
-        page_rows = [(score, rows[conversation_id]) for conversation_id, score in selected]
-        next_cursor = None
-        if len(ranked_ids) > page_size and page_rows:
-            last_score, last_row = page_rows[-1]
-            next_cursor = encode_search_cursor(
-                rank=last_score,
-                updated_at=last_row.updated_at.isoformat(),
-                id=last_row.conversation_id,
-                digest=parsed.digest,
-            )
-
-        hits: list[ConversationSearchHit] = []
-        for _score, row in page_rows:
-            search_doc = cast(SearchDocument, row.search)
-            hits.append(
-                ConversationSearchHit(
-                    conversation=shell_from_row(row),
-                    snippet=build_snippet(parsed, search_doc.snippet_text),
-                )
-            )
-        return Page(items=tuple(hits), next_cursor=next_cursor)
+        return projection_store.search_conversations(owner_id, query, cursor=cursor, limit=limit)
 
     @_db_thread
     async def get_conversation_snapshot(
@@ -3744,140 +3471,9 @@ class DjangoPersistence:
         owner_id: str,
         include_deleted: bool = False,
     ) -> ConversationSnapshot:
-        """Read a consistent snapshot without taking the aggregate write lock.
-
-        Projection rows are written in the same transaction as the aggregate, so a
-        commit landing between the aggregate read and the projection reads would
-        return rows newer than ``sequence``. Detect that by re-reading the sequence
-        afterwards and retry; commits are short, so a retry is rare.
-        """
-        query = ConversationAggregate.objects.filter(
-            conversation_id=conversation_id,
-            owner_id=owner_id,
+        return projection_store.get_conversation_snapshot(
+            conversation_id, owner_id, include_deleted=include_deleted
         )
-        if not include_deleted:
-            query = query.filter(deleted_at__isnull=True)
-        narrow = query.only(*_SNAPSHOT_COLUMNS)
-        for _ in range(_SNAPSHOT_READ_ATTEMPTS):
-            row = narrow.first()
-            if row is None:
-                raise not_found("conversation")
-            snapshot = self._build_conversation_snapshot(row)
-            current = query.values_list("version", "next_event_sequence").first()
-            if current == (row.version, row.next_event_sequence):
-                return snapshot
-        with transaction.atomic():
-            row = narrow.select_for_update().first()
-            if row is None:
-                raise not_found("conversation")
-            return self._build_conversation_snapshot(row)
-
-    def _build_conversation_snapshot(self, row: ConversationAggregate) -> ConversationSnapshot:
-        conversation_id = row.conversation_id
-        state = _load(ConversationState, row.state)
-        high_water = max(0, row.next_event_sequence - 1)
-
-        user_turns = list(
-            TurnRecord.objects.filter(
-                conversation_id=conversation_id,
-                user_message_id__isnull=False,
-            ).order_by("-order_index", "-turn_id")[:20]
-        )
-        # Present newest-first selection in chronological order for the detail payload.
-        user_turns.reverse()
-        turn_projections = tuple(turn_from_row(t) for t in user_turns)
-        turn_ids = [turn.turn_id for turn in user_turns]
-        turn_order = {turn.turn_id: turn.order_index for turn in user_turns}
-        # Avoid joining TurnRecord solely to sort by turn__order_index: the 20
-        # turns' order_index values are already in memory.
-        message_rows = list(
-            MessageRecord.objects.filter(turn_id__in=turn_ids).only(
-                "message_id",
-                "turn_id",
-                "role",
-                "text",
-                "sequence",
-                "interrupted",
-                "created_at",
-                "order_index",
-            )
-        )
-        message_rows.sort(
-            key=lambda m: (
-                turn_order[cast(UUID, m.turn_id)],
-                m.order_index,
-                m.created_at,
-                m.message_id,
-            )
-        )
-        messages = tuple(message_from_row(message) for message in message_rows)
-        tool_rows = list(
-            ToolRecord.objects.filter(turn_id__in=turn_ids).only(
-                "tool_id",
-                "turn_id",
-                "tool_name",
-                "arguments",
-                "outcome",
-                "exit_status",
-                "paths",
-                "output_tail",
-                "order_index",
-            )
-        )
-        tool_rows.sort(
-            key=lambda t: (
-                turn_order[cast(UUID, t.turn_id)],
-                t.order_index,
-                t.tool_id,
-            )
-        )
-        tools = tuple(tool_from_row(tool) for tool in tool_rows)
-        plans = tuple(
-            plan_from_row(plan)
-            for plan in PlanRecord.objects.filter(turn_id__in=turn_ids)
-            .only("plan_id", "turn_id", "items", "order_index")
-            .order_by("order_index", "plan_id")
-        )
-        activity = tuple(
-            activity_from_row(item)
-            for item in ActivityRecord.objects.filter(
-                conversation_id=conversation_id,
-                parent_turn_id__in=turn_ids,
-            ).order_by("created_at", "activity_id")
-        )
-
-        pending_rows = (
-            InteractionRecord.objects.filter(
-                conversation_id=conversation_id,
-                status__in=(InteractionStatus.PENDING.value, InteractionStatus.DRAFT.value),
-            )
-            .only(*_INTERACTION_PROJECTION_COLUMNS)
-            .order_by("created_at", "interaction_id")
-        )
-        pending = tuple(interaction_from_row(r) for r in pending_rows)
-
-        active_command = None
-        if state.active_turn is not None and state.active_turn.command_id is not None:
-            cmd = state.commands.get(state.active_turn.command_id)
-            if cmd is not None:
-                active_command = CommandProjection.from_command(cmd)
-        elif state.queued_turn is not None and state.queued_turn.command_id is not None:
-            cmd = state.commands.get(state.queued_turn.command_id)
-            if cmd is not None:
-                active_command = CommandProjection.from_command(cmd)
-
-        detail = ConversationDetail(
-            conversation=state.conversation,
-            **ConversationDetail.binding_projection(state.binding),
-            turns=turn_projections,
-            messages=messages,
-            tools=tools,
-            plans=plans,
-            activity=activity,
-            pending_interactions=pending,
-            active_command=active_command,
-        )
-        return ConversationSnapshot(sequence=high_water, detail=detail)
 
     @_db_thread
     async def get_high_water_sequence(
@@ -3894,18 +3490,9 @@ class DjangoPersistence:
         owner_id: str,
         include_deleted: bool = False,
     ) -> int:
-        query = ConversationAggregate.objects.filter(
-            conversation_id=conversation_id,
-            owner_id=owner_id,
+        return projection_store.get_high_water_sequence(
+            conversation_id, owner_id, include_deleted=include_deleted
         )
-        if not include_deleted:
-            query = query.filter(deleted_at__isnull=True)
-        # One column, not the row with its state blob: streams read this on
-        # every wakeup.
-        next_sequence = query.values_list("next_event_sequence", flat=True).first()
-        if next_sequence is None:
-            raise not_found("conversation")
-        return max(0, next_sequence - 1)
 
     @_db_thread
     async def get_turn(
@@ -3921,16 +3508,7 @@ class DjangoPersistence:
         owner_id: str,
         turn_id: UUID,
     ) -> TurnProjection:
-        row = TurnRecord.objects.filter(
-            conversation_id=conversation_id,
-            turn_id=turn_id,
-            conversation__owner_id=owner_id,
-            conversation__deleted_at__isnull=True,
-        ).first()
-        if row is None:
-            self._require_owned_conversation(conversation_id, owner_id)
-            raise not_found("turn")
-        return turn_from_row(row)
+        return projection_store.get_turn(conversation_id, owner_id, turn_id)
 
     @_db_thread
     async def page_turns(
@@ -3949,22 +3527,7 @@ class DjangoPersistence:
         cursor: str | None = None,
         limit: int = 50,
     ) -> Page[TurnProjection]:
-        page_size = clamp_page_limit(limit)
-        qs = TurnRecord.objects.filter(
-            conversation_id=conversation_id,
-            conversation__owner_id=owner_id,
-            conversation__deleted_at__isnull=True,
-        ).order_by("-order_index", "-turn_id")
-        qs = apply_desc_int_cursor(qs, cursor, "order_index", "turn_id")
-        rows = list(qs[: page_size + 1])
-        if not rows:
-            self._require_owned_conversation(conversation_id, owner_id)
-        items = rows[:page_size]
-        next_cursor = None
-        if len(rows) > page_size and items:
-            last = items[-1]
-            next_cursor = encode_cursor(sort=str(last.order_index), id=last.turn_id)
-        return Page(items=tuple(turn_from_row(r) for r in items), next_cursor=next_cursor)
+        return projection_store.page_turns(conversation_id, owner_id, cursor=cursor, limit=limit)
 
     @_db_thread
     async def query_turn_summaries(
@@ -3974,99 +3537,7 @@ class DjangoPersistence:
     ) -> TurnSummaries: ...
 
     def _query_turn_summaries(self, owner_id: str, query: TurnSummaryQuery) -> TurnSummaries:
-        page_size = clamp_page_limit(query.limit)
-        qs = TurnRecord.objects.filter(
-            conversation_id__in=list(query.conversation_ids),
-            conversation__owner_id=owner_id,
-            conversation__deleted_at__isnull=True,
-            # The turns the conversations ran: one an import or a fork copied
-            # is their history, and no run of theirs.
-            copied=False,
-        )
-        if query.before is not None:
-            keyset = models.Q(created_at__lt=query.before)
-            if query.before_id is not None:
-                keyset |= models.Q(created_at=query.before, turn_id__lt=query.before_id)
-            qs = qs.filter(keyset)
-        if query.since is not None:
-            qs = qs.filter(created_at__gte=query.since)
-        if query.statuses is not None:
-            qs = qs.filter(status__in=[status.value for status in query.statuses])
-        if query.harness_kinds is not None:
-            qs = qs.filter(conversation__harness_kind__in=[k.value for k in query.harness_kinds])
-        if query.text:
-            messages = MessageRecord.objects.filter(message_id=models.OuterRef("user_message_id"))
-            if query.text_before:
-                messages = messages.annotate(
-                    marker_at=StrIndex("text", models.Value(query.text_before))
-                ).annotate(
-                    searched=models.Case(
-                        models.When(
-                            marker_at__gt=0,
-                            then=Substr("text", 1, models.F("marker_at") - 1),
-                        ),
-                        default=models.F("text"),
-                        output_field=models.TextField(),
-                    )
-                )
-                messages = messages.filter(searched__icontains=query.text)
-            else:
-                messages = messages.filter(text__icontains=query.text)
-            qs = qs.filter(models.Exists(messages))
-        rows = list(
-            qs.select_related("usagerecordrow")
-            .only(
-                "turn_id",
-                "conversation_id",
-                "status",
-                "user_message_id",
-                "created_at",
-                "started_at",
-                "completed_at",
-                "usagerecordrow__turn_id",
-                "usagerecordrow__input_tokens",
-                "usagerecordrow__output_tokens",
-                "usagerecordrow__total_tokens",
-                "usagerecordrow__cached_input_tokens",
-                "usagerecordrow__cost",
-                "usagerecordrow__currency",
-            )
-            .annotate(
-                summary_title=models.F("conversation__title"),
-                summary_harness_kind=models.F("conversation__harness_kind"),
-                summary_model=models.F("conversation__model"),
-            )
-            .order_by("-created_at", "-turn_id")[: page_size + 1]
-        )
-        page = rows[:page_size]
-        turn_ids = [row.turn_id for row in page]
-        tool_counts: dict[UUID, int] = {
-            turn_id: count
-            for turn_id, count in ToolRecord.objects.filter(turn_id__in=turn_ids)
-            .values("turn_id")
-            .annotate(count=models.Count("tool_id"))
-            .values_list("turn_id", "count")
-        }
-        message_ids = [row.user_message_id for row in page if row.user_message_id is not None]
-        prompts: dict[UUID, str] = {
-            message_id: prompt
-            for message_id, prompt in MessageRecord.objects.filter(message_id__in=message_ids)
-            .annotate(prompt=Substr("text", 1, TURN_SUMMARY_PROMPT_CHARS))
-            .values_list("message_id", "prompt")
-        }
-        return TurnSummaries(
-            items=tuple(
-                turn_summary_from_row(
-                    row,
-                    prompt=prompts.get(row.user_message_id, "")
-                    if row.user_message_id is not None
-                    else "",
-                    tool_calls=tool_counts.get(row.turn_id, 0),
-                )
-                for row in page
-            ),
-            has_more=len(rows) > page_size,
-        )
+        return projection_store.query_turn_summaries(owner_id, query)
 
     @_db_thread
     async def conversation_usage(
@@ -4080,82 +3551,7 @@ class DjangoPersistence:
         owner_id: str,
         conversation_ids: Collection[UUID],
     ) -> tuple[ConversationUsage, ...]:
-        owned = list(
-            ConversationAggregate.objects.filter(
-                owner_id=owner_id,
-                deleted_at__isnull=True,
-                conversation_id__in=list(conversation_ids),
-            )
-            .order_by("conversation_id")
-            .values_list("conversation_id", flat=True)
-        )
-        if not owned:
-            return ()
-        turn_totals = {
-            row["conversation_id"]: row
-            # Its own turns: the ones an import or a fork copied are not counted.
-            for row in TurnRecord.objects.filter(conversation_id__in=owned, copied=False)
-            .values("conversation_id")
-            .annotate(
-                turns=models.Count("turn_id"),
-                first_turn_at=models.Min("created_at"),
-            )
-        }
-        # Aggregate uncosted rows (cost IS NULL) entirely in SQL; only rows
-        # carrying a cost string are read (as lightweight tuples, no ORM or
-        # Pydantic objects) so exact Decimal addition and invalid-cost fallback
-        # match across SQLite and PostgreSQL.
-        uncosted_sums: dict[UUID, dict[str, int | None]] = {
-            row["conversation_id"]: {field: row[field] for field in TOKEN_FIELDS}
-            for row in UsageRecordRow.objects.filter(conversation_id__in=owned, cost__isnull=True)
-            .values("conversation_id")
-            .annotate(**{field: models.Sum(field) for field in TOKEN_FIELDS})
-        }
-        total_sums: dict[UUID, dict[str, int | None]] = {
-            cid: dict(values) for cid, values in uncosted_sums.items()
-        }
-        costs_by_conv: dict[UUID, dict[str | None, Decimal]] = {}
-        for row in UsageRecordRow.objects.filter(
-            conversation_id__in=owned, cost__isnull=False
-        ).values_list("conversation_id", "currency", "cost", *TOKEN_FIELDS):
-            cid = cast(UUID, row[0])
-            currency = cast(str | None, row[1])
-            parsed_cost = parse_cost(cast(str | None, row[2]))
-            token_values = row[3:]
-            conv_totals = total_sums.setdefault(cid, dict.fromkeys(TOKEN_FIELDS))
-            for field, value in zip(TOKEN_FIELDS, token_values, strict=True):
-                if value is not None:
-                    conv_totals[field] = (conv_totals[field] or 0) + int(value)
-            if parsed_cost is None:
-                conv_uncosted = uncosted_sums.setdefault(cid, dict.fromkeys(TOKEN_FIELDS))
-                for field, value in zip(TOKEN_FIELDS, token_values, strict=True):
-                    if value is not None:
-                        conv_uncosted[field] = (conv_uncosted[field] or 0) + int(value)
-            else:
-                conv_costs = costs_by_conv.setdefault(cid, {})
-                conv_costs[currency] = conv_costs.get(currency, Decimal(0)) + parsed_cost
-
-        summaries: list[ConversationUsage] = []
-        for conversation_id in owned:
-            totals = turn_totals.get(conversation_id, {})
-            conv_costs = costs_by_conv.get(conversation_id, {})
-            summaries.append(
-                ConversationUsage(
-                    conversation_id=conversation_id,
-                    turns=int(totals.get("turns", 0)),
-                    first_turn_at=totals.get("first_turn_at"),
-                    tokens=TokenCounts(**total_sums.get(conversation_id, {})),
-                    costs=tuple(
-                        CostTotal(currency=currency, amount=format(amount, "f"))
-                        for currency, amount in sorted(
-                            conv_costs.items(),
-                            key=lambda item: (item[0] is not None, item[0] or ""),
-                        )
-                    ),
-                    uncosted_tokens=TokenCounts(**uncosted_sums.get(conversation_id, {})),
-                )
-            )
-        return tuple(summaries)
+        return projection_store.conversation_usage(owner_id, conversation_ids)
 
     @_db_thread
     async def record_turn_model_calls(
@@ -4191,7 +3587,7 @@ class DjangoPersistence:
         owner_id: str,
         turn_id: UUID,
     ) -> TurnModelCalls:
-        status = self._owned_turn_status(conversation_id, owner_id, turn_id)
+        status = projection_store.owned_turn_status(conversation_id, owner_id, turn_id)
         return model_call_store.get_turn_model_calls(conversation_id, turn_id, status)
 
     @_db_thread
@@ -4210,26 +3606,8 @@ class DjangoPersistence:
         turn_id: UUID,
         index: int,
     ) -> ModelCallSections:
-        self._owned_turn_status(conversation_id, owner_id, turn_id)
+        projection_store.owned_turn_status(conversation_id, owner_id, turn_id)
         return model_call_store.get_model_call_sections(conversation_id, turn_id, index)
-
-    def _owned_turn_status(self, conversation_id: UUID, owner_id: str, turn_id: UUID) -> TurnStatus:
-        # Ownership and the turn in one query; when it finds nothing, the
-        # ownership check alone says which of the two is missing.
-        status = (
-            TurnRecord.objects.filter(
-                conversation_id=conversation_id,
-                turn_id=turn_id,
-                conversation__owner_id=owner_id,
-                conversation__deleted_at__isnull=True,
-            )
-            .values_list("status", flat=True)
-            .first()
-        )
-        if status is None:
-            self._require_owned_conversation(conversation_id, owner_id)
-            raise not_found("turn")
-        return TurnStatus(status)
 
     @_db_thread
     async def page_messages(
@@ -4248,35 +3626,7 @@ class DjangoPersistence:
         cursor: str | None = None,
         limit: int = 50,
     ) -> Page[MessageProjection]:
-        page_size = clamp_page_limit(limit)
-        qs = (
-            MessageRecord.objects.filter(
-                conversation_id=conversation_id,
-                conversation__owner_id=owner_id,
-                conversation__deleted_at__isnull=True,
-            )
-            .only(
-                "message_id",
-                "turn_id",
-                "role",
-                "text",
-                "sequence",
-                "interrupted",
-                "created_at",
-                "order_index",
-            )
-            .order_by("-order_index", "-message_id")
-        )
-        qs = apply_desc_int_cursor(qs, cursor, "order_index", "message_id")
-        rows = list(qs[: page_size + 1])
-        if not rows:
-            self._require_owned_conversation(conversation_id, owner_id)
-        items = rows[:page_size]
-        next_cursor = None
-        if len(rows) > page_size and items:
-            last = items[-1]
-            next_cursor = encode_cursor(sort=str(last.order_index), id=last.message_id)
-        return Page(items=tuple(message_from_row(r) for r in items), next_cursor=next_cursor)
+        return projection_store.page_messages(conversation_id, owner_id, cursor=cursor, limit=limit)
 
     @_db_thread
     async def page_tools(
@@ -4295,33 +3645,7 @@ class DjangoPersistence:
         cursor: str | None = None,
         limit: int = 50,
     ) -> Page[ToolProjection]:
-        page_size = clamp_page_limit(limit)
-        qs = ToolRecord.objects.filter(
-            conversation_id=conversation_id,
-            conversation__owner_id=owner_id,
-            conversation__deleted_at__isnull=True,
-        ).only(
-            "tool_id",
-            "turn_id",
-            "tool_name",
-            "arguments",
-            "outcome",
-            "exit_status",
-            "paths",
-            "output_tail",
-            "order_index",
-        )
-        qs = qs.order_by("-order_index", "-tool_id")
-        qs = apply_desc_int_cursor(qs, cursor, "order_index", "tool_id")
-        rows = list(qs[: page_size + 1])
-        if not rows:
-            self._require_owned_conversation(conversation_id, owner_id)
-        items = rows[:page_size]
-        next_cursor = None
-        if len(rows) > page_size and items:
-            last = items[-1]
-            next_cursor = encode_cursor(sort=str(last.order_index), id=last.tool_id)
-        return Page(items=tuple(tool_from_row(r) for r in items), next_cursor=next_cursor)
+        return projection_store.page_tools(conversation_id, owner_id, cursor=cursor, limit=limit)
 
     @_db_thread
     async def page_plans(
@@ -4340,26 +3664,7 @@ class DjangoPersistence:
         cursor: str | None = None,
         limit: int = 50,
     ) -> Page[PlanProjection]:
-        page_size = clamp_page_limit(limit)
-        qs = (
-            PlanRecord.objects.filter(
-                conversation_id=conversation_id,
-                conversation__owner_id=owner_id,
-                conversation__deleted_at__isnull=True,
-            )
-            .only("plan_id", "turn_id", "items", "order_index")
-            .order_by("-order_index", "-plan_id")
-        )
-        qs = apply_desc_int_cursor(qs, cursor, "order_index", "plan_id")
-        rows = list(qs[: page_size + 1])
-        if not rows:
-            self._require_owned_conversation(conversation_id, owner_id)
-        items = rows[:page_size]
-        next_cursor = None
-        if len(rows) > page_size and items:
-            last = items[-1]
-            next_cursor = encode_cursor(sort=str(last.order_index), id=last.plan_id)
-        return Page(items=tuple(plan_from_row(r) for r in items), next_cursor=next_cursor)
+        return projection_store.page_plans(conversation_id, owner_id, cursor=cursor, limit=limit)
 
     @_db_thread
     async def page_activity(
@@ -4378,22 +3683,7 @@ class DjangoPersistence:
         cursor: str | None = None,
         limit: int = 50,
     ) -> Page[ActivityProjection]:
-        page_size = clamp_page_limit(limit)
-        qs = ActivityRecord.objects.filter(
-            conversation_id=conversation_id,
-            conversation__owner_id=owner_id,
-            conversation__deleted_at__isnull=True,
-        ).order_by("-created_at", "-activity_id")
-        qs = apply_desc_datetime_cursor(qs, cursor, "created_at", "activity_id")
-        rows = list(qs[: page_size + 1])
-        if not rows:
-            self._require_owned_conversation(conversation_id, owner_id)
-        items = rows[:page_size]
-        next_cursor = None
-        if len(rows) > page_size and items:
-            last = items[-1]
-            next_cursor = encode_cursor(sort=last.created_at.isoformat(), id=last.activity_id)
-        return Page(items=tuple(activity_from_row(r) for r in items), next_cursor=next_cursor)
+        return projection_store.page_activity(conversation_id, owner_id, cursor=cursor, limit=limit)
 
     @_db_thread
     async def page_pending_interactions(
@@ -4412,27 +3702,9 @@ class DjangoPersistence:
         cursor: str | None = None,
         limit: int = 50,
     ) -> Page[InteractionProjection]:
-        page_size = clamp_page_limit(limit)
-        qs = (
-            InteractionRecord.objects.filter(
-                conversation_id=conversation_id,
-                conversation__owner_id=owner_id,
-                conversation__deleted_at__isnull=True,
-                status__in=(InteractionStatus.PENDING.value, InteractionStatus.DRAFT.value),
-            )
-            .only(*_INTERACTION_PROJECTION_COLUMNS)
-            .order_by("created_at", "interaction_id")
+        return projection_store.page_pending_interactions(
+            conversation_id, owner_id, cursor=cursor, limit=limit
         )
-        qs = apply_asc_datetime_cursor(qs, cursor, "created_at", "interaction_id")
-        rows = list(qs[: page_size + 1])
-        if not rows:
-            self._require_owned_conversation(conversation_id, owner_id)
-        items = rows[:page_size]
-        next_cursor = None
-        if len(rows) > page_size and items:
-            last = items[-1]
-            next_cursor = encode_cursor(sort=last.created_at.isoformat(), id=last.interaction_id)
-        return Page(items=tuple(interaction_from_row(r) for r in items), next_cursor=next_cursor)
 
     @_db_thread
     async def commit_facade_mutation(
@@ -4491,12 +3763,3 @@ class DjangoPersistence:
                 ignore_conflicts=True,
             )
         return committed
-
-    def _require_owned_conversation(self, conversation_id: UUID, owner_id: str) -> None:
-        exists = ConversationAggregate.objects.filter(
-            conversation_id=conversation_id,
-            owner_id=owner_id,
-            deleted_at__isnull=True,
-        ).exists()
-        if not exists:
-            raise not_found("conversation")

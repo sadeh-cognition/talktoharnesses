@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 from uuid import UUID
@@ -11,7 +10,39 @@ from uuid import UUID
 from tth_types.model_calls import ModelCallSections, TurnModelCalls, TurnModelCallsReport
 
 from talktoharnesses.application.handoff import HandoffDocument, HandoffMark
-from talktoharnesses.domain.enums import CommandStatus
+from talktoharnesses.application.persistence_types import (
+    EXPLICIT_COMMAND_WRITE_STATUSES as EXPLICIT_COMMAND_WRITE_STATUSES,
+)
+from talktoharnesses.application.persistence_types import (
+    TERMINAL_COMMAND_STATUSES as TERMINAL_COMMAND_STATUSES,
+)
+from talktoharnesses.application.persistence_types import (
+    ClaimedCommand as ClaimedCommand,
+)
+from talktoharnesses.application.persistence_types import (
+    CommittedInteractionResolution as CommittedInteractionResolution,
+)
+from talktoharnesses.application.persistence_types import (
+    ConversationOwnership as ConversationOwnership,
+)
+from talktoharnesses.application.persistence_types import (
+    DryRunCounts as DryRunCounts,
+)
+from talktoharnesses.application.persistence_types import (
+    LostLease as LostLease,
+)
+from talktoharnesses.application.persistence_types import (
+    PruneResult as PruneResult,
+)
+from talktoharnesses.application.persistence_types import (
+    RecoveryAttempt as RecoveryAttempt,
+)
+from talktoharnesses.application.persistence_types import (
+    SwitchPreparation as SwitchPreparation,
+)
+from talktoharnesses.application.persistence_types import (
+    merge_command_progress as merge_command_progress,
+)
 from talktoharnesses.domain.events import ConversationEvent
 from talktoharnesses.domain.models import (
     ActivityProjection,
@@ -22,14 +53,12 @@ from talktoharnesses.domain.models import (
     ConversationShell,
     ConversationSnapshot,
     HarnessCapabilities,
-    HarnessConfiguration,
     HarnessInstance,
     HarnessProbeProjection,
     HarnessProjection,
     InteractionAnswer,
     InteractionAuditProjection,
     InteractionProjection,
-    InteractionResolutionResult,
     LaunchSnapshot,
     MessageProjection,
     Page,
@@ -42,130 +71,6 @@ from talktoharnesses.domain.models import (
 )
 from talktoharnesses.domain.transitions import ConversationState
 from talktoharnesses.domain.turn_summaries import ConversationUsage, TurnSummaries, TurnSummaryQuery
-
-TERMINAL_COMMAND_STATUSES = frozenset(
-    {
-        CommandStatus.SETTLED,
-        CommandStatus.COALESCED,
-        CommandStatus.OUTCOME_UNKNOWN,
-    }
-)
-# Statuses a writer sets deliberately (terminal outcomes plus the explicit
-# release back to ACCEPTED used by failed-steer fallback); these overwrite the
-# stored command rather than merge with it.
-EXPLICIT_COMMAND_WRITE_STATUSES = TERMINAL_COMMAND_STATUSES | {CommandStatus.ACCEPTED}
-_INFLIGHT_COMMAND_RANK = {
-    CommandStatus.ACCEPTED: 0,
-    CommandStatus.CLAIMED: 1,
-    CommandStatus.DELIVERY_STARTED: 2,
-    CommandStatus.DELIVERED: 3,
-}
-
-
-def merge_command_progress(stored: Command, incoming: Command) -> Command:
-    """Merge an incoming command write with the stored copy so delivery
-    progress (attempts, delivery_started_at, delivered_at) is never regressed
-    by a writer holding a stale snapshot. delivery_started_at is what keeps
-    claim_commands from re-claiming in-flight work, so losing it re-opens the
-    double-delivery race."""
-    if incoming.status is CommandStatus.ACCEPTED and incoming.attempts < stored.attempts:
-        # A deliberate release back to ACCEPTED derives from the stored row
-        # and carries its attempts count; a lower count marks a stale
-        # pre-claim copy whose write must not erase claim/delivery progress.
-        return stored
-    if incoming.status in EXPLICIT_COMMAND_WRITE_STATUSES:
-        if incoming.attempts >= stored.attempts:
-            return incoming
-        return incoming.model_copy(update={"attempts": stored.attempts})
-    if stored.status in TERMINAL_COMMAND_STATUSES:
-        return stored
-    status = incoming.status
-    if _INFLIGHT_COMMAND_RANK.get(stored.status, 0) > _INFLIGHT_COMMAND_RANK.get(status, 0):
-        status = stored.status
-    leases = [
-        lease for lease in (stored.lease_expires_at, incoming.lease_expires_at) if lease is not None
-    ]
-    return incoming.model_copy(
-        update={
-            "status": status,
-            "attempts": max(stored.attempts, incoming.attempts),
-            "delivery_started_at": incoming.delivery_started_at or stored.delivery_started_at,
-            "delivered_at": incoming.delivered_at or stored.delivered_at,
-            "target_turn_id": incoming.target_turn_id or stored.target_turn_id,
-            "lease_expires_at": max(leases) if leases else None,
-            "worker_id": incoming.worker_id or stored.worker_id,
-        }
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class PruneResult:
-    """Outcome of one conversation's history-pruning transaction.
-
-    Carries everything ``run_cleanup`` needs to attempt candidate-runtime
-    session rotation without a second read: the previous native session
-    identity, the active binding's configuration, the retained handoff to
-    seed a replacement session, and the state version/events already
-    committed by the prune itself.
-    """
-
-    conversation_id: UUID
-    owner_id: str
-    binding_id: UUID
-    previous_native_session_id: str | None
-    configuration: HarnessConfiguration
-    handoff: HandoffDocument
-    version: int
-    session_rotated_events: tuple[ConversationEvent, ...] = ()
-    pruned_turn_count: int = 0
-    cancelled_waiting_count: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class SwitchPreparation:
-    """Aggregate and retained handoff read from one committed version."""
-
-    state: ConversationState
-    handoff: HandoffDocument
-
-
-@dataclass(frozen=True, slots=True)
-class ClaimedCommand:
-    command: Command
-    fence: int
-
-
-@dataclass(frozen=True, slots=True)
-class ConversationOwnership:
-    conversation_id: UUID
-    worker_id: str
-    fence: int
-    lease_expires_at: datetime
-    recovery_attempt_id: UUID | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class RecoveryAttempt:
-    id: UUID
-    conversation_id: UUID
-    binding_id: UUID
-    command_id: UUID | None
-    turn_id: UUID | None
-    worker_id: str
-    fence: int
-    trigger: str
-    observed_delivery_phase: str
-    action: str
-    result: str | None
-    reason_code: str
-    started_at: datetime
-    completed_at: datetime | None
-
-
-@dataclass(frozen=True, slots=True)
-class LostLease:
-    conversation_id: UUID
-    fence: int
 
 
 class Persistence(Protocol):
@@ -219,8 +124,9 @@ class Persistence(Protocol):
         *,
         worker_id: str | None = None,
         fence: int | None = None,
+        lease_duration: float | None = None,
     ) -> Command:
-        """Update command delivery/settlement fields."""
+        """Update command delivery/settlement fields (optionally extending its lease on DB time)."""
         ...
 
     async def commit_event_batch(
@@ -246,6 +152,7 @@ class Persistence(Protocol):
         *,
         worker_id: str | None = None,
         fence: int | None = None,
+        lease_duration: float | None = None,
     ) -> Sequence[ConversationEvent]:
         """Atomically persist aggregate, events, and command rows (no process)."""
         ...
@@ -469,7 +376,7 @@ class Persistence(Protocol):
         suppress_answer_command: bool = False,
         worker_id: str | None = None,
         fence: int | None = None,
-    ) -> InteractionResolutionResult:
+    ) -> CommittedInteractionResolution:
         """Atomic first-write-wins resolution with optional rule create and audit.
 
         Does not create the answer_interaction command (publication-gated release).
@@ -708,9 +615,8 @@ class Persistence(Protocol):
         self,
         *,
         now: datetime,
-    ) -> tuple[int, int, int, int]:
-        """Aggregate ``(soft_deleted, history_conversations, terminal_turns, waiting_turns)``
-        across every owner in constant queries."""
+    ) -> DryRunCounts:
+        """Aggregate eligible retention counts across every owner in constant queries."""
         ...
 
     async def list_retention_owner_ids(self) -> Sequence[str]:

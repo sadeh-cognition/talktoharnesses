@@ -11,6 +11,7 @@ from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from tests.phase8_fixtures import NOW, idle_state
 
+from talktoharnesses.django import projection_store
 from talktoharnesses.django.models import (
     CommandRecord,
     ConversationAggregate,
@@ -115,7 +116,7 @@ def test_turn_status_checks_ownership_in_the_same_query() -> None:
     )
 
     with CaptureQueriesContext(connection) as queries:
-        assert persistence._owned_turn_status(cid, "owner", turn_id) is TurnStatus.COMPLETED
+        assert projection_store.owned_turn_status(cid, "owner", turn_id) is TurnStatus.COMPLETED
     assert len(queries) == 1
 
     for owner, turn, missing in (
@@ -123,7 +124,7 @@ def test_turn_status_checks_ownership_in_the_same_query() -> None:
         ("owner", uuid4(), "turn"),
     ):
         with pytest.raises(DomainError) as raised:
-            persistence._owned_turn_status(cid, owner, turn)
+            projection_store.owned_turn_status(cid, owner, turn)
         assert raised.value.code is ErrorCode.NOT_FOUND
         assert missing in raised.value.message
 

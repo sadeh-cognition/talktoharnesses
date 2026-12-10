@@ -18,6 +18,9 @@ from datetime import datetime
 
 from talktoharnesses.application.handoff import render_handoff
 from talktoharnesses.application.observability import get_observability
+from talktoharnesses.application.persistence import (
+    DryRunCounts as DryRunCounts,
+)
 from talktoharnesses.application.persistence import Persistence, PruneResult
 from talktoharnesses.application.publisher import CommittedEventPublisher
 from talktoharnesses.domain._base import require_utc
@@ -116,28 +119,12 @@ class CleanupCounts:
     bindings_requiring_recreation: int = 0
 
 
-@dataclass(frozen=True, slots=True)
-class DryRunCounts:
-    """Aggregate read-only preview fields across owners for ``--dry-run``."""
-
-    soft_deleted_conversations: int = 0
-    history_conversations: int = 0
-    terminal_turns: int = 0
-    waiting_turns: int = 0
-
-
 async def preview_cleanup(
     persistence: Persistence,
     clock: Callable[[], datetime],
 ) -> DryRunCounts:
     """Aggregate retention preview counts across every owner in constant queries."""
-    soft_deleted, history, terminal, waiting = await persistence.preview_all_retention(now=clock())
-    return DryRunCounts(
-        soft_deleted_conversations=soft_deleted,
-        history_conversations=history,
-        terminal_turns=terminal,
-        waiting_turns=waiting,
-    )
+    return await persistence.preview_all_retention(now=clock())
 
 
 async def run_cleanup(

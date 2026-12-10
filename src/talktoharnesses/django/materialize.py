@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -10,7 +11,6 @@ from uuid import UUID, uuid4
 from django.db import models
 from django.db.models.functions import Coalesce, Concat
 
-from talktoharnesses.application.titles import derive_title_from_user_message
 from talktoharnesses.django._orm import upsert_row
 from talktoharnesses.django.models import (
     ActivityRecord,
@@ -20,10 +20,15 @@ from talktoharnesses.django.models import (
     MessageRecord,
     PlanRecord,
     ReasoningRecord,
-    SearchDocument,
     ToolRecord,
     TurnRecord,
     UsageRecordRow,
+)
+from talktoharnesses.django.search_materialize import (
+    recompute_derived_title,
+    refresh_search_document,
+    refresh_search_document_title_only,
+    write_empty_search_document,
 )
 from talktoharnesses.domain.enums import InteractionStatus, MessageRole, ToolOutcome, TurnStatus
 from talktoharnesses.domain.events import (
@@ -93,7 +98,8 @@ _TURN_STATE_SYNC_PAYLOADS: tuple[type[object], ...] = (
     InteractionResolvedPayload,
 )
 
-# Payloads that only change the conversation title (no message/tool text added).
+# Payloads after which the full search body is rebuilt from messages and tools.
+# Title-only updates use ``refresh_search_document_title_only`` instead.
 _BODY_SEARCH_TEXT_PAYLOADS: tuple[type[object], ...] = (
     TurnQueuedPayload,
     TurnCompletedPayload,
@@ -150,6 +156,16 @@ def _upsert_state_turns(conversation_id: UUID, state: ConversationState) -> set[
     return known_turns
 
 
+@dataclass(frozen=True, slots=True)
+class InteractionProjectionMeta:
+    """Broker-owned ``InteractionRecord`` fields folded into projection writes."""
+
+    interaction_id: UUID
+    provider_correlation: dict[str, str] | None = None
+    request_event_sequence: int | None = None
+    policy_evaluated_at: datetime | None = None
+
+
 def sync_snapshot_projections(state: ConversationState, *, is_new: bool = False) -> None:
     """Sync every projection table from an eventless ``ConversationState`` snapshot.
 
@@ -163,9 +179,9 @@ def sync_snapshot_projections(state: ConversationState, *, is_new: bool = False)
     _sync_interactions_and_activities(state)
     sync_active_binding(state)
     if is_new and state.active_turn is None and state.queued_turn is None:
-        _write_empty_search_document(state)
+        write_empty_search_document(state)
     else:
-        _refresh_search_document(_recompute_derived_title(state))
+        refresh_search_document(recompute_derived_title(state))
 
 
 def materialize_projections(
@@ -173,8 +189,7 @@ def materialize_projections(
     events: Sequence[ConversationEvent],
     *,
     history_removed: bool = False,
-    interaction_request_meta: Mapping[UUID, tuple[dict[str, str], int]] | None = None,
-    interaction_policy_evaluated: Mapping[UUID, datetime] | None = None,
+    interaction_meta: InteractionProjectionMeta | None = None,
 ) -> None:
     """Apply one commit's events incrementally to relational projection rows.
 
@@ -187,6 +202,10 @@ def materialize_projections(
     search and the derived title drop their text.
     """
     if not events and not history_removed:
+        if interaction_meta is not None:
+            _apply_unfolded_interaction_meta(
+                interaction_meta, request_folded=False, policy_folded=False
+            )
         return
     cid = state.conversation.id
 
@@ -203,10 +222,11 @@ def materialize_projections(
         # A TurnQueuedPayload or TurnStartedPayload in this batch may be
         # creating the turn row for the first time; let _apply_event handle it.
         for event in events:
-            if isinstance(event.payload, TurnQueuedPayload):
+            if isinstance(event.payload, (TurnQueuedPayload, TurnStartedPayload)):
                 known_turns.discard(event.payload.turn_id)
 
     order_allocator = _ItemOrderAllocator(cid)
+    folded = [False, False]  # [request_meta_folded, policy_evaluated_folded]
 
     if events:
         deltas = _DeltaAppends()
@@ -221,19 +241,43 @@ def materialize_projections(
                 event,
                 known_turns,
                 order_allocator,
-                interaction_request_meta=interaction_request_meta,
-                interaction_policy_evaluated=interaction_policy_evaluated,
+                interaction_meta=interaction_meta,
+                folded=folded,
             )
         deltas.write()
+
+    if interaction_meta is not None:
+        _apply_unfolded_interaction_meta(
+            interaction_meta, request_folded=folded[0], policy_folded=folded[1]
+        )
 
     if _touches_binding(events):
         sync_active_binding(state)
     if history_removed or _touches_body_search_text(events):
         if history_removed or _touches_derived_title(events):
-            state = _recompute_derived_title(state)
-        _refresh_search_document(state)
+            state = recompute_derived_title(state)
+        refresh_search_document(state)
     elif _touches_title_only_search(events):
-        _refresh_search_document_title_only(state)
+        refresh_search_document_title_only(state)
+
+
+def _apply_unfolded_interaction_meta(
+    meta: InteractionProjectionMeta,
+    *,
+    request_folded: bool,
+    policy_folded: bool,
+) -> None:
+    """Persist any broker-owned interaction columns not folded into an event write."""
+    updates: dict[str, Any] = {}
+    if not request_folded:
+        if meta.provider_correlation is not None:
+            updates["provider_correlation"] = meta.provider_correlation
+        if meta.request_event_sequence is not None:
+            updates["request_event_sequence"] = meta.request_event_sequence
+    if not policy_folded and meta.policy_evaluated_at is not None:
+        updates["policy_evaluated_at"] = meta.policy_evaluated_at
+    if updates:
+        InteractionRecord.objects.filter(interaction_id=meta.interaction_id).update(**updates)
 
 
 def _sync_interactions_and_activities(state: ConversationState) -> None:
@@ -522,8 +566,8 @@ def _apply_event(
     known_turns: set[UUID],
     order_allocator: _ItemOrderAllocator,
     *,
-    interaction_request_meta: Mapping[UUID, tuple[dict[str, str], int]] | None = None,
-    interaction_policy_evaluated: Mapping[UUID, datetime] | None = None,
+    interaction_meta: InteractionProjectionMeta | None = None,
+    folded: list[bool] | None = None,
 ) -> None:
     payload = event.payload
     ts = event.timestamp
@@ -750,10 +794,16 @@ def _apply_event(
             "draft": None,
             "created_at": ts,
         }
-        if interaction_request_meta and payload.interaction_id in interaction_request_meta:
-            correlation, request_seq = interaction_request_meta[payload.interaction_id]
-            defaults["provider_correlation"] = correlation
-            defaults["request_event_sequence"] = request_seq
+        if (
+            interaction_meta is not None
+            and payload.interaction_id == interaction_meta.interaction_id
+        ):
+            if interaction_meta.provider_correlation is not None:
+                defaults["provider_correlation"] = interaction_meta.provider_correlation
+            if interaction_meta.request_event_sequence is not None:
+                defaults["request_event_sequence"] = interaction_meta.request_event_sequence
+            if folded is not None:
+                folded[0] = True
         upsert_row(
             InteractionRecord,
             "interaction_id",
@@ -778,8 +828,14 @@ def _apply_event(
             else InteractionStatus.RESOLVED
         )
         updates: dict[str, Any] = {"status": status.value}
-        if interaction_policy_evaluated and payload.interaction_id in interaction_policy_evaluated:
-            updates["policy_evaluated_at"] = interaction_policy_evaluated[payload.interaction_id]
+        if (
+            interaction_meta is not None
+            and payload.interaction_id == interaction_meta.interaction_id
+            and interaction_meta.policy_evaluated_at is not None
+        ):
+            updates["policy_evaluated_at"] = interaction_meta.policy_evaluated_at
+            if folded is not None:
+                folded[1] = True
         InteractionRecord.objects.filter(interaction_id=payload.interaction_id).update(**updates)
         return
 
@@ -872,128 +928,6 @@ def sync_active_binding(state: ConversationState) -> None:
             "is_active": binding.is_active,
             "created_at": binding.created_at,
             "closed_at": binding.closed_at,
-        },
-    )
-
-
-def _recompute_derived_title(state: ConversationState) -> ConversationState:
-    """Refresh ``title_derived`` from the earliest retained user message.
-
-    A conversation that began with copied turns (an import's or a fork's,
-    ``TurnRecord.copied``) is titled by the first prompt it received itself,
-    and by its earliest copied one until then: a fork starts under its
-    source's title and takes its own with its first turn.
-
-    Writes the derived value back into aggregate JSON and copies
-    ``display_title`` to the shell column so list, detail, search, and SSE
-    observe one title. Native and manual titles are never rewritten.
-    """
-    cid = state.conversation.id
-    earliest = (
-        MessageRecord.objects.filter(conversation_id=cid, role=MessageRole.USER.value)
-        .order_by("turn__copied", "turn__order_index", "order_index", "message_id")
-        .values_list("text", flat=True)
-        .first()
-    )
-    derived = derive_title_from_user_message(earliest) if earliest is not None else None
-    if derived == state.conversation.title_derived:
-        return state
-    conversation = state.conversation.model_copy(update={"title_derived": derived})
-    updated = state.model_copy(update={"conversation": conversation})
-    ConversationAggregate.objects.filter(conversation_id=cid).update(
-        title=conversation.display_title,
-        state=updated.model_dump(mode="json"),
-    )
-    return updated
-
-
-def _write_empty_search_document(state: ConversationState) -> None:
-    """Create the initial SearchDocument for a brand-new conversation without
-    scanning empty MessageRecord/ToolRecord tables."""
-    from talktoharnesses.application.search_documents import build_search_document_from_parts
-
-    fields = build_search_document_from_parts(title=state.conversation.display_title)
-    upsert_row(
-        SearchDocument,
-        "conversation_id",
-        state.conversation.id,
-        {
-            "owner_id": state.conversation.owner_id,
-            "normalized_text": fields.normalized_text,
-            "search_title": fields.search_title,
-            "search_body": fields.search_body,
-            "snippet_text": fields.snippet_text,
-            "updated_at": state.conversation.updated_at,
-        },
-    )
-
-
-def _refresh_search_document_title_only(state: ConversationState) -> None:
-    """Update only the title portion of SearchDocument without re-reading all
-    messages and tools of the conversation."""
-    from talktoharnesses.application.search_documents import build_search_document_from_parts
-
-    cid = state.conversation.id
-    title_fields = build_search_document_from_parts(title=state.conversation.display_title)
-    new_title = title_fields.search_title
-    if new_title:
-        normalized_expr: Any = models.Case(
-            models.When(
-                search_body="",
-                then=models.Value(new_title),
-            ),
-            default=Concat(
-                models.Value(f"{new_title} "),
-                models.F("search_body"),
-                output_field=models.TextField(),
-            ),
-            output_field=models.TextField(),
-        )
-    else:
-        normalized_expr = models.F("search_body")
-    updated = SearchDocument.objects.filter(conversation_id=cid).update(
-        owner_id=state.conversation.owner_id,
-        search_title=new_title,
-        normalized_text=normalized_expr,
-        updated_at=state.conversation.updated_at,
-    )
-    if not updated:
-        _refresh_search_document(state)
-
-
-def _refresh_search_document(state: ConversationState) -> None:
-    """Rebuild portable search fields from retained projection rows + title."""
-    from talktoharnesses.application.search_documents import build_search_document_from_parts
-
-    cid = state.conversation.id
-    message_texts = list(
-        MessageRecord.objects.filter(conversation_id=cid).values_list("text", flat=True)
-    )
-    # Only the searchable columns: ``full_output`` is unbounded and unused here.
-    tools = list(
-        ToolRecord.objects.filter(conversation_id=cid).values_list(
-            "tool_name", "arguments", "paths", "output_tail"
-        )
-    )
-    fields = build_search_document_from_parts(
-        title=state.conversation.display_title,
-        message_texts=message_texts,
-        tool_names=[name for name, _, _, _ in tools],
-        tool_arguments=[dict(arguments) for _, arguments, _, _ in tools],
-        tool_paths=[str(p) for _, _, paths, _ in tools for p in (paths or [])],
-        tool_output_tails=[tail for _, _, _, tail in tools if tail],
-    )
-    upsert_row(
-        SearchDocument,
-        "conversation_id",
-        cid,
-        {
-            "owner_id": state.conversation.owner_id,
-            "normalized_text": fields.normalized_text,
-            "search_title": fields.search_title,
-            "search_body": fields.search_body,
-            "snippet_text": fields.snippet_text,
-            "updated_at": state.conversation.updated_at,
         },
     )
 

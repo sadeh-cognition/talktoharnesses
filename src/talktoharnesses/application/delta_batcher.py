@@ -54,6 +54,7 @@ class DeltaBatcher:
         self._interval = interval_ms / 1000.0
         self._clock = clock or (lambda: datetime.now(UTC))
         self._pending = _Pending()
+        self._last_committed_state: ConversationState | None = None
         self._task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
         self._closed = False
@@ -64,6 +65,15 @@ class DeltaBatcher:
     @property
     def state(self) -> ConversationState | None:
         return self._pending.state
+
+    @property
+    def last_committed_state(self) -> ConversationState | None:
+        """Most recent state committed by a flush (updated on OCC rebase too)."""
+        return self._last_committed_state
+
+    def note_committed_state(self, state: ConversationState) -> None:
+        """Record the final state committed inside a ``flush`` callback."""
+        self._last_committed_state = state
 
     async def add(
         self,
@@ -168,11 +178,14 @@ class DeltaBatcher:
         events = tuple(self._pending.events)
         commands = tuple(self._pending.commands)
         base_version = self._pending.base_version
+        self._last_committed_state = None
         try:
             committed = await self._flush(base_version, state, events, commands)
         finally:
             # A failed flush opens a window too: the retained batch is retried
             # with the next one, not once per event.
             self._window_ends_at = time.monotonic() + self._interval
+        if self._last_committed_state is None and committed:
+            self._last_committed_state = state
         self._pending = _Pending()
         return committed

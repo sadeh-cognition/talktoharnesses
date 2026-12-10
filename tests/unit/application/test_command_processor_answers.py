@@ -174,6 +174,7 @@ class _AnswerFailurePersistence(MemoryPersistence):
         *,
         worker_id: str | None = None,
         fence: int | None = None,
+        lease_duration: float | None = None,
     ) -> Sequence[ConversationEvent]:
         committed = await super().commit_turn_batch(
             conversation_id,
@@ -183,6 +184,7 @@ class _AnswerFailurePersistence(MemoryPersistence):
             commands,
             worker_id=worker_id,
             fence=fence,
+            lease_duration=lease_duration,
         )
         if any(
             command.kind is CommandKind.ANSWER_INTERACTION

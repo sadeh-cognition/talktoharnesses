@@ -36,7 +36,9 @@ from talktoharnesses.application.model_calls import (
 )
 from talktoharnesses.application.persistence import (
     ClaimedCommand,
+    CommittedInteractionResolution,
     ConversationOwnership,
+    DryRunCounts,
     LostLease,
     PruneResult,
     RecoveryAttempt,
@@ -116,7 +118,6 @@ from talktoharnesses.domain.models import (
     InteractionAnswer,
     InteractionAuditProjection,
     InteractionProjection,
-    InteractionResolutionResult,
     LaunchSnapshot,
     Message,
     MessageProjection,
@@ -381,9 +382,14 @@ class MemoryPersistence:
         *,
         worker_id: str | None = None,
         fence: int | None = None,
+        lease_duration: float | None = None,
     ) -> Command:
         if worker_id is not None or fence is not None:
             self._require_owner(command.conversation_id, worker_id, fence)
+        if lease_duration is not None:
+            command = command.model_copy(
+                update={"lease_expires_at": datetime.now(UTC) + timedelta(seconds=lease_duration)}
+            )
         stored = self.commands.get(command.id)
         merged = command if stored is None else merge_command_progress(stored, command)
         self.commands[command.id] = merged
@@ -421,7 +427,16 @@ class MemoryPersistence:
         *,
         worker_id: str | None = None,
         fence: int | None = None,
+        lease_duration: float | None = None,
     ) -> Sequence[ConversationEvent]:
+        if lease_duration is not None and commands:
+            expires = datetime.now(UTC) + timedelta(seconds=lease_duration)
+            commands = tuple(
+                cmd.model_copy(update={"lease_expires_at": expires}) for cmd in commands
+            )
+            state = state.model_copy(
+                update={"commands": {**state.commands, **{cmd.id: cmd for cmd in commands}}}
+            )
         committed = await self.commit_runtime_lifecycle(
             conversation_id,
             expected_version,
@@ -571,14 +586,14 @@ class MemoryPersistence:
         suppress_answer_command: bool = False,
         worker_id: str | None = None,
         fence: int | None = None,
-    ) -> InteractionResolutionResult:
+    ) -> CommittedInteractionResolution:
         from uuid import uuid4
 
         iid = interaction_id or answer.interaction_id
         if worker_id is not None or fence is not None:
             self._require_owner(conversation_id, worker_id, fence)
         if iid in self.interaction_answers and not self.interaction_answers[iid].is_draft:
-            return InteractionResolutionResult(
+            return CommittedInteractionResolution(
                 answer=self.interaction_answers[iid],
                 command=None,
                 was_first_write=False,
@@ -630,7 +645,7 @@ class MemoryPersistence:
                 self.interaction_meta.setdefault(iid, {})["policy_evaluated_at"] = (
                     current.conversation.updated_at
                 )
-                return InteractionResolutionResult(
+                return CommittedInteractionResolution(
                     answer=answer, command=None, was_first_write=False, audit=None
                 )
             result = submit_interaction_answer(
@@ -648,7 +663,7 @@ class MemoryPersistence:
         elif mark_policy_evaluated and not events:
             meta = self.interaction_meta.setdefault(iid, {})
             meta["policy_evaluated_at"] = state.conversation.updated_at
-            return InteractionResolutionResult(
+            return CommittedInteractionResolution(
                 answer=answer, command=None, was_first_write=False, audit=None
             )
         if events:
@@ -698,7 +713,7 @@ class MemoryPersistence:
             rule_matcher=deciding_rule.matcher if deciding_rule else None,
         )
         self.interaction_audits[audit.id] = audit
-        return InteractionResolutionResult(
+        return CommittedInteractionResolution(
             answer=answer,
             command=None,
             was_first_write=True,
@@ -3109,7 +3124,7 @@ class MemoryPersistence:
         self,
         *,
         now: datetime,
-    ) -> tuple[int, int, int, int]:
+    ) -> DryRunCounts:
         soft_deleted = 0
         history = 0
         terminal = 0
@@ -3120,7 +3135,12 @@ class MemoryPersistence:
             history += preview.history_conversations
             terminal += preview.terminal_turns
             waiting += preview.waiting_turns
-        return soft_deleted, history, terminal, waiting
+        return DryRunCounts(
+            soft_deleted_conversations=soft_deleted,
+            history_conversations=history,
+            terminal_turns=terminal,
+            waiting_turns=waiting,
+        )
 
     async def get_harness_with_probe(
         self,

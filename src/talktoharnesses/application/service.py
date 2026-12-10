@@ -109,6 +109,13 @@ from talktoharnesses.sandbox_policies import SandboxPolicyStore
 
 logger = logging.getLogger(__name__)
 
+
+class _Unset:
+    pass
+
+
+_UNSET = _Unset()
+
 # Removes a configuration's sandbox containers, keeping its session volumes;
 # False while another runtime still uses them.
 SandboxStopper = Callable[[HarnessConfiguration], Awaitable[bool]]
@@ -1290,7 +1297,7 @@ class TalkToHarnessesService:
         self._require_worker_ready()
         harness, probe = await self._persistence.get_harness_with_probe(harness_id, owner_id)
         self._require_switchable(state, "conversation must be idle to switch harness")
-        await self._validate_switch_target(owner_id, harness, probe=probe, probe_loaded=True)
+        await self._validate_switch_target(owner_id, harness, probe=probe)
         configuration = await self._sandbox_configuration(
             owner_id, harness.configuration, latest=True
         )
@@ -1384,20 +1391,29 @@ class TalkToHarnessesService:
         owner_id: str,
         harness: HarnessProjection,
         *,
-        probe: HarnessProbeProjection | None = None,
-        probe_loaded: bool = False,
+        probe: HarnessProbeProjection | None | _Unset = _UNSET,
     ) -> None:
         """Require a successful probe and a supported finite model/mode."""
-        if not probe_loaded:
-            probe = await self._persistence.get_harness_probe(harness.id, owner_id)
-        if probe is None:
+        resolved_probe: HarnessProbeProjection | None
+        if isinstance(probe, _Unset):
+            try:
+                resolved_probe = await self._persistence.get_harness_probe(harness.id, owner_id)
+            except DomainError as exc:
+                raise DomainError(
+                    ErrorCode.PROVIDER_INCOMPATIBLE,
+                    "target harness has no successful probe",
+                    details={"harness_id": str(harness.id)},
+                ) from exc
+        else:
+            resolved_probe = probe
+        if resolved_probe is None:
             raise DomainError(
                 ErrorCode.PROVIDER_INCOMPATIBLE,
                 "target harness has no successful probe",
                 details={"harness_id": str(harness.id)},
             )
         configuration = harness.configuration
-        capabilities = probe.capabilities
+        capabilities = resolved_probe.capabilities
         if (
             configuration.model
             and capabilities.models
@@ -1597,27 +1613,6 @@ class TalkToHarnessesService:
             byte_limit,
         )
 
-    async def replay_initial_stream(
-        self,
-        owner_id: str,
-        conversation_id: UUID,
-        *,
-        after_sequence: int,
-        event_count_limit: int = 5000,
-        byte_limit: int = 5 * 1024 * 1024,
-    ) -> tuple[int, Sequence[ConversationEvent]]:
-        """Initial SSE connect check + replay: rejects soft-deleted conversations."""
-        high_water = await self.get_high_water_sequence(owner_id, conversation_id)
-        if after_sequence >= high_water:
-            return high_water, ()
-        events = await self._persistence.replay(
-            conversation_id,
-            after_sequence,
-            event_count_limit,
-            byte_limit,
-        )
-        return high_water, events
-
     async def replay_stream(
         self,
         owner_id: str,
@@ -1626,15 +1621,22 @@ class TalkToHarnessesService:
         after_sequence: int,
         event_count_limit: int = 5000,
         byte_limit: int = 5 * 1024 * 1024,
+        include_deleted: bool = True,
     ) -> tuple[int, Sequence[ConversationEvent]]:
-        """High water and the events after ``after_sequence`` for a stream
-        authorized before a possible soft delete.
+        """High water and the events after ``after_sequence`` for a stream.
 
-        The high-water read is the ownership check too, so the conversation
-        row is read once; nothing is replayed when ``after_sequence`` is at or
+        When ``include_deleted=False`` (initial SSE connect), soft-deleted
+        conversations are rejected with 404; live wakeups pass the default
+        ``True`` so an already-open stream observes the delete event. The
+        high-water read is the ownership check too, so the conversation row is
+        read once and nothing is replayed when ``after_sequence`` is at or
         past the high water.
         """
-        high_water = await self.get_stream_high_water_sequence(owner_id, conversation_id)
+        high_water = (
+            await self.get_stream_high_water_sequence(owner_id, conversation_id)
+            if include_deleted
+            else await self.get_high_water_sequence(owner_id, conversation_id)
+        )
         if after_sequence >= high_water:
             return high_water, ()
         events = await self._persistence.replay(

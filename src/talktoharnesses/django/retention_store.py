@@ -13,7 +13,7 @@ from django.db import models, transaction
 from django.db.models.functions import Coalesce
 
 from talktoharnesses.application.handoff import HandoffDocument
-from talktoharnesses.application.persistence import PruneResult
+from talktoharnesses.application.persistence import DryRunCounts, PruneResult
 from talktoharnesses.application.retention import (
     DEFAULT_RETENTION_MONTHS,
     classify_history_eligibility,
@@ -212,9 +212,9 @@ def preview_retention(owner_id: str, *, now: datetime) -> RetentionPreviewProjec
     )
 
 
-def preview_all_retention(*, now: datetime) -> tuple[int, int, int, int]:
-    """Aggregate ``(soft_deleted, history_conversations, terminal_turns, waiting_turns)``
-    across all owners in O(distinct retention lengths) SQL queries."""
+def preview_all_retention(*, now: datetime) -> DryRunCounts:
+    """Aggregate eligible retention counts across all owners in
+    O(distinct retention lengths) SQL queries."""
     custom_months = list(
         RetentionPolicyRecord.objects.exclude(months=DEFAULT_RETENTION_MONTHS)
         .values_list("months", flat=True)
@@ -227,7 +227,12 @@ def preview_all_retention(*, now: datetime) -> tuple[int, int, int, int]:
         history, terminal, waiting = _aggregate_history_preview(
             ConversationAggregate.objects.all(), default_cutoff
         )
-        return soft_deleted, history, terminal, waiting
+        return DryRunCounts(
+            soft_deleted_conversations=soft_deleted,
+            history_conversations=history,
+            terminal_turns=terminal,
+            waiting_turns=waiting,
+        )
 
     policies = RetentionPolicyRecord.objects.filter(owner_id=models.OuterRef("owner_id"))
     default_owners = ConversationAggregate.objects.exclude(
@@ -243,7 +248,12 @@ def preview_all_retention(*, now: datetime) -> tuple[int, int, int, int]:
         history += h
         terminal += t
         waiting += w
-    return soft_deleted, history, terminal, waiting
+    return DryRunCounts(
+        soft_deleted_conversations=soft_deleted,
+        history_conversations=history,
+        terminal_turns=terminal,
+        waiting_turns=waiting,
+    )
 
 
 def list_retention_owner_ids() -> Sequence[str]:

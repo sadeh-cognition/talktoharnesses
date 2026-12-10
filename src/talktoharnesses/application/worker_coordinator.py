@@ -297,18 +297,24 @@ class WorkerCoordinator:
         await self._release_undelivered_claims()
         await self._terminalize_inflight_deliveries()
 
-    async def _terminalize_inflight_deliveries(self) -> None:
+    async def _active_fenced_conversations(self) -> list[tuple[UUID, int]]:
+        """Fenced conversations currently holding a claimed or in-flight command."""
         if self._worker_id is None or not self._fences:
-            return
+            return []
         try:
             active_ids = await self._persistence.list_conversations_with_active_commands(
                 list(self._fences)
             )
         except Exception:
             active_ids = set(self._fences)
-        for conversation_id, fence in list(self._fences.items()):
-            if conversation_id not in active_ids:
-                continue
+        return [
+            (conversation_id, fence)
+            for conversation_id, fence in list(self._fences.items())
+            if conversation_id in active_ids
+        ]
+
+    async def _terminalize_inflight_deliveries(self) -> None:
+        for conversation_id, fence in await self._active_fenced_conversations():
             try:
                 state = await self._persistence.get_worker_snapshot(conversation_id)
                 if await self._runtime.split_sessions.continues(conversation_id, state=state):
@@ -1125,17 +1131,7 @@ class WorkerCoordinator:
             )
 
     async def _release_undelivered_claims(self) -> None:
-        if self._worker_id is None or not self._fences:
-            return
-        try:
-            active_ids = await self._persistence.list_conversations_with_active_commands(
-                list(self._fences)
-            )
-        except Exception:
-            active_ids = set(self._fences)
-        for conversation_id, fence in list(self._fences.items()):
-            if conversation_id not in active_ids:
-                continue
+        for conversation_id, fence in await self._active_fenced_conversations():
             try:
                 state = await self._persistence.get_worker_snapshot(conversation_id)
             except Exception:

@@ -93,11 +93,11 @@ async def _bounded_replay(
     owner_id: str,
     conversation_id: UUID,
     after: int,
-    initial: bool = False,
+    include_deleted: bool = True,
 ) -> tuple[list[str], int, bool]:
     """Return frames and new last_sent after replay-or-snapshot (no sync)."""
-    if initial:
-        high_water, replayed = await service.replay_initial_stream(
+    if include_deleted:
+        high_water, replayed = await service.replay_stream(
             owner_id,
             conversation_id,
             after_sequence=after,
@@ -111,6 +111,7 @@ async def _bounded_replay(
             after_sequence=after,
             event_count_limit=_EVENT_COUNT_LIMIT + 1,
             byte_limit=_BYTE_LIMIT + 1,
+            include_deleted=False,
         )
     if after <= high_water:
         events = list(replayed)
@@ -187,7 +188,7 @@ async def _replay_and_release(
     owner_id: str,
     conversation_id: UUID,
     after: int,
-    initial: bool = False,
+    include_deleted: bool = True,
 ) -> tuple[list[str], int, bool]:
     try:
         return await _bounded_replay(
@@ -195,10 +196,64 @@ async def _replay_and_release(
             owner_id=owner_id,
             conversation_id=conversation_id,
             after=after,
-            initial=initial,
+            include_deleted=include_deleted,
         )
     finally:
         await connection.after_replay()
+
+
+async def _close_subscription(subscription: AsyncIterator[ConversationWakeup]) -> None:
+    aclose = getattr(subscription, "aclose", None)
+    if callable(aclose):
+        with contextlib.suppress(Exception):
+            await cast_awaitable(aclose())
+
+
+async def _open_sse(
+    service: TalkToHarnessesService,
+    *,
+    owner_id: str,
+    conversation_id: UUID,
+    last_event_id: int,
+    include_deleted: bool,
+) -> AsyncIterator[str]:
+    publisher = service.publisher
+    subscribe = getattr(publisher, "subscribe", None)
+    if not callable(subscribe):
+        raise DomainError(ErrorCode.INVALID_STATE, "event broker is not available")
+
+    from typing import cast
+
+    subscription = cast(AsyncIterator[ConversationWakeup], subscribe(conversation_id))
+    connection = _StreamConnection()
+    try:
+        await connection.start()
+        # Open subscription before reading replay state (close race).
+        aiter = subscription.__aiter__()
+        initial_frames, last_sent, deleted = await _replay_and_release(
+            service,
+            connection,
+            owner_id=owner_id,
+            conversation_id=conversation_id,
+            after=last_event_id,
+            include_deleted=include_deleted,
+        )
+    except BaseException:
+        await connection.close()
+        await _close_subscription(subscription)
+        raise
+
+    return _live_sse(
+        service,
+        owner_id=owner_id,
+        conversation_id=conversation_id,
+        subscription=subscription,
+        aiter=aiter,
+        connection=connection,
+        initial_frames=initial_frames,
+        last_sent=last_sent,
+        deleted=deleted,
+    )
 
 
 async def open_sse_stream(
@@ -215,44 +270,12 @@ async def open_sse_stream(
     surfacing HTTP 404 for missing, foreign, or already soft-deleted
     conversations before a ``StreamingHttpResponse`` is returned.
     """
-    publisher = service.publisher
-    subscribe = getattr(publisher, "subscribe", None)
-    if not callable(subscribe):
-        raise DomainError(ErrorCode.INVALID_STATE, "event broker is not available")
-
-    from typing import cast
-
-    subscription = cast(AsyncIterator[ConversationWakeup], subscribe(conversation_id))
-    connection = _StreamConnection()
-    try:
-        await connection.start()
-        aiter = subscription.__aiter__()
-        initial_frames, last_sent, deleted = await _replay_and_release(
-            service,
-            connection,
-            owner_id=owner_id,
-            conversation_id=conversation_id,
-            after=last_event_id,
-            initial=True,
-        )
-    except BaseException:
-        await connection.close()
-        aclose = getattr(subscription, "aclose", None)
-        if callable(aclose):
-            with contextlib.suppress(Exception):
-                await cast_awaitable(aclose())
-        raise
-
-    return _live_sse(
+    return await _open_sse(
         service,
         owner_id=owner_id,
         conversation_id=conversation_id,
-        subscription=subscription,
-        aiter=aiter,
-        connection=connection,
-        initial_frames=initial_frames,
-        last_sent=last_sent,
-        deleted=deleted,
+        last_event_id=last_event_id,
+        include_deleted=False,
     )
 
 
@@ -301,10 +324,7 @@ async def _live_sse(
         raise
     finally:
         await connection.close()
-        aclose = getattr(subscription, "aclose", None)
-        if callable(aclose):
-            with contextlib.suppress(Exception):
-                await cast_awaitable(aclose())
+        await _close_subscription(subscription)
 
 
 async def iter_sse(
@@ -315,64 +335,20 @@ async def iter_sse(
     last_event_id: int,
 ) -> AsyncIterator[str]:
     """Yield SSE frames: replay|snapshot → sync → live (until cancelled)."""
-    publisher = service.publisher
-    subscribe = getattr(publisher, "subscribe", None)
-    if not callable(subscribe):
-        raise DomainError(ErrorCode.INVALID_STATE, "event broker is not available")
-
-    from typing import cast
-
-    subscription = cast(AsyncIterator[ConversationWakeup], subscribe(conversation_id))
-    last_sent = last_event_id
-    connection = _StreamConnection()
+    stream = await _open_sse(
+        service,
+        owner_id=owner_id,
+        conversation_id=conversation_id,
+        last_event_id=last_event_id,
+        include_deleted=True,
+    )
     try:
-        await connection.start()
-        # Open subscription before reading replay state (close race).
-        aiter = subscription.__aiter__()
-
-        frames, last_sent, deleted = await _replay_and_release(
-            service,
-            connection,
-            owner_id=owner_id,
-            conversation_id=conversation_id,
-            after=last_event_id,
-        )
-        for frame in frames:
+        async for frame in stream:
             yield frame
-        if deleted:
-            return
-        yield _sync_frame(last_sent)
-
-        while True:
-            try:
-                wakeup = await asyncio.wait_for(aiter.__anext__(), timeout=_KEEPALIVE_S)
-            except TimeoutError:
-                await connection.on_quiet()
-                yield _keepalive_frame()
-                continue
-            except StopAsyncIteration:
-                break
-            if wakeup.sequence <= last_sent:
-                continue
-            frames, last_sent, deleted = await _replay_and_release(
-                service,
-                connection,
-                owner_id=owner_id,
-                conversation_id=conversation_id,
-                after=last_sent,
-            )
-            for frame in frames:
-                yield frame
-            if deleted:
-                return
-    except asyncio.CancelledError:
-        raise
     finally:
-        await connection.close()
-        aclose = getattr(subscription, "aclose", None)
+        aclose = getattr(stream, "aclose", None)
         if callable(aclose):
-            with contextlib.suppress(Exception):
-                await cast_awaitable(aclose())
+            await cast_awaitable(aclose())
 
 
 async def cast_awaitable(value: object) -> None:

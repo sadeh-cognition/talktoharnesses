@@ -1636,27 +1636,27 @@ class RuntimeManager:
             managed = self._runtimes.get(conversation_id)
             if managed is None:
                 return False
-            supplied = state is not None
-            if state is None:
-                state = await self._state_for_release(managed)
-                if state is None:
-                    return True
             busy = DomainError(
                 ErrorCode.CONVERSATION_BUSY,
                 "conversation is not idle",
                 details={"conversation_id": str(conversation_id)},
             )
-            if not runtime_idle(state):
-                raise busy
-            if await self._release_idle(managed, state, session_action="close", reason=reason):
-                return True
-            if supplied:
-                fresh = await self._state_for_release(managed)
-                if fresh is None:
+            # When the caller supplied a pre-read state, try releasing against
+            # it first; on an OCC miss retry once with a fresh authoritative read.
+            candidates: tuple[ConversationState | None, ...] = (
+                (state, None) if state is not None else (None,)
+            )
+            for candidate in candidates:
+                current = (
+                    candidate if candidate is not None else await self._state_for_release(managed)
+                )
+                if current is None:
                     return True
-                if not runtime_idle(fresh):
+                if not runtime_idle(current):
                     raise busy
-                if await self._release_idle(managed, fresh, session_action="close", reason=reason):
+                if await self._release_idle(
+                    managed, current, session_action="close", reason=reason
+                ):
                     return True
             raise busy
 
