@@ -109,7 +109,7 @@ def _query(persistence: DjangoPersistence, owner: str = "owner", **fields: Any) 
     return persistence._query_turn_summaries(owner, TurnSummaryQuery(**fields))
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_turns_page_newest_first_across_conversations_with_keyset() -> None:
     persistence = DjangoPersistence()
     a = _saved(persistence, _state())
@@ -144,7 +144,7 @@ def test_turns_page_newest_first_across_conversations_with_keyset() -> None:
     assert len(exact.items) == 5 and exact.has_more is False
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_turns_filter_by_status_harness_and_prompt_text() -> None:
     persistence = DjangoPersistence()
     grok = _saved(persistence, _state(model="grok-4"))
@@ -172,7 +172,7 @@ def test_turns_filter_by_status_harness_and_prompt_text() -> None:
     assert found(text="parser", text_before="<missing>") == [done]
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_turn_summary_carries_prompt_tools_usage_and_binding() -> None:
     persistence = DjangoPersistence()
     cid = _saved(persistence, _state(model="grok-4"))
@@ -205,7 +205,7 @@ def test_turn_summary_carries_prompt_tools_usage_and_binding() -> None:
     assert (items[bare].prompt, items[bare].tool_calls, items[bare].usage) == ("", 0, None)
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_turns_leave_out_other_owners_and_deleted_conversations() -> None:
     persistence = DjangoPersistence()
     mine = _saved(persistence, _state("owner"))
@@ -220,7 +220,7 @@ def test_turns_leave_out_other_owners_and_deleted_conversations() -> None:
     assert [item.id for item in page.items] == [kept]
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_turns_page_uses_a_constant_number_of_queries() -> None:
     persistence = DjangoPersistence()
     ids = tuple(_saved(persistence, _state()) for _ in range(3))
@@ -245,14 +245,14 @@ def test_turn_query_bounds() -> None:
         TurnSummaryQuery(conversation_ids=())
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_turns_page_limit_is_clamped() -> None:
     persistence = DjangoPersistence()
     with pytest.raises(DomainError):
         _query(persistence, conversation_ids=(uuid4(),), limit=201)
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_conversation_usage_sums_tokens_and_costs_per_currency() -> None:
     persistence = DjangoPersistence()
     cid = _saved(persistence, _state())

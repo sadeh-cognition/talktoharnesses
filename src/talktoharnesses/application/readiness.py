@@ -38,12 +38,14 @@ class ReadinessProbeMonitor:
         clock: Callable[[], datetime],
         *,
         adapter_factory: ProbeAdapterFactory | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._persistence = persistence
         self._registry = registry
         self._clock = clock
         # Managed sandboxes supply adapters bound to existing endpoints only.
         self._adapter_factory = adapter_factory
+        self._sleep = sleep
         self._fresh_until: datetime | None = None
         self._successful_harness_id: UUID | None = None
         self._task: asyncio.Task[None] | None = None
@@ -100,7 +102,7 @@ class ReadinessProbeMonitor:
                     # A pass that refreshed nothing leaves the deadline where
                     # it was, due or past: without this wait the loop would
                     # probe flat out for as long as every probe fails.
-                    await asyncio.sleep(_RETRY_WHEN_STALE.total_seconds())
+                    await self._sleep(_RETRY_WHEN_STALE.total_seconds())
                 await self._sleep_until_refresh_due()
                 if self._stopped:
                     return
@@ -120,7 +122,7 @@ class ReadinessProbeMonitor:
         due_at = self._fresh_until - _REFRESH_LEAD
         delay = (due_at - self._clock()).total_seconds()
         if delay > 0:
-            await asyncio.sleep(delay)
+            await self._sleep(delay)
 
     async def _refresh_cycle(self) -> bool:
         """One refresh pass; whether a probe succeeded."""

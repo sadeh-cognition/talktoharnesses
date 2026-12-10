@@ -14,7 +14,6 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from uuid import UUID
 
 from talktoharnesses.domain.events import ConversationEvent
@@ -47,12 +46,14 @@ class DeltaBatcher:
         conversation_id: UUID,
         flush: FlushFn,
         interval_ms: float = 50.0,
-        clock: Callable[[], datetime] | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._conversation_id = conversation_id
         self._flush = flush
         self._interval = interval_ms / 1000.0
-        self._clock = clock or (lambda: datetime.now(UTC))
+        self._monotonic = monotonic
+        self._sleep = sleep
         self._pending = _Pending()
         self._task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
@@ -132,14 +133,14 @@ class DeltaBatcher:
     async def _flush_when_due(self) -> None:
         try:
             while True:
-                delay = self._window_ends_at - time.monotonic()
+                delay = self._window_ends_at - self._monotonic()
                 if delay > 0:
-                    await asyncio.sleep(delay)
+                    await self._sleep(delay)
                     continue
                 async with self._lock:
                     # A forced flush while this task waited for the lock
                     # opened a new window: what was queued since waits for it.
-                    if self._window_ends_at > time.monotonic():
+                    if self._window_ends_at > self._monotonic():
                         continue
                     await self._do_flush()
                     return
@@ -173,6 +174,6 @@ class DeltaBatcher:
         finally:
             # A failed flush opens a window too: the retained batch is retried
             # with the next one, not once per event.
-            self._window_ends_at = time.monotonic() + self._interval
+            self._window_ends_at = self._monotonic() + self._interval
         self._pending = _Pending()
         return committed

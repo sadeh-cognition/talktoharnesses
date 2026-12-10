@@ -119,7 +119,7 @@ async def test_startup_failure_reaches_live_and_reconnecting_client(
     # Short leases so a transient (protocol) failure exhausts its bounded
     # retries within the test budget instead of waiting out 30s leases.
     processor = CommandProcessor(
-        persistence, broker, runtime, lease_seconds=0.2, poll_interval=0.02
+        persistence, broker, runtime, lease_seconds=0.08, poll_interval=0.01
     )
 
     async def no_database_connection() -> None:

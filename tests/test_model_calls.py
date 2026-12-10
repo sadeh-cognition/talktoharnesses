@@ -140,7 +140,7 @@ def _recorded(
     return served.capture
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_recorded_calls_serve_each_section_once_with_the_call_that_sent_it_first() -> None:
     persistence = DjangoPersistence()
     conversation_id = _conversation(persistence)
@@ -203,7 +203,7 @@ def test_recorded_calls_serve_each_section_once_with_the_call_that_sent_it_first
     assert PromptSectionRecord.objects.filter(conversation_id=conversation_id).count() == 7
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_a_capture_stored_out_of_order_moves_shared_sections_to_the_earlier_turn() -> None:
     persistence = DjangoPersistence()
     conversation_id = _conversation(persistence)
@@ -216,7 +216,7 @@ def test_a_capture_stored_out_of_order_moves_shared_sections_to_the_earlier_turn
     assert firsts == {BASE.digest: first, ASK_1.digest: first, ASK_2.digest: second}
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_recording_a_turn_again_replaces_its_calls() -> None:
     persistence = DjangoPersistence()
     conversation_id = _conversation(persistence)
@@ -229,7 +229,7 @@ def test_recording_a_turn_again_replaces_its_calls() -> None:
     assert ModelCallRecord.objects.filter(turn_id=turn_id).count() == 1
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_not_recorded_unavailable_running_and_uncaptured_turns() -> None:
     persistence = DjangoPersistence()
     conversation_id = _conversation(persistence)
@@ -260,7 +260,7 @@ def test_not_recorded_unavailable_running_and_uncaptured_turns() -> None:
     assert served(running) == (TurnModelCallsStatus.UNAVAILABLE, RUNNING_REASON)
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_unknown_conversation_turn_or_owner_is_not_found() -> None:
     persistence = DjangoPersistence()
     conversation_id = _conversation(persistence)
@@ -280,7 +280,7 @@ def test_unknown_conversation_turn_or_owner_is_not_found() -> None:
         assert raised.value.code is ErrorCode.NOT_FOUND
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_recording_a_turn_no_longer_stored_is_ignored() -> None:
     persistence = DjangoPersistence()
     conversation_id = _conversation(persistence)
@@ -290,7 +290,7 @@ def test_recording_a_turn_no_longer_stored_is_ignored() -> None:
     assert not PromptSectionRecord.objects.exists()
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_pruned_turns_take_their_calls_and_hand_their_sections_on() -> None:
     persistence = DjangoPersistence()
     conversation_id = _conversation(persistence)
@@ -315,7 +315,7 @@ def test_pruned_turns_take_their_calls_and_hand_their_sections_on() -> None:
     assert {(s.first_turn_id, s.first_call_index) for s in served.sections} == {(second, 0)}
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_deleting_the_conversation_removes_its_model_calls() -> None:
     persistence = DjangoPersistence()
     conversation_id = _conversation(persistence)

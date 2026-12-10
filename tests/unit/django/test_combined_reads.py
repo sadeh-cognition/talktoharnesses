@@ -24,7 +24,7 @@ from talktoharnesses.domain.enums import ApprovalDecision, CommandStatus, ErrorC
 from talktoharnesses.domain.events import ConversationEvent, InteractionResolvedPayload
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_high_water_reads_one_column_and_hides_deleted() -> None:
     persistence = DjangoPersistence()
     state = idle_state("owner")
@@ -47,7 +47,7 @@ def test_high_water_reads_one_column_and_hides_deleted() -> None:
         async_to_sync(persistence.get_high_water_sequence)(cid, "intruder", include_deleted=True)
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_resolution_event_is_found_through_its_answer_in_one_query() -> None:
     persistence = DjangoPersistence()
     state = idle_state("owner")
@@ -99,7 +99,7 @@ def test_resolution_event_is_found_through_its_answer_in_one_query() -> None:
         assert raised.value.message == "interaction resolution event missing"
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_turn_status_checks_ownership_in_the_same_query() -> None:
     persistence = DjangoPersistence()
     state = idle_state("owner")
@@ -128,7 +128,7 @@ def test_turn_status_checks_ownership_in_the_same_query() -> None:
         assert missing in raised.value.message
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_facade_mutation_checks_missing_and_deleted_in_one_select() -> None:
     persistence = DjangoPersistence()
     state = idle_state("owner")
@@ -174,7 +174,7 @@ def test_facade_mutation_checks_missing_and_deleted_in_one_select() -> None:
     assert len(aggregate_selects) == 1
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_claim_poll_reads_the_clock_with_its_candidates() -> None:
     persistence = DjangoPersistence()
     state = idle_state("owner")

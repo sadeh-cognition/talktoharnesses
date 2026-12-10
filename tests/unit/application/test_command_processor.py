@@ -706,13 +706,13 @@ async def test_expired_lease_during_cold_start_does_not_double_deliver() -> None
     _, state, command, persistence = _seed_submit()
     await persistence.accept_command(command)
     adapter = _Adapter()
-    runtime = _SlowStartRuntime(persistence, adapter, delay=0.6)
+    runtime = _SlowStartRuntime(persistence, adapter, delay=0.15)
     processor = CommandProcessor(
         persistence,
         RecordingPublisher(),
         runtime,  # type: ignore[arg-type]
-        lease_seconds=0.2,
-        poll_interval=0.02,
+        lease_seconds=0.05,
+        poll_interval=0.005,
     )
 
     heartbeat = _refresh_ownership(persistence, state.conversation.id)
@@ -720,7 +720,7 @@ async def test_expired_lease_during_cold_start_does_not_double_deliver() -> None
     try:
         await _wait_for_settled(persistence, command.id)
         # Leave room for any duplicate task to run before shutdown.
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.02)
     finally:
         await processor.stop()
         heartbeat.cancel()
@@ -739,13 +739,13 @@ async def test_reclaimed_in_flight_command_is_not_delivered_twice() -> None:
     _, state, command, persistence = _seed_submit()
     await persistence.accept_command(command)
     adapter = _Adapter()
-    runtime = _SlowStartRuntime(persistence, adapter, delay=0.6)
+    runtime = _SlowStartRuntime(persistence, adapter, delay=0.15)
     processor = CommandProcessor(
         persistence,
         RecordingPublisher(),
         runtime,  # type: ignore[arg-type]
-        lease_seconds=0.2,
-        poll_interval=0.02,
+        lease_seconds=0.04,
+        poll_interval=0.005,
     )
     processor._spawn_lease_keepalive = lambda command: None  # type: ignore[method-assign]
 
@@ -753,7 +753,7 @@ async def test_reclaimed_in_flight_command_is_not_delivered_twice() -> None:
     await processor.start("worker-1")
     try:
         await _wait_for_settled(persistence, command.id)
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.02)
     finally:
         await processor.stop()
         heartbeat.cancel()
@@ -776,18 +776,18 @@ async def test_lease_keepalive_renews_during_slow_start() -> None:
             "status": CommandStatus.CLAIMED,
             "worker_id": "worker-1",
             "attempts": 1,
-            "lease_expires_at": datetime.now(UTC) + timedelta(seconds=0.15),
+            "lease_expires_at": datetime.now(UTC) + timedelta(seconds=0.05),
         }
     )
     persistence.commands[claimed.id] = claimed
     initial_lease = claimed.lease_expires_at
     adapter = _Adapter()
-    runtime = _SlowStartRuntime(persistence, adapter, delay=0.4)
+    runtime = _SlowStartRuntime(persistence, adapter, delay=0.1)
     processor = CommandProcessor(
         persistence,
         RecordingPublisher(),
         runtime,  # type: ignore[arg-type]
-        lease_seconds=0.15,
+        lease_seconds=0.05,
     )
     processor._worker_id = "worker-1"
 

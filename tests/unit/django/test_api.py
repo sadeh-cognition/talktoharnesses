@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,6 +9,7 @@ from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
+from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
 from django.test import Client
 from pydantic import ValidationError
@@ -146,7 +146,7 @@ def conversation_id(service: TalkToHarnessesService, auth_header: str) -> UUID:
         snap = await service.create_conversation(owner, h.id)
         return snap.detail.conversation.id
 
-    return asyncio.run(setup())
+    return async_to_sync(setup)()
 
 
 def _post_json(client: Client, path: str, payload: dict[str, Any], **headers: str) -> Any:
@@ -159,7 +159,7 @@ def _post_json(client: Client, path: str, payload: dict[str, Any], **headers: st
     )
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_health_and_ready_public(service: TalkToHarnessesService) -> None:
     client = Client()
     health = client.get("/api/v1/health")
@@ -173,7 +173,7 @@ def test_health_and_ready_public(service: TalkToHarnessesService) -> None:
     assert body == {"ready": False, "reason": "not_ready"}
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_ready_true_with_worker_and_fresh_probe(service: TalkToHarnessesService) -> None:
     service._readiness.notify_success(_now())  # type: ignore[attr-defined]
 
@@ -183,7 +183,7 @@ def test_ready_true_with_worker_and_fresh_probe(service: TalkToHarnessesService)
     assert ready.json() == {"ready": True, "reason": "ready"}
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_harnesses_require_auth(service: TalkToHarnessesService) -> None:
     client = Client()
     res = client.get("/api/v1/harnesses")
@@ -192,7 +192,7 @@ def test_harnesses_require_auth(service: TalkToHarnessesService) -> None:
     assert res.json()["code"] == "authentication_failed"
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_create_harness_and_conversation(service: TalkToHarnessesService, auth_header: str) -> None:
     client = Client()
     create = _post_json(
@@ -234,7 +234,7 @@ def test_create_harness_and_conversation(service: TalkToHarnessesService, auth_h
     assert "executable_path" not in fetched.json()["configuration"]
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_list_conversations_filters_by_ids(
     service: TalkToHarnessesService, auth_header: str
 ) -> None:
@@ -252,7 +252,7 @@ def test_list_conversations_filters_by_ids(
             ids.append(snap.detail.conversation.id)
         return ids
 
-    one, two, three = asyncio.run(setup())
+    one, two, three = async_to_sync(setup)()
     client = Client()
     listed = client.get(
         "/api/v1/conversations",
@@ -283,13 +283,13 @@ def test_list_conversations_filters_by_ids(
     assert too_many.json()["code"] == "invalid_state"
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_turns_query_and_conversation_usage_routes(
     service: TalkToHarnessesService, auth_header: str, user: Any, conversation_id: UUID
 ) -> None:
     owner = owner_id_for_user(user)
-    asyncio.run(
-        service.submit_turn(owner, conversation_id, prompt="Hello there", idempotency_key="q1")
+    async_to_sync(service.submit_turn)(
+        owner, conversation_id, prompt="Hello there", idempotency_key="q1"
     )
     version = ConversationAggregate.objects.get(conversation_id=conversation_id).version
     client = Client()
@@ -490,7 +490,7 @@ def test_create_harness_keeps_an_isolation_key_with_a_sandbox_policy(
     assert fetched.json()["configuration"]["isolation_key"] == "person-1"
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_harness_models_returns_persisted_probe_models(
     service: TalkToHarnessesService, auth_header: str
 ) -> None:
@@ -515,7 +515,7 @@ def test_harness_models_returns_persisted_probe_models(
         )
         return harness.id
 
-    harness_id = asyncio.run(setup())
+    harness_id = async_to_sync(setup)()
     response = Client().get(
         f"/api/v1/harnesses/{harness_id}/models",
         HTTP_AUTHORIZATION=auth_header,
@@ -534,7 +534,7 @@ def test_harness_models_returns_persisted_probe_models(
     ]
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_delete_idle_harness(service: TalkToHarnessesService, auth_header: str) -> None:
     client = Client()
     created = _post_json(
@@ -560,7 +560,7 @@ def test_delete_idle_harness(service: TalkToHarnessesService, auth_header: str) 
     assert missing.status_code == 404
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_delete_harness_with_active_turn_returns_conflict(
     service: TalkToHarnessesService, auth_header: str
 ) -> None:
@@ -601,7 +601,7 @@ def test_delete_harness_with_active_turn_returns_conflict(
     assert deleted.json()["code"] == "harness_in_use"
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_submit_turn_requires_idempotency_key(auth_header: str, conversation_id: UUID) -> None:
     client = Client()
     cid = conversation_id
@@ -625,7 +625,7 @@ def test_submit_turn_requires_idempotency_key(auth_header: str, conversation_id:
     assert body["command"]["idempotency_key"] == "k1"
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_submit_turn_is_refused_while_worker_is_not_ready(
     service: TalkToHarnessesService, auth_header: str, conversation_id: UUID
 ) -> None:
@@ -645,7 +645,7 @@ def test_submit_turn_is_refused_while_worker_is_not_ready(
     assert refused.json()["code"] == "worker_unavailable"
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_switch_harness_accepts_command(service: TalkToHarnessesService, auth_header: str) -> None:
     client = Client()
     user = authenticate_bearer_sync(auth_header)
@@ -671,7 +671,7 @@ def test_switch_harness_accepts_command(service: TalkToHarnessesService, auth_he
         snap = await service.create_conversation(owner, source.id)
         return snap.detail.conversation.id, target.id
 
-    cid, target_id = asyncio.run(setup())
+    cid, target_id = async_to_sync(setup)()
 
     missing = _post_json(
         client,
@@ -694,7 +694,7 @@ def test_switch_harness_accepts_command(service: TalkToHarnessesService, auth_he
     assert body["status"] == "accepted"
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_refresh_sandbox_policy_route(
     service: TalkToHarnessesService, auth_header: str, tmp_path: Path
 ) -> None:
@@ -720,21 +720,19 @@ def test_refresh_sandbox_policy_route(
         snap = await service.create_conversation(owner, harness.id)
         return snap.detail.conversation.id, first.ref.id
 
-    cid, policy_id = asyncio.run(setup())
+    cid, policy_id = async_to_sync(setup)()
     path = f"/api/v1/conversations/{cid}/sandbox-policy/refresh"
 
     current = client.post(path, HTTP_AUTHORIZATION=auth_header, HTTP_IDEMPOTENCY_KEY="r-1")
     assert current.status_code == 204, current.content
 
-    asyncio.run(
-        service.save_sandbox_policy(
-            owner,
-            policy_id,
-            SaveSandboxPolicy(
-                policy=SandboxPolicy(project_root=str(tmp_path), read_only_roots=(str(tmp_path),)),
-                expected_revision=1,
-            ),
-        )
+    async_to_sync(service.save_sandbox_policy)(
+        owner,
+        policy_id,
+        SaveSandboxPolicy(
+            policy=SandboxPolicy(project_root=str(tmp_path), read_only_roots=(str(tmp_path),)),
+            expected_revision=1,
+        ),
     )
     accepted = client.post(path, HTTP_AUTHORIZATION=auth_header, HTTP_IDEMPOTENCY_KEY="r-2")
     assert accepted.status_code == 202, accepted.content
@@ -742,7 +740,7 @@ def test_refresh_sandbox_policy_route(
     assert accepted.json()["status"] == "accepted"
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_token_rotate_and_revoke(service: TalkToHarnessesService, user: Any) -> None:
     client = Client()
     token = issue_token_sync(user)
@@ -758,7 +756,7 @@ def test_token_rotate_and_revoke(service: TalkToHarnessesService, user: Any) -> 
     assert revoked.status_code == 204
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_sse_headers_and_sync_frame(auth_header: str, conversation_id: UUID) -> None:
     client = Client()
     cid = conversation_id
@@ -779,7 +777,7 @@ def test_sse_headers_and_sync_frame(auth_header: str, conversation_id: UUID) -> 
     assert res["X-Accel-Buffering"] == "no"
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_close_runtime_route(
     service: TalkToHarnessesService, auth_header: str, user: Any, conversation_id: UUID
 ) -> None:
@@ -799,18 +797,18 @@ def test_close_runtime_route(
     assert invalid.status_code == 422, invalid.content
 
     # A queued turn counts as busy: the runtime is about to be needed.
-    asyncio.run(service.submit_turn(owner, conversation_id, prompt="go", idempotency_key="s1"))
+    async_to_sync(service.submit_turn)(owner, conversation_id, prompt="go", idempotency_key="s1")
     busy = client.post(path, HTTP_AUTHORIZATION=auth_header)
     assert busy.status_code == 409, busy.content
     assert busy.json()["code"] == "conversation_busy"
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_turn_model_calls_route(
     service: TalkToHarnessesService, auth_header: str, user: Any, conversation_id: UUID
 ) -> None:
     owner = owner_id_for_user(user)
-    asyncio.run(service.submit_turn(owner, conversation_id, prompt="Hi", idempotency_key="m1"))
+    async_to_sync(service.submit_turn)(owner, conversation_id, prompt="Hi", idempotency_key="m1")
     turn = TurnRecord.objects.get(conversation_id=conversation_id)
     path = f"/api/v1/conversations/{conversation_id}/turns/{turn.turn_id}/model-calls"
     client = Client()

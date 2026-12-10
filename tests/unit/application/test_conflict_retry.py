@@ -29,6 +29,16 @@ from talktoharnesses.domain.events import ConversationEvent
 from talktoharnesses.domain.transitions import start_turn, submit_turn
 
 
+@pytest.fixture(autouse=True)
+def _no_conflict_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip real backoff sleeps; tests asserting the schedule patch ``asyncio.sleep`` themselves."""
+
+    async def _no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(conflict_retry.asyncio, "sleep", _no_sleep)
+
+
 def _now() -> datetime:
     return datetime(2026, 8, 8, 15, 0, 0, tzinfo=UTC)
 

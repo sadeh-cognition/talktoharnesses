@@ -29,7 +29,7 @@ def _lease(ids: list[UUID], worker: str, fence: int, expires_at: datetime) -> No
     )
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_lease_renewal_reports_lost_and_renews_the_rest_in_fixed_statements() -> None:
     persistence = DjangoPersistence()
     now = datetime.now(UTC)
@@ -84,7 +84,7 @@ def test_lease_renewal_reports_lost_and_renews_the_rest_in_fixed_statements() ->
     assert '."state"' not in idle_statements[0]
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_claiming_several_commands_of_one_conversation_shares_one_fence() -> None:
     persistence = DjangoPersistence()
     state = idle_state("o")
@@ -110,7 +110,7 @@ def test_claiming_several_commands_of_one_conversation_shares_one_fence() -> Non
     assert (aggregate.runtime_worker_id, aggregate.runtime_fence) == ("w", 1)
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_settling_many_commands_takes_one_read_and_one_write() -> None:
     persistence = DjangoPersistence()
     state = idle_state("o")
@@ -171,7 +171,7 @@ def test_settling_many_commands_takes_one_read_and_one_write() -> None:
     assert {rows[c.id].status for c in unchanged} == {CommandStatus.ACCEPTED.value}
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_soft_delete_purge_applies_each_owners_retention() -> None:
     persistence = DjangoPersistence()
     now = datetime.now(UTC)
@@ -196,7 +196,7 @@ def test_soft_delete_purge_applies_each_owners_retention() -> None:
     assert remaining == {"year", "default-new", "live"}
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_retention_preview_counts_expired_turns_per_conversation() -> None:
     persistence = DjangoPersistence()
     now = datetime.now(UTC)
@@ -242,7 +242,7 @@ def test_retention_preview_counts_expired_turns_per_conversation() -> None:
     assert "EXISTS" in state_read.upper()
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_prune_candidates_are_the_conversations_holding_expired_turns() -> None:
     from talktoharnesses.application.retention import DEFAULT_RETENTION_MONTHS, months_before
 
@@ -311,7 +311,7 @@ def test_prune_candidates_are_the_conversations_holding_expired_turns() -> None:
     assert not [q for q in queries.captured_queries if '."state"' in q["sql"]]
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_prune_candidates_skips_policy_subqueries_when_only_default_is_in_use() -> None:
     from talktoharnesses.application.retention import DEFAULT_RETENTION_MONTHS, months_before
 

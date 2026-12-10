@@ -4,6 +4,7 @@ set -euo pipefail
 
 UV_VERSION="${UV_VERSION:-0.12.3}"
 PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
+TTH_PYTEST_WORKERS="${TTH_PYTEST_WORKERS:-4}"
 
 ci_setup() {
   local extras="${1:-django}"
@@ -26,19 +27,27 @@ ci_static() {
   uv run python scripts/render_dockerfiles.py --check
 }
 
-ci_coverage() {
-  # Live suites are opt-in. Performance has its own CI gate and its repeated
-  # warmups/samples should not delay the coverage gate.
+ci_test() {
+  # Fast non-live root suite (no coverage overhead). Live suites are opt-in;
+  # performance and packaging have their own CI gates.
   uv run pytest \
     -n auto \
-    --maxprocesses=4 \
+    --maxprocesses="${TTH_PYTEST_WORKERS}" \
     --dist=worksteal \
     --ignore=tests/live \
     --ignore=tests/performance \
-    --cov=talktoharnesses \
-    --cov-report=term-missing \
+    --ignore=tests/test_packaging.py \
     "$@" \
     -q --tb=short
+}
+
+ci_coverage() {
+  # Packaging exercises everything in subprocesses and contributes no coverage
+  # here; it runs in ci_build.
+  ci_test \
+    --cov=talktoharnesses \
+    --cov-report=term-missing \
+    "$@"
 }
 
 ci_providers() {
@@ -46,7 +55,7 @@ ci_providers() {
   # the proxy-side adapter/remote contract suites.
   uv run pytest \
     -n auto \
-    --maxprocesses=4 \
+    --maxprocesses="${TTH_PYTEST_WORKERS}" \
     --dist=worksteal \
     tests/contract \
     tests/unit/remote \
@@ -57,7 +66,7 @@ ci_postgres() {
   # Each xdist worker gets its own test database.
   uv run pytest \
     -n auto \
-    --maxprocesses=4 \
+    --maxprocesses="${TTH_PYTEST_WORKERS}" \
     --dist=worksteal \
     tests/test_django_persistence.py \
     tests/test_phase8_persistence.py \

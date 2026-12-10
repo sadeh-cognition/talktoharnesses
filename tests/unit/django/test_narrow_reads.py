@@ -34,7 +34,7 @@ def _reads_state(queries: CaptureQueriesContext) -> list[str]:
     ]
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_a_commit_rewrites_the_state_blob_without_reading_it() -> None:
     from uuid import uuid4
 
@@ -50,7 +50,7 @@ def test_a_commit_rewrites_the_state_blob_without_reading_it() -> None:
     assert not [sql for sql in _statements(queries) if "talktoharnesses_binding" in sql]
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_listing_and_search_read_shell_columns_and_the_snippet() -> None:
     persistence = DjangoPersistence()
     state = idle_state("owner")
@@ -81,7 +81,7 @@ def test_listing_and_search_read_shell_columns_and_the_snippet() -> None:
     ]
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_tool_reads_leave_the_full_output_behind() -> None:
     persistence = DjangoPersistence()
     state = idle_state("owner")
@@ -104,7 +104,7 @@ def test_tool_reads_leave_the_full_output_behind() -> None:
     assert not [sql for sql in _statements(queries) if "full_output" in sql]
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_lease_release_reads_lease_columns_only() -> None:
     persistence = DjangoPersistence()
     state = idle_state("owner")
@@ -128,7 +128,7 @@ def test_lease_release_reads_lease_columns_only() -> None:
     assert _reads_state(queries) == []
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_subsecond_lease_acquired_by_db_now_passes_fenced_commit() -> None:
     """``_db_now()`` and ``Now()`` must agree on sub-second precision so a short
     lease does not appear immediately expired on SQLite."""
@@ -162,7 +162,7 @@ def test_subsecond_lease_acquired_by_db_now_passes_fenced_commit() -> None:
     )
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_purging_soft_deleted_conversations_leaves_their_state_unread() -> None:
     persistence = DjangoPersistence()
     state = idle_state("owner")
@@ -189,7 +189,7 @@ def test_purging_soft_deleted_conversations_leaves_their_state_unread() -> None:
     ]
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_pruning_expired_history_leaves_deleted_row_json_unread() -> None:
     from talktoharnesses.django.models import CommandRecord, TurnRecord
 

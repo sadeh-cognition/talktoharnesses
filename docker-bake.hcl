@@ -11,6 +11,7 @@
 variable "TAG" { default = "latest" }
 variable "HOST_UID" { default = "1000" }
 variable "HOST_GID" { default = "1000" }
+variable "GHA_CACHE" { default = "0" }
 
 group "default" {
   targets = ["split", "gateway"]
@@ -25,16 +26,20 @@ target "split" {
   contexts = { tth_types = "tth-types" }
   // Lets the proxy remove the untagged images a rebuild leaves behind
   // (remote/custom_images.collect_garbage).
-  labels   = { "tth.image" = "base" }
+  labels     = { "tth.image" = "base" }
+  cache-from = GHA_CACHE == "1" ? ["type=gha,scope=tth-${kind}"] : []
+  cache-to   = GHA_CACHE == "1" ? ["type=gha,mode=max,scope=tth-${kind}"] : []
 }
 
 
 target "gateway" {
-  context = "."
+  context    = "."
   dockerfile = "deploy/gateway.Dockerfile"
-  tags = ["tth-policy-gateway:${TAG}"]
-  args = { UID = HOST_UID, GID = HOST_GID }
-  labels = { "tth.image" = "gateway" }
+  tags       = ["tth-policy-gateway:${TAG}"]
+  args       = { UID = HOST_UID, GID = HOST_GID }
+  labels     = { "tth.image" = "gateway" }
+  cache-from = GHA_CACHE == "1" ? ["type=gha,scope=tth-gateway"] : []
+  cache-to   = GHA_CACHE == "1" ? ["type=gha,mode=max,scope=tth-gateway"] : []
 }
 
 // The proxy itself as a container (deploy/proxy.Dockerfile, see deploy/README.md),
@@ -45,4 +50,6 @@ target "proxy" {
   context    = "."
   dockerfile = "deploy/proxy.Dockerfile"
   tags       = ["tth-proxy:${TAG}"]
+  cache-from = GHA_CACHE == "1" ? ["type=gha,scope=tth-proxy"] : []
+  cache-to   = GHA_CACHE == "1" ? ["type=gha,mode=max,scope=tth-proxy"] : []
 }

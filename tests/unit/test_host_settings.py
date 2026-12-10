@@ -2,8 +2,9 @@
 the database (``TTH_DATABASE_URL``, else the SQLite ``TTH_DB_PATH``), from the env file
 they share with agentbahn.
 
-Each case imports ``host.settings`` in a subprocess: the module loads an env
-file into ``os.environ`` and configures logging at import time.
+Resolution rules are tested directly against ``host.config``; two subprocess
+smoke tests verify the import-time wiring of ``host.settings`` (``load_dotenv``,
+root refusal before log creation, and exported Django settings).
 """
 
 from __future__ import annotations
@@ -16,17 +17,24 @@ from pathlib import Path
 
 import pytest
 from django.core.exceptions import ImproperlyConfigured
+from host.config import (
+    DEFAULT_JWT_SIGNING_KEY,
+    DEFAULT_SECRET_KEY,
+    load_host_config,
+    refuse_root_in_service_data,
+    resolve_env_file,
+)
 
 from talktoharnesses.django.database_url import postgres_database
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+HOST_DIR = REPO_ROOT / "host"
 
 _PRINT_SETTINGS = (
     "import json, host.settings as s\n"
     "print(json.dumps({'secret': s.SECRET_KEY, 'jwt': s.TALKTOHARNESSES_JWT_SIGNING_KEY,"
-    " 'ttl_days': s.TALKTOHARNESSES_TOKEN_TTL.days}))\n"
+    " 'ttl_days': s.TALKTOHARNESSES_TOKEN_TTL.days, 'db': s.DATABASES['default']}))\n"
 )
-_PRINT_DATABASE = "import json, host.settings as s\nprint(json.dumps(s.DATABASES['default']))\n"
 _NAMES = (
     "TTH_DATABASE_URL",
     "TTH_DB_PATH",
@@ -40,8 +48,8 @@ _NAMES = (
 )
 
 
-def _settings(
-    tmp_path: Path, *, prelude: str = "", script: str = _PRINT_SETTINGS, **overrides: str
+def _settings_subprocess(
+    tmp_path: Path, *, prelude: str = "", **overrides: str
 ) -> subprocess.CompletedProcess[str]:
     env_file = tmp_path / "empty.env"
     env_file.touch()
@@ -55,7 +63,7 @@ def _settings(
         }
     )
     return subprocess.run(
-        [sys.executable, "-c", prelude + script],
+        [sys.executable, "-c", prelude + _PRINT_SETTINGS],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
@@ -64,18 +72,35 @@ def _settings(
     )
 
 
-def _values(result: subprocess.CompletedProcess[str]) -> dict[str, object]:
+def test_host_settings_module_import_smoke(tmp_path: Path) -> None:
+    """Import ``host.settings`` end-to-end, verifying ``AGENTBAHN_ENV_FILE`` loading."""
+    env_file = tmp_path / "agentbahn.env"
+    env_file.write_text("TTH_SECRET_KEY=from-agentbahn-env\n")
+    result = _settings_subprocess(
+        tmp_path,
+        TTH_ENV_FILE="",
+        AGENTBAHN_ENV_FILE=str(env_file),
+        TTH_DB_PATH=str(tmp_path / "tth.sqlite3"),
+    )
     assert result.returncode == 0, result.stderr
-    return json.loads(result.stdout.strip().splitlines()[-1])
-
-
-def test_local_defaults_without_configuration(tmp_path: Path) -> None:
-    values = _values(_settings(tmp_path))
-    assert values == {
-        "secret": "local-talktoharnesses-host-secret-key-not-for-production",
-        "jwt": "local-talktoharnesses-jwt-signing-key-32b",
-        "ttl_days": 30,
+    values = json.loads(result.stdout.strip().splitlines()[-1])
+    assert values["secret"] == "from-agentbahn-env"
+    assert values["jwt"] == DEFAULT_JWT_SIGNING_KEY
+    assert values["ttl_days"] == 30
+    assert values["db"] == {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": str(tmp_path / "tth.sqlite3"),
+        "OPTIONS": {"transaction_mode": "IMMEDIATE"},
     }
+
+
+def test_local_defaults_without_configuration() -> None:
+    cfg = load_host_config({}, base_dir=HOST_DIR)
+    assert (cfg.secret_key, cfg.jwt_signing_key, cfg.token_ttl.days) == (
+        DEFAULT_SECRET_KEY,
+        DEFAULT_JWT_SIGNING_KEY,
+        30,
+    )
 
 
 def test_secret_files_win_over_plain_variables(tmp_path: Path) -> None:
@@ -84,22 +109,22 @@ def test_secret_files_win_over_plain_variables(tmp_path: Path) -> None:
     jwt = tmp_path / "jwt"
     jwt.write_text("file-jwt-signing-key-with-32-bytes-at-least\n")
 
-    values = _values(
-        _settings(
-            tmp_path,
-            TTH_SECRET_KEY="plain-secret",
-            TTH_SECRET_KEY_FILE=str(secret),
-            TALKTOHARNESSES_JWT_SIGNING_KEY="plain-jwt",
-            TALKTOHARNESSES_JWT_SIGNING_KEY_FILE=str(jwt),
-            TALKTOHARNESSES_TOKEN_TTL_DAYS="90",
-        )
+    cfg = load_host_config(
+        {
+            "TTH_SECRET_KEY": "plain-secret",
+            "TTH_SECRET_KEY_FILE": str(secret),
+            "TALKTOHARNESSES_JWT_SIGNING_KEY": "plain-jwt",
+            "TALKTOHARNESSES_JWT_SIGNING_KEY_FILE": str(jwt),
+            "TALKTOHARNESSES_TOKEN_TTL_DAYS": "90",
+        },
+        base_dir=HOST_DIR,
     )
 
-    assert values == {
-        "secret": "file-secret-key",
-        "jwt": "file-jwt-signing-key-with-32-bytes-at-least",
-        "ttl_days": 90,
-    }
+    assert (cfg.secret_key, cfg.jwt_signing_key, cfg.token_ttl.days) == (
+        "file-secret-key",
+        "file-jwt-signing-key-with-32-bytes-at-least",
+        90,
+    )
 
 
 def test_generated_secrets_apply_only_when_nothing_is_configured(tmp_path: Path) -> None:
@@ -108,13 +133,13 @@ def test_generated_secrets_apply_only_when_nothing_is_configured(tmp_path: Path)
     (generated / "TTH_SECRET_KEY").write_text("generated-secret\n")
     (generated / "TALKTOHARNESSES_JWT_SIGNING_KEY").write_text("generated-jwt-key\n")
 
-    values = _values(
-        _settings(tmp_path, TTH_SECRETS_DIR=str(generated), TTH_SECRET_KEY="plain-secret")
+    cfg = load_host_config(
+        {"TTH_SECRETS_DIR": str(generated), "TTH_SECRET_KEY": "plain-secret"}, base_dir=HOST_DIR
     )
 
-    assert values["secret"] == "plain-secret" and values["jwt"] == "generated-jwt-key"
-    missing = _values(_settings(tmp_path, TTH_SECRETS_DIR=str(tmp_path / "absent")))
-    assert missing["jwt"] == "local-talktoharnesses-jwt-signing-key-32b"
+    assert cfg.secret_key == "plain-secret" and cfg.jwt_signing_key == "generated-jwt-key"
+    missing = load_host_config({"TTH_SECRETS_DIR": str(tmp_path / "absent")}, base_dir=HOST_DIR)
+    assert missing.jwt_signing_key == DEFAULT_JWT_SIGNING_KEY
 
 
 def test_blank_variables_count_as_unset(tmp_path: Path) -> None:
@@ -123,49 +148,47 @@ def test_blank_variables_count_as_unset(tmp_path: Path) -> None:
     generated.mkdir()
     (generated / "TTH_SECRET_KEY").write_text("generated-secret\n")
 
-    values = _values(
-        _settings(
-            tmp_path,
-            TTH_SECRETS_DIR=str(generated),
-            TTH_SECRET_KEY="",
-            TTH_SECRET_KEY_FILE=" ",
-            TALKTOHARNESSES_JWT_SIGNING_KEY="  ",
-            TALKTOHARNESSES_TOKEN_TTL_DAYS="",
-        )
+    cfg = load_host_config(
+        {
+            "TTH_SECRETS_DIR": str(generated),
+            "TTH_SECRET_KEY": "",
+            "TTH_SECRET_KEY_FILE": " ",
+            "TALKTOHARNESSES_JWT_SIGNING_KEY": "  ",
+            "TALKTOHARNESSES_TOKEN_TTL_DAYS": "",
+        },
+        base_dir=HOST_DIR,
     )
 
-    assert values == {
-        "secret": "generated-secret",
-        "jwt": "local-talktoharnesses-jwt-signing-key-32b",
-        "ttl_days": 30,
-    }
+    assert (cfg.secret_key, cfg.jwt_signing_key, cfg.token_ttl.days) == (
+        "generated-secret",
+        DEFAULT_JWT_SIGNING_KEY,
+        30,
+    )
 
 
 def test_production_refuses_the_local_development_keys(tmp_path: Path) -> None:
     """A container started without root generates no keys; it must not run on known ones."""
-    result = _settings(tmp_path, TTH_DEBUG="0", TTH_SECRETS_DIR=str(tmp_path / "absent"))
+    with pytest.raises(
+        ImproperlyConfigured, match="TTH_SECRET_KEY is not configured and TTH_DEBUG is off"
+    ) as raised:
+        load_host_config(
+            {"TTH_DEBUG": "0", "TTH_SECRETS_DIR": str(tmp_path / "absent")}, base_dir=HOST_DIR
+        )
+    assert f"generate {tmp_path / 'absent'}/TTH_SECRET_KEY" in str(raised.value)
 
-    assert result.returncode != 0
-    assert "ImproperlyConfigured: TTH_SECRET_KEY is not configured and TTH_DEBUG is off" in (
-        result.stderr
+    cfg = load_host_config(
+        {"TTH_DEBUG": "0", "TTH_SECRET_KEY": "s", "TALKTOHARNESSES_JWT_SIGNING_KEY": "j"},
+        base_dir=HOST_DIR,
     )
-    assert f"generate {tmp_path / 'absent'}/TTH_SECRET_KEY" in result.stderr
-    configured = _settings(
-        tmp_path, TTH_DEBUG="0", TTH_SECRET_KEY="s", TALKTOHARNESSES_JWT_SIGNING_KEY="j"
-    )
-    # Plain variables apply without files.
-    values = _values(configured)
-    assert values["secret"] == "s" and values["jwt"] == "j"
+    assert cfg.debug is False and cfg.secret_key == "s" and cfg.jwt_signing_key == "j"
 
 
 @pytest.mark.parametrize(
     ("raw", "error"), [("thirty", "must be a whole number"), ("0", "must be positive")]
 )
-def test_invalid_token_lifetime_fails_clearly(tmp_path: Path, raw: str, error: str) -> None:
-    result = _settings(tmp_path, TALKTOHARNESSES_TOKEN_TTL_DAYS=raw)
-
-    assert result.returncode != 0
-    assert f"ImproperlyConfigured: TALKTOHARNESSES_TOKEN_TTL_DAYS {error}" in result.stderr
+def test_invalid_token_lifetime_fails_clearly(raw: str, error: str) -> None:
+    with pytest.raises(ImproperlyConfigured, match=f"TALKTOHARNESSES_TOKEN_TTL_DAYS {error}"):
+        load_host_config({"TALKTOHARNESSES_TOKEN_TTL_DAYS": raw}, base_dir=HOST_DIR)
 
 
 @pytest.mark.parametrize("content", [None, "  \n"])
@@ -174,47 +197,48 @@ def test_missing_or_empty_secret_file_fails_loudly(tmp_path: Path, content: str 
     if content is not None:
         path.write_text(content)
 
-    result = _settings(tmp_path, TTH_SECRET_KEY_FILE=str(path))
-
-    assert result.returncode != 0
-    assert "ImproperlyConfigured: TTH_SECRET_KEY_FILE" in result.stderr
     expected = "is empty" if content is not None else "cannot be read"
-    assert expected in result.stderr
+    with pytest.raises(ImproperlyConfigured, match=f"TTH_SECRET_KEY_FILE.*{expected}"):
+        load_host_config({"TTH_SECRET_KEY_FILE": str(path)}, base_dir=HOST_DIR)
 
 
 def test_agentbahn_env_file_override_is_shared(tmp_path: Path) -> None:
     env_file = tmp_path / "agentbahn.env"
-    env_file.write_text("TTH_SECRET_KEY=from-agentbahn-env\n")
+    tth_env = tmp_path / "tth.env"
 
-    values = _values(_settings(tmp_path, TTH_ENV_FILE="", AGENTBAHN_ENV_FILE=str(env_file)))
-
-    assert values["secret"] == "from-agentbahn-env"
-    # TTH_ENV_FILE still wins over agentbahn's override.
-    assert _values(_settings(tmp_path, AGENTBAHN_ENV_FILE=str(env_file)))["secret"] == (
-        "local-talktoharnesses-host-secret-key-not-for-production"
+    assert resolve_env_file({"AGENTBAHN_ENV_FILE": str(env_file)}, base_dir=HOST_DIR) == env_file
+    assert (
+        resolve_env_file(
+            {"TTH_ENV_FILE": str(tth_env), "AGENTBAHN_ENV_FILE": str(env_file)}, base_dir=HOST_DIR
+        )
+        == tth_env
     )
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="needs a data directory root does not own")
 def test_root_is_refused_over_the_service_users_data(tmp_path: Path) -> None:
     """``docker exec`` runs as root; files it created would lock the server out."""
+    with pytest.raises(
+        ImproperlyConfigured,
+        match=f"running as root, but {tmp_path} \\(TTH_DB_PATH\\) belongs to uid",
+    ):
+        refuse_root_in_service_data({"TTH_DB_PATH": str(tmp_path / "db.sqlite3")}, euid=0)
+
+    # Without a service-owned path there is nothing to protect.
+    absent = tmp_path / "absent"
+    refuse_root_in_service_data(
+        {"TTH_DB_PATH": str(absent / "db.sqlite3"), "TTH_LOG_FILE": str(absent / "tth.log")},
+        euid=0,
+    )
+
+    # Subprocess check: host.settings refuses root before configure_logging creates TTH_LOG_FILE.
     as_root = "import os\nos.geteuid = lambda: 0\n"
-
-    result = _settings(tmp_path, prelude=as_root, TTH_DB_PATH=str(tmp_path / "db.sqlite3"))
-
+    result = _settings_subprocess(
+        tmp_path, prelude=as_root, TTH_DB_PATH=str(tmp_path / "db.sqlite3")
+    )
     assert result.returncode != 0
     assert f"running as root, but {tmp_path} (TTH_DB_PATH) belongs to uid" in result.stderr
     assert not (tmp_path / "tth.log").exists()
-    # Without a service-owned path there is nothing to protect.
-    absent = tmp_path / "absent"
-    assert _values(
-        _settings(
-            tmp_path,
-            prelude=as_root,
-            TTH_DB_PATH=str(absent / "db.sqlite3"),
-            TTH_LOG_FILE=str(absent / "tth.log"),
-        )
-    )
 
 
 @pytest.mark.parametrize("url", [None, "", "  "])
@@ -223,7 +247,7 @@ def test_sqlite_stays_the_default_database(tmp_path: Path, url: str | None) -> N
     if url is not None:
         overrides["TTH_DATABASE_URL"] = url
 
-    database = _values(_settings(tmp_path, script=_PRINT_DATABASE, **overrides))
+    database = load_host_config(overrides, base_dir=HOST_DIR).database
 
     assert database == {
         "ENGINE": "django.db.backends.sqlite3",
@@ -232,10 +256,10 @@ def test_sqlite_stays_the_default_database(tmp_path: Path, url: str | None) -> N
     }
 
 
-def test_database_url_selects_postgres(tmp_path: Path) -> None:
+def test_database_url_selects_postgres() -> None:
     url = "postgres://tth:p%40ss%20word@127.0.0.1:5433/talktoharnesses?connect_timeout=10"
 
-    database = _values(_settings(tmp_path, script=_PRINT_DATABASE, TTH_DATABASE_URL=url))
+    database = load_host_config({"TTH_DATABASE_URL": url}, base_dir=HOST_DIR).database
 
     # The SQLite-only transaction_mode stays out of the PostgreSQL options.
     assert database == {
@@ -249,17 +273,13 @@ def test_database_url_selects_postgres(tmp_path: Path) -> None:
     }
 
 
-def test_database_url_with_another_scheme_fails_without_the_password(tmp_path: Path) -> None:
-    result = _settings(
-        tmp_path, script=_PRINT_DATABASE, TTH_DATABASE_URL="mysql://u:hunter2@db/tth"
-    )
-
-    assert result.returncode != 0
-    assert (
-        "ImproperlyConfigured: TTH_DATABASE_URL must start with postgres:// or postgresql://, "
-        "not mysql://"
-    ) in result.stderr
-    assert "hunter2" not in result.stderr
+def test_database_url_with_another_scheme_fails_without_the_password() -> None:
+    with pytest.raises(
+        ImproperlyConfigured,
+        match="TTH_DATABASE_URL must start with postgres:// or postgresql://, not mysql://",
+    ) as raised:
+        load_host_config({"TTH_DATABASE_URL": "mysql://u:hunter2@db/tth"}, base_dir=HOST_DIR)
+    assert "hunter2" not in str(raised.value)
 
 
 def test_postgres_database_maps_every_part() -> None:
