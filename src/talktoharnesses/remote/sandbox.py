@@ -874,32 +874,15 @@ class SandboxManager:
 
     def _ensure_image(self, kind: HarnessKind) -> None:
         """Blocking; builds the split image locally when it is missing."""
-        client = self._docker_client(kind)
-        from docker.errors import DockerException, ImageNotFound
-
-        image = self._image(kind)
-        try:
-            client.images.get(image)
-        except ImageNotFound:
-            logger.info("sandbox image %s not found locally; building it", image)
-            self._build_image(kind)
-        except DockerException as exc:
-            logger.warning("docker image inspection failed for %s: %s", image, exc)
-            raise DomainError(
-                ErrorCode.SANDBOX_UNAVAILABLE,
-                f"docker image inspection failed: {exc}",
-                details={"kind": kind.value, "reason": "docker_unavailable"},
-            ) from exc
+        docker_ops.ensure_base_image(
+            self._docker_client(kind),
+            kind,
+            image_tag=self.config.image_tag,
+            build_timeout=self.config.build_timeout,
+        )
 
     def _resolve_build_root(self, kind: HarnessKind) -> Path:
         return docker_ops.resolve_build_root(kind)
-
-    def _build_image(self, kind: HarnessKind) -> None:
-        """Blocking; builds the split image from the repo's per-kind context."""
-        root = self._resolve_build_root(kind)
-        docker_ops.build_image(
-            kind, self._image(kind), root=root, timeout=self.config.build_timeout
-        )
 
     def _ensure_container(self, kind: HarnessKind, token: str) -> None:
         """Blocking docker-py path; always called via asyncio.to_thread."""

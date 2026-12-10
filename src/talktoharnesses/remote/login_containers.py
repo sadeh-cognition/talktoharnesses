@@ -24,8 +24,7 @@ import tarfile
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, cast
 
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import HarnessKind
 
 from talktoharnesses.remote import docker_ops
 from talktoharnesses.remote.managed_logins import MAX_LOGIN_BYTES
@@ -208,6 +207,7 @@ class DockerLoginContainers:
         ]
         try:
             container = self._create(client, kind, image, command, tty=True)
+            stream: Any = None
             try:
                 stream = container.attach_socket(
                     params={"stdin": 1, "stdout": 1, "stderr": 1, "stream": 1}
@@ -215,6 +215,9 @@ class DockerLoginContainers:
                 container.start()
                 container.resize(height=rows, width=columns)
             except BaseException:
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
                 _remove(container)
                 raise
         except DockerException as exc:
@@ -234,8 +237,8 @@ class DockerLoginContainers:
             "target.mkdir(parents=True, exist_ok=True)\n"
             f"descriptor = os.open(target / {spec.target_filename!r}, "
             "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
-            f"os.write(descriptor, sys.stdin.buffer.read({len(login)}))\n"
-            "os.close(descriptor)\n"
+            "with os.fdopen(descriptor, 'wb') as stream:\n"
+            f"    stream.write(sys.stdin.buffer.read({len(login)}))\n"
             f"os.execv(sys.executable, [sys.executable, '-m', {login_module(kind)!r}, 'logout'])\n"
         )
         client = self._client(kind)
@@ -243,12 +246,16 @@ class DockerLoginContainers:
         command = ["timeout", "--signal=KILL", str(_LOGOUT_SECONDS), _PYTHON, "-c", script]
         try:
             container = self._create(client, kind, image, command, tty=False)
+            stream: Any = None
             try:
                 stream = container.attach_socket(params={"stdin": 1, "stream": 1})
                 container.start()
                 getattr(stream, "_sock", stream).sendall(login)
                 status = container.wait(timeout=_LOGOUT_SECONDS + 30)["StatusCode"]
             finally:
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
                 _remove(container)
         except DockerException as exc:
             raise docker_ops.docker_failure(exc, name=f"logout of {kind.value}", kind=kind) from exc
@@ -268,26 +275,12 @@ class DockerLoginContainers:
 
     def _image(self, client: Any, kind: HarnessKind) -> str:
         """Blocking; the kind's split image, built first when it is missing."""
-        from docker.errors import DockerException, ImageNotFound
-
-        image = docker_ops.base_image(kind, self.config.image_tag)
-        try:
-            client.images.get(image)
-        except ImageNotFound:
-            logger.info("sandbox image %s not found locally; building it for a login", image)
-            docker_ops.build_image(
-                kind,
-                image,
-                root=docker_ops.resolve_build_root(kind),
-                timeout=self.config.build_timeout,
-            )
-        except DockerException as exc:
-            raise DomainError(
-                ErrorCode.SANDBOX_UNAVAILABLE,
-                f"docker image inspection failed: {exc}",
-                details={"kind": kind.value, "reason": "docker_unavailable"},
-            ) from exc
-        return image
+        return docker_ops.ensure_base_image(
+            client,
+            kind,
+            image_tag=self.config.image_tag,
+            build_timeout=self.config.build_timeout,
+        )
 
     def _create(
         self, client: Any, kind: HarnessKind, image: str, command: list[str], *, tty: bool

@@ -287,6 +287,7 @@ def test_logout_runs_on_a_copy_of_the_login_sent_through_stdin(client: FakeClien
 
     container = client.created[0]
     assert container.far.recv(1000) == login
+    assert container.stream.fileno() == -1
     assert container.events == ["attach", "start", "wait", "remove"]
     assert (container.create["tty"], container.attached) == (False, {"stdin": 1, "stream": 1})
     command = container.create["command"]
@@ -294,6 +295,7 @@ def test_logout_runs_on_a_copy_of_the_login_sent_through_stdin(client: FakeClien
     script = command[5]
     assert "'/home/agent/.codex'" in script and "'auth.json'" in script
     assert f"sys.stdin.buffer.read({len(login)})" in script
+    assert "os.fdopen(descriptor, 'wb')" in script
     assert "'tth_codex.login', 'logout'" in script
     # The login is in no part of the container's configuration.
     assert "secret" not in repr(container.create)

@@ -434,6 +434,15 @@ async def test_a_sign_in_is_refused_where_it_would_not_become_the_login(tmp_path
     assert not status[list(HarnessKind).index(HarnessKind.CODEX)].can_sign_in
     assert status[list(HarnessKind).index(HarnessKind.GROK)].can_sign_in
 
+    api_environ = {"HOME": str(tmp_path / "home"), "OPENAI_API_KEY": "sk-test"}
+    api_config = SandboxConfig.from_env({**api_environ, "TTH_LOGIN_DIR": str(tmp_path / "logins")})
+    with_api_key = LoginFlows(api_config, ScriptedTerminals(), environ=api_environ)
+    with pytest.raises(DomainError) as shadowed:
+        await with_api_key.begin(HarnessKind.CODEX, StartLogin())
+    assert shadowed.value.code is ErrorCode.INVALID_STATE
+    api_status = credential_statuses(api_config, api_environ)
+    assert not api_status[list(HarnessKind).index(HarnessKind.CODEX)].can_sign_in
+
     nowhere = LoginFlows(SandboxConfig(), ScriptedTerminals(), environ={})
     with pytest.raises(DomainError):
         await nowhere.begin(HarnessKind.CODEX, StartLogin())
@@ -548,3 +557,68 @@ def test_plain_text_is_what_a_person_reads() -> None:
     )
 
     assert plain_text(drawn) == "Tip\nvisit: https://a.test/x\none\ntwo … �"
+
+
+async def test_prompt_reading_does_not_resurrect_finished_flow_or_clobber_verifying(
+    host: Host,
+) -> None:
+    flow, terminal = await host.begin(HarnessKind.CODEX)
+    in_parse = threading.Event()
+    release_parse = threading.Event()
+    calls = 0
+
+    def slow_reader(text: str) -> Mapping[str, object] | None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"interaction": _PASTE_CODE}
+        in_parse.set()
+        release_parse.wait(timeout=3)
+        return {"interaction": _PASTE_CODE}
+
+    terminal.reader = slow_reader
+    terminal.say(b"Paste code here\r\n")
+    await host.reaches(flow, "waiting")
+
+    # Trigger a second parse that is still in flight when the user answers.
+    terminal.say(b"still waiting\r\n")
+    await asyncio.to_thread(in_parse.wait, 3)
+
+    answered = await host.flows.answer(
+        flow.kind, flow.id, LoginAnswer(fields={"code": "secret-code"})
+    )
+    assert answered.state == "verifying"
+
+    # Let the stale parse finish; it must not flip verifying back to waiting.
+    release_parse.set()
+    await asyncio.sleep(0.05)
+    assert host.get(flow).state == "verifying"
+
+    # A finished/failed flow cannot be resurrected by a late _apply() after _type().
+    internal = host.flows._flow(flow.kind, flow.id)
+    write_entered = threading.Event()
+    release_write = threading.Event()
+    original_write = terminal.write
+
+    def slow_write(data: bytes) -> None:
+        write_entered.set()
+        release_write.wait(timeout=3)
+        original_write(data)
+
+    terminal.write = slow_write  # type: ignore[method-assign]
+    apply_task = asyncio.create_task(
+        host.flows._apply(
+            internal,
+            terminal,
+            {"input": "\r", "interaction": _DEVICE_CODE},
+            expected_read_from=internal.read_from,
+        )
+    )
+    await asyncio.to_thread(write_entered.wait, 3)
+    host.flows._fail(internal, "expired")
+    release_write.set()
+    await apply_task
+
+    snapshot = host.get(flow)
+    assert (snapshot.state, snapshot.failure, snapshot.interaction) == ("failed", "expired", None)
+    await host.flows.shutdown()

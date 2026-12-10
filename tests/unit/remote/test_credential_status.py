@@ -99,7 +99,11 @@ def test_an_api_key_is_used_over_a_login_and_a_configured_file_is_named(tmp_path
     assert _statuses(environ)[HarnessKind.CODEX].source == "host_login"
 
     with_key = _statuses({**environ, "OPENAI_API_KEY": "sk-test"})[HarnessKind.CODEX]
-    assert (with_key.state, with_key.source) == ("authenticated", "api_key")
+    assert (with_key.state, with_key.source, with_key.can_sign_in) == (
+        "authenticated",
+        "api_key",
+        False,
+    )
 
     elsewhere = _write(tmp_path / "logins" / "codex.json", _CODEX_LOGIN)
     configured = _statuses({**environ, "TTH_SANDBOX_CODEX_AUTH_FILE": str(elsewhere)})

@@ -44,9 +44,10 @@ class CredentialStatus(BaseModel):
     environment variables that hold an API key for it.
 
     ``can_sign_in`` says a sign-in through the API (``tth_types.logins``) would
-    become the kind's login: false where the host keeps no such logins, or its
-    operator fixed the kind's login file. ``has_managed_login`` says such a
-    login is kept, in use or not, and can be removed by signing out.
+    become the kind's login: false where the host keeps no such logins, its
+    operator fixed the kind's login file, or an API key variable overrides it.
+    ``has_managed_login`` says such a login is kept, in use or not, and can be
+    removed by signing out.
     """
 
     model_config = FROZEN

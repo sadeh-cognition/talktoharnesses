@@ -23,7 +23,7 @@ import threading
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -172,6 +172,73 @@ class _Flow:
     def finished(self) -> bool:
         return self.state in ("succeeded", "failed", "cancelled")
 
+    def wake(self) -> None:
+        for waiter in self.waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+
+    def _changed(self) -> None:
+        self.version += 1
+        self.wake()
+
+    def begin_verifying(self, now: float) -> None:
+        self.state = "verifying"
+        self.interaction = None
+        self.read_from = self.output_end
+        self.unread_since = now
+        self._changed()
+
+    def offer_interaction(self, interaction: LoginInteraction, *, expected_read_from: int) -> bool:
+        if (
+            self.finished
+            or self.read_from != expected_read_from
+            or isinstance(self.interaction, TerminalInteraction)
+            or interaction == self.interaction
+        ):
+            return False
+        self.state = "waiting"
+        self.interaction = interaction
+        self._changed()
+        return True
+
+    def offer_terminal(self, *, expected_read_from: int | None = None) -> bool:
+        if self.finished or (
+            expected_read_from is not None and self.read_from != expected_read_from
+        ):
+            return False
+        self.state = "waiting"
+        self.interaction = TerminalInteraction(columns=self.columns, rows=self.rows)
+        self._changed()
+        return True
+
+    def resize_terminal(self, columns: int, rows: int) -> bool:
+        if self.finished:
+            return False
+        self.columns, self.rows = columns, rows
+        self.interaction = TerminalInteraction(columns=columns, rows=rows)
+        self._changed()
+        return True
+
+    def finish(self, state: Literal["succeeded", "cancelled"], now: float) -> bool:
+        if self.finished:
+            return False
+        self.state = state
+        self.interaction = None
+        self.finished_at = now
+        self._changed()
+        return True
+
+    def fail(self, failure: LoginFailure, message: str, now: float) -> bool:
+        if self.finished:
+            return False
+        self.failure = failure
+        self.message = message
+        self.state = "failed"
+        self.interaction = None
+        self.finished_at = now
+        self._changed()
+        return True
+
 
 async def _wait(event: asyncio.Event, timeout: float | None) -> bool:
     """Whether ``event`` was set within ``timeout`` seconds (``None`` waits on)."""
@@ -232,8 +299,7 @@ class LoginFlows:
         await asyncio.gather(*tasks, return_exceptions=True)
         # A flow whose task never got to run was not told it ended.
         for flow in self._flows.values():
-            if not flow.finished:
-                self._fail(flow, "interrupted")
+            self._fail(flow, "interrupted")
             await self._close(flow)
 
     # ------------------------------------------------------------------
@@ -294,19 +360,13 @@ class LoginFlows:
             values = [answer.fields[name] for name in names]
             if any(not value or not value.isprintable() for value in values):
                 raise DomainError(ErrorCode.INVALID_STATE, "a field value is one line of text")
-            flow.state = "verifying"
-            flow.interaction = None
-            flow.read_from = flow.output_end
-            flow.unread_since = asyncio.get_running_loop().time()
-            self._changed(flow)
+            flow.begin_verifying(asyncio.get_running_loop().time())
             await self._type(flow, terminal, "".join(value + "\r" for value in values))
         elif isinstance(interaction, TerminalInteraction):
             if answer.fields:
                 raise DomainError(ErrorCode.INVALID_STATE, "the sign-in asks for terminal input")
             if answer.columns is not None and answer.rows is not None:
-                flow.columns, flow.rows = answer.columns, answer.rows
-                flow.interaction = TerminalInteraction(columns=flow.columns, rows=flow.rows)
-                self._changed(flow)
+                flow.resize_terminal(answer.columns, answer.rows)
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(terminal.resize, flow.columns, flow.rows)
             if answer.input:
@@ -318,8 +378,7 @@ class LoginFlows:
     async def cancel(self, kind: HarnessKind, login_id: UUID) -> LoginFlow:
         """End the flow without a login; a finished flow stays as it is."""
         flow = self._flow(kind, login_id)
-        if not flow.finished:
-            self._finish(flow, "cancelled")
+        if self._finish(flow, "cancelled"):
             await self._close(flow)
         return self._snapshot(flow)
 
@@ -407,7 +466,7 @@ class LoginFlows:
                 daemon=True,
             ).start()
             if flow.terminal_only:
-                self._offer_terminal(flow)
+                flow.offer_terminal()
             prompts = asyncio.create_task(self._read_prompts(flow, terminal))
             try:
                 await self._watch(flow, terminal)
@@ -416,13 +475,11 @@ class LoginFlows:
                 with contextlib.suppress(asyncio.CancelledError):
                     await prompts
         except asyncio.CancelledError:
-            if not flow.finished:
-                self._fail(flow, "interrupted")
+            self._fail(flow, "interrupted")
             raise
         except Exception:
             logger.exception("sign-in %s failed", flow.id)
-            if not flow.finished:
-                self._fail(flow, "start_failed")
+            self._fail(flow, "start_failed")
         finally:
             await asyncio.shield(self._close(flow))
 
@@ -444,7 +501,7 @@ class LoginFlows:
             del flow.output[:excess]
             flow.output_start += excess
         flow.unread.set()
-        self._wake(flow)
+        flow.wake()
 
     async def _watch(self, flow: _Flow, terminal: LoginTerminal) -> None:
         """Look for the login file until the CLI ends or the flow's time is up."""
@@ -466,8 +523,7 @@ class LoginFlows:
                 return
             if ended:
                 status = await asyncio.to_thread(terminal.exit_status)
-                if not flow.finished:
-                    self._fail(flow, self._ending(flow, status))
+                self._fail(flow, self._ending(flow, status))
                 return
 
     async def _adopt(self, flow: _Flow, login: bytes) -> bool:
@@ -484,8 +540,6 @@ class LoginFlows:
             logger.info("sign-in %s wrote a login that is not usable (%s)", flow.id, type(exc))
             flow.unsupported_login = True
             return False
-        if flow.finished:
-            return True
         self._finish(flow, "succeeded")
         return True
 
@@ -505,8 +559,8 @@ class LoginFlows:
             if flow.interaction is None:
                 patience = max(flow.unread_since + self.policy.terminal_after - loop.time(), 0)
             if not await _wait(flow.unread, patience):
-                if flow.interaction is None and not flow.finished:
-                    self._offer_terminal(flow)
+                if flow.interaction is None:
+                    flow.offer_terminal()
                 continue
             first = loop.time()
             while True:
@@ -515,21 +569,29 @@ class LoginFlows:
                 if still or loop.time() - first >= self.policy.read_latest:
                     break
             flow.unread.clear()
-            start = max(flow.read_from - flow.output_start, 0)
+            read_from = flow.read_from
+            start = max(read_from - flow.output_start, 0)
             text = plain_text(bytes(flow.output[start:]))[-self.policy.prompt_limit :]
             reading = await asyncio.to_thread(terminal.read_prompt, text)
-            if reading is not None and not flow.finished:
-                await self._apply(flow, terminal, reading)
+            if reading is not None:
+                await self._apply(flow, terminal, reading, expected_read_from=read_from)
 
     async def _apply(
-        self, flow: _Flow, terminal: LoginTerminal, reading: Mapping[str, object]
+        self,
+        flow: _Flow,
+        terminal: LoginTerminal,
+        reading: Mapping[str, object],
+        *,
+        expected_read_from: int,
     ) -> None:
+        if flow.finished or flow.read_from != expected_read_from:
+            return
         typed = reading.get("input")
         if isinstance(typed, str) and 0 < len(typed) <= 64 and typed not in flow.typed:
             flow.typed.add(typed)
             await self._type(flow, terminal, typed)
         if reading.get("terminal") is True:
-            self._offer_terminal(flow)
+            flow.offer_terminal(expected_read_from=expected_read_from)
             return
         raw = reading.get("interaction")
         if raw is None:
@@ -540,11 +602,9 @@ class LoginFlows:
             logger.warning("the %s image read an interaction that is not one", flow.kind.value)
             return
         if isinstance(interaction, TerminalInteraction):
-            self._offer_terminal(flow)
-        elif interaction != flow.interaction:
-            flow.state = "waiting"
-            flow.interaction = interaction
-            self._changed(flow)
+            flow.offer_terminal(expected_read_from=expected_read_from)
+        else:
+            flow.offer_interaction(interaction, expected_read_from=expected_read_from)
 
     async def _type(self, flow: _Flow, terminal: LoginTerminal, text: str) -> None:
         try:
@@ -564,33 +624,19 @@ class LoginFlows:
     # State
     # ------------------------------------------------------------------
 
-    def _offer_terminal(self, flow: _Flow) -> None:
-        if flow.finished:
-            return
-        flow.state = "waiting"
-        flow.interaction = TerminalInteraction(columns=flow.columns, rows=flow.rows)
-        self._changed(flow)
+    def _fail(self, flow: _Flow, failure: LoginFailure, message: str | None = None) -> bool:
+        changed = flow.fail(
+            failure, message or _FAILURES[failure], asyncio.get_running_loop().time()
+        )
+        if changed:
+            logger.info("sign-in %s of %s %s", flow.id, flow.kind.value, failure)
+        return changed
 
-    def _fail(self, flow: _Flow, failure: LoginFailure, message: str | None = None) -> None:
-        flow.failure = failure
-        flow.message = message or _FAILURES[failure]
-        self._finish(flow, "failed")
-
-    def _finish(self, flow: _Flow, state: LoginState) -> None:
-        flow.state = state
-        flow.interaction = None
-        flow.finished_at = asyncio.get_running_loop().time()
-        logger.info("sign-in %s of %s %s", flow.id, flow.kind.value, flow.failure or state)
-        self._changed(flow)
-
-    def _changed(self, flow: _Flow) -> None:
-        flow.version += 1
-        self._wake(flow)
-
-    def _wake(self, flow: _Flow) -> None:
-        for waiter in flow.waiters:
-            if not waiter.done():
-                waiter.set_result(None)
+    def _finish(self, flow: _Flow, state: Literal["succeeded", "cancelled"]) -> bool:
+        changed = flow.finish(state, asyncio.get_running_loop().time())
+        if changed:
+            logger.info("sign-in %s of %s %s", flow.id, flow.kind.value, state)
+        return changed
 
     def _snapshot(self, flow: _Flow) -> LoginFlow:
         return LoginFlow(
@@ -627,7 +673,11 @@ class LoginFlows:
     def _require_managed(self, kind: HarnessKind) -> ManagedLogins:
         """The managed logins a sign-in of ``kind`` would be kept in."""
         managed = self.config.managed_logins()
-        if managed is None or self.config.login_file_configured(kind, self._environ):
+        if (
+            managed is None
+            or self.config.login_file_configured(kind, self._environ)
+            or bool(self.config.host_credentials(kind, self._environ).api_keys)
+        ):
             raise DomainError(
                 ErrorCode.INVALID_STATE,
                 f"a sign-in would not become the login of {kind.value} on this host",

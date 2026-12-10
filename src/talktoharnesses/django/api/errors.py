@@ -35,6 +35,7 @@ _CONFLICT_CODES = frozenset(
         ErrorCode.SANDBOX_PREPARING,
         ErrorCode.SANDBOX_UNAVAILABLE,
         ErrorCode.WORKSPACE_SETUP_FAILED,
+        ErrorCode.LOGIN_IN_PROGRESS,
     }
 )
 
