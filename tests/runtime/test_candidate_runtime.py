@@ -260,7 +260,7 @@ async def test_seed_waits_for_its_own_budget_not_the_start_timeout(
     state = make_state(now=now, workdir=workdir)
     store.seed(state)
     # A seed is a model turn over the transcript: the start budget does not bound it.
-    policy = RuntimePolicy(start_resume_timeout=0.05, handoff_seed_timeout=0.3)
+    policy = RuntimePolicy(start_resume_timeout=0.02, handoff_seed_timeout=0.1)
     mgr = RuntimeManager(store, _registry(lambda: FakeSdkAdapter(seed_reply="hang")), policy=policy)
     candidate = await mgr.start_candidate(
         conversation_id=state.conversation.id,
@@ -272,5 +272,5 @@ async def test_seed_waits_for_its_own_budget_not_the_start_timeout(
     with pytest.raises(DomainError) as exc:
         await mgr.seed_candidate(candidate, "[user]: hello")
     assert exc.value.code is ErrorCode.RUNTIME_TIMEOUT
-    assert asyncio.get_running_loop().time() - started >= 0.25
+    assert asyncio.get_running_loop().time() - started >= 0.08
     await mgr.close_candidate(candidate.session.binding_id)

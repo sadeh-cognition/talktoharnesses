@@ -29,6 +29,18 @@ from talktoharnesses.domain.events import ConversationEvent
 from talktoharnesses.domain.transitions import start_turn, submit_turn
 
 
+@pytest.fixture(autouse=True)
+def _no_conflict_sleep(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    """Skip real backoff sleeps except in the test that verifies the backoff schedule."""
+    if request.node.name == "test_retry_backs_off_like_the_command_processor":
+        return
+
+    def _no_backoff(_attempt: int) -> float:
+        return 0.0
+
+    monkeypatch.setattr(conflict_retry, "conflict_backoff", _no_backoff)
+
+
 def _now() -> datetime:
     return datetime(2026, 8, 8, 15, 0, 0, tzinfo=UTC)
 

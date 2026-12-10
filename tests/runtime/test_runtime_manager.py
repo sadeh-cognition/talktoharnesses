@@ -318,7 +318,9 @@ async def test_interrupt_timeout_escalates(
         HarnessKind.OPENCODE,
         lambda: FakeAdapter(hang_interrupt=True),
     )
-    mgr = RuntimeManager(store, reg, policy=short_policy)
+    mgr = RuntimeManager(
+        store, reg, policy=short_policy.model_copy(update={"interrupt_timeout": 0.05})
+    )
     cid = state.conversation.id
     await mgr.start(
         conversation_id=cid,
@@ -547,7 +549,9 @@ async def test_lifecycle_conflict_is_retried(
     store = ConflictOncePersistence()
     state = make_state(now=now, workdir=workdir)
     store.seed(state)
-    mgr = RuntimeManager(store, registry, policy=short_policy)
+    mgr = RuntimeManager(
+        store, registry, policy=short_policy.model_copy(update={"idle_reap": 0.05})
+    )
     await mgr.start(
         conversation_id=state.conversation.id,
         owner_id="owner-1",
@@ -583,10 +587,10 @@ async def test_shutdown_force_phase_is_concurrent_and_within_budget(
         start_resume_timeout=1,
         idle_reap=60,
         silence_warning=60,
-        interrupt_timeout=0.1,
-        graceful_close_timeout=0.4,
-        terminate_escalation=0.15,
-        shutdown_budget=0.5,
+        interrupt_timeout=0.05,
+        graceful_close_timeout=0.15,
+        terminate_escalation=0.05,
+        shutdown_budget=0.2,
     )
     manager = RuntimeManager(store, registry, policy=policy)
     for index, state in enumerate(states):
@@ -599,7 +603,7 @@ async def test_shutdown_force_phase_is_concurrent_and_within_budget(
     started = time.monotonic()
     await manager.shutdown()
     elapsed = time.monotonic() - started
-    assert elapsed < 0.8
+    assert elapsed < 0.5
     assert all(manager.get_runtime(state.conversation.id) is None for state in states)
 
 
@@ -1216,7 +1220,7 @@ async def test_idle_timer_reap_removes_remote_runtime_from_live_map(
     registry = AdapterRegistry()
     registry.register(HarnessKind.OPENCODE, _RemoteFakeAdapter)
     policy = RuntimePolicy(
-        idle_reap=0.2,
+        idle_reap=0.05,
         start_resume_timeout=5,
         creation_timeout=5,
         graceful_close_timeout=1,
@@ -1235,7 +1239,7 @@ async def test_idle_timer_reap_removes_remote_runtime_from_live_map(
 
     deadline = time.monotonic() + 3.0
     while mgr._runtimes and time.monotonic() < deadline:
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.01)
 
     assert "session_reaped" in {e.type for e in persistence.events[cid]}
     assert mgr.get_runtime(cid) is None
