@@ -322,7 +322,7 @@ async def test_unadvertised_model_or_effort_fails_the_start(
 async def test_a_turn_streams_text_and_reports_the_prompt_usage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    usage = {"inputTokens": 120, "outputTokens": 7, "cachedReadTokens": 20, "totalTokens": 127}
+    usage = {"inputTokens": 100, "outputTokens": 7, "cachedReadTokens": 20, "totalTokens": 127}
     proc = FakeAgyProcess(script={"hi": [text("hel"), text("lo"), Finish(usage=usage)]})
     adapter = await _adapter(monkeypatch, proc)
     session = await _start(adapter)

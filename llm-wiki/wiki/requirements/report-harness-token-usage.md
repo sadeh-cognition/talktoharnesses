@@ -84,12 +84,15 @@ aggregates assistant-message usage. Muse Code accumulates MSP per-completion
 usage for the active turn and is superseded by the aggregate its terminal frame
 reports. Antigravity reports the turn's tokens on the ACP prompt response
 (`inputTokens`, `outputTokens`, `cachedReadTokens`, `totalTokens`), which the
-shared ACP normalizer maps when the turn ends. In the ACP normalizers
-(Antigravity, Grok, Cursor) a count of 0 is reported as 0 (agy's
-`cachedReadTokens` is 0 on every recorded response); before a code review
-(2026-11-01) they read each field as the first truthy alias and reported it
-as unknown. These seven providers produce the existing canonical `usage_updated`
-payload before a successful turn terminal.
+Antigravity ACP normalizer maps when the turn ends. agy's `inputTokens` leaves
+out cache reads (on the recorded agy 1.5.14 responses input, cache reads and
+output add up to the total), so since 2026-12-10 the Antigravity normalizer
+adds `cachedReadTokens` back through `input_with_cache_reads`. In the ACP
+normalizers (Antigravity, Grok, Cursor) a count of 0 is reported as 0 (agy
+1.4.12 reports `cachedReadTokens: 0` on every recorded response); before a code
+review (2026-11-01) they read each field as the first truthy alias and reported
+it as unknown. These seven providers produce the existing canonical
+`usage_updated` payload before a successful turn terminal.
 
 Because a turn reports many times, `tth.usage_observations` counts reports
 rather than turns. Token volume is recorded separately, once per turn, when the
@@ -141,11 +144,11 @@ The cache-inclusive meaning of `input_tokens` is documented in tth-types but is
 not in the approved product source, which leaves categories optional and says
 nothing about how they relate; adding it as an acceptance criterion needs human
 approval. Claude, OpenCode and Prime Agent add their cache reads back
-(2026-11-19); their turns stored before then keep input without them. Codex's thread totals (total equals input plus output, cached
+(2026-11-19), and Antigravity since 2026-12-10; their turns stored before then
+keep input without them. Codex's thread totals (total equals input plus output, cached
 below input) and Grok's terminal `turn_completed` figures are cache-inclusive;
 Grok's running frames add cache reads back, but count cache reads as input when
-the frame reports no input. Antigravity's recorded responses all report
-`cachedReadTokens: 0`, and how Muse Code's running `promptTokens` relates to
+the frame reports no input. How Muse Code's running `promptTokens` relates to
 its cache reads is not established. Cursor reports no usage.
 
 Headless `stream-json` token totals are not an ACP substitute for the existing
@@ -186,6 +189,8 @@ usage requirement.
 - `tth-opencode/src/tth_opencode/harness/normalizer.py` (`_record_usage`) and
   `tth-prime-agent/src/tth_prime_agent/harness/normalizer.py`
   (`_record_usage`): the same for OpenCode steps and Prime Agent messages
+- `tth-antigravity/src/tth_antigravity/acp/normalizer.py` (`_usage_update`,
+  Antigravity's cache-read input added back through `input_with_cache_reads`)
 - `src/talktoharnesses/application/observability.py` (records each turn's tokens
   once, when its terminal event arrives, so repeated reports are not counted
   more than once)
@@ -205,6 +210,11 @@ usage requirement.
   `test_a_steered_turn_adds_each_querys_cache_reads_once`)
 - `tth-opencode/tests/harness/`
 - `tth-prime-agent/tests/harness/`
+- `tth-antigravity/tests/acp/test_antigravity_fixtures.py`
+  (`test_the_recorded_1_5_14_session_normalizes_modes_usage_and_question`),
+  `tth-antigravity/tests/acp/test_normalizer.py`, and
+  `tth-antigravity/tests/harness/test_adapter.py`
+  (`test_a_turn_streams_text_and_reports_the_prompt_usage`)
 - `tests/unit/live/test_helpers.py`
 - `tth-types/tests/test_usage.py`
 - `tests/unit/application/test_observability.py`

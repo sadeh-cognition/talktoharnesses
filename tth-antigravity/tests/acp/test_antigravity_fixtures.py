@@ -222,7 +222,11 @@ def test_the_recorded_1_5_14_session_normalizes_modes_usage_and_question() -> No
 
     usage = [e for e in events if isinstance(e, UsageUpdatedPayload)]
     # Context-window usage_update frames emit nothing; only the two prompt results do.
-    assert [(u.input_tokens, u.output_tokens, u.total_tokens) for u in usage] == [
-        (10791, 51, 17421),
-        (4279, 43, 17859),
+    # agy's input leaves out its cache reads (input, cache reads and output add
+    # up to its total); the canonical input includes them.
+    assert [
+        (u.input_tokens, u.cached_input_tokens, u.output_tokens, u.total_tokens) for u in usage
+    ] == [
+        (10791 + 6579, 6579, 51, 17421),
+        (4279 + 13537, 13537, 43, 17859),
     ]

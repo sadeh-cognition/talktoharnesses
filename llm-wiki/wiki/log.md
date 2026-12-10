@@ -3111,3 +3111,14 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   [Unified harness adapters](capabilities/unified-harness-adapters.md),
   [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
   [Floor-and-probe compatibility](capabilities/floor-and-probe-compatibility.md).
+
+## [2026-12-10] update | Antigravity input includes cache reads
+
+- agy's ACP `inputTokens` leaves out cache reads (recorded agy 1.5.14 responses:
+  input + `cachedReadTokens` + output = total), so Agentbahn saw cached input
+  above input and underpriced Antigravity turns. The Antigravity normalizer's
+  `_usage_update` now adds `cachedReadTokens` back through
+  `input_with_cache_reads`.
+- Verified with the `tth-antigravity` suite (260 passed),
+  `scripts/check_split_drift.py` and the split's Ruff, isort and Pyrefly checks.
+- Pages: [Report harness token usage](requirements/report-harness-token-usage.md).

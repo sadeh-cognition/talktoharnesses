@@ -43,7 +43,7 @@ from tth_types.turn_failures import (
     format_remote_error_message,
     provider_failure_code,
 )
-from tth_types.usage import TurnUsage
+from tth_types.usage import TurnUsage, input_with_cache_reads
 
 from tth_antigravity.acp.jsonrpc import JsonRpcRemoteError
 from tth_antigravity.acp.text_streams import AcpTextStreams
@@ -464,18 +464,26 @@ class AcpSessionNormalizer:
         The protocol reports the turn's current usage, not what one request
         spent, so each update supersedes the one before it and the turn keeps
         reporting. An update trailing a subclass's terminal figures is ignored.
+
+        agy's input leaves out the input read from cache, which it reports on
+        its own (input, cache reads and output add up to its total), so the
+        cache reads are added back to make the canonical input.
         """
         turn_id = self._require_turn()
+        cached_input_tokens = _optional_int(
+            _first(update, "cachedReadTokens", "cachedInputTokens", "cached_input_tokens")
+        )
         return list(
             self._usage.replace(
                 turn_id,
                 final=False,
-                input_tokens=_optional_int(_first(update, "inputTokens", "input_tokens")),
+                input_tokens=input_with_cache_reads(
+                    _optional_int(_first(update, "inputTokens", "input_tokens")),
+                    cached_input_tokens,
+                ),
                 output_tokens=_optional_int(_first(update, "outputTokens", "output_tokens")),
                 total_tokens=_optional_int(_first(update, "totalTokens", "total_tokens")),
-                cached_input_tokens=_optional_int(
-                    _first(update, "cachedReadTokens", "cachedInputTokens", "cached_input_tokens")
-                ),
+                cached_input_tokens=cached_input_tokens,
             )
         )
 

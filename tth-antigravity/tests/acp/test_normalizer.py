@@ -243,14 +243,15 @@ def test_plan_create_update_and_usage_optional_int() -> None:
         usage={
             "inputTokens": 10,
             "outputTokens": 4,
-            "totalTokens": 14,
+            "totalTokens": 17,
             "cachedReadTokens": 3,
         },
     )
     assert isinstance(terminal[0], UsageUpdatedPayload)
-    assert terminal[0].input_tokens == 10
+    # agy's input leaves out the cache reads; the canonical input adds them back.
+    assert terminal[0].input_tokens == 13
     assert terminal[0].output_tokens == 4
-    assert terminal[0].total_tokens == 14
+    assert terminal[0].total_tokens == 17
     assert terminal[0].cached_input_tokens == 3
     assert isinstance(terminal[-1], TurnCompletedPayload)
 
@@ -725,8 +726,8 @@ def test_a_partial_approval_input_takes_the_command_the_tool_call_reported() -> 
 
 
 def test_a_zero_token_count_is_reported_not_dropped() -> None:
-    """A count of 0 is a count, not a missing one: agy reports ``cachedReadTokens: 0``
-    on every recorded prompt response."""
+    """A count of 0 is a count, not a missing one: agy 1.4.12 reports
+    ``cachedReadTokens: 0`` on every recorded prompt response."""
     usage = _n().on_session_update(
         {
             "sessionId": "sess-1",
