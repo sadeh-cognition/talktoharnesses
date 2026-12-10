@@ -81,9 +81,19 @@ class FakeContainer:
         return self.exec_result
 
     def get_archive(self, path: str) -> tuple[Iterator[bytes], dict[str, Any]]:
+        if "get_archive" in self.fail:
+            raise self.fail["get_archive"]
         if path not in self.archives:
             raise NotFound("no such file")
         data = self.archives[path]
+        if "archive_stream" in self.fail:
+            exc = self.fail["archive_stream"]
+
+            def broken() -> Iterator[bytes]:
+                yield data[:16]
+                raise exc
+
+            return broken(), {}
         return iter([data[:700], data[700:]]), {}
 
     def reload(self) -> None:
@@ -189,6 +199,8 @@ def test_a_login_container_runs_the_images_login_module_on_a_terminal(client: Fa
     terminal.close()
     container.fail["remove"] = APIError("daemon busy")
     terminal.close()
+    container.fail["remove"] = ConnectionError("socket reset")
+    terminal.close()
 
 
 def test_a_container_that_cannot_start_is_removed(client: FakeClient) -> None:
@@ -257,7 +269,13 @@ def test_the_image_reads_the_clis_output(client: FakeClient) -> None:
     assert command[:4] == ["/opt/tth/venv/bin/python", "-m", "tth_codex.login", "parse"]
     assert base64.b64decode(command[4]).decode() == "Enter the code …\n"
 
-    for result in ((2, b"usage"), (0, b"not json"), (0, b"[1]"), APIError("container stopped")):
+    for result in (
+        (2, b"usage"),
+        (0, b"not json"),
+        (0, b"[1]"),
+        APIError("container stopped"),
+        TimeoutError("daemon timed out"),
+    ):
         container.exec_result = result
         assert terminal.read_prompt("text") is None
 
@@ -283,6 +301,13 @@ def test_the_login_file_is_copied_out_only_when_it_is_one_small_file(client: Fak
     ):
         container.archives[path] = archive
         assert terminal.login_file() is None
+
+    container.archives[path] = _tar(_file(".credentials.json", b'{"claudeAiOauth": {}}'))
+    container.fail["get_archive"] = TimeoutError("daemon timed out")
+    assert terminal.login_file() is None
+    container.fail.pop("get_archive")
+    container.fail["archive_stream"] = ConnectionError("stream reset")
+    assert terminal.login_file() is None
 
 
 def test_the_exit_status_is_known_once_the_cli_has_ended(client: FakeClient) -> None:
@@ -340,6 +365,14 @@ def test_logout_runs_on_a_copy_of_the_login_sent_through_stdin(client: FakeClien
         container.fail["start"] = APIError("no")
 
     client.prepare = break_start
+    with pytest.raises(DomainError):
+        containers.logout(HarnessKind.CODEX, login)
+    assert client.created[-1].events[-1] == "remove"
+
+    def timeout_wait(container: FakeContainer) -> None:
+        container.fail["wait"] = TimeoutError("daemon timed out")
+
+    client.prepare = timeout_wait
     with pytest.raises(DomainError):
         containers.logout(HarnessKind.CODEX, login)
     assert client.created[-1].events[-1] == "remove"

@@ -288,6 +288,14 @@ class LoginFlows:
         self._environ = os.environ if environ is None else environ
         self._clock = clock
         self._flows: dict[UUID, _Flow] = {}
+        self._managed_locks: dict[HarnessKind, asyncio.Lock] = {}
+
+    def _managed_lock(self, kind: HarnessKind) -> asyncio.Lock:
+        lock = self._managed_locks.get(kind)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._managed_locks[kind] = lock
+        return lock
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -429,7 +437,8 @@ class LoginFlows:
         managed = self.config.managed_logins()
         if managed is None:
             return False
-        login = await asyncio.to_thread(managed.take, kind)
+        async with self._managed_lock(kind):
+            login = await asyncio.to_thread(managed.take, kind)
         if login is None:
             return False
         logger.info("managed login of %s removed", kind.value)
@@ -477,8 +486,12 @@ class LoginFlows:
                 await self._watch(flow, terminal)
             finally:
                 prompts.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
+                try:
                     await prompts
+                except asyncio.CancelledError:
+                    pass
+                except Exception:  # noqa: BLE001 - prompt reader must not mask _watch()
+                    logger.debug("sign-in %s prompt reader failed", flow.id, exc_info=True)
         except asyncio.CancelledError:
             self._fail(flow, "interrupted")
             raise
@@ -534,15 +547,18 @@ class LoginFlows:
         managed = self.config.managed_logins()
         if managed is None:  # pragma: no cover - begin() refused the flow
             return False
-        try:
-            await asyncio.to_thread(managed.adopt, flow.kind, login)
-        except MissingLogin:
-            return False
-        except (OSError, ValueError) as exc:
-            # Never the content: only that the file could not be used.
-            logger.info("sign-in %s wrote a login that is not usable (%s)", flow.id, type(exc))
-            flow.unsupported_login = True
-            return False
+        async with self._managed_lock(flow.kind):
+            if flow.finished:
+                return False
+            try:
+                await asyncio.to_thread(managed.adopt, flow.kind, login)
+            except MissingLogin:
+                return False
+            except (OSError, ValueError) as exc:
+                # Never the content: only that the file could not be used.
+                logger.info("sign-in %s wrote a login that is not usable (%s)", flow.id, type(exc))
+                flow.unsupported_login = True
+                return False
         self._finish(flow, "succeeded")
         return True
 
@@ -590,7 +606,11 @@ class LoginFlows:
                 continue
             start = max(read_from - flow.output_start, 0)
             text = plain_text(bytes(flow.output[start:]))[-self.policy.prompt_limit :]
-            reading = await asyncio.to_thread(terminal.read_prompt, text)
+            try:
+                reading = await asyncio.to_thread(terminal.read_prompt, text)
+            except Exception:  # noqa: BLE001 - a broken parse still allows terminal fallback
+                logger.debug("sign-in %s could not parse prompt", flow.id, exc_info=True)
+                continue
             if reading is not None:
                 await self._apply(flow, terminal, reading, expected_read_from=read_from)
 

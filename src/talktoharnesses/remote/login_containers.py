@@ -119,7 +119,7 @@ class LoginContainer:
             status, output = self._container.exec_run(
                 [_PYTHON, "-m", login_module(self.kind), "parse", encoded], stderr=False
             )
-        except DockerException:
+        except (DockerException, OSError):
             return None
         if status != 0:
             return None
@@ -135,9 +135,9 @@ class LoginContainer:
 
         try:
             chunks, _ = self._container.get_archive(_login_path(self.kind))
-        except DockerException:
+            return _single_file(chunks, MAX_LOGIN_BYTES)
+        except (DockerException, OSError):
             return None
-        return _single_file(chunks, MAX_LOGIN_BYTES)
 
     def exit_status(self) -> int | None:
         """How the CLI ended, or ``None`` while it runs or when Docker cannot say."""
@@ -169,7 +169,7 @@ def _remove(container: Any) -> None:
         container.remove(force=True)
     except NotFound:
         pass
-    except DockerException as exc:
+    except (DockerException, OSError) as exc:
         logger.warning("could not remove login container %s: %s", container.name, exc)
 
 
@@ -222,7 +222,7 @@ class DockerLoginContainers:
                 # A fast-exiting CLI (such as an outdated image without the
                 # login module) may have stopped already; keep its output and
                 # exit status instead of failing open().
-                with contextlib.suppress(DockerException):
+                with contextlib.suppress(DockerException, OSError):
                     container.resize(height=rows, width=columns)
             except BaseException:
                 if stream is not None:
@@ -230,7 +230,7 @@ class DockerLoginContainers:
                         stream.close()
                 _remove(container)
                 raise
-        except DockerException as exc:
+        except (DockerException, OSError) as exc:
             raise docker_ops.docker_failure(exc, name=f"login of {kind.value}", kind=kind) from exc
         return LoginContainer(container, stream, kind)
 
@@ -267,7 +267,7 @@ class DockerLoginContainers:
                     with contextlib.suppress(OSError):
                         stream.close()
                 _remove(container)
-        except DockerException as exc:
+        except (DockerException, OSError) as exc:
             raise docker_ops.docker_failure(exc, name=f"logout of {kind.value}", kind=kind) from exc
         if status not in (0, _NO_LOGOUT_STATUS):
             logger.warning("the %s logout command ended with status %s", kind.value, status)

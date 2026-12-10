@@ -261,7 +261,7 @@ def ensure_base_image(
     except ImageNotFound:
         logger.info("sandbox image %s not found locally; building it", image)
         build_image(kind, image, root=resolve_build_root(kind), timeout=build_timeout)
-    except DockerException as exc:
+    except (DockerException, OSError) as exc:
         logger.warning("docker image inspection failed for %s: %s", image, exc)
         raise DomainError(
             ErrorCode.SANDBOX_UNAVAILABLE,

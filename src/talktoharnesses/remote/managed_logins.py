@@ -9,6 +9,7 @@ file ``TTH_SANDBOX_<KIND>_AUTH_FILE`` names and before the ``$HOME`` default
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import tempfile
@@ -85,17 +86,15 @@ class ManagedLogins:
         if not self.root.is_dir():
             return None
         target = self.file(kind)
-        directory = target.parent
         staging = Path(tempfile.mkdtemp(prefix=".outgoing-", dir=self.root))
         try:
-            moved = staging / directory.name
+            moved = staging / target.name
             try:
-                os.rename(directory, moved)
+                os.rename(target, moved)
             except FileNotFoundError:
                 return None
-            try:
-                return (moved / target.name).read_bytes()
-            except FileNotFoundError:
-                return None
+            with contextlib.suppress(OSError):
+                target.parent.rmdir()
+            return moved.read_bytes()
         finally:
             shutil.rmtree(staging, ignore_errors=True)

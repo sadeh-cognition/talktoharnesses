@@ -682,3 +682,36 @@ async def test_verifying_falls_back_to_terminal_when_cli_prints_nothing(tmp_path
     fallback = await host.reaches(flow, "waiting")
     assert fallback.interaction == TerminalInteraction(columns=120, rows=40)
     await host.flows.shutdown()
+
+
+async def test_prompt_reader_error_still_falls_back_to_terminal(tmp_path: Path) -> None:
+    host = Host(tmp_path, LoginPolicy(quiet=0.01, read_latest=0.05, terminal_after=0.12))
+    flow, terminal = await host.begin(HarnessKind.CODEX)
+
+    def broken_reader(text: str) -> Mapping[str, object] | None:
+        raise OSError("transient docker socket error")
+
+    terminal.reader = broken_reader
+    terminal.say(b"Sign in prompt\r\n")
+
+    fallback = await host.reaches(flow, "waiting")
+    assert fallback.interaction == TerminalInteraction(columns=120, rows=40)
+    await host.flows.shutdown()
+
+
+async def test_sign_out_serializes_with_adopt_without_unsupported_login(host: Host) -> None:
+    # Seed an existing managed login, then overlap sign_out() with a flow adopting a new one.
+    managed = host.config.managed_logins()
+    assert managed is not None
+    managed.adopt(HarnessKind.CODEX, _CODEX_LOGIN)
+
+    flow, terminal = await host.begin(HarnessKind.CODEX)
+    newer = _CODEX_LOGIN.replace(b"acct", b"newer")
+    terminal.file = newer
+
+    sign_out_task = asyncio.create_task(host.flows.sign_out(HarnessKind.CODEX))
+    await host.reaches(flow, "succeeded")
+    await sign_out_task
+
+    assert host.get(flow).failure is None
+    await host.flows.shutdown()
