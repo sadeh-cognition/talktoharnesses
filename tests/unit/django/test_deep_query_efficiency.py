@@ -24,12 +24,15 @@ from talktoharnesses.django.models import (
 )
 from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.domain.enums import (
+    ApprovalDecision,
     ApprovalRuleDecision,
     CommandKind,
     CommandStatus,
     ConversationStatus,
     ErrorCode,
     HarnessKind,
+    InteractionKind,
+    InteractionStatus,
     TurnStatus,
 )
 from talktoharnesses.domain.errors import DomainError
@@ -44,11 +47,14 @@ from talktoharnesses.domain.events import (
 )
 from talktoharnesses.domain.models import (
     AnyActionMatcher,
+    ApprovalRequestPayload,
     ApprovalRule,
     Command,
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessInstance,
+    InteractionAnswer,
+    PendingInteraction,
     SubmitTurnPayload,
     Turn,
     UserRuleScope,
@@ -585,8 +591,42 @@ def test_preview_all_retention_uses_constant_queries_without_state_blob() -> Non
         waiting_turns=1,
     )
     assert _reads_state(queries) == []
-    # Constant query count regardless of owner count (distinct policies + 2 SQL aggregates).
-    assert len(queries.captured_queries) <= 5
+    # Strictly constant 3 SQL queries regardless of owner or policy count.
+    assert len(queries.captured_queries) == 3
+
+    # Add multiple distinct custom retention lengths (2, 3, 4 months) plus a
+    # default-policy owner (6 months): query count stays strictly 3.
+    for owner, months, turn_age_days in (
+        ("m2", 2, 75),
+        ("m3", 3, 75),  # younger than 3 months: not eligible
+        ("m4", 4, 150),
+        ("default-owner", None, 210),
+    ):
+        if months is not None:
+            async_to_sync(persistence.replace_retention_policy)(owner, months, now=now)
+        st = idle_state(owner)
+        async_to_sync(persistence.save_snapshot)(st)
+        ts = now - timedelta(days=turn_age_days)
+        TurnRecord.objects.create(
+            turn_id=uuid4(),
+            conversation_id=st.conversation.id,
+            status=TurnStatus.COMPLETED.value,
+            created_at=ts,
+            started_at=ts,
+            completed_at=ts,
+            order_index=1,
+        )
+
+    with CaptureQueriesContext(connection) as multi_policy_queries:
+        multi_counts = async_to_sync(persistence.preview_all_retention)(now=now)
+    assert multi_counts == DryRunCounts(
+        soft_deleted_conversations=4,
+        history_conversations=8,
+        terminal_turns=8,
+        waiting_turns=1,
+    )
+    assert _reads_state(multi_policy_queries) == []
+    assert len(multi_policy_queries.captured_queries) == 3
 
 
 @pytest.mark.django_db(transaction=True)
@@ -694,3 +734,63 @@ def test_command_lease_extension_uses_db_clock() -> None:
     )
     assert updated.lease_expires_at is not None
     assert updated.lease_expires_at >= before + timedelta(seconds=55)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_recovery_batch_ignores_historical_cancelled_answers_not_in_events() -> None:
+    persistence = DjangoPersistence()
+    state = idle_state("owner-rec")
+    cid = state.conversation.id
+    hist_iid = uuid4()
+    hist_interaction = PendingInteraction(
+        id=hist_iid,
+        conversation_id=cid,
+        turn_id=uuid4(),
+        kind=InteractionKind.APPROVAL,
+        status=InteractionStatus.CANCELLED,
+        request=ApprovalRequestPayload(
+            summary="old",
+            available_decisions=(ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY),
+        ),
+        created_at=NOW,
+    )
+    hist_answer = InteractionAnswer(
+        interaction_id=hist_iid,
+        decision=ApprovalDecision.CANCEL,
+        submitted_at=NOW,
+    )
+    state = state.model_copy(
+        update={
+            "interactions": {hist_iid: hist_interaction},
+            "answers": {hist_iid: hist_answer},
+        }
+    )
+    async_to_sync(persistence.save_snapshot)(state)
+    ConversationAggregate.objects.filter(conversation_id=cid).update(
+        runtime_worker_id="w-rec",
+        runtime_fence=1,
+        runtime_lease_expires_at=datetime.now(UTC) + timedelta(minutes=5),
+    )
+
+    with CaptureQueriesContext(connection) as queries:
+        async_to_sync(persistence.commit_recovery_batch)(
+            cid,
+            state.conversation.version,
+            state,
+            (),
+            (),
+            interrupted_turn_id=None,
+            attempt_id=None,
+            command_id=None,
+            turn_id=None,
+            trigger="takeover",
+            observed_delivery_phase="idle",
+            action="noop",
+            result="completed",
+            reason_code="none",
+            completed_at=NOW,
+            worker_id="w-rec",
+            fence=1,
+        )
+
+    assert not any('"talktoharnesses_interaction_answer"' in sql for sql in _statements(queries))

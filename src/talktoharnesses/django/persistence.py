@@ -64,7 +64,11 @@ from talktoharnesses.domain.enums import (
     TurnStatus,
 )
 from talktoharnesses.domain.errors import DomainError
-from talktoharnesses.domain.events import ConversationEvent, event_turn_id
+from talktoharnesses.domain.events import (
+    ConversationEvent,
+    InteractionResolvedPayload,
+    event_turn_id,
+)
 from talktoharnesses.domain.models import (
     ActivityProjection,
     ApprovalAction,
@@ -88,6 +92,7 @@ from talktoharnesses.domain.models import (
     LaunchSnapshot,
     MessageProjection,
     Page,
+    PendingInteraction,
     PlanProjection,
     ProcessRecord,
     RetentionPolicyProjection,
@@ -1179,18 +1184,7 @@ class DjangoPersistence:
 
         locked_interaction = state.interactions.get(iid)
         if create_rule is not None:
-            ctx = InteractionMatchContext(
-                principal_id=owner_id,
-                conversation_id=conversation_id,
-                owner_id=owner_id,
-                binding=state.binding,
-                working_directory=(
-                    state.binding.launch_snapshot.working_directory
-                    if state.binding and state.binding.launch_snapshot
-                    else None
-                ),
-                approval_subject=state.conversation.approval_subject,
-            )
+            ctx = self._match_context(owner_id, conversation_id, state)
             if (
                 create_rule.decision is not ApprovalRuleDecision.ALLOW
                 or answer.decision is not ApprovalDecision.ALLOW_ONCE
@@ -1253,10 +1247,6 @@ class DjangoPersistence:
             resolution_event_sequence=resolution_event_sequence,
             suppress_answer_command=suppress_answer_command,
         )
-        if evaluated_at is not None and not events:
-            InteractionRecord.objects.filter(interaction_id=iid).update(
-                policy_evaluated_at=evaluated_at
-            )
         return CommittedInteractionResolution(
             answer=answer,
             command=None,
@@ -1267,29 +1257,17 @@ class DjangoPersistence:
         )
 
     @staticmethod
-    def _match_and_lock_automatic_rule(
-        *,
+    def _match_context(
         owner_id: str,
         conversation_id: UUID,
         state: ConversationState,
-        interaction: Any,
-    ) -> tuple[ApprovalRule | None, ApprovalRuleDecision | None]:
-        """Match principal rules unlocked, then lock and verify the winner.
-
-        Locking only the winning rule keeps concurrent approvals across
-        conversations from serializing on every rule of the principal. If the
-        winning rule was concurrently edited or deleted before we locked it,
-        fall back to locking the principal's rules and re-evaluating so the
-        audited rule and committed decision always match.
-        """
-        action = _request_action(interaction)
-        tool_name = _request_tool_name(interaction)
+    ) -> InteractionMatchContext:
         working_directory = (
             state.binding.launch_snapshot.working_directory
             if state.binding and state.binding.launch_snapshot
             else None
         )
-        ctx = InteractionMatchContext(
+        return InteractionMatchContext(
             principal_id=owner_id,
             conversation_id=conversation_id,
             owner_id=owner_id,
@@ -1297,6 +1275,27 @@ class DjangoPersistence:
             working_directory=working_directory,
             approval_subject=state.conversation.approval_subject,
         )
+
+    @classmethod
+    def _match_and_lock_automatic_rule(
+        cls,
+        *,
+        owner_id: str,
+        conversation_id: UUID,
+        state: ConversationState,
+        interaction: PendingInteraction | None,
+    ) -> tuple[ApprovalRule | None, ApprovalRuleDecision | None]:
+        """Match principal rules unlocked, then lock and verify the winner.
+
+        Locking only the winning rule keeps concurrent approvals across
+        conversations from serializing on every rule of the principal. If the
+        winning rule was concurrently edited (decision, scope, or matcher) or
+        deleted before we locked it, fall back to locking the principal's rules
+        and re-evaluating so precedence, audited rule, and decision always agree.
+        """
+        action = _request_action(interaction)
+        tool_name = _request_tool_name(interaction)
+        ctx = cls._match_context(owner_id, conversation_id, state)
         rules = [
             _rule_domain_from_row(rule_row)
             for rule_row in ApprovalRuleRecord.objects.filter(principal_id=owner_id)
@@ -1311,8 +1310,10 @@ class DjangoPersistence:
         )
         if rule_row is not None:
             locked = _rule_domain_from_row(rule_row)
-            if locked.decision is match.rule.decision and rule_matches_request(
-                locked, action=action, tool_name=tool_name, ctx=ctx
+            if (locked.decision, locked.scope, locked.matcher) == (
+                match.rule.decision,
+                match.rule.scope,
+                match.rule.matcher,
             ):
                 return locked, match.decision
         locked_rules = [
@@ -3081,10 +3082,16 @@ class DjangoPersistence:
                 completed=False,
             ).update(interrupted=True)
 
+        resolution_sequences = {
+            event.payload.interaction_id: event.sequence
+            for event in events
+            if isinstance(event.payload, InteractionResolvedPayload)
+        }
         cancelled_candidates = [
-            (interaction_id, answer)
-            for interaction_id, answer in state.answers.items()
-            if (interaction := state.interactions.get(interaction_id)) is not None
+            (interaction_id, state.answers[interaction_id])
+            for interaction_id in resolution_sequences
+            if interaction_id in state.answers
+            and (interaction := state.interactions.get(interaction_id)) is not None
             and interaction.status is InteractionStatus.CANCELLED
         ]
         if cancelled_candidates:
@@ -3106,11 +3113,6 @@ class DjangoPersistence:
                     .filter(interaction_id__in=missing_ids)
                     .values_list("interaction_id", "provider_correlation")
                 )
-                resolution_sequences = {
-                    getattr(event.payload, "interaction_id", None): event.sequence
-                    for event in events
-                    if event.type == "interaction_resolved"
-                }
                 answer_rows: list[InteractionAnswerRecord] = []
                 audit_rows: list[InteractionAuditRecord] = []
                 for interaction_id, answer in missing:

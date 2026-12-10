@@ -17,6 +17,7 @@ from talktoharnesses.django.api import sse
 from talktoharnesses.django.api.sse import (
     _bounded_replay,
     iter_sse,
+    open_sse_stream,
 )
 from talktoharnesses.domain import new_conversation_state
 from talktoharnesses.domain.events import (
@@ -86,6 +87,7 @@ class _Service:
         after_sequence: int,
         event_count_limit: int,
         byte_limit: int,
+        include_deleted: bool = True,
     ) -> tuple[int, Sequence[ConversationEvent]]:
         high_water = await self.get_stream_high_water_sequence(owner_id, conversation_id)
         self.replay_calls += 1
@@ -279,6 +281,7 @@ def _two_batch_stream(
         after_sequence: int,
         event_count_limit: int,
         byte_limit: int,
+        include_deleted: bool = True,
     ) -> tuple[int, Sequence[ConversationEvent]]:
         high_water = await service.get_stream_high_water_sequence(owner_id, conversation_id)
         service.replay_calls += 1
@@ -378,3 +381,43 @@ async def test_only_sqlite_drops_the_request_s_connection_before_the_stream_repl
     assert "id: 1" in await anext(stream)
     assert closed_before == [closes]
     await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_open_sse_stream_aclose_before_first_next_releases_resources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connections = _Connections(monkeypatch, vendor="postgresql")
+    cid = uuid4()
+    subscription_closed = False
+
+    class _TrackedSub:
+        def __aiter__(self) -> _TrackedSub:
+            return self
+
+        async def __anext__(self) -> ConversationWakeup:
+            await asyncio.Event().wait()
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            nonlocal subscription_closed
+            subscription_closed = True
+
+    service = _Service(cid, high_waters=(1,), events=(_event(cid, 1),))
+    service.subscribe = lambda _cid: _TrackedSub()  # type: ignore[method-assign]
+
+    stream = await open_sse_stream(
+        cast(TalkToHarnessesService, service),
+        owner_id="owner",
+        conversation_id=cid,
+        last_event_id=0,
+    )
+    assert connections.closes == 0
+    assert not subscription_closed
+    # Close without ever iterating the stream: both DB connection and broker subscription close.
+    await cast(Any, stream).aclose()
+    assert connections.closes == 1
+    assert subscription_closed
+    # Idempotent second close.
+    await cast(Any, stream).aclose()
+    assert connections.closes == 1

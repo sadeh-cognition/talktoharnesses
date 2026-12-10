@@ -31,7 +31,7 @@ from talktoharnesses.application.search_query import (
     escape_fts5_token,
     parse_search_query,
 )
-from talktoharnesses.application.usage_totals import TOKEN_FIELDS, summarize_usage_parts
+from talktoharnesses.application.usage_totals import TOKEN_FIELDS, summarize_conversation_usage
 from talktoharnesses.domain.enums import (
     InteractionStatus,
     TurnStatus,
@@ -49,6 +49,7 @@ from talktoharnesses.domain.models import (
     PlanProjection,
     ToolProjection,
     TurnProjection,
+    TurnUsageProjection,
 )
 from talktoharnesses.domain.transitions import ConversationState
 from talktoharnesses.domain.turn_summaries import (
@@ -82,6 +83,7 @@ from .projections import (
     tool_from_row,
     turn_from_row,
     turn_summary_from_row,
+    usage_from_row,
 )
 
 _SNAPSHOT_READ_ATTEMPTS = 3
@@ -694,34 +696,27 @@ def conversation_usage(
             first_turn_at=models.Min("created_at"),
         )
     }
-    # Aggregate uncosted rows (cost IS NULL) in SQL; pass costed rows as light
-    # tuples to ``summarize_usage_parts`` so exact Decimal addition and
-    # currency ordering stay in ``application.usage_totals``.
+    # Aggregate uncosted rows (cost IS NULL) in SQL; pass costed rows through
+    # ``usage_from_row`` so exact Decimal addition and currency ordering stay
+    # in ``application.usage_totals.summarize_conversation_usage``.
     uncosted_sums: dict[UUID, dict[str, int | None]] = {
         row["conversation_id"]: {field: row[field] for field in TOKEN_FIELDS}
         for row in UsageRecordRow.objects.filter(conversation_id__in=owned, cost__isnull=True)
         .values("conversation_id")
         .annotate(**{field: models.Sum(field) for field in TOKEN_FIELDS})
     }
-    costed_by_conv: dict[UUID, list[tuple[str | None, str | None, tuple[int | None, ...]]]] = {}
-    for row in UsageRecordRow.objects.filter(
-        conversation_id__in=owned, cost__isnull=False
-    ).values_list("conversation_id", "currency", "cost", *TOKEN_FIELDS):
-        cid = cast(UUID, row[0])
-        costed_by_conv.setdefault(cid, []).append(
-            (
-                cast(str | None, row[1]),
-                cast(str | None, row[2]),
-                cast(tuple[int | None, ...], row[3:]),
-            )
-        )
+    costed_by_conv: dict[UUID, list[TurnUsageProjection]] = {}
+    for row in UsageRecordRow.objects.filter(conversation_id__in=owned, cost__isnull=False).only(
+        "conversation_id", *TOKEN_FIELDS, "cost", "currency"
+    ):
+        costed_by_conv.setdefault(cast(UUID, row.conversation_id), []).append(usage_from_row(row))
     return tuple(
-        summarize_usage_parts(
+        summarize_conversation_usage(
             conversation_id,
             turns=int(turn_totals.get(conversation_id, {}).get("turns", 0)),
             first_turn_at=turn_totals.get(conversation_id, {}).get("first_turn_at"),
+            usage=costed_by_conv.get(conversation_id, ()),
             uncosted_sums=uncosted_sums.get(conversation_id),
-            costed_rows=costed_by_conv.get(conversation_id, ()),
         )
         for conversation_id in owned
     )

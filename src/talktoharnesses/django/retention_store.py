@@ -71,7 +71,7 @@ def _has_running_activity() -> models.Exists:
     )
 
 
-def _has_expired_terminal_turn(cutoff: datetime) -> models.Exists:
+def _has_expired_terminal_turn(cutoff: datetime | models.OuterRef) -> models.Exists:
     return models.Exists(
         TurnRecord.objects.filter(
             conversation_id=models.OuterRef("conversation_id"),
@@ -81,7 +81,7 @@ def _has_expired_terminal_turn(cutoff: datetime) -> models.Exists:
     )
 
 
-def _has_expired_waiting_turn(cutoff: datetime) -> models.Exists:
+def _has_expired_waiting_turn(cutoff: datetime | models.OuterRef) -> models.Exists:
     return models.Exists(
         TurnRecord.objects.filter(
             conversation_id=models.OuterRef("conversation_id"),
@@ -114,7 +114,8 @@ def _holds_expired_history(cutoff: datetime) -> models.Exists:
 
 
 def _aggregate_history_preview(
-    base_qs: models.QuerySet[ConversationAggregate], cutoff: datetime
+    base_qs: models.QuerySet[ConversationAggregate],
+    cutoff: datetime | models.OuterRef,
 ) -> tuple[int, int, int]:
     """Count ``(history_conversations, terminal_turns, waiting_turns)`` in SQL
     without reading ``ConversationAggregate.state`` blobs."""
@@ -212,9 +213,19 @@ def preview_retention(owner_id: str, *, now: datetime) -> RetentionPreviewProjec
     )
 
 
-def preview_all_retention(*, now: datetime) -> DryRunCounts:
-    """Aggregate eligible retention counts across all owners in
-    O(distinct retention lengths) SQL queries."""
+def _owner_policy_buckets(
+    now: datetime,
+) -> tuple[
+    datetime,
+    list[tuple[int, datetime]],
+    models.QuerySet[RetentionPolicyRecord] | None,
+]:
+    """Read distinct non-default retention lengths and return ``(default_cutoff,
+    custom_cutoffs, outer_policies_qs)``.
+
+    When every owner uses the default retention length, ``custom_cutoffs`` is
+    empty and ``outer_policies_qs`` is ``None`` so callers avoid policy joins.
+    """
     custom_months = list(
         RetentionPolicyRecord.objects.exclude(months=DEFAULT_RETENTION_MONTHS)
         .values_list("months", flat=True)
@@ -223,6 +234,19 @@ def preview_all_retention(*, now: datetime) -> DryRunCounts:
     )
     default_cutoff = months_before(now, DEFAULT_RETENTION_MONTHS)
     if not custom_months:
+        return default_cutoff, [], None
+    policies = RetentionPolicyRecord.objects.filter(owner_id=models.OuterRef("owner_id"))
+    return (
+        default_cutoff,
+        [(months, months_before(now, months)) for months in custom_months],
+        policies,
+    )
+
+
+def preview_all_retention(*, now: datetime) -> DryRunCounts:
+    """Aggregate eligible retention counts across all owners in 3 SQL queries."""
+    default_cutoff, custom_cutoffs, policies = _owner_policy_buckets(now)
+    if policies is None:
         soft_deleted = ConversationAggregate.objects.filter(deleted_at__lte=default_cutoff).count()
         history, terminal, waiting = _aggregate_history_preview(
             ConversationAggregate.objects.all(), default_cutoff
@@ -234,20 +258,26 @@ def preview_all_retention(*, now: datetime) -> DryRunCounts:
             waiting_turns=waiting,
         )
 
-    policies = RetentionPolicyRecord.objects.filter(owner_id=models.OuterRef("owner_id"))
-    default_owners = ConversationAggregate.objects.exclude(
+    soft_deleted_predicate = ~models.Q(
         models.Exists(policies.exclude(months=DEFAULT_RETENTION_MONTHS))
+    ) & models.Q(deleted_at__lte=default_cutoff)
+    cutoff_whens: list[models.When] = []
+    for months, cutoff in custom_cutoffs:
+        owner_has_months = models.Q(models.Exists(policies.filter(months=months)))
+        soft_deleted_predicate |= owner_has_months & models.Q(deleted_at__lte=cutoff)
+        cutoff_whens.append(models.When(owner_has_months, then=models.Value(cutoff)))
+
+    soft_deleted = ConversationAggregate.objects.filter(soft_deleted_predicate).count()
+    history, terminal, waiting = _aggregate_history_preview(
+        ConversationAggregate.objects.annotate(
+            owner_cutoff=models.Case(
+                *cutoff_whens,
+                default=models.Value(default_cutoff),
+                output_field=models.DateTimeField(),
+            )
+        ),
+        models.OuterRef("owner_cutoff"),
     )
-    soft_deleted = default_owners.filter(deleted_at__lte=default_cutoff).count()
-    history, terminal, waiting = _aggregate_history_preview(default_owners, default_cutoff)
-    for months in custom_months:
-        cutoff = months_before(now, months)
-        bucket = ConversationAggregate.objects.filter(models.Exists(policies.filter(months=months)))
-        soft_deleted += bucket.filter(deleted_at__lte=cutoff).count()
-        h, t, w = _aggregate_history_preview(bucket, cutoff)
-        history += h
-        terminal += t
-        waiting += w
     return DryRunCounts(
         soft_deleted_conversations=soft_deleted,
         history_conversations=history,
@@ -270,14 +300,8 @@ def list_prune_candidates(now: datetime) -> Sequence[tuple[UUID, datetime]]:
     # Constant two queries in one snapshot: read the distinct non-default
     # retention lengths, then find every candidate in one aggregate scan.
     # Owners without a policy row and owners saved at the default share it.
-    custom_months = list(
-        RetentionPolicyRecord.objects.exclude(months=DEFAULT_RETENTION_MONTHS)
-        .values_list("months", flat=True)
-        .order_by("months")
-        .distinct()
-    )
-    default_cutoff = months_before(now, DEFAULT_RETENTION_MONTHS)
-    if not custom_months:
+    default_cutoff, custom_cutoffs, policies = _owner_policy_buckets(now)
+    if policies is None:
         return [
             (conversation_id, default_cutoff)
             for conversation_id in ConversationAggregate.objects.filter(
@@ -291,13 +315,11 @@ def list_prune_candidates(now: datetime) -> Sequence[tuple[UUID, datetime]]:
             .order_by("conversation_id")
             .values_list("conversation_id", flat=True)
         ]
-    policies = RetentionPolicyRecord.objects.filter(owner_id=models.OuterRef("owner_id"))
     cutoffs = {DEFAULT_RETENTION_MONTHS: default_cutoff}
     predicate = ~models.Q(
         models.Exists(policies.exclude(months=DEFAULT_RETENTION_MONTHS))
     ) & _holds_expired_history(default_cutoff)
-    for months in custom_months:
-        cutoff = months_before(now, months)
+    for months, cutoff in custom_cutoffs:
         cutoffs[months] = cutoff
         predicate |= models.Q(
             models.Exists(policies.filter(months=months))

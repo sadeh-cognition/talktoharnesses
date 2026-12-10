@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from uuid import UUID
 
 from asgiref.sync import sync_to_async
@@ -96,23 +96,14 @@ async def _bounded_replay(
     include_deleted: bool = True,
 ) -> tuple[list[str], int, bool]:
     """Return frames and new last_sent after replay-or-snapshot (no sync)."""
-    if include_deleted:
-        high_water, replayed = await service.replay_stream(
-            owner_id,
-            conversation_id,
-            after_sequence=after,
-            event_count_limit=_EVENT_COUNT_LIMIT + 1,
-            byte_limit=_BYTE_LIMIT + 1,
-        )
-    else:
-        high_water, replayed = await service.replay_stream(
-            owner_id,
-            conversation_id,
-            after_sequence=after,
-            event_count_limit=_EVENT_COUNT_LIMIT + 1,
-            byte_limit=_BYTE_LIMIT + 1,
-            include_deleted=False,
-        )
+    high_water, replayed = await service.replay_stream(
+        owner_id,
+        conversation_id,
+        after_sequence=after,
+        event_count_limit=_EVENT_COUNT_LIMIT + 1,
+        byte_limit=_BYTE_LIMIT + 1,
+        include_deleted=include_deleted,
+    )
     if after <= high_water:
         events = list(replayed)
         # Serialize once: the same JSON feeds the byte cap and the frame body.
@@ -209,6 +200,45 @@ async def _close_subscription(subscription: AsyncIterator[ConversationWakeup]) -
             await cast_awaitable(aclose())
 
 
+class _SseStream(AsyncIterator[str]):
+    """Async iterator whose ``aclose`` releases resources even if never iterated."""
+
+    def __init__(
+        self,
+        gen: AsyncGenerator[str, None],
+        *,
+        connection: _StreamConnection,
+        subscription: AsyncIterator[ConversationWakeup],
+    ) -> None:
+        self._gen = gen
+        self._connection = connection
+        self._subscription = subscription
+        self._closed = False
+
+    def __aiter__(self) -> _SseStream:
+        return self
+
+    async def __anext__(self) -> str:
+        if self._closed:
+            raise StopAsyncIteration
+        try:
+            return await self._gen.__anext__()
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            with contextlib.suppress(Exception):
+                await self._gen.aclose()
+        finally:
+            await self._connection.close()
+            await _close_subscription(self._subscription)
+
+
 async def _open_sse(
     service: TalkToHarnessesService,
     *,
@@ -216,7 +246,7 @@ async def _open_sse(
     conversation_id: UUID,
     last_event_id: int,
     include_deleted: bool,
-) -> AsyncIterator[str]:
+) -> _SseStream:
     publisher = service.publisher
     subscribe = getattr(publisher, "subscribe", None)
     if not callable(subscribe):
@@ -243,16 +273,19 @@ async def _open_sse(
         await _close_subscription(subscription)
         raise
 
-    return _live_sse(
-        service,
-        owner_id=owner_id,
-        conversation_id=conversation_id,
-        subscription=subscription,
-        aiter=aiter,
+    return _SseStream(
+        _live_sse(
+            service,
+            owner_id=owner_id,
+            conversation_id=conversation_id,
+            aiter=aiter,
+            connection=connection,
+            initial_frames=initial_frames,
+            last_sent=last_sent,
+            deleted=deleted,
+        ),
         connection=connection,
-        initial_frames=initial_frames,
-        last_sent=last_sent,
-        deleted=deleted,
+        subscription=subscription,
     )
 
 
@@ -284,47 +317,40 @@ async def _live_sse(
     *,
     owner_id: str,
     conversation_id: UUID,
-    subscription: AsyncIterator[ConversationWakeup],
     aiter: AsyncIterator[ConversationWakeup],
     connection: _StreamConnection,
     initial_frames: list[str],
     last_sent: int,
     deleted: bool,
-) -> AsyncIterator[str]:
-    try:
-        for frame in initial_frames:
+) -> AsyncGenerator[str, None]:
+    for frame in initial_frames:
+        yield frame
+    if deleted:
+        return
+    yield _sync_frame(last_sent)
+
+    while True:
+        try:
+            wakeup = await asyncio.wait_for(aiter.__anext__(), timeout=_KEEPALIVE_S)
+        except TimeoutError:
+            await connection.on_quiet()
+            yield _keepalive_frame()
+            continue
+        except StopAsyncIteration:
+            break
+        if wakeup.sequence <= last_sent:
+            continue
+        frames, last_sent, deleted = await _replay_and_release(
+            service,
+            connection,
+            owner_id=owner_id,
+            conversation_id=conversation_id,
+            after=last_sent,
+        )
+        for frame in frames:
             yield frame
         if deleted:
             return
-        yield _sync_frame(last_sent)
-
-        while True:
-            try:
-                wakeup = await asyncio.wait_for(aiter.__anext__(), timeout=_KEEPALIVE_S)
-            except TimeoutError:
-                await connection.on_quiet()
-                yield _keepalive_frame()
-                continue
-            except StopAsyncIteration:
-                break
-            if wakeup.sequence <= last_sent:
-                continue
-            frames, last_sent, deleted = await _replay_and_release(
-                service,
-                connection,
-                owner_id=owner_id,
-                conversation_id=conversation_id,
-                after=last_sent,
-            )
-            for frame in frames:
-                yield frame
-            if deleted:
-                return
-    except asyncio.CancelledError:
-        raise
-    finally:
-        await connection.close()
-        await _close_subscription(subscription)
 
 
 async def iter_sse(
@@ -346,9 +372,7 @@ async def iter_sse(
         async for frame in stream:
             yield frame
     finally:
-        aclose = getattr(stream, "aclose", None)
-        if callable(aclose):
-            await cast_awaitable(aclose())
+        await stream.aclose()
 
 
 async def cast_awaitable(value: object) -> None:

@@ -184,6 +184,42 @@ def sync_snapshot_projections(state: ConversationState, *, is_new: bool = False)
         refresh_search_document(recompute_derived_title(state))
 
 
+class _PendingInteractionMeta:
+    """Track broker-owned interaction columns until folded into an event write or flushed."""
+
+    __slots__ = ("_interaction_id", "_request_updates", "_policy_evaluated_at")
+
+    def __init__(self, meta: InteractionProjectionMeta) -> None:
+        self._interaction_id = meta.interaction_id
+        self._request_updates: dict[str, Any] = {}
+        if meta.provider_correlation is not None:
+            self._request_updates["provider_correlation"] = meta.provider_correlation
+        if meta.request_event_sequence is not None:
+            self._request_updates["request_event_sequence"] = meta.request_event_sequence
+        self._policy_evaluated_at = meta.policy_evaluated_at
+
+    def take_request(self, interaction_id: UUID) -> dict[str, Any]:
+        if interaction_id != self._interaction_id or not self._request_updates:
+            return {}
+        updates = self._request_updates
+        self._request_updates = {}
+        return updates
+
+    def take_policy(self, interaction_id: UUID) -> dict[str, Any]:
+        if interaction_id != self._interaction_id or self._policy_evaluated_at is None:
+            return {}
+        evaluated_at = self._policy_evaluated_at
+        self._policy_evaluated_at = None
+        return {"policy_evaluated_at": evaluated_at}
+
+    def flush(self) -> None:
+        updates = dict(self._request_updates)
+        if self._policy_evaluated_at is not None:
+            updates["policy_evaluated_at"] = self._policy_evaluated_at
+        if updates:
+            InteractionRecord.objects.filter(interaction_id=self._interaction_id).update(**updates)
+
+
 def materialize_projections(
     state: ConversationState,
     events: Sequence[ConversationEvent],
@@ -201,11 +237,12 @@ def materialize_projections(
     commit that deleted turns without an event saying so (retention), so
     search and the derived title drop their text.
     """
+    pending_meta = (
+        _PendingInteractionMeta(interaction_meta) if interaction_meta is not None else None
+    )
     if not events and not history_removed:
-        if interaction_meta is not None:
-            _apply_unfolded_interaction_meta(
-                interaction_meta, request_folded=False, policy_folded=False
-            )
+        if pending_meta is not None:
+            pending_meta.flush()
         return
     cid = state.conversation.id
 
@@ -226,7 +263,6 @@ def materialize_projections(
                 known_turns.discard(event.payload.turn_id)
 
     order_allocator = _ItemOrderAllocator(cid)
-    folded = [False, False]  # [request_meta_folded, policy_evaluated_folded]
 
     if events:
         deltas = _DeltaAppends()
@@ -241,15 +277,12 @@ def materialize_projections(
                 event,
                 known_turns,
                 order_allocator,
-                interaction_meta=interaction_meta,
-                folded=folded,
+                pending_meta=pending_meta,
             )
         deltas.write()
 
-    if interaction_meta is not None:
-        _apply_unfolded_interaction_meta(
-            interaction_meta, request_folded=folded[0], policy_folded=folded[1]
-        )
+    if pending_meta is not None:
+        pending_meta.flush()
 
     if _touches_binding(events):
         sync_active_binding(state)
@@ -259,25 +292,6 @@ def materialize_projections(
         refresh_search_document(state)
     elif _touches_title_only_search(events):
         refresh_search_document_title_only(state)
-
-
-def _apply_unfolded_interaction_meta(
-    meta: InteractionProjectionMeta,
-    *,
-    request_folded: bool,
-    policy_folded: bool,
-) -> None:
-    """Persist any broker-owned interaction columns not folded into an event write."""
-    updates: dict[str, Any] = {}
-    if not request_folded:
-        if meta.provider_correlation is not None:
-            updates["provider_correlation"] = meta.provider_correlation
-        if meta.request_event_sequence is not None:
-            updates["request_event_sequence"] = meta.request_event_sequence
-    if not policy_folded and meta.policy_evaluated_at is not None:
-        updates["policy_evaluated_at"] = meta.policy_evaluated_at
-    if updates:
-        InteractionRecord.objects.filter(interaction_id=meta.interaction_id).update(**updates)
 
 
 def _sync_interactions_and_activities(state: ConversationState) -> None:
@@ -441,19 +455,12 @@ def _upsert_ordered_item(
     """
     if prefer_insert:
         pk_name = model._meta.pk.name
-        row = model(
-            **{
-                pk_name: item_id,
-                "order_index": order_allocator.next(event_sequence),
-                **values,
-            }
-        )
-        manager: Any = model._default_manager
-        manager.bulk_create(
-            [row],
-            update_conflicts=True,
-            unique_fields=(pk_name,),
-            update_fields=tuple(values),
+        upsert_row(
+            model,
+            pk_name,
+            item_id,
+            values,
+            insert_only={"order_index": order_allocator.next(event_sequence)},
         )
         return
     if model.objects.filter(pk=item_id).update(**values):
@@ -566,8 +573,7 @@ def _apply_event(
     known_turns: set[UUID],
     order_allocator: _ItemOrderAllocator,
     *,
-    interaction_meta: InteractionProjectionMeta | None = None,
-    folded: list[bool] | None = None,
+    pending_meta: _PendingInteractionMeta | None = None,
 ) -> None:
     payload = event.payload
     ts = event.timestamp
@@ -794,16 +800,8 @@ def _apply_event(
             "draft": None,
             "created_at": ts,
         }
-        if (
-            interaction_meta is not None
-            and payload.interaction_id == interaction_meta.interaction_id
-        ):
-            if interaction_meta.provider_correlation is not None:
-                defaults["provider_correlation"] = interaction_meta.provider_correlation
-            if interaction_meta.request_event_sequence is not None:
-                defaults["request_event_sequence"] = interaction_meta.request_event_sequence
-            if folded is not None:
-                folded[0] = True
+        if pending_meta is not None:
+            defaults.update(pending_meta.take_request(payload.interaction_id))
         upsert_row(
             InteractionRecord,
             "interaction_id",
@@ -828,14 +826,8 @@ def _apply_event(
             else InteractionStatus.RESOLVED
         )
         updates: dict[str, Any] = {"status": status.value}
-        if (
-            interaction_meta is not None
-            and payload.interaction_id == interaction_meta.interaction_id
-            and interaction_meta.policy_evaluated_at is not None
-        ):
-            updates["policy_evaluated_at"] = interaction_meta.policy_evaluated_at
-            if folded is not None:
-                folded[1] = True
+        if pending_meta is not None:
+            updates.update(pending_meta.take_policy(payload.interaction_id))
         InteractionRecord.objects.filter(interaction_id=payload.interaction_id).update(**updates)
         return
 
