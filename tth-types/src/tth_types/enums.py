@@ -233,3 +233,5 @@ class ErrorCode(StrEnum):
     INVALID_CURSOR = "invalid_cursor"
     INVALID_SEARCH_QUERY = "invalid_search_query"
     NOT_FOUND = "not_found"
+    PERMISSION_DENIED = "permission_denied"
+    LOGIN_IN_PROGRESS = "login_in_progress"

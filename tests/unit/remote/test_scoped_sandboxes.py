@@ -144,6 +144,7 @@ async def test_policy_scope_reuses_only_compatible_revisions_and_mounts(
         "private",
         "private_on_host",
         "private_data",
+        "private_logins",
         "credentials",
         "readonly",
     ],
@@ -165,6 +166,8 @@ async def test_scope_admission_rejects_mount_and_policy_violations(
         auth_files={HarnessKind.CODEX: str(root / "auth.json")}
         if violation == "credentials"
         else {},
+        # The logins made through the API are the proxy's own state too.
+        login_dir=str(root / "logins") if violation == "private_logins" else None,
         # A proxy in a container: its state is a host directory in the project.
         host_path_map={"/var/lib/tth-test": str(root / "data")}
         if violation == "private_on_host"
@@ -321,6 +324,24 @@ async def test_a_keyed_harness_reattaches_to_its_own_scope(
 
     assert asked == [prepared.name]
     assert prepared.name != unkeyed.name
+
+
+async def test_credentials_follow_the_proxy_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XAI_API_KEY", "xai-key")
+    config = SandboxConfig(env_passthrough={HarnessKind.GROK: ("XAI_API_KEY",)})
+
+    statuses = await scoped_manager(tmp_path, config).credentials()
+
+    assert [status.kind for status in statuses] == list(HarnessKind)
+    by_kind = {status.kind: status for status in statuses}
+    assert (by_kind[HarnessKind.GROK].state, by_kind[HarnessKind.GROK].source) == (
+        "authenticated",
+        "api_key",
+    )
+    assert by_kind[HarnessKind.CODEX].state == "unauthenticated"
 
 
 @pytest.mark.django_db(transaction=True)

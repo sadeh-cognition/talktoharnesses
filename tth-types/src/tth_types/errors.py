@@ -56,6 +56,8 @@ _PUBLIC_MESSAGES: Final[dict[ErrorCode, str]] = {
     ErrorCode.INVALID_CURSOR: "invalid cursor",
     ErrorCode.INVALID_SEARCH_QUERY: "invalid search query",
     ErrorCode.NOT_FOUND: "not found",
+    ErrorCode.PERMISSION_DENIED: "permission denied",
+    ErrorCode.LOGIN_IN_PROGRESS: "a sign-in of this harness kind is already running",
 }
 
 _DEFAULT_PUBLIC_MESSAGE: Final = "conflict"

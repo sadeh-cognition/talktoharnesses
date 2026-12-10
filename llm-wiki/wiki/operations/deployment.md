@@ -87,7 +87,8 @@ CLI with buildx and git, and drives the host daemon through the mounted socket.
 Its entrypoint, `deploy/proxy-entrypoint.sh`, starts as root, adopts
 `HOST_UID`/`HOST_GID` (reusing a GID the image already has) plus the socket's
 group, prepares the data directories (each of `TTH_DB_PATH`,
-`TTH_SANDBOX_STATE_DIR`, `TTH_LOG_FILE` and `TTH_SECRETS_DIR` moves on its
+`TTH_SANDBOX_STATE_DIR`, `TTH_LOG_FILE`, `TTH_SECRETS_DIR` and, for the logins
+made through the API, `TTH_LOGIN_DIR` moves on its
 own, but must be the proxy's own: `/`, system directories such as `/var/log`
 and directories holding a project root are refused, since they are handed
 over recursively, and a read-only one is left as it is with a warning) and

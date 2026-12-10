@@ -22,6 +22,8 @@ from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, TypeAdapter
+from tth_types.credentials import CredentialStatus
+from tth_types.logins import LoginAnswer, LoginFlow, LoginOutput, StartLogin
 from tth_types.model_calls import ModelCallSections, TurnModelCalls
 from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
@@ -100,6 +102,8 @@ _PAGE_APPROVAL_RULE = TypeAdapter(Page[ApprovalRuleProjection])
 _PAGE_INTERACTION_AUDIT = TypeAdapter(Page[InteractionAuditProjection])
 _HARNESS_MODELS = TypeAdapter(tuple[HarnessModelInfo, ...])
 _HARNESS_MODES = TypeAdapter(tuple[HarnessModeInfo, ...])
+_CREDENTIALS = TypeAdapter(tuple[CredentialStatus, ...])
+_LOGINS = TypeAdapter(tuple[LoginFlow, ...])
 _HEALTH = TypeAdapter(dict[str, str])
 
 _BACKOFF_CAP_S = 30.0
@@ -457,6 +461,137 @@ class AsyncTalkToHarnessesClient:
             timeout=timeout,
         )
         return self._parse_model(HarnessProbeProjection, response)
+
+    async def list_credentials(
+        self,
+        *,
+        timeout: _Timeout = _UNSET,
+    ) -> tuple[CredentialStatus, ...]:
+        """Every harness kind's provider credential on the host, the same for
+        every user."""
+        response = await self._request(
+            "GET",
+            "credentials",
+            accepted=200,
+            timeout=timeout,
+        )
+        return _CREDENTIALS.validate_json(response.content)
+
+    # Provider sign-ins need the ``manage_provider_logins`` permission.
+
+    async def start_login(
+        self,
+        kind: HarnessKind,
+        *,
+        terminal: bool = False,
+        columns: int | None = None,
+        rows: int | None = None,
+        timeout: _Timeout = _UNSET,
+    ) -> LoginFlow:
+        """Start a sign-in of ``kind`` on the host; ``terminal`` asks for its
+        CLI's own terminal. Raises ``login_in_progress`` while one runs."""
+        request = StartLogin(terminal=terminal, columns=columns, rows=rows)
+        response = await self._request(
+            "POST",
+            f"credentials/{kind.value}/logins",
+            accepted=201,
+            json=request.model_dump(mode="json"),
+            timeout=timeout,
+        )
+        return self._parse_model(LoginFlow, response)
+
+    async def list_logins(
+        self, kind: HarnessKind, *, timeout: _Timeout = _UNSET
+    ) -> tuple[LoginFlow, ...]:
+        """The kind's sign-ins the host still knows, newest first."""
+        response = await self._request(
+            "GET", f"credentials/{kind.value}/logins", accepted=200, timeout=timeout
+        )
+        return _LOGINS.validate_json(response.content)
+
+    async def get_login(
+        self, kind: HarnessKind, login_id: UUID, *, timeout: _Timeout = _UNSET
+    ) -> LoginFlow:
+        response = await self._request(
+            "GET", f"credentials/{kind.value}/logins/{login_id}", accepted=200, timeout=timeout
+        )
+        return self._parse_model(LoginFlow, response)
+
+    async def answer_login(
+        self,
+        kind: HarnessKind,
+        login_id: UUID,
+        answer: LoginAnswer,
+        *,
+        timeout: _Timeout = _UNSET,
+    ) -> LoginFlow:
+        """Answer the interaction a waiting sign-in carries."""
+        response = await self._request(
+            "POST",
+            f"credentials/{kind.value}/logins/{login_id}/respond",
+            accepted=200,
+            json=answer.model_dump(mode="json"),
+            timeout=timeout,
+        )
+        return self._parse_model(LoginFlow, response)
+
+    async def cancel_login(
+        self, kind: HarnessKind, login_id: UUID, *, timeout: _Timeout = _UNSET
+    ) -> LoginFlow:
+        response = await self._request(
+            "POST",
+            f"credentials/{kind.value}/logins/{login_id}/cancel",
+            accepted=200,
+            timeout=timeout,
+        )
+        return self._parse_model(LoginFlow, response)
+
+    async def get_login_output(
+        self,
+        kind: HarnessKind,
+        login_id: UUID,
+        *,
+        after: int = 0,
+        timeout: _Timeout = _UNSET,
+    ) -> LoginOutput:
+        """What the sign-in's CLI wrote to its terminal after byte ``after``."""
+        response = await self._request(
+            "GET",
+            f"credentials/{kind.value}/logins/{login_id}/output",
+            accepted=200,
+            params={"after": after},
+            timeout=timeout,
+        )
+        return self._parse_model(LoginOutput, response)
+
+    async def stream_login(
+        self, kind: HarnessKind, login_id: UUID, *, after: int = 0
+    ) -> AsyncIterator[LoginFlow | LoginOutput]:
+        """The sign-in now, then each change of it and each piece of terminal
+        output after byte ``after``, until it has finished. A dropped stream
+        ends the iteration; read the flow again and resume from its output."""
+        async with self._client.stream(
+            "GET",
+            f"credentials/{kind.value}/logins/{login_id}/events",
+            params={"after": after},
+            headers=self._request_headers(extra={"Accept": "text/event-stream"}),
+            timeout=None,
+        ) as response:
+            if response.status_code != 200:
+                await response.aread()
+                raise APIError.from_response(response)
+            decoder = SseDecoder(max_partial_bytes=None)
+            async for chunk in response.aiter_bytes():
+                for frame in decoder.feed(chunk):
+                    if frame.event == "state":
+                        yield LoginFlow.model_validate_json(frame.data)
+                    elif frame.event == "output":
+                        yield LoginOutput.model_validate_json(frame.data)
+
+    async def sign_out(self, kind: HarnessKind, *, timeout: _Timeout = _UNSET) -> None:
+        """Remove the login the host made for ``kind`` through a sign-in. A
+        login made on the host itself, or a configured file, stays."""
+        await self._request("DELETE", f"credentials/{kind.value}", accepted=204, timeout=timeout)
 
     async def get_harness_sandbox(
         self,

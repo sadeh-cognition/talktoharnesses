@@ -518,6 +518,15 @@ class ApiToken(models.Model):
 
     class Meta:
         db_table = "talktoharnesses_api_token"
+        # An API user's own rights live with its token. Provider credentials
+        # are installation-wide, so signing a kind in or out is one of them
+        # (application.provider_logins.MANAGE_PROVIDER_LOGINS).
+        permissions = [
+            (
+                "manage_provider_logins",
+                "Can sign harness kinds in to and out of their providers",
+            )
+        ]
 
 
 class RuntimeProcess(models.Model):

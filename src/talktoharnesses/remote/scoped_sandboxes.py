@@ -10,12 +10,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from tth_types.credentials import CredentialStatus
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration
 from tth_types.sandbox import SandboxStatus
 
 from talktoharnesses.remote import custom_images, docker_ops
+from talktoharnesses.remote.credential_status import credential_statuses
 from talktoharnesses.remote.host_paths import UnbindablePath
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.mount_plan import MountRules, resolve_workspace_paths
@@ -57,10 +59,13 @@ class ScopedSandboxManager:
 
         In a container the two differ (``/var/lib/tth`` is a host directory
         mounted there), and only the daemon's view shows that a project root
-        holds it. Besides the sandbox state root, the data paths an operator
-        set: the database, secrets and log directories.
+        holds it. Besides the sandbox state root and the logins made through
+        the API, the data paths an operator set: the database, secrets and log
+        directories.
         """
         paths = [self.state_root]
+        if self.config.login_dir is not None:
+            paths.append(Path(self.config.login_dir).expanduser().resolve())
         for name, directory in (
             ("TTH_DB_PATH", False),
             ("TTH_SECRETS_DIR", True),
@@ -234,6 +239,10 @@ class ScopedSandboxManager:
             del self._retiring[name]
             done.set_result(None)
         return True
+
+    async def credentials(self) -> tuple[CredentialStatus, ...]:
+        """Every kind's provider credential as a preparation would find it now."""
+        return await asyncio.to_thread(credential_statuses, self.config, os.environ)
 
     async def status(self, configuration: HarnessConfiguration) -> SandboxStatus:
         """The configuration's sandbox as this process sees it; ``failed`` when

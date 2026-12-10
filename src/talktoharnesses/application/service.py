@@ -12,6 +12,7 @@ from typing import Any, cast
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
+from tth_types.credentials import CredentialStatus
 from tth_types.model_calls import ModelCallSections, TurnModelCalls
 from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
@@ -22,6 +23,7 @@ from talktoharnesses.application.faults import FaultCallback
 from talktoharnesses.application.interaction_broker import InteractionBroker
 from talktoharnesses.application.observability import get_observability
 from talktoharnesses.application.persistence import Persistence
+from talktoharnesses.application.provider_logins import ProviderLogins
 from talktoharnesses.application.publisher import CommittedEventPublisher
 from talktoharnesses.application.readiness import ProbeAdapterFactory, ReadinessProbeMonitor
 from talktoharnesses.application.seeding import ConversationSeeder
@@ -112,6 +114,13 @@ logger = logging.getLogger(__name__)
 SandboxStopper = Callable[[HarnessConfiguration], Awaitable[bool]]
 # Reads a configuration's sandbox, or begins preparing it without waiting.
 SandboxReader = Callable[[HarnessConfiguration], Awaitable[SandboxStatus]]
+# Reads every harness kind's provider credential on this host.
+CredentialReader = Callable[[], Awaitable[tuple[CredentialStatus, ...]]]
+
+
+async def _no_credentials() -> tuple[CredentialStatus, ...]:
+    """Without a sandbox layer no credential is resolved for any kind."""
+    return ()
 
 
 async def _no_sandbox(configuration: HarnessConfiguration) -> bool:
@@ -171,11 +180,15 @@ class TalkToHarnessesService:
         stop_sandbox: SandboxStopper = _no_sandbox,
         sandbox_status: SandboxReader = _unsandboxed,
         prepare_sandbox: SandboxReader = _unsandboxed,
+        credentials: CredentialReader = _no_credentials,
+        provider_logins: ProviderLogins | None = None,
     ) -> None:
+        self._provider_logins = provider_logins
         self._sandbox_policies = sandbox_policies
         self._stop_sandbox = stop_sandbox
         self._sandbox_status = sandbox_status
         self._prepare_sandbox = prepare_sandbox
+        self._credentials = credentials
         self._persistence = persistence
         self._registry = registry
         self._publisher = publisher
@@ -456,6 +469,19 @@ class TalkToHarnessesService:
             self._probe_advisories[harness_id] = advisory
             projection = projection.model_copy(update={"version_advisory": advisory})
         return projection
+
+    async def list_credentials(self) -> tuple[CredentialStatus, ...]:
+        """Every harness kind's provider credential on this host. Credentials
+        are installation-wide, so the answer is the same for every owner."""
+        return await self._credentials()
+
+    @property
+    def provider_logins(self) -> ProviderLogins:
+        """The sign-ins this host runs for harness kinds, which like the
+        credentials they make belong to the installation, not an owner."""
+        if self._provider_logins is None:
+            raise DomainError(ErrorCode.INVALID_STATE, "this host runs no provider sign-ins")
+        return self._provider_logins
 
     async def get_harness_sandbox(self, owner_id: str, harness_id: UUID) -> SandboxStatus:
         """The harness's sandbox as this process sees it (:class:`SandboxStatus`)."""

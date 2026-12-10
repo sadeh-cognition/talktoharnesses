@@ -25,6 +25,11 @@ Plugin-free delivery view of the public contracts documented in this vault.
 - [Report harness token usage](../requirements/report-harness-token-usage.md):
   Cursor Agent does not currently expose token usage through ACP.
 
+- [Sign in to providers](../requirements/sign-in-to-providers.md):
+  the credential status, sign-in flows, managed logins and sign-out are built;
+  no sign-in has been completed with a real account, and no live gate covers
+  one.
+
 ## Implemented
 
 - [Probe and configure harnesses](../requirements/probe-and-configure-harnesses.md)

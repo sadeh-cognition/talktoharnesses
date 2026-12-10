@@ -245,6 +245,32 @@ def build_image(kind: HarnessKind, image: str, *, root: Path, timeout: float) ->
     run_image_build(command, kind=kind, image=image, cwd=root, timeout=timeout, env=env)
 
 
+def ensure_base_image(
+    client: Any,
+    kind: HarnessKind,
+    *,
+    image_tag: str,
+    build_timeout: float,
+) -> str:
+    """Blocking; return ``kind``'s split image name, building it first if missing."""
+    from docker.errors import DockerException, ImageNotFound
+
+    image = base_image(kind, image_tag)
+    try:
+        client.images.get(image)
+    except ImageNotFound:
+        logger.info("sandbox image %s not found locally; building it", image)
+        build_image(kind, image, root=resolve_build_root(kind), timeout=build_timeout)
+    except (DockerException, OSError) as exc:
+        logger.warning("docker image inspection failed for %s: %s", image, exc)
+        raise DomainError(
+            ErrorCode.SANDBOX_UNAVAILABLE,
+            f"docker image inspection failed: {exc}",
+            details={"kind": kind.value, "reason": "docker_unavailable"},
+        ) from exc
+    return image
+
+
 def docker_driver_builder(docker_bin: str, *, kind: HarnessKind, reason: str) -> str:
     """Blocking; the buildx builder that builds into the daemon's own image store.
 

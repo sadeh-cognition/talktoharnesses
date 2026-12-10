@@ -26,6 +26,7 @@ from typing import Any
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 
+from talktoharnesses.application.provider_logins import MANAGE_PROVIDER_LOGINS
 from talktoharnesses.django.auth import (
     AuthenticationFailed,
     authenticate_token_sync,
@@ -51,6 +52,20 @@ def _service_user(username: str) -> Any:
     if not user.is_active:
         raise CommandError(f"user {username!r} is inactive; activate it or choose another user")
     return user
+
+
+def _allow_provider_logins(user: Any) -> None:
+    """Let ``user`` sign harness kinds in to and out of their providers."""
+    from django.contrib.auth.models import Permission
+
+    app_label, codename = MANAGE_PROVIDER_LOGINS.split(".")
+    try:
+        permission = Permission.objects.get(content_type__app_label=app_label, codename=codename)
+    except Permission.DoesNotExist as exc:
+        raise CommandError(
+            f"the {MANAGE_PROVIDER_LOGINS} permission does not exist; run migrate first"
+        ) from exc
+    user.user_permissions.add(permission)
 
 
 def _read_token(path: Path) -> str | None:
@@ -113,6 +128,15 @@ class Command(BaseCommand):
             help="Reissue when the current token expires sooner than this (default 7).",
         )
         parser.add_argument(
+            "--allow-provider-logins",
+            action="store_true",
+            help=(
+                "Also give the user the permission to sign harness kinds in to and out of "
+                "their providers through the API. Without the option the user's permissions "
+                "stay as they are."
+            ),
+        )
+        parser.add_argument(
             "--force",
             action="store_true",
             help="Always issue a new token, invalidating the current one.",
@@ -134,6 +158,8 @@ class Command(BaseCommand):
             )
 
         user = _service_user(username)
+        if options.get("allow_provider_logins"):
+            _allow_provider_logins(user)
         current = _read_token(current_file) if current_file else os.environ.get(TOKEN_ENV)
         written = _read_token(output_file) if output_file else None
         token: str | None = None

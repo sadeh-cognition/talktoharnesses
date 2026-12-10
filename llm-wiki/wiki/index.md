@@ -50,6 +50,7 @@ Use this catalog to route into the maintained knowledge graph. Obsidian users sh
 - [Export and import transcripts](requirements/export-and-import-transcripts.md)
 - [Fork conversations](requirements/fork-conversations.md)
 - [Authenticate with JWT](requirements/authenticate-with-jwt.md)
+- [Sign in to providers](requirements/sign-in-to-providers.md): each kind's credential status, sign-in flows that run the kind's own CLI, managed logins and sign-out over the API; no sign-in has been completed with a real account.
 - [Host Django ASGI with readiness](requirements/host-django-asgi-with-readiness.md)
 - [Provision sandbox workspaces](requirements/provision-sandbox-workspaces.md)
 - [Reclaim sandbox scopes](requirements/reclaim-sandbox-scopes.md)

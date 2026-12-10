@@ -43,6 +43,7 @@ from talktoharnesses.remote.host_paths import (
     HostPathsUnavailable,
     UnbindablePath,
 )
+from talktoharnesses.remote.managed_logins import ManagedLogins, login_dir_from_env
 from talktoharnesses.remote.sandbox_auth import AuthFileSpec as AuthFileSpec
 from talktoharnesses.remote.sandbox_auth import HostCredentials as HostCredentials
 from talktoharnesses.remote.sandbox_mounts import MountedPath, resolve_mount
@@ -167,6 +168,9 @@ class SandboxConfig(BaseModel):
     # logins under $HOME are looked up on use (see auth_file), so logging in or
     # out needs no restart.
     auth_files: dict[HarnessKind, str] = {}
+    # TTH_LOGIN_DIR: where logins made through the API are kept, one directory
+    # per kind (see managed_logins). None keeps no such logins.
+    login_dir: str | None = None
     # TTH_SANDBOX_CREDENTIAL_OPTIONAL: kinds whose sandboxes may start without
     # any host credential (a free model, or a provider the project configures).
     credential_optional: frozenset[HarnessKind] = frozenset()
@@ -246,6 +250,7 @@ class SandboxConfig(BaseModel):
             mount_roots=mount_roots,
             env_passthrough=passthrough,
             auth_files=auth_files,
+            login_dir=login_dir_from_env(env),
             credential_optional=credential_optional,
             forward_otel_headers=env.get("TTH_SANDBOX_FORWARD_OTEL_HEADERS") == "1",
             pids_limit=_pids_limit(env.get(SANDBOX_PIDS_LIMIT_ENV, "")),
@@ -282,15 +287,46 @@ class SandboxConfig(BaseModel):
         )
 
     def auth_file(self, kind: HarnessKind, environ: Mapping[str, str]) -> str | None:
-        """``kind``'s login file: the one configured at startup, else as ``environ``
-        resolves it now, so a default login created or deleted under its ``HOME``
-        needs no proxy restart. Setting the kind's variable, even blank, rules out
-        the default.
+        """``kind``'s login file: the one configured at startup, else the login
+        made through the API, else as ``environ`` resolves it now, so a login
+        created or deleted needs no proxy restart. Setting the kind's variable,
+        even blank, rules out the other two.
         """
         configured = self.auth_files.get(kind)
         if configured is not None:
             return configured
-        return sandbox_auth.auth_file_from_env(environ, sandbox_auth.AUTH_FILE_DEFAULTS[kind])
+        spec = sandbox_auth.AUTH_FILE_DEFAULTS[kind]
+        if not self.login_file_configured(kind, environ):
+            managed = self.managed_logins()
+            if managed is not None and managed.exists(kind):
+                return str(managed.file(kind))
+        return sandbox_auth.auth_file_from_env(environ, spec)
+
+    def login_file_configured(self, kind: HarnessKind, environ: Mapping[str, str]) -> bool:
+        """Whether the operator fixed ``kind``'s login file with its
+        ``TTH_SANDBOX_<KIND>_AUTH_FILE``, which a login made through the API
+        would never replace."""
+        variable = sandbox_auth.AUTH_FILE_DEFAULTS[kind].environment_variable
+        return kind in self.auth_files or variable in environ
+
+    def managed_logins(self) -> ManagedLogins | None:
+        """The logins made through the API, when a directory for them is set."""
+        return ManagedLogins(self.login_dir) if self.login_dir is not None else None
+
+    def managed_logins_for(
+        self, kind: HarnessKind, environ: Mapping[str, str]
+    ) -> ManagedLogins | None:
+        """The managed logins that a sign-in of ``kind`` would take effect in, or
+        ``None`` when this host keeps none, fixes ``kind``'s login file, or
+        overrides it with an API key."""
+        managed = self.managed_logins()
+        if (
+            managed is None
+            or self.login_file_configured(kind, environ)
+            or bool(self.host_credentials(kind, environ).api_keys)
+        ):
+            return None
+        return managed
 
     def current_auth_files(self, environ: Mapping[str, str]) -> list[str]:
         """Every kind's login file, as :meth:`auth_file` finds it now."""
@@ -853,32 +889,15 @@ class SandboxManager:
 
     def _ensure_image(self, kind: HarnessKind) -> None:
         """Blocking; builds the split image locally when it is missing."""
-        client = self._docker_client(kind)
-        from docker.errors import DockerException, ImageNotFound
-
-        image = self._image(kind)
-        try:
-            client.images.get(image)
-        except ImageNotFound:
-            logger.info("sandbox image %s not found locally; building it", image)
-            self._build_image(kind)
-        except DockerException as exc:
-            logger.warning("docker image inspection failed for %s: %s", image, exc)
-            raise DomainError(
-                ErrorCode.SANDBOX_UNAVAILABLE,
-                f"docker image inspection failed: {exc}",
-                details={"kind": kind.value, "reason": "docker_unavailable"},
-            ) from exc
+        docker_ops.ensure_base_image(
+            self._docker_client(kind),
+            kind,
+            image_tag=self.config.image_tag,
+            build_timeout=self.config.build_timeout,
+        )
 
     def _resolve_build_root(self, kind: HarnessKind) -> Path:
         return docker_ops.resolve_build_root(kind)
-
-    def _build_image(self, kind: HarnessKind) -> None:
-        """Blocking; builds the split image from the repo's per-kind context."""
-        root = self._resolve_build_root(kind)
-        docker_ops.build_image(
-            kind, self._image(kind), root=root, timeout=self.config.build_timeout
-        )
 
     def _ensure_container(self, kind: HarnessKind, token: str) -> None:
         """Blocking docker-py path; always called via asyncio.to_thread."""

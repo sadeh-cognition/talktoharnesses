@@ -30,6 +30,7 @@ COMMITTED_MIGRATIONS = (
     "0011_message_order_index",
     "0012_command_claim_index",
     "0013_conversation_worker_index",
+    "0014_provider_login_permission",
 )
 
 

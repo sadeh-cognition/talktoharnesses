@@ -18,6 +18,7 @@ from tests.unit.application.service_doubles import (
     RecordingPublisher,
     grok_service,
 )
+from tth_types.credentials import CredentialStatus
 from tth_types.sandbox import SandboxPolicyRef, SandboxStatus
 
 from talktoharnesses.application.service import TalkToHarnessesService
@@ -128,6 +129,27 @@ async def test_harness_sandbox_reads_and_prepares_through_the_sandbox_layer() ->
     with pytest.raises(DomainError) as exc:
         await service.prepare_harness_sandbox("owner-b", h.id)
     assert exc.value.code is ErrorCode.NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_credentials_are_read_through_the_sandbox_layer() -> None:
+    service, _p, _pub = grok_service(_now)
+    # Without a sandbox layer no credential is resolved for any kind.
+    assert await service.list_credentials() == ()
+
+    status = CredentialStatus(
+        kind=HarnessKind.GROK,
+        state="authenticated",
+        source="api_key",
+        login_file=".grok/auth.json",
+        api_key_variables=("XAI_API_KEY",),
+    )
+
+    async def read() -> tuple[CredentialStatus, ...]:
+        return (status,)
+
+    service._credentials = read
+    assert await service.list_credentials() == (status,)
 
 
 @pytest.mark.asyncio
