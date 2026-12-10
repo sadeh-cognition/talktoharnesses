@@ -41,12 +41,12 @@ def test_the_login_directory_follows_the_proxys_state() -> None:
 def test_only_a_usable_login_is_kept(tmp_path: Path) -> None:
     logins = ManagedLogins(tmp_path / "logins")
     assert logins.file(HarnessKind.CLAUDE) == tmp_path / "logins/claude/.credentials.json"
-    assert (logins.exists(HarnessKind.CODEX), logins.read(HarnessKind.CODEX)) == (False, None)
+    assert (logins.exists(HarnessKind.CODEX), logins.take(HarnessKind.CODEX)) == (False, None)
 
     logins.adopt(HarnessKind.CODEX, _CODEX_LOGIN)
 
     assert logins.exists(HarnessKind.CODEX)
-    assert logins.read(HarnessKind.CODEX) == _CODEX_LOGIN
+    assert logins.file(HarnessKind.CODEX).read_bytes() == _CODEX_LOGIN
     newer = _CODEX_LOGIN.replace(b"acct", b"other")
     for refused, error in (
         (b"not json", ValueError),
@@ -56,18 +56,19 @@ def test_only_a_usable_login_is_kept(tmp_path: Path) -> None:
         with pytest.raises(error):
             logins.adopt(HarnessKind.CODEX, refused)
         # The earlier login stays, and nothing half-made is left beside it.
-        assert logins.read(HarnessKind.CODEX) == _CODEX_LOGIN
+        assert logins.file(HarnessKind.CODEX).read_bytes() == _CODEX_LOGIN
         assert sorted(path.name for path in logins.root.iterdir()) == ["codex"]
     logins.adopt(HarnessKind.CODEX, newer)
-    assert logins.read(HarnessKind.CODEX) == newer
+    assert logins.file(HarnessKind.CODEX).read_bytes() == newer
     # A file that holds no login of the kind yet is told apart from an unusable one.
     with pytest.raises(MissingLogin):
         logins.adopt(HarnessKind.CLAUDE, b'{"mcpOAuth": {}}')
     assert not logins.file(HarnessKind.CLAUDE).parent.exists()
 
-    assert logins.remove(HarnessKind.CODEX) is True
+    assert logins.take(HarnessKind.CODEX) == newer
     assert not (tmp_path / "logins/codex").exists()
-    assert logins.remove(HarnessKind.CODEX) is False
+    assert list(logins.root.iterdir()) == []
+    assert logins.take(HarnessKind.CODEX) is None
 
 
 def test_a_managed_login_ranks_between_a_configured_file_and_the_home_login(

@@ -419,6 +419,15 @@ async def test_finished_flows_are_forgotten_after_a_while(tmp_path: Path) -> Non
     await host.flows.cancel(first.kind, first.id)
     await asyncio.sleep(0.1)
 
+    # Reads enforce keep_finished even when no new flow is started.
+    assert host.flows.list(HarnessKind.CODEX) == ()
+    with pytest.raises(DomainError) as missing:
+        host.flows.get(first.kind, first.id)
+    assert missing.value.code is ErrorCode.NOT_FOUND
+    with pytest.raises(DomainError) as missing_output:
+        host.flows.output(first.kind, first.id)
+    assert missing_output.value.code is ErrorCode.NOT_FOUND
+
     second, _ = await host.begin(HarnessKind.CODEX)
 
     assert [flow.id for flow in host.flows.list(HarnessKind.CODEX)] == [second.id]
@@ -529,6 +538,40 @@ async def test_a_logout_command_that_fails_still_signs_out(host: Host) -> None:
     assert await host.flows.sign_out(HarnessKind.CODEX) is True
 
     assert not host.managed(HarnessKind.CODEX).exists()
+
+
+async def test_sign_out_takes_the_login_before_running_logout(host: Host) -> None:
+    flow, terminal = await host.begin(HarnessKind.CODEX)
+    terminal.file = _CODEX_LOGIN
+    await host.reaches(flow, "succeeded")
+
+    logout_entered = threading.Event()
+    release_logout = threading.Event()
+    original_logout = host.terminals.logout
+
+    def slow_logout(kind: HarnessKind, login: bytes) -> bool:
+        logout_entered.set()
+        release_logout.wait(timeout=3)
+        return original_logout(kind, login)
+
+    host.terminals.logout = slow_logout  # type: ignore[method-assign]
+    signing_out = asyncio.create_task(host.flows.sign_out(HarnessKind.CODEX))
+    await asyncio.to_thread(logout_entered.wait, 3)
+
+    # The old managed login is already gone, so a concurrent sign-out is a no-op
+    # and a replacement sign-in survives the slow logout finishing.
+    assert not host.managed(HarnessKind.CODEX).exists()
+    assert await host.flows.sign_out(HarnessKind.CODEX) is False
+
+    newer = _CODEX_LOGIN.replace(b"acct", b"newer")
+    replacement, next_terminal = await host.begin(HarnessKind.CODEX)
+    next_terminal.file = newer
+    await host.reaches(replacement, "succeeded")
+
+    release_logout.set()
+    assert await signing_out is True
+    assert host.managed(HarnessKind.CODEX).read_bytes() == newer
+    assert host.terminals.logouts == [(HarnessKind.CODEX, _CODEX_LOGIN)]
 
 
 async def test_no_sign_in_outlives_the_proxy(host: Host) -> None:

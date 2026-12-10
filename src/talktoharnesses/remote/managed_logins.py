@@ -9,7 +9,6 @@ file ``TTH_SANDBOX_<KIND>_AUTH_FILE`` names and before the ``$HOME`` default
 
 from __future__ import annotations
 
-import contextlib
 import os
 import shutil
 import tempfile
@@ -54,12 +53,6 @@ class ManagedLogins:
     def exists(self, kind: HarnessKind) -> bool:
         return self.file(kind).is_file()
 
-    def read(self, kind: HarnessKind) -> bytes | None:
-        try:
-            return self.file(kind).read_bytes()
-        except FileNotFoundError:
-            return None
-
     def adopt(self, kind: HarnessKind, content: bytes) -> None:
         """Keep ``content`` as ``kind``'s managed login, replacing any earlier one.
 
@@ -87,10 +80,22 @@ class ManagedLogins:
         finally:
             shutil.rmtree(staging, ignore_errors=True)
 
-    def remove(self, kind: HarnessKind) -> bool:
-        """Delete ``kind``'s managed login and its directory; whether there was one."""
-        directory = self.file(kind).parent
-        existed = self.exists(kind)
-        with contextlib.suppress(FileNotFoundError):
-            shutil.rmtree(directory)
-        return existed
+    def take(self, kind: HarnessKind) -> bytes | None:
+        """Atomically remove ``kind``'s managed login and return its bytes, or ``None``."""
+        if not self.root.is_dir():
+            return None
+        target = self.file(kind)
+        directory = target.parent
+        staging = Path(tempfile.mkdtemp(prefix=".outgoing-", dir=self.root))
+        try:
+            moved = staging / directory.name
+            try:
+                os.rename(directory, moved)
+            except FileNotFoundError:
+                return None
+            try:
+                return (moved / target.name).read_bytes()
+            except FileNotFoundError:
+                return None
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)

@@ -288,8 +288,16 @@ def test_the_login_file_is_copied_out_only_when_it_is_one_small_file(client: Fak
 def test_the_exit_status_is_known_once_the_cli_has_ended(client: FakeClient) -> None:
     terminal = _containers(client).open(HarnessKind.CODEX, columns=120, rows=40)
     container = client.created[0]
+    # Still marked Running right after PTY EOF: wait() catches containerd's exit code.
+    container.exit = 1
+    assert terminal.exit_status() == 1
+    assert container.events[-2:] == ["reload", "wait"]
+
+    # If the container genuinely has not exited within the wait timeout, report None.
+    container.fail["wait"] = TimeoutError("still running")
     assert terminal.exit_status() is None
 
+    # Already marked stopped: reload() returns ExitCode directly without wait().
     container.attrs = {"State": {"Running": False, "ExitCode": 137}}
     assert terminal.exit_status() == 137
 

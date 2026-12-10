@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import threading
+import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -320,8 +321,7 @@ class LoginFlows:
     async def begin(self, kind: HarnessKind, request: StartLogin) -> LoginFlow:
         """Start a sign-in of ``kind`` and answer at once with its flow."""
         self._require_managed(kind)
-        loop = asyncio.get_running_loop()
-        now = loop.time()
+        now = time.monotonic()
         self._forget_old(now)
         if any(flow.kind is kind and not flow.finished for flow in self._flows.values()):
             raise DomainError(
@@ -351,6 +351,7 @@ class LoginFlows:
 
     def list(self, kind: HarnessKind) -> tuple[LoginFlow, ...]:
         """The kind's flows this process still knows, newest first."""
+        self._forget_old(time.monotonic())
         flows = [flow for flow in self._flows.values() if flow.kind is kind]
         flows.sort(key=lambda flow: flow.started_at, reverse=True)
         return tuple(self._snapshot(flow) for flow in flows)
@@ -371,7 +372,7 @@ class LoginFlows:
             values = [answer.fields[name] for name in names]
             if any(not value or not value.isprintable() for value in values):
                 raise DomainError(ErrorCode.INVALID_STATE, "a field value is one line of text")
-            flow.begin_verifying(asyncio.get_running_loop().time())
+            flow.begin_verifying(time.monotonic())
             await self._type(flow, terminal, "".join(value + "\r" for value in values))
         elif isinstance(interaction, TerminalInteraction):
             if answer.fields:
@@ -422,21 +423,20 @@ class LoginFlows:
                 yield None
 
     async def sign_out(self, kind: HarnessKind) -> bool:
-        """Remove the kind's managed login, after running its CLI's logout
-        command on it where it has one; whether there was a managed login.
+        """Remove the kind's managed login and run its CLI's logout command on
+        a copy of it where it has one; whether there was a managed login.
         A login under ``$HOME`` or a configured file is never touched."""
         managed = self.config.managed_logins()
         if managed is None:
             return False
-        login = await asyncio.to_thread(managed.read, kind)
+        login = await asyncio.to_thread(managed.take, kind)
         if login is None:
             return False
+        logger.info("managed login of %s removed", kind.value)
         try:
             await asyncio.to_thread(self._terminals.logout, kind, login)
         except Exception:  # noqa: BLE001 - the login is removed whatever the CLI did
             logger.warning("the %s logout command could not be run", kind.value, exc_info=True)
-        await asyncio.to_thread(managed.remove, kind)
-        logger.info("managed login of %s removed", kind.value)
         return True
 
     # ------------------------------------------------------------------
@@ -509,9 +509,8 @@ class LoginFlows:
 
     async def _watch(self, flow: _Flow, terminal: LoginTerminal) -> None:
         """Look for the login file until the CLI ends or the flow's time is up."""
-        loop = asyncio.get_running_loop()
         while not flow.finished:
-            remaining = flow.deadline - loop.time()
+            remaining = flow.deadline - time.monotonic()
             if remaining <= 0:
                 self._fail(flow, "expired")
                 return
@@ -557,23 +556,24 @@ class LoginFlows:
 
     async def _read_prompts(self, flow: _Flow, terminal: LoginTerminal) -> None:
         """Have the image read what the CLI's output asks for, as it arrives."""
-        loop = asyncio.get_running_loop()
         parsed_end = 0
         while not flow.finished and not isinstance(flow.interaction, TerminalInteraction):
             if (
                 flow.interaction is None
-                and loop.time() >= flow.unread_since + self.policy.terminal_after
+                and time.monotonic() >= flow.unread_since + self.policy.terminal_after
             ):
                 flow.offer_terminal()
                 break
             if flow.output_end <= parsed_end:
                 patience = None
                 if flow.interaction is None:
-                    patience = max(flow.unread_since + self.policy.terminal_after - loop.time(), 0)
+                    patience = max(
+                        flow.unread_since + self.policy.terminal_after - time.monotonic(), 0
+                    )
                 if not await flow.wait_change(patience) and flow.interaction is None:
                     flow.offer_terminal()
                 continue
-            first = loop.time()
+            first = time.monotonic()
             while True:
                 seen_end = flow.output_end
                 if not await flow.wait_change(self.policy.quiet):
@@ -582,7 +582,7 @@ class LoginFlows:
                     return
                 if flow.output_end == seen_end:
                     break
-                if loop.time() - first >= self.policy.read_latest:
+                if time.monotonic() - first >= self.policy.read_latest:
                     break
             read_from = flow.read_from
             parsed_end = flow.output_end
@@ -643,15 +643,13 @@ class LoginFlows:
     # ------------------------------------------------------------------
 
     def _fail(self, flow: _Flow, failure: LoginFailure, message: str | None = None) -> bool:
-        changed = flow.fail(
-            failure, message or _FAILURES[failure], asyncio.get_running_loop().time()
-        )
+        changed = flow.fail(failure, message or _FAILURES[failure], time.monotonic())
         if changed:
             logger.info("sign-in %s of %s %s", flow.id, flow.kind.value, failure)
         return changed
 
     def _finish(self, flow: _Flow, state: Literal["succeeded", "cancelled"]) -> bool:
-        changed = flow.finish(state, asyncio.get_running_loop().time())
+        changed = flow.finish(state, time.monotonic())
         if changed:
             logger.info("sign-in %s of %s %s", flow.id, flow.kind.value, state)
         return changed
@@ -678,6 +676,7 @@ class LoginFlows:
         )
 
     def _flow(self, kind: HarnessKind, login_id: UUID) -> _Flow:
+        self._forget_old(time.monotonic())
         flow = self._flows.get(login_id)
         if flow is None or flow.kind is not kind:
             raise DomainError(ErrorCode.NOT_FOUND, "no such sign-in")

@@ -46,6 +46,7 @@ _READ_BYTES = 65536
 _PIDS_LIMIT = 512
 _MEMORY_LIMIT = 1024**3
 _LOGOUT_SECONDS = 60
+_EXIT_WAIT_SECONDS = 5
 # The exit status of a split's login module when its CLI has no logout command.
 _NO_LOGOUT_STATUS = 3
 
@@ -144,10 +145,15 @@ class LoginContainer:
 
         try:
             self._container.reload()
-        except DockerException:
+            state: dict[str, Any] = self._container.attrs.get("State") or {}
+            if not state.get("Running"):
+                return state.get("ExitCode")
+            # The terminal has already closed; give containerd a moment to finish
+            # reaping PID 1 so a fast exit is not reported as unknown.
+            result = self._container.wait(timeout=_EXIT_WAIT_SECONDS)
+            return result.get("StatusCode")
+        except (DockerException, OSError):
             return None
-        state: dict[str, Any] = self._container.attrs.get("State") or {}
-        return None if state.get("Running") else state.get("ExitCode")
 
     def close(self) -> None:
         """Remove the container and everything the CLI wrote in it."""
