@@ -5,9 +5,12 @@ rows are never edited or removed. Run from anywhere:
 
     uv run python scripts/record_test_times.py --note "what changed"
     uv run python scripts/record_test_times.py --suite root --note "..."
+    uv run python scripts/record_test_times.py --serial --note "..."
 
-Each row is one suite run: the root suite exactly as the coverage gate runs it
+Each row is one suite run: the root suite as the coverage gate runs it
 (scripts/ci/common.sh ``ci_coverage``), or one split's ``uv run pytest -q``.
+By default the split suites run concurrently after ``root``; pass ``--serial``
+to run every suite one after another.
 """
 
 from __future__ import annotations
@@ -18,11 +21,14 @@ import re
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG = ROOT / "docs" / "test-run-times.md"
+
+_PYTEST_WORKERS = os.environ.get("TTH_PYTEST_WORKERS", "4")
 
 ROOT_COMMAND = [
     "uv",
@@ -30,10 +36,11 @@ ROOT_COMMAND = [
     "pytest",
     "-n",
     "auto",
-    "--maxprocesses=4",
+    f"--maxprocesses={_PYTEST_WORKERS}",
     "--dist=worksteal",
     "--ignore=tests/live",
     "--ignore=tests/performance",
+    "--ignore=tests/test_packaging.py",
     "--cov=talktoharnesses",
     "-q",
     "--tb=short",
@@ -95,22 +102,49 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--suite", action="append", choices=sorted(suites), help="default: all")
     parser.add_argument("--note", default="", help="what this run measures")
+    parser.add_argument(
+        "--serial",
+        action="store_true",
+        help="run split suites serially instead of concurrently",
+    )
     args = parser.parse_args()
     names = args.suite or list(suites)
     stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M")
     commit = _commit()
     note = args.note.replace("|", "/")
     rows: list[str] = []
-    total = 0.0
+    started = time.perf_counter()
+    results: dict[str, tuple[float, str]] = {}
+
+    if args.serial or len(names) <= 1:
+        for name in names:
+            cwd, command = suites[name]
+            results[name] = _run(name, cwd, command)
+    else:
+        if "root" in names:
+            cwd, command = suites["root"]
+            results["root"] = _run("root", cwd, command)
+        split_names = [name for name in names if name != "root"]
+        if split_names:
+            with ThreadPoolExecutor(max_workers=min(len(split_names), 4)) as pool:
+                futures = {name: pool.submit(_run, name, *suites[name]) for name in split_names}
+                for name in split_names:
+                    results[name] = futures[name].result()
+
+    wall_total = time.perf_counter() - started
+    serial_total = 0.0
     for name in names:
-        cwd, command = suites[name]
-        wall, tests = _run(name, cwd, command)
-        total += wall
+        wall, tests = results[name]
+        serial_total += wall
         print(f"{name:18} {wall:7.1f}s  {tests}")
         rows.append(f"| {stamp} | {commit} | {name} | {tests} | {wall:.1f} | {note} |")
     if len(names) > 1:
-        print(f"{'total (serial)':18} {total:7.1f}s")
-        rows.append(f"| {stamp} | {commit} | total (serial) | | {total:.1f} | {note} |")
+        if args.serial:
+            print(f"{'total (serial)':18} {serial_total:7.1f}s")
+            rows.append(f"| {stamp} | {commit} | total (serial) | | {serial_total:.1f} | {note} |")
+        else:
+            print(f"{'total (parallel)':18} {wall_total:7.1f}s")
+            rows.append(f"| {stamp} | {commit} | total (parallel) | | {wall_total:.1f} | {note} |")
     _append(rows)
     return 0
 

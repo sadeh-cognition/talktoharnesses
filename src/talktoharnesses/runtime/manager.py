@@ -149,10 +149,12 @@ class RuntimeManager:
         clock: Callable[[], datetime] | None = None,
         redaction_patterns: tuple[str, ...] = (),
         fault_callback: FaultCallback = None,
+        idle_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._persistence = persistence
         self._registry = registry
         self._policy = policy or RuntimePolicy()
+        self._idle_sleep = idle_sleep
         self._clock = clock or _utc_now
         self._redaction_patterns = redaction_patterns
         self._fault_callback = fault_callback
@@ -1818,7 +1820,7 @@ class RuntimeManager:
             delay: float | None = self._policy.idle_reap
             try:
                 while delay is not None:
-                    await asyncio.sleep(delay)
+                    await self._idle_sleep(delay)
                     try:
                         delay = await self._reap_if_idle(
                             conversation_id, min_idle=self._policy.idle_reap

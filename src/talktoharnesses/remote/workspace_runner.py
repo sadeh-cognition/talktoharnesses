@@ -281,7 +281,33 @@ def _group_alive(pgid: int) -> bool:
         os.killpg(pgid, 0)
     except ProcessLookupError:
         return False
-    return True
+    except PermissionError:
+        return True
+    # ``killpg(pgid, 0)`` still succeeds when every remaining member of the
+    # group is a zombie waiting for PID 1 to reap it (common in containers
+    # without an init process). When Linux ``/proc`` is readable, treat the
+    # group as alive only while at least one non-zombie member remains.
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return True
+    target = str(pgid)
+    saw_stat = False
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text(encoding="ascii", errors="replace")
+        except OSError:
+            continue
+        saw_stat = True
+        close = stat.rfind(")")
+        if close < 0:
+            continue
+        fields = stat[close + 2 :].split()
+        if len(fields) >= 3 and fields[0] not in ("Z", "X", "x") and fields[2] == target:
+            return True
+    return not saw_stat
 
 
 def _terminate_group(process: subprocess.Popen[bytes]) -> None:

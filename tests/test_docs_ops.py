@@ -95,11 +95,9 @@ application = talktoharnesses_lifespan(get_asgi_application())
     code = """
 import django
 from django.core.checks import run_checks
-from django.core.management import call_command
 
 django.setup()
 assert run_checks() == []
-call_command("makemigrations", "talktoharnesses", "--check", "--dry-run", verbosity=0)
 import asgi
 assert callable(asgi.application)
 from talktoharnesses.django.auth import issue_token

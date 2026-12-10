@@ -4,6 +4,7 @@ set -euo pipefail
 
 UV_VERSION="${UV_VERSION:-0.12.3}"
 PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
+TTH_PYTEST_WORKERS="${TTH_PYTEST_WORKERS:-4}"
 
 ci_setup() {
   local extras="${1:-django}"
@@ -28,13 +29,16 @@ ci_static() {
 
 ci_coverage() {
   # Live suites are opt-in. Performance has its own CI gate and its repeated
-  # warmups/samples should not delay the coverage gate.
+  # warmups/samples should not delay the coverage gate. Packaging has its own
+  # build gate (ci_build) and exercises everything in subprocesses, contributing
+  # no coverage here.
   uv run pytest \
     -n auto \
-    --maxprocesses=4 \
+    --maxprocesses="${TTH_PYTEST_WORKERS}" \
     --dist=worksteal \
     --ignore=tests/live \
     --ignore=tests/performance \
+    --ignore=tests/test_packaging.py \
     --cov=talktoharnesses \
     --cov-report=term-missing \
     "$@" \
@@ -46,7 +50,7 @@ ci_providers() {
   # the proxy-side adapter/remote contract suites.
   uv run pytest \
     -n auto \
-    --maxprocesses=4 \
+    --maxprocesses="${TTH_PYTEST_WORKERS}" \
     --dist=worksteal \
     tests/contract \
     tests/unit/remote \
@@ -57,7 +61,7 @@ ci_postgres() {
   # Each xdist worker gets its own test database.
   uv run pytest \
     -n auto \
-    --maxprocesses=4 \
+    --maxprocesses="${TTH_PYTEST_WORKERS}" \
     --dist=worksteal \
     tests/test_django_persistence.py \
     tests/test_phase8_persistence.py \

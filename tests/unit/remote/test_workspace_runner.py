@@ -226,12 +226,12 @@ def test_timeout_kills_the_whole_process_group(
     _write_setup(repo, f"(sleep 30; touch {marker}) &\nsleep 30\n")
 
     started = time.monotonic()
-    code, _, phases = run(repo, state, timeout=0.3)
+    code, _, phases = run(repo, state, timeout=0.2)
 
     assert code == workspace_runner.EXIT_TIMEOUT
     assert phases[-1]["phase"] == "timeout"
-    assert time.monotonic() - started < 15
-    time.sleep(0.2)
+    assert time.monotonic() - started < 5
+    time.sleep(0.1)
     assert not marker.exists()
     assert workspace_runner.read_stamp(state) is None
 
