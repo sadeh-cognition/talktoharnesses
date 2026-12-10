@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -10,6 +9,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
 from django.test import Client
 from tests.http_service import install_service
@@ -63,7 +63,7 @@ def _fork(client: Client, conversation_id: UUID, payload: dict[str, Any], **head
     )
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_fork_route_makes_a_conversation_with_the_sources_history(
     service: TalkToHarnessesService, auth_header: str, tmp_path: Any
 ) -> None:
@@ -90,7 +90,7 @@ def test_fork_route_makes_a_conversation_with_the_sources_history(
         )
         return harness.id, snapshot.detail.conversation.id
 
-    harness_id, source_id = asyncio.run(setup())
+    harness_id, source_id = async_to_sync(setup)()
     client = Client()
 
     forked = _fork(

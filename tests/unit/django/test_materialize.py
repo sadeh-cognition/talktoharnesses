@@ -54,7 +54,7 @@ from talktoharnesses.domain.models import PlanItem, limit_tool_output_tail
 from talktoharnesses.domain.transitions import ConversationState
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_materialize_reasoning_tool_plan_and_terminal_branches() -> None:
     now = datetime(2026, 8, 8, tzinfo=UTC)
     persistence = DjangoPersistence()
@@ -206,7 +206,7 @@ def test_materialize_reasoning_tool_plan_and_terminal_branches() -> None:
         assert row.status == expected.value
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_materialize_usage_preserves_cost_currency() -> None:
     now = datetime(2026, 8, 19, tzinfo=UTC)
     persistence = DjangoPersistence()
@@ -308,7 +308,7 @@ def _commit(
     return current
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_deltas_append_in_order_across_and_within_commits() -> None:
     persistence = DjangoPersistence()
     state, turn_id = _running_turn(persistence)
@@ -359,7 +359,7 @@ def test_deltas_append_in_order_across_and_within_commits() -> None:
     assert (message.text, message.completed) == ("final", True)
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_tool_output_tail_matches_tail_of_whole_output() -> None:
     persistence = DjangoPersistence()
     state, turn_id = _running_turn(persistence)
@@ -390,7 +390,7 @@ def test_tool_output_tail_matches_tail_of_whole_output() -> None:
         assert tool.output_tail == limit_tool_output_tail(whole)
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_streaming_commit_writes_each_row_once_and_leaves_binding_alone() -> None:
     persistence = DjangoPersistence()
     state, turn_id = _running_turn(persistence)
@@ -420,7 +420,7 @@ def test_streaming_commit_writes_each_row_once_and_leaves_binding_alone() -> Non
     )
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_transcript_import_materializes_active_binding() -> None:
     """Imported and forked conversations commit with ``TranscriptImportedPayload``;
     their active binding row must be written so binding history and harness
@@ -447,7 +447,7 @@ def _search_text(conversation_id: UUID) -> str:
     return SearchDocument.objects.get(conversation_id=conversation_id).normalized_text
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_a_running_turns_text_is_indexed_when_the_turn_ends() -> None:
     persistence = DjangoPersistence()
     state, turn_id = _running_turn(persistence)

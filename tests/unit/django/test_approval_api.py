@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from asgiref.sync import async_to_sync
 from django.test import Client
 from tests.http_service import create_two_users, install_service, json_request
 
@@ -110,7 +110,7 @@ def _seed_interaction(
         )
         return interaction
 
-    return asyncio.run(seed())
+    return async_to_sync(seed)()
 
 
 _RULE_BODY = {
@@ -120,7 +120,7 @@ _RULE_BODY = {
 }
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_approval_rule_crud_and_cursors(service: TalkToHarnessesService, two_users: Any) -> None:
     user_a, _user_b = two_users
     header = _auth(user_a)
@@ -162,7 +162,7 @@ def test_approval_rule_crud_and_cursors(service: TalkToHarnessesService, two_use
     assert missing.status_code == 404
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_rule_and_audit_cross_owner_are_404(
     service: TalkToHarnessesService, two_users: Any
 ) -> None:
@@ -196,7 +196,7 @@ def test_rule_and_audit_cross_owner_are_404(
     )
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_resolve_create_and_allow_and_audit_list(
     service: TalkToHarnessesService, two_users: Any
 ) -> None:
@@ -260,7 +260,7 @@ def test_resolve_create_and_allow_and_audit_list(
     assert "provider_correlation" not in body
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_rule_validation_422(service: TalkToHarnessesService, two_users: Any) -> None:
     user_a, _ = two_users
     header = _auth(user_a)
@@ -279,7 +279,7 @@ def test_rule_validation_422(service: TalkToHarnessesService, two_users: Any) ->
     assert bad.status_code == 422
 
 
-@pytest.mark.django_db(transaction=True)
+@pytest.mark.django_db
 def test_draft_update_and_all_decisions_and_structured_question(
     service: TalkToHarnessesService, two_users: Any
 ) -> None:
