@@ -14,6 +14,7 @@ from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
 
+from talktoharnesses.application.provider_logins import MANAGE_PROVIDER_LOGINS
 from talktoharnesses.django.auth import (
     AuthenticationFailed,
     authenticate_bearer_sync,
@@ -55,6 +56,23 @@ def test_first_run_creates_a_service_user_and_issues_a_token() -> None:
     expires_at = datetime.fromisoformat(result["expires_at"])
     assert expires_at.utcoffset() == timedelta(0)
     assert abs(expires_at - ApiToken.objects.get(user_id=user.pk).expires_at) < timedelta(seconds=1)
+
+
+def test_the_service_user_signs_kinds_in_only_when_allowed_to() -> None:
+    _issue()
+    user: Any = get_user_model().objects.get(username="agentbahn")
+    assert not user.has_perm(MANAGE_PROVIDER_LOGINS)
+
+    again = _issue("--allow-provider-logins")
+
+    # Fetched again: Django caches a user's permissions on the instance.
+    allowed: Any = get_user_model().objects.get(username="agentbahn")
+    assert allowed.has_perm(MANAGE_PROVIDER_LOGINS)
+    assert again["username"] == "agentbahn"
+    # A later run without the option leaves the permission in place.
+    _issue()
+    kept: Any = get_user_model().objects.get(username="agentbahn")
+    assert kept.has_perm(MANAGE_PROVIDER_LOGINS)
 
 
 def test_rerun_reuses_the_current_token_from_the_environment(

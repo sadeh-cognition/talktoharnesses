@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from tth_types.credentials import CredentialStatus
+from tth_types.enums import HarnessKind
+
+from talktoharnesses.remote.credential_status import credential_statuses
+from talktoharnesses.remote.sandbox import SandboxConfig
+
+_CODEX_LOGIN = {"tokens": {"access_token": "a", "refresh_token": "r", "account_id": "acct"}}
+
+
+def _write(path: Path, content: object) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content if isinstance(content, str) else json.dumps(content))
+    return path
+
+
+def _statuses(environ: dict[str, str]) -> dict[HarnessKind, CredentialStatus]:
+    statuses = credential_statuses(SandboxConfig.from_env(dict(environ)), environ)
+    assert [status.kind for status in statuses] == list(HarnessKind)
+    return {status.kind: status for status in statuses}
+
+
+def test_each_kind_reports_the_credential_a_preparation_would_use(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _write(home / ".codex" / "auth.json", _CODEX_LOGIN)
+    # A login file the gateway cannot read.
+    _write(home / ".grok" / "auth.json", "not json")
+    # Signed out of Claude Code: the file stays for its MCP servers.
+    _write(home / ".claude" / ".credentials.json", {"mcpOAuth": {}})
+    environ = {
+        "HOME": str(home),
+        "TTH_SANDBOX_CURSOR_AUTH_FILE": str(tmp_path / "gone.json"),
+        # A configured file that is gone is not replaced by the key.
+        "CURSOR_API_KEY": "cursor-key",
+        "META_API_KEY": "meta-key",
+        # Blank, so no credential.
+        "GEMINI_API_KEY": " ",
+    }
+
+    statuses = _statuses(environ)
+
+    codex = statuses[HarnessKind.CODEX]
+    assert (codex.state, codex.source, codex.reason, codex.message) == (
+        "authenticated",
+        "host_login",
+        None,
+        None,
+    )
+    assert (codex.login_file, codex.api_key_variables) == (".codex/auth.json", ("OPENAI_API_KEY",))
+    muse = statuses[HarnessKind.MUSE]
+    assert (muse.state, muse.source) == ("authenticated", "api_key")
+
+    grok = statuses[HarnessKind.GROK]
+    assert (grok.state, grok.source, grok.reason) == ("unknown", "host_login", "unsupported_login")
+    assert grok.message
+
+    claude = statuses[HarnessKind.CLAUDE]
+    assert (claude.state, claude.source, claude.reason) == (
+        "unauthenticated",
+        None,
+        "credential_missing",
+    )
+    assert claude.message is not None and "~/.claude/.credentials.json" in claude.message
+    assert "ANTHROPIC_API_KEY" in claude.message
+
+    cursor = statuses[HarnessKind.CURSOR]
+    assert (cursor.state, cursor.source, cursor.reason) == (
+        "unauthenticated",
+        None,
+        "auth_file_missing",
+    )
+    assert cursor.message is not None and "TTH_SANDBOX_CURSOR_AUTH_FILE" in cursor.message
+
+    antigravity = statuses[HarnessKind.ANTIGRAVITY]
+    assert (antigravity.state, antigravity.required) == ("unauthenticated", True)
+    # Optional by default: its sandboxes start without a credential.
+    opencode = statuses[HarnessKind.OPENCODE]
+    assert (opencode.state, opencode.required, opencode.reason) == (
+        "unauthenticated",
+        False,
+        "credential_missing",
+    )
+    assert opencode.message is not None and "OPENCODE_API_KEY" in opencode.message
+
+    # A status never names a host path or a secret.
+    wire = json.dumps([status.model_dump(mode="json") for status in statuses.values()])
+    assert str(tmp_path) not in wire
+    assert "cursor-key" not in wire and "meta-key" not in wire
+
+
+def test_an_api_key_is_used_over_a_login_and_a_configured_file_is_named(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _write(home / ".codex" / "auth.json", _CODEX_LOGIN)
+    environ = {"HOME": str(home)}
+    assert _statuses(environ)[HarnessKind.CODEX].source == "host_login"
+
+    with_key = _statuses({**environ, "OPENAI_API_KEY": "sk-test"})[HarnessKind.CODEX]
+    assert (with_key.state, with_key.source) == ("authenticated", "api_key")
+
+    elsewhere = _write(tmp_path / "logins" / "codex.json", _CODEX_LOGIN)
+    configured = _statuses({**environ, "TTH_SANDBOX_CODEX_AUTH_FILE": str(elsewhere)})
+    assert configured[HarnessKind.CODEX].source == "configured_file"
+
+    # Claude Code runs on its key when the login file holds no Claude login.
+    _write(home / ".claude" / ".credentials.json", {"mcpOAuth": {}})
+    claude = _statuses({**environ, "ANTHROPIC_API_KEY": "sk-ant"})[HarnessKind.CLAUDE]
+    assert (claude.state, claude.source) == ("authenticated", "api_key")

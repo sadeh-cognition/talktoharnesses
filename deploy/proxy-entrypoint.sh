@@ -7,9 +7,10 @@
 #     a project stays the host user's. An existing GID or UID is reused.
 #   The Docker socket's group is added, so that user can drive the daemon.
 #   TTH_HOME (default /home/tth) is the user's writable home (docker/buildx state).
-#   The data directories (those of TTH_DB_PATH and TTH_LOG_FILE, TTH_SANDBOX_STATE_DIR
-#   and TTH_SECRETS_DIR; the image puts them under /var/lib/tth, and a blank value
-#   keeps that default) are created and handed to that user.
+#   The data directories (those of TTH_DB_PATH and TTH_LOG_FILE, TTH_SANDBOX_STATE_DIR,
+#   TTH_SECRETS_DIR and TTH_LOGIN_DIR, which keeps the logins made through the API;
+#   the image puts them under /var/lib/tth, and a blank value keeps that default)
+#   are created and handed to that user.
 # Started as another user (docker run --user), it skips that setup and runs as is.
 # Either way, serve and manage generate a random key once into
 # $TTH_SECRETS_DIR/<variable name> unless TTH_SECRET_KEY(_FILE) or
@@ -87,7 +88,8 @@ data_defaults() {
     : "${TTH_SANDBOX_STATE_DIR:=/var/lib/tth/sandboxes}"
     : "${TTH_LOG_FILE:=/var/lib/tth/log/backend.log}"
     : "${TTH_SECRETS_DIR:=/var/lib/tth/secrets}"
-    export TTH_DB_PATH TTH_SANDBOX_STATE_DIR TTH_LOG_FILE TTH_SECRETS_DIR
+    : "${TTH_LOGIN_DIR:=/var/lib/tth/logins}"
+    export TTH_DB_PATH TTH_SANDBOX_STATE_DIR TTH_LOG_FILE TTH_SECRETS_DIR TTH_LOGIN_DIR
 }
 
 # A random key in $TTH_SECRETS_DIR/$1, unless the variable $1 or its _FILE form is
@@ -140,13 +142,14 @@ setup_as_root() {
     own TTH_SANDBOX_STATE_DIR "$TTH_SANDBOX_STATE_DIR" "$owner"
     own TTH_LOG_FILE "$(dirname "$TTH_LOG_FILE")" "$owner"
     own TTH_SECRETS_DIR "$TTH_SECRETS_DIR" "$owner"
+    own TTH_LOGIN_DIR "$TTH_LOGIN_DIR" "$owner"
     if [[ -n ${TTH_TOKEN_OUTPUT_FILE:-} ]]; then
         dir=$(dirname "$TTH_TOKEN_OUTPUT_FILE")
         dedicated TTH_TOKEN_OUTPUT_FILE "$dir"
         mkdir -p "$dir"
         chown "$owner" "$dir"
     fi
-    chmod 0700 "$TTH_SECRETS_DIR" 2>/dev/null || true
+    chmod 0700 "$TTH_SECRETS_DIR" "$TTH_LOGIN_DIR" 2>/dev/null || true
 
     local drop=(setpriv "--reuid=$uid" "--regid=$gid" "--groups=$groups" --)
     local identity=(env "HOME=$home" "USER=$user" "LOGNAME=$user")
@@ -179,9 +182,13 @@ run() {
         generate_secrets
         python host/manage.py migrate --noinput
         if [[ -n ${TTH_TOKEN_OUTPUT_FILE:-} ]]; then
+            # The token's user may sign harness kinds in and out through the API
+            # unless TTH_PROVIDER_LOGINS=0, which leaves its permissions as they are.
+            local grant=()
+            [[ ${TTH_PROVIDER_LOGINS:-1} == 0 ]] || grant=(--allow-provider-logins)
             python host/manage.py talktoharnesses_issue_token \
                 --username "${TTH_TOKEN_USERNAME:-agentbahn}" \
-                --output-file "$TTH_TOKEN_OUTPUT_FILE"
+                --output-file "$TTH_TOKEN_OUTPUT_FILE" "${grant[@]}"
         fi
         exec uvicorn host.asgi:application --host 0.0.0.0 --port "${TTH_PORT:-8010}" "$@"
         ;;

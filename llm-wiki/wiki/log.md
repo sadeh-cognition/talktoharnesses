@@ -3111,3 +3111,96 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   [Unified harness adapters](capabilities/unified-harness-adapters.md),
   [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
   [Floor-and-probe compatibility](capabilities/floor-and-probe-compatibility.md).
+
+## [2026-12-09] feature | Provider login decided (ADR 0010); credential status endpoint
+
+- Accepted [ADR 0010](../raw/engineering/adr-0010-provider-login.md):
+  TalkToHarnesses runs each harness CLI's own login on request, in a
+  short-lived container of the kind's split image, and keeps the result as a
+  managed login. Credentials stay installation-wide. The ADR records, per
+  kind, which login command works without a terminal in the `:latest` split
+  images of 2026-12-09 (six of eight; OpenCode and Prime Agent need one). No
+  login was completed in that check.
+- Built the first part, the status read: `GET /credentials` lists every kind's
+  `CredentialStatus` (`tth_types.credentials`): state, source, reason and
+  message, whether a credential is required, the login file under the home
+  directory and the API key variables. `credential_statuses`
+  (`src/talktoharnesses/remote/credential_status.py`) reads what
+  `HostCredentials` resolves and validates each login file through
+  `CredentialVault`, starting no container. The official client has
+  `list_credentials`.
+- Not built: login flows, the login container, managed logins, sign-out, and
+  the permission that gates them.
+- Verified with `uv run ruff check .`, `uv run pyrefly check`, the root
+  non-live suite under its coverage gate, the `tth-types` suite and
+  `wiki_lint`.
+- Pages: [Sign in to providers](requirements/sign-in-to-providers.md),
+  [HTTP API map](maps/http-api.md),
+  [Requirements by status](maps/requirements-by-status.md).
+
+## [2026-12-09] feature | Provider sign-in flows, managed logins and sign-out
+
+- Built the rest of [ADR 0010](../raw/engineering/adr-0010-provider-login.md):
+  `POST /credentials/{kind}/logins` starts a sign-in that runs the kind's own
+  CLI in a login container made from its split image (pseudo-terminal, no
+  mount, default network, removed when the flow ends). A flow carries one
+  interaction (`browser`, `device_code`, `credentials`, `terminal`); it can be
+  read, answered, cancelled, and followed as server-sent events with its
+  terminal output. One flow per kind runs at a time, in the proxy process's
+  memory, and expires after 15 minutes.
+- Each split package has a `login` module (`tth_<kind>.login`, vendored
+  `shared/login_cli.py`, added to `scripts/check_split_drift.py`) that names
+  the CLI's login and logout commands and reads the login command's output.
+  OpenCode and Prime Agent show their terminal.
+- The login file is copied out of the container and kept under
+  `TTH_LOGIN_DIR` only when `CredentialVault` accepts it. A kind's login
+  resolves as `TTH_SANDBOX_<KIND>_AUTH_FILE`, the managed login, the `$HOME`
+  default. `DELETE /credentials/{kind}` runs the CLI's logout command where it
+  has one and removes the managed login only. `CredentialStatus` gained
+  `can_sign_in` and `has_managed_login`, and reports `managed_login` as a
+  source.
+- Every sign-in route needs the new Django permission
+  `talktoharnesses.manage_provider_logins` (migration
+  `0014_provider_login_permission`); `talktoharnesses_issue_token
+  --allow-provider-logins` grants it and the proxy container's entrypoint
+  passes it unless `TTH_PROVIDER_LOGINS=0`. New error codes:
+  `permission_denied` (403) and `login_in_progress`.
+- Where the build refined the ADR is in
+  [Provider login flows](../raw/engineering/provider-login-flows.md); the ADR
+  in `docs/adr/` points to it, and its snapshot in `raw/` is the text as
+  accepted.
+- Checked on images built from the working tree under the tag `login-trial`:
+  real flows of Codex 0.169.0 and Muse Code 1.4.25 reached `device_code`,
+  Claude Code 2.1.316 reached `credentials`, Prime Agent 0.10.2 reached
+  `terminal`; each was cancelled there, `codex logout` ran on a made-up login,
+  and no login container was left. No sign-in was completed, so it is not
+  proved that any CLI writes a login file the gateway accepts; the Grok,
+  Cursor and Antigravity readers are unit-tested only; the proxy image was
+  not rebuilt; no live gate covers a sign-in.
+- Verified with `uv run ruff check .`, `uv run pyrefly check`, the root
+  non-live suite under its coverage gate, the `tth-types` suite, each split's
+  new login tests with its lint, `scripts/check_split_drift.py` and
+  `wiki_lint`.
+- Pages: [Sign in to providers](requirements/sign-in-to-providers.md),
+  [HTTP API map](maps/http-api.md),
+  [Requirements by status](maps/requirements-by-status.md).
+
+## [2026-12-10] implement | A sign-in step says what its provider needs first
+
+- Added the source
+  [a note on a step](../raw/engineering/provider-login-step-notes.md): the
+  first sign-in tried with a real account (Codex, through Agentbahn in a
+  trial stack) stopped at OpenAI's page, which refuses the device code of an
+  account whose device code sign-in is off; the CLI reports nothing, so the
+  flow waits until it expires. The user asked for a hint.
+- `tth_types.logins`: the `browser`, `device_code` and `credentials`
+  interactions gained an optional `note`, a sentence about the provider for a
+  client to show beside the step. `tth_codex.login` sets one on Codex's
+  device-code step. The proxy is unchanged.
+- Seen in passing and not changed: a login container shows as `unhealthy`,
+  because it inherits the split image's health check.
+- Verified with `tth-types/tests/test_logins.py`,
+  `tth-codex/tests/test_login.py`, the root non-live suite, `ruff`, `pyrefly`,
+  `scripts/check_split_drift.py` and `wiki_lint`; the rebuilt Codex image's
+  note was read on Agentbahn's page in the trial stack.
+- Page: [Sign in to providers](requirements/sign-in-to-providers.md).

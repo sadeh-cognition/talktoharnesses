@@ -4,15 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
 from django.test import Client
 from pydantic import ValidationError
+from tth_types.credentials import CredentialStatus
+from tth_types.enums import ErrorCode
+from tth_types.errors import DomainError
+from tth_types.logins import (
+    DeviceCodeInteraction,
+    LoginAnswer,
+    LoginFlow,
+    LoginOutput,
+    StartLogin,
+)
 from tth_types.model_calls import (
     ModelCall,
     ModelCallSections,
@@ -806,6 +818,43 @@ def test_close_runtime_route(
 
 
 @pytest.mark.django_db(transaction=True)
+def test_credentials_route(service: TalkToHarnessesService, auth_header: str) -> None:
+    client = Client()
+    path = "/api/v1/credentials"
+
+    assert client.get(path).status_code == 401
+    # Without a sandbox layer no credential is resolved for any kind.
+    empty = client.get(path, HTTP_AUTHORIZATION=auth_header)
+    assert (empty.status_code, empty.json()) == (200, [])
+
+    statuses = (
+        CredentialStatus(
+            kind=HarnessKind.CODEX,
+            state="authenticated",
+            source="host_login",
+            login_file=".codex/auth.json",
+            api_key_variables=("OPENAI_API_KEY",),
+        ),
+        CredentialStatus(
+            kind=HarnessKind.OPENCODE,
+            state="unauthenticated",
+            required=False,
+            reason="credential_missing",
+            message="no opencode credentials on the TalkToHarnesses host",
+            login_file=".local/share/opencode/auth.json",
+        ),
+    )
+
+    async def read() -> tuple[CredentialStatus, ...]:
+        return statuses
+
+    service._credentials = read
+    listed = client.get(path, HTTP_AUTHORIZATION=auth_header)
+    assert listed.status_code == 200, listed.content
+    assert listed.json() == [status.model_dump(mode="json") for status in statuses]
+
+
+@pytest.mark.django_db(transaction=True)
 def test_turn_model_calls_route(
     service: TalkToHarnessesService, auth_header: str, user: Any, conversation_id: UUID
 ) -> None:
@@ -875,3 +924,153 @@ def test_turn_model_calls_route(
         response = client.get(missing, HTTP_AUTHORIZATION=auth_header)
         assert response.status_code == 404
         assert response.json()["code"] == "not_found"
+
+
+class _RecordingLogins:
+    """Stands in for the sign-in layer and records what the routes ask of it."""
+
+    def __init__(self, flow: LoginFlow) -> None:
+        self.flow = flow
+        self.calls: list[tuple[Any, ...]] = []
+
+    def _known(self, login_id: UUID) -> LoginFlow:
+        if login_id != self.flow.id:
+            raise DomainError(ErrorCode.NOT_FOUND, "no such sign-in")
+        return self.flow
+
+    async def begin(self, kind: HarnessKind, request: StartLogin) -> LoginFlow:
+        self.calls.append(("begin", kind, request))
+        return self.flow
+
+    def get(self, kind: HarnessKind, login_id: UUID) -> LoginFlow:
+        return self._known(login_id)
+
+    def list(self, kind: HarnessKind) -> tuple[LoginFlow, ...]:
+        return (self.flow,)
+
+    async def answer(self, kind: HarnessKind, login_id: UUID, answer: LoginAnswer) -> LoginFlow:
+        self.calls.append(("answer", kind, login_id, answer))
+        return self._known(login_id)
+
+    async def cancel(self, kind: HarnessKind, login_id: UUID) -> LoginFlow:
+        self.calls.append(("cancel", kind, login_id))
+        return self._known(login_id)
+
+    def output(self, kind: HarnessKind, login_id: UUID, after: int = 0) -> LoginOutput:
+        self._known(login_id)
+        return LoginOutput(offset=after, end=after + 3, data="YWJj")
+
+    async def events(
+        self, kind: HarnessKind, login_id: UUID, after: int = 0, *, keepalive: float = 15.0
+    ) -> AsyncIterator[LoginFlow | LoginOutput | None]:
+        yield self.flow
+        yield None
+        yield self.output(kind, login_id, after)
+
+    async def sign_out(self, kind: HarnessKind) -> bool:
+        self.calls.append(("sign_out", kind))
+        return True
+
+
+@pytest.mark.django_db(transaction=True)
+def test_provider_sign_in_routes(
+    service: TalkToHarnessesService, auth_header: str, user: Any
+) -> None:
+    client = Client()
+    base = "/api/v1/credentials/codex"
+    flow = LoginFlow(
+        id=uuid4(),
+        kind=HarnessKind.CODEX,
+        state="waiting",
+        interaction=DeviceCodeInteraction(url="https://auth.example.test/device", code="ABCD-1234"),
+        started_at=_now(),
+        expires_at=_now() + timedelta(minutes=15),
+    )
+    wire = flow.model_dump(mode="json")
+    one = f"{base}/logins/{flow.id}"
+    logins = _RecordingLogins(flow)
+    service._provider_logins = logins
+
+    def call(method: str, path: str, body: dict[str, Any] | None = None, **headers: str) -> Any:
+        if body is not None:
+            return _post_json(client, path, body, **headers)
+        send: Any = getattr(client, method)
+        return send(path, **headers)
+
+    routes: list[tuple[str, str, dict[str, Any] | None]] = [
+        ("post", f"{base}/logins", {}),
+        ("get", f"{base}/logins", None),
+        ("get", one, None),
+        ("post", f"{one}/respond", {"input": "x"}),
+        ("post", f"{one}/cancel", None),
+        ("get", f"{one}/output", None),
+        ("get", f"{one}/events", None),
+        ("delete", base, None),
+    ]
+    # Signing a kind in or out, and reading a sign-in's codes, is not every user's.
+    for method, path, body in routes:
+        assert call(method, path, body).status_code == 401, path
+        denied = call(method, path, body, HTTP_AUTHORIZATION=auth_header)
+        assert denied.status_code == 403, (path, denied.content)
+        assert denied.json() == {"code": "permission_denied", "message": "permission denied"}
+    assert logins.calls == []
+
+    user.user_permissions.add(Permission.objects.get(codename="manage_provider_logins"))
+    headers = {"HTTP_AUTHORIZATION": auth_header}
+
+    started = call(
+        "post", f"{base}/logins", {"terminal": True, "columns": 100, "rows": 30}, **headers
+    )
+    assert (started.status_code, started.json()) == (201, wire)
+    assert logins.calls[-1] == (
+        "begin",
+        HarnessKind.CODEX,
+        StartLogin(terminal=True, columns=100, rows=30),
+    )
+    listed = call("get", f"{base}/logins", **headers)
+    assert (listed.status_code, listed.json()) == (200, [wire])
+    got = call("get", one, **headers)
+    assert (got.status_code, got.json()) == (200, wire)
+    assert call("get", f"{base}/logins/{uuid4()}", **headers).status_code == 404
+    assert call("get", "/api/v1/credentials/nonesuch/logins", **headers).status_code == 422
+
+    answered = call("post", f"{one}/respond", {"fields": {"code": "abc"}}, **headers)
+    assert (answered.status_code, answered.json()) == (200, wire)
+    assert logins.calls[-1] == (
+        "answer",
+        HarnessKind.CODEX,
+        flow.id,
+        LoginAnswer(fields={"code": "abc"}),
+    )
+    both = call("post", f"{one}/respond", {"fields": {"code": "abc"}, "input": "x"}, **headers)
+    assert both.status_code == 422
+
+    cancelled = call("post", f"{one}/cancel", **headers)
+    assert (cancelled.status_code, logins.calls[-1]) == (
+        200,
+        ("cancel", HarnessKind.CODEX, flow.id),
+    )
+    output = call("get", f"{one}/output?after=4", **headers)
+    assert (output.status_code, output.json()) == (200, {"offset": 4, "end": 7, "data": "YWJj"})
+
+    events = call("get", f"{one}/events?after=4", **headers)
+    assert (events.status_code, events["Content-Type"]) == (200, "text/event-stream")
+
+    async def read() -> bytes:
+        return b"".join([chunk async for chunk in events.streaming_content])
+
+    stream = asyncio.run(read()).decode()
+    assert stream == (
+        f"event: state\ndata: {flow.model_dump_json()}\n\n"
+        ": keepalive\n\n"
+        'event: output\ndata: {"offset":4,"end":7,"data":"YWJj"}\n\n'
+    )
+    assert call("get", f"{base}/logins/{uuid4()}/events", **headers).status_code == 404
+
+    signed_out = call("delete", base, **headers)
+    assert (signed_out.status_code, logins.calls[-1]) == (204, ("sign_out", HarnessKind.CODEX))
+
+    # A host that runs no sign-ins says so instead of failing.
+    service._provider_logins = None
+    unavailable = call("post", f"{base}/logins", {}, **headers)
+    assert (unavailable.status_code, unavailable.json()["code"]) == (422, "invalid_state")

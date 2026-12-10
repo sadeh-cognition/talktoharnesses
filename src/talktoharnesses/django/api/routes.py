@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from typing import Any, cast
 from uuid import UUID
 
+from asgiref.sync import sync_to_async
 from django.db import connection
 from django.http import HttpRequest, StreamingHttpResponse
 from ninja import Query, Router
+from tth_types.credentials import CredentialStatus
+from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.errors import DomainError
+from tth_types.logins import LoginAnswer, LoginFlow, LoginOutput, StartLogin
 from tth_types.model_calls import ModelCallSections, TurnModelCalls
 from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
 from talktoharnesses.application.observability import get_observability
+from talktoharnesses.application.provider_logins import MANAGE_PROVIDER_LOGINS
 from talktoharnesses.django.api.schemas import (
     ApprovalRuleBody,
     CreateConversationBody,
@@ -136,6 +143,111 @@ async def rotate_auth_token(request: HttpRequest) -> TokenProjection:
 @router.post("/auth/token/revoke", response={204: None})
 async def revoke_auth_token(request: HttpRequest) -> tuple[int, None]:
     await revoke_token(_auth_header(request))
+    return 204, None
+
+
+# ---------------------------------------------------------------------------
+# Provider credentials
+# ---------------------------------------------------------------------------
+
+
+@router.get("/credentials", response=list[CredentialStatus])
+async def list_credentials(request: HttpRequest) -> list[CredentialStatus]:
+    """Every harness kind's provider credential on this host, the same for
+    every user: where it comes from, or how to supply one."""
+    return list(await get_service().list_credentials())
+
+
+async def _require_login_manager(request: HttpRequest) -> None:
+    """Sign-ins change a credential every user shares, and show the codes that
+    decide whose account it is, so all of it takes a permission of its own."""
+    # A user model without Django's permissions grants none.
+    has_perm = getattr(cast(Any, request).auth, "has_perm", None)
+    if has_perm is None or not await sync_to_async(has_perm)(MANAGE_PROVIDER_LOGINS):
+        raise DomainError(
+            ErrorCode.PERMISSION_DENIED,
+            f"provider sign-ins need the {MANAGE_PROVIDER_LOGINS} permission",
+        )
+
+
+@router.post("/credentials/{kind}/logins", response={201: LoginFlow})
+async def start_login(
+    request: HttpRequest, kind: HarnessKind, body: StartLogin
+) -> tuple[int, LoginFlow]:
+    """Start a sign-in of the kind with its own CLI and answer at once with
+    the flow; ``GET`` it, or its events, to follow it."""
+    await _require_login_manager(request)
+    return 201, await get_service().provider_logins.begin(kind, body)
+
+
+@router.get("/credentials/{kind}/logins", response=list[LoginFlow])
+async def list_logins(request: HttpRequest, kind: HarnessKind) -> list[LoginFlow]:
+    """The kind's sign-ins this proxy still knows, newest first."""
+    await _require_login_manager(request)
+    return list(get_service().provider_logins.list(kind))
+
+
+@router.get("/credentials/{kind}/logins/{login_id}", response=LoginFlow)
+async def get_login(request: HttpRequest, kind: HarnessKind, login_id: UUID) -> LoginFlow:
+    await _require_login_manager(request)
+    return get_service().provider_logins.get(kind, login_id)
+
+
+@router.post("/credentials/{kind}/logins/{login_id}/respond", response=LoginFlow)
+async def answer_login(
+    request: HttpRequest, kind: HarnessKind, login_id: UUID, body: LoginAnswer
+) -> LoginFlow:
+    """Answer the interaction a waiting sign-in carries."""
+    await _require_login_manager(request)
+    return await get_service().provider_logins.answer(kind, login_id, body)
+
+
+@router.post("/credentials/{kind}/logins/{login_id}/cancel", response=LoginFlow)
+async def cancel_login(request: HttpRequest, kind: HarnessKind, login_id: UUID) -> LoginFlow:
+    await _require_login_manager(request)
+    return await get_service().provider_logins.cancel(kind, login_id)
+
+
+@router.get("/credentials/{kind}/logins/{login_id}/output", response=LoginOutput)
+async def login_output(
+    request: HttpRequest, kind: HarnessKind, login_id: UUID, after: int = 0
+) -> LoginOutput:
+    """What the sign-in's CLI wrote to its terminal after byte ``after``."""
+    await _require_login_manager(request)
+    return get_service().provider_logins.output(kind, login_id, after)
+
+
+@router.get("/credentials/{kind}/logins/{login_id}/events")
+async def login_events(
+    request: HttpRequest, kind: HarnessKind, login_id: UUID, after: int = 0
+) -> StreamingHttpResponse:
+    """Server-sent events: the flow as a ``state`` event now and on every
+    change, and terminal output after byte ``after`` as ``output`` events,
+    until the sign-in has finished."""
+    await _require_login_manager(request)
+    logins = get_service().provider_logins
+    logins.get(kind, login_id)  # a missing flow is a 404, not an empty stream
+
+    async def frames() -> AsyncIterator[str]:
+        async for item in logins.events(kind, login_id, after):
+            if item is None:
+                yield ": keepalive\n\n"
+            else:
+                event = "state" if isinstance(item, LoginFlow) else "output"
+                yield f"event: {event}\ndata: {item.model_dump_json()}\n\n"
+
+    response = StreamingHttpResponse(frames(), content_type="text/event-stream")
+    response["Cache-Control"] = "no-cache"
+    response["X-Accel-Buffering"] = "no"
+    return response
+
+
+@router.delete("/credentials/{kind}", response={204: None})
+async def sign_out(request: HttpRequest, kind: HarnessKind) -> tuple[int, None]:
+    """Remove the login this host made for the kind through a sign-in. A login
+    made on the host itself, or a configured file, is left alone."""
+    await _require_login_manager(request)
+    await get_service().provider_logins.sign_out(kind)
     return 204, None
 
 

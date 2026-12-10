@@ -43,6 +43,7 @@ from talktoharnesses.remote.host_paths import (
     HostPathsUnavailable,
     UnbindablePath,
 )
+from talktoharnesses.remote.managed_logins import ManagedLogins, login_dir_from_env
 from talktoharnesses.remote.sandbox_auth import AuthFileSpec as AuthFileSpec
 from talktoharnesses.remote.sandbox_auth import HostCredentials as HostCredentials
 from talktoharnesses.remote.sandbox_mounts import MountedPath, resolve_mount
@@ -167,6 +168,9 @@ class SandboxConfig(BaseModel):
     # logins under $HOME are looked up on use (see auth_file), so logging in or
     # out needs no restart.
     auth_files: dict[HarnessKind, str] = {}
+    # TTH_LOGIN_DIR: where logins made through the API are kept, one directory
+    # per kind (see managed_logins). None keeps no such logins.
+    login_dir: str | None = None
     # TTH_SANDBOX_CREDENTIAL_OPTIONAL: kinds whose sandboxes may start without
     # any host credential (a free model, or a provider the project configures).
     credential_optional: frozenset[HarnessKind] = frozenset()
@@ -246,6 +250,7 @@ class SandboxConfig(BaseModel):
             mount_roots=mount_roots,
             env_passthrough=passthrough,
             auth_files=auth_files,
+            login_dir=login_dir_from_env(env),
             credential_optional=credential_optional,
             forward_otel_headers=env.get("TTH_SANDBOX_FORWARD_OTEL_HEADERS") == "1",
             pids_limit=_pids_limit(env.get(SANDBOX_PIDS_LIMIT_ENV, "")),
@@ -282,15 +287,31 @@ class SandboxConfig(BaseModel):
         )
 
     def auth_file(self, kind: HarnessKind, environ: Mapping[str, str]) -> str | None:
-        """``kind``'s login file: the one configured at startup, else as ``environ``
-        resolves it now, so a default login created or deleted under its ``HOME``
-        needs no proxy restart. Setting the kind's variable, even blank, rules out
-        the default.
+        """``kind``'s login file: the one configured at startup, else the login
+        made through the API, else as ``environ`` resolves it now, so a login
+        created or deleted needs no proxy restart. Setting the kind's variable,
+        even blank, rules out the other two.
         """
         configured = self.auth_files.get(kind)
         if configured is not None:
             return configured
-        return sandbox_auth.auth_file_from_env(environ, sandbox_auth.AUTH_FILE_DEFAULTS[kind])
+        spec = sandbox_auth.AUTH_FILE_DEFAULTS[kind]
+        if not self.login_file_configured(kind, environ):
+            managed = self.managed_logins()
+            if managed is not None and managed.exists(kind):
+                return str(managed.file(kind))
+        return sandbox_auth.auth_file_from_env(environ, spec)
+
+    def login_file_configured(self, kind: HarnessKind, environ: Mapping[str, str]) -> bool:
+        """Whether the operator fixed ``kind``'s login file with its
+        ``TTH_SANDBOX_<KIND>_AUTH_FILE``, which a login made through the API
+        would never replace."""
+        variable = sandbox_auth.AUTH_FILE_DEFAULTS[kind].environment_variable
+        return kind in self.auth_files or variable in environ
+
+    def managed_logins(self) -> ManagedLogins | None:
+        """The logins made through the API, when a directory for them is set."""
+        return ManagedLogins(self.login_dir) if self.login_dir is not None else None
 
     def current_auth_files(self, environ: Mapping[str, str]) -> list[str]:
         """Every kind's login file, as :meth:`auth_file` finds it now."""

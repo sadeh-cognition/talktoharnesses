@@ -38,6 +38,8 @@ from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.django.sandbox_store import DjangoSandboxStore
 from talktoharnesses.domain.enums import ErrorCode
 from talktoharnesses.domain.errors import DomainError
+from talktoharnesses.remote.login_containers import DockerLoginContainers
+from talktoharnesses.remote.login_flows import LoginFlows
 from talktoharnesses.remote.registry import build_remote_adapter_registry, running_sandbox_adapter
 from talktoharnesses.remote.sandbox import (
     SandboxConfig,
@@ -59,6 +61,7 @@ ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 # One service instance per process/event loop (set on lifespan startup).
 _service: TalkToHarnessesService | None = None
 _scope_reaper: ScopeReaper | None = None
+_login_flows: LoginFlows | None = None
 
 
 def get_service() -> TalkToHarnessesService:
@@ -79,9 +82,10 @@ def get_service() -> TalkToHarnessesService:
 
 def reset_service_for_tests() -> None:
     """Clear the process-local service handle (tests only)."""
-    global _service, _scope_reaper
+    global _service, _scope_reaper, _login_flows
     _service = None
     _scope_reaper = None
+    _login_flows = None
 
 
 def _utc_clock() -> datetime:
@@ -91,6 +95,7 @@ def _utc_clock() -> datetime:
 class _Components(NamedTuple):
     service: TalkToHarnessesService
     reaper: ScopeReaper
+    logins: LoginFlows
 
 
 def _build_components() -> _Components:
@@ -104,9 +109,10 @@ def _build_components() -> _Components:
     # Every kind is remote: its Docker sandbox is spawned on demand and
     # tracked in the sandbox store so restarts reattach to it.
     policies = DjangoSandboxPolicyStore()
-    sandboxes = ScopedSandboxManager(
-        SandboxConfig.from_env(), store=DjangoSandboxStore(), policies=policies
-    )
+    config = SandboxConfig.from_env()
+    sandboxes = ScopedSandboxManager(config, store=DjangoSandboxStore(), policies=policies)
+    # Provider sign-ins run each kind's own CLI in a login container (ADR 0010).
+    logins = LoginFlows(config, DockerLoginContainers(config), clock=_utc_clock)
     registry = build_remote_adapter_registry(sandboxes)
     broker = DjangoCommittedEventBroker()
     runtime = RuntimeManager(
@@ -123,8 +129,10 @@ def _build_components() -> _Components:
         stop_sandbox=sandboxes.stop,
         sandbox_status=sandboxes.status,
         prepare_sandbox=sandboxes.prepare,
+        credentials=sandboxes.credentials,
+        provider_logins=logins,
     )
-    return _Components(service, ScopeReaper(sandboxes, ScopeReaperPolicy.from_env()))
+    return _Components(service, ScopeReaper(sandboxes, ScopeReaperPolicy.from_env()), logins)
 
 
 def _worker_id() -> str:
@@ -133,22 +141,29 @@ def _worker_id() -> str:
 
 
 async def _startup() -> TalkToHarnessesService:
-    global _service, _scope_reaper
-    service, reaper = _build_components()
+    global _service, _scope_reaper, _login_flows
+    service, reaper, logins = _build_components()
     await service.start(_worker_id())
     _service = service
     reaper.start()
     _scope_reaper = reaper
+    await logins.start()
+    _login_flows = logins
     logger.info("talktoharnesses service started worker_id=%s", _worker_id())
     return service
 
 
 async def _shutdown() -> None:
-    global _service, _scope_reaper
+    global _service, _scope_reaper, _login_flows
     service = _service
     reaper = _scope_reaper
+    logins = _login_flows
     _service = None
     _scope_reaper = None
+    _login_flows = None
+    if logins is not None:
+        # A login container holds a real secret; none outlives the proxy.
+        await logins.shutdown()
     if reaper is not None:
         await reaper.stop()
     if service is None:

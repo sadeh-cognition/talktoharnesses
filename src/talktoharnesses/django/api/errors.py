@@ -80,6 +80,8 @@ def domain_error_response(exc: DomainError) -> HttpResponse:
         return _json_error(AUTH_FAILURE_CODE, AUTH_FAILURE_MESSAGE, 401)
     if exc.code is ErrorCode.NOT_FOUND:
         return _json_error(exc.code.value, message, 404)
+    if exc.code is ErrorCode.PERMISSION_DENIED:
+        return _json_error(exc.code.value, message, 403)
     # get_snapshot still uses INVALID_STATE for missing/owner mismatch.
     # Inspect the internal message only for status routing — never echo it.
     if exc.code is ErrorCode.INVALID_STATE and "not found" in exc.message.lower():

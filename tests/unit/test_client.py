@@ -15,6 +15,8 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from pydantic import BaseModel, ValidationError
+from tth_types.credentials import CredentialStatus
+from tth_types.logins import DeviceCodeInteraction, LoginAnswer, LoginFlow, LoginOutput
 from tth_types.model_calls import (
     ModelCall,
     ModelCallSections,
@@ -733,6 +735,19 @@ async def test_harness_methods(handler: RecordingHandler) -> None:
         )
         assert handler.requests[-1].method == "GET"
         _assert_url(handler.requests[-1], f"harnesses/{_HARNESS_ID}/sandbox")
+
+        credential = CredentialStatus(
+            kind=HarnessKind.CODEX,
+            state="unauthenticated",
+            reason="credential_missing",
+            message="no codex credentials on the TalkToHarnesses host",
+            login_file=".codex/auth.json",
+            api_key_variables=("OPENAI_API_KEY",),
+        )
+        handler.respond(200, [credential.model_dump(mode="json")])
+        assert await client.list_credentials() == (credential,)
+        assert handler.requests[-1].method == "GET"
+        _assert_url(handler.requests[-1], "credentials")
 
         models = (HarnessModelInfo(id="m1", label="M1"),)
         handler.respond(200, [m.model_dump(mode="json") for m in models])
@@ -1816,3 +1831,78 @@ async def test_get_turn_model_calls(handler: RecordingHandler) -> None:
             await client.get_turn_model_calls(_CONV_ID, uuid4())
         assert missing.value.status_code == 404
         assert missing.value.code == "not_found"
+
+
+async def test_provider_sign_in_methods(handler: RecordingHandler) -> None:
+    login_id = UUID("dddddddd-dddd-dddd-dddd-dddddddddddd")
+    flow = LoginFlow(
+        id=login_id,
+        kind=HarnessKind.CODEX,
+        state="waiting",
+        interaction=DeviceCodeInteraction(url="https://auth.example.test/device", code="ABCD-1234"),
+        started_at=_NOW,
+        expires_at=_NOW + timedelta(minutes=15),
+    )
+    page = LoginOutput(offset=4, end=8, data="NDU2Nw==")
+    one = f"credentials/codex/logins/{login_id}"
+
+    async with _mock_client(handler) as client:
+        handler.respond(201, flow)
+        started = await client.start_login(HarnessKind.CODEX, terminal=True, columns=100, rows=30)
+        assert started == flow
+        request = handler.requests[-1]
+        assert request.method == "POST"
+        _assert_url(request, "credentials/codex/logins")
+        assert json.loads(request.content) == {"terminal": True, "columns": 100, "rows": 30}
+
+        handler.respond(200, [flow.model_dump(mode="json")])
+        assert await client.list_logins(HarnessKind.CODEX) == (flow,)
+        assert handler.requests[-1].method == "GET"
+
+        handler.respond(200, flow)
+        assert await client.get_login(HarnessKind.CODEX, login_id) == flow
+        _assert_url(handler.requests[-1], one)
+
+        handler.respond(200, flow)
+        answer = LoginAnswer(fields={"code": "abc"})
+        assert await client.answer_login(HarnessKind.CODEX, login_id, answer) == flow
+        _assert_url(handler.requests[-1], f"{one}/respond")
+        assert json.loads(handler.requests[-1].content)["fields"] == {"code": "abc"}
+
+        handler.respond(200, flow)
+        assert await client.cancel_login(HarnessKind.CODEX, login_id) == flow
+        assert handler.requests[-1].method == "POST"
+        _assert_url(handler.requests[-1], f"{one}/cancel")
+
+        handler.respond(200, page)
+        assert await client.get_login_output(HarnessKind.CODEX, login_id, after=4) == page
+        _assert_url(handler.requests[-1], f"{one}/output")
+        assert handler.requests[-1].url.params["after"] == "4"
+
+        handler.respond(204)
+        await client.sign_out(HarnessKind.CODEX)
+        assert handler.requests[-1].method == "DELETE"
+        assert str(handler.requests[-1].url) == "http://testserver/api/v1/credentials/codex"
+
+        handler.respond(409, {"code": "login_in_progress", "message": "already running"})
+        with pytest.raises(APIError) as busy:
+            await client.start_login(HarnessKind.CODEX)
+        assert (busy.value.status_code, busy.value.code) == (409, "login_in_progress")
+
+        body = (
+            f"event: state\ndata: {flow.model_dump_json()}\n\n"
+            ": keepalive\n\n"
+            f"event: output\ndata: {page.model_dump_json()}\n\n"
+        )
+        handler.respond(200, body, headers={"content-type": "text/event-stream"})
+        items = [item async for item in client.stream_login(HarnessKind.CODEX, login_id, after=4)]
+        assert items == [flow, page]
+        _assert_url(handler.requests[-1], f"{one}/events")
+        assert handler.requests[-1].url.params["after"] == "4"
+        assert handler.requests[-1].headers["Authorization"] == "Bearer tok-a"
+
+        handler.respond(403, {"code": "permission_denied", "message": "permission denied"})
+        with pytest.raises(APIError) as denied:
+            async for _ in client.stream_login(HarnessKind.CODEX, login_id):
+                pass
+        assert denied.value.code == "permission_denied"

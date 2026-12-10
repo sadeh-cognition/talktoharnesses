@@ -156,7 +156,8 @@ Tuning environment:
   `.local/share/opencode/auth.json`, `.prime/agent/auth.json`, `.config/muse/auth.json`,
   and `.gemini/antigravity-cli/antigravity-oauth-token` (agy's Google login;
   `GEMINI_API_KEY` is Antigravity's API key fallback).
-  Log in on the host; do not log in inside agent containers. Unsupported native
+  Log in on the host, or sign the kind in through the API (below); do not log
+  in inside agent containers. Unsupported native
   secret formats fail with `credential_proxy_unsupported`. A kind with neither
   a credential file nor one of its API key variables fails with
   `sandbox_unavailable`, reason `credential_missing`, whose message names the
@@ -344,6 +345,21 @@ Environment:
   token, and a file token that is merely close to expiry is renewed, whatever
   `TALKTOHARNESSES_API_TOKEN` holds. `manage talktoharnesses_issue_token
   --output-file ... --force` writes a new one.
+- `TTH_PROVIDER_LOGINS` (default on): the token's user also gets the
+  `talktoharnesses.manage_provider_logins` permission, which the sign-in
+  endpoints (`/credentials/{kind}/logins`, `DELETE /credentials/{kind}`)
+  require. `0` leaves the user's permissions as they are; it does not take the
+  permission away. Outside the container,
+  `talktoharnesses_issue_token --allow-provider-logins` grants it, as does the
+  Django admin.
+- `TTH_LOGIN_DIR`: where the logins made through those endpoints are kept, one
+  directory per kind holding the kind's native login file, mode 0700. Unset, it
+  is `logins` beside `TTH_SANDBOX_STATE_DIR`. A kind uses its
+  `TTH_SANDBOX_<KIND>_AUTH_FILE` first, then the login kept here, then the one
+  under `$HOME`. A sign-in runs the kind's own CLI in a short-lived container
+  of its `tth-<kind>` image, which reaches the provider directly and has no
+  project mounted; images built before 2026-12-09 have no sign-in command and
+  must be rebuilt.
 - `TTH_SECRET_KEY` / `TTH_SECRET_KEY_FILE`, `TALKTOHARNESSES_JWT_SIGNING_KEY` /
   `TALKTOHARNESSES_JWT_SIGNING_KEY_FILE`: when none is set (blank counts as
   unset), `serve` and `manage` write random keys to `$TTH_SECRETS_DIR` once, and
@@ -361,7 +377,8 @@ Environment:
   file, such as Agentbahn's, does not take it off its SQLite file),
   `TTH_SANDBOX_STATE_DIR=/var/lib/tth/sandboxes`,
   `TTH_LOG_FILE=/var/lib/tth/log/backend.log`,
-  `TTH_SECRETS_DIR=/var/lib/tth/secrets`, and
+  `TTH_SECRETS_DIR=/var/lib/tth/secrets`,
+  `TTH_LOGIN_DIR=/var/lib/tth/logins`, and
   `OTEL_EXPORTER_OTLP_ENDPOINT=false` (the OpenTelemetry SDK is a dev
   dependency and not installed). Each data path moves on its own, so mount a
   host directory wherever you point it; the entrypoint treats a blank one as
