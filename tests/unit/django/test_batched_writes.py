@@ -235,11 +235,11 @@ def test_retention_preview_counts_expired_turns_per_conversation() -> None:
 
     assert (preview.history_conversations, preview.terminal_turns) == (2, 3)
     assert preview.soft_deleted_conversations == 1
-    # Policy, soft-deleted count, and the candidates' state with inline
-    # expired-turn counts: three queries however many conversations exist.
+    # Policy, soft-deleted count, and SQL aggregation of candidate conversations
+    # and expired turns: three queries, never reading the aggregate state blob.
     assert len(queries.captured_queries) == 3
-    [state_read] = [q["sql"] for q in queries.captured_queries if '."state"' in q["sql"]]
-    assert "EXISTS" in state_read.upper()
+    assert not [q["sql"] for q in queries.captured_queries if '."state"' in q["sql"]]
+    assert any("EXISTS" in q["sql"].upper() for q in queries.captured_queries)
 
 
 @pytest.mark.django_db

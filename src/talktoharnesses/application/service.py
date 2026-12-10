@@ -42,12 +42,12 @@ from talktoharnesses.domain.models import (
     ApprovalRule,
     Command,
     CommandProjection,
+    ConversationDetail,
     ConversationHarnessBinding,
     ConversationRuleScope,
     ConversationSearchHit,
     ConversationShell,
     ConversationSnapshot,
-    HarnessCapabilities,
     HarnessConfiguration,
     HarnessInstance,
     HarnessInstanceRuleScope,
@@ -108,6 +108,13 @@ from talktoharnesses.runtime.manager import RuntimeManager
 from talktoharnesses.sandbox_policies import SandboxPolicyStore
 
 logger = logging.getLogger(__name__)
+
+
+class _Unset:
+    pass
+
+
+_UNSET = _Unset()
 
 # Removes a configuration's sandbox containers, keeping its session volumes;
 # False while another runtime still uses them.
@@ -536,7 +543,7 @@ class TalkToHarnessesService:
         title: str | None = None,
         approval_subject: str | None = None,
     ) -> ConversationSnapshot:
-        harness = await self._persistence.get_harness(harness_id, owner_id)
+        harness, probe = await self._persistence.get_harness_with_probe(harness_id, owner_id)
         configuration = await self._sandbox_configuration(
             owner_id, harness.configuration, latest=True
         )
@@ -549,12 +556,7 @@ class TalkToHarnessesService:
             harness_instance_id=harness.id,
             created_at=now,
         )
-        capabilities: HarnessCapabilities | None = None
-        try:
-            probe = await self._persistence.get_harness_probe(harness_id, owner_id)
-            capabilities = probe.capabilities
-        except DomainError:
-            capabilities = None
+        capabilities = probe.capabilities if probe is not None else None
         state = new_conversation_state(
             owner_id=owner_id,
             now=now,
@@ -590,7 +592,13 @@ class TalkToHarnessesService:
                 }
             )
         await self._persistence.save_snapshot(state)
-        return await self._persistence.get_conversation_snapshot(cid, owner_id)
+        return ConversationSnapshot(
+            sequence=max(0, state.conversation.next_event_sequence - 1),
+            detail=ConversationDetail(
+                conversation=state.conversation,
+                **ConversationDetail.binding_projection(state.binding),
+            ),
+        )
 
     async def list_conversations(
         self,
@@ -661,17 +669,24 @@ class TalkToHarnessesService:
         return await self._mutate(owner_id, conversation_id, unsnooze_conversation)
 
     async def soft_delete_conversation(self, owner_id: str, conversation_id: UUID) -> None:
-        state = await self._persistence.get_snapshot(conversation_id, owner_id)
+        initial_state = await self._persistence.get_snapshot(conversation_id, owner_id)
         # Validate first so a busy or unknown conversation keeps its runtime.
-        soft_delete_conversation(state, now=self._clock())
+        soft_delete_conversation(initial_state, now=self._clock())
         # Close before committing the delete: closing persists process/session
         # events through get_snapshot, which refuses soft-deleted conversations.
         # The close is reserved under OCC, so a turn or switch committed after
         # the validation keeps its runtime and the delete is refused as busy.
-        await self._runtime.close_idle(conversation_id, reason="deleted")
+        closed = await self._runtime.close_idle(
+            conversation_id, reason="deleted", state=initial_state
+        )
+        cached: ConversationState | None = None if closed else initial_state
 
         async def _commit() -> Sequence[ConversationEvent]:
-            state = await self._persistence.get_snapshot(conversation_id, owner_id)
+            nonlocal cached
+            if cached is not None:
+                state, cached = cached, None
+            else:
+                state = await self._persistence.get_snapshot(conversation_id, owner_id)
             result = soft_delete_conversation(state, now=self._clock())
             return await self._persistence.commit_facade_mutation(
                 conversation_id,
@@ -1064,7 +1079,7 @@ class TalkToHarnessesService:
                 "conversation is not idle",
                 details={"conversation_id": str(conversation_id)},
             )
-        if not await self._runtime.close_idle(conversation_id, reason="client_close"):
+        if not await self._runtime.close_idle(conversation_id, reason="client_close", state=state):
             await self._refuse_foreign_runtime(conversation_id)
         if release_sandbox and state.binding is not None:
             await self._stop_conversation_sandbox(conversation_id, state.binding.configuration)
@@ -1077,14 +1092,16 @@ class TalkToHarnessesService:
         the process exit, so a starting or running incarnation under a live
         foreign lease is a runtime this worker cannot reach.
         """
-        if not await self._persistence.has_live_process(conversation_id):
-            return
+        # Check lease ownership first: idle conversations rarely hold a live
+        # foreign lease, so this skips the RuntimeProcess lookup in the common case.
         ownership = await self._persistence.get_conversation_ownership(conversation_id)
         if (
             ownership is None
             or ownership.worker_id == self._worker_id
             or ownership.lease_expires_at < self._clock()
         ):
+            return
+        if not await self._persistence.has_live_process(conversation_id):
             return
         raise DomainError(
             ErrorCode.CONVERSATION_BUSY,
@@ -1278,9 +1295,9 @@ class TalkToHarnessesService:
             return (), existing
 
         self._require_worker_ready()
-        harness = await self._persistence.get_harness(harness_id, owner_id)
+        harness, probe = await self._persistence.get_harness_with_probe(harness_id, owner_id)
         self._require_switchable(state, "conversation must be idle to switch harness")
-        await self._validate_switch_target(owner_id, harness)
+        await self._validate_switch_target(owner_id, harness, probe=probe)
         configuration = await self._sandbox_configuration(
             owner_id, harness.configuration, latest=True
         )
@@ -1369,18 +1386,34 @@ class TalkToHarnessesService:
         )
         return events, command
 
-    async def _validate_switch_target(self, owner_id: str, harness: HarnessProjection) -> None:
+    async def _validate_switch_target(
+        self,
+        owner_id: str,
+        harness: HarnessProjection,
+        *,
+        probe: HarnessProbeProjection | None | _Unset = _UNSET,
+    ) -> None:
         """Require a successful probe and a supported finite model/mode."""
-        try:
-            probe = await self._persistence.get_harness_probe(harness.id, owner_id)
-        except DomainError as exc:
+        resolved_probe: HarnessProbeProjection | None
+        if isinstance(probe, _Unset):
+            try:
+                resolved_probe = await self._persistence.get_harness_probe(harness.id, owner_id)
+            except DomainError as exc:
+                raise DomainError(
+                    ErrorCode.PROVIDER_INCOMPATIBLE,
+                    "target harness has no successful probe",
+                    details={"harness_id": str(harness.id)},
+                ) from exc
+        else:
+            resolved_probe = probe
+        if resolved_probe is None:
             raise DomainError(
                 ErrorCode.PROVIDER_INCOMPATIBLE,
                 "target harness has no successful probe",
                 details={"harness_id": str(harness.id)},
-            ) from exc
+            )
         configuration = harness.configuration
-        capabilities = probe.capabilities
+        capabilities = resolved_probe.capabilities
         if (
             configuration.model
             and capabilities.models
@@ -1497,9 +1530,17 @@ class TalkToHarnessesService:
         if rule.principal_id != owner_id:
             raise DomainError(ErrorCode.INVALID_STATE, "rule principal must match caller")
         if isinstance(rule.scope, ConversationRuleScope):
-            await self._persistence.get_snapshot(rule.scope.conversation_id, owner_id)
+            if not await self._persistence.conversation_exists(
+                rule.scope.conversation_id, owner_id
+            ):
+                raise DomainError(
+                    ErrorCode.INVALID_STATE,
+                    "conversation not found",
+                    details={"conversation_id": str(rule.scope.conversation_id)},
+                )
         elif isinstance(rule.scope, HarnessInstanceRuleScope):
-            await self._persistence.get_harness(rule.scope.harness_instance_id, owner_id)
+            if not await self._persistence.harness_exists(rule.scope.harness_instance_id, owner_id):
+                raise DomainError(ErrorCode.NOT_FOUND, "harness not found")
         elif isinstance(rule.scope, UserRuleScope) and rule.scope.user_id != owner_id:
             raise DomainError(ErrorCode.INVALID_STATE, "rule user scope must match caller")
         try:
@@ -1580,15 +1621,22 @@ class TalkToHarnessesService:
         after_sequence: int,
         event_count_limit: int = 5000,
         byte_limit: int = 5 * 1024 * 1024,
+        include_deleted: bool = True,
     ) -> tuple[int, Sequence[ConversationEvent]]:
-        """High water and the events after ``after_sequence`` for a stream
-        authorized before a possible soft delete.
+        """High water and the events after ``after_sequence`` for a stream.
 
-        The high-water read is the ownership check too, so the conversation
-        row is read once; nothing is replayed when ``after_sequence`` is at or
+        When ``include_deleted=False`` (initial SSE connect), soft-deleted
+        conversations are rejected with 404; live wakeups pass the default
+        ``True`` so an already-open stream observes the delete event. The
+        high-water read is the ownership check too, so the conversation row is
+        read once and nothing is replayed when ``after_sequence`` is at or
         past the high water.
         """
-        high_water = await self.get_stream_high_water_sequence(owner_id, conversation_id)
+        high_water = (
+            await self.get_stream_high_water_sequence(owner_id, conversation_id)
+            if include_deleted
+            else await self.get_high_water_sequence(owner_id, conversation_id)
+        )
         if after_sequence >= high_water:
             return high_water, ()
         events = await self._persistence.replay(
@@ -1678,25 +1726,16 @@ class TalkToHarnessesService:
         target = command.target_turn_id
         if target is None:
             raise DomainError(ErrorCode.INVALID_STATE, "command has no target turn")
-        cursor: str | None = None
-        while True:
-            page = await self._persistence.page_turns(
-                conversation_id,
-                owner_id,
-                cursor=cursor,
-                limit=50,
-            )
-            for item in page.items:
-                if item.id == target:
-                    return item
-            if page.next_cursor is None:
-                break
-            cursor = page.next_cursor
-        raise DomainError(
-            ErrorCode.INVALID_STATE,
-            "command target turn not found",
-            details={"target_turn_id": str(target)},
-        )
+        try:
+            return await self._persistence.get_turn(conversation_id, owner_id, target)
+        except DomainError as exc:
+            if exc.code is ErrorCode.NOT_FOUND:
+                raise DomainError(
+                    ErrorCode.INVALID_STATE,
+                    "command target turn not found",
+                    details={"target_turn_id": str(target)},
+                ) from exc
+            raise
 
 
 # Silence unused import used only for type documentation of pending status.

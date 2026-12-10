@@ -36,7 +36,7 @@ from talktoharnesses.django.api.schemas import (
     SwitchHarnessBody,
     TurnSummaryQueryBody,
 )
-from talktoharnesses.django.api.sse import iter_sse, parse_last_event_id
+from talktoharnesses.django.api.sse import open_sse_stream, parse_last_event_id
 from talktoharnesses.django.asgi import get_service
 from talktoharnesses.django.auth import owner_id_for_user, revoke_token, rotate_token
 from talktoharnesses.domain.models import (
@@ -827,9 +827,7 @@ async def replace_approval_rule(
     body: ApprovalRuleBody,
 ) -> ApprovalRuleProjection:
     owner = _owner(request)
-    existing = await get_service().get_approval_rule(owner, rule_id)
     rule = _rule_from_body(owner, body, rule_id=rule_id)
-    rule = rule.model_copy(update={"created_at": existing.created_at})
     return await get_service().replace_approval_rule(owner, rule)
 
 
@@ -865,9 +863,7 @@ async def conversation_events(request: HttpRequest, conversation_id: UUID) -> St
     if request.headers.get("Last-Event-ID") is not None:
         get_observability().record_sse_reconnect()
     service = get_service()
-    # Ownership and existence only: the stream replays or snapshots itself.
-    await service.get_high_water_sequence(owner_id, conversation_id)
-    stream = iter_sse(
+    stream = await open_sse_stream(
         service,
         owner_id=owner_id,
         conversation_id=conversation_id,

@@ -15,7 +15,6 @@ after checking ownership.
 
 from __future__ import annotations
 
-from collections import defaultdict
 from datetime import datetime
 from uuid import UUID
 
@@ -110,13 +109,16 @@ def record_turn_model_calls(
             conversation_id=conversation_id,
             digest__in=[section.digest for section in sent],
             first_turn_order__gt=turn_order,
-        )
-        by_call: defaultdict[int, list[str]] = defaultdict(list)
-        for digest in later.values_list("digest", flat=True):
-            by_call[first[digest]].append(digest)
-        for call_index, digests in by_call.items():
-            later.filter(digest__in=digests).update(
-                first_turn_id=turn_id, first_turn_order=turn_order, first_call_index=call_index
+        ).only("id", "digest")
+        to_update: list[PromptSectionRecord] = []
+        for row in later:
+            row.first_turn_id = turn_id
+            row.first_turn_order = turn_order
+            row.first_call_index = first[row.digest]
+            to_update.append(row)
+        if to_update:
+            PromptSectionRecord.objects.bulk_update(
+                to_update, ("first_turn_id", "first_turn_order", "first_call_index")
             )
 
 
@@ -221,27 +223,41 @@ def rehome_prompt_sections(conversation_id: UUID, removed: set[UUID]) -> None:
     )
     if not orphaned:
         return
+    needed = {digest for _, digest in orphaned}
+    first: dict[str, tuple[UUID, int, int]] = {}
     remaining = (
         ModelCallRecord.objects.filter(conversation_id=conversation_id)
         .order_by("turn__order_index", "call_index")
         .values_list("turn_id", "turn__order_index", "call_index", "input")
+        .iterator(chunk_size=200)
     )
-    first = first_uses(
-        ((turn_id, turn_order, call_index), digests)
-        for turn_id, turn_order, call_index, digests in remaining
-    )
-    # One DELETE for the sections no call sends, one UPDATE per first use.
+    for turn_id, turn_order, call_index, digests in remaining:
+        for digest in digests:
+            if digest in needed:
+                first[digest] = (turn_id, turn_order, call_index)
+                needed.discard(digest)
+        if not needed:
+            break
+    # One DELETE for the sections no call sends, one bulk_update for the moves.
     unused: list[int] = []
-    moves: defaultdict[tuple[UUID, int, int], list[int]] = defaultdict(list)
+    moved_rows: list[PromptSectionRecord] = []
     for section_id, digest in orphaned:
         use = first.get(digest)
         if use is None:
             unused.append(section_id)
         else:
-            moves[use].append(section_id)
+            turn_id, turn_order, call_index = use
+            moved_rows.append(
+                PromptSectionRecord(
+                    id=section_id,
+                    first_turn_id=turn_id,
+                    first_turn_order=turn_order,
+                    first_call_index=call_index,
+                )
+            )
     if unused:
         PromptSectionRecord.objects.filter(id__in=unused).delete()
-    for (turn_id, turn_order, call_index), section_ids in moves.items():
-        PromptSectionRecord.objects.filter(id__in=section_ids).update(
-            first_turn_id=turn_id, first_turn_order=turn_order, first_call_index=call_index
+    if moved_rows:
+        PromptSectionRecord.objects.bulk_update(
+            moved_rows, ("first_turn_id", "first_turn_order", "first_call_index")
         )

@@ -52,7 +52,7 @@ class DjangoSandboxPolicyStore:
             if revision
             else rows.filter(revision=models.F("policy__latest_revision"))
         )
-        row = rows.first()
+        row = rows.only("id", "revision", "rules", "repository_directory").first()
         if row is None:
             if not SandboxPolicyRecord.objects.filter(pk=policy_id, owner_id=owner_id).exists():
                 raise DomainError(ErrorCode.NOT_FOUND, "Sandbox policy not found.")
@@ -63,9 +63,11 @@ class DjangoSandboxPolicyStore:
         return await sync_to_async(self.resolve_sync, thread_sensitive=True)(policy_id, revision)
 
     def resolve_sync(self, policy_id: UUID, revision: int) -> SandboxPolicyRevision:
-        row = SandboxPolicyRevisionRecord.objects.filter(
-            policy_id=policy_id, revision=revision
-        ).first()
+        row = (
+            SandboxPolicyRevisionRecord.objects.filter(policy_id=policy_id, revision=revision)
+            .only("id", "revision", "rules", "repository_directory")
+            .first()
+        )
         if row is None:
             raise DomainError(ErrorCode.NOT_FOUND, "Sandbox policy revision not found.")
         return _revision(policy_id, row)

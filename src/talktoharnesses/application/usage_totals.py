@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
@@ -24,46 +24,44 @@ def parse_cost(value: str | None) -> Decimal | None:
     return cost if cost.is_finite() else None
 
 
-def _token_totals(rows: Iterable[TokenCounts]) -> TokenCounts:
-    sums: dict[str, int | None] = dict.fromkeys(TOKEN_FIELDS)
-    for row in rows:
-        for field in TOKEN_FIELDS:
-            value: int | None = getattr(row, field)
-            if value is not None:
-                sums[field] = (sums[field] or 0) + value
-    return TokenCounts(**sums)
-
-
 def summarize_conversation_usage(
     conversation_id: UUID,
     *,
     turns: int,
     first_turn_at: datetime | None,
-    usage: Iterable[TurnUsageProjection],
+    usage: Iterable[TurnUsageProjection] = (),
+    uncosted_sums: Mapping[str, int | None] | None = None,
 ) -> ConversationUsage:
     """Sum the usage rows of one conversation's turns.
 
     A row without a cost counts as uncosted; costs sum per currency, ordered
-    by currency with no currency first.
+    by currency with no currency first. Callers that already aggregated
+    uncosted rows in SQL can pass their per-field sums via ``uncosted_sums``.
     """
-    rows = list(usage)
+    uncosted: dict[str, int | None] = {
+        field: (uncosted_sums.get(field) if uncosted_sums else None) for field in TOKEN_FIELDS
+    }
+    totals: dict[str, int | None] = dict(uncosted)
     costs: dict[str | None, Decimal] = {}
-    uncosted: list[TurnUsageProjection] = []
-    for row in rows:
-        if row.cost is None:
-            uncosted.append(row)
-        else:
+    for row in usage:
+        for field in TOKEN_FIELDS:
+            value: int | None = getattr(row, field)
+            if value is not None:
+                totals[field] = (totals[field] or 0) + value
+                if row.cost is None:
+                    uncosted[field] = (uncosted[field] or 0) + value
+        if row.cost is not None:
             costs[row.currency] = costs.get(row.currency, Decimal(0)) + row.cost
     return ConversationUsage(
         conversation_id=conversation_id,
         turns=turns,
         first_turn_at=first_turn_at,
-        tokens=_token_totals(rows),
+        tokens=TokenCounts(**totals),
         costs=tuple(
             CostTotal(currency=currency, amount=format(amount, "f"))
             for currency, amount in sorted(
                 costs.items(), key=lambda item: (item[0] is not None, item[0] or "")
             )
         ),
-        uncosted_tokens=_token_totals(uncosted),
+        uncosted_tokens=TokenCounts(**uncosted),
     )

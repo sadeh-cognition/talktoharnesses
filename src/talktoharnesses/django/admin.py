@@ -67,7 +67,7 @@ class ApiTokenAdmin(admin.ModelAdmin):  # pyrefly: ignore[implicit-any-type-argu
                     issued = issue_token_sync(user)
                     self.log_addition(
                         request,
-                        ApiToken.objects.get(user=user),
+                        ApiToken(user=user),
                         f"Issued client JWT for user {user}.",
                     )
             except AuthenticationFailed:

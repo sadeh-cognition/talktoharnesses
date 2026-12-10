@@ -261,7 +261,8 @@ def test_database_url_selects_postgres() -> None:
 
     database = load_host_config({"TTH_DATABASE_URL": url}, base_dir=HOST_DIR).database
 
-    # The SQLite-only transaction_mode stays out of the PostgreSQL options.
+    # The SQLite-only transaction_mode stays out of the PostgreSQL options,
+    # and connection persistence defaults to 60s with health checks enabled.
     assert database == {
         "ENGINE": "django.db.backends.postgresql",
         "NAME": "talktoharnesses",
@@ -270,7 +271,29 @@ def test_database_url_selects_postgres() -> None:
         "HOST": "127.0.0.1",
         "PORT": "5433",
         "OPTIONS": {"connect_timeout": "10"},
+        "CONN_MAX_AGE": 60,
+        "CONN_HEALTH_CHECKS": True,
     }
+
+
+def test_database_url_conn_max_age_override() -> None:
+    url = "postgres://tth:pw@127.0.0.1:5433/talktoharnesses"
+    zero = load_host_config(
+        {"TTH_DATABASE_URL": url, "TTH_DB_CONN_MAX_AGE": "0"}, base_dir=HOST_DIR
+    ).database
+    assert zero["CONN_MAX_AGE"] == 0
+    assert zero["CONN_HEALTH_CHECKS"] is True
+
+    custom = load_host_config(
+        {"TTH_DATABASE_URL": url, "TTH_DB_CONN_MAX_AGE": "120"}, base_dir=HOST_DIR
+    ).database
+    assert custom["CONN_MAX_AGE"] == 120
+
+    with pytest.raises(
+        ImproperlyConfigured,
+        match="TTH_DB_CONN_MAX_AGE must not be negative, got -5",
+    ):
+        load_host_config({"TTH_DATABASE_URL": url, "TTH_DB_CONN_MAX_AGE": "-5"}, base_dir=HOST_DIR)
 
 
 def test_database_url_with_another_scheme_fails_without_the_password() -> None:

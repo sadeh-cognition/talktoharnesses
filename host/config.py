@@ -90,6 +90,20 @@ def positive_int(environ: Mapping[str, str], name: str, default: int) -> int:
     return value
 
 
+def non_negative_int(environ: Mapping[str, str], name: str, default: int) -> int:
+    """A non-negative integer variable; blank counts as unset."""
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ImproperlyConfigured(f"{name} must be a whole number, got {raw!r}") from None
+    if value < 0:
+        raise ImproperlyConfigured(f"{name} must not be negative, got {value}")
+    return value
+
+
 def refuse_root_in_service_data(environ: Mapping[str, str], *, euid: int | None = None) -> None:
     """Refuse root over a database or log directory another user owns.
 
@@ -121,7 +135,11 @@ def resolve_database(environ: Mapping[str, str], *, base_dir: Path) -> dict[str,
     """``TTH_DATABASE_URL`` selects PostgreSQL; unset or blank keeps SQLite at ``TTH_DB_PATH``."""
     database_url = environ.get("TTH_DATABASE_URL", "").strip()
     if database_url:
-        return postgres_database(database_url, origin="TTH_DATABASE_URL")
+        return {
+            **postgres_database(database_url, origin="TTH_DATABASE_URL"),
+            "CONN_MAX_AGE": non_negative_int(environ, "TTH_DB_CONN_MAX_AGE", 60),
+            "CONN_HEALTH_CHECKS": True,
+        }
     return {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": environ.get("TTH_DB_PATH", "").strip() or str(base_dir / "db.sqlite3"),
