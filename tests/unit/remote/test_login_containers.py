@@ -69,6 +69,8 @@ class FakeContainer:
         self._step("start")
 
     def resize(self, height: int, width: int) -> None:
+        if "resize" in self.fail:
+            raise self.fail["resize"]
         self.sizes.append((width, height))
 
     def exec_run(self, command: list[str], stderr: bool) -> tuple[int, bytes]:
@@ -200,6 +202,22 @@ def test_a_container_that_cannot_start_is_removed(client: FakeClient) -> None:
 
     assert failed.value.code is ErrorCode.SANDBOX_UNAVAILABLE
     assert client.created[0].events == ["attach", "start", "remove"]
+
+
+def test_a_fast_exiting_container_survives_initial_resize_failure(client: FakeClient) -> None:
+    def break_resize(container: FakeContainer) -> None:
+        container.fail["resize"] = APIError("cannot resize a stopped container")
+
+    client.prepare = break_resize
+
+    terminal = _containers(client).open(HarnessKind.CODEX, columns=120, rows=40)
+
+    container = client.created[0]
+    assert container.events == ["attach", "start"]
+    assert container.stream.fileno() != -1
+    container.far.sendall(b"No module named tth_codex.login\r\n")
+    assert terminal.read() == b"No module named tth_codex.login\r\n"
+    terminal.close()
 
 
 def test_a_missing_image_is_built_first(

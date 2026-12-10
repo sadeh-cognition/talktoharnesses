@@ -213,7 +213,11 @@ class DockerLoginContainers:
                     params={"stdin": 1, "stdout": 1, "stderr": 1, "stream": 1}
                 )
                 container.start()
-                container.resize(height=rows, width=columns)
+                # A fast-exiting CLI (such as an outdated image without the
+                # login module) may have stopped already; keep its output and
+                # exit status instead of failing open().
+                with contextlib.suppress(DockerException):
+                    container.resize(height=rows, width=columns)
             except BaseException:
                 if stream is not None:
                     with contextlib.suppress(OSError):

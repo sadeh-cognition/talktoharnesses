@@ -25,7 +25,9 @@ def executable() -> str:
 
 def read(text: str) -> Reading:
     """Once the interface has drawn, open its sign-in screen for the user."""
-    return Reading(terminal=True, input="/login\r" if text.strip() else None)
+    if not text.strip():
+        return Reading()
+    return Reading(terminal=True, input="/login\r")
 
 
 if __name__ == "__main__":

@@ -313,6 +313,21 @@ class SandboxConfig(BaseModel):
         """The logins made through the API, when a directory for them is set."""
         return ManagedLogins(self.login_dir) if self.login_dir is not None else None
 
+    def managed_logins_for(
+        self, kind: HarnessKind, environ: Mapping[str, str]
+    ) -> ManagedLogins | None:
+        """The managed logins that a sign-in of ``kind`` would take effect in, or
+        ``None`` when this host keeps none, fixes ``kind``'s login file, or
+        overrides it with an API key."""
+        managed = self.managed_logins()
+        if (
+            managed is None
+            or self.login_file_configured(kind, environ)
+            or bool(self.host_credentials(kind, environ).api_keys)
+        ):
+            return None
+        return managed
+
     def current_auth_files(self, environ: Mapping[str, str]) -> list[str]:
         """Every kind's login file, as :meth:`auth_file` finds it now."""
         return [path for kind in HarnessKind if (path := self.auth_file(kind, environ))]

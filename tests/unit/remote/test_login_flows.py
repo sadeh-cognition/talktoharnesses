@@ -622,3 +622,20 @@ async def test_prompt_reading_does_not_resurrect_finished_flow_or_clobber_verify
     snapshot = host.get(flow)
     assert (snapshot.state, snapshot.failure, snapshot.interaction) == ("failed", "expired", None)
     await host.flows.shutdown()
+
+
+async def test_verifying_falls_back_to_terminal_when_cli_prints_nothing(tmp_path: Path) -> None:
+    host = Host(tmp_path, LoginPolicy(quiet=0.01, read_latest=0.05, terminal_after=0.12))
+    flow, terminal = await host.begin(HarnessKind.CLAUDE)
+    terminal.reader = lambda text: {"interaction": _PASTE_CODE} if "Paste" in text else None
+    terminal.say(b"Paste code here > ")
+    await host.reaches(flow, "waiting")
+
+    # Answering enters verifying; even if the CLI emits no output afterward,
+    # _read_prompts wakes and falls back to the terminal once terminal_after elapses.
+    answered = await host.flows.answer(flow.kind, flow.id, LoginAnswer(fields={"code": "c0de#x"}))
+    assert answered.state == "verifying"
+
+    fallback = await host.reaches(flow, "waiting")
+    assert fallback.interaction == TerminalInteraction(columns=120, rows=40)
+    await host.flows.shutdown()

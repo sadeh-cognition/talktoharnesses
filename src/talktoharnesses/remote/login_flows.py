@@ -165,7 +165,6 @@ class _Flow:
     terminal: LoginTerminal | None = None
     task: asyncio.Task[None] | None = None
     ended: asyncio.Event = field(default_factory=asyncio.Event)
-    unread: asyncio.Event = field(default_factory=asyncio.Event)
     waiters: set[asyncio.Future[None]] = field(default_factory=set[asyncio.Future[None]])
 
     @property
@@ -176,6 +175,18 @@ class _Flow:
         for waiter in self.waiters:
             if not waiter.done():
                 waiter.set_result(None)
+
+    async def wait_change(self, timeout: float | None) -> bool:
+        """Whether state or output changed within ``timeout`` seconds (``None`` waits on)."""
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.waiters.add(waiter)
+        try:
+            await asyncio.wait_for(waiter, timeout)
+            return True
+        except TimeoutError:
+            return False
+        finally:
+            self.waiters.discard(waiter)
 
     def _changed(self) -> None:
         self.version += 1
@@ -407,14 +418,8 @@ class LoginFlows:
                 continue
             if flow.finished:
                 return
-            waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-            flow.waiters.add(waiter)
-            try:
-                await asyncio.wait_for(waiter, keepalive)
-            except TimeoutError:
+            if not await flow.wait_change(keepalive):
                 yield None
-            finally:
-                flow.waiters.discard(waiter)
 
     async def sign_out(self, kind: HarnessKind) -> bool:
         """Remove the kind's managed login, after running its CLI's logout
@@ -500,7 +505,6 @@ class LoginFlows:
         if excess > 0:
             del flow.output[:excess]
             flow.output_start += excess
-        flow.unread.set()
         flow.wake()
 
     async def _watch(self, flow: _Flow, terminal: LoginTerminal) -> None:
@@ -554,22 +558,36 @@ class LoginFlows:
     async def _read_prompts(self, flow: _Flow, terminal: LoginTerminal) -> None:
         """Have the image read what the CLI's output asks for, as it arrives."""
         loop = asyncio.get_running_loop()
+        parsed_end = 0
         while not flow.finished and not isinstance(flow.interaction, TerminalInteraction):
-            patience = None
-            if flow.interaction is None:
-                patience = max(flow.unread_since + self.policy.terminal_after - loop.time(), 0)
-            if not await _wait(flow.unread, patience):
+            if (
+                flow.interaction is None
+                and loop.time() >= flow.unread_since + self.policy.terminal_after
+            ):
+                flow.offer_terminal()
+                break
+            if flow.output_end <= parsed_end:
+                patience = None
                 if flow.interaction is None:
+                    patience = max(flow.unread_since + self.policy.terminal_after - loop.time(), 0)
+                if not await flow.wait_change(patience) and flow.interaction is None:
                     flow.offer_terminal()
                 continue
             first = loop.time()
             while True:
-                flow.unread.clear()
-                still = not await _wait(flow.unread, self.policy.quiet)
-                if still or loop.time() - first >= self.policy.read_latest:
+                seen_end = flow.output_end
+                if not await flow.wait_change(self.policy.quiet):
                     break
-            flow.unread.clear()
+                if flow.finished or isinstance(flow.interaction, TerminalInteraction):
+                    return
+                if flow.output_end == seen_end:
+                    break
+                if loop.time() - first >= self.policy.read_latest:
+                    break
             read_from = flow.read_from
+            parsed_end = flow.output_end
+            if parsed_end <= read_from:
+                continue
             start = max(read_from - flow.output_start, 0)
             text = plain_text(bytes(flow.output[start:]))[-self.policy.prompt_limit :]
             reading = await asyncio.to_thread(terminal.read_prompt, text)
@@ -672,12 +690,8 @@ class LoginFlows:
 
     def _require_managed(self, kind: HarnessKind) -> ManagedLogins:
         """The managed logins a sign-in of ``kind`` would be kept in."""
-        managed = self.config.managed_logins()
-        if (
-            managed is None
-            or self.config.login_file_configured(kind, self._environ)
-            or bool(self.config.host_credentials(kind, self._environ).api_keys)
-        ):
+        managed = self.config.managed_logins_for(kind, self._environ)
+        if managed is None:
             raise DomainError(
                 ErrorCode.INVALID_STATE,
                 f"a sign-in would not become the login of {kind.value} on this host",

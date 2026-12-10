@@ -82,7 +82,7 @@ def _status(
         message=message,
         login_file=spec.default_relative_path.as_posix(),
         api_key_variables=credentials.api_key_variables,
-        can_sign_in=managed is not None and not configured and not credentials.api_keys,
+        can_sign_in=config.managed_logins_for(kind, environ) is not None,
         has_managed_login=has_managed_login,
     )
 
