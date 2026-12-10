@@ -45,7 +45,9 @@ _READ_BYTES = 65536
 # A sign-in is a few short-lived CLI processes, not an agent.
 _PIDS_LIMIT = 512
 _MEMORY_LIMIT = 1024**3
-_LOGOUT_SECONDS = 60
+# Stays well inside the HTTP client's default 30s timeout on DELETE /credentials/{kind}.
+_LOGOUT_SECONDS = 15
+_LOGOUT_WAIT_BUFFER_SECONDS = 5
 _EXIT_WAIT_SECONDS = 5
 # The exit status of a split's login module when its CLI has no logout command.
 _NO_LOGOUT_STATUS = 3
@@ -237,9 +239,14 @@ class DockerLoginContainers:
     def logout(self, kind: HarnessKind, login: bytes) -> bool:
         """Run the CLI's logout command on a copy of ``login``; whether it had
         one and it succeeded. The copy goes in through the container's input,
-        so it is never part of the container's configuration."""
+        so it is never part of the container's configuration. Skips without
+        building when ``kind``'s split image is not present locally."""
         from docker.errors import DockerException
 
+        client = self._client(kind)
+        image = self._existing_image(client, kind)
+        if image is None:
+            return False
         spec = AUTH_FILE_DEFAULTS[kind]
         script = (
             "import os, pathlib, sys\n"
@@ -249,10 +256,10 @@ class DockerLoginContainers:
             "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
             "with os.fdopen(descriptor, 'wb') as stream:\n"
             f"    stream.write(sys.stdin.buffer.read({len(login)}))\n"
+            "with open(os.devnull, 'rb') as null:\n"
+            "    os.dup2(null.fileno(), 0)\n"
             f"os.execv(sys.executable, [sys.executable, '-m', {login_module(kind)!r}, 'logout'])\n"
         )
-        client = self._client(kind)
-        image = self._image(client, kind)
         command = ["timeout", "--signal=KILL", str(_LOGOUT_SECONDS), _PYTHON, "-c", script]
         try:
             container = self._create(client, kind, image, command, tty=False)
@@ -261,7 +268,9 @@ class DockerLoginContainers:
                 stream = container.attach_socket(params={"stdin": 1, "stream": 1})
                 container.start()
                 getattr(stream, "_sock", stream).sendall(login)
-                status = container.wait(timeout=_LOGOUT_SECONDS + 30)["StatusCode"]
+                status = container.wait(timeout=_LOGOUT_SECONDS + _LOGOUT_WAIT_BUFFER_SECONDS)[
+                    "StatusCode"
+                ]
             finally:
                 if stream is not None:
                     with contextlib.suppress(OSError):
@@ -282,6 +291,19 @@ class DockerLoginContainers:
         for container in leftovers:
             _remove(container)
         return len(leftovers)
+
+    def _existing_image(self, client: Any, kind: HarnessKind) -> str | None:
+        """Blocking; the kind's local split image when present, else ``None``."""
+        from docker.errors import DockerException, ImageNotFound
+
+        image = docker_ops.base_image(kind, self.config.image_tag)
+        try:
+            client.images.get(image)
+        except ImageNotFound:
+            return None
+        except (DockerException, OSError) as exc:
+            raise docker_ops.docker_failure(exc, name=f"logout of {kind.value}", kind=kind) from exc
+        return image
 
     def _image(self, client: Any, kind: HarnessKind) -> str:
         """Blocking; the kind's split image, built first when it is missing."""

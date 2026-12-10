@@ -342,11 +342,12 @@ def test_logout_runs_on_a_copy_of_the_login_sent_through_stdin(client: FakeClien
     assert container.events == ["attach", "start", "wait", "remove"]
     assert (container.create["tty"], container.attached) == (False, {"stdin": 1, "stream": 1})
     command = container.create["command"]
-    assert command[:5] == ["timeout", "--signal=KILL", "60", "/opt/tth/venv/bin/python", "-c"]
+    assert command[:5] == ["timeout", "--signal=KILL", "15", "/opt/tth/venv/bin/python", "-c"]
     script = command[5]
     assert "'/home/agent/.codex'" in script and "'auth.json'" in script
     assert f"sys.stdin.buffer.read({len(login)})" in script
     assert "os.fdopen(descriptor, 'wb')" in script
+    assert "os.dup2(null.fileno(), 0)" in script
     assert "'tth_codex.login', 'logout'" in script
     # The login is in no part of the container's configuration.
     assert "secret" not in repr(container.create)
@@ -376,6 +377,19 @@ def test_logout_runs_on_a_copy_of_the_login_sent_through_stdin(client: FakeClien
     with pytest.raises(DomainError):
         containers.logout(HarnessKind.CODEX, login)
     assert client.created[-1].events[-1] == "remove"
+
+
+def test_logout_skips_without_building_when_image_is_missing(
+    client: FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_build(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("logout must not build a missing split image")
+
+    monkeypatch.setattr(docker_ops, "build_image", fail_build)
+    client.present = False
+
+    assert _containers(client).logout(HarnessKind.CODEX, b"{}") is False
+    assert client.created == []
 
 
 def test_a_proxy_removes_only_its_own_leftover_containers(client: FakeClient) -> None:
