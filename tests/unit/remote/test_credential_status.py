@@ -113,3 +113,18 @@ def test_an_api_key_is_used_over_a_login_and_a_configured_file_is_named(tmp_path
     _write(home / ".claude" / ".credentials.json", {"mcpOAuth": {}})
     claude = _statuses({**environ, "ANTHROPIC_API_KEY": "sk-ant"})[HarnessKind.CLAUDE]
     assert (claude.state, claude.source) == ("authenticated", "api_key")
+
+
+def test_unsupported_api_key_without_auth_file_reports_api_key_source(tmp_path: Path) -> None:
+    environ = {
+        "HOME": str(tmp_path / "home"),
+        "TTH_SANDBOX_ENV_OPENCODE": "CUSTOM_API_KEY",
+        "CUSTOM_API_KEY": "sk-custom",
+    }
+
+    opencode = _statuses(environ)[HarnessKind.OPENCODE]
+    assert (opencode.state, opencode.source, opencode.reason) == (
+        "unknown",
+        "api_key",
+        "unsupported_login",
+    )

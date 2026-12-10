@@ -715,3 +715,36 @@ async def test_sign_out_serializes_with_adopt_without_unsupported_login(host: Ho
 
     assert host.get(flow).failure is None
     await host.flows.shutdown()
+
+
+async def test_cancel_waits_for_in_flight_adopt_and_reports_succeeded(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from talktoharnesses.remote.managed_logins import ManagedLogins
+
+    adopt_entered = threading.Event()
+    release_adopt = threading.Event()
+    original_adopt = ManagedLogins.adopt
+
+    def slow_adopt(self: ManagedLogins, kind: HarnessKind, content: bytes) -> None:
+        adopt_entered.set()
+        release_adopt.wait(timeout=3)
+        original_adopt(self, kind, content)
+
+    monkeypatch.setattr(ManagedLogins, "adopt", slow_adopt)
+
+    flow, terminal = await host.begin(HarnessKind.CODEX)
+    terminal.file = _CODEX_LOGIN
+    await asyncio.to_thread(adopt_entered.wait, 3)
+
+    cancel_task = asyncio.create_task(host.flows.cancel(flow.kind, flow.id))
+    await asyncio.sleep(0.05)
+    assert not cancel_task.done()
+
+    release_adopt.set()
+    result = await cancel_task
+
+    assert result.state == "succeeded"
+    managed = host.config.managed_logins()
+    assert managed is not None and managed.exists(HarnessKind.CODEX)
+    await host.flows.shutdown()

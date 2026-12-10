@@ -398,7 +398,9 @@ class LoginFlows:
     async def cancel(self, kind: HarnessKind, login_id: UUID) -> LoginFlow:
         """End the flow without a login; a finished flow stays as it is."""
         flow = self._flow(kind, login_id)
-        if self._finish(flow, "cancelled"):
+        async with self._managed_lock(kind):
+            cancelled = self._finish(flow, "cancelled")
+        if cancelled:
             await self._close(flow)
         return self._snapshot(flow)
 
@@ -559,7 +561,7 @@ class LoginFlows:
                 logger.info("sign-in %s wrote a login that is not usable (%s)", flow.id, type(exc))
                 flow.unsupported_login = True
                 return False
-        self._finish(flow, "succeeded")
+            self._finish(flow, "succeeded")
         return True
 
     def _ending(self, flow: _Flow, status: int | None) -> LoginFailure:

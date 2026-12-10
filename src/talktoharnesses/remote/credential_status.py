@@ -60,7 +60,7 @@ def _status(
             problem = credentials.missing()
         except (OSError, ValueError):
             unsupported = True
-            source = file_source
+            source = file_source if credentials.auth_file else "api_key"
         else:
             source = "api_key" if credentials.api_keys else file_source
     state: CredentialState = "authenticated" if source else "unauthenticated"
