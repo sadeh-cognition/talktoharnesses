@@ -19,7 +19,12 @@ from talktoharnesses.application.retention import (
     classify_history_eligibility,
     months_before,
 )
-from talktoharnesses.domain.enums import TERMINAL_TURN_STATUSES, TurnStatus
+from talktoharnesses.domain.enums import (
+    TERMINAL_TURN_STATUSES,
+    ActivityStatus,
+    ConversationStatus,
+    TurnStatus,
+)
 from talktoharnesses.domain.events import ConversationEvent
 from talktoharnesses.domain.models import RetentionPolicyProjection, RetentionPreviewProjection
 from talktoharnesses.domain.transitions import (
@@ -47,6 +52,46 @@ def _load_state(value: object) -> ConversationState:
     return ConversationState.model_validate(value, strict=False)
 
 
+_BLOCKED_HISTORY_STATUSES = (
+    ConversationStatus.RUNNING.value,
+    ConversationStatus.BACKGROUND_ACTIVE.value,
+)
+_IDLE_HISTORY_STATUSES = (
+    ConversationStatus.IDLE.value,
+    ConversationStatus.ARCHIVED.value,
+)
+
+
+def _has_running_activity() -> models.Exists:
+    return models.Exists(
+        ActivityRecord.objects.filter(
+            conversation_id=models.OuterRef("conversation_id"),
+            status=ActivityStatus.RUNNING.value,
+        )
+    )
+
+
+def _has_expired_terminal_turn(cutoff: datetime) -> models.Exists:
+    return models.Exists(
+        TurnRecord.objects.filter(
+            conversation_id=models.OuterRef("conversation_id"),
+            status__in=[status.value for status in TERMINAL_TURN_STATUSES],
+            completed_at__lte=cutoff,
+        )
+    )
+
+
+def _has_expired_waiting_turn(cutoff: datetime) -> models.Exists:
+    return models.Exists(
+        TurnRecord.objects.filter(
+            conversation_id=models.OuterRef("conversation_id"),
+            status=TurnStatus.WAITING.value,
+        )
+        .annotate(began=Coalesce("started_at", "created_at"))
+        .filter(began__lte=cutoff)
+    )
+
+
 def _holds_expired_history(cutoff: datetime) -> models.Exists:
     """Whether a conversation row holds a turn retention would prune at ``cutoff``.
 
@@ -65,6 +110,59 @@ def _holds_expired_history(cutoff: datetime) -> models.Exists:
             )
             | models.Q(status=TurnStatus.WAITING.value, began__lte=cutoff)
         )
+    )
+
+
+def _aggregate_history_preview(
+    base_qs: models.QuerySet[ConversationAggregate], cutoff: datetime
+) -> tuple[int, int, int]:
+    """Count ``(history_conversations, terminal_turns, waiting_turns)`` in SQL
+    without reading ``ConversationAggregate.state`` blobs."""
+    expired_terminal_count = Coalesce(
+        models.Subquery(
+            TurnRecord.objects.filter(
+                conversation_id=models.OuterRef("conversation_id"),
+                status__in=[status.value for status in TERMINAL_TURN_STATUSES],
+                completed_at__lte=cutoff,
+            )
+            .values("conversation_id")
+            .annotate(expired=models.Count("turn_id"))
+            .values("expired")[:1]
+        ),
+        models.Value(0),
+    )
+    eligible = (
+        base_qs.filter(
+            deleted_at__isnull=True,
+            retention_exempt=False,
+            harness_kind__isnull=False,
+        )
+        .exclude(_has_running_activity())
+        .filter(
+            (models.Q(status__in=_IDLE_HISTORY_STATUSES) & _has_expired_terminal_turn(cutoff))
+            | (
+                models.Q(status=ConversationStatus.WAITING.value)
+                & _has_expired_waiting_turn(cutoff)
+            )
+        )
+        .annotate(
+            expired_turns=expired_terminal_count,
+            waiting_count=models.Case(
+                models.When(status=ConversationStatus.WAITING.value, then=models.Value(1)),
+                default=models.Value(0),
+                output_field=models.IntegerField(),
+            ),
+        )
+        .aggregate(
+            history_conversations=models.Count("conversation_id"),
+            terminal_turns=Coalesce(models.Sum("expired_turns"), models.Value(0)),
+            waiting_turns=Coalesce(models.Sum("waiting_count"), models.Value(0)),
+        )
+    )
+    return (
+        int(eligible["history_conversations"] or 0),
+        int(eligible["terminal_turns"] or 0),
+        int(eligible["waiting_turns"] or 0),
     )
 
 
@@ -97,51 +195,14 @@ def preview_retention(owner_id: str, *, now: datetime) -> RetentionPreviewProjec
     """``Persistence.preview_retention``."""
     policy = get_retention_policy(owner_id)
     cutoff = months_before(now, policy.months)
-    history_conversations = 0
-    terminal_turns = 0
-    waiting_turns = 0
     # ``soft_delete_purge_eligible``, on the column the aggregate keeps.
     soft_deleted = ConversationAggregate.objects.filter(
         owner_id=owner_id, deleted_at__lte=cutoff
     ).count()
-    # ``is_terminal_turn_expired`` per matched candidate, evaluated only
-    # for conversations holding an expired turn in the same snapshot.
-    expired_terminal_count = Coalesce(
-        models.Subquery(
-            TurnRecord.objects.filter(
-                conversation_id=models.OuterRef("conversation_id"),
-                status__in=[status.value for status in TERMINAL_TURN_STATUSES],
-                completed_at__lte=cutoff,
-            )
-            .values("conversation_id")
-            .annotate(expired=models.Count("turn_id"))
-            .values("expired")[:1]
-        ),
-        models.Value(0),
+    history_conversations, terminal_turns, waiting_turns = _aggregate_history_preview(
+        ConversationAggregate.objects.filter(owner_id=owner_id),
+        cutoff,
     )
-    # Only conversations holding an expired turn can count, so only their
-    # state is read and classified.
-    for state_json, terminal in (
-        ConversationAggregate.objects.filter(
-            _holds_expired_history(cutoff),
-            owner_id=owner_id,
-            deleted_at__isnull=True,
-            retention_exempt=False,
-        )
-        .annotate(expired_turns=expired_terminal_count)
-        .values_list("state", "expired_turns")
-        .iterator()
-    ):
-        state = _load_state(state_json)
-        eligibility = classify_history_eligibility(state, cutoff)
-        if eligibility.blocked:
-            continue
-        waiting = 1 if eligibility.waiting_expired else 0
-        if terminal == 0 and waiting == 0:
-            continue
-        history_conversations += 1
-        terminal_turns += terminal
-        waiting_turns += waiting
     return RetentionPreviewProjection(
         cutoff=cutoff,
         soft_deleted_conversations=soft_deleted,
@@ -149,6 +210,40 @@ def preview_retention(owner_id: str, *, now: datetime) -> RetentionPreviewProjec
         terminal_turns=terminal_turns,
         waiting_turns=waiting_turns,
     )
+
+
+def preview_all_retention(*, now: datetime) -> tuple[int, int, int, int]:
+    """Aggregate ``(soft_deleted, history_conversations, terminal_turns, waiting_turns)``
+    across all owners in O(distinct retention lengths) SQL queries."""
+    custom_months = list(
+        RetentionPolicyRecord.objects.exclude(months=DEFAULT_RETENTION_MONTHS)
+        .values_list("months", flat=True)
+        .order_by("months")
+        .distinct()
+    )
+    default_cutoff = months_before(now, DEFAULT_RETENTION_MONTHS)
+    if not custom_months:
+        soft_deleted = ConversationAggregate.objects.filter(deleted_at__lte=default_cutoff).count()
+        history, terminal, waiting = _aggregate_history_preview(
+            ConversationAggregate.objects.all(), default_cutoff
+        )
+        return soft_deleted, history, terminal, waiting
+
+    policies = RetentionPolicyRecord.objects.filter(owner_id=models.OuterRef("owner_id"))
+    default_owners = ConversationAggregate.objects.exclude(
+        models.Exists(policies.exclude(months=DEFAULT_RETENTION_MONTHS))
+    )
+    soft_deleted = default_owners.filter(deleted_at__lte=default_cutoff).count()
+    history, terminal, waiting = _aggregate_history_preview(default_owners, default_cutoff)
+    for months in custom_months:
+        cutoff = months_before(now, months)
+        bucket = ConversationAggregate.objects.filter(models.Exists(policies.filter(months=months)))
+        soft_deleted += bucket.filter(deleted_at__lte=cutoff).count()
+        h, t, w = _aggregate_history_preview(bucket, cutoff)
+        history += h
+        terminal += t
+        waiting += w
+    return soft_deleted, history, terminal, waiting
 
 
 def list_retention_owner_ids() -> Sequence[str]:
@@ -179,7 +274,10 @@ def list_prune_candidates(now: datetime) -> Sequence[tuple[UUID, datetime]]:
                 _holds_expired_history(default_cutoff),
                 deleted_at__isnull=True,
                 retention_exempt=False,
+                harness_kind__isnull=False,
             )
+            .exclude(status__in=_BLOCKED_HISTORY_STATUSES)
+            .exclude(_has_running_activity())
             .order_by("conversation_id")
             .values_list("conversation_id", flat=True)
         ]
@@ -204,7 +302,10 @@ def list_prune_candidates(now: datetime) -> Sequence[tuple[UUID, datetime]]:
             predicate,
             deleted_at__isnull=True,
             retention_exempt=False,
+            harness_kind__isnull=False,
         )
+        .exclude(status__in=_BLOCKED_HISTORY_STATUSES)
+        .exclude(_has_running_activity())
         .annotate(owner_months=owner_months)
         .order_by("conversation_id")
         .values_list("conversation_id", "owner_months")

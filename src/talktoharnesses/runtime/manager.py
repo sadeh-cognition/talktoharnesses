@@ -379,7 +379,6 @@ class RuntimeManager:
             worker_id=worker_id,
             fence=fence,
         )
-        state = await self._persistence.get_worker_snapshot(conversation_id)
 
         handle: SupervisedProcess | None = None
         try:
@@ -404,11 +403,10 @@ class RuntimeManager:
                 worker_id=worker_id,
                 fence=fence,
             )
-            state = await self._persistence.get_worker_snapshot(conversation_id)
 
             # A changed image or manifest since the crash reruns .tth/setup.sh
             # here exactly as a client resume would; a matching stamp is free.
-            await prepare_workspace(
+            if await prepare_workspace(
                 plan.adapter,
                 configuration,
                 recorder_factory=partial(
@@ -421,8 +419,8 @@ class RuntimeManager:
                     fence=fence,
                     refresh=lambda: self._persistence.get_worker_snapshot(conversation_id),
                 ),
-            )
-            state = await self._persistence.get_worker_snapshot(conversation_id)
+            ):
+                state = await self._persistence.get_worker_snapshot(conversation_id)
 
             try:
                 session = await _await_start_resume(
@@ -635,7 +633,6 @@ class RuntimeManager:
                 worker_id=worker_id,
                 fence=fence,
             )
-            state = await self._persistence.get_snapshot(conversation_id, owner_id)
         except DomainError:
             raise
 
@@ -666,12 +663,11 @@ class RuntimeManager:
                 worker_id=worker_id,
                 fence=fence,
             )
-            state = await self._persistence.get_snapshot(conversation_id, owner_id)
 
             # A repo-declared .tth/setup.sh runs in the sandbox before the
             # harness does; its failure fails the session like any startup
             # DomainError below.
-            await prepare_workspace(
+            if await prepare_workspace(
                 adapter,
                 configuration,
                 recorder_factory=partial(
@@ -684,8 +680,8 @@ class RuntimeManager:
                     fence=fence,
                     refresh=lambda: self._persistence.get_snapshot(conversation_id, owner_id),
                 ),
-            )
-            state = await self._persistence.get_snapshot(conversation_id, owner_id)
+            ):
+                state = await self._persistence.get_snapshot(conversation_id, owner_id)
 
             # The split performs its own preflight, spawn, and startup retry
             # inside session create.
@@ -751,7 +747,6 @@ class RuntimeManager:
                 fence=fence,
             )
             get_observability().observe_committed_events(result.events, state=result.state)
-            state = await self._persistence.get_snapshot(conversation_id, owner_id)
 
             self._install_runtime(
                 ManagedRuntime(
@@ -1624,7 +1619,13 @@ class RuntimeManager:
             # A prompt or switch was committed under this look.
             return retry
 
-    async def close_idle(self, conversation_id: UUID, *, reason: str) -> bool:
+    async def close_idle(
+        self,
+        conversation_id: UUID,
+        *,
+        reason: str,
+        state: ConversationState | None = None,
+    ) -> bool:
         """Close the live runtime of an idle conversation; history and resume id stay.
 
         Returns False when this worker holds no runtime for the conversation.
@@ -1635,9 +1636,11 @@ class RuntimeManager:
             managed = self._runtimes.get(conversation_id)
             if managed is None:
                 return False
-            state = await self._state_for_release(managed)
+            supplied = state is not None
             if state is None:
-                return True
+                state = await self._state_for_release(managed)
+                if state is None:
+                    return True
             busy = DomainError(
                 ErrorCode.CONVERSATION_BUSY,
                 "conversation is not idle",
@@ -1645,9 +1648,17 @@ class RuntimeManager:
             )
             if not runtime_idle(state):
                 raise busy
-            if not await self._release_idle(managed, state, session_action="close", reason=reason):
-                raise busy
-            return True
+            if await self._release_idle(managed, state, session_action="close", reason=reason):
+                return True
+            if supplied:
+                fresh = await self._state_for_release(managed)
+                if fresh is None:
+                    return True
+                if not runtime_idle(fresh):
+                    raise busy
+                if await self._release_idle(managed, fresh, session_action="close", reason=reason):
+                    return True
+            raise busy
 
     async def _state_for_release(self, managed: ManagedRuntime) -> ConversationState | None:
         """Authoritative state for an idle release; None once the conversation is gone."""

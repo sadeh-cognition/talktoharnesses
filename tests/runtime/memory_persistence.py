@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid4
@@ -699,7 +699,12 @@ class MemoryPersistence:
         )
         self.interaction_audits[audit.id] = audit
         return InteractionResolutionResult(
-            answer=answer, command=None, was_first_write=True, audit=audit
+            answer=answer,
+            command=None,
+            was_first_write=True,
+            audit=audit,
+            committed_state=state,
+            committed_events=tuple(events),
         )
 
     async def release_interaction_answer(
@@ -839,15 +844,16 @@ class MemoryPersistence:
         existing = self.approval_rules.get(rule.id)
         if existing is None or existing.principal_id != rule.principal_id:
             raise _not_found("approval rule")
-        self.approval_rules[rule.id] = rule
+        stored = rule.model_copy(update={"created_at": existing.created_at})
+        self.approval_rules[rule.id] = stored
         return ApprovalRuleProjection(
-            id=rule.id,
-            principal_id=rule.principal_id,
-            decision=rule.decision,
-            scope=rule.scope,
-            matcher=rule.matcher,
-            created_at=rule.created_at,
-            updated_at=rule.updated_at,
+            id=stored.id,
+            principal_id=stored.principal_id,
+            decision=stored.decision,
+            scope=stored.scope,
+            matcher=stored.matcher,
+            created_at=stored.created_at,
+            updated_at=stored.updated_at,
         )
 
     async def delete_approval_rule(self, rule_id: UUID, principal_id: str) -> None:
@@ -3057,3 +3063,99 @@ class MemoryPersistence:
             tool_paths=[p for t in tools for p in t.paths],
             tool_output_tails=[t.output_tail for t in tools if t.output_tail],
         )
+
+    async def release_conversation_leases(
+        self,
+        leases: Mapping[UUID, int],
+        worker_id: str,
+    ) -> None:
+        import contextlib
+
+        for conversation_id, fence in leases.items():
+            with contextlib.suppress(DomainError):
+                await self.release_conversation_lease(conversation_id, worker_id, fence)
+
+    async def list_conversations_with_active_commands(
+        self,
+        conversation_ids: Collection[UUID],
+    ) -> set[UUID]:
+        target = set(conversation_ids)
+        active_statuses = {
+            CommandStatus.CLAIMED,
+            CommandStatus.DELIVERY_STARTED,
+            CommandStatus.DELIVERED,
+        }
+        active = {
+            cmd.conversation_id
+            for cmd in self.commands.values()
+            if cmd.conversation_id in target and cmd.status in active_statuses
+        }
+        for conversation_id in target - active:
+            state = self.states.get(conversation_id)
+            if state is not None and any(
+                cmd.status in active_statuses for cmd in state.commands.values()
+            ):
+                active.add(conversation_id)
+        return active
+
+    async def is_interaction_unevaluated(
+        self,
+        conversation_id: UUID,
+        interaction_id: UUID,
+    ) -> bool:
+        return (conversation_id, interaction_id) in await self.list_unevaluated_open_interactions()
+
+    async def preview_all_retention(
+        self,
+        *,
+        now: datetime,
+    ) -> tuple[int, int, int, int]:
+        soft_deleted = 0
+        history = 0
+        terminal = 0
+        waiting = 0
+        for owner_id in await self.list_retention_owner_ids():
+            preview = await self.preview_retention(owner_id, now=now)
+            soft_deleted += preview.soft_deleted_conversations
+            history += preview.history_conversations
+            terminal += preview.terminal_turns
+            waiting += preview.waiting_turns
+        return soft_deleted, history, terminal, waiting
+
+    async def get_harness_with_probe(
+        self,
+        harness_id: UUID,
+        owner_id: str,
+    ) -> tuple[HarnessProjection, HarnessProbeProjection | None]:
+        harness = await self.get_harness(harness_id, owner_id)
+        try:
+            probe = await self.get_harness_probe(harness_id, owner_id)
+        except DomainError:
+            probe = None
+        return harness, probe
+
+    async def harness_exists(self, harness_id: UUID, owner_id: str) -> bool:
+        try:
+            await self.get_harness(harness_id, owner_id)
+        except DomainError:
+            return False
+        return True
+
+    async def conversation_exists(self, conversation_id: UUID, owner_id: str) -> bool:
+        try:
+            await self._require_owned(conversation_id, owner_id)
+        except DomainError:
+            return False
+        return True
+
+    async def get_turn(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+        turn_id: UUID,
+    ) -> TurnProjection:
+        await self._require_owned(conversation_id, owner_id)
+        turn = self.turns.get(conversation_id, {}).get(turn_id)
+        if turn is None:
+            raise DomainError(ErrorCode.NOT_FOUND, "turn not found")
+        return self._turn_proj(turn)

@@ -298,15 +298,23 @@ class WorkerCoordinator:
         await self._terminalize_inflight_deliveries()
 
     async def _terminalize_inflight_deliveries(self) -> None:
-        if self._worker_id is None:
+        if self._worker_id is None or not self._fences:
             return
+        try:
+            active_ids = await self._persistence.list_conversations_with_active_commands(
+                list(self._fences)
+            )
+        except Exception:
+            active_ids = set(self._fences)
         for conversation_id, fence in list(self._fences.items()):
+            if conversation_id not in active_ids:
+                continue
             try:
-                if await self._runtime.split_sessions.continues(conversation_id):
+                state = await self._persistence.get_worker_snapshot(conversation_id)
+                if await self._runtime.split_sessions.continues(conversation_id, state=state):
                     # The harness runs in the split: the next process
                     # reattaches to the turn instead of finding it settled.
                     continue
-                state = await self._persistence.get_worker_snapshot(conversation_id)
                 candidates = sorted(
                     (
                         command
@@ -359,12 +367,11 @@ class WorkerCoordinator:
         cleanup_finished = len(live) == 0
 
         if cleanup_finished and self._worker_id is not None:
-            for conversation_id, fence in list(self._fences.items()):
+            if self._fences:
                 with contextlib.suppress(Exception):
-                    await self._persistence.release_conversation_lease(
-                        conversation_id,
+                    await self._persistence.release_conversation_leases(
+                        dict(self._fences),
                         self._worker_id,
-                        fence,
                     )
             self._forget_ownerships()
             with contextlib.suppress(Exception):
@@ -590,13 +597,14 @@ class WorkerCoordinator:
 
         async def recover() -> _Recovered:
             state = await self._persistence.get_worker_snapshot(conversation_id)
+            probed = False
             if self._runtime.get_runtime(conversation_id) is not None:
                 self._handoffs.pop(conversation_id, None)
                 decision = self._decision_beside_runtime(state)
             elif (handoff := self._handoffs.get(conversation_id)) is not None:
                 decision = handoff
             else:
-                decision = await self._classify(state)
+                decision, probed = await self._classify(state)
                 if decision.kind is RecoveryDecisionKind.REATTACH:
                     reattached = await self._reattach(
                         state, decision, fence=fence, attempt_id=attempt_id, trigger=trigger
@@ -606,8 +614,11 @@ class WorkerCoordinator:
                     # The session is closed and its cursor cleared: decided
                     # again, as a conversation without a split session.
                     state = await self._persistence.get_worker_snapshot(conversation_id)
-                    decision = await self._classify(state.model_copy(update={"split_stream": None}))
-            state = await self._persistence.get_worker_snapshot(conversation_id)
+                    decision, probed = await self._classify(
+                        state.model_copy(update={"split_stream": None})
+                    )
+            if probed:
+                state = await self._persistence.get_worker_snapshot(conversation_id)
             await self._apply_decision(
                 state, decision, fence=fence, attempt_id=attempt_id, trigger=trigger
             )
@@ -720,8 +731,8 @@ class WorkerCoordinator:
         )
         return unsupported, supported
 
-    async def _classify(self, state: ConversationState) -> RecoveryDecision:
-        """The first recovery decision for ``state``.
+    async def _classify(self, state: ConversationState) -> tuple[RecoveryDecision, bool]:
+        """The first recovery decision for ``state`` and whether probing ran.
 
         Probing prepares the conversation's sandbox, starting its containers
         when they are stopped, so it runs only when the answer can change the
@@ -729,8 +740,8 @@ class WorkerCoordinator:
         """
         unsupported, supported = self._decisions(state)
         if unsupported == supported:
-            return supported
-        return supported if await self._probe_supports_resume(state) else unsupported
+            return supported, False
+        return (supported if await self._probe_supports_resume(state) else unsupported), True
 
     def _classify_without_sandbox(self, state: ConversationState) -> RecoveryDecision | None:
         """The first recovery decision for ``state`` when neither making nor
@@ -1114,9 +1125,17 @@ class WorkerCoordinator:
             )
 
     async def _release_undelivered_claims(self) -> None:
-        if self._worker_id is None:
+        if self._worker_id is None or not self._fences:
             return
+        try:
+            active_ids = await self._persistence.list_conversations_with_active_commands(
+                list(self._fences)
+            )
+        except Exception:
+            active_ids = set(self._fences)
         for conversation_id, fence in list(self._fences.items()):
+            if conversation_id not in active_ids:
+                continue
             try:
                 state = await self._persistence.get_worker_snapshot(conversation_id)
             except Exception:

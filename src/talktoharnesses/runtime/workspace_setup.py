@@ -103,7 +103,13 @@ class WorkspaceSetupRecorder:
         self._refresh = refresh
         self._started: asyncio.Task[None] | None = None
         self._finished = False
+        self._committed = False
         self._directory = directory
+
+    @property
+    def committed(self) -> bool:
+        """Whether this recorder committed at least one lifecycle event."""
+        return self._committed
 
     def on_started(self, event: WorkspaceSetupStarted) -> None:
         if self._finished or self._started is not None:
@@ -194,6 +200,7 @@ class WorkspaceSetupRecorder:
                 if exc.code is ErrorCode.OPTIMISTIC_CONFLICT:
                     continue
                 raise
+            self._committed = True
             get_observability().observe_committed_events(events, state=new_state)
             return
 
@@ -203,25 +210,30 @@ async def prepare_workspace(
     configuration: HarnessConfiguration,
     *,
     recorder_factory: Callable[[str], WorkspaceSetupRecorder] | None,
-) -> None:
+) -> bool:
     """Run the adapter's setup hook in every setup directory, in order,
     bracketing each real run with lifecycle events.
 
     Adapters without the hook, disabled setup, a missing script or a
-    matching stamp leave no events behind. The first setup failure
-    propagates as :class:`WorkspaceSetupFailed` after its completion event is
-    recorded; the directories after it are not set up.
+    matching stamp leave no events behind. Returns whether at least one
+    lifecycle event was committed so callers can skip reloading state when
+    setup was a no-op. The first setup failure propagates as
+    :class:`WorkspaceSetupFailed` after its completion event is recorded;
+    the directories after it are not set up.
     """
     preparer = workspace_preparer(adapter)
     if preparer is None:
-        return
+        return False
+    committed = False
     for directory in setup_directories(configuration):
-        await _prepare_directory(
+        if await _prepare_directory(
             preparer,
             configuration,
             directory,
             recorder=None if recorder_factory is None else recorder_factory(directory),
-        )
+        ):
+            committed = True
+    return committed
 
 
 async def _prepare_directory(
@@ -230,10 +242,10 @@ async def _prepare_directory(
     directory: str,
     *,
     recorder: WorkspaceSetupRecorder | None,
-) -> None:
+) -> bool:
     if recorder is None:
         await preparer.prepare_workspace(configuration, working_directory=directory)
-        return
+        return False
     try:
         outcome = await preparer.prepare_workspace(
             configuration, working_directory=directory, on_started=recorder.on_started
@@ -251,3 +263,4 @@ async def _prepare_directory(
     await recorder.finish()
     if outcome is not None and outcome.status == "succeeded":
         await recorder.record_success(outcome)
+    return recorder.committed

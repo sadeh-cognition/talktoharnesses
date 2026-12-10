@@ -130,18 +130,8 @@ async def preview_cleanup(
     persistence: Persistence,
     clock: Callable[[], datetime],
 ) -> DryRunCounts:
-    """Aggregate ``preview_retention`` across every owner with conversations."""
-    now = clock()
-    soft_deleted = 0
-    history = 0
-    terminal = 0
-    waiting = 0
-    for owner_id in await persistence.list_retention_owner_ids():
-        preview = await persistence.preview_retention(owner_id, now=now)
-        soft_deleted += preview.soft_deleted_conversations
-        history += preview.history_conversations
-        terminal += preview.terminal_turns
-        waiting += preview.waiting_turns
+    """Aggregate retention preview counts across every owner in constant queries."""
+    soft_deleted, history, terminal, waiting = await persistence.preview_all_retention(now=clock())
     return DryRunCounts(
         soft_deleted_conversations=soft_deleted,
         history_conversations=history,

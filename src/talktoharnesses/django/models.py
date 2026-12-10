@@ -82,6 +82,14 @@ class ConversationAggregate(models.Model):
                 fields=["runtime_worker_id", "conversation_id"],
                 name="tth_conv_worker_idx",
             ),
+            models.Index(
+                fields=["runtime_lease_expires_at"],
+                name="tth_conv_lease_exp_idx",
+            ),
+            models.Index(
+                fields=["deleted_at", "owner_id"],
+                name="tth_conv_del_owner_idx",
+            ),
         ]
 
 
@@ -105,6 +113,10 @@ class HarnessRecord(models.Model):
             models.Index(
                 fields=["owner_id", "-created_at", "-harness_id"],
                 name="tth_harness_list_idx",
+            ),
+            models.Index(
+                fields=["last_probed_at"],
+                name="tth_harness_probed_idx",
             ),
         ]
 
@@ -143,6 +155,14 @@ class TurnRecord(models.Model):
             models.Index(
                 fields=["conversation", "-order_index", "-turn_id"],
                 name="tth_turn_page_idx",
+            ),
+            models.Index(
+                fields=["conversation", "copied", "-created_at", "-turn_id"],
+                name="tth_turn_summary_idx",
+            ),
+            models.Index(
+                fields=["conversation", "status", "completed_at"],
+                name="tth_turn_retention_idx",
             ),
         ]
 
@@ -308,6 +328,14 @@ class ActivityRecord(models.Model):
                 fields=["conversation", "created_at", "activity_id"],
                 name="tth_activity_page_idx",
             ),
+            models.Index(
+                fields=["conversation", "parent_turn_id"],
+                name="tth_activity_turn_idx",
+            ),
+            models.Index(
+                fields=["conversation", "status"],
+                name="tth_activity_status_idx",
+            ),
         ]
 
 
@@ -343,6 +371,14 @@ class InteractionRecord(models.Model):
             models.Index(
                 fields=["conversation", "created_at", "interaction_id"],
                 name="tth_interaction_page_idx",
+            ),
+            models.Index(
+                fields=["conversation", "status", "created_at", "interaction_id"],
+                name="tth_interaction_status_idx",
+            ),
+            models.Index(
+                fields=["conversation", "turn_id"],
+                name="tth_interaction_turn_idx",
             ),
             models.Index(
                 fields=["status", "policy_evaluated_at"],
@@ -401,6 +437,10 @@ class ConversationBindingRecord(models.Model):
             models.Index(
                 fields=["conversation", "-created_at"],
                 name="tth_binding_history_idx",
+            ),
+            models.Index(
+                fields=["harness_instance_id", "is_active"],
+                name="tth_binding_harness_idx",
             ),
         ]
 
@@ -555,6 +595,12 @@ class RuntimeProcess(models.Model):
 
     class Meta:
         db_table = "talktoharnesses_process"
+        indexes = [
+            models.Index(
+                fields=["conversation", "status"],
+                name="tth_process_status_idx",
+            ),
+        ]
 
 
 class LaunchHistory(models.Model):
@@ -612,6 +658,9 @@ class CommandRecord(models.Model):
     lease_expires_at: models.DateTimeField[datetime | None, datetime | None] = models.DateTimeField(
         null=True, blank=True
     )
+    delivery_started_at: models.DateTimeField[datetime | None, datetime | None] = (
+        models.DateTimeField(null=True, blank=True)
+    )
     data: models.JSONField[dict[str, object], dict[str, object]] = models.JSONField()
     # Nullable: resolved from the validated command payload during backfill.
     # Used for turn-owned retention deletion (including coalesced commands).
@@ -642,6 +691,10 @@ class CommandRecord(models.Model):
             # index: SQLite only matches a partial index's condition against
             # literal values, and Django binds them as parameters.
             models.Index(fields=["status", "command_id"], name="tth_command_claim_idx"),
+            models.Index(
+                fields=["conversation", "status", "lease_expires_at"],
+                name="tth_command_conv_status_idx",
+            ),
         ]
 
 
@@ -730,6 +783,12 @@ class InteractionAnswerRecord(models.Model):
 
     class Meta:
         db_table = "talktoharnesses_interaction_answer"
+        indexes = [
+            models.Index(
+                fields=["released_at"],
+                name="tth_answer_released_idx",
+            ),
+        ]
 
 
 class ApprovalRuleRecord(models.Model):
@@ -910,5 +969,11 @@ class PromptSectionRecord(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=["conversation", "digest"], name="tth_prompt_section_digest_uniq"
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["conversation", "first_turn_id"],
+                name="tth_prompt_section_turn_idx",
             ),
         ]

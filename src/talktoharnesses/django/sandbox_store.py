@@ -5,6 +5,7 @@ from __future__ import annotations
 from asgiref.sync import sync_to_async
 from tth_types.enums import HarnessKind
 
+from talktoharnesses.django._orm import upsert_row
 from talktoharnesses.django.models import SandboxRecord
 from talktoharnesses.remote.sandbox import SandboxRecordData
 
@@ -41,9 +42,11 @@ class DjangoSandboxStore:
         await sync_to_async(self._upsert, thread_sensitive=True)(record)
 
     def _upsert(self, record: SandboxRecordData) -> None:
-        SandboxRecord.objects.update_or_create(
-            scope=record.scope or record.container_name,
-            defaults={
+        upsert_row(
+            SandboxRecord,
+            "scope",
+            record.scope or record.container_name,
+            {
                 "kind": record.kind.value,
                 "container_name": record.container_name,
                 "image": record.image,

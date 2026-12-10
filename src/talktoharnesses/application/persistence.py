@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
@@ -330,6 +330,21 @@ class Persistence(Protocol):
         """Release an idle conversation lease when ownership still matches."""
         ...
 
+    async def release_conversation_leases(
+        self,
+        leases: Mapping[UUID, int],
+        worker_id: str,
+    ) -> None:
+        """Release matching conversation leases held by ``worker_id`` in one pass."""
+        ...
+
+    async def list_conversations_with_active_commands(
+        self,
+        conversation_ids: Collection[UUID],
+    ) -> set[UUID]:
+        """Subset of ``conversation_ids`` holding any claimed or in-flight command."""
+        ...
+
     async def get_conversation_ownership(
         self, conversation_id: UUID
     ) -> ConversationOwnership | None:
@@ -514,6 +529,14 @@ class Persistence(Protocol):
         """Return (conversation_id, interaction_id) for open unevaluated requests."""
         ...
 
+    async def is_interaction_unevaluated(
+        self,
+        conversation_id: UUID,
+        interaction_id: UUID,
+    ) -> bool:
+        """True when one specific open interaction has not been policy-evaluated yet."""
+        ...
+
     async def list_unreleased_resolutions(self) -> Sequence[tuple[UUID, UUID]]:
         """Return (conversation_id, interaction_id) for resolved but unreleased answers."""
         ...
@@ -681,6 +704,15 @@ class Persistence(Protocol):
         """Read-only eligible retention counts for one owner at ``now``."""
         ...
 
+    async def preview_all_retention(
+        self,
+        *,
+        now: datetime,
+    ) -> tuple[int, int, int, int]:
+        """Aggregate ``(soft_deleted, history_conversations, terminal_turns, waiting_turns)``
+        across every owner in constant queries."""
+        ...
+
     async def list_retention_owner_ids(self) -> Sequence[str]:
         """Return distinct owner IDs that have any conversation (live or deleted)."""
         ...
@@ -776,6 +808,22 @@ class Persistence(Protocol):
         """Load one owner-scoped harness; cross-owner ≡ missing."""
         ...
 
+    async def get_harness_with_probe(
+        self,
+        harness_id: UUID,
+        owner_id: str,
+    ) -> tuple[HarnessProjection, HarnessProbeProjection | None]:
+        """Load one owner-scoped harness and its latest probe (if any) in one read."""
+        ...
+
+    async def harness_exists(self, harness_id: UUID, owner_id: str) -> bool:
+        """True when an owned harness exists (without loading its JSON columns)."""
+        ...
+
+    async def conversation_exists(self, conversation_id: UUID, owner_id: str) -> bool:
+        """True when an owned, non-deleted conversation exists (without loading state)."""
+        ...
+
     async def delete_harness(self, harness_id: UUID, owner_id: str) -> None:
         """Delete an idle owner-scoped harness while retaining copied binding history."""
         ...
@@ -866,6 +914,15 @@ class Persistence(Protocol):
         cursor: str | None = None,
         limit: int = 50,
     ) -> Page[TurnProjection]: ...
+
+    async def get_turn(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+        turn_id: UUID,
+    ) -> TurnProjection:
+        """Load one owned conversation's turn by primary key."""
+        ...
 
     async def query_turn_summaries(
         self,

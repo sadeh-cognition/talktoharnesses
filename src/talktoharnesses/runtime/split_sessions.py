@@ -363,11 +363,17 @@ class SplitSessions:
     # Letting a turn go on without this process
     # ------------------------------------------------------------------
 
-    async def continues(self, conversation_id: UUID) -> bool:
+    async def continues(
+        self,
+        conversation_id: UUID,
+        *,
+        state: ConversationState | None = None,
+    ) -> bool:
         """Whether the conversation's turn in flight is left for a reattach (see
         :func:`continues_on_split`): what shutdown, lease loss and recovery ask."""
         managed = self._runtimes._runtimes.get(conversation_id)
-        state = await self._persistence.get_worker_snapshot(conversation_id)
+        if state is None:
+            state = await self._persistence.get_worker_snapshot(conversation_id)
         return continues_on_split(
             state, managed.adapter if managed is not None else None, now=self._clock()
         )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -60,6 +60,7 @@ from talktoharnesses.domain.events import (
     TurnOutcomeUnknownPayload,
     TurnQueuedPayload,
     TurnStartedPayload,
+    TurnWaitingPayload,
     UsageUpdatedPayload,
 )
 from talktoharnesses.domain.models import Turn, limit_tool_output_tail
@@ -72,17 +73,6 @@ from talktoharnesses.domain.transitions import ConversationState
 # conversation) at once, as are title changes and imported transcripts.
 # Snapshot saves call ``sync_snapshot_projections`` directly; pruned history
 # passes ``history_removed=True``.
-_SEARCH_TEXT_PAYLOADS: tuple[type[object], ...] = (
-    TurnQueuedPayload,
-    TurnCompletedPayload,
-    TurnInterruptedPayload,
-    TurnFailedPayload,
-    TurnOutcomeUnknownPayload,
-    TurnCancelledPayload,
-    ConversationTitleUpdatedPayload,
-    TranscriptImportedPayload,
-)
-
 # Payloads that can add, edit, or import a user message (the only source of
 # ``title_derived``). Turn completions and native title updates never change
 # the earliest user message, so they skip the MessageRecord/TurnRecord join.
@@ -92,8 +82,39 @@ _DERIVED_TITLE_PAYLOADS: tuple[type[object], ...] = (
 )
 
 
-def _touches_search_text(events: Sequence[ConversationEvent]) -> bool:
-    return any(isinstance(event.payload, _SEARCH_TEXT_PAYLOADS) for event in events)
+# Payloads that change a turn's projection state through ``state.active_turn``
+# or ``state.queued_turn`` without dedicated turn-status handling in
+# ``_apply_event`` (e.g., entering/leaving WAITING on interactions). Pure
+# streaming delta and item batches never touch turn state and skip the
+# redundant TurnRecord UPDATE.
+_TURN_STATE_SYNC_PAYLOADS: tuple[type[object], ...] = (
+    TurnWaitingPayload,
+    InteractionRequestedPayload,
+    InteractionResolvedPayload,
+)
+
+# Payloads that only change the conversation title (no message/tool text added).
+_BODY_SEARCH_TEXT_PAYLOADS: tuple[type[object], ...] = (
+    TurnQueuedPayload,
+    TurnCompletedPayload,
+    TurnInterruptedPayload,
+    TurnFailedPayload,
+    TurnOutcomeUnknownPayload,
+    TurnCancelledPayload,
+    TranscriptImportedPayload,
+)
+
+
+def _touches_turn_state_sync(events: Sequence[ConversationEvent]) -> bool:
+    return any(isinstance(event.payload, _TURN_STATE_SYNC_PAYLOADS) for event in events)
+
+
+def _touches_body_search_text(events: Sequence[ConversationEvent]) -> bool:
+    return any(isinstance(event.payload, _BODY_SEARCH_TEXT_PAYLOADS) for event in events)
+
+
+def _touches_title_only_search(events: Sequence[ConversationEvent]) -> bool:
+    return any(isinstance(event.payload, ConversationTitleUpdatedPayload) for event in events)
 
 
 def _touches_derived_title(events: Sequence[ConversationEvent]) -> bool:
@@ -129,17 +150,22 @@ def _upsert_state_turns(conversation_id: UUID, state: ConversationState) -> set[
     return known_turns
 
 
-def sync_snapshot_projections(state: ConversationState) -> None:
+def sync_snapshot_projections(state: ConversationState, *, is_new: bool = False) -> None:
     """Sync every projection table from an eventless ``ConversationState`` snapshot.
 
     Used by ``save_snapshot`` and raw-row fixtures, where no events describe
     what changed. Transactional commits call ``materialize_projections`` so
     eventless command commits do not rewrite bindings or rebuild search.
+    When ``is_new=True`` (a brand-new conversation with no turns yet), skip
+    scanning empty message/tool tables for derived title and search indexing.
     """
     _upsert_state_turns(state.conversation.id, state)
     _sync_interactions_and_activities(state)
     sync_active_binding(state)
-    _refresh_search_document(_recompute_derived_title(state))
+    if is_new and state.active_turn is None and state.queued_turn is None:
+        _write_empty_search_document(state)
+    else:
+        _refresh_search_document(_recompute_derived_title(state))
 
 
 def materialize_projections(
@@ -147,6 +173,8 @@ def materialize_projections(
     events: Sequence[ConversationEvent],
     *,
     history_removed: bool = False,
+    interaction_request_meta: Mapping[UUID, tuple[dict[str, str], int]] | None = None,
+    interaction_policy_evaluated: Mapping[UUID, datetime] | None = None,
 ) -> None:
     """Apply one commit's events incrementally to relational projection rows.
 
@@ -162,9 +190,23 @@ def materialize_projections(
         return
     cid = state.conversation.id
 
-    # Turn rows this commit has written or seen, so item events need not
-    # check for them again.
-    known_turns = _upsert_state_turns(cid, state)
+    # Only sync TurnRecord from state when an event transitions active/queued
+    # turn status outside _apply_event (e.g., entering/leaving WAITING).
+    # Pure delta and item batches skip the redundant TurnRecord UPDATE; turns
+    # already present in state are known to exist.
+    if _touches_turn_state_sync(events):
+        known_turns = _upsert_state_turns(cid, state)
+    else:
+        known_turns = {
+            turn.id for turn in (state.active_turn, state.queued_turn) if turn is not None
+        }
+        # A TurnQueuedPayload or TurnStartedPayload in this batch may be
+        # creating the turn row for the first time; let _apply_event handle it.
+        for event in events:
+            if isinstance(event.payload, TurnQueuedPayload):
+                known_turns.discard(event.payload.turn_id)
+
+    order_allocator = _ItemOrderAllocator(cid)
 
     if events:
         deltas = _DeltaAppends()
@@ -174,15 +216,24 @@ def materialize_projections(
             # Deltas only commute with each other: anything else touching the
             # same row sees every delta queued before it.
             deltas.write()
-            _apply_event(cid, event, known_turns)
+            _apply_event(
+                cid,
+                event,
+                known_turns,
+                order_allocator,
+                interaction_request_meta=interaction_request_meta,
+                interaction_policy_evaluated=interaction_policy_evaluated,
+            )
         deltas.write()
 
     if _touches_binding(events):
         sync_active_binding(state)
-    if history_removed or _touches_search_text(events):
+    if history_removed or _touches_body_search_text(events):
         if history_removed or _touches_derived_title(events):
             state = _recompute_derived_title(state)
         _refresh_search_document(state)
+    elif _touches_title_only_search(events):
+        _refresh_search_document_title_only(state)
 
 
 def _sync_interactions_and_activities(state: ConversationState) -> None:
@@ -291,13 +342,25 @@ _ORDERED_ITEM_MODELS: tuple[type[MessageRecord | ToolRecord | PlanRecord], ...] 
 )
 
 
-def _next_item_order_index(conversation_id: UUID, event_sequence: int) -> int:
-    """Conversation-wide canonical order shared by messages, tools, and plans.
+class _ItemOrderAllocator:
+    """Allocate canonical item order indexes with at most one max query per commit."""
 
-    Follows ``event_sequence`` on fresh conversations and stays strictly above
-    any already-materialized (for instance copied) item rows. The three
-    highest indexes are read in one query.
-    """
+    __slots__ = ("_conversation_id", "_highest")
+
+    def __init__(self, conversation_id: UUID) -> None:
+        self._conversation_id = conversation_id
+        self._highest: int | None = None
+
+    def next(self, event_sequence: int) -> int:
+        if self._highest is None:
+            self._highest = _highest_item_order_index(self._conversation_id)
+        allocated = max(event_sequence, self._highest + 1)
+        self._highest = allocated
+        return allocated
+
+
+def _highest_item_order_index(conversation_id: UUID) -> int:
+    """Highest existing item order_index across messages, tools, and plans in one query."""
     highest_per_model = {
         f"last_{index}": models.Subquery(
             model.objects.filter(conversation_id=models.OuterRef("conversation_id"))
@@ -312,24 +375,48 @@ def _next_item_order_index(conversation_id: UUID, event_sequence: int) -> int:
         .values_list(*highest_per_model)
         .first()
     )
-    highest = max((int(last) for last in row or () if last is not None), default=0)
-    return max(event_sequence, highest + 1)
+    return max((int(last) for last in row or () if last is not None), default=0)
 
 
 def _upsert_ordered_item(
     model: type[MessageRecord | ToolRecord | PlanRecord],
-    conversation_id: UUID,
     item_id: UUID,
     event_sequence: int,
     values: dict[str, Any],
+    order_allocator: _ItemOrderAllocator,
+    *,
+    prefer_insert: bool = False,
 ) -> None:
     """Write an item row, preserving an existing ``order_index`` or allocating
-    the next one. One UPDATE when the row exists."""
+    the next one.
+
+    When ``prefer_insert=True`` (newly started items), uses one ``INSERT ...
+    ON CONFLICT DO UPDATE`` leaving ``order_index`` out of ``update_fields``
+    so a new row avoids a doomed 0-row ``UPDATE`` while a replay still keeps
+    its original ``order_index``.
+    """
+    if prefer_insert:
+        pk_name = model._meta.pk.name
+        row = model(
+            **{
+                pk_name: item_id,
+                "order_index": order_allocator.next(event_sequence),
+                **values,
+            }
+        )
+        manager: Any = model._default_manager
+        manager.bulk_create(
+            [row],
+            update_conflicts=True,
+            unique_fields=(pk_name,),
+            update_fields=tuple(values),
+        )
+        return
     if model.objects.filter(pk=item_id).update(**values):
         return
     model.objects.create(
         pk=item_id,
-        order_index=_next_item_order_index(conversation_id, event_sequence),
+        order_index=order_allocator.next(event_sequence),
         **values,
     )
 
@@ -389,66 +476,103 @@ class _DeltaAppends:
             ReasoningRecord.objects.filter(reasoning_id=reasoning_id).update(
                 text=Concat(models.F("text"), models.Value(text), output_field=models.TextField())
             )
-        for tool_id, text in self._tool_output.items():
-            _append_tool_output(tool_id, text)
+        if self._tool_output:
+            _append_tool_outputs(self._tool_output)
         self._messages.clear()
         self._reasoning.clear()
         self._tool_output.clear()
 
 
-def _append_tool_output(tool_id: UUID, text: str) -> None:
-    """Append streamed output without reading the full output back.
+def _append_tool_outputs(deltas: Mapping[UUID, str]) -> None:
+    """Append streamed output for one or more tools without reading ``full_output``.
 
-    The tail keeps the newest bytes from a character boundary, so the tail of
-    (previous tail + text) equals the tail of the whole output.
+    Reads ``output_tail`` and ``full_output IS NULL`` for every tool in ``deltas``
+    in one query, then appends in SQL.
     """
-    row = (
-        ToolRecord.objects.filter(tool_id=tool_id)
+    existing = {
+        tool_id: (previous_tail, no_output)
+        for tool_id, previous_tail, no_output in ToolRecord.objects.filter(tool_id__in=list(deltas))
         .annotate(
             no_output=models.ExpressionWrapper(
                 models.Q(full_output__isnull=True), output_field=models.BooleanField()
             )
         )
-        .values_list("output_tail", "no_output")
-        .first()
-    )
-    if row is None:
-        return
-    previous_tail, no_output = row
-    ToolRecord.objects.filter(tool_id=tool_id).update(
-        full_output=Concat(
-            Coalesce(models.F("full_output"), models.Value(""), output_field=models.TextField()),
-            models.Value(text),
-            output_field=models.TextField(),
-        ),
-        output_tail=limit_tool_output_tail(("" if no_output else previous_tail) + text),
-    )
+        .values_list("tool_id", "output_tail", "no_output")
+    }
+    for tool_id, text in deltas.items():
+        row = existing.get(tool_id)
+        if row is None:
+            continue
+        previous_tail, no_output = row
+        ToolRecord.objects.filter(tool_id=tool_id).update(
+            full_output=Concat(
+                Coalesce(
+                    models.F("full_output"), models.Value(""), output_field=models.TextField()
+                ),
+                models.Value(text),
+                output_field=models.TextField(),
+            ),
+            output_tail=limit_tool_output_tail(("" if no_output else previous_tail) + text),
+        )
 
 
-def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: set[UUID]) -> None:
+def _apply_event(
+    conversation_id: UUID,
+    event: ConversationEvent,
+    known_turns: set[UUID],
+    order_allocator: _ItemOrderAllocator,
+    *,
+    interaction_request_meta: Mapping[UUID, tuple[dict[str, str], int]] | None = None,
+    interaction_policy_evaluated: Mapping[UUID, datetime] | None = None,
+) -> None:
     payload = event.payload
     ts = event.timestamp
 
     if isinstance(payload, TurnQueuedPayload):
-        turn = Turn(
-            id=payload.turn_id,
-            conversation_id=conversation_id,
-            status=TurnStatus.QUEUED,
-            command_id=payload.command_id,
-            created_at=ts,
+        existing = (
+            TurnRecord.objects.filter(turn_id=payload.turn_id)
+            .values_list("turn_id", "user_message_id")
+            .first()
         )
-        _upsert_turn(conversation_id, turn)
-        known_turns.add(payload.turn_id)
-        if payload.prompt:
-            existing_id = (
-                TurnRecord.objects.filter(turn_id=payload.turn_id)
-                .values_list("user_message_id", flat=True)
-                .first()
+        if existing is None:
+            msg_id = uuid4() if payload.prompt else None
+            TurnRecord.objects.create(
+                turn_id=payload.turn_id,
+                conversation_id=conversation_id,
+                status=TurnStatus.QUEUED.value,
+                user_message_id=msg_id,
+                command_id=payload.command_id,
+                created_at=ts,
+                order_index=_next_order_index(conversation_id),
             )
-            msg_id = existing_id or uuid4()
+            known_turns.add(payload.turn_id)
+            if payload.prompt and msg_id is not None:
+                MessageRecord.objects.create(
+                    message_id=msg_id,
+                    conversation_id=conversation_id,
+                    turn_id=payload.turn_id,
+                    role=MessageRole.USER.value,
+                    text=payload.prompt,
+                    sequence=0,
+                    created_at=ts,
+                    order_index=order_allocator.next(event.sequence),
+                )
+            return
+
+        # Existing turn (e.g., edit_queued_prompt): update turn and user message.
+        _, existing_msg_id = existing
+        known_turns.add(payload.turn_id)
+        turn_updates: dict[str, Any] = {
+            "conversation_id": conversation_id,
+            "status": TurnStatus.QUEUED.value,
+            "command_id": payload.command_id,
+        }
+        if payload.prompt:
+            msg_id = existing_msg_id or uuid4()
+            turn_updates["user_message_id"] = msg_id
+            TurnRecord.objects.filter(turn_id=payload.turn_id).update(**turn_updates)
             _upsert_ordered_item(
                 MessageRecord,
-                conversation_id,
                 msg_id,
                 event.sequence,
                 {
@@ -459,8 +583,11 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
                     "sequence": 0,
                     "created_at": ts,
                 },
+                order_allocator,
+                prefer_insert=existing_msg_id is None,
             )
-            TurnRecord.objects.filter(turn_id=payload.turn_id).update(user_message_id=msg_id)
+        else:
+            TurnRecord.objects.filter(turn_id=payload.turn_id).update(**turn_updates)
         return
 
     if isinstance(payload, TurnStartedPayload):
@@ -516,7 +643,6 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
         _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
         _upsert_ordered_item(
             MessageRecord,
-            conversation_id,
             payload.message_id,
             event.sequence,
             {
@@ -528,6 +654,8 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
                 "completed": False,
                 "created_at": ts,
             },
+            order_allocator,
+            prefer_insert=True,
         )
         return
 
@@ -565,10 +693,11 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
         items = [item.model_dump(mode="json") for item in payload.items]
         _upsert_ordered_item(
             PlanRecord,
-            conversation_id,
             payload.plan_id,
             event.sequence,
             {"conversation_id": conversation_id, "turn_id": payload.turn_id, "items": items},
+            order_allocator,
+            prefer_insert=isinstance(payload, PlanCreatedPayload),
         )
         return
 
@@ -576,7 +705,6 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
         _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
         _upsert_ordered_item(
             ToolRecord,
-            conversation_id,
             payload.tool_id,
             event.sequence,
             {
@@ -586,6 +714,8 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
                 "arguments": dict(payload.arguments),
                 "outcome": ToolOutcome.UNKNOWN.value,
             },
+            order_allocator,
+            prefer_insert=True,
         )
         return
 
@@ -611,19 +741,24 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
         return
 
     if isinstance(payload, InteractionRequestedPayload):
+        defaults: dict[str, Any] = {
+            "conversation_id": conversation_id,
+            "turn_id": payload.turn_id,
+            "kind": payload.kind.value,
+            "status": InteractionStatus.PENDING.value,
+            "request": payload.request.model_dump(mode="json"),
+            "draft": None,
+            "created_at": ts,
+        }
+        if interaction_request_meta and payload.interaction_id in interaction_request_meta:
+            correlation, request_seq = interaction_request_meta[payload.interaction_id]
+            defaults["provider_correlation"] = correlation
+            defaults["request_event_sequence"] = request_seq
         upsert_row(
             InteractionRecord,
             "interaction_id",
             payload.interaction_id,
-            {
-                "conversation_id": conversation_id,
-                "turn_id": payload.turn_id,
-                "kind": payload.kind.value,
-                "status": InteractionStatus.PENDING.value,
-                "request": payload.request.model_dump(mode="json"),
-                "draft": None,
-                "created_at": ts,
-            },
+            defaults,
         )
         return
 
@@ -642,9 +777,10 @@ def _apply_event(conversation_id: UUID, event: ConversationEvent, known_turns: s
             if payload.decision is ApprovalDecision.CANCEL
             else InteractionStatus.RESOLVED
         )
-        InteractionRecord.objects.filter(interaction_id=payload.interaction_id).update(
-            status=status.value
-        )
+        updates: dict[str, Any] = {"status": status.value}
+        if interaction_policy_evaluated and payload.interaction_id in interaction_policy_evaluated:
+            updates["policy_evaluated_at"] = interaction_policy_evaluated[payload.interaction_id]
+        InteractionRecord.objects.filter(interaction_id=payload.interaction_id).update(**updates)
         return
 
     if isinstance(payload, ActivityStartedPayload):
@@ -769,6 +905,60 @@ def _recompute_derived_title(state: ConversationState) -> ConversationState:
         state=updated.model_dump(mode="json"),
     )
     return updated
+
+
+def _write_empty_search_document(state: ConversationState) -> None:
+    """Create the initial SearchDocument for a brand-new conversation without
+    scanning empty MessageRecord/ToolRecord tables."""
+    from talktoharnesses.application.search_documents import build_search_document_from_parts
+
+    fields = build_search_document_from_parts(title=state.conversation.display_title)
+    upsert_row(
+        SearchDocument,
+        "conversation_id",
+        state.conversation.id,
+        {
+            "owner_id": state.conversation.owner_id,
+            "normalized_text": fields.normalized_text,
+            "search_title": fields.search_title,
+            "search_body": fields.search_body,
+            "snippet_text": fields.snippet_text,
+            "updated_at": state.conversation.updated_at,
+        },
+    )
+
+
+def _refresh_search_document_title_only(state: ConversationState) -> None:
+    """Update only the title portion of SearchDocument without re-reading all
+    messages and tools of the conversation."""
+    from talktoharnesses.application.search_documents import build_search_document_from_parts
+
+    cid = state.conversation.id
+    title_fields = build_search_document_from_parts(title=state.conversation.display_title)
+    new_title = title_fields.search_title
+    if new_title:
+        normalized_expr: Any = models.Case(
+            models.When(
+                search_body="",
+                then=models.Value(new_title),
+            ),
+            default=Concat(
+                models.Value(f"{new_title} "),
+                models.F("search_body"),
+                output_field=models.TextField(),
+            ),
+            output_field=models.TextField(),
+        )
+    else:
+        normalized_expr = models.F("search_body")
+    updated = SearchDocument.objects.filter(conversation_id=cid).update(
+        owner_id=state.conversation.owner_id,
+        search_title=new_title,
+        normalized_text=normalized_expr,
+        updated_at=state.conversation.updated_at,
+    )
+    if not updated:
+        _refresh_search_document(state)
 
 
 def _refresh_search_document(state: ConversationState) -> None:

@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Callable, Coroutine, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple, TypedDict
 from uuid import UUID, uuid4
 
@@ -589,15 +589,28 @@ class CommandProcessor:
                 command.conversation_id,
                 command.id,
             )
+            deferred_cmd = (
+                command.model_copy(
+                    update={"lease_expires_at": now + timedelta(seconds=self._lease_seconds)}
+                )
+                if self._worker_id is not None
+                else command
+            )
+            deferred_state = (
+                state.model_copy(
+                    update={"commands": {**state.commands, deferred_cmd.id: deferred_cmd}}
+                )
+                if deferred_cmd is not command
+                else state
+            )
             await self._persistence.commit_turn_batch(
                 command.conversation_id,
                 state.conversation.version,
-                state,
+                deferred_state,
                 (),
-                (command,),
+                (deferred_cmd,),
                 **self._fence_kwargs(command.conversation_id),
             )
-            await self._renew_lease(command)
             return
 
         queued_prompt: str | None = None
@@ -617,10 +630,14 @@ class CommandProcessor:
                 **self._fence_kwargs(command.conversation_id),
             )
             await self._safe_publish(committed, state=result.state)
-            state = await self._persistence.get_worker_snapshot(command.conversation_id)
+            state = result.state
 
         now = self._clock()
         state, started_cmd = mark_command_delivery_started(state, command.id, now=now)
+        if self._worker_id is not None:
+            started_cmd = started_cmd.model_copy(
+                update={"lease_expires_at": now + timedelta(seconds=self._lease_seconds)}
+            )
         await self._persistence.update_command(
             started_cmd,
             **self._fence_kwargs(command.conversation_id),
@@ -636,8 +653,6 @@ class CommandProcessor:
             await self._execute_answer_delivery(started_cmd, state, adapter, session)
             self._ensure_pump(command.conversation_id)
             return
-
-        await self._renew_lease(started_cmd)
 
         if command.kind == CommandKind.SUBMIT_TURN:
             assert isinstance(command.payload, SubmitTurnPayload)
@@ -721,13 +736,9 @@ class CommandProcessor:
             return
 
         now = self._clock()
-        state = await self._persistence.get_worker_snapshot(command.conversation_id)
-        if command.id in state.commands:
-            _, delivered_cmd = mark_command_delivered(state, command.id, now=now)
-        else:
-            delivered_cmd = started_cmd.model_copy(
-                update={"status": CommandStatus.DELIVERED, "delivered_at": now}
-            )
+        delivered_cmd = started_cmd.model_copy(
+            update={"status": CommandStatus.DELIVERED, "delivered_at": now}
+        )
         await self._persistence.update_command(
             delivered_cmd,
             **self._fence_kwargs(command.conversation_id),
@@ -749,7 +760,6 @@ class CommandProcessor:
     ) -> None:
         assert isinstance(command.payload, AnswerInteractionPayload)
         try:
-            await self._renew_lease(command)
             answer = state.answers.get(command.payload.interaction_id)
             if answer is None:
                 answer = InteractionAnswer(
@@ -1284,6 +1294,7 @@ class CommandProcessor:
             return
 
         pending_inputs: dict[UUID, _PendingHarnessInput] = {}
+        last_committed: list[ConversationState | None] = [None]
         stale_runtime = False
 
         async def flush(
@@ -1342,6 +1353,7 @@ class CommandProcessor:
                     events = rebased_events
                     commands = rebased_commands
             forget_pending_inputs()
+            last_committed[0] = state
             await checkpoint(self._fault_callback, FaultPoint.AFTER_EVENT_COMMIT)
             await self._safe_publish(committed, state=state)
             return committed
@@ -1364,6 +1376,7 @@ class CommandProcessor:
                     batcher,
                     managed_runtime=managed,
                     pending_inputs=pending_inputs,
+                    last_committed=last_committed,
                 ):
                     stale_runtime = True
                     break
@@ -1490,6 +1503,7 @@ class CommandProcessor:
         *,
         managed_runtime: ManagedRuntime | None = None,
         pending_inputs: dict[UUID, _PendingHarnessInput] | None = None,
+        last_committed: list[ConversationState | None] | None = None,
     ) -> bool:
         async with self._lock_for(conversation_id):
             # Chain from pending batcher state when present so version stays coherent.
@@ -1564,6 +1578,8 @@ class CommandProcessor:
                 source = (event, now, origin)
                 for pending_event in result.events:
                     pending_inputs[pending_event.event_id] = source
+            if last_committed is not None:
+                last_committed[0] = None
             await batcher.add(
                 base_version=base_version,
                 state=result.state,
@@ -1576,7 +1592,8 @@ class CommandProcessor:
                     # The turn's terminal events are committed and published:
                     # reading its model calls delays nothing a client sees.
                     self._read_model_calls(conversation_id, managed, active_turn_id)
-                await self._wake_queued_submit(conversation_id)
+                committed_state = last_committed[0] if last_committed is not None else None
+                await self._wake_queued_submit(conversation_id, state=committed_state)
             return True
 
     def _read_model_calls(
@@ -1624,17 +1641,24 @@ class CommandProcessor:
         )
         await self._runtime.close_replaced_runtime(managed, reason="stale_binding")
 
-    async def _wake_queued_submit(self, conversation_id: UUID) -> None:
+    async def _wake_queued_submit(
+        self,
+        conversation_id: UUID,
+        *,
+        state: ConversationState | None = None,
+    ) -> None:
         """Re-accept a deferred queued submit so claim can start the next turn."""
+        if state is not None and (state.active_turn is not None or state.queued_turn is None):
+            return
 
         async def wake() -> None:
-            state = await self._persistence.get_worker_snapshot(conversation_id)
-            next_state, released = release_queued_submit(state)
+            latest = await self._persistence.get_worker_snapshot(conversation_id)
+            next_state, released = release_queued_submit(latest)
             if released is None:
                 return
             await self._persistence.commit_turn_batch(
                 conversation_id,
-                state.conversation.version,
+                latest.conversation.version,
                 next_state,
                 (),
                 (released,),

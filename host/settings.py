@@ -79,6 +79,20 @@ def _positive_int(name: str, default: int) -> int:
     return value
 
 
+def _non_negative_int(name: str, default: int) -> int:
+    """A non-negative integer variable; blank counts as unset."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ImproperlyConfigured(f"{name} must be a whole number, got {raw!r}") from None
+    if value < 0:
+        raise ImproperlyConfigured(f"{name} must not be negative, got {value}")
+    return value
+
+
 def _refuse_root_in_service_data() -> None:
     """Refuse root over a database or log directory another user owns.
 
@@ -178,7 +192,13 @@ STATIC_URL = "static/"
 # database into a migrated PostgreSQL one with ``talktoharnesses_copy_database``.
 _database_url = os.environ.get("TTH_DATABASE_URL", "").strip()
 if _database_url:
-    DATABASES = {"default": postgres_database(_database_url, origin="TTH_DATABASE_URL")}
+    DATABASES = {
+        "default": {
+            **postgres_database(_database_url, origin="TTH_DATABASE_URL"),
+            "CONN_MAX_AGE": _non_negative_int("TTH_DB_CONN_MAX_AGE", 60),
+            "CONN_HEALTH_CHECKS": True,
+        }
+    }
 else:
     DATABASES = {
         "default": {

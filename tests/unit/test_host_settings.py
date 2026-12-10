@@ -237,7 +237,8 @@ def test_database_url_selects_postgres(tmp_path: Path) -> None:
 
     database = _values(_settings(tmp_path, script=_PRINT_DATABASE, TTH_DATABASE_URL=url))
 
-    # The SQLite-only transaction_mode stays out of the PostgreSQL options.
+    # The SQLite-only transaction_mode stays out of the PostgreSQL options,
+    # and connection persistence defaults to 60s with health checks enabled.
     assert database == {
         "ENGINE": "django.db.backends.postgresql",
         "NAME": "talktoharnesses",
@@ -246,7 +247,29 @@ def test_database_url_selects_postgres(tmp_path: Path) -> None:
         "HOST": "127.0.0.1",
         "PORT": "5433",
         "OPTIONS": {"connect_timeout": "10"},
+        "CONN_MAX_AGE": 60,
+        "CONN_HEALTH_CHECKS": True,
     }
+
+
+def test_database_url_conn_max_age_override(tmp_path: Path) -> None:
+    url = "postgres://tth:pw@127.0.0.1:5433/talktoharnesses"
+    zero = _values(
+        _settings(tmp_path, script=_PRINT_DATABASE, TTH_DATABASE_URL=url, TTH_DB_CONN_MAX_AGE="0")
+    )
+    assert zero["CONN_MAX_AGE"] == 0
+    assert zero["CONN_HEALTH_CHECKS"] is True
+
+    custom = _values(
+        _settings(tmp_path, script=_PRINT_DATABASE, TTH_DATABASE_URL=url, TTH_DB_CONN_MAX_AGE="120")
+    )
+    assert custom["CONN_MAX_AGE"] == 120
+
+    invalid = _settings(
+        tmp_path, script=_PRINT_DATABASE, TTH_DATABASE_URL=url, TTH_DB_CONN_MAX_AGE="-5"
+    )
+    assert invalid.returncode != 0
+    assert "TTH_DB_CONN_MAX_AGE must not be negative, got -5" in invalid.stderr
 
 
 def test_database_url_with_another_scheme_fails_without_the_password(tmp_path: Path) -> None:

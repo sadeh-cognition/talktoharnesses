@@ -90,11 +90,12 @@ class InteractionBroker:
             )
         result = request_interaction(state, interaction, now=self._clock())
         if not result.events:
-            unevaluated = await self._persistence.list_unevaluated_open_interactions()
-            if (conversation_id, interaction.id) not in unevaluated:
+            if not await self._persistence.is_interaction_unevaluated(
+                conversation_id, interaction.id
+            ):
                 return
             await self._publish_request(conversation_id, interaction.id)
-            await self._evaluate_policy(conversation_id, interaction.id)
+            await self._evaluate_policy(conversation_id, interaction.id, state=state)
             return
 
         request_seq = next(
@@ -325,7 +326,7 @@ class InteractionBroker:
                 if interaction is None:
                     continue
                 await self._publish_request(conversation_id, interaction_id)
-                await self._evaluate_policy(conversation_id, interaction_id)
+                await self._evaluate_policy(conversation_id, interaction_id, state=state)
             except Exception:
                 logger.exception(
                     "reconcile failed for interaction %s in %s",
@@ -344,7 +345,6 @@ class InteractionBroker:
                     self._clock(),
                 ):
                     continue
-                state = await self._persistence.get_worker_snapshot(conversation_id)
                 await self._release_for(conversation_id, owner_id, interaction_id, state)
             except Exception:
                 logger.exception(
@@ -388,8 +388,17 @@ class InteractionBroker:
         )
         if not resolution.was_first_write:
             return
-        state_after = await self._persistence.get_worker_snapshot(conversation_id)
-        await self._publish_resolution(conversation_id, interaction_id, committed_state=state_after)
+        state_after = (
+            resolution.committed_state
+            if resolution.committed_state is not None
+            else await self._persistence.get_worker_snapshot(conversation_id)
+        )
+        await self._publish_resolution(
+            conversation_id,
+            interaction_id,
+            committed_state=state_after,
+            committed_events=resolution.committed_events,
+        )
         await self._release_for(
             conversation_id,
             owner_id,

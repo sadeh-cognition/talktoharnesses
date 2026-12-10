@@ -19,6 +19,7 @@ from django.apps import apps as django_apps
 from django.conf import settings
 from django.db import transaction
 
+from talktoharnesses.django._orm import upsert_row
 from talktoharnesses.django.models import ApiToken
 from talktoharnesses.domain.enums import ErrorCode
 from talktoharnesses.domain.errors import DomainError
@@ -173,9 +174,11 @@ def issue_token_sync(user: Any) -> TokenProjection:
         locked = User.objects.select_for_update().filter(pk=user.pk).first()
         if locked is None or not locked.is_active:
             raise AuthenticationFailed()
-        ApiToken.objects.update_or_create(
-            user_id=user.pk,
-            defaults={
+        upsert_row(
+            ApiToken,
+            "user_id",
+            user.pk,
+            {
                 "jti_digest": digest,
                 "issued_at": now,
                 "expires_at": expires_at,
