@@ -55,12 +55,13 @@ async def test_failed_flush_retains_the_pending_batch() -> None:
 
 
 class _FakeTimer:
-    """Deterministic monotonic clock and sleeper for window timing tests."""
+    """Deterministic monotonic clock and single-waiter sleeper for window timing tests."""
 
     def __init__(self) -> None:
         self.now = 1.0
-        self._waiters: list[tuple[float, asyncio.Future[None]]] = []
-        self._waiter_added = asyncio.Event()
+        self._wake_at: float | None = None
+        self._waiter: asyncio.Future[None] | None = None
+        self._parked = asyncio.Event()
 
     def monotonic(self) -> float:
         return self.now
@@ -69,44 +70,46 @@ class _FakeTimer:
         if delay <= 0:
             await asyncio.sleep(0)
             return
+        assert self._waiter is None, "_FakeTimer supports one concurrent waiter"
         future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        entry = (self.now + delay, future)
-        self._waiters.append(entry)
-        self._waiter_added.set()
+        self._wake_at = self.now + delay
+        self._waiter = future
+        self._parked.set()
         try:
             await future
         finally:
-            if entry in self._waiters:
-                self._waiters.remove(entry)
-            if not self._waiters:
-                self._waiter_added.clear()
+            if self._waiter is future:
+                self._wake_at = None
+                self._waiter = None
+                self._parked.clear()
 
     async def wait_until_idle(self, task: asyncio.Task[None] | None) -> None:
         """Wait until ``task`` finishes or parks inside :meth:`sleep`."""
-        if task is None or task.done() or any(not future.done() for _, future in self._waiters):
+        if task is None or task.done() or (self._waiter is not None and not self._waiter.done()):
             return
-        waiter_task = asyncio.create_task(self._waiter_added.wait())
+        parked_task = asyncio.create_task(self._parked.wait())
         try:
             done, _ = await asyncio.wait(
-                {task, waiter_task},
+                {task, parked_task},
                 timeout=2.0,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             assert done, "batcher task neither completed nor parked in sleep"
         finally:
-            waiter_task.cancel()
+            parked_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await waiter_task
+                await parked_task
 
     async def advance(self, seconds: float, task: asyncio.Task[None] | None) -> None:
         self.now += seconds
-        woke = False
-        for wake_at, future in list(self._waiters):
-            if wake_at <= self.now and not future.done():
-                future.set_result(None)
-                woke = True
-        if woke:
-            self._waiter_added.clear()
+        if (
+            self._waiter is not None
+            and self._wake_at is not None
+            and self._wake_at <= self.now
+            and not self._waiter.done()
+        ):
+            self._parked.clear()
+            self._waiter.set_result(None)
         await self.wait_until_idle(task)
 
 

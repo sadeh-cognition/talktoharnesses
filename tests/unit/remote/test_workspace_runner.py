@@ -287,6 +287,36 @@ def _wait_for_path(path: Path, *, timeout: float = 5.0) -> None:
         time.sleep(0.01)
 
 
+def _run_contending_pair(
+    repo: Path,
+    first_state: Path,
+    second_state: Path,
+    *,
+    entered: Path,
+    release: Path,
+    wait_message: str,
+) -> list[Result]:
+    results: list[Result] = []
+
+    def worker(target_state: Path) -> None:
+        results.append(_run_subprocess(repo, target_state))
+
+    first = threading.Thread(target=worker, args=(first_state,))
+    second = threading.Thread(target=worker, args=(second_state,))
+    first.start()
+    try:
+        _wait_for_path(entered)
+        second.start()
+        time.sleep(0.15)
+        assert second.is_alive(), wait_message
+    finally:
+        release.touch()
+        first.join(timeout=10)
+        if second.is_alive():
+            second.join(timeout=10)
+    return results
+
+
 def test_concurrent_runs_serialize_on_the_state_lock(repo: Path, state: Path) -> None:
     entered = repo / "entered"
     release = repo / "release"
@@ -294,24 +324,14 @@ def test_concurrent_runs_serialize_on_the_state_lock(repo: Path, state: Path) ->
         repo,
         f"touch {entered}\nwhile [ ! -f {release} ]; do sleep 0.01; done\necho done\n",
     )
-    results: list[Result] = []
-
-    def worker() -> None:
-        results.append(_run_subprocess(repo, state))
-
-    first = threading.Thread(target=worker)
-    second = threading.Thread(target=worker)
-    first.start()
-    try:
-        _wait_for_path(entered)
-        second.start()
-        time.sleep(0.15)
-        assert second.is_alive(), "second run did not wait on the state lock"
-    finally:
-        release.touch()
-        first.join(timeout=10)
-        if second.is_alive():
-            second.join(timeout=10)
+    results = _run_contending_pair(
+        repo,
+        state,
+        state,
+        entered=entered,
+        release=release,
+        wait_message="second run did not wait on the state lock",
+    )
 
     phases = sorted(str(result[2][-1]["phase"]) for result in results)
     # One run did the work; the other waited for the lock and then skipped.
@@ -330,24 +350,14 @@ def test_kinds_sharing_a_directory_take_turns(repo: Path, tmp_path: Path) -> Non
         f"while [ ! -f {release} ]; do sleep 0.01; done; fi\n"
         "rmdir running\n",
     )
-    results: list[Result] = []
-
-    def worker(kind_state: Path) -> None:
-        results.append(_run_subprocess(repo, kind_state))
-
-    first = threading.Thread(target=worker, args=(tmp_path / "state-codex",))
-    second = threading.Thread(target=worker, args=(tmp_path / "state-claude",))
-    first.start()
-    try:
-        _wait_for_path(entered)
-        second.start()
-        time.sleep(0.15)
-        assert second.is_alive(), "second kind did not wait on the directory lock"
-    finally:
-        release.touch()
-        first.join(timeout=10)
-        if second.is_alive():
-            second.join(timeout=10)
+    results = _run_contending_pair(
+        repo,
+        tmp_path / "state-codex",
+        tmp_path / "state-claude",
+        entered=entered,
+        release=release,
+        wait_message="second kind did not wait on the directory lock",
+    )
 
     # Both kinds ran (neither has the other's stamp), one after the other.
     assert sorted(result[0] for result in results) == [0, 0]

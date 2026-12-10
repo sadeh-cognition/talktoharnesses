@@ -77,7 +77,10 @@ def run_suites(
         return [future.result() for future in futures]
 
 
-def _positive_jobs(raw: str) -> int:
+DEFAULT_JOBS = "4"
+
+
+def positive_jobs(raw: str) -> int:
     try:
         value = int(raw)
     except ValueError as exc:
@@ -98,8 +101,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--jobs",
-        type=_positive_jobs,
-        default=_positive_jobs(os.environ.get("TTH_SPLIT_JOBS", "4")),
+        type=positive_jobs,
+        default=os.environ.get("TTH_SPLIT_JOBS", DEFAULT_JOBS),
         help="maximum number of split suites to run concurrently (default: 4)",
     )
     args, extra_args = parser.parse_known_args(argv)

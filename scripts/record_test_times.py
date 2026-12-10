@@ -16,6 +16,7 @@ to run every suite one after another.
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import time
@@ -23,7 +24,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_split_tests import ROOT, SuiteResult, discover_splits, run_suite, run_suites  # noqa: E402
+from run_split_tests import (  # noqa: E402
+    DEFAULT_JOBS,
+    ROOT,
+    SuiteResult,
+    discover_splits,
+    positive_jobs,
+    run_suite,
+    run_suites,
+)
 
 LOG = ROOT / "docs" / "test-run-times.md"
 
@@ -77,6 +86,12 @@ def main() -> int:
         action="store_true",
         help="run split suites serially instead of concurrently",
     )
+    parser.add_argument(
+        "--jobs",
+        type=positive_jobs,
+        default=os.environ.get("TTH_SPLIT_JOBS", DEFAULT_JOBS),
+        help="maximum number of split suites to run concurrently (default: 4)",
+    )
     args = parser.parse_args()
     names = args.suite or list(suites)
     stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M")
@@ -86,18 +101,13 @@ def main() -> int:
     started = time.perf_counter()
     results: dict[str, SuiteResult] = {}
 
-    if args.serial or len(names) <= 1:
-        for name in names:
-            cwd, command = suites[name]
-            results[name] = run_suite(name, cwd, command)
-    else:
-        if "root" in names:
-            cwd, command = suites["root"]
-            results["root"] = run_suite("root", cwd, command)
-        split_specs = [(name, *suites[name]) for name in names if name != "root"]
-        if split_specs:
-            for result in run_suites(split_specs, jobs=4):
-                results[result.name] = result
+    if "root" in names:
+        cwd, command = suites["root"]
+        results["root"] = run_suite("root", cwd, command)
+    split_specs = [(name, *suites[name]) for name in names if name != "root"]
+    if split_specs:
+        for result in run_suites(split_specs, jobs=1 if args.serial else args.jobs):
+            results[result.name] = result
 
     wall_total = time.perf_counter() - started
     serial_total = 0.0

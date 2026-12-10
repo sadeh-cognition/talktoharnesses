@@ -160,7 +160,9 @@ def django_db_modify_db_settings(
         and django_db_use_migrations
         and not django_db_keepdb
         and default_connection.vendor == "sqlite"
-        and default_connection.creation.is_in_memory_db(default_connection.settings_dict["NAME"])
+        and default_connection.creation.is_in_memory_db(
+            default_connection.creation._get_test_db_name()
+        )
     )
     template = _sqlite_template_path() if can_cache else None
     if template is None:
