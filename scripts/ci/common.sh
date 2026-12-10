@@ -27,11 +27,9 @@ ci_static() {
   uv run python scripts/render_dockerfiles.py --check
 }
 
-ci_coverage() {
-  # Live suites are opt-in. Performance has its own CI gate and its repeated
-  # warmups/samples should not delay the coverage gate. Packaging has its own
-  # build gate (ci_build) and exercises everything in subprocesses, contributing
-  # no coverage here.
+ci_test() {
+  # Fast non-live root suite (no coverage overhead). Live suites are opt-in;
+  # performance and packaging have their own CI gates.
   uv run pytest \
     -n auto \
     --maxprocesses="${TTH_PYTEST_WORKERS}" \
@@ -39,10 +37,17 @@ ci_coverage() {
     --ignore=tests/live \
     --ignore=tests/performance \
     --ignore=tests/test_packaging.py \
-    --cov=talktoharnesses \
-    --cov-report=term-missing \
     "$@" \
     -q --tb=short
+}
+
+ci_coverage() {
+  # Packaging exercises everything in subprocesses and contributes no coverage
+  # here; it runs in ci_build.
+  ci_test \
+    --cov=talktoharnesses \
+    --cov-report=term-missing \
+    "$@"
 }
 
 ci_providers() {

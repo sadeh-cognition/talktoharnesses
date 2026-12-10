@@ -42,9 +42,14 @@ def _create_repo(path: Path, *init: str) -> Path:
 def _template_repo() -> Path:
     global _TEMPLATE_DIR
     if _TEMPLATE_DIR is None:
-        _TEMPLATE_DIR = tempfile.TemporaryDirectory(prefix="tth-git-template-")
-        atexit.register(_TEMPLATE_DIR.cleanup)
-        _create_repo(Path(_TEMPLATE_DIR.name) / "repo")
+        temp_dir = tempfile.TemporaryDirectory(prefix="tth-git-template-")
+        try:
+            _create_repo(Path(temp_dir.name) / "repo")
+        except BaseException:
+            temp_dir.cleanup()
+            raise
+        _TEMPLATE_DIR = temp_dir
+        atexit.register(temp_dir.cleanup)
     return Path(_TEMPLATE_DIR.name) / "repo"
 
 

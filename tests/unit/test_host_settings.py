@@ -20,11 +20,9 @@ from django.core.exceptions import ImproperlyConfigured
 from host.config import (
     DEFAULT_JWT_SIGNING_KEY,
     DEFAULT_SECRET_KEY,
+    load_host_config,
     refuse_root_in_service_data,
-    resolve_database,
     resolve_env_file,
-    resolve_secret,
-    resolve_token_ttl,
 )
 
 from talktoharnesses.django.database_url import postgres_database
@@ -74,17 +72,6 @@ def _settings_subprocess(
     )
 
 
-def _resolve_values(environ: dict[str, str]) -> dict[str, object]:
-    debug = environ.get("TTH_DEBUG", "1") == "1"
-    return {
-        "secret": resolve_secret(environ, "TTH_SECRET_KEY", DEFAULT_SECRET_KEY, debug=debug),
-        "jwt": resolve_secret(
-            environ, "TALKTOHARNESSES_JWT_SIGNING_KEY", DEFAULT_JWT_SIGNING_KEY, debug=debug
-        ),
-        "ttl_days": resolve_token_ttl(environ).days,
-    }
-
-
 def test_host_settings_module_import_smoke(tmp_path: Path) -> None:
     """Import ``host.settings`` end-to-end, verifying ``AGENTBAHN_ENV_FILE`` loading."""
     env_file = tmp_path / "agentbahn.env"
@@ -108,11 +95,12 @@ def test_host_settings_module_import_smoke(tmp_path: Path) -> None:
 
 
 def test_local_defaults_without_configuration() -> None:
-    assert _resolve_values({}) == {
-        "secret": DEFAULT_SECRET_KEY,
-        "jwt": DEFAULT_JWT_SIGNING_KEY,
-        "ttl_days": 30,
-    }
+    cfg = load_host_config({}, base_dir=HOST_DIR)
+    assert (cfg.secret_key, cfg.jwt_signing_key, cfg.token_ttl.days) == (
+        DEFAULT_SECRET_KEY,
+        DEFAULT_JWT_SIGNING_KEY,
+        30,
+    )
 
 
 def test_secret_files_win_over_plain_variables(tmp_path: Path) -> None:
@@ -121,21 +109,22 @@ def test_secret_files_win_over_plain_variables(tmp_path: Path) -> None:
     jwt = tmp_path / "jwt"
     jwt.write_text("file-jwt-signing-key-with-32-bytes-at-least\n")
 
-    values = _resolve_values(
+    cfg = load_host_config(
         {
             "TTH_SECRET_KEY": "plain-secret",
             "TTH_SECRET_KEY_FILE": str(secret),
             "TALKTOHARNESSES_JWT_SIGNING_KEY": "plain-jwt",
             "TALKTOHARNESSES_JWT_SIGNING_KEY_FILE": str(jwt),
             "TALKTOHARNESSES_TOKEN_TTL_DAYS": "90",
-        }
+        },
+        base_dir=HOST_DIR,
     )
 
-    assert values == {
-        "secret": "file-secret-key",
-        "jwt": "file-jwt-signing-key-with-32-bytes-at-least",
-        "ttl_days": 90,
-    }
+    assert (cfg.secret_key, cfg.jwt_signing_key, cfg.token_ttl.days) == (
+        "file-secret-key",
+        "file-jwt-signing-key-with-32-bytes-at-least",
+        90,
+    )
 
 
 def test_generated_secrets_apply_only_when_nothing_is_configured(tmp_path: Path) -> None:
@@ -144,11 +133,13 @@ def test_generated_secrets_apply_only_when_nothing_is_configured(tmp_path: Path)
     (generated / "TTH_SECRET_KEY").write_text("generated-secret\n")
     (generated / "TALKTOHARNESSES_JWT_SIGNING_KEY").write_text("generated-jwt-key\n")
 
-    values = _resolve_values({"TTH_SECRETS_DIR": str(generated), "TTH_SECRET_KEY": "plain-secret"})
+    cfg = load_host_config(
+        {"TTH_SECRETS_DIR": str(generated), "TTH_SECRET_KEY": "plain-secret"}, base_dir=HOST_DIR
+    )
 
-    assert values["secret"] == "plain-secret" and values["jwt"] == "generated-jwt-key"
-    missing = _resolve_values({"TTH_SECRETS_DIR": str(tmp_path / "absent")})
-    assert missing["jwt"] == DEFAULT_JWT_SIGNING_KEY
+    assert cfg.secret_key == "plain-secret" and cfg.jwt_signing_key == "generated-jwt-key"
+    missing = load_host_config({"TTH_SECRETS_DIR": str(tmp_path / "absent")}, base_dir=HOST_DIR)
+    assert missing.jwt_signing_key == DEFAULT_JWT_SIGNING_KEY
 
 
 def test_blank_variables_count_as_unset(tmp_path: Path) -> None:
@@ -157,21 +148,22 @@ def test_blank_variables_count_as_unset(tmp_path: Path) -> None:
     generated.mkdir()
     (generated / "TTH_SECRET_KEY").write_text("generated-secret\n")
 
-    values = _resolve_values(
+    cfg = load_host_config(
         {
             "TTH_SECRETS_DIR": str(generated),
             "TTH_SECRET_KEY": "",
             "TTH_SECRET_KEY_FILE": " ",
             "TALKTOHARNESSES_JWT_SIGNING_KEY": "  ",
             "TALKTOHARNESSES_TOKEN_TTL_DAYS": "",
-        }
+        },
+        base_dir=HOST_DIR,
     )
 
-    assert values == {
-        "secret": "generated-secret",
-        "jwt": DEFAULT_JWT_SIGNING_KEY,
-        "ttl_days": 30,
-    }
+    assert (cfg.secret_key, cfg.jwt_signing_key, cfg.token_ttl.days) == (
+        "generated-secret",
+        DEFAULT_JWT_SIGNING_KEY,
+        30,
+    )
 
 
 def test_production_refuses_the_local_development_keys(tmp_path: Path) -> None:
@@ -179,13 +171,16 @@ def test_production_refuses_the_local_development_keys(tmp_path: Path) -> None:
     with pytest.raises(
         ImproperlyConfigured, match="TTH_SECRET_KEY is not configured and TTH_DEBUG is off"
     ) as raised:
-        _resolve_values({"TTH_DEBUG": "0", "TTH_SECRETS_DIR": str(tmp_path / "absent")})
+        load_host_config(
+            {"TTH_DEBUG": "0", "TTH_SECRETS_DIR": str(tmp_path / "absent")}, base_dir=HOST_DIR
+        )
     assert f"generate {tmp_path / 'absent'}/TTH_SECRET_KEY" in str(raised.value)
 
-    values = _resolve_values(
-        {"TTH_DEBUG": "0", "TTH_SECRET_KEY": "s", "TALKTOHARNESSES_JWT_SIGNING_KEY": "j"}
+    cfg = load_host_config(
+        {"TTH_DEBUG": "0", "TTH_SECRET_KEY": "s", "TALKTOHARNESSES_JWT_SIGNING_KEY": "j"},
+        base_dir=HOST_DIR,
     )
-    assert values["secret"] == "s" and values["jwt"] == "j"
+    assert cfg.debug is False and cfg.secret_key == "s" and cfg.jwt_signing_key == "j"
 
 
 @pytest.mark.parametrize(
@@ -193,7 +188,7 @@ def test_production_refuses_the_local_development_keys(tmp_path: Path) -> None:
 )
 def test_invalid_token_lifetime_fails_clearly(raw: str, error: str) -> None:
     with pytest.raises(ImproperlyConfigured, match=f"TALKTOHARNESSES_TOKEN_TTL_DAYS {error}"):
-        resolve_token_ttl({"TALKTOHARNESSES_TOKEN_TTL_DAYS": raw})
+        load_host_config({"TALKTOHARNESSES_TOKEN_TTL_DAYS": raw}, base_dir=HOST_DIR)
 
 
 @pytest.mark.parametrize("content", [None, "  \n"])
@@ -204,7 +199,7 @@ def test_missing_or_empty_secret_file_fails_loudly(tmp_path: Path, content: str 
 
     expected = "is empty" if content is not None else "cannot be read"
     with pytest.raises(ImproperlyConfigured, match=f"TTH_SECRET_KEY_FILE.*{expected}"):
-        resolve_secret({"TTH_SECRET_KEY_FILE": str(path)}, "TTH_SECRET_KEY", "d", debug=True)
+        load_host_config({"TTH_SECRET_KEY_FILE": str(path)}, base_dir=HOST_DIR)
 
 
 def test_agentbahn_env_file_override_is_shared(tmp_path: Path) -> None:
@@ -252,7 +247,7 @@ def test_sqlite_stays_the_default_database(tmp_path: Path, url: str | None) -> N
     if url is not None:
         overrides["TTH_DATABASE_URL"] = url
 
-    database = resolve_database(overrides, base_dir=HOST_DIR)
+    database = load_host_config(overrides, base_dir=HOST_DIR).database
 
     assert database == {
         "ENGINE": "django.db.backends.sqlite3",
@@ -264,7 +259,7 @@ def test_sqlite_stays_the_default_database(tmp_path: Path, url: str | None) -> N
 def test_database_url_selects_postgres() -> None:
     url = "postgres://tth:p%40ss%20word@127.0.0.1:5433/talktoharnesses?connect_timeout=10"
 
-    database = resolve_database({"TTH_DATABASE_URL": url}, base_dir=HOST_DIR)
+    database = load_host_config({"TTH_DATABASE_URL": url}, base_dir=HOST_DIR).database
 
     # The SQLite-only transaction_mode stays out of the PostgreSQL options.
     assert database == {
@@ -283,7 +278,7 @@ def test_database_url_with_another_scheme_fails_without_the_password() -> None:
         ImproperlyConfigured,
         match="TTH_DATABASE_URL must start with postgres:// or postgresql://, not mysql://",
     ) as raised:
-        resolve_database({"TTH_DATABASE_URL": "mysql://u:hunter2@db/tth"}, base_dir=HOST_DIR)
+        load_host_config({"TTH_DATABASE_URL": "mysql://u:hunter2@db/tth"}, base_dir=HOST_DIR)
     assert "hunter2" not in str(raised.value)
 
 

@@ -276,6 +276,44 @@ def run_script(
     return (None if timed_out else process.returncode, duration_ms)
 
 
+def _parse_proc_stat(stat: str) -> tuple[str, int] | None:
+    """Return ``(state, pgrp)`` from a Linux ``/proc/<pid>/stat`` line."""
+    close = stat.rfind(")")
+    if close < 0:
+        return None
+    fields = stat[close + 2 :].split()
+    if len(fields) < 3:
+        return None
+    try:
+        return fields[0], int(fields[2])
+    except ValueError:
+        return None
+
+
+def _has_live_proc_member(pgid: int, proc_root: Path = Path("/proc")) -> bool:
+    """Whether ``proc_root`` contains a non-zombie member of process group ``pgid``."""
+    try:
+        scanner = os.scandir(proc_root)
+    except OSError:
+        return True
+    saw_stat = False
+    with scanner:
+        for entry in scanner:
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (Path(entry.path) / "stat").read_text(encoding="ascii", errors="replace")
+            except OSError:
+                continue
+            saw_stat = True
+            parsed = _parse_proc_stat(stat)
+            if parsed is not None:
+                state, member_pgid = parsed
+                if state not in ("Z", "X", "x") and member_pgid == pgid:
+                    return True
+    return not saw_stat
+
+
 def _group_alive(pgid: int) -> bool:
     try:
         os.killpg(pgid, 0)
@@ -287,27 +325,7 @@ def _group_alive(pgid: int) -> bool:
     # group is a zombie waiting for PID 1 to reap it (common in containers
     # without an init process). When Linux ``/proc`` is readable, treat the
     # group as alive only while at least one non-zombie member remains.
-    try:
-        entries = list(Path("/proc").iterdir())
-    except OSError:
-        return True
-    target = str(pgid)
-    saw_stat = False
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            stat = (entry / "stat").read_text(encoding="ascii", errors="replace")
-        except OSError:
-            continue
-        saw_stat = True
-        close = stat.rfind(")")
-        if close < 0:
-            continue
-        fields = stat[close + 2 :].split()
-        if len(fields) >= 3 and fields[0] not in ("Z", "X", "x") and fields[2] == target:
-            return True
-    return not saw_stat
+    return _has_live_proc_member(pgid)
 
 
 def _terminate_group(process: subprocess.Popen[bytes]) -> None:

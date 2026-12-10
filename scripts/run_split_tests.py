@@ -9,31 +9,86 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+_SUMMARY = re.compile(r"(\d+) passed")
+_FAILED = re.compile(r"(\d+) (?:failed|errors?)")
+_SUMMARY_LINE = re.compile(r"^=*\s*\d+ \w+.* in [\d.]+s")
 
-def _discover_splits() -> dict[str, Path]:
-    return {split.name: split for split in sorted(ROOT.glob("tth-*")) if (split / "tests").is_dir()}
+
+@dataclass(frozen=True)
+class SuiteResult:
+    name: str
+    returncode: int
+    wall: float
+    summary: str
+    tests: str
+    output: str
 
 
-def _run_split(name: str, cwd: Path, extra_args: list[str]) -> tuple[str, int, float, str]:
+def discover_splits(root: Path = ROOT) -> dict[str, Path]:
+    return {split.name: split for split in sorted(root.glob("tth-*")) if (split / "tests").is_dir()}
+
+
+def run_suite(name: str, cwd: Path, command: list[str]) -> SuiteResult:
     env = {key: value for key, value in os.environ.items() if key != "VIRTUAL_ENV"}
-    command = ["uv", "run", "pytest", "-q", "--tb=short", *extra_args]
     started = time.perf_counter()
     result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, env=env)
     wall = time.perf_counter() - started
     output = (result.stdout + result.stderr).strip()
-    return name, result.returncode, wall, output
+    lines = output.splitlines()
+    summaries = [line for line in lines if _SUMMARY_LINE.match(line)]
+    summary = summaries[-1] if summaries else (lines[-1] if lines else "")
+    passed = _SUMMARY.search(summary)
+    failed = _FAILED.search(summary)
+    tests = passed.group(1) if passed else "?"
+    if failed:
+        tests += f" ({failed.group(0)})"
+    return SuiteResult(
+        name=name,
+        returncode=result.returncode,
+        wall=wall,
+        summary=summary,
+        tests=tests,
+        output=output,
+    )
+
+
+def run_suites(
+    suites: Sequence[tuple[str, Path, list[str]]],
+    *,
+    jobs: int,
+) -> list[SuiteResult]:
+    if jobs < 1:
+        raise ValueError(f"jobs must be >= 1, got {jobs}")
+    if jobs == 1 or len(suites) <= 1:
+        return [run_suite(name, cwd, command) for name, cwd, command in suites]
+    with ThreadPoolExecutor(max_workers=min(len(suites), jobs)) as pool:
+        futures = [pool.submit(run_suite, name, cwd, command) for name, cwd, command in suites]
+        return [future.result() for future in futures]
+
+
+def _positive_jobs(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer: {raw!r}") from exc
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"--jobs must be >= 1, got {value}")
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:
-    splits = _discover_splits()
+    splits = discover_splits()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--split",
@@ -43,26 +98,26 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--jobs",
-        type=int,
-        default=int(os.environ.get("TTH_SPLIT_JOBS", "4")),
+        type=_positive_jobs,
+        default=_positive_jobs(os.environ.get("TTH_SPLIT_JOBS", "4")),
         help="maximum number of split suites to run concurrently (default: 4)",
     )
     args, extra_args = parser.parse_known_args(argv)
     names = args.split or list(splits)
+    command = ["uv", "run", "pytest", "-q", "--tb=short", *extra_args]
     started = time.perf_counter()
 
-    with ThreadPoolExecutor(max_workers=max(1, min(len(names), args.jobs))) as pool:
-        futures = [pool.submit(_run_split, name, splits[name], extra_args) for name in names]
-        results = [future.result() for future in futures]
+    results = run_suites([(name, splits[name], command) for name in names], jobs=args.jobs)
 
     failed = 0
-    for name, returncode, wall, output in results:
-        summary = output.splitlines()[-1] if output else ""
-        status = "PASS" if returncode == 0 else "FAIL"
-        print(f"[{status}] {name:16} {wall:5.1f}s  {summary}")
-        if returncode != 0:
+    for result in results:
+        status = "PASS" if result.returncode == 0 else "FAIL"
+        print(f"[{status}] {result.name:16} {result.wall:5.1f}s  {result.summary}")
+        if result.returncode != 0:
             failed += 1
-            sys.stderr.write(f"\n--- {name} (exit {returncode}) ---\n{output}\n")
+            sys.stderr.write(
+                f"\n--- {result.name} (exit {result.returncode}) ---\n{result.output}\n"
+            )
 
     total = time.perf_counter() - started
     print(f"Ran {len(results)} split suites in {total:.1f}s wall ({failed} failed)")

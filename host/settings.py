@@ -4,13 +4,9 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from host.config import (
-    DEFAULT_JWT_SIGNING_KEY,
-    DEFAULT_SECRET_KEY,
+    load_host_config,
     refuse_root_in_service_data,
-    resolve_database,
     resolve_env_file,
-    resolve_secret,
-    resolve_token_ttl,
 )
 from talktoharnesses.django.http_logging import configure_logging
 
@@ -24,24 +20,20 @@ refuse_root_in_service_data(os.environ)
 
 configure_logging(log_file=os.environ.get("TTH_LOG_FILE"))
 
-DEBUG = os.environ.get("TTH_DEBUG", "1") == "1"
-SECRET_KEY = resolve_secret(os.environ, "TTH_SECRET_KEY", DEFAULT_SECRET_KEY, debug=DEBUG)
-TALKTOHARNESSES_JWT_SIGNING_KEY = resolve_secret(
-    os.environ, "TALKTOHARNESSES_JWT_SIGNING_KEY", DEFAULT_JWT_SIGNING_KEY, debug=DEBUG
-)
+_config = load_host_config(os.environ, base_dir=BASE_DIR)
+
+DEBUG = _config.debug
+SECRET_KEY = _config.secret_key
+TALKTOHARNESSES_JWT_SIGNING_KEY = _config.jwt_signing_key
 # Lifetime of issued API tokens (talktoharnesses_issue_token, the admin, rotation).
-TALKTOHARNESSES_TOKEN_TTL = resolve_token_ttl(os.environ)
+TALKTOHARNESSES_TOKEN_TTL = _config.token_ttl
 
 USE_TZ = True
 # Django's default TIME_ZONE (America/Chicago) is applied to the process clock
 # at setup, which stamped log lines five hours behind the UTC timestamps in
 # agentbahn's records and the harness journals. Keep every log in UTC.
 TIME_ZONE = "UTC"
-ALLOWED_HOSTS = [
-    host.strip()
-    for host in os.environ.get("TTH_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
-    if host.strip()
-]
+ALLOWED_HOSTS = _config.allowed_hosts
 ROOT_URLCONF = "host.urls"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 AUTH_USER_MODEL = "auth.User"
@@ -87,4 +79,4 @@ STATIC_URL = "static/"
 # ``sslmode`` or ``connect_timeout`` in its query) selects PostgreSQL; unset or
 # blank keeps the SQLite file at ``TTH_DB_PATH``. Copy an existing SQLite
 # database into a migrated PostgreSQL one with ``talktoharnesses_copy_database``.
-DATABASES = {"default": resolve_database(os.environ, base_dir=BASE_DIR)}
+DATABASES = {"default": _config.database}

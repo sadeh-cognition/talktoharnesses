@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import sqlite3
@@ -75,31 +76,33 @@ def pytest_runtest_teardown(
 
 
 def _sqlite_template_path() -> Path | None:
-    """Path to a migrated SQLite template keyed by Django version and schema files."""
+    """Path to a migrated SQLite template keyed by Django/SQLite versions and migrations."""
     try:
         import django
         from django.conf import settings
     except ImportError:
         return None
     root = Path(__file__).resolve().parent.parent
-    django_dir = root / "src" / "talktoharnesses" / "django"
+    migrations_dir = root / "src" / "talktoharnesses" / "django" / "migrations"
     digest = hashlib.sha256()
-    digest.update(f"{django.__version__}\0".encode())
+    digest.update(f"{django.__version__}\0{sqlite3.sqlite_version}\0".encode())
+    digest.update(
+        f"{getattr(settings, 'AUTH_USER_MODEL', '')}\0"
+        f"{getattr(settings, 'DEFAULT_AUTO_FIELD', '')}\0".encode()
+    )
     for app in settings.INSTALLED_APPS:
         digest.update(f"{app}\0".encode())
-    schema_files = [
-        django_dir / "models.py",
-        *sorted((django_dir / "migrations").glob("[0-9]*.py")),
-    ]
-    for path in schema_files:
+    for path in sorted(migrations_dir.glob("[0-9]*.py")):
         if path.is_file():
             digest.update(f"{path.name}\0".encode())
             digest.update(path.read_bytes())
     uid = os.getuid() if hasattr(os, "getuid") else "user"
-    return Path(tempfile.gettempdir()) / f"tth-pytest-sqlite-{uid}-{digest.hexdigest()[:16]}.db"
+    cache_dir = Path(tempfile.gettempdir()) / f"tth-pytest-sqlite-{uid}"
+    cache_dir.mkdir(mode=0o700, exist_ok=True)
+    return cache_dir / f"{digest.hexdigest()[:16]}.db"
 
 
-def _restore_sqlite_template(connection: Any, template: Path) -> list[tuple[Any, str, bool]]:
+def _restore_sqlite_template(connection: Any, template: Path) -> str:
     """Populate ``connection``'s shared in-memory DB from the migrated ``template``."""
     from django.conf import settings
 
@@ -108,16 +111,24 @@ def _restore_sqlite_template(connection: Any, template: Path) -> list[tuple[Any,
     connection.close()
     settings.DATABASES[connection.alias]["NAME"] = test_database_name
     connection.settings_dict["NAME"] = test_database_name
-    connection.ensure_connection()
-    with sqlite3.connect(f"{template.as_uri()}?mode=ro", uri=True) as source:
-        source.backup(connection.connection)
-    return [(connection, old_name, True)]
+    try:
+        connection.ensure_connection()
+        with contextlib.closing(
+            sqlite3.connect(f"{template.as_uri()}?mode=ro", uri=True)
+        ) as source:
+            source.backup(connection.connection)
+    except (sqlite3.DatabaseError, OSError):
+        connection.close()
+        settings.DATABASES[connection.alias]["NAME"] = old_name
+        connection.settings_dict["NAME"] = old_name
+        raise
+    return test_database_name
 
 
 def _save_sqlite_template(connection: Any, template: Path) -> None:
     tmp_file = template.with_name(f"{template.name}.{os.getpid()}.tmp")
     try:
-        with sqlite3.connect(tmp_file) as target:
+        with contextlib.closing(sqlite3.connect(tmp_file)) as target:
             connection.connection.backup(target)
         os.replace(tmp_file, template)
     finally:
@@ -126,78 +137,77 @@ def _save_sqlite_template(connection: Any, template: Path) -> None:
 
 
 @pytest.fixture(scope="session")
-def django_db_setup(
-    request: pytest.FixtureRequest,
-    django_test_environment: None,
-    django_db_blocker: Any,
+def django_db_modify_db_settings(
+    django_db_modify_db_settings_parallel_suffix: None,
     django_db_use_migrations: bool,
     django_db_keepdb: bool,
     django_db_createdb: bool,
-    django_db_modify_db_settings: None,
 ) -> Generator[None, None, None]:
     """Migrate an in-memory SQLite test DB once and share it via ``sqlite3.backup``.
 
-    PostgreSQL and non-default setups delegate unchanged to Django's
-    ``setup_databases``.
+    Hooks ``create_test_db`` via ``pytest-django``'s public settings fixture so
+    ``django_db_setup``, PostgreSQL, ``--reuse-db``, and teardown stay untouched.
     """
-    from django.db import connections
-    from django.test.utils import setup_databases, teardown_databases
-    from pytest_django.fixtures import _disable_migrations, _get_databases_for_setup
+    try:
+        from django.db import connections
+    except ImportError:
+        yield
+        return
 
-    setup_databases_args: dict[str, Any] = {}
-    if not django_db_use_migrations:
-        _disable_migrations()
-    if django_db_keepdb and not django_db_createdb:
-        setup_databases_args["keepdb"] = True
-
-    aliases, serialized_aliases = _get_databases_for_setup(request.session.items)
     default_connection: Any = connections["default"]
     can_cache = (
         os.name != "nt"
         and django_db_use_migrations
         and not django_db_keepdb
-        and not serialized_aliases
-        and list(aliases) == ["default"]
         and default_connection.vendor == "sqlite"
         and default_connection.creation.is_in_memory_db(default_connection.settings_dict["NAME"])
     )
     template = _sqlite_template_path() if can_cache else None
-    setup_db: Any = setup_databases
+    if template is None:
+        yield
+        return
 
-    with django_db_blocker.unblock():
-        if template is not None:
-            import fcntl
+    original_create_test_db = default_connection.creation.create_test_db
 
-            lock_path = template.with_suffix(".lock")
-            with lock_path.open("a+b") as lock_file:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                if template.is_file() and not django_db_createdb:
-                    db_cfg = _restore_sqlite_template(default_connection, template)
-                else:
-                    db_cfg = setup_db(
-                        verbosity=request.config.option.verbose,
-                        interactive=False,
-                        aliases=aliases,
-                        serialized_aliases=serialized_aliases,
-                        **setup_databases_args,
-                    )
-                    _save_sqlite_template(default_connection, template)
-        else:
-            db_cfg = setup_db(
-                verbosity=request.config.option.verbose,
-                interactive=False,
-                aliases=aliases,
-                serialized_aliases=serialized_aliases,
-                **setup_databases_args,
-            )
-
-    yield
-
-    if not django_db_keepdb:
-        with django_db_blocker.unblock():
-            try:
-                teardown_databases(db_cfg, verbosity=request.config.option.verbose)
-            except Exception as exc:  # noqa: BLE001
-                request.node.warn(
-                    pytest.PytestWarning(f"Error when trying to teardown test databases: {exc!r}")
+    def _cached_create_test_db(
+        verbosity: int = 1,
+        autoclobber: bool = False,
+        serialize: bool = True,
+        keepdb: bool = False,
+    ) -> str:
+        if keepdb or serialize or default_connection.settings_dict["TEST"].get("MIGRATE") is False:
+            return str(
+                original_create_test_db(
+                    verbosity=verbosity,
+                    autoclobber=autoclobber,
+                    serialize=serialize,
+                    keepdb=keepdb,
                 )
+            )
+        import fcntl
+
+        lock_path = template.with_suffix(".lock")
+        with lock_path.open("a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            if template.is_file() and not django_db_createdb:
+                try:
+                    return _restore_sqlite_template(default_connection, template)
+                except (sqlite3.DatabaseError, OSError):
+                    with contextlib.suppress(OSError):
+                        template.unlink()
+            test_database_name = str(
+                original_create_test_db(
+                    verbosity=verbosity,
+                    autoclobber=autoclobber,
+                    serialize=serialize,
+                    keepdb=keepdb,
+                )
+            )
+            _save_sqlite_template(default_connection, template)
+            return test_database_name
+
+    default_connection.creation.create_test_db = _cached_create_test_db
+    try:
+        yield
+    finally:
+        default_connection.creation.create_test_db = original_create_test_db

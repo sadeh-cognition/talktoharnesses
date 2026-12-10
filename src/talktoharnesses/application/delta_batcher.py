@@ -14,7 +14,6 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from uuid import UUID
 
 from talktoharnesses.domain.events import ConversationEvent
@@ -47,14 +46,12 @@ class DeltaBatcher:
         conversation_id: UUID,
         flush: FlushFn,
         interval_ms: float = 50.0,
-        clock: Callable[[], datetime] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._conversation_id = conversation_id
         self._flush = flush
         self._interval = interval_ms / 1000.0
-        self._clock = clock or (lambda: datetime.now(UTC))
         self._monotonic = monotonic
         self._sleep = sleep
         self._pending = _Pending()

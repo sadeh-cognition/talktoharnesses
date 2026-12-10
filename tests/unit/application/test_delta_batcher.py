@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import logging
 from collections.abc import Sequence
@@ -59,6 +60,7 @@ class _FakeTimer:
     def __init__(self) -> None:
         self.now = 1.0
         self._waiters: list[tuple[float, asyncio.Future[None]]] = []
+        self._waiter_added = asyncio.Event()
 
     def monotonic(self) -> float:
         return self.now
@@ -70,22 +72,42 @@ class _FakeTimer:
         future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         entry = (self.now + delay, future)
         self._waiters.append(entry)
+        self._waiter_added.set()
         try:
             await future
         finally:
             if entry in self._waiters:
                 self._waiters.remove(entry)
+            if not self._waiters:
+                self._waiter_added.clear()
 
-    async def settle(self) -> None:
-        for _ in range(5):
-            await asyncio.sleep(0)
+    async def wait_until_idle(self, task: asyncio.Task[None] | None) -> None:
+        """Wait until ``task`` finishes or parks inside :meth:`sleep`."""
+        if task is None or task.done() or any(not future.done() for _, future in self._waiters):
+            return
+        waiter_task = asyncio.create_task(self._waiter_added.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {task, waiter_task},
+                timeout=2.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            assert done, "batcher task neither completed nor parked in sleep"
+        finally:
+            waiter_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await waiter_task
 
-    async def advance(self, seconds: float) -> None:
+    async def advance(self, seconds: float, task: asyncio.Task[None] | None) -> None:
         self.now += seconds
+        woke = False
         for wake_at, future in list(self._waiters):
             if wake_at <= self.now and not future.done():
                 future.set_result(None)
-        await self.settle()
+                woke = True
+        if woke:
+            self._waiter_added.clear()
+        await self.wait_until_idle(task)
 
 
 class _Stream:
@@ -129,6 +151,12 @@ class _Stream:
             base_version=base_version, state=self._state, events=events, force=force
         )
 
+    async def settle(self) -> None:
+        await self.timer.wait_until_idle(self.batcher._task)
+
+    async def advance(self, seconds: float) -> None:
+        await self.timer.advance(seconds, self.batcher._task)
+
 
 _WINDOW_MS = 50.0
 _INSIDE_WINDOW = 0.01
@@ -141,7 +169,7 @@ async def test_first_event_after_a_quiet_spell_is_flushed_at_once() -> None:
     out the whole window before it was committed."""
     stream = _Stream(interval_ms=_WINDOW_MS)
     await stream.add("first")
-    await stream.timer.settle()
+    await stream.settle()
     assert stream.flushed == [["first"]]
     await stream.batcher.close()
 
@@ -156,7 +184,7 @@ async def test_a_flush_that_fails_at_once_keeps_its_batch_and_is_reported_here(
     stream = _Stream(interval_ms=_WINDOW_MS, failures=1)
     with caplog.at_level(logging.WARNING):
         await stream.add("first")
-        await stream.timer.settle()
+        await stream.settle()
         gc.collect()
         await asyncio.sleep(0)
     assert stream.flushed == []
@@ -174,26 +202,26 @@ async def test_a_flush_that_fails_at_once_keeps_its_batch_and_is_reported_here(
 async def test_events_inside_the_window_are_flushed_together_when_it_ends() -> None:
     stream = _Stream(interval_ms=_WINDOW_MS)
     await stream.add("first")
-    await stream.timer.settle()
+    await stream.settle()
     await stream.add("second")
     await stream.add("third")
-    await stream.timer.advance(_INSIDE_WINDOW)
+    await stream.advance(_INSIDE_WINDOW)
     # Still inside the window the first flush opened: one transaction per window.
     assert stream.flushed == [["first"]]
-    await stream.timer.advance(_WINDOW_S)
+    await stream.advance(_WINDOW_S)
     assert stream.flushed == [["first"], ["second", "third"]]
 
     # That flush opened a window of its own.
     await stream.add("fourth")
-    await stream.timer.advance(_INSIDE_WINDOW)
+    await stream.advance(_INSIDE_WINDOW)
     assert stream.flushed == [["first"], ["second", "third"]]
-    await stream.timer.advance(_WINDOW_S)
+    await stream.advance(_WINDOW_S)
     assert stream.flushed == [["first"], ["second", "third"], ["fourth"]]
 
     # Quiet for a window: the next event goes out at once again.
-    await stream.timer.advance(_WINDOW_S + _INSIDE_WINDOW)
+    await stream.advance(_WINDOW_S + _INSIDE_WINDOW)
     await stream.add("fifth")
-    await stream.timer.settle()
+    await stream.settle()
     assert stream.flushed[3:] == [["fifth"]]
     await stream.batcher.close()
 
@@ -203,7 +231,7 @@ async def test_events_added_together_after_a_quiet_spell_share_the_first_flush()
     stream = _Stream(interval_ms=_WINDOW_MS)
     await stream.add("started")
     await stream.add("first delta")
-    await stream.timer.settle()
+    await stream.settle()
     assert stream.flushed == [["started", "first delta"]]
     await stream.batcher.close()
 
@@ -214,9 +242,9 @@ async def test_a_forced_flush_opens_a_window_for_what_follows() -> None:
     await stream.add("terminal", force=True)
     assert stream.flushed == [["terminal"]]
     await stream.add("after")
-    await stream.timer.advance(_INSIDE_WINDOW)
+    await stream.advance(_INSIDE_WINDOW)
     assert stream.flushed == [["terminal"]]
-    await stream.timer.advance(_WINDOW_S)
+    await stream.advance(_WINDOW_S)
     assert stream.flushed == [["terminal"], ["after"]]
     await stream.batcher.close()
 
@@ -227,8 +255,8 @@ async def test_a_failed_flush_is_retried_with_the_next_window_not_the_next_event
     with pytest.raises(RuntimeError, match="transient"):
         await stream.add("first", force=True)
     await stream.add("second")
-    await stream.timer.advance(_INSIDE_WINDOW)
+    await stream.advance(_INSIDE_WINDOW)
     assert stream.flushed == []
-    await stream.timer.advance(_WINDOW_S)
+    await stream.advance(_WINDOW_S)
     assert stream.flushed == [["first", "second"]]
     await stream.batcher.close()

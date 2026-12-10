@@ -11,9 +11,7 @@ lint:
 
 # Fast local root test suite (no coverage overhead, packaging excluded).
 test:
-	uv run pytest -n auto --maxprocesses=$(TEST_WORKERS) --dist=worksteal \
-		--ignore=tests/live --ignore=tests/performance --ignore=tests/test_packaging.py \
-		-q --tb=short
+	TTH_PYTEST_WORKERS=$(TEST_WORKERS) bash scripts/ci/run.sh test
 
 test-cov:
 	TTH_PYTEST_WORKERS=$(TEST_WORKERS) bash scripts/ci/run.sh coverage

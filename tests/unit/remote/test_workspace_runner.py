@@ -280,18 +280,38 @@ def test_setup_environment_defaults() -> None:
     assert env["TTH_HARNESS_KIND"] == "grok"
 
 
+def _wait_for_path(path: Path, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        assert time.monotonic() < deadline, f"timed out waiting for {path}"
+        time.sleep(0.01)
+
+
 def test_concurrent_runs_serialize_on_the_state_lock(repo: Path, state: Path) -> None:
-    _write_setup(repo, "sleep 0.05\necho done\n")
+    entered = repo / "entered"
+    release = repo / "release"
+    _write_setup(
+        repo,
+        f"touch {entered}\nwhile [ ! -f {release} ]; do sleep 0.01; done\necho done\n",
+    )
     results: list[Result] = []
 
     def worker() -> None:
         results.append(_run_subprocess(repo, state))
 
-    threads = [threading.Thread(target=worker) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    first = threading.Thread(target=worker)
+    second = threading.Thread(target=worker)
+    first.start()
+    try:
+        _wait_for_path(entered)
+        second.start()
+        time.sleep(0.15)
+        assert second.is_alive(), "second run did not wait on the state lock"
+    finally:
+        release.touch()
+        first.join(timeout=10)
+        if second.is_alive():
+            second.join(timeout=10)
 
     phases = sorted(str(result[2][-1]["phase"]) for result in results)
     # One run did the work; the other waited for the lock and then skipped.
@@ -301,24 +321,72 @@ def test_concurrent_runs_serialize_on_the_state_lock(repo: Path, state: Path) ->
 def test_kinds_sharing_a_directory_take_turns(repo: Path, tmp_path: Path) -> None:
     """Each kind has its own state directory; the working directory's lock still
     keeps two kinds' scripts from running in it at once."""
-    _write_setup(repo, "mkdir running || exit 9\nsleep 0.05\nrmdir running\n")
+    entered = repo / "entered"
+    release = repo / "release"
+    _write_setup(
+        repo,
+        "mkdir running || exit 9\n"
+        f"if [ ! -f {entered} ]; then touch {entered}; "
+        f"while [ ! -f {release} ]; do sleep 0.01; done; fi\n"
+        "rmdir running\n",
+    )
     results: list[Result] = []
 
     def worker(kind_state: Path) -> None:
         results.append(_run_subprocess(repo, kind_state))
 
-    threads = [
-        threading.Thread(target=worker, args=(tmp_path / f"state-{kind}",))
-        for kind in ("codex", "claude")
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    first = threading.Thread(target=worker, args=(tmp_path / "state-codex",))
+    second = threading.Thread(target=worker, args=(tmp_path / "state-claude",))
+    first.start()
+    try:
+        _wait_for_path(entered)
+        second.start()
+        time.sleep(0.15)
+        assert second.is_alive(), "second kind did not wait on the directory lock"
+    finally:
+        release.touch()
+        first.join(timeout=10)
+        if second.is_alive():
+            second.join(timeout=10)
 
     # Both kinds ran (neither has the other's stamp), one after the other.
     assert sorted(result[0] for result in results) == [0, 0]
     assert [str(result[2][-1]["phase"]) for result in results] == ["end", "end"]
+
+
+def test_parse_proc_stat_handles_parens_and_malformed_lines() -> None:
+    assert workspace_runner._parse_proc_stat("42 (my (weird) proc) S 1 99 99") == ("S", 99)
+    assert workspace_runner._parse_proc_stat("42 (sleep) Z 1 99 99") == ("Z", 99)
+    assert workspace_runner._parse_proc_stat("malformed") is None
+    assert workspace_runner._parse_proc_stat("42 (cmd) S 1 notanint") is None
+
+
+def test_has_live_proc_member_ignores_zombies_and_handles_errors(tmp_path: Path) -> None:
+    proc = tmp_path / "proc"
+    (proc / "10").mkdir(parents=True)
+    (proc / "10" / "stat").write_text("10 (sleep) Z 1 500 500\n")
+    (proc / "11").mkdir()
+    (proc / "11" / "stat").write_text("11 (dead) X 1 500 500\n")
+    (proc / "12").mkdir()
+    (proc / "12" / "stat").write_text("12 (other) S 1 999 999\n")
+    (proc / "self").mkdir()
+
+    assert workspace_runner._has_live_proc_member(500, proc_root=proc) is False
+
+    (proc / "13").mkdir()
+    (proc / "13" / "stat").write_text("13 (child (sub)) S 1 500 500\n")
+    assert workspace_runner._has_live_proc_member(500, proc_root=proc) is True
+
+    # Missing or unreadable /proc conservatively reports the group alive.
+    assert workspace_runner._has_live_proc_member(500, proc_root=tmp_path / "absent") is True
+
+
+def test_group_alive_handles_killpg_permission_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _deny(_pgid: int, _sig: int) -> None:
+        raise PermissionError("not permitted")
+
+    monkeypatch.setattr(workspace_runner.os, "killpg", _deny)
+    assert workspace_runner._group_alive(12345) is True
 
 
 def test_lock_timeout_when_another_kind_holds_the_directory(

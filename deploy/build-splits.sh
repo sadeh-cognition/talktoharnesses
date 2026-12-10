@@ -16,5 +16,9 @@ shift || true
 # bake only reads build contexts below the working directory without extra
 # --allow flags, so run it from the repo root whatever directory invoked us.
 cd "${REPO_ROOT}"
+bake_args=(-f docker-bake.hcl)
+if [[ "${GHA_CACHE:-0}" == "1" ]]; then
+  bake_args+=(--load)
+fi
 TAG="${TAG}" HOST_UID="$(id -u)" HOST_GID="$(id -g)" \
-    docker buildx bake -f docker-bake.hcl "${@:-split}" gateway
+    docker buildx bake "${bake_args[@]}" "${@:-split}" gateway

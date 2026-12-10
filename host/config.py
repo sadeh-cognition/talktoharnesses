@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -130,3 +131,34 @@ def resolve_database(environ: Mapping[str, str], *, base_dir: Path) -> dict[str,
 
 def resolve_token_ttl(environ: Mapping[str, str]) -> timedelta:
     return timedelta(days=positive_int(environ, "TALKTOHARNESSES_TOKEN_TTL_DAYS", 30))
+
+
+@dataclass(frozen=True)
+class HostConfig:
+    """Resolved runtime settings for ``host.settings``."""
+
+    debug: bool
+    secret_key: str
+    jwt_signing_key: str
+    token_ttl: timedelta
+    allowed_hosts: list[str]
+    database: dict[str, Any]
+
+
+def load_host_config(environ: Mapping[str, str], *, base_dir: Path) -> HostConfig:
+    """Resolve all Django host settings from ``environ`` without side effects."""
+    debug = environ.get("TTH_DEBUG", "1") == "1"
+    return HostConfig(
+        debug=debug,
+        secret_key=resolve_secret(environ, "TTH_SECRET_KEY", DEFAULT_SECRET_KEY, debug=debug),
+        jwt_signing_key=resolve_secret(
+            environ, "TALKTOHARNESSES_JWT_SIGNING_KEY", DEFAULT_JWT_SIGNING_KEY, debug=debug
+        ),
+        token_ttl=resolve_token_ttl(environ),
+        allowed_hosts=[
+            host.strip()
+            for host in environ.get("TTH_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
+            if host.strip()
+        ],
+        database=resolve_database(environ, base_dir=base_dir),
+    )

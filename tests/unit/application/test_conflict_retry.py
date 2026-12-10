@@ -30,15 +30,13 @@ from talktoharnesses.domain.transitions import start_turn, submit_turn
 
 
 @pytest.fixture(autouse=True)
-def _no_conflict_sleep(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
-    """Skip real backoff sleeps except in the test that verifies the backoff schedule."""
-    if request.node.name == "test_retry_backs_off_like_the_command_processor":
-        return
+def _no_conflict_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip real backoff sleeps; tests asserting the schedule patch ``asyncio.sleep`` themselves."""
 
-    def _no_backoff(_attempt: int) -> float:
-        return 0.0
+    async def _no_sleep(_seconds: float) -> None:
+        return None
 
-    monkeypatch.setattr(conflict_retry, "conflict_backoff", _no_backoff)
+    monkeypatch.setattr(conflict_retry.asyncio, "sleep", _no_sleep)
 
 
 def _now() -> datetime:

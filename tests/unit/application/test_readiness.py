@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -279,6 +280,24 @@ class _CountingFailAdapter(_FailAdapter):
         return await super().probe(config)
 
 
+def _record_sleeps_until(
+    stop_when: Callable[[], bool],
+) -> tuple[list[float], asyncio.Event, Callable[[float], Awaitable[None]]]:
+    """Record sleep delays and park once ``stop_when`` holds until monitor shutdown cancels it."""
+    sleeps: list[float] = []
+    reached = asyncio.Event()
+    park = asyncio.Event()
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        if stop_when():
+            reached.set()
+            await park.wait()
+        await asyncio.sleep(0)
+
+    return sleeps, reached, fake_sleep
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "lapsed_for",
@@ -297,15 +316,7 @@ async def test_failing_refreshes_wait_between_passes(
     await persistence.create_harness(harness)
     registry = AdapterRegistry()
     registry.register(HarnessKind.GROK, lambda: _CountingFailAdapter())  # type: ignore[arg-type, return-value]
-    sleeps: list[float] = []
-    enough = asyncio.Event()
-
-    async def fake_sleep(delay: float) -> None:
-        sleeps.append(delay)
-        if len(sleeps) >= 3:
-            enough.set()
-            await asyncio.Future()
-        await asyncio.sleep(0)
+    sleeps, enough, fake_sleep = _record_sleeps_until(lambda: len(sleeps) >= 3)
 
     monitor = ReadinessProbeMonitor(persistence, registry, clock, sleep=fake_sleep)
     # An earlier success whose freshness has lapsed, or is about to.
@@ -330,8 +341,7 @@ async def test_a_refresh_that_succeeds_waits_for_the_next_deadline() -> None:
     harness = _harness()
     await persistence.create_harness(harness)
     probes = 0
-    sleeps: list[float] = []
-    waiting_for_next = asyncio.Event()
+    sleeps, waiting_for_next, fake_sleep = _record_sleeps_until(lambda: probes >= 3)
 
     class _Recovering(_OkAdapter):
         async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
@@ -340,13 +350,6 @@ async def test_a_refresh_that_succeeds_waits_for_the_next_deadline() -> None:
             if probes < 3:
                 raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "probe failed")
             return await super().probe(config)
-
-    async def fake_sleep(delay: float) -> None:
-        sleeps.append(delay)
-        if probes >= 3:
-            waiting_for_next.set()
-            await asyncio.Future()
-        await asyncio.sleep(0)
 
     registry = AdapterRegistry()
     registry.register(HarnessKind.GROK, lambda: _Recovering())  # type: ignore[arg-type, return-value]
