@@ -55,14 +55,24 @@ def _status(
         problem = credentials.missing()
     elif problem is None:
         try:
-            _read(kind, credentials)
-        except MissingLogin:
-            problem = credentials.missing()
-        except (OSError, ValueError):
+            if credentials.api_keys:
+                _read_api_keys(kind, credentials.api_keys)
+        except ValueError:
             unsupported = True
-            source = file_source if credentials.auth_file else "api_key"
+            source = "api_key"
         else:
-            source = "api_key" if credentials.api_keys else file_source
+            if credentials.auth_file:
+                try:
+                    _read(kind, credentials)
+                except MissingLogin:
+                    problem = credentials.missing()
+                except (OSError, ValueError):
+                    unsupported = True
+                    source = file_source
+                else:
+                    source = "api_key" if credentials.api_keys else file_source
+            else:
+                source = "api_key"
     state: CredentialState = "authenticated" if source else "unauthenticated"
     reason: CredentialReason | None = None
     message: str | None = None
@@ -85,6 +95,11 @@ def _status(
         can_sign_in=config.managed_logins_for(kind, environ) is not None,
         has_managed_login=has_managed_login,
     )
+
+
+def _read_api_keys(kind: HarnessKind, api_keys: dict[str, str]) -> None:
+    """Validate API key environment variables in memory without touching disk."""
+    CredentialVault(kind=kind, seed="", auth_file=None, api_keys=api_keys).snapshot()
 
 
 def _read(kind: HarnessKind, credentials: HostCredentials) -> None:

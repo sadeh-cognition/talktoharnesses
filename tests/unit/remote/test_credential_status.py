@@ -115,9 +115,12 @@ def test_an_api_key_is_used_over_a_login_and_a_configured_file_is_named(tmp_path
     assert (claude.state, claude.source) == ("authenticated", "api_key")
 
 
-def test_unsupported_api_key_without_auth_file_reports_api_key_source(tmp_path: Path) -> None:
+def test_unsupported_api_key_reports_api_key_source_with_or_without_auth_file(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
     environ = {
-        "HOME": str(tmp_path / "home"),
+        "HOME": str(home),
         "TTH_SANDBOX_ENV_OPENCODE": "CUSTOM_API_KEY",
         "CUSTOM_API_KEY": "sk-custom",
     }
@@ -126,5 +129,24 @@ def test_unsupported_api_key_without_auth_file_reports_api_key_source(tmp_path: 
     assert (opencode.state, opencode.source, opencode.reason) == (
         "unknown",
         "api_key",
+        "unsupported_login",
+    )
+
+    # Even when a valid login file also exists, an unsupported API key fails first
+    # inside CredentialVault.snapshot() and must be attributed to api_key.
+    _write(home / ".local" / "share" / "opencode" / "auth.json", {"openai": {"key": "sk-openai"}})
+    opencode_with_file = _statuses(environ)[HarnessKind.OPENCODE]
+    assert (opencode_with_file.state, opencode_with_file.source, opencode_with_file.reason) == (
+        "unknown",
+        "api_key",
+        "unsupported_login",
+    )
+
+    # Conversely, when the API key is valid and the login file is unreadable, blame the file.
+    _write(home / ".claude" / ".credentials.json", "not json")
+    claude = _statuses({"HOME": str(home), "ANTHROPIC_API_KEY": "sk-ant"})[HarnessKind.CLAUDE]
+    assert (claude.state, claude.source, claude.reason) == (
+        "unknown",
+        "host_login",
         "unsupported_login",
     )
