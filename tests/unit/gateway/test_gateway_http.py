@@ -620,7 +620,7 @@ async def test_a_hook_that_raises_denies_instead_of_forwarding(
     await proxy.requestheaders(request)
     assert request.response is not None and request.response.status_code == 403
     assert json.loads(request.response.content or b"")["error"] == "gateway_error"
-    assert request.metadata.get("tth_route") is server._DENIED_ROUTE
+    assert request.metadata.get("tth_route") is server._StaticRoute.DENIED
     # A denial whose recording fails stays the same denial.
     monkeypatch.undo()
     proxy.config = proxy.config.model_copy(

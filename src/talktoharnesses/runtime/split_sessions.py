@@ -433,7 +433,7 @@ class SplitSessions:
                 "conversation %s: leaving its turn running on the split for a reattach",
                 conversation_id,
             )
-            managed.begin_detach()
+            managed.begin_close()
             try:
                 await asyncio.wait_for(adapter.detach(), self._policy.graceful_close_timeout)
             except Exception:  # noqa: BLE001

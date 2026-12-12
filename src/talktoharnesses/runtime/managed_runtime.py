@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
-from typing import Protocol, runtime_checkable
+from typing import Protocol
 from uuid import UUID
 
 from talktoharnesses.domain.models import LaunchSnapshot, ProcessRecord
@@ -27,7 +27,6 @@ class RuntimePhase(Enum):
 
     ACTIVE = "active"
     CLOSING = "closing"
-    DETACHING = "detaching"
     CLOSED = "closed"
 
 
@@ -36,34 +35,25 @@ class SessionCloseAction(StrEnum):
     REAP = "reap"
 
 
-@dataclass(frozen=True, slots=True)
-class TeardownDisposition:
-    """Explicit teardown instructions replacing ad hoc boolean matrices."""
+class TeardownDisposition(Enum):
+    """Closed set of valid teardown instructions (eliminates invalid boolean states)."""
 
-    close_adapter: bool
-    terminate_process: bool = True
+    AFTER_CLOSE = (False, True)
+    DETACH_SPLIT = (False, False)
+    FORCE_ABORT = (True, True)
 
+    @property
+    def close_adapter(self) -> bool:
+        return self.value[0]
 
-TEARDOWN_AFTER_CLOSE = TeardownDisposition(close_adapter=False, terminate_process=True)
-TEARDOWN_DETACH_SPLIT = TeardownDisposition(close_adapter=False, terminate_process=False)
-TEARDOWN_FORCE_ABORT = TeardownDisposition(close_adapter=True, terminate_process=True)
-
-
-@runtime_checkable
-class RemoteTimeoutAdapter(Protocol):
-    """Adapters that manage their own split-side probe/start timeout budgets."""
-
-    remote: bool
+    @property
+    def terminate_process(self) -> bool:
+        return self.value[1]
 
 
-@runtime_checkable
-class RedactingAdapter(Protocol):
-    def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None: ...
-
-
-@runtime_checkable
-class ProbeLaunchAdapter(Protocol):
-    def last_probe_launch(self) -> LaunchSnapshot | None: ...
+TEARDOWN_AFTER_CLOSE = TeardownDisposition.AFTER_CLOSE
+TEARDOWN_DETACH_SPLIT = TeardownDisposition.DETACH_SPLIT
+TEARDOWN_FORCE_ABORT = TeardownDisposition.FORCE_ABORT
 
 
 class SupervisedProcess(Protocol):
@@ -123,7 +113,7 @@ class ManagedRuntime:
 
     @property
     def closing(self) -> bool:
-        return self.phase in {RuntimePhase.CLOSING, RuntimePhase.DETACHING}
+        return self.phase is RuntimePhase.CLOSING
 
     @property
     def closed(self) -> bool:
@@ -134,13 +124,6 @@ class ManagedRuntime:
         if self.phase is not RuntimePhase.ACTIVE:
             return False
         self.phase = RuntimePhase.CLOSING
-        return True
-
-    def begin_detach(self) -> bool:
-        """Transition ACTIVE -> DETACHING; returns False if already leaving."""
-        if self.phase is not RuntimePhase.ACTIVE:
-            return False
-        self.phase = RuntimePhase.DETACHING
         return True
 
     def mark_closed(self) -> bool:

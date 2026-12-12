@@ -172,11 +172,14 @@ def _own(
     from talktoharnesses.application.worker_coordinator import _OwnedConversation
 
     coordinator._worker_id = worker_id
-    coordinator._lifecycle = coordinator._lifecycle.heartbeat_ok()
+    coordinator._lease_healthy = True
+    coordinator._heartbeat_healthy = True
     coordinator._processor.initialize_worker(worker_id)
     fence = 1
     # MemoryPersistence ownership checks use wall-clock now(), not the coordinator clock.
-    persistence.ownership[conversation_id] = (
+    from talktoharnesses.application.persistence import ConversationLease
+
+    persistence.ownership[conversation_id] = ConversationLease(
         worker_id,
         fence,
         datetime.now(UTC) + timedelta(hours=1),
@@ -217,7 +220,11 @@ async def test_a_restart_under_the_dead_workers_id_recovers_its_conversations() 
     """
     persistence = MemoryPersistence()
     cid, _, _ = _seed_live_state(persistence)
-    persistence.ownership[cid] = ("worker-a", 1, datetime.now(UTC) + timedelta(seconds=30))
+    from talktoharnesses.application.persistence import ConversationLease
+
+    persistence.ownership[cid] = ConversationLease(
+        "worker-a", 1, datetime.now(UTC) + timedelta(seconds=30)
+    )
     persistence.worker_leases["sqlite-supervisor"] = {
         "worker_id": "worker-a",
         "expires_at": datetime.now(UTC) + timedelta(seconds=30),
@@ -570,22 +577,25 @@ async def test_handoff_fallback_without_binding_fails_attempt() -> None:
         turn_id=turn_id,
         worker_id="worker-a",
         fence=fence,
-        trigger=RecoveryTrigger.STARTUP.value,
-        observed_delivery_phase=ObservedDeliveryPhase.NONE.value,
-        action=RecoveryAction.HANDOFF_FALLBACK.value,
+        trigger=RecoveryTrigger.STARTUP,
+        observed_delivery_phase=ObservedDeliveryPhase.NONE,
+        action=RecoveryAction.HANDOFF_FALLBACK,
         result=None,
-        reason_code=RecoveryReasonCode.RECOVERY_FALLBACK.value,
+        reason_code=RecoveryReasonCode.RECOVERY_FALLBACK,
         started_at=_now(),
         completed_at=None,
     )
     runtime.recovery_handoff_fallback = AsyncMock()  # type: ignore[method-assign]
     # Force handoff path directly: no binding => failed attempt.
     state = await persistence.get_worker_snapshot(cid)
-    from talktoharnesses.application.recovery import HandoffFallbackPlan
+    from talktoharnesses.application.recovery import RecoveryDecision, RecoveryDecisionKind
 
-    await coordinator._apply_plan(
+    await coordinator._executor.apply_decision(
         state,
-        HandoffFallbackPlan(
+        RecoveryDecision(
+            kind=RecoveryDecisionKind.HANDOFF_FALLBACK,
+            action=RecoveryAction.HANDOFF_FALLBACK,
+            reason_code=RecoveryReasonCode.RECOVERY_FALLBACK,
             observed_delivery_phase=ObservedDeliveryPhase.NONE,
             command_id=command_id,
             turn_id=turn_id,
@@ -659,11 +669,11 @@ async def test_apply_no_action_and_reclaim_complete_attempts() -> None:
         turn_id=turn_id,
         worker_id="worker-a",
         fence=fence,
-        trigger=RecoveryTrigger.STARTUP.value,
-        observed_delivery_phase=ObservedDeliveryPhase.NONE.value,
-        action=RecoveryAction.NO_ACTION.value,
+        trigger=RecoveryTrigger.STARTUP,
+        observed_delivery_phase=ObservedDeliveryPhase.NONE,
+        action=RecoveryAction.NO_ACTION,
         result=None,
-        reason_code=RecoveryReasonCode.NO_ACTION.value,
+        reason_code=RecoveryReasonCode.NO_ACTION,
         started_at=_now(),
         completed_at=None,
     )
@@ -697,11 +707,11 @@ async def test_handoff_fallback_failure_when_candidate_rejected() -> None:
         turn_id=None,
         worker_id="worker-a",
         fence=fence,
-        trigger=RecoveryTrigger.STARTUP.value,
-        observed_delivery_phase=ObservedDeliveryPhase.NONE.value,
-        action=RecoveryAction.HANDOFF_FALLBACK.value,
+        trigger=RecoveryTrigger.STARTUP,
+        observed_delivery_phase=ObservedDeliveryPhase.NONE,
+        action=RecoveryAction.HANDOFF_FALLBACK,
         result=None,
-        reason_code=RecoveryReasonCode.RECOVERY_FALLBACK.value,
+        reason_code=RecoveryReasonCode.RECOVERY_FALLBACK,
         started_at=_now(),
         completed_at=None,
     )
@@ -770,7 +780,7 @@ async def test_release_undelivered_claims_and_worker_lease_lost() -> None:
 
     coordinator._owned[cid] = _OwnedConversation(fence=fence)
     await coordinator._on_worker_lease_lost()
-    assert coordinator._lifecycle.lease_healthy is False
+    assert coordinator._lease_healthy is False
     assert cid not in coordinator.owned_fences
     # Turns in flight are let go of before anything is closed, all in one go.
     assert calls == ["detach", "close_all"]
@@ -906,7 +916,7 @@ async def test_a_drain_stops_recovery_between_batches() -> None:
     persistence.claim_expired_conversations = claim  # type: ignore[method-assign]
 
     async def shutdown_begins(*args: object, **kwargs: object) -> None:
-        coordinator._lifecycle = coordinator._lifecycle.begin_drain()
+        coordinator._draining = True
 
     coordinator._recover_without_sandbox = shutdown_begins  # type: ignore[method-assign]
 

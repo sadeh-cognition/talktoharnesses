@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
-import json
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated, Any, Generic, Literal, TypedDict, TypeVar, cast
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import (
     BaseModel,
     Field,
     SerializerFunctionWrapHandler,
-    TypeAdapter,
-    field_validator,
     model_serializer,
     model_validator,
 )
@@ -44,14 +41,72 @@ from tth_types.harness import StructuredQuestionPayload as StructuredQuestionPay
 from tth_types.harness import VersionAdvisory as VersionAdvisory
 from tth_types.harness import limit_tool_name as limit_tool_name
 from tth_types.harness import limit_tool_output_tail as limit_tool_output_tail
-from tth_types.sandbox import CommandGuardCoverage, SandboxPolicyRef, command_guard_coverage
 from tth_types.usage import SessionUsageTotals as SessionUsageTotals
 
 from talktoharnesses.domain._base import FROZEN, UtcDateTime
+from talktoharnesses.domain.approval_rules import (
+    AnyActionMatcher as AnyActionMatcher,
+)
+from talktoharnesses.domain.approval_rules import (
+    ApprovalMatcher as ApprovalMatcher,
+)
+from talktoharnesses.domain.approval_rules import (
+    ApprovalRule as ApprovalRule,
+)
+from talktoharnesses.domain.approval_rules import (
+    ApprovalRuleInput as ApprovalRuleInput,
+)
+from talktoharnesses.domain.approval_rules import (
+    ApprovalRuleProjection as ApprovalRuleProjection,
+)
+from talktoharnesses.domain.approval_rules import (
+    ApprovalRuleScope as ApprovalRuleScope,
+)
+from talktoharnesses.domain.approval_rules import (
+    BlanketNetworkMatcher as BlanketNetworkMatcher,
+)
+from talktoharnesses.domain.approval_rules import (
+    CommandPrefixMatcher as CommandPrefixMatcher,
+)
+from talktoharnesses.domain.approval_rules import (
+    ConversationRuleScope as ConversationRuleScope,
+)
+from talktoharnesses.domain.approval_rules import (
+    ExactArgvMatcher as ExactArgvMatcher,
+)
+from talktoharnesses.domain.approval_rules import (
+    ExactPathMatcher as ExactPathMatcher,
+)
+from talktoharnesses.domain.approval_rules import (
+    ExecutableRuleScope as ExecutableRuleScope,
+)
+from talktoharnesses.domain.approval_rules import (
+    HarnessInstanceRuleScope as HarnessInstanceRuleScope,
+)
+from talktoharnesses.domain.approval_rules import (
+    InteractionAuditProjection as InteractionAuditProjection,
+)
+from talktoharnesses.domain.approval_rules import (
+    InteractionResolutionInput as InteractionResolutionInput,
+)
+from talktoharnesses.domain.approval_rules import (
+    McpServerMatcher as McpServerMatcher,
+)
+from talktoharnesses.domain.approval_rules import (
+    PrincipalGlobalRuleScope as PrincipalGlobalRuleScope,
+)
+from talktoharnesses.domain.approval_rules import (
+    RecursiveDirectoryMatcher as RecursiveDirectoryMatcher,
+)
+from talktoharnesses.domain.approval_rules import (
+    SubjectRuleScope as SubjectRuleScope,
+)
+from talktoharnesses.domain.approval_rules import (
+    UserRuleScope as UserRuleScope,
+)
 from talktoharnesses.domain.enums import (
+    TERMINAL_COMMAND_STATUSES,
     ActivityStatus,
-    ApprovalDecision,
-    ApprovalRuleDecision,
     CommandKind,
     CommandStatus,
     ConversationStatus,
@@ -61,8 +116,79 @@ from talktoharnesses.domain.enums import (
     InteractionStatus,
     MessageRole,
     ProcessStatus,
-    ToolOutcome,
     TurnStatus,
+)
+from talktoharnesses.domain.projections import (
+    ActivityProjection as ActivityProjection,
+)
+from talktoharnesses.domain.projections import (
+    BindingProjection as BindingProjection,
+)
+from talktoharnesses.domain.projections import (
+    CommandProjection as CommandProjection,
+)
+from talktoharnesses.domain.projections import (
+    ConversationDetail as ConversationDetail,
+)
+from talktoharnesses.domain.projections import (
+    ConversationSearchHit as ConversationSearchHit,
+)
+from talktoharnesses.domain.projections import (
+    ConversationShell as ConversationShell,
+)
+from talktoharnesses.domain.projections import (
+    ConversationSnapshot as ConversationSnapshot,
+)
+from talktoharnesses.domain.projections import (
+    ErrorProjection as ErrorProjection,
+)
+from talktoharnesses.domain.projections import (
+    HarnessProbeProjection as HarnessProbeProjection,
+)
+from talktoharnesses.domain.projections import (
+    HarnessProjection as HarnessProjection,
+)
+from talktoharnesses.domain.projections import (
+    InteractionProjection as InteractionProjection,
+)
+from talktoharnesses.domain.projections import (
+    InteractionResolutionResult as InteractionResolutionResult,
+)
+from talktoharnesses.domain.projections import (
+    MessageProjection as MessageProjection,
+)
+from talktoharnesses.domain.projections import (
+    Page as Page,
+)
+from talktoharnesses.domain.projections import (
+    PlanProjection as PlanProjection,
+)
+from talktoharnesses.domain.projections import (
+    ReadinessProjection as ReadinessProjection,
+)
+from talktoharnesses.domain.projections import (
+    RetentionPolicyProjection as RetentionPolicyProjection,
+)
+from talktoharnesses.domain.projections import (
+    RetentionPreviewProjection as RetentionPreviewProjection,
+)
+from talktoharnesses.domain.projections import (
+    SearchSnippet as SearchSnippet,
+)
+from talktoharnesses.domain.projections import (
+    SubmitTurnResult as SubmitTurnResult,
+)
+from talktoharnesses.domain.projections import (
+    SyncProjection as SyncProjection,
+)
+from talktoharnesses.domain.projections import (
+    TokenProjection as TokenProjection,
+)
+from talktoharnesses.domain.projections import (
+    ToolProjection as ToolProjection,
+)
+from talktoharnesses.domain.projections import (
+    TurnProjection as TurnProjection,
 )
 
 # ---------------------------------------------------------------------------
@@ -341,11 +467,7 @@ class Command(BaseModel):
         )
 
     def is_terminal(self) -> bool:
-        return self.status in {
-            CommandStatus.SETTLED,
-            CommandStatus.OUTCOME_UNKNOWN,
-            CommandStatus.COALESCED,
-        }
+        return self.status in TERMINAL_COMMAND_STATUSES
 
     def start_delivery(self, now: datetime, *, target_turn_id: UUID | None = None) -> Command:
         update: dict[str, Any] = {
@@ -374,15 +496,15 @@ class Command(BaseModel):
             update["lease_expires_at"] = None
         return self.model_copy(update=update)
 
-    def release_to_accepted(self, *, clear_delivery_started: bool = False) -> Command:
-        update: dict[str, Any] = {
-            "status": CommandStatus.ACCEPTED,
-            "worker_id": None,
-            "lease_expires_at": None,
-        }
-        if clear_delivery_started:
-            update["delivery_started_at"] = None
-        return self.model_copy(update=update)
+    def release_to_accepted(self) -> Command:
+        return self.model_copy(
+            update={
+                "status": CommandStatus.ACCEPTED,
+                "worker_id": None,
+                "lease_expires_at": None,
+                "delivery_started_at": None,
+            }
+        )
 
     def coalesce_into(self, target_command_id: UUID, *, target_turn_id: UUID) -> Command:
         return self.model_copy(
@@ -430,212 +552,6 @@ class PendingInteraction(BaseModel):
             )
             raise ValueError(msg)
         return self
-
-
-# ---------------------------------------------------------------------------
-# Persistent approval rules and audits
-# ---------------------------------------------------------------------------
-
-
-class ConversationRuleScope(BaseModel):
-    model_config = FROZEN
-
-    kind: Literal["conversation"] = "conversation"
-    conversation_id: UUID
-
-
-class HarnessInstanceRuleScope(BaseModel):
-    model_config = FROZEN
-
-    kind: Literal["harness_instance"] = "harness_instance"
-    harness_instance_id: UUID
-
-
-class ExecutableRuleScope(BaseModel):
-    model_config = FROZEN
-
-    kind: Literal["executable"] = "executable"
-    resolved_executable: str = Field(min_length=1)
-
-
-class SubjectRuleScope(BaseModel):
-    """Every conversation created with this ``approval_subject``: a client's
-    own name for whom the rule speaks, such as one of its users."""
-
-    model_config = FROZEN
-
-    kind: Literal["subject"] = "subject"
-    subject: str = Field(min_length=1)
-
-
-class UserRuleScope(BaseModel):
-    model_config = FROZEN
-
-    kind: Literal["user"] = "user"
-    user_id: str = Field(min_length=1)
-
-
-class PrincipalGlobalRuleScope(BaseModel):
-    model_config = FROZEN
-
-    kind: Literal["principal_global"] = "principal_global"
-
-
-ApprovalRuleScope = Annotated[
-    ConversationRuleScope
-    | HarnessInstanceRuleScope
-    | ExecutableRuleScope
-    | SubjectRuleScope
-    | UserRuleScope
-    | PrincipalGlobalRuleScope,
-    Field(discriminator="kind"),
-]
-
-
-class ExactArgvMatcher(BaseModel):
-    model_config = FROZEN
-
-    kind: Literal["exact_argv"] = "exact_argv"
-    argv: tuple[str, ...] = Field(min_length=1)
-
-
-class ExactPathMatcher(BaseModel):
-    model_config = FROZEN
-
-    kind: Literal["exact_path"] = "exact_path"
-    path: str = Field(min_length=1)
-    operation: FileOperation
-
-
-class RecursiveDirectoryMatcher(BaseModel):
-    model_config = FROZEN
-
-    kind: Literal["recursive_directory"] = "recursive_directory"
-    directory: str = Field(min_length=1)
-    operation: FileOperation
-
-
-class CommandPrefixMatcher(BaseModel):
-    """Every command whose words start with ``prefix``. A command using shell
-    control syntax (a pipe, list, substitution or redirection) never
-    matches: its later commands are not the prefix's."""
-
-    model_config = FROZEN
-
-    kind: Literal["command_prefix"] = "command_prefix"
-    prefix: tuple[str, ...] = Field(min_length=1)
-
-
-class AnyActionMatcher(BaseModel):
-    """Every approval request, whatever it asks for."""
-
-    model_config = FROZEN
-
-    kind: Literal["any"] = "any"
-
-
-class BlanketNetworkMatcher(BaseModel):
-    model_config = FROZEN
-
-    kind: Literal["blanket_network"] = "blanket_network"
-
-
-class McpServerMatcher(BaseModel):
-    """Every tool of one MCP server, by the name harnesses give its tools:
-    ``mcp__<server>__<tool>``."""
-
-    model_config = FROZEN
-
-    kind: Literal["mcp_server"] = "mcp_server"
-    server: str = Field(min_length=1)
-
-
-ApprovalMatcher = Annotated[
-    ExactArgvMatcher
-    | ExactPathMatcher
-    | RecursiveDirectoryMatcher
-    | CommandPrefixMatcher
-    | AnyActionMatcher
-    | BlanketNetworkMatcher
-    | McpServerMatcher,
-    Field(discriminator="kind"),
-]
-
-
-class ApprovalRuleInput(BaseModel):
-    """Shared create/replace approval-rule body (no server-owned identity fields)."""
-
-    model_config = FROZEN
-
-    decision: ApprovalRuleDecision
-    scope: ApprovalRuleScope
-    matcher: ApprovalMatcher
-
-    @field_validator("scope", mode="before")
-    @classmethod
-    def _scope(cls, value: object) -> ApprovalRuleScope:
-        encoded = value.model_dump_json() if isinstance(value, BaseModel) else json.dumps(value)
-        return cast(
-            ApprovalRuleScope,
-            TypeAdapter(ApprovalRuleScope).validate_json(encoded),
-        )
-
-    @field_validator("matcher", mode="before")
-    @classmethod
-    def _matcher(cls, value: object) -> ApprovalMatcher:
-        encoded = value.model_dump_json() if isinstance(value, BaseModel) else json.dumps(value)
-        return cast(
-            ApprovalMatcher,
-            TypeAdapter(ApprovalMatcher).validate_json(encoded),
-        )
-
-
-class ApprovalRule(BaseModel):
-    model_config = FROZEN
-
-    id: UUID = Field(default_factory=uuid4)
-    principal_id: str
-    decision: ApprovalRuleDecision
-    scope: ApprovalRuleScope
-    matcher: ApprovalMatcher
-    created_at: UtcDateTime
-    updated_at: UtcDateTime
-
-
-class ApprovalRuleProjection(BaseModel):
-    model_config = FROZEN
-
-    id: UUID
-    principal_id: str
-    decision: ApprovalRuleDecision
-    scope: ApprovalRuleScope
-    matcher: ApprovalMatcher
-    created_at: UtcDateTime
-    updated_at: UtcDateTime
-
-
-class InteractionAuditProjection(BaseModel):
-    """Immutable outcome snapshot for approvals and structured questions."""
-
-    model_config = FROZEN
-
-    id: UUID
-    principal_id: str
-    interaction_id: UUID
-    conversation_id: UUID
-    turn_id: UUID
-    kind: InteractionKind
-    decision: ApprovalDecision | None = None
-    answers: dict[str, Any] | None = None
-    automatic: bool = False
-    created_at: UtcDateTime
-    provider_kind: HarnessKind | None = None
-    provider_request_ids: dict[str, str] = Field(default_factory=dict)
-    deciding_rule_id: UUID | None = None
-    rule_decision: ApprovalRuleDecision | None = None
-    rule_scope: ApprovalRuleScope | None = None
-    rule_matcher: ApprovalMatcher | None = None
-    request_action: ApprovalAction | None = None
 
 
 class BackgroundActivity(BaseModel):
@@ -712,313 +628,10 @@ class UsageRecord(TurnUsageProjection):
     conversation_id: UUID
 
 
-# ---------------------------------------------------------------------------
-# API projections (shared Python / HTTP / SSE contracts)
-# ---------------------------------------------------------------------------
-
-
-T = TypeVar("T")
-
-
-class Page(BaseModel, Generic[T]):
-    """Keyset page shared by facade reads, HTTP JSON, and list endpoints."""
-
-    model_config = FROZEN
-
-    items: tuple[T, ...] = ()
-    next_cursor: str | None = None
-
-
-class ConversationShell(BaseModel):
-    model_config = FROZEN
-
-    id: UUID
-    title: str
-    status: ConversationStatus
-    harness_kind: HarnessKind | None = None
-    model: str | None = None
-    mode: str | None = None
-    has_pending_interactions: bool = False
-    pinned_at: UtcDateTime | None = None
-    archived_at: UtcDateTime | None = None
-    snoozed_until: UtcDateTime | None = None
-    updated_at: UtcDateTime
-    latest_activity_at: UtcDateTime | None = None
-
-
-class SearchSnippet(BaseModel):
-    model_config = FROZEN
-
-    text: str
-    matched_terms: tuple[str, ...] = ()
-
-
-class ConversationSearchHit(BaseModel):
-    model_config = FROZEN
-
-    conversation: ConversationShell
-    snippet: SearchSnippet | None = None
-
-
-class RetentionPolicyProjection(BaseModel):
-    model_config = FROZEN
-
-    months: int = Field(ge=1, le=120)
-    updated_at: UtcDateTime | None = None
-
-
-class RetentionPreviewProjection(BaseModel):
-    model_config = FROZEN
-
-    cutoff: UtcDateTime
-    soft_deleted_conversations: int
-    history_conversations: int
-    terminal_turns: int
-    waiting_turns: int
-
-
-class HarnessProjection(BaseModel):
-    model_config = FROZEN
-
-    id: UUID
-    owner_id: str
-    name: str
-    kind: HarnessKind
-    configuration: HarnessConfiguration
-    created_at: UtcDateTime
-
-
-class HarnessProbeProjection(BaseModel):
-    model_config = FROZEN
-
-    harness_id: UUID
-    capabilities: HarnessCapabilities
-    probed_at: UtcDateTime
-    version_advisory: VersionAdvisory | None = None
-
-
-class TurnProjection(BaseModel):
-    model_config = FROZEN
-
-    id: UUID
-    conversation_id: UUID | None = None
-    status: TurnStatus
-    user_message_id: UUID | None = None
-    command_id: UUID | None = None
-    created_at: UtcDateTime
-    started_at: UtcDateTime | None = None
-    completed_at: UtcDateTime | None = None
-    terminal_reason: str | None = None
-    # True for turns materialized from an import or fork's copied history,
-    # rather than turns this conversation ran itself.
-    copied: bool = False
-
-
-class MessageProjection(BaseModel):
-    model_config = FROZEN
-
-    id: UUID
-    turn_id: UUID
-    role: MessageRole
-    text: str = ""
-    sequence: int = 0
-    interrupted: bool = False
-    created_at: UtcDateTime
-    # Conversation-wide canonical order shared by messages and tools
-    # (``ToolProjection.order_index``). An imported or forked conversation's
-    # copied rows share one ``created_at``, so this preserves their order.
-    order_index: int = 0
-
-
-class ToolProjection(BaseModel):
-    model_config = FROZEN
-
-    id: UUID
-    turn_id: UUID
-    tool_name: str
-    arguments: dict[str, Any] = Field(default_factory=dict)
-    outcome: ToolOutcome = ToolOutcome.UNKNOWN
-    exit_status: int | None = None
-    paths: tuple[str, ...] = ()
-    output_tail: str = ""
-    # Conversation-wide canonical order shared with messages (``MessageProjection.order_index``).
-    order_index: int = 0
-
-
-class PlanProjection(BaseModel):
-    model_config = FROZEN
-
-    id: UUID
-    turn_id: UUID
-    items: tuple[PlanItem, ...] = ()
-
-
-class ActivityProjection(BaseModel):
-    model_config = FROZEN
-
-    id: UUID
-    conversation_id: UUID
-    parent_turn_id: UUID
-    parent_activity_id: UUID | None = None
-    status: ActivityStatus = ActivityStatus.RUNNING
-    title: str | None = None
-    summary: str | None = None
-    created_at: UtcDateTime
-    completed_at: UtcDateTime | None = None
-
-
-class CommandProjection(BaseModel):
-    model_config = FROZEN
-
-    id: UUID
-    kind: CommandKind
-    status: CommandStatus
-    target_turn_id: UUID | None = None
-    idempotency_key: str
-    created_at: UtcDateTime
-
-    @classmethod
-    def from_command(cls, command: Command) -> CommandProjection:
-        return cls(
-            id=command.id,
-            kind=command.kind,
-            status=command.status,
-            target_turn_id=command.target_turn_id,
-            idempotency_key=command.idempotency_key,
-            created_at=command.created_at,
-        )
-
-
-class InteractionResolutionResult(BaseModel):
-    """First-write-wins resolution outcome returned to facade/broker callers."""
-
-    model_config = FROZEN
-
-    answer: InteractionAnswer
-    command: CommandProjection | None = None
-    was_first_write: bool
-    audit: InteractionAuditProjection | None = None
-
-
-class InteractionProjection(BaseModel):
-    model_config = FROZEN
-
-    id: UUID
-    kind: InteractionKind
-    status: InteractionStatus
-    turn_id: UUID
-    request: InteractionRequestPayload
-    draft: dict[str, Any] | None = None
-    created_at: UtcDateTime
-
-
-class BindingProjection(TypedDict, total=False):
-    """The binding fields of a ``ConversationDetail``, spread into its constructor."""
-
-    harness_kind: HarnessKind | None
-    harness_id: UUID | None
-    model: str | None
-    mode: str | None
-    effort: str | None
-    service_tier: str | None
-    yolo: bool | None
-    sandbox_policy: SandboxPolicyRef | None
-    command_guard: CommandGuardCoverage
-
-
-class ConversationDetail(BaseModel):
-    model_config = FROZEN
-
-    conversation: Conversation
-    harness_kind: HarnessKind | None = None
-    # The harness the conversation was opened on. None when there is no binding,
-    # and on legacy bindings that never recorded one. The harness record itself
-    # may since have been deleted; the binding keeps the conversation runnable.
-    harness_id: UUID | None = None
-    model: str | None = None
-    mode: str | None = None
-    effort: str | None = None
-    service_tier: str | None = None
-    # The binding's approval policy, so a client resuming a conversation runs the
-    # turn under the policy the conversation was created with rather than one it
-    # has to supply itself.
-    yolo: bool | None = None
-    sandbox_policy: SandboxPolicyRef | None = None
-    command_guard: CommandGuardCoverage = "unavailable"
-    turns: tuple[TurnProjection, ...] = ()
-    messages: tuple[MessageProjection, ...] = ()
-    tools: tuple[ToolProjection, ...] = ()
-    plans: tuple[PlanProjection, ...] = ()
-    activity: tuple[ActivityProjection, ...] = ()
-    pending_interactions: tuple[InteractionProjection, ...] = ()
-    active_command: CommandProjection | None = None
-
-    @staticmethod
-    def binding_projection(
-        binding: ConversationHarnessBinding | None,
-    ) -> BindingProjection:
-        """The binding's fields as the detail publishes them.
-
-        Every persistence builds this detail, and each one projecting the same
-        binding field by field is how the projections drift apart.
-        """
-        if binding is None:
-            return {}
-        return {
-            "harness_kind": binding.kind,
-            "harness_id": binding.harness_instance_id,
-            "model": binding.configuration.model,
-            "mode": binding.configuration.mode,
-            "effort": binding.configuration.effort,
-            "service_tier": binding.configuration.service_tier,
-            "yolo": binding.configuration.yolo,
-            "sandbox_policy": binding.configuration.sandbox_policy,
-            "command_guard": command_guard_coverage(
-                binding.kind,
-                yolo=binding.configuration.yolo,
-                policy=binding.configuration.sandbox_policy,
-            ),
-        }
-
-
-class ConversationSnapshot(BaseModel):
-    model_config = FROZEN
-
-    sequence: int = Field(ge=0)
-    detail: ConversationDetail
-
-
-class SyncProjection(BaseModel):
-    model_config = FROZEN
-
-    sequence: int = Field(ge=0)
-
-
-class SubmitTurnResult(BaseModel):
-    model_config = FROZEN
-
-    command: CommandProjection
-    turn: TurnProjection
-
-
-class TokenProjection(BaseModel):
-    """Bearer token response. Never includes raw jti."""
-
-    model_config = FROZEN
-
-    token: str
-    expires_at: UtcDateTime
-
-
-class ErrorProjection(BaseModel):
-    model_config = FROZEN
-
-    code: str
-    message: str
-
-
-class ReadinessProjection(BaseModel):
-    model_config = FROZEN
-
-    ready: bool
-    reason: Literal["ready", "not_ready"]
+ConversationDetail.model_rebuild(
+    _types_namespace={
+        "Conversation": Conversation,
+        "ConversationHarnessBinding": ConversationHarnessBinding,
+    }
+)
+ConversationSnapshot.model_rebuild(_types_namespace={"ConversationDetail": ConversationDetail})

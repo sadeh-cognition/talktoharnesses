@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, Protocol
 
 import httpx
 from pydantic import BaseModel
@@ -30,6 +30,15 @@ from tth_types.sandbox import SandboxStatus
 
 from talktoharnesses.domain.errors import SandboxReplacementDeferred
 from talktoharnesses.remote import docker_ops, sandbox_auth, sandbox_rtk, sandbox_workspace
+from talktoharnesses.remote.container_spec import (
+    BindMountSpec as BindMountSpec,
+)
+from talktoharnesses.remote.container_spec import (
+    ContainerSpec as ContainerSpec,
+)
+from talktoharnesses.remote.container_spec import (
+    DisabledNetwork,
+)
 from talktoharnesses.remote.docker_ops import container_otlp_endpoint as _container_otlp_endpoint
 from talktoharnesses.remote.docker_ops import (
     ensure_docker_cli_available as ensure_docker_cli_available,
@@ -96,139 +105,6 @@ def _split_port_env(kind: HarnessKind) -> str:
 
 def security_options(kind: HarnessKind) -> list[str]:
     return ["no-new-privileges:true", *HARNESS_SANDBOX_SPECS[kind].extra_security_opts]
-
-
-@dataclass(frozen=True, slots=True)
-class BindMountSpec:
-    target: str
-    source: str
-    read_only: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class ContainerSpec:
-    """Single source of truth for creating and matching a split container."""
-
-    image: str
-    name: str
-    environment: Mapping[str, str]
-    volumes: Mapping[str, str]
-    binds: tuple[BindMountSpec, ...]
-    security_opts: tuple[str, ...]
-    pids_limit: int
-    memory_limit: int
-    checked_env_keys: frozenset[str] | None = None
-    ports: Mapping[str, tuple[str, int]] | None = None
-    network: str | None = None
-    network_disabled: bool = False
-    dns: tuple[str, ...] | None = None
-    labels: Mapping[str, str] | None = None
-    exact_mounts: bool = False
-    check_bind_rw: bool = False
-
-    def to_run_kwargs(
-        self,
-        mount_type: Any,
-        bind_builder: Any,
-    ) -> dict[str, Any]:
-        mounts: list[Any] = [
-            mount_type(target=target, source=volume_name, type="volume")
-            for target, volume_name in self.volumes.items()
-        ]
-        for bind in self.binds:
-            mounts.append(
-                bind_builder(mount_type, bind.target, bind.source, read_only=bind.read_only)
-            )
-        kwargs: dict[str, Any] = {
-            "name": self.name,
-            "detach": True,
-            "init": True,
-            "restart_policy": {"Name": "unless-stopped"},
-            "mounts": mounts,
-            "environment": dict(self.environment),
-            "cap_drop": ["ALL"],
-            "security_opt": list(self.security_opts),
-            "pids_limit": self.pids_limit,
-            "mem_limit": self.memory_limit,
-        }
-        if self.ports is not None:
-            kwargs["ports"] = dict(self.ports)
-        if self.network is not None:
-            kwargs["network"] = self.network
-        if self.network_disabled:
-            kwargs["network_disabled"] = True
-        if self.dns is not None:
-            kwargs["dns"] = list(self.dns)
-        if self.labels is not None:
-            kwargs["labels"] = dict(self.labels)
-        return kwargs
-
-    def matches(self, container: Any) -> bool:
-        tags = list(getattr(container.image, "tags", []) or [])
-        if self.image not in tags:
-            return False
-        attrs: dict[str, Any] = container.attrs
-        actual_env = docker_ops.image_environment(attrs.get("Config"))
-        if self.checked_env_keys is not None:
-            if any(
-                actual_env.get(key) != self.environment.get(key) for key in self.checked_env_keys
-            ):
-                return False
-        elif any(actual_env.get(key) != value for key, value in self.environment.items()):
-            return False
-
-        host_config: dict[str, Any] = attrs.get("HostConfig", {})
-        if set(host_config.get("SecurityOpt", [])) != set(self.security_opts):
-            return False
-        if host_config.get("PidsLimit") != self.pids_limit:
-            return False
-        if host_config.get("Memory") != self.memory_limit:
-            return False
-
-        if self.ports is not None:
-            port_bindings = host_config.get("PortBindings", {})
-            for container_port, (host_ip, host_port) in self.ports.items():
-                bindings = cast(object, port_bindings.get(container_port))
-                if not isinstance(bindings, list) or not bindings:
-                    return False
-                first = cast(object, bindings[0])
-                if not isinstance(first, dict):
-                    return False
-                binding = cast(dict[str, Any], first)
-                if binding.get("HostIp") != host_ip or binding.get("HostPort") != str(host_port):
-                    return False
-        elif host_config.get("PortBindings"):
-            return False
-
-        if self.network_disabled:
-            extra_hosts = cast("list[str]", host_config.get("ExtraHosts") or [])
-            if extra_hosts or host_config.get("NetworkMode") != "none":
-                return False
-        if self.network is not None:
-            if set(attrs["NetworkSettings"]["Networks"]) != {self.network}:
-                return False
-            if set(host_config.get("CapDrop", [])) != {"ALL"}:
-                return False
-        if self.dns is not None and host_config.get("Dns") != list(self.dns):
-            return False
-
-        actual_mounts = {mount.get("Destination"): mount for mount in attrs.get("Mounts", [])}
-        expected_targets = {*self.volumes, *(bind.target for bind in self.binds)}
-        if self.exact_mounts and set(actual_mounts) != expected_targets:
-            return False
-        for target, volume_name in self.volumes.items():
-            mount = actual_mounts.get(target)
-            if mount is None or mount.get("Name") != volume_name:
-                return False
-            if not self.exact_mounts and mount.get("Type") != "volume":
-                return False
-        for bind in self.binds:
-            mount = actual_mounts.get(bind.target)
-            if mount is None or mount.get("Type") != "bind":
-                return False
-            if self.check_bind_rw and mount.get("RW") != (not bind.read_only):
-                return False
-        return True
 
 
 # Every harness sandbox's pids limit unless TTH_SANDBOX_PIDS_LIMIT sets one.
@@ -388,11 +264,9 @@ class SandboxConfig(BaseModel):
         names = tuple(
             name for name in self.env_passthrough.get(kind, ()) if name != SPLIT_ADAPTER_FACTORY_ENV
         )
-        resolved = self.resolved_auth_file(kind, environ)
         return HostCredentials(
             kind=kind,
-            auth_file=resolved.path if resolved is not None else None,
-            auth_file_source=resolved.source if resolved is not None else None,
+            resolved_auth_file=self.resolved_auth_file(kind, environ),
             api_keys={name: value for name in names if (value := environ.get(name, "").strip())},
             api_key_variables=names,
             default_auth_file=sandbox_auth.default_auth_file(
@@ -963,7 +837,7 @@ class SandboxManager:
                 for root in self._mount_roots()
             ),
             ports={f"{_CONTAINER_PORT}/tcp": ("127.0.0.1", self._port_for(kind))},
-            network_disabled=True,
+            network=DisabledNetwork(),
             security_opts=tuple(security_options(kind)),
             pids_limit=self.config.pids_limit,
             memory_limit=self.config.memory_limit,

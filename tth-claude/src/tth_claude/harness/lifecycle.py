@@ -30,39 +30,27 @@ _UNREPORTED_LEFTOVER_GRACE = 5.0
 _FINAL_STATES = frozenset({"completed", "cancelled"})
 
 
+@dataclass(frozen=True, slots=True)
+class _HeldResult:
+    """A native turn's result held while the turn's messages still run, with its deadline."""
+
+    result: ClaudeResultMessage
+    timer: asyncio.TimerHandle
+
+
 @dataclass(slots=True)
-class _IdleTurn:
-    """No turn is active; an interrupt issued while idle waits for the next begin."""
-
-    interrupt_pending: bool = False
-
-
-@dataclass(slots=True)
-class _RunningTurn:
-    """A turn is running and has not held a native result yet."""
+class _ActiveTurn:
+    """A turn's owned messages and any held native result awaiting lifecycle completion."""
 
     prompt_command: str
     commands: set[str]
     reported: bool = False
-    interrupted: bool = False
+    held: _HeldResult | None = None
 
-
-@dataclass(slots=True)
-class _HoldingResultTurn:
-    """A native turn produced a result, held while the turn's messages still run."""
-
-    prompt_command: str
-    commands: set[str]
-    reported: bool
-    interrupted: bool
-    result: ClaudeResultMessage
-    timer: asyncio.TimerHandle
-
-    def cancel_timer(self) -> None:
-        self.timer.cancel()
-
-
-_TurnState = _IdleTurn | _RunningTurn | _HoldingResultTurn
+    def cancel_held_timer(self) -> None:
+        if self.held is not None:
+            self.held.timer.cancel()
+            self.held = None
 
 
 class _LeftoverDrain:
@@ -157,7 +145,8 @@ class TurnLifecycle:
         self._stop = stop
         # Whether the CLI reported any message's lifecycle this session.
         self._lifecycle_seen = False
-        self._turn: _TurnState = _IdleTurn()
+        self._interrupted = False
+        self._turn: _ActiveTurn | None = None
         self._leftovers = _LeftoverDrain(stop)
 
     @property
@@ -169,67 +158,56 @@ class TurnLifecycle:
     def active(self) -> bool:
         return self.turn_id is not None
 
-    @property
-    def _is_interrupted(self) -> bool:
-        if isinstance(self._turn, _IdleTurn):
-            return self._turn.interrupt_pending
-        return self._turn.interrupted
-
     def begin(self, turn_id: UUID, command: str) -> bool:
         """Begin the turn whose prompt is ``command``; False if an interrupt ended it."""
         self._normalizer.begin_turn(turn_id)
-        if self._is_interrupted:
+        if self._interrupted:
             # Interrupted before its prompt reached the CLI: the turn ends here.
             self.fail("interrupted", "claude turn interrupted")
             return False
-        if isinstance(self._turn, _HoldingResultTurn):
-            self._turn.cancel_timer()
-        self._turn = _RunningTurn(prompt_command=command, commands={command})
+        if self._turn is not None:
+            self._turn.cancel_held_timer()
+        self._turn = _ActiveTurn(prompt_command=command, commands={command})
         return True
 
     def add(self, command: str) -> None:
-        if not isinstance(self._turn, _IdleTurn):
+        if self._turn is not None:
             self._turn.commands.add(command)
 
     def reject_prompt(self, command: str) -> None:
         """The caller receives the send error; any uncertain send stays owned."""
-        if isinstance(self._turn, _IdleTurn) or command != self._turn.prompt_command:
+        if self._turn is None or command != self._turn.prompt_command:
             return
         self.fail("provider_error", "send failed", stop=True, publish=False)
 
     def unsent(self, command: str) -> None:
         self._leftovers.discard(command)
-        if isinstance(self._turn, _IdleTurn):
+        turn = self._turn
+        if turn is None:
             return
-        self._turn.commands.discard(command)
-        if isinstance(self._turn, _HoldingResultTurn) and not self._turn.commands:
-            self._finish_turn(self._turn.result)
+        turn.commands.discard(command)
+        if turn.held is not None and not turn.commands:
+            self._finish_turn(turn.held.result)
 
     def interrupt(self) -> None:
         """Record the user's interrupt for the active turn, or the next one."""
-        if isinstance(self._turn, _IdleTurn):
-            self._turn.interrupt_pending = True
-            return
-        self._turn.interrupted = True
-        if isinstance(self._turn, _HoldingResultTurn):
+        self._interrupted = True
+        if self._turn is not None and self._turn.held is not None:
             # Between native turns nothing runs for the CLI to stop, and the
             # turn's steers would start one: the turn ends on its last result.
-            self._finish_turn(self._turn.result)
+            self._finish_turn(self._turn.held.result)
 
     def mark_interrupted(self, turn_id: UUID) -> None:
         """The CLI stops ``turn_id`` itself (a cancelled approval): it ends interrupted.
 
         A turn that already ended leaves the active one, if any, unmarked.
         """
-        if turn_id == self.turn_id and not isinstance(self._turn, _IdleTurn):
-            self._turn.interrupted = True
+        if turn_id == self.turn_id and self._turn is not None:
+            self._interrupted = True
 
     def clear_interrupt(self) -> None:
         """A new submission begins, or the interrupt never reached the CLI."""
-        if isinstance(self._turn, _IdleTurn):
-            self._turn.interrupt_pending = False
-        else:
-            self._turn.interrupted = False
+        self._interrupted = False
 
     def fail(
         self, error_code: str, message: str, *, stop: bool = False, publish: bool = True
@@ -240,7 +218,7 @@ class TurnLifecycle:
         receives the error itself.
         """
         events = self._normalizer.fail_active_turn(
-            error_code=error_code, message=message, interrupted=self._is_interrupted
+            error_code=error_code, message=message, interrupted=self._interrupted
         )
         self._end_turn(events if publish else [], stop=stop)
 
@@ -259,8 +237,10 @@ class TurnLifecycle:
             if isinstance(message, ClaudeResultMessage):
                 self._leftovers.note_native_turn_ended()
             return
-        if isinstance(self._turn, _HoldingResultTurn) and not isinstance(
-            message, ClaudeSystemMessage
+        if (
+            self._turn is not None
+            and self._turn.held is not None
+            and not isinstance(message, ClaudeSystemMessage)
         ):
             # Another native turn of the turn runs: the held result was not its last.
             self._continue_held(self._turn)
@@ -270,10 +250,9 @@ class TurnLifecycle:
             self._emit(self._normalizer.on_message(message))
 
     def close(self) -> None:
-        interrupted = self._is_interrupted
-        if isinstance(self._turn, _HoldingResultTurn):
-            self._turn.cancel_timer()
-        self._turn = _IdleTurn(interrupt_pending=interrupted)
+        if self._turn is not None:
+            self._turn.cancel_held_timer()
+            self._turn = None
         self._leftovers.clear()
 
     async def await_drain(self) -> None:
@@ -300,17 +279,17 @@ class TurnLifecycle:
         and 269). During a turn the native turn's messages stream into it, so
         its usage counts there too.
         """
-        if self.active and not isinstance(self._turn, _HoldingResultTurn):
+        if self.active and (self._turn is None or self._turn.held is None):
             self._emit(self._normalizer.continue_after(result))
 
     def _on_result(self, result: ClaudeResultMessage) -> None:
         """End the turn on a native turn's result, or hold it while its messages run."""
         turn = self._turn
-        if isinstance(turn, _IdleTurn):
+        if turn is None:
             self._finish_turn(result)
             return
         if (
-            turn.interrupted
+            self._interrupted
             or self._normalizer.is_error_result(result)
             or not turn.commands
             or not turn.reported
@@ -323,30 +302,22 @@ class TurnLifecycle:
                     turn.commands.clear()
             self._finish_turn(result)
             return
-        if isinstance(turn, _HoldingResultTurn):
-            turn.cancel_timer()
+        turn.cancel_held_timer()
         # Its native turn is over: its message completes now, whatever follows.
         self._emit(self._normalizer.close_streams())
         timer = asyncio.get_running_loop().call_later(
             _LIFECYCLE_TIMEOUT, self._lifecycle_overdue, result
         )
-        self._turn = _HoldingResultTurn(
-            prompt_command=turn.prompt_command,
-            commands=turn.commands,
-            reported=turn.reported,
-            interrupted=turn.interrupted,
-            result=result,
-            timer=timer,
-        )
+        turn.held = _HeldResult(result=result, timer=timer)
 
     async def _on_lifecycle(self, report: ClaudeCommandLifecycle) -> None:
         command = report.command_uuid
         self._lifecycle_seen = True
         turn = self._turn
-        if not isinstance(turn, _IdleTurn) and command in turn.commands:
+        if turn is not None and command in turn.commands:
             turn.reported = True
         if report.state == "started":
-            if isinstance(turn, _HoldingResultTurn) and command in turn.commands:
+            if turn is not None and turn.held is not None and command in turn.commands:
                 # The CLI runs the turn's next native turn for this steer.
                 self._continue_held(turn)
             elif command in self._leftovers:
@@ -357,24 +328,25 @@ class TurnLifecycle:
         if command in self._leftovers:
             self._leftovers.discard(command, reset_stop=True)
             return
-        if not isinstance(turn, _IdleTurn) and command in turn.commands:
+        if turn is not None and command in turn.commands:
             turn.commands.discard(command)
-            if isinstance(turn, _HoldingResultTurn) and not turn.commands:
-                self._finish_turn(turn.result)
+            if turn.held is not None and not turn.commands:
+                self._finish_turn(turn.held.result)
 
-    def _continue_held(self, turn: _HoldingResultTurn) -> None:
+    def _continue_held(self, turn: _ActiveTurn) -> None:
         """The held result closes one native turn of a turn that goes on."""
-        turn.cancel_timer()
-        self._turn = _RunningTurn(
-            prompt_command=turn.prompt_command,
-            commands=turn.commands,
-            reported=turn.reported,
-            interrupted=turn.interrupted,
-        )
-        self._emit(self._normalizer.continue_after(turn.result))
+        held = turn.held
+        if held is None:
+            return
+        turn.cancel_held_timer()
+        self._emit(self._normalizer.continue_after(held.result))
 
     def _lifecycle_overdue(self, result: ClaudeResultMessage) -> None:
-        if isinstance(self._turn, _HoldingResultTurn) and self._turn.result is result:
+        if (
+            self._turn is not None
+            and self._turn.held is not None
+            and self._turn.held.result is result
+        ):
             logger.warning(
                 "claude never ended %d user messages of the turn; ending it on its last result",
                 len(self._turn.commands),
@@ -383,17 +355,10 @@ class TurnLifecycle:
 
     def _finish_turn(self, result: ClaudeResultMessage) -> None:
         """End the active turn on ``result``; its messages still running become leftovers."""
-        interrupted = self._is_interrupted
-        if isinstance(self._turn, _HoldingResultTurn):
-            self._turn.cancel_timer()
-            self._turn = _RunningTurn(
-                prompt_command=self._turn.prompt_command,
-                commands=self._turn.commands,
-                reported=self._turn.reported,
-                interrupted=self._turn.interrupted,
-            )
+        if self._turn is not None:
+            self._turn.cancel_held_timer()
         try:
-            events = self._normalizer.finish_turn(result, interrupted=interrupted)
+            events = self._normalizer.finish_turn(result, interrupted=self._interrupted)
         except DomainError as exc:
             self._retire(exc)
             return
@@ -406,14 +371,11 @@ class TurnLifecycle:
         at once whatever the CLI may still run for the turn, as after a failed stream.
         """
         turn = self._turn
-        interrupted = self._is_interrupted
+        self._turn = None
         commands: set[str] = set()
-        if isinstance(turn, _HoldingResultTurn):
-            turn.cancel_timer()
+        if turn is not None:
+            turn.cancel_held_timer()
             commands = turn.commands
-        elif isinstance(turn, _RunningTurn):
-            commands = turn.commands
-        self._turn = _IdleTurn(interrupt_pending=interrupted)
         self._emit(events)
         if not commands:
             return

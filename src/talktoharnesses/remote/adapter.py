@@ -10,10 +10,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from enum import Enum
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
@@ -38,16 +36,9 @@ from tth_types.harness import (
 from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
 from tth_types.sandbox import command_guard_coverage
 from tth_types.split_api import (
-    FRAME_END,
-    FRAME_HARNESS_EVENT,
-    FRAME_INTERACTION,
-    FRAME_PROCESS,
     CreateSessionRequest,
-    HarnessEventFrame,
-    InteractionFrame,
     ProbeRequest,
     ProbeResponse,
-    ProcessFrame,
     SessionCreated,
     SplitError,
     SteerResult,
@@ -55,7 +46,6 @@ from tth_types.split_api import (
 )
 from tth_types.usage import SessionUsageTotals
 
-from talktoharnesses._sse import SseDecoder
 from talktoharnesses.domain.events import HarnessEvent
 from talktoharnesses.domain.models import SplitStreamCursor
 from talktoharnesses.providers.effort import validate_service_tier
@@ -73,22 +63,17 @@ from talktoharnesses.remote.split_errors import (
     deliver_with_retries,
     raise_split_error,
 )
+from talktoharnesses.remote.split_stream import (
+    AdapterSession,
+    ReopenWaits,
+    open_event_stream_patiently,
+    stream_session_events,
+)
 
 logger = logging.getLogger(__name__)
 
 _UNARY_TIMEOUT = httpx.Timeout(90.0, connect=10.0)
-# The waits after attempts to open a split session's stream that brought no
-# frame: the session still counts its previous subscriber as attached, the
-# split could not be reached, or the stream dropped again at once. A split
-# notices a dropped stream when it next writes to it, a keepalive after 15 s
-# at the latest, so the 23.5 s these add up to leave it time to do so.
-_REATTACH_RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0, 8.0, 8.0)
-# A stream that stayed open this long worked, whether or not a frame came (a
-# turn waiting on an approval sends none): its drop is not counted with the
-# ones before it.
-_STREAM_HELD_SECONDS = 10.0
 _SESSION_CREATE_TIMEOUT = httpx.Timeout(None, connect=10.0)
-_STREAM_TIMEOUT = httpx.Timeout(30.0, connect=10.0, read=None)
 # A split may wait a few seconds for records its harness writes late.
 _MODEL_CALLS_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 
@@ -100,24 +85,6 @@ def _is_split_error(response: httpx.Response) -> bool:
     except ValueError:
         return False
     return True
-
-
-class _ReopenWaits:
-    """The waits one stream of a split session has left (``_REATTACH_RETRY_DELAYS``).
-
-    Every attempt that brings no frame takes the next one, be it refused or a
-    stream that drops at once; a stream that worked gives them all back.
-    """
-
-    def __init__(self) -> None:
-        self._left = iter(_REATTACH_RETRY_DELAYS)
-
-    def next(self) -> float | None:
-        """The next wait, or None once they are spent."""
-        return next(self._left, None)
-
-    def reset(self) -> None:
-        self._left = iter(_REATTACH_RETRY_DELAYS)
 
 
 class SplitEndpointProvider(Protocol):
@@ -209,12 +176,6 @@ _GIT_GRANT_KINDS = frozenset(
 )
 
 
-class _AdapterState(Enum):
-    OPEN = "open"
-    DETACHED = "detached"
-    CLOSED = "closed"
-
-
 @dataclass(slots=True)
 class _FixedTarget:
     endpoint: SplitEndpoint
@@ -235,22 +196,14 @@ class _UnboundScopedTarget:
 class _BoundScopeTarget:
     scope: IsolatedSandbox
     endpoint: ResolvedEndpoint | None = None
+    acquired: bool = False
 
 
 _SplitTarget = _FixedTarget | _KindSandboxTarget | _UnboundScopedTarget | _BoundScopeTarget
 
 
-@dataclass(slots=True)
-class _AdapterSession:
-    session_id: UUID
-    binding_id: UUID
-    last_frame_id: int = 0
-    handle: RemoteProcessHandle | None = None
-    pending_replay: httpx.Response | None = None
-
-
 def _target_from_endpoints(
-    endpoints: SplitEndpointProvider | ScopedSandboxManager | SplitEndpoint,
+    endpoints: SplitEndpointProvider | ScopedSandboxManager | IsolatedSandbox | SplitEndpoint,
 ) -> _SplitTarget:
     if isinstance(endpoints, SplitEndpoint):
         return _FixedTarget(endpoints)
@@ -285,7 +238,7 @@ class RemoteHarnessAdapter:
     def __init__(
         self,
         kind: HarnessKind,
-        endpoints: SplitEndpointProvider | ScopedSandboxManager | SplitEndpoint,
+        endpoints: SplitEndpointProvider | ScopedSandboxManager | IsolatedSandbox | SplitEndpoint,
         *,
         adapter_version: str = "0",
         client_factory: type[httpx.AsyncClient] | None = None,
@@ -306,13 +259,8 @@ class RemoteHarnessAdapter:
         # The split's name for this adapter's last probe, handed to the session
         # create that follows it so the split need not probe again; used once.
         self._probe_id: UUID | None = None
-        self._session: _AdapterSession | None = None
-        self._state: _AdapterState = _AdapterState.OPEN
-        self._acquired_scope: IsolatedSandbox | None = None
-
-    @property
-    def _closed(self) -> bool:
-        return self._state is not _AdapterState.OPEN
+        self._session: AdapterSession | None = None
+        self._closed: bool = False
 
     @property
     def _scope(self) -> IsolatedSandbox | None:
@@ -346,10 +294,15 @@ class RemoteHarnessAdapter:
             # No await between resolving and acquiring: the reaper must never
             # see this scope unused once it has been handed out.
             scope.acquire(self)
-            self._acquired_scope = scope
-            self._target = _BoundScopeTarget(scope=scope, endpoint=resolved_endpoint)
-        elif resolved_endpoint is not None and isinstance(self._target, _BoundScopeTarget):
-            self._target.endpoint = resolved_endpoint
+            self._target = _BoundScopeTarget(scope=scope, endpoint=resolved_endpoint, acquired=True)
+
+    def _record_seen(
+        self,
+        native_ids: tuple[str, ...],
+        stream_offsets: tuple[str, ...],
+    ) -> None:
+        self._seen_native.update(native_ids)
+        self._seen_offsets.update(stream_offsets)
 
     # ------------------------------------------------------------------
     # Duck-typed hooks used by RuntimeManager / CommandProcessor
@@ -400,16 +353,15 @@ class RemoteHarnessAdapter:
                 return endpoint
             case _UnboundScopedTarget():
                 raise DomainError(ErrorCode.SANDBOX_POLICY_REQUIRED, "Sandbox policy is not bound.")
-            case _KindSandboxTarget(provider=provider, endpoint=endpoint):
-                if endpoint is None:
-                    endpoint = await provider.endpoint(self.kind, self._required_paths)
-                    self._target.endpoint = endpoint
-                return endpoint
-            case _BoundScopeTarget(scope=scope, endpoint=endpoint):
-                if endpoint is None:
-                    endpoint = await scope.endpoint(self.kind, self._required_paths)
-                    self._target.endpoint = endpoint
-                return endpoint
+            case _KindSandboxTarget() | _BoundScopeTarget() as dynamic:
+                if dynamic.endpoint is None:
+                    provider = (
+                        dynamic.scope
+                        if isinstance(dynamic, _BoundScopeTarget)
+                        else dynamic.provider
+                    )
+                    dynamic.endpoint = await provider.endpoint(self.kind, self._required_paths)
+                return dynamic.endpoint
 
     async def _client_for_split(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -449,67 +401,7 @@ class RemoteHarnessAdapter:
             raise_split_error(response)
         return response
 
-    async def _open_event_stream(self, sid: UUID, *, after: int | None) -> httpx.Response:
-        """Open the split session's frame stream; ``after`` replays from a cursor."""
-        client = await self._client_for_split()
-        request = client.build_request(
-            "GET",
-            f"/v1/sessions/{sid}/events",
-            params={"after": after} if after is not None else None,
-            timeout=_STREAM_TIMEOUT,
-        )
-        try:
-            response = await client.send(request, stream=True)
-        except httpx.HTTPError as exc:
-            raise SplitDeliveryUncertain(
-                ErrorCode.PROTOCOL_ERROR,
-                f"split event stream could not be opened: {exc}",
-                details={"kind": self.kind.value},
-            ) from exc
-        if response.status_code >= 400:
-            await response.aread()
-            await response.aclose()
-            raise_split_error(response)
-        return response
-
-    async def _open_event_stream_patiently(
-        self, sid: UUID, *, after: int | None, waits: _ReopenWaits
-    ) -> httpx.Response:
-        """Open the session's frame stream, asking again after each wait
-        ``waits`` still has while the session counts its previous stream as
-        attached or the split cannot be reached.
-
-        ``after`` replays from a cursor. An attempt that failed may have been
-        sent frames all the same, so the ones after it ask for everything
-        since the last frame read. Raises what the last attempt raised;
-        NOT_FOUND and INVALID_CURSOR at once, since the split then has nothing
-        to continue from.
-        """
-        while True:
-            try:
-                return await self._open_event_stream(sid, after=after)
-            except DomainError as error:
-                asked_again = error.code is ErrorCode.CONVERSATION_BUSY or isinstance(
-                    error, SplitDeliveryUncertain
-                )
-                delay = waits.next() if asked_again else None
-                if delay is None or self._closed:
-                    raise
-                logger.warning(
-                    "split stream not open yet; retrying in %ss kind=%s session=%s error=%s",
-                    delay,
-                    self.kind.value,
-                    sid,
-                    error,
-                )
-                await self._sleep(delay)
-                if self._closed:
-                    # Closed or detached while it waited: asking again would
-                    # open a client nothing closes any more.
-                    raise
-                after = self._session.last_frame_id if self._session is not None else 0
-
-    def _require_session(self) -> _AdapterSession:
+    def _require_session(self) -> AdapterSession:
         if self._session is None:
             raise DomainError(ErrorCode.INVALID_STATE, "remote adapter has no active session")
         return self._session
@@ -671,7 +563,7 @@ class RemoteHarnessAdapter:
         # The split applies separate bounded probe, spawn, and start/resume
         # budgets. Keep the proxy request alive across the whole sequence and
         # retain its client-chosen id so rollback can always address it.
-        self._session = _AdapterSession(
+        self._session = AdapterSession(
             session_id=body.session_id,
             binding_id=body.binding_id,
         )
@@ -815,14 +707,14 @@ class RemoteHarnessAdapter:
             await self._bind_policy(configuration, resolved_endpoint=endpoint)
         # Addressable before the stream opens, so a failed reattach's rollback
         # still closes the split session.
-        active = _AdapterSession(
+        active = AdapterSession(
             session_id=cursor.session_id,
             binding_id=cursor.binding_id,
             last_frame_id=cursor.frame_id,
         )
         self._session = active
-        active.pending_replay = await self._open_event_stream_patiently(
-            cursor.session_id, after=cursor.frame_id, waits=_ReopenWaits()
+        active.pending_replay = await open_event_stream_patiently(
+            self, cursor.session_id, after=cursor.frame_id, waits=ReopenWaits()
         )
         logger.info(
             "split session reattached kind=%s session=%s conversation=%s after=%s",
@@ -849,141 +741,7 @@ class RemoteHarnessAdapter:
         session: HarnessSession,
     ) -> AsyncIterator[HarnessEvent | HarnessInteractionRequest]:
         active = self._require_session()
-        sid = active.session_id
-
-        async def _gen() -> AsyncIterator[HarnessEvent | HarnessInteractionRequest]:
-            frames: dict[str, int] = {}
-            outcome = "generator closed"
-            logger.info(
-                "split event stream opening kind=%s session=%s conversation=%s",
-                self.kind.value,
-                sid,
-                session.conversation_id,
-            )
-            response, active.pending_replay = active.pending_replay, None
-            # A session's first stream replays nothing; a later one resumes
-            # after the last frame read.
-            after = None if response is None else active.last_frame_id
-            waits = _ReopenWaits()
-            try:
-                while True:
-                    try:
-                        if response is None:
-                            response = await self._open_event_stream_patiently(
-                                sid, after=after, waits=waits
-                            )
-                    except DomainError as error:
-                        if after is None and not isinstance(error, SplitDeliveryUncertain):
-                            # The split refused the session's first stream.
-                            raise
-                        # The session is gone, or the split stayed out of reach.
-                        outcome = f"{outcome}; not reopened: {error!r}"
-                        return
-                    opened, before = time.monotonic(), active.last_frame_id
-                    try:
-                        async for item in self._read_stream(response, sid, frames):
-                            yield item
-                        outcome = "response ended"
-                    except httpx.HTTPError as exc:
-                        outcome = f"http error: {exc!r}"
-                    finally:
-                        await response.aclose()
-                    if FRAME_END in frames:
-                        # The split ended the session: nothing follows.
-                        outcome = "end frame"
-                        return
-                    # The stream dropped, but the split did not end the session:
-                    # its harness keeps running and it keeps the frames it
-                    # sent. Every frame read so far was handed on, so the
-                    # stream resumes after the last one, without loss or
-                    # repetition.
-                    response, after = None, active.last_frame_id
-                    delay: float | None = 0.0
-                    if after > before or time.monotonic() - opened >= _STREAM_HELD_SECONDS:
-                        waits.reset()
-                    else:
-                        delay = waits.next()
-                    if delay is None or self._closed:
-                        return
-                    logger.warning(
-                        "split event stream dropped kind=%s session=%s after=%s: %s; "
-                        "reopening in %ss",
-                        self.kind.value,
-                        sid,
-                        after,
-                        outcome,
-                        delay,
-                    )
-                    if delay:
-                        await self._sleep(delay)
-                        if self._closed:
-                            return
-            finally:
-                logger.info(
-                    "split event stream closed kind=%s session=%s outcome=%s frames=%s",
-                    self.kind.value,
-                    sid,
-                    outcome,
-                    frames,
-                )
-                if active.handle is not None:
-                    active.handle.mark_stream_closed()
-
-        return _gen()
-
-    async def _read_stream(
-        self, response: httpx.Response, sid: UUID, frames: dict[str, int]
-    ) -> AsyncIterator[HarnessEvent | HarnessInteractionRequest]:
-        """What one stream of the session delivers, up to the split's end frame
-        if it sends one; ``frames`` counts every frame read by its name.
-
-        A stream gets its own decoder: a frame cut off by a drop is sent again
-        on the stream that follows.
-        """
-        decoder = SseDecoder()
-        async for chunk in response.aiter_bytes():
-            for sse in decoder.feed(chunk):
-                name = sse.event or "?"
-                frames[name] = frames.get(name, 0) + 1
-                if sse.id is not None and sse.id.isdigit() and self._session is not None:
-                    self._session.last_frame_id = int(sse.id)
-                if sse.event == FRAME_END:
-                    return
-                item = self._decode_frame(sse.event, sse.data)
-                if isinstance(item, HarnessInteractionRequest):
-                    logger.info(
-                        "split interaction received kind=%s session=%s id=%s",
-                        self.kind.value,
-                        sid,
-                        item.payload.interaction_id,
-                    )
-                if item is not None:
-                    yield item
-
-    def _decode_frame(
-        self,
-        event_name: str | None,
-        data: str,
-    ) -> HarnessEvent | HarnessInteractionRequest | None:
-        if event_name == FRAME_HARNESS_EVENT:
-            frame = HarnessEventFrame.model_validate_json(data)
-            self._seen_native.update(frame.new_native_ids)
-            self._seen_offsets.update(frame.new_stream_offsets)
-            return frame.item
-        if event_name == FRAME_INTERACTION:
-            interaction = InteractionFrame.model_validate_json(data)
-            self._seen_native.update(interaction.new_native_ids)
-            self._seen_offsets.update(interaction.new_stream_offsets)
-            return HarnessInteractionRequest(
-                payload=interaction.payload,
-                provider_correlation=interaction.provider_correlation,
-            )
-        if event_name == FRAME_PROCESS:
-            process = ProcessFrame.model_validate_json(data)
-            if self._session is not None and self._session.handle is not None:
-                self._session.handle.on_frame(process)
-            return None
-        return None
+        return stream_session_events(self, active, session, sleep=self._sleep)
 
     async def close(self, session: HarnessSession) -> None:
         if self._closed:
@@ -994,7 +752,7 @@ class RemoteHarnessAdapter:
         # re-enter SandboxManager.endpoint() during startup rollback and could
         # kick off a fresh prepare (image build) for a sandbox that just failed.
         client = self._client
-        self._state = _AdapterState.CLOSED
+        self._closed = True
         try:
             if sid is not None and client is not None:
                 try:
@@ -1026,7 +784,7 @@ class RemoteHarnessAdapter:
         """
         if self._closed:
             return
-        self._state = _AdapterState.DETACHED
+        self._closed = True
         logger.info(
             "split session detached kind=%s session=%s after=%s",
             self.kind.value,
@@ -1048,9 +806,9 @@ class RemoteHarnessAdapter:
         session but do open the client; they call this to avoid leaking a
         connection pool per probe and holding the scope in use.
         """
-        if self._acquired_scope is not None:
-            scope, self._acquired_scope = self._acquired_scope, None
-            scope.release(self)
+        if isinstance(self._target, _BoundScopeTarget) and self._target.acquired:
+            self._target.acquired = False
+            self._target.scope.release(self)
         if self._session is not None and self._session.pending_replay is not None:
             replay, self._session.pending_replay = self._session.pending_replay, None
             with contextlib.suppress(Exception):

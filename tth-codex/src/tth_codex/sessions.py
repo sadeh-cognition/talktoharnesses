@@ -77,30 +77,7 @@ class _Delivery(Generic[_Request]):
     task: asyncio.Task[None]
 
 
-@dataclass(frozen=True, slots=True)
-class _Unattached:
-    pass
-
-
-@dataclass(frozen=True, slots=True)
-class _Attached:
-    pass
-
-
-@dataclass(frozen=True, slots=True)
-class _Detached:
-    expiry: asyncio.Task[None]
-
-
-@dataclass(frozen=True, slots=True)
-class _Closed:
-    pass
-
-
-_StreamState = _Unattached | _Attached | _Detached | _Closed
-_UNATTACHED = _Unattached()
-_ATTACHED = _Attached()
-_CLOSED = _Closed()
+_StreamState = Literal["unattached", "attached", "closed"] | asyncio.Task[None]
 
 
 def _join_delivery(
@@ -143,7 +120,7 @@ class SessionEntry:
     # Frames already written to a subscriber, oldest first.
     retained: deque[Frame] = field(default_factory=lambda: deque(maxlen=_RETAINED_FRAMES))
     last_sent_id: int = 0
-    stream_state: _StreamState = _UNATTACHED
+    stream_state: _StreamState = "unattached"
 
     # The latest turn submitted; the proxy submits a session's turns one at a time.
     turn: _Delivery[TurnRequest] | None = None
@@ -151,15 +128,15 @@ class SessionEntry:
 
     @property
     def stream_attached(self) -> bool:
-        return isinstance(self.stream_state, _Attached)
+        return self.stream_state == "attached"
 
     @property
     def closed(self) -> bool:
-        return isinstance(self.stream_state, _Closed)
+        return self.stream_state == "closed"
 
     @property
     def expiry(self) -> asyncio.Task[None] | None:
-        return self.stream_state.expiry if isinstance(self.stream_state, _Detached) else None
+        return self.stream_state if isinstance(self.stream_state, asyncio.Task) else None
 
     async def submit(self, request: TurnRequest) -> None:
         """Deliver a turn once however often it is sent (:func:`_join_delivery`)."""
@@ -234,25 +211,26 @@ class SessionEntry:
             )
         return replay
 
-    def cancel_expiry(self) -> None:
-        """Stop a pending expiry, unless it is the task closing the session."""
-        if isinstance(self.stream_state, _Detached):
-            task = self.stream_state.expiry
-            if task is not asyncio.current_task():
-                task.cancel()
-            self.stream_state = _UNATTACHED
+    def _transition(self, new_state: _StreamState) -> None:
+        if self.stream_state == "closed":
+            if isinstance(new_state, asyncio.Task) and new_state is not asyncio.current_task():
+                new_state.cancel()
+            return
+        if (
+            isinstance(self.stream_state, asyncio.Task)
+            and self.stream_state is not asyncio.current_task()
+        ):
+            self.stream_state.cancel()
+        self.stream_state = new_state
 
     def attach(self) -> None:
-        self.cancel_expiry()
-        self.stream_state = _ATTACHED
+        self._transition("attached")
 
     def detach(self, expiry: asyncio.Task[None]) -> None:
-        self.cancel_expiry()
-        self.stream_state = _Detached(expiry=expiry)
+        self._transition(expiry)
 
     def mark_closed(self) -> None:
-        self.cancel_expiry()
-        self.stream_state = _CLOSED
+        self._transition("closed")
 
 
 class SessionStore:
@@ -321,7 +299,7 @@ class SessionStore:
         if entry.ended or grace <= 0:
             await self.close(session_id, reason="stream_ended")
             return
-        if isinstance(entry.stream_state, _Detached):
+        if entry.expiry is not None:
             return
         logger.info("session %s detached; closing in %.0fs unless reattached", session_id, grace)
         entry.detach(asyncio.create_task(self._expire(session_id, grace)))

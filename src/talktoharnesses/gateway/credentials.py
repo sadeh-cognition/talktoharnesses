@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, cast
+from typing import Any, NamedTuple, cast
 
 from pydantic import BaseModel, Field
 from tth_types.enums import HarnessKind
@@ -124,8 +124,17 @@ _METADATA_KEYS = frozenset(
     }
 )
 
+# An OAuth client secret a native client sends with its refresh: agy's own
+# installed-app secret, public by design (Go's oauth2 sends it in the body).
+# For Google alone it passes through when it is no handle; any other provider's
+# refresh still carries only handles.
 _CLIENT_SECRET = "clientsecret"
+# Google's refresh response carries an id token that agy's login does not keep
+# (it stores the access and refresh tokens only). For Google alone it is left
+# out instead of failing the refresh; elsewhere an unmapped token is rejected.
 _ID_TOKEN = "idtoken"
+# The entry of ``~/.claude/.credentials.json`` that holds Claude Code's own
+# Anthropic login.
 _CLAUDE_LOGIN_ENTRY = "claudeAiOauth"
 # How often a refresh takes the host's concurrent rewrite of the login file
 # into account before it writes regardless: the rotated tokens must be kept.
@@ -151,7 +160,11 @@ class CredentialHandle:
 
 @dataclass(frozen=True, slots=True)
 class ProviderRefreshSpec:
-    """Per-provider OAuth refresh quirks consolidated in one table."""
+    """Per-provider OAuth refresh exemptions.
+
+    All exemptions default to closed; each enabled flag is restricted to a
+    provider whose native client protocol requires it (see ``PROVIDER_REFRESH_SPECS``).
+    """
 
     allow_public_client_secret: bool = False
     drop_unkept_id_token: bool = False
@@ -160,6 +173,12 @@ class ProviderRefreshSpec:
 
 _DEFAULT_REFRESH_SPEC = ProviderRefreshSpec()
 PROVIDER_REFRESH_SPECS: Mapping[str, ProviderRefreshSpec] = {
+    # Google (agy) alone:
+    # - sends an installed-app client_secret that is public by design (Go's oauth2);
+    # - returns an id_token that agy's login does not store alongside access/refresh;
+    # - stores an RFC 3339 ``expiry`` alongside its tokens that refresh moves forward.
+    # Every other provider rejects non-handle secrets, rejects unmapped tokens, and
+    # leaves string ``expiry`` fields untouched.
     "google": ProviderRefreshSpec(
         allow_public_client_secret=True,
         drop_unkept_id_token=True,
@@ -169,32 +188,42 @@ PROVIDER_REFRESH_SPECS: Mapping[str, ProviderRefreshSpec] = {
 
 
 @dataclass(frozen=True, slots=True)
+class SharedLoginFileSpec:
+    """How a kind filters its own login out of a login file shared with other providers.
+
+    Kinds whose login file also holds entries that are not the kind's own login
+    keep their own entries alone (see ``CredentialVault._own_entries``).
+    """
+
+    label: str
+    own_entry_key: str | None = None
+    fallback_to_api_key_if_missing_entry: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class KindCredentialSpec:
     """Per-HarnessKind credential vault behavior consolidated in one exhaustive table."""
 
-    provider_resolution: Literal["single", "multi_strict", "multi_fallback"] = "single"
     fallback_provider: str | None = None
-    shared_file_label: str | None = None
-    own_entry_key: str | None = None
-    fallback_to_api_key_if_missing_entry: bool = False
-    has_cursor_login_sidecar: bool = False
+    shared_file: SharedLoginFileSpec | None = None
     muse_api_origin_rewrite: bool = False
 
 
 KIND_CREDENTIAL_SPECS: Mapping[HarnessKind, KindCredentialSpec] = {
     HarnessKind.GROK: KindCredentialSpec(),
-    HarnessKind.CURSOR: KindCredentialSpec(has_cursor_login_sidecar=True),
+    HarnessKind.CURSOR: KindCredentialSpec(),
     HarnessKind.CODEX: KindCredentialSpec(),
     HarnessKind.CLAUDE: KindCredentialSpec(
-        shared_file_label="Claude Code",
-        own_entry_key=_CLAUDE_LOGIN_ENTRY,
-        fallback_to_api_key_if_missing_entry=True,
+        shared_file=SharedLoginFileSpec(
+            label="Claude Code",
+            own_entry_key=_CLAUDE_LOGIN_ENTRY,
+            fallback_to_api_key_if_missing_entry=True,
+        ),
     ),
-    HarnessKind.OPENCODE: KindCredentialSpec(provider_resolution="multi_strict"),
+    HarnessKind.OPENCODE: KindCredentialSpec(),
     HarnessKind.PRIME_AGENT: KindCredentialSpec(
-        provider_resolution="multi_fallback",
         fallback_provider="prime",
-        shared_file_label="Prime Agent",
+        shared_file=SharedLoginFileSpec(label="Prime Agent"),
     ),
     HarnessKind.MUSE: KindCredentialSpec(muse_api_origin_rewrite=True),
     HarnessKind.ANTIGRAVITY: KindCredentialSpec(),
@@ -231,24 +260,19 @@ class CredentialVault:
         self.seed = seed.encode()
         self.auth_file = auth_file
         self.api_keys = api_keys or {}
-        self.cursor_login_file = cursor_login_file
+        self.cursor_login_file = cursor_login_file if kind is HarnessKind.CURSOR else None
         self._handles: dict[str, CredentialHandle] = {}
 
     def _provider(self, path: tuple[str, ...]) -> str:
-        match self._spec.provider_resolution:
-            case "single":
-                return next(iter(KIND_PROVIDERS[self.kind]))
-            case "multi_strict":
-                provider = self._known_provider(path)
-                if provider is None:
-                    raise UnsupportedCredential(
-                        "The OpenCode credential provider is not supported."
-                    )
-                return provider
-            case "multi_fallback":
-                provider = self._known_provider(path)
-                assert self._spec.fallback_provider is not None
-                return provider if provider is not None else self._spec.fallback_provider
+        providers = KIND_PROVIDERS[self.kind]
+        if len(providers) == 1:
+            return next(iter(providers))
+        provider = self._known_provider(path)
+        if provider is not None:
+            return provider
+        if self._spec.fallback_provider is not None:
+            return self._spec.fallback_provider
+        raise UnsupportedCredential(f"The {self.kind.value} credential provider is not supported.")
 
     def _signature(self, path: tuple[str, ...], jwt_prefix: str = "") -> str:
         payload = json.dumps([path, jwt_prefix]).encode()
@@ -297,28 +321,42 @@ class CredentialVault:
                 )
         return value
 
-    def _own_entry(self, name: str) -> bool:
-        if self._spec.own_entry_key is not None:
-            return name == self._spec.own_entry_key
+    def _own_entry(self, name: str, shared: SharedLoginFileSpec) -> bool:
+        if shared.own_entry_key is not None:
+            return name == shared.own_entry_key
         return self._known_provider((name,)) is not None
 
     def _own_entries(self, document: Any) -> Any:
-        """Keep the kind's own login from a login file it shares."""
-        label = self._spec.shared_file_label
-        if label is None:
+        """Keep the kind's own login from a login file it shares.
+
+        ``~/.prime/agent/auth.json`` holds one entry per provider, and other
+        providers' keys (Cursor's, for example) never enter the sandbox.
+        ``~/.claude/.credentials.json`` also holds ``mcpOAuth``: the host's
+        logins to its MCP servers and their OAuth discovery state (Claude Code
+        2.1.322 writes it for every plugin server, signed in or not). Those are
+        other providers' credentials, which the gateway cannot proxy, so they
+        never enter the sandbox, and their tokens never become Anthropic handles
+        a refresh could write an Anthropic token over.
+
+        A file without the kind's login is a missing login, not an unsupported
+        one. Claude Code alone runs on its API key then, with no login file in
+        the sandbox: a host that signed out keeps the file for its MCP servers.
+        """
+        shared = self._spec.shared_file
+        if shared is None:
             return document
         if not isinstance(document, dict):
-            raise UnsupportedCredential(f"The {label} credential file is not supported.")
+            raise UnsupportedCredential(f"The {shared.label} credential file is not supported.")
         entries = {
             str(name): entry
             for name, entry in cast(dict[str, Any], document).items()
-            if self._own_entry(str(name))
+            if self._own_entry(str(name), shared)
         }
         if entries:
             return entries
-        if self._spec.fallback_to_api_key_if_missing_entry and self.api_keys:
+        if shared.fallback_to_api_key_if_missing_entry and self.api_keys:
             return None
-        raise MissingLogin(f"The {label} credential file holds no {label} login.")
+        raise MissingLogin(f"The {shared.label} credential file holds no {shared.label} login.")
 
     def _known_provider(self, path: tuple[str, ...]) -> str | None:
         for part in path:

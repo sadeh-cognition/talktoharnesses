@@ -757,7 +757,7 @@ async def test_a_stream_held_open_without_a_frame_is_not_counted_as_a_drop(
 ) -> None:
     """A turn waiting on an approval sends no frame for as long as it waits."""
     clock = _Clock()
-    monkeypatch.setattr("talktoharnesses.remote.adapter.time", clock)
+    monkeypatch.setattr("talktoharnesses.remote.split_stream.time", clock)
 
     class Held(_Chunks):
         async def __aiter__(self) -> AsyncIterator[bytes]:
@@ -780,7 +780,7 @@ async def test_the_time_a_stream_takes_to_be_refused_is_not_time_it_was_held_ope
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = _Clock()
-    monkeypatch.setattr("talktoharnesses.remote.adapter.time", clock)
+    monkeypatch.setattr("talktoharnesses.remote.split_stream.time", clock)
 
     class SlowToRefuse(_DroppingSplit):
         def handler(self, request: httpx.Request) -> httpx.Response:
@@ -808,10 +808,8 @@ async def test_a_closed_adapter_does_not_reopen_its_stream() -> None:
     class ClosesTheAdapter(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
             yield _frame(1, event)
-            from talktoharnesses.remote.adapter import _AdapterState
-
             # The runtime is closed (or detached) while the stream is read.
-            adapter._state = _AdapterState.CLOSED
+            adapter._closed = True
 
     split.streams.append(
         httpx.Response(

@@ -702,6 +702,7 @@ def test_container_match_checks_managed_runtime_configuration(tmp_path: Path) ->
                 ]
             },
             "HostConfig": {
+                "CapDrop": ["ALL"],
                 "PortBindings": {"8010/tcp": [{"HostIp": "127.0.0.1", "HostPort": "9111"}]},
                 "SecurityOpt": ["no-new-privileges:true"],
                 "PidsLimit": 2048,

@@ -1041,7 +1041,9 @@ async def test_close_runtime_on_non_owning_worker_refuses(tmp_path: Path) -> Non
     """Runtimes are per worker: a close landing elsewhere must not report success."""
     service_a, persistence, runtime_a, adapter, cid = await _live_runtime_service(tmp_path)
     service_a._worker_id = "worker-a"
-    persistence.ownership[cid] = ("worker-a", 1, _now() + timedelta(minutes=5))
+    from talktoharnesses.application.persistence import ConversationLease
+
+    persistence.ownership[cid] = ConversationLease("worker-a", 1, _now() + timedelta(minutes=5))
     registry = AdapterRegistry()
     registry.register(HarnessKind.OPENCODE, FakeAdapter)
     runtime_b = RuntimeManager(persistence, registry, clock=_now)
@@ -1074,7 +1076,9 @@ async def test_close_runtime_ignores_expired_lease_of_other_worker(tmp_path: Pat
     try:
         # worker-a's process row is still live, but its lease has expired.
         assert await persistence.has_live_process(cid)
-        persistence.ownership[cid] = ("worker-a", 1, _now() - timedelta(seconds=1))
+        from talktoharnesses.application.persistence import ConversationLease
+
+        persistence.ownership[cid] = ConversationLease("worker-a", 1, _now() - timedelta(seconds=1))
         service_b = TalkToHarnessesService(
             persistence, registry, RecordingPublisher(), _now, runtime_b
         )
@@ -1157,3 +1161,23 @@ async def test_create_harness_stores_an_empty_mode_or_tier_as_none(
     harness = await service.create_harness("owner", name=str(value), configuration=config)
     assert getattr(harness.configuration, field) == stored
     assert getattr((await p.get_harness(harness.id, "owner")).configuration, field) == stored
+
+
+@pytest.mark.asyncio
+async def test_service_stop_then_restart_starts_fresh_claim_loop() -> None:
+    service, _p, _pub = grok_service(_now)
+    await service.start(worker_id="worker-first")
+    assert service.processor.claim_loop_healthy is True
+
+    await service.stop()
+    assert service.processor._running is False
+    assert service.processor._draining is False
+
+    await service.start(worker_id="worker-second")
+    try:
+        assert service.processor._running is True
+        assert service.processor._draining is False
+        assert service.processor.claim_loop_healthy is True
+        assert service.processor._worker_id == "worker-second"
+    finally:
+        await service.stop()

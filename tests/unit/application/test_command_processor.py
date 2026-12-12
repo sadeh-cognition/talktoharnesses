@@ -686,12 +686,14 @@ def _refresh_ownership(persistence: MemoryPersistence, conversation_id: UUID) ->
     conversation ownership lease fresh independently of command delivery."""
 
     async def refresh() -> None:
+        from talktoharnesses.application.persistence import ConversationLease
+
         while True:
             ownership = persistence.ownership.get(conversation_id)
             if ownership is not None:
-                persistence.ownership[conversation_id] = (
-                    ownership[0],
-                    ownership[1],
+                persistence.ownership[conversation_id] = ConversationLease(
+                    ownership.worker_id,
+                    ownership.fence,
                     datetime.now(UTC) + timedelta(seconds=30),
                 )
             await asyncio.sleep(0.02)
@@ -1046,8 +1048,11 @@ async def test_retryable_startup_error_keeps_command_claimed_below_attempt_cap(
 
     publisher = RecordingPublisher()
     runtime = _FailingStartRuntime(DomainError(code, "split request failed"))
+    from talktoharnesses.application.command_processor import _ProcessorRunning
+
     processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
     processor._worker_id = "worker-1"
+    processor._state = _ProcessorRunning()
 
     await processor._handle_command(claimed)
     await processor.stop()
@@ -1083,8 +1088,11 @@ async def test_startup_failure_fails_active_turn_for_non_turn_command() -> None:
 
     publisher = RecordingPublisher()
     runtime = _FailingStartRuntime(DomainError(ErrorCode.SANDBOX_UNAVAILABLE, "gone"))
+    from talktoharnesses.application.command_processor import _ProcessorRunning
+
     processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
     processor._worker_id = "worker-1"
+    processor._state = _ProcessorRunning()
 
     await processor._handle_command(claimed)
     await processor.stop()
@@ -1125,8 +1133,11 @@ async def test_startup_failure_fails_waiting_active_turn_and_queued_turn() -> No
 
     publisher = RecordingPublisher()
     runtime = _FailingStartRuntime(DomainError(ErrorCode.SANDBOX_PATH_NOT_MOUNTED, "nope"))
+    from talktoharnesses.application.command_processor import _ProcessorRunning
+
     processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
     processor._worker_id = "worker-1"
+    processor._state = _ProcessorRunning()
 
     await processor._handle_command(claimed)
     await processor.stop()
@@ -1231,7 +1242,9 @@ async def test_a_batch_refused_for_a_lost_lease_lets_go_of_the_turn() -> None:
     persistence = MemoryPersistence()
     persistence.seed(started.state)
     # Another worker owns the conversation by now.
-    persistence.ownership[conversation_id] = (
+    from talktoharnesses.application.persistence import ConversationLease
+
+    persistence.ownership[conversation_id] = ConversationLease(
         "worker-2",
         8,
         datetime.now(UTC) + timedelta(minutes=1),
@@ -1274,7 +1287,9 @@ async def test_letting_go_of_everything_stops_pumps_without_writing() -> None:
     conversation_id = state.conversation.id
     persistence = MemoryPersistence()
     persistence.seed(started.state)
-    persistence.ownership[conversation_id] = (
+    from talktoharnesses.application.persistence import ConversationLease
+
+    persistence.ownership[conversation_id] = ConversationLease(
         "worker-1",
         7,
         datetime.now(UTC) + timedelta(minutes=1),
@@ -1450,8 +1465,11 @@ async def _submit_failing_with(error: DomainError, *, draining: bool = False) ->
     adapter = _FailingSubmitAdapter(error)
     runtime = _Runtime(persistence, adapter)
     publisher = RecordingPublisher()
+    from talktoharnesses.application.command_processor import _ProcessorRunning
+
     processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
     processor._worker_id = "worker-1"
+    processor._state = _ProcessorRunning()
     if draining:
         adapter.while_submitting = processor.begin_shutdown
     # Settled, then raised again for the command's handler to log.
@@ -1644,3 +1662,74 @@ async def test_stopping_the_worker_cancels_reads_still_running() -> None:
 
     assert turn_id not in persistence.turn_model_calls
     assert not processor._model_call_reads
+
+
+@pytest.mark.asyncio
+async def test_begin_shutdown_after_stop_stays_stopped_and_allows_restart() -> None:
+    persistence = MemoryPersistence()
+    runtime = _Runtime(persistence, _Adapter())
+    processor = CommandProcessor(
+        persistence,
+        RecordingPublisher(),
+        runtime,  # type: ignore[arg-type]
+        poll_interval=0.01,
+    )
+    await processor.start("worker-1")
+    assert processor._running is True
+    assert processor._draining is False
+
+    processor.begin_shutdown()
+    assert processor._draining is True
+    await processor.stop()
+    assert processor._running is False
+    assert processor._draining is False
+
+    # A second begin_shutdown (as service._shutdown_components invokes) must
+    # not flip a stopped processor back to draining / running.
+    processor.begin_shutdown()
+    assert processor._running is False
+    assert processor._draining is False
+    assert processor._claims_enabled is False
+
+    processor.set_claims_enabled(True)
+    await processor.start("worker-2")
+    assert processor._running is True
+    assert processor._draining is False
+    assert processor.claim_loop_healthy is True
+    assert processor._worker_id == "worker-2"
+    await processor.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_keeps_draining_true_while_in_flight_tasks_unwind() -> None:
+    from talktoharnesses.application.command_processor import _ProcessorStopped
+
+    persistence = MemoryPersistence()
+    runtime = _Runtime(persistence, _Adapter())
+    processor = CommandProcessor(
+        persistence,
+        RecordingPublisher(),
+        runtime,  # type: ignore[arg-type]
+        poll_interval=0.01,
+    )
+    await processor.start("worker-1")
+    cid = uuid4()
+    entered = asyncio.Event()
+    observed: list[tuple[bool, bool]] = []
+
+    async def in_flight() -> None:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            observed.append((processor._draining, processor._letting_go(cid)))
+            raise
+
+    slot = processor._slot(cid)
+    slot.command_tasks[uuid4()] = asyncio.create_task(in_flight())
+    slot.pump = asyncio.create_task(in_flight())
+    await entered.wait()
+
+    await processor.stop()
+    assert observed == [(True, True), (True, True)]
+    assert processor._state == _ProcessorStopped(claims_enabled=False)

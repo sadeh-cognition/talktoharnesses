@@ -29,13 +29,12 @@ from talktoharnesses.gateway.credentials import (
 )
 from talktoharnesses.gateway.routes import GATEWAY_HOST, GATEWAY_PORT
 from talktoharnesses.remote import custom_images, docker_ops, sandbox_auth, sandbox_rtk
+from talktoharnesses.remote.container_spec import AttachedNetwork, BindMountSpec, ContainerSpec
 from talktoharnesses.remote.host_paths import HostPaths
 from talktoharnesses.remote.mcp_relay import ROUTES_FILE, ensure_mcp_relay, register_mcp_servers
 from talktoharnesses.remote.mount_plan import MountPlan, resolve_workspace_paths
 from talktoharnesses.remote.sandbox import (
     SPLIT_ADAPTER_FACTORY_ENV,
-    BindMountSpec,
-    ContainerSpec,
     HostCredentials,
     SandboxConfig,
     SandboxManager,
@@ -706,8 +705,7 @@ class IsolatedSandbox(SandboxManager):
                 BindMountSpec(target=target, source=str(source), read_only=read_only)
                 for target, (source, read_only) in self._split_binds().items()
             ),
-            network=self.layout.network,
-            dns=("127.0.0.1",),
+            network=AttachedNetwork(name=self.layout.network, dns=("127.0.0.1",)),
             security_opts=tuple(security_options(kind)),
             pids_limit=self.config.pids_limit,
             memory_limit=self.config.memory_limit,

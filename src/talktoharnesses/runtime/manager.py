@@ -9,7 +9,6 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
-from typing import cast
 from uuid import UUID, uuid4
 
 from tth_types.usage import SessionUsageTotals
@@ -62,6 +61,10 @@ from talktoharnesses.providers.adapter import (
     HarnessAdapter,
     HarnessInteractionRequest,
     HarnessSession,
+    ProbeLaunchAdapter,
+    ProcessHandleAdapter,
+    RedactingAdapter,
+    RemoteTimeoutAdapter,
     ResumeSessionRequest,
     StartSessionRequest,
     TurnRequest,
@@ -78,9 +81,6 @@ from talktoharnesses.runtime.managed_runtime import (
     TEARDOWN_AFTER_CLOSE,
     TEARDOWN_FORCE_ABORT,
     ManagedRuntime,
-    ProbeLaunchAdapter,
-    RedactingAdapter,
-    RemoteTimeoutAdapter,
     SessionCloseAction,
     SupervisedProcess,
     TeardownDisposition,
@@ -99,10 +99,9 @@ def _utc_now() -> datetime:
 
 def _remote_process_handle(adapter: HarnessAdapter) -> SupervisedProcess | None:
     """A remote adapter exposes the split-supervised process after start/resume."""
-    handle = getattr(adapter, "process_handle", None)
-    if handle is None:
-        return None
-    return cast(SupervisedProcess, handle)
+    if isinstance(adapter, ProcessHandleAdapter):
+        return adapter.process_handle
+    return None
 
 
 def _is_remote_adapter(adapter: HarnessAdapter) -> bool:
@@ -2007,9 +2006,8 @@ class RuntimeManager:
 
         async def _force_one(managed: ManagedRuntime) -> None:
             async with self._lock_for(managed.conversation_id):
-                if managed.closing or managed.closed:
+                if not managed.begin_close():
                     return
-                managed.begin_close()
                 if managed.process is not None:
                     with contextlib.suppress(Exception):
                         await managed.process.force_terminate(reason="shutdown")

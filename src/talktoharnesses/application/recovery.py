@@ -47,6 +47,14 @@ class RecoveryDecisionKind(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class ReattachTarget:
+    """Surviving split binding and stream cursor for a ``REATTACH`` decision."""
+
+    binding: ConversationHarnessBinding
+    cursor: SplitStreamCursor
+
+
+@dataclass(frozen=True, slots=True)
 class RecoveryDecision:
     """Classifier output for one command (or conversation with no command)."""
 
@@ -56,7 +64,28 @@ class RecoveryDecision:
     observed_delivery_phase: ObservedDeliveryPhase
     command_id: UUID | None = None
     turn_id: UUID | None = None
+    reattach_target: ReattachTarget | None = None
 
+    @property
+    def needs_sandbox(self) -> bool:
+        return self.kind in {
+            RecoveryDecisionKind.NATIVE_RESUME,
+            RecoveryDecisionKind.HANDOFF_FALLBACK,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class NeedsResumeProbe:
+    """The concrete recovery decision depends on whether the harness supports resume."""
+
+    if_supported: RecoveryDecision
+    if_unsupported: RecoveryDecision
+
+    def resolve(self, *, supports_resume: bool) -> RecoveryDecision:
+        return self.if_supported if supports_resume else self.if_unsupported
+
+
+RecoveryPlan = RecoveryDecision | NeedsResumeProbe
 
 _STATUS_TO_PHASE: dict[CommandStatus, ObservedDeliveryPhase] = {
     CommandStatus.ACCEPTED: ObservedDeliveryPhase.ACCEPTED,
@@ -73,224 +102,11 @@ def _phase_for(command: Command) -> ObservedDeliveryPhase:
     return _STATUS_TO_PHASE.get(command.status, ObservedDeliveryPhase.NONE)
 
 
-@dataclass(frozen=True, slots=True)
-class NoActionPlan:
-    observed_delivery_phase: ObservedDeliveryPhase
-    command_id: UUID | None = None
-    turn_id: UUID | None = None
-    leave_claimable: bool = False
-
-    @property
-    def action(self) -> RecoveryAction:
-        return RecoveryAction.NO_ACTION
-
-    @property
-    def reason_code(self) -> RecoveryReasonCode:
-        return RecoveryReasonCode.NO_ACTION
-
-    @property
-    def needs_sandbox(self) -> bool:
-        return False
-
-    def to_decision(self) -> RecoveryDecision:
-        return RecoveryDecision(
-            kind=(
-                RecoveryDecisionKind.LEAVE_CLAIMABLE
-                if self.leave_claimable
-                else RecoveryDecisionKind.NO_ACTION
-            ),
-            action=self.action,
-            reason_code=self.reason_code,
-            observed_delivery_phase=self.observed_delivery_phase,
-            command_id=self.command_id,
-            turn_id=self.turn_id,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class ReclaimPlan:
-    observed_delivery_phase: ObservedDeliveryPhase
-    command_id: UUID | None = None
-    turn_id: UUID | None = None
-
-    @property
-    def action(self) -> RecoveryAction:
-        return RecoveryAction.RECLAIM
-
-    @property
-    def reason_code(self) -> RecoveryReasonCode:
-        return RecoveryReasonCode.WORKER_LOST
-
-    @property
-    def needs_sandbox(self) -> bool:
-        return False
-
-    def to_decision(self) -> RecoveryDecision:
-        return RecoveryDecision(
-            kind=RecoveryDecisionKind.RECLAIM,
-            action=self.action,
-            reason_code=self.reason_code,
-            observed_delivery_phase=self.observed_delivery_phase,
-            command_id=self.command_id,
-            turn_id=self.turn_id,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class OutcomeUnknownPlan:
-    reason_code: RecoveryReasonCode
-    observed_delivery_phase: ObservedDeliveryPhase
-    command_id: UUID | None = None
-    turn_id: UUID | None = None
-    invariant_failure: bool = False
-
-    @property
-    def action(self) -> RecoveryAction:
-        return (
-            RecoveryAction.INVARIANT_FAILURE
-            if self.invariant_failure
-            else RecoveryAction.OUTCOME_UNKNOWN
-        )
-
-    @property
-    def needs_sandbox(self) -> bool:
-        return False
-
-    def to_decision(self) -> RecoveryDecision:
-        return RecoveryDecision(
-            kind=(
-                RecoveryDecisionKind.INVARIANT_FAILURE
-                if self.invariant_failure
-                else RecoveryDecisionKind.OUTCOME_UNKNOWN
-            ),
-            action=self.action,
-            reason_code=self.reason_code,
-            observed_delivery_phase=self.observed_delivery_phase,
-            command_id=self.command_id,
-            turn_id=self.turn_id,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class ReattachPlan:
-    binding: ConversationHarnessBinding
-    cursor: SplitStreamCursor
-    observed_delivery_phase: ObservedDeliveryPhase
-    command_id: UUID | None = None
-    turn_id: UUID | None = None
-
-    @property
-    def action(self) -> RecoveryAction:
-        return RecoveryAction.REATTACH
-
-    @property
-    def reason_code(self) -> RecoveryReasonCode:
-        return RecoveryReasonCode.SESSION_REATTACHED
-
-    @property
-    def needs_sandbox(self) -> bool:
-        return False
-
-    def to_decision(self) -> RecoveryDecision:
-        return RecoveryDecision(
-            kind=RecoveryDecisionKind.REATTACH,
-            action=self.action,
-            reason_code=self.reason_code,
-            observed_delivery_phase=self.observed_delivery_phase,
-            command_id=self.command_id,
-            turn_id=self.turn_id,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class NativeResumePlan:
-    observed_delivery_phase: ObservedDeliveryPhase
-    command_id: UUID | None = None
-    turn_id: UUID | None = None
-
-    @property
-    def action(self) -> RecoveryAction:
-        return RecoveryAction.NATIVE_RESUME
-
-    @property
-    def reason_code(self) -> RecoveryReasonCode:
-        return RecoveryReasonCode.UNCHANGED_LAUNCH
-
-    @property
-    def needs_sandbox(self) -> bool:
-        return True
-
-    def to_decision(self) -> RecoveryDecision:
-        return RecoveryDecision(
-            kind=RecoveryDecisionKind.NATIVE_RESUME,
-            action=self.action,
-            reason_code=self.reason_code,
-            observed_delivery_phase=self.observed_delivery_phase,
-            command_id=self.command_id,
-            turn_id=self.turn_id,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class HandoffFallbackPlan:
-    observed_delivery_phase: ObservedDeliveryPhase
-    command_id: UUID | None = None
-    turn_id: UUID | None = None
-
-    @property
-    def action(self) -> RecoveryAction:
-        return RecoveryAction.HANDOFF_FALLBACK
-
-    @property
-    def reason_code(self) -> RecoveryReasonCode:
-        return RecoveryReasonCode.RECOVERY_FALLBACK
-
-    @property
-    def needs_sandbox(self) -> bool:
-        return True
-
-    def to_decision(self) -> RecoveryDecision:
-        return RecoveryDecision(
-            kind=RecoveryDecisionKind.HANDOFF_FALLBACK,
-            action=self.action,
-            reason_code=self.reason_code,
-            observed_delivery_phase=self.observed_delivery_phase,
-            command_id=self.command_id,
-            turn_id=self.turn_id,
-        )
-
-
-ConcreteRecoveryPlan = (
-    NoActionPlan
-    | ReclaimPlan
-    | OutcomeUnknownPlan
-    | ReattachPlan
-    | NativeResumePlan
-    | HandoffFallbackPlan
-)
-
-
-@dataclass(frozen=True, slots=True)
-class NeedsResumeProbePlan:
-    """The concrete recovery plan depends on whether the harness supports resume."""
-
-    if_supported: ConcreteRecoveryPlan
-    if_unsupported: ConcreteRecoveryPlan
-
-    def resolve(self, *, supports_resume: bool) -> ConcreteRecoveryPlan:
-        return self.if_supported if supports_resume else self.if_unsupported
-
-
-RecoveryPlan = ConcreteRecoveryPlan | NeedsResumeProbePlan
-
-
-def _reattach_target(
-    state: ConversationState,
-) -> tuple[ConversationHarnessBinding, SplitStreamCursor] | None:
+def _reattach_target(state: ConversationState) -> ReattachTarget | None:
     cursor = state.split_stream
     binding = state.binding
     if cursor is not None and binding is not None and cursor.binding_id == binding.id:
-        return binding, cursor
+        return ReattachTarget(binding=binding, cursor=cursor)
     return None
 
 
@@ -303,6 +119,29 @@ def _binding_can_resume(state: ConversationState) -> bool:
     )
 
 
+def _prioritized_commands(state: ConversationState) -> list[Command]:
+    interesting = [
+        c
+        for c in state.commands.values()
+        if c.status not in {CommandStatus.SETTLED, CommandStatus.COALESCED}
+    ]
+    # Ambiguous secondary commands terminalize the whole conversation before
+    # a delivered root command is allowed to resume it.
+    interesting.sort(
+        key=lambda c: (
+            0
+            if c.is_ambiguous_delivery()
+            else 1
+            if state.active_turn is not None and state.active_turn.command_id == c.id
+            else 2
+            if c.status is CommandStatus.DELIVERED
+            else 3,
+            c.created_at,
+        )
+    )
+    return interesting
+
+
 def _plan_live_work(
     state: ConversationState,
     *,
@@ -310,25 +149,31 @@ def _plan_live_work(
     command_id: UUID | None,
     turn_id: UUID | None,
 ) -> RecoveryPlan:
+    fallback = RecoveryDecision(
+        kind=RecoveryDecisionKind.HANDOFF_FALLBACK,
+        action=RecoveryAction.HANDOFF_FALLBACK,
+        reason_code=RecoveryReasonCode.RECOVERY_FALLBACK,
+        observed_delivery_phase=phase,
+        command_id=command_id,
+        turn_id=turn_id,
+    )
     if turn_needs_interrupt_messages(state, turn_id):
         target = _reattach_target(state)
         if target is not None:
-            binding, cursor = target
-            return ReattachPlan(
-                binding=binding,
-                cursor=cursor,
+            return RecoveryDecision(
+                kind=RecoveryDecisionKind.REATTACH,
+                action=RecoveryAction.REATTACH,
+                reason_code=RecoveryReasonCode.SESSION_REATTACHED,
                 observed_delivery_phase=phase,
                 command_id=command_id,
                 turn_id=turn_id,
+                reattach_target=target,
             )
-        fallback = HandoffFallbackPlan(
-            observed_delivery_phase=phase,
-            command_id=command_id,
-            turn_id=turn_id,
-        )
         if _binding_can_resume(state):
-            return NeedsResumeProbePlan(
-                if_supported=OutcomeUnknownPlan(
+            return NeedsResumeProbe(
+                if_supported=RecoveryDecision(
+                    kind=RecoveryDecisionKind.OUTCOME_UNKNOWN,
+                    action=RecoveryAction.OUTCOME_UNKNOWN,
                     reason_code=RecoveryReasonCode.TURN_LOST_ON_RESTART,
                     observed_delivery_phase=phase,
                     command_id=command_id,
@@ -337,14 +182,12 @@ def _plan_live_work(
                 if_unsupported=fallback,
             )
         return fallback
-    fallback = HandoffFallbackPlan(
-        observed_delivery_phase=phase,
-        command_id=command_id,
-        turn_id=turn_id,
-    )
     if _binding_can_resume(state):
-        return NeedsResumeProbePlan(
-            if_supported=NativeResumePlan(
+        return NeedsResumeProbe(
+            if_supported=RecoveryDecision(
+                kind=RecoveryDecisionKind.NATIVE_RESUME,
+                action=RecoveryAction.NATIVE_RESUME,
+                reason_code=RecoveryReasonCode.UNCHANGED_LAUNCH,
                 observed_delivery_phase=phase,
                 command_id=command_id,
                 turn_id=turn_id,
@@ -364,30 +207,40 @@ def _plan_command(
     turn_id = turn_of_command(command, state)
 
     if command.is_terminal():
-        return NoActionPlan(
+        return RecoveryDecision(
+            kind=RecoveryDecisionKind.NO_ACTION,
+            action=RecoveryAction.NO_ACTION,
+            reason_code=RecoveryReasonCode.NO_ACTION,
             observed_delivery_phase=phase,
             command_id=command.id,
             turn_id=turn_id,
         )
     if command.status is CommandStatus.ACCEPTED:
-        return NoActionPlan(
+        return RecoveryDecision(
+            kind=RecoveryDecisionKind.LEAVE_CLAIMABLE,
+            action=RecoveryAction.NO_ACTION,
+            reason_code=RecoveryReasonCode.NO_ACTION,
             observed_delivery_phase=phase,
             command_id=command.id,
             turn_id=turn_id,
-            leave_claimable=True,
         )
     if (
         command.status is CommandStatus.CLAIMED
         and command.delivery_started_at is None
         and (command.lease_expires_at is None or command.lease_expires_at < now)
     ):
-        return ReclaimPlan(
+        return RecoveryDecision(
+            kind=RecoveryDecisionKind.RECLAIM,
+            action=RecoveryAction.RECLAIM,
+            reason_code=RecoveryReasonCode.WORKER_LOST,
             observed_delivery_phase=phase,
             command_id=command.id,
             turn_id=turn_id,
         )
     if command.is_ambiguous_delivery():
-        return OutcomeUnknownPlan(
+        return RecoveryDecision(
+            kind=RecoveryDecisionKind.OUTCOME_UNKNOWN,
+            action=RecoveryAction.OUTCOME_UNKNOWN,
             reason_code=RecoveryReasonCode.DELIVERY_AMBIGUOUS,
             observed_delivery_phase=phase,
             command_id=command.id,
@@ -395,12 +248,13 @@ def _plan_command(
         )
     if command.status is CommandStatus.DELIVERED:
         if not has_live_work(state):
-            return OutcomeUnknownPlan(
+            return RecoveryDecision(
+                kind=RecoveryDecisionKind.INVARIANT_FAILURE,
+                action=RecoveryAction.INVARIANT_FAILURE,
                 reason_code=RecoveryReasonCode.INVARIANT_FAILURE,
                 observed_delivery_phase=phase,
                 command_id=command.id,
                 turn_id=turn_id,
-                invariant_failure=True,
             )
         return _plan_live_work(
             state,
@@ -409,44 +263,31 @@ def _plan_command(
             turn_id=turn_id,
         )
     if command.status is CommandStatus.CLAIMED:
-        return NoActionPlan(
+        return RecoveryDecision(
+            kind=RecoveryDecisionKind.NO_ACTION,
+            action=RecoveryAction.NO_ACTION,
+            reason_code=RecoveryReasonCode.NO_ACTION,
             observed_delivery_phase=phase,
             command_id=command.id,
             turn_id=turn_id,
         )
-    return OutcomeUnknownPlan(
+    return RecoveryDecision(
+        kind=RecoveryDecisionKind.INVARIANT_FAILURE,
+        action=RecoveryAction.INVARIANT_FAILURE,
         reason_code=RecoveryReasonCode.INVARIANT_FAILURE,
         observed_delivery_phase=phase,
         command_id=command.id,
         turn_id=turn_id,
-        invariant_failure=True,
     )
 
 
 def plan_conversation(state: ConversationState, *, now: datetime) -> RecoveryPlan:
     """Compute the primary recovery plan for ``state`` in one pass.
 
-    Returns a ``NeedsResumeProbePlan`` only when knowing ``supports_resume``
+    Returns a ``NeedsResumeProbe`` only when knowing ``supports_resume``
     actually changes the outcome; callers avoid double classification.
     """
-    interesting = [
-        c
-        for c in state.commands.values()
-        if c.status not in {CommandStatus.SETTLED, CommandStatus.COALESCED}
-        or c.status is CommandStatus.OUTCOME_UNKNOWN
-    ]
-    interesting.sort(
-        key=lambda c: (
-            0
-            if c.is_ambiguous_delivery()
-            else 1
-            if state.active_turn is not None and state.active_turn.command_id == c.id
-            else 2
-            if c.status is CommandStatus.DELIVERED
-            else 3,
-            c.created_at,
-        )
-    )
+    interesting = _prioritized_commands(state)
     if interesting:
         return _plan_command(interesting[0], state, now=now)
     if has_live_work(state):
@@ -456,7 +297,12 @@ def plan_conversation(state: ConversationState, *, now: datetime) -> RecoveryPla
             command_id=None,
             turn_id=state.active_turn.id if state.active_turn else None,
         )
-    return NoActionPlan(observed_delivery_phase=ObservedDeliveryPhase.NONE)
+    return RecoveryDecision(
+        kind=RecoveryDecisionKind.NO_ACTION,
+        action=RecoveryAction.NO_ACTION,
+        reason_code=RecoveryReasonCode.NO_ACTION,
+        observed_delivery_phase=ObservedDeliveryPhase.NONE,
+    )
 
 
 def turn_of_command(command: Command, state: ConversationState) -> UUID | None:
@@ -491,12 +337,9 @@ def classify_command(
 ) -> RecoveryDecision:
     """Classify recovery for one durable command against conversation state."""
     plan = _plan_command(command, state, now=now)
-    concrete = (
-        plan.resolve(supports_resume=supports_resume)
-        if isinstance(plan, NeedsResumeProbePlan)
-        else plan
-    )
-    return concrete.to_decision()
+    if isinstance(plan, NeedsResumeProbe):
+        return plan.resolve(supports_resume=supports_resume)
+    return plan
 
 
 def classify_conversation(
@@ -507,28 +350,8 @@ def classify_conversation(
 ) -> tuple[RecoveryDecision, ...]:
     """Classify every non-terminal or in-flight command plus live-work fallback."""
     decisions: list[RecoveryDecision] = []
-    interesting = [
-        c
-        for c in state.commands.values()
-        if c.status not in {CommandStatus.SETTLED, CommandStatus.COALESCED}
-        or c.status is CommandStatus.OUTCOME_UNKNOWN
-    ]
-    # Ambiguous secondary commands terminalize the whole conversation before
-    # a delivered root command is allowed to resume it.
-    interesting.sort(
-        key=lambda c: (
-            0
-            if c.is_ambiguous_delivery()
-            else 1
-            if state.active_turn is not None and state.active_turn.command_id == c.id
-            else 2
-            if c.status is CommandStatus.DELIVERED
-            else 3,
-            c.created_at,
-        )
-    )
     seen: set[UUID] = set()
-    for command in interesting:
+    for command in _prioritized_commands(state):
         if command.id in seen:
             continue
         seen.add(command.id)
@@ -536,12 +359,12 @@ def classify_conversation(
 
     if not decisions:
         plan = plan_conversation(state, now=now)
-        concrete = (
+        decision = (
             plan.resolve(supports_resume=supports_resume)
-            if isinstance(plan, NeedsResumeProbePlan)
+            if isinstance(plan, NeedsResumeProbe)
             else plan
         )
-        decisions.append(concrete.to_decision())
+        decisions.append(decision)
     return tuple(decisions)
 
 
@@ -552,7 +375,8 @@ def turn_continues_on_split(state: ConversationState, *, now: datetime) -> bool:
     settling it, and the process that starts next reattaches. Reattaching never
     depends on resume support, so no probe is needed to tell.
     """
-    return isinstance(plan_conversation(state, now=now), ReattachPlan)
+    plan = plan_conversation(state, now=now)
+    return isinstance(plan, RecoveryDecision) and plan.kind is RecoveryDecisionKind.REATTACH
 
 
 def is_switch_command(command: Command | None) -> bool:

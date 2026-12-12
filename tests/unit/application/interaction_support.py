@@ -184,5 +184,9 @@ async def _seed_running(p: MemoryPersistence, *, worker_id: str = "w1") -> tuple
         commands=tuple(running.state.commands.values()),
     )
     assert running.state.active_turn is not None
-    p.ownership[state.conversation.id] = (worker_id, 1, datetime.now(UTC) + timedelta(hours=1))
+    from talktoharnesses.application.persistence import ConversationLease
+
+    p.ownership[state.conversation.id] = ConversationLease(
+        worker_id, 1, datetime.now(UTC) + timedelta(hours=1)
+    )
     return state.conversation.id, running.state.active_turn.id

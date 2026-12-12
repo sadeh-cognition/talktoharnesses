@@ -42,10 +42,6 @@ from talktoharnesses.application.persistence_types import (
 )
 from talktoharnesses.application.persistence_types import PruneResult as PruneResult
 from talktoharnesses.application.persistence_types import RecoveryAttempt as RecoveryAttempt
-from talktoharnesses.application.persistence_types import (
-    RecoveryClassification as RecoveryClassification,
-)
-from talktoharnesses.application.persistence_types import RecoveryCompletion as RecoveryCompletion
 from talktoharnesses.application.persistence_types import SwitchPreparation as SwitchPreparation
 from talktoharnesses.application.persistence_types import WorkerFence as WorkerFence
 from talktoharnesses.application.persistence_types import (
@@ -371,35 +367,6 @@ class Persistence(Protocol):
         command: InteractionResolutionCommand,
     ) -> CommittedInteractionResolution:
         """Atomic first-write-wins resolution dispatched by typed resolution command."""
-        ...
-
-    async def commit_interaction_resolution(
-        self,
-        conversation_id: UUID,
-        owner_id: str,
-        expected_version: int,
-        state: ConversationState,
-        events: Sequence[ConversationEvent],
-        answer: InteractionAnswer,
-        *,
-        automatic: bool = False,
-        create_rule: ApprovalRule | None = None,
-        deciding_rule: ApprovalRule | None = None,
-        provider_kind: str | None = None,
-        provider_request_ids: dict[str, str] | None = None,
-        resolution_event_sequence: int,
-        mark_policy_evaluated: bool = False,
-        interaction_id: UUID | None = None,
-        suppress_answer_command: bool = False,
-        worker_id: str | None = None,
-        fence: int | None = None,
-    ) -> CommittedInteractionResolution:
-        """Atomic first-write-wins resolution with optional rule create and audit.
-
-        Does not create the answer_interaction command (publication-gated release).
-        When no matching rule exists for automatic evaluation, callers may pass
-        empty events and ``mark_policy_evaluated=True`` to stamp evaluation only.
-        """
         ...
 
     async def release_interaction_answer(

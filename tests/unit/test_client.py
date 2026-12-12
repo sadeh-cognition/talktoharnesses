@@ -1030,6 +1030,15 @@ async def test_turn_control_and_interactions(handler: RecordingHandler) -> None:
         )
         assert json.loads(handler.requests[-1].content) == {"answers": {"choice": "a"}}
 
+        deny_rule = _rule_input().model_copy(update={"decision": ApprovalRuleDecision.DENY})
+        with pytest.raises(ValueError, match="allow rule"):
+            await client.resolve_interaction(
+                _CONV_ID,
+                _INTERACTION_ID,
+                decision=ApprovalDecision.ALLOW_ONCE,
+                create_rule=deny_rule,
+            )
+
 
 @pytest.mark.asyncio
 async def test_approval_rules_and_audits(handler: RecordingHandler) -> None:

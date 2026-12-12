@@ -149,7 +149,8 @@ def test_launch_keeps_secrets_and_public_network_outside_agent(
             container.image.tags = [image]
             container.attrs = {
                 "Config": {
-                    "Env": [f"{key}={value}" for key, value in kwargs["environment"].items()]
+                    "Env": [f"{key}={value}" for key, value in kwargs["environment"].items()],
+                    "Labels": dict(kwargs.get("labels", {})),
                 },
                 "Mounts": [
                     {
@@ -1330,7 +1331,8 @@ def test_isolated_sandbox_uses_configured_memory_limit_and_detects_drift(tmp_pat
                 reload=lambda: None,
                 attrs={
                     "Config": {
-                        "Env": [f"{key}={value}" for key, value in kwargs["environment"].items()]
+                        "Env": [f"{key}={value}" for key, value in kwargs["environment"].items()],
+                        "Labels": dict(kwargs.get("labels", {})),
                     },
                     "Mounts": [
                         {
@@ -1384,3 +1386,73 @@ def test_isolated_sandbox_uses_configured_memory_limit_and_detects_drift(tmp_pat
         name="scope",
         environment=env,
     )
+
+
+def test_container_spec_enforces_cap_drop_volume_type_and_labels_unconditionally() -> None:
+    from talktoharnesses.remote.container_spec import (
+        AttachedNetwork,
+        BindMountSpec,
+        ContainerSpec,
+        DisabledNetwork,
+    )
+
+    def make_container(*, cap_drop: list[str], vol_type: str, labels: dict[str, str]) -> Any:
+        return SimpleNamespace(
+            image=SimpleNamespace(tags=["tth-codex:latest"]),
+            attrs={
+                "Config": {"Env": ["A=1"], "Labels": labels},
+                "HostConfig": {
+                    "CapDrop": cap_drop,
+                    "SecurityOpt": ["no-new-privileges:true"],
+                    "PidsLimit": 2048,
+                    "Memory": 1024,
+                    "ExtraHosts": [],
+                    "NetworkMode": "none",
+                    "Dns": ["127.0.0.1"],
+                },
+                "NetworkSettings": {"Networks": {"scope-net": {}}},
+                "Mounts": [
+                    {"Destination": "/home/agent", "Name": "v-home", "Type": vol_type},
+                    {"Destination": "/ws", "Type": "bind", "RW": True},
+                ],
+            },
+        )
+
+    disabled_spec = ContainerSpec(
+        image="tth-codex:latest",
+        name="s",
+        environment={"A": "1"},
+        volumes={"/home/agent": "v-home"},
+        binds=(BindMountSpec(target="/ws", source="/ws"),),
+        security_opts=("no-new-privileges:true",),
+        pids_limit=2048,
+        memory_limit=1024,
+        network=DisabledNetwork(),
+    )
+    assert disabled_spec.matches(make_container(cap_drop=["ALL"], vol_type="volume", labels={}))
+    assert not disabled_spec.matches(make_container(cap_drop=[], vol_type="volume", labels={}))
+
+    exact_spec = ContainerSpec(
+        image="tth-codex:latest",
+        name="s",
+        environment={"A": "1"},
+        volumes={"/home/agent": "v-home"},
+        binds=(BindMountSpec(target="/ws", source="/ws"),),
+        security_opts=("no-new-privileges:true",),
+        pids_limit=2048,
+        memory_limit=1024,
+        network=AttachedNetwork(name="scope-net", dns=("127.0.0.1",)),
+        labels={"tth.scope": "s"},
+        exact_mounts=True,
+        check_bind_rw=True,
+    )
+    assert exact_spec.matches(
+        make_container(cap_drop=["ALL"], vol_type="volume", labels={"tth.scope": "s"})
+    )
+    assert not exact_spec.matches(
+        make_container(cap_drop=["ALL"], vol_type="bind", labels={"tth.scope": "s"})
+    )
+    assert not exact_spec.matches(
+        make_container(cap_drop=["ALL"], vol_type="volume", labels={"tth.scope": "other"})
+    )
+    assert not exact_spec.matches(make_container(cap_drop=["ALL"], vol_type="volume", labels={}))

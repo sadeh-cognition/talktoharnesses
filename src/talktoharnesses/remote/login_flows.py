@@ -24,7 +24,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Literal, Protocol
+from typing import ClassVar, Literal, Protocol
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -139,31 +139,35 @@ class LoginPolicy:
 
 @dataclass(frozen=True, slots=True)
 class _StartingPhase:
-    pass
+    state: ClassVar[LoginState] = "starting"
 
 
 @dataclass(frozen=True, slots=True)
 class _WaitingPhase:
+    state: ClassVar[LoginState] = "waiting"
     interaction: LoginInteraction
 
 
 @dataclass(frozen=True, slots=True)
 class _VerifyingPhase:
-    pass
+    state: ClassVar[LoginState] = "verifying"
 
 
 @dataclass(frozen=True, slots=True)
 class _SucceededPhase:
+    state: ClassVar[LoginState] = "succeeded"
     finished_at: float
 
 
 @dataclass(frozen=True, slots=True)
 class _CancelledPhase:
+    state: ClassVar[LoginState] = "cancelled"
     finished_at: float
 
 
 @dataclass(frozen=True, slots=True)
 class _FailedPhase:
+    state: ClassVar[LoginState] = "failed"
     failure: LoginFailure
     message: str
     finished_at: float
@@ -218,15 +222,14 @@ class _PromptReading:
     """Validated result of one ``LoginTerminal.read_prompt`` pass."""
 
     typed_input: str | None = None
-    terminal: bool = False
-    interaction: LoginInteraction | None = None
+    prompt: Literal["terminal"] | LoginInteraction | None = None
 
     @classmethod
     def parse(cls, raw: Mapping[str, object], *, kind: HarnessKind) -> _PromptReading:
         raw_input = raw.get("input")
         typed_input = raw_input if isinstance(raw_input, str) and 0 < len(raw_input) <= 64 else None
         if raw.get("terminal") is True:
-            return cls(typed_input=typed_input, terminal=True)
+            return cls(typed_input=typed_input, prompt="terminal")
         raw_interaction = raw.get("interaction")
         if raw_interaction is None:
             return cls(typed_input=typed_input)
@@ -236,8 +239,8 @@ class _PromptReading:
             logger.warning("the %s image read an interaction that is not one", kind.value)
             return cls(typed_input=typed_input)
         if isinstance(interaction, TerminalInteraction):
-            return cls(typed_input=typed_input, terminal=True)
-        return cls(typed_input=typed_input, interaction=interaction)
+            return cls(typed_input=typed_input, prompt="terminal")
+        return cls(typed_input=typed_input, prompt=interaction)
 
 
 @dataclass(eq=False)
@@ -265,22 +268,6 @@ class _Flow:
     waiters: set[asyncio.Future[None]] = field(default_factory=set[asyncio.Future[None]])
 
     @property
-    def state(self) -> LoginState:
-        match self.phase:
-            case _StartingPhase():
-                return "starting"
-            case _WaitingPhase():
-                return "waiting"
-            case _VerifyingPhase():
-                return "verifying"
-            case _SucceededPhase():
-                return "succeeded"
-            case _CancelledPhase():
-                return "cancelled"
-            case _FailedPhase():
-                return "failed"
-
-    @property
     def interaction(self) -> LoginInteraction | None:
         return self.phase.interaction if isinstance(self.phase, _WaitingPhase) else None
 
@@ -292,7 +279,7 @@ class _Flow:
 
     @property
     def finished(self) -> bool:
-        return isinstance(self.phase, (_SucceededPhase, _CancelledPhase, _FailedPhase))
+        return self.finished_at is not None
 
     @property
     def output_end(self) -> int:
@@ -347,7 +334,7 @@ class _Flow:
         return True
 
     def resize_terminal(self, columns: int, rows: int) -> bool:
-        if self.finished or not isinstance(self.phase, _WaitingPhase):
+        if not isinstance(self.interaction, TerminalInteraction):
             return False
         self.columns, self.rows = columns, rows
         self.phase = _WaitingPhase(TerminalInteraction(columns=columns, rows=rows))
@@ -369,30 +356,13 @@ class _Flow:
         return True
 
     def snapshot(self) -> LoginFlow:
-        failure: LoginFailure | None = None
-        message: str | None = None
-        interaction: LoginInteraction | None = None
-        match self.phase:
-            case _StartingPhase():
-                state: LoginState = "starting"
-            case _WaitingPhase(interaction=waiting_interaction):
-                state = "waiting"
-                interaction = waiting_interaction
-            case _VerifyingPhase():
-                state = "verifying"
-            case _SucceededPhase():
-                state = "succeeded"
-            case _CancelledPhase():
-                state = "cancelled"
-            case _FailedPhase(failure=failed_code, message=failed_msg):
-                state = "failed"
-                failure = failed_code
-                message = failed_msg
+        failure = self.phase.failure if isinstance(self.phase, _FailedPhase) else None
+        message = self.phase.message if isinstance(self.phase, _FailedPhase) else None
         return LoginFlow(
             id=self.id,
             kind=self.kind,
-            state=state,
-            interaction=interaction,
+            state=self.phase.state,
+            interaction=self.interaction,
             failure=failure,
             message=message,
             output_end=self.output.end,
@@ -757,32 +727,27 @@ class LoginFlows:
                 logger.debug("sign-in %s could not parse prompt", flow.id, exc_info=True)
                 continue
             if reading is not None:
-                parsed = _PromptReading.parse(reading, kind=flow.kind)
-                await self._apply(flow, terminal, parsed, expected_read_from=read_from)
+                await self._apply(flow, terminal, reading, expected_read_from=read_from)
 
     async def _apply(
         self,
         flow: _Flow,
         terminal: LoginTerminal,
-        reading: _PromptReading | Mapping[str, object],
+        reading: Mapping[str, object],
         *,
         expected_read_from: int,
     ) -> None:
         if flow.finished or flow.read_from != expected_read_from:
             return
-        parsed = (
-            reading
-            if isinstance(reading, _PromptReading)
-            else _PromptReading.parse(reading, kind=flow.kind)
-        )
+        parsed = _PromptReading.parse(reading, kind=flow.kind)
         if parsed.typed_input is not None and parsed.typed_input not in flow.typed:
             flow.typed.add(parsed.typed_input)
             await self._type(flow, terminal, parsed.typed_input)
-        if parsed.terminal:
+        if parsed.prompt == "terminal":
             flow.offer_terminal(expected_read_from=expected_read_from)
             return
-        if parsed.interaction is not None:
-            flow.offer_interaction(parsed.interaction, expected_read_from=expected_read_from)
+        if parsed.prompt is not None:
+            flow.offer_interaction(parsed.prompt, expected_read_from=expected_read_from)
 
     async def _type(self, flow: _Flow, terminal: LoginTerminal, text: str) -> None:
         try:

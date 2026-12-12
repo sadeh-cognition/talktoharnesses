@@ -79,8 +79,8 @@ class HostCredentials:
     """Where one kind's sandboxes find their provider credential on this host."""
 
     kind: HarnessKind
-    # The native login file: set explicitly, or found under $HOME.
-    auth_file: str | None
+    # The native login file together with its provenance, if resolved.
+    resolved_auth_file: ResolvedAuthFile | None
     # The passthrough API key variables set to a non-blank value.
     api_keys: dict[str, str]
     # Every variable that would count as an API key for the kind.
@@ -89,17 +89,10 @@ class HostCredentials:
     default_auth_file: Path | None
     # The operator lets the kind start without any credential.
     optional: bool = False
-    # Provenance of ``auth_file`` when resolved (configured_file, managed_login, host_login).
-    auth_file_source: AuthFileSource | None = None
 
     @property
-    def resolved_auth_file(self) -> ResolvedAuthFile | None:
-        if self.auth_file is None:
-            return None
-        return ResolvedAuthFile(
-            path=self.auth_file,
-            source=self.auth_file_source or "host_login",
-        )
+    def auth_file(self) -> str | None:
+        return self.resolved_auth_file.path if self.resolved_auth_file is not None else None
 
     def problem(self) -> DomainError | None:
         """Why the kind's sandboxes cannot start on this host, or ``None``.

@@ -320,8 +320,10 @@ async def test_ownership_loss_joins_blocked_retirement_without_stale_writes(sour
         processor.set_claims_enabled(False)
         answer_task = processor.active_command_tasks[command.id]
         before = await p.get_worker_snapshot(cid)
-        _, fence, deadline = p.ownership[cid]
-        p.ownership[cid] = ("new-owner", fence + 1, deadline)
+        from talktoharnesses.application.persistence import ConversationLease
+
+        lease = p.ownership[cid]
+        p.ownership[cid] = ConversationLease("new-owner", lease.fence + 1, lease.expires_at)
         if source == "stale_owner":
             cleanup = asyncio.create_task(processor.let_go(cid, reason="stale_owner"))
         else:
@@ -330,7 +332,7 @@ async def test_ownership_loss_joins_blocked_retirement_without_stale_writes(sour
             coordinator = WorkerCoordinator(
                 p, cast(RuntimeManager, runtime), publisher, processor, _now, RuntimePolicy()
             )
-            coordinator._owned[cid] = _OwnedConversation(fence=fence)
+            coordinator._owned[cid] = _OwnedConversation(fence=lease.fence)
             cleanup = asyncio.create_task(coordinator._on_lost_lease(cid))
         await asyncio.sleep(0)
         await asyncio.sleep(0)
@@ -716,7 +718,10 @@ async def test_an_answer_failing_while_the_worker_drains_is_left_for_recovery() 
     runtime = _Runtime(_InteractionAdapter(), p)
     await runtime.start(conversation_id=cid, owner_id="owner")
     publisher = _Publisher()
+    from talktoharnesses.application.command_processor import _ProcessorRunning
+
     processor = CommandProcessor(p, publisher, cast(RuntimeManager, runtime), clock=_now)
+    processor._state = _ProcessorRunning()
     before = await p.get_worker_snapshot(cid)
     processor.begin_shutdown()
 

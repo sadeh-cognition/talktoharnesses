@@ -14,8 +14,7 @@ from typing import Literal
 from uuid import UUID
 
 from talktoharnesses.application.command_processor import CommandProcessor
-from talktoharnesses.application.faults import FaultCallback, FaultPoint, checkpoint
-from talktoharnesses.application.handoff import render_handoff
+from talktoharnesses.application.faults import FaultCallback
 from talktoharnesses.application.observability import (
     GAUGE_OWNED_CONVERSATIONS,
     GAUGE_WORKER_READY,
@@ -25,19 +24,13 @@ from talktoharnesses.application.observability import (
 from talktoharnesses.application.persistence import ConversationOwnership, Persistence
 from talktoharnesses.application.publisher import CommittedEventPublisher
 from talktoharnesses.application.recovery import (
-    ConcreteRecoveryPlan,
-    HandoffFallbackPlan,
-    NativeResumePlan,
-    NeedsResumeProbePlan,
-    NoActionPlan,
-    OutcomeUnknownPlan,
-    ReattachPlan,
-    ReclaimPlan,
+    NeedsResumeProbe,
     RecoveryDecision,
+    RecoveryDecisionKind,
     delivery_ambiguous,
     plan_conversation,
-    settle_outcome_unknown,
 )
+from talktoharnesses.application.recovery_executor import RecoveryExecutor
 from talktoharnesses.domain.enums import (
     ActivityStatus,
     CommandStatus,
@@ -99,7 +92,7 @@ class _OwnedConversation:
     fence: int
     attempt_id: UUID | None = None
     waiting: bool = False
-    pending_handoff: HandoffFallbackPlan | None = None
+    pending_handoff: RecoveryDecision | None = None
 
     def waiting_token(self) -> _Waiting:
         return _Waiting(self.fence, self.attempt_id)
@@ -116,121 +109,6 @@ class WorkerPhase(Enum):
     # The worker lease was lost. Claims stay stopped until the takeover
     # recovery that follows taking the lease back has finished.
     LEASE_LOST = "lease_lost"
-
-
-@dataclass(frozen=True, slots=True)
-class _WorkerLifecycle:
-    """Explicit lifecycle state machine for ``WorkerCoordinator``."""
-
-    phase: WorkerPhase = WorkerPhase.STARTING
-    initial_recovery_complete: bool = False
-    draining: bool = False
-    lease_healthy: bool = False
-    heartbeat_healthy: bool = False
-
-    def started(self) -> _WorkerLifecycle:
-        return _WorkerLifecycle(
-            phase=WorkerPhase.STARTING,
-            initial_recovery_complete=False,
-            draining=False,
-            lease_healthy=True,
-            heartbeat_healthy=True,
-        )
-
-    def initial_recovery_finished(self) -> _WorkerLifecycle:
-        return _WorkerLifecycle(
-            phase=WorkerPhase.RUNNING if self.phase is WorkerPhase.STARTING else self.phase,
-            initial_recovery_complete=self.initial_recovery_complete,
-            draining=self.draining,
-            lease_healthy=self.lease_healthy,
-            heartbeat_healthy=self.heartbeat_healthy,
-        )
-
-    def mark_recovery_complete(self) -> _WorkerLifecycle:
-        return _WorkerLifecycle(
-            phase=self.phase,
-            initial_recovery_complete=True,
-            draining=self.draining,
-            lease_healthy=self.lease_healthy,
-            heartbeat_healthy=self.heartbeat_healthy,
-        )
-
-    def heartbeat_ok(self) -> _WorkerLifecycle:
-        return _WorkerLifecycle(
-            phase=self.phase,
-            initial_recovery_complete=self.initial_recovery_complete,
-            draining=self.draining,
-            lease_healthy=True,
-            heartbeat_healthy=True,
-        )
-
-    def heartbeat_failed(self) -> _WorkerLifecycle:
-        return _WorkerLifecycle(
-            phase=self.phase,
-            initial_recovery_complete=self.initial_recovery_complete,
-            draining=self.draining,
-            lease_healthy=self.lease_healthy,
-            heartbeat_healthy=False,
-        )
-
-    def lease_lost(self) -> _WorkerLifecycle:
-        return _WorkerLifecycle(
-            phase=WorkerPhase.LEASE_LOST,
-            initial_recovery_complete=False,
-            draining=self.draining,
-            lease_healthy=False,
-            heartbeat_healthy=False,
-        )
-
-    def takeover_completed(self) -> _WorkerLifecycle:
-        return _WorkerLifecycle(
-            phase=WorkerPhase.RUNNING,
-            initial_recovery_complete=self.initial_recovery_complete,
-            draining=self.draining,
-            lease_healthy=self.lease_healthy,
-            heartbeat_healthy=self.heartbeat_healthy,
-        )
-
-    def begin_drain(self) -> _WorkerLifecycle:
-        return _WorkerLifecycle(
-            phase=self.phase,
-            initial_recovery_complete=self.initial_recovery_complete,
-            draining=True,
-            lease_healthy=self.lease_healthy,
-            heartbeat_healthy=self.heartbeat_healthy,
-        )
-
-    def shutdown_finished(self, *, released_lease: bool) -> _WorkerLifecycle:
-        return _WorkerLifecycle(
-            phase=self.phase,
-            initial_recovery_complete=self.initial_recovery_complete,
-            draining=self.draining,
-            lease_healthy=False if released_lease else self.lease_healthy,
-            heartbeat_healthy=False,
-        )
-
-    def claims_healthy(self, *, processor_healthy: bool) -> bool:
-        return self.phase is not WorkerPhase.LEASE_LOST and processor_healthy
-
-    def ready_for_work(self, *, processor_healthy: bool) -> bool:
-        return (
-            self.initial_recovery_complete
-            and not self.draining
-            and self.lease_healthy
-            and self.heartbeat_healthy
-            and self.claims_healthy(processor_healthy=processor_healthy)
-        )
-
-    def readiness_snapshot(self, *, processor_healthy: bool) -> dict[str, bool]:
-        claims_ok = self.claims_healthy(processor_healthy=processor_healthy)
-        return {
-            "worker_lease": self.lease_healthy,
-            "heartbeat": self.heartbeat_healthy,
-            "recovery_complete": self.initial_recovery_complete,
-            "draining": self.draining,
-            "claims_healthy": claims_ok,
-            "ready_for_work": self.ready_for_work(processor_healthy=processor_healthy),
-        }
 
 
 def _detect_database_system() -> DatabaseSystem:
@@ -273,7 +151,21 @@ class WorkerCoordinator:
         self._heartbeat_task: asyncio.Task[None] | None = None
         # Takeover recovery runs beside the heartbeat, never on it.
         self._recovery_task: asyncio.Task[None] | None = None
-        self._lifecycle = _WorkerLifecycle()
+        self._phase: WorkerPhase = WorkerPhase.STARTING
+        self._initial_recovery_complete: bool = False
+        self._draining: bool = False
+        self._lease_healthy: bool = False
+        self._heartbeat_healthy: bool = False
+        self._executor = RecoveryExecutor(
+            persistence=persistence,
+            runtime_manager=runtime_manager,
+            publisher=publisher,
+            command_processor=command_processor,
+            clock=clock,
+            worker_id_provider=lambda: self._worker_id,
+            slot_provider=self._owned.get,
+            fault_callback=fault_callback,
+        )
 
     @property
     def worker_id(self) -> str | None:
@@ -289,28 +181,39 @@ class WorkerCoordinator:
 
     @property
     def initial_recovery_complete(self) -> bool:
-        return self._lifecycle.initial_recovery_complete
+        return self._initial_recovery_complete
 
     @property
     def draining(self) -> bool:
-        return self._lifecycle.draining
+        return self._draining
 
     @property
     def heartbeat_healthy(self) -> bool:
-        return self._lifecycle.heartbeat_healthy
+        return self._heartbeat_healthy
 
     @property
     def claims_healthy(self) -> bool:
-        return self._lifecycle.claims_healthy(processor_healthy=self._processor.claim_loop_healthy)
+        return self._phase is not WorkerPhase.LEASE_LOST and self._processor.claim_loop_healthy
 
     @property
     def ready_for_work(self) -> bool:
-        return self._lifecycle.ready_for_work(processor_healthy=self._processor.claim_loop_healthy)
+        return (
+            self._initial_recovery_complete
+            and not self._draining
+            and self._lease_healthy
+            and self._heartbeat_healthy
+            and self.claims_healthy
+        )
 
     def readiness_snapshot(self) -> dict[str, bool]:
-        return self._lifecycle.readiness_snapshot(
-            processor_healthy=self._processor.claim_loop_healthy
-        )
+        return {
+            "worker_lease": self._lease_healthy,
+            "heartbeat": self._heartbeat_healthy,
+            "recovery_complete": self._initial_recovery_complete,
+            "draining": self._draining,
+            "claims_healthy": self.claims_healthy,
+            "ready_for_work": self.ready_for_work,
+        }
 
     def require_ready_for_work(self) -> None:
         """Refuse a new command while this worker cannot claim it.
@@ -346,7 +249,11 @@ class WorkerCoordinator:
                     worker_id,
                 )
         self._worker_id = worker_id
-        self._lifecycle = self._lifecycle.started()
+        self._phase = WorkerPhase.STARTING
+        self._initial_recovery_complete = False
+        self._draining = False
+        self._lease_healthy = True
+        self._heartbeat_healthy = True
         self._processor.set_claims_enabled(False)
         self._processor.initialize_worker(worker_id)
         if self._heartbeat_task is None or self._heartbeat_task.done():
@@ -390,7 +297,8 @@ class WorkerCoordinator:
             if recovered is _Recovered.PARKED and conversation_id in self._owned:
                 self._owned[conversation_id].waiting = True
         # A lease lost meanwhile keeps its phase: that takeover resumes claims.
-        self._lifecycle = self._lifecycle.initial_recovery_finished()
+        if self._phase is WorkerPhase.STARTING:
+            self._phase = WorkerPhase.RUNNING
         obs.record_startup_recovery_duration(
             time.perf_counter() - started,
             database_system=self._database_system,
@@ -401,7 +309,7 @@ class WorkerCoordinator:
     async def begin_shutdown(self, deadline: float) -> None:
         """Mark draining, stop claims, and release undelivered command claims."""
         _ = deadline
-        self._lifecycle = self._lifecycle.begin_drain()
+        self._draining = True
         self._processor.begin_shutdown()
         if self._worker_id is not None:
             with contextlib.suppress(Exception):
@@ -448,7 +356,7 @@ class WorkerCoordinator:
                 if not candidates:
                     continue
                 command = candidates[0]
-                await self._apply_outcome_unknown(
+                await self._executor.apply_outcome_unknown(
                     state,
                     delivery_ambiguous(command, state),
                     fence=fence,
@@ -491,7 +399,9 @@ class WorkerCoordinator:
             with contextlib.suppress(Exception):
                 await self._persistence.release_worker_lease(self._worker_id)
             released_lease = True
-        self._lifecycle = self._lifecycle.shutdown_finished(released_lease=released_lease)
+        if released_lease:
+            self._lease_healthy = False
+        self._heartbeat_healthy = False
 
     async def _heartbeat_loop(self) -> None:
         """Renew this worker's leases every interval, taking a lost worker lease back.
@@ -504,7 +414,7 @@ class WorkerCoordinator:
         interval = self._policy.lease_renewal_interval
         while True:
             try:
-                if not self._lifecycle.lease_healthy and not self._lifecycle.draining:
+                if not self._lease_healthy and not self._draining:
                     # Raises while another worker holds the lease.
                     await self._persistence.acquire_worker_lease(
                         self._worker_id,
@@ -519,23 +429,21 @@ class WorkerCoordinator:
                     self._worker_id,
                     lease_duration=self._policy.lease_duration,
                 )
-                self._lifecycle = self._lifecycle.heartbeat_ok()
+                self._lease_healthy = True
+                self._heartbeat_healthy = True
                 lost = await self._persistence.renew_owned_conversation_leases(
                     self._worker_id,
                     lease_duration=self._policy.lease_duration,
                 )
                 for item in lost:
                     await self._on_lost_lease(item.conversation_id)
-                if (
-                    not self._lifecycle.draining
-                    and self._lifecycle.phase is not WorkerPhase.STARTING
-                ):
+                if not self._draining and self._phase is not WorkerPhase.STARTING:
                     self._ensure_recovery()
             except DomainError as exc:
                 if exc.code is not ErrorCode.WORKER_LEASE_UNAVAILABLE:
                     logger.warning("worker heartbeat failed code=%s", exc.code.value)
-                    self._lifecycle = self._lifecycle.heartbeat_failed()
-                elif self._lifecycle.lease_healthy:
+                    self._heartbeat_healthy = False
+                elif self._lease_healthy:
                     # Typically the host slept past the lease; keep retrying
                     # the acquisition instead of leaving the worker idle.
                     logger.error(
@@ -547,7 +455,7 @@ class WorkerCoordinator:
                 raise
             except Exception:
                 logger.exception("worker heartbeat failed")
-                self._lifecycle = self._lifecycle.heartbeat_failed()
+                self._heartbeat_healthy = False
             await asyncio.sleep(interval)
 
     def _ensure_recovery(self) -> None:
@@ -570,11 +478,11 @@ class WorkerCoordinator:
         except Exception:
             logger.exception("takeover recovery failed")
             return
-        if self._lifecycle.phase is not WorkerPhase.LEASE_LOST or self._lifecycle.draining:
+        if self._phase is not WorkerPhase.LEASE_LOST or self._draining:
             return
         # The lease was taken back and what expired meanwhile is recovered:
         # resume claims as startup does.
-        self._lifecycle = self._lifecycle.takeover_completed()
+        self._phase = WorkerPhase.RUNNING
         self._processor.set_claims_enabled(True)
         logger.warning("worker lease reacquired worker_id=%s", self._worker_id)
 
@@ -603,9 +511,9 @@ class WorkerCoordinator:
         """
         assert self._worker_id is not None
         tried: set[UUID] = set()
-        while not self._lifecycle.draining:
+        while not self._draining:
             claimable = True
-            while not self._lifecycle.draining and (room := self._room_to_claim()) > 0:
+            while not self._draining and (room := self._room_to_claim()) > 0:
                 ownerships = await self._persistence.claim_expired_conversations(
                     self._worker_id,
                     room,
@@ -630,7 +538,7 @@ class WorkerCoordinator:
                 (cid, slot.waiting_token()) for cid, slot in self._owned.items() if slot.waiting
             ]
             for conversation_id, waiting in waiting_snapshot:
-                if self._lifecycle.draining:
+                if self._draining:
                     return
                 current_slot = self._owned.get(conversation_id)
                 if (
@@ -648,10 +556,10 @@ class WorkerCoordinator:
                     slot = self._owned.get(conversation_id)
                     if slot is not None:
                         slot.waiting = False
-            if self._lifecycle.draining:
+            if self._draining:
                 return
             if not claimable:
-                self._lifecycle = self._lifecycle.mark_recovery_complete()
+                self._initial_recovery_complete = True
                 return
             if self._room_to_claim() <= 0:
                 # Conversations left to claim wait for a slot, as a new
@@ -659,7 +567,7 @@ class WorkerCoordinator:
                 # runtimes, that can last as long as the turns they wait
                 # behind: the worker is ready for work meanwhile.
                 if self._runtime_slots_used() < self._policy.max_runtimes:
-                    self._lifecycle = self._lifecycle.mark_recovery_complete()
+                    self._initial_recovery_complete = True
                 return
 
     def _remember_ownership(self, ownership: ConversationOwnership) -> None:
@@ -699,15 +607,17 @@ class WorkerCoordinator:
         async def recover() -> _Recovered:
             state = await self._persistence.get_worker_snapshot(conversation_id)
             plan = plan_conversation(state, now=self._clock())
-            if isinstance(plan, NeedsResumeProbePlan) or plan.needs_sandbox:
+            if isinstance(plan, NeedsResumeProbe) or plan.needs_sandbox:
                 return _Recovered.NEEDS_SANDBOX
-            if isinstance(plan, ReattachPlan):
+            if plan.kind is RecoveryDecisionKind.REATTACH:
                 return _AFTER_REATTACH[
-                    await self._reattach(
+                    await self._executor.reattach(
                         state, plan, fence=fence, attempt_id=attempt_id, trigger=trigger
                     )
                 ]
-            await self._apply_plan(state, plan, fence=fence, attempt_id=attempt_id, trigger=trigger)
+            await self._executor.apply_decision(
+                state, plan, fence=fence, attempt_id=attempt_id, trigger=trigger
+            )
             return _Recovered.DONE
 
         return await self._pass(conversation_id, attempt_id, trigger, recover)
@@ -727,30 +637,32 @@ class WorkerCoordinator:
             state = await self._persistence.get_worker_snapshot(conversation_id)
             probed = False
             slot = self._owned.get(conversation_id)
-            plan: ConcreteRecoveryPlan
+            decision: RecoveryDecision
             if self._runtime.get_runtime(conversation_id) is not None:
                 if slot is not None:
                     slot.pending_handoff = None
-                plan = self._plan_beside_runtime(state)
+                decision = self._decision_beside_runtime(state)
             elif slot is not None and slot.pending_handoff is not None:
-                plan = slot.pending_handoff
+                decision = slot.pending_handoff
             else:
-                plan, probed = await self._resolve_plan(state)
-                if isinstance(plan, ReattachPlan):
-                    reattached = await self._reattach(
-                        state, plan, fence=fence, attempt_id=attempt_id, trigger=trigger
+                decision, probed = await self._resolve_decision(state)
+                if decision.kind is RecoveryDecisionKind.REATTACH:
+                    reattached = await self._executor.reattach(
+                        state, decision, fence=fence, attempt_id=attempt_id, trigger=trigger
                     )
                     if reattached is not Reattach.GIVEN_UP:
                         return _AFTER_REATTACH[reattached]
                     # The session is closed and its cursor cleared: decided
                     # again, as a conversation without a split session.
                     state = await self._persistence.get_worker_snapshot(conversation_id)
-                    plan, probed = await self._resolve_plan(
+                    decision, probed = await self._resolve_decision(
                         state.model_copy(update={"split_stream": None})
                     )
             if probed:
                 state = await self._persistence.get_worker_snapshot(conversation_id)
-            await self._apply_plan(state, plan, fence=fence, attempt_id=attempt_id, trigger=trigger)
+            await self._executor.apply_decision(
+                state, decision, fence=fence, attempt_id=attempt_id, trigger=trigger
+            )
             return _Recovered.DONE
 
         return await self._pass(conversation_id, attempt_id, trigger, recover)
@@ -816,35 +728,43 @@ class WorkerCoordinator:
                     slot.pending_handoff = None
                 return _Recovered.DONE
 
-    def _plan_beside_runtime(self, state: ConversationState) -> ConcreteRecoveryPlan:
+    def _decision_beside_runtime(self, state: ConversationState) -> RecoveryDecision:
         """What is left to recover of a conversation that has a runtime again."""
         raw = plan_conversation(
             state.model_copy(update={"split_stream": None}),
             now=self._clock(),
         )
-        plan = raw.resolve(supports_resume=True) if isinstance(raw, NeedsResumeProbePlan) else raw
-        if isinstance(plan, HandoffFallbackPlan) and (
+        decision = raw.resolve(supports_resume=True) if isinstance(raw, NeedsResumeProbe) else raw
+        if decision.kind is RecoveryDecisionKind.HANDOFF_FALLBACK and (
             state.active_turn is not None
             or any(a.status is ActivityStatus.RUNNING for a in state.activities.values())
         ):
-            return OutcomeUnknownPlan(
-                reason_code=plan.reason_code,
-                observed_delivery_phase=plan.observed_delivery_phase,
-                command_id=plan.command_id,
-                turn_id=plan.turn_id,
+            return RecoveryDecision(
+                kind=RecoveryDecisionKind.OUTCOME_UNKNOWN,
+                action=RecoveryAction.OUTCOME_UNKNOWN,
+                reason_code=decision.reason_code,
+                observed_delivery_phase=decision.observed_delivery_phase,
+                command_id=decision.command_id,
+                turn_id=decision.turn_id,
             )
-        if isinstance(plan, (NativeResumePlan, HandoffFallbackPlan)):
-            return NoActionPlan(
-                observed_delivery_phase=plan.observed_delivery_phase,
-                command_id=plan.command_id,
-                turn_id=plan.turn_id,
+        if decision.kind in {
+            RecoveryDecisionKind.NATIVE_RESUME,
+            RecoveryDecisionKind.HANDOFF_FALLBACK,
+        }:
+            return RecoveryDecision(
+                kind=RecoveryDecisionKind.NO_ACTION,
+                action=RecoveryAction.NO_ACTION,
+                reason_code=RecoveryReasonCode.NO_ACTION,
+                observed_delivery_phase=decision.observed_delivery_phase,
+                command_id=decision.command_id,
+                turn_id=decision.turn_id,
             )
-        return plan
+        return decision
 
-    async def _resolve_plan(self, state: ConversationState) -> tuple[ConcreteRecoveryPlan, bool]:
-        """Resolve ``plan_conversation`` in one pass, probing only on ``NeedsResumeProbePlan``."""
+    async def _resolve_decision(self, state: ConversationState) -> tuple[RecoveryDecision, bool]:
+        """Resolve ``plan_conversation`` in one pass, probing only on ``NeedsResumeProbe``."""
         plan = plan_conversation(state, now=self._clock())
-        if isinstance(plan, NeedsResumeProbePlan):
+        if isinstance(plan, NeedsResumeProbe):
             return plan.resolve(supports_resume=await self._probe_supports_resume(state)), True
         return plan, False
 
@@ -865,354 +785,6 @@ class WorkerCoordinator:
         except Exception:
             return False
         return bool(launch.capabilities.supports_resume)
-
-    async def _record_decision(
-        self,
-        decision: RecoveryDecision,
-        *,
-        fence: int,
-        attempt_id: UUID | None,
-        trigger: RecoveryTrigger,
-    ) -> None:
-        assert self._worker_id is not None
-        if attempt_id is not None:
-            await self._persistence.update_recovery_attempt(
-                attempt_id,
-                command_id=decision.command_id,
-                turn_id=decision.turn_id,
-                trigger=trigger.value,
-                observed_delivery_phase=decision.observed_delivery_phase.value,
-                action=decision.action.value,
-                reason_code=decision.reason_code.value,
-                worker_id=self._worker_id,
-                fence=fence,
-            )
-
-    async def _apply_plan(
-        self,
-        state: ConversationState,
-        plan: ConcreteRecoveryPlan,
-        *,
-        fence: int,
-        attempt_id: UUID | None,
-        trigger: RecoveryTrigger,
-    ) -> None:
-        """Apply any concrete plan other than a reattach (handled by ``_reattach``)."""
-        decision = plan.to_decision()
-        await self._record_decision(decision, fence=fence, attempt_id=attempt_id, trigger=trigger)
-        match plan:
-            case NoActionPlan():
-                await self._complete_attempt(
-                    attempt_id,
-                    result=RecoveryResultCode.NO_ACTION.value,
-                    reason_code=plan.reason_code.value,
-                    trigger=trigger,
-                    action=plan.action,
-                )
-            case ReclaimPlan():
-                await self._complete_attempt(
-                    attempt_id,
-                    result=RecoveryResultCode.SUCCESS.value,
-                    reason_code=plan.reason_code.value,
-                    trigger=trigger,
-                    action=plan.action,
-                )
-            case OutcomeUnknownPlan():
-                await self._apply_outcome_unknown(
-                    state,
-                    decision,
-                    fence=fence,
-                    attempt_id=attempt_id,
-                    trigger=trigger,
-                )
-            case NativeResumePlan():
-                ok = await self._apply_native_resume(
-                    state,
-                    decision,
-                    fence=fence,
-                    attempt_id=attempt_id,
-                    trigger=trigger,
-                )
-                if ok:
-                    return
-                state = await self._persistence.get_worker_snapshot(state.conversation.id)
-                await self._apply_handoff_fallback(
-                    state,
-                    HandoffFallbackPlan(
-                        observed_delivery_phase=plan.observed_delivery_phase,
-                        command_id=plan.command_id,
-                        turn_id=plan.turn_id,
-                    ),
-                    fence=fence,
-                    attempt_id=attempt_id,
-                    trigger=trigger,
-                )
-            case HandoffFallbackPlan():
-                await self._apply_handoff_fallback(
-                    state,
-                    plan,
-                    fence=fence,
-                    attempt_id=attempt_id,
-                    trigger=trigger,
-                )
-            case ReattachPlan():  # pragma: no cover - dispatched via _reattach
-                raise AssertionError("ReattachPlan must be dispatched via _reattach")
-
-    async def _apply_outcome_unknown(
-        self,
-        state: ConversationState,
-        decision: RecoveryDecision,
-        *,
-        fence: int,
-        attempt_id: UUID | None,
-        trigger: RecoveryTrigger,
-    ) -> None:
-        assert self._worker_id is not None
-        now = self._clock()
-        reason = decision.reason_code
-        settled = settle_outcome_unknown(state, decision, now=now, attempt_id=attempt_id)
-        next_state = settled.state
-
-        committed = await self._persistence.commit_recovery_batch(
-            state.conversation.id,
-            state.conversation.version,
-            next_state,
-            settled.events,
-            settled.commands,
-            interrupted_turn_id=settled.interrupted_turn_id,
-            attempt_id=attempt_id,
-            command_id=decision.command_id,
-            turn_id=decision.turn_id,
-            trigger=trigger.value,
-            observed_delivery_phase=decision.observed_delivery_phase.value,
-            action=decision.action.value,
-            result=RecoveryResultCode.SUCCESS.value,
-            reason_code=reason.value,
-            completed_at=now,
-            worker_id=self._worker_id,
-            fence=fence,
-        )
-
-        await self._safe_publish(committed, state=next_state)
-        get_observability().record_recovery(
-            trigger=trigger,
-            action=decision.action,
-            outcome=RecoveryResultCode.SUCCESS.value,
-        )
-
-    async def _apply_native_resume(
-        self,
-        state: ConversationState,
-        decision: RecoveryDecision,
-        *,
-        fence: int,
-        attempt_id: UUID | None,
-        trigger: RecoveryTrigger,
-    ) -> bool:
-        """Resume the conversation's native session; False when the harness
-        rejected it, so the caller falls back to a handoff. A resume that was
-        not attempted raises (see :meth:`_pass`)."""
-        assert self._worker_id is not None
-        binding = state.binding
-        if binding is None or not binding.native_session_id:
-            return False
-        try:
-            _, reason = await self._runtime.resume_for_recovery(
-                state.conversation.id,
-                state.conversation.owner_id,
-                binding.configuration,
-                binding.native_session_id,
-                worker_id=self._worker_id,
-                fence=fence,
-                expected_binding_kind=binding.kind,
-                previous_launch=binding.launch_snapshot,
-            )
-        except Exception as exc:
-            if not_attempted(exc):
-                raise
-            logger.warning(
-                "native_resume_failed conversation=%s", state.conversation.id, exc_info=True
-            )
-            return False
-        await self._adopt_recovered_runtime(
-            state.conversation.id, decision, reason, fence, attempt_id, trigger
-        )
-        return True
-
-    async def _reattach(
-        self,
-        state: ConversationState,
-        plan: ReattachPlan,
-        *,
-        fence: int,
-        attempt_id: UUID | None,
-        trigger: RecoveryTrigger,
-    ) -> Reattach:
-        """Try to continue the turn in flight on the split session that
-        outlived the conversation's previous owner."""
-        assert self._worker_id is not None
-        decision = plan.to_decision()
-        await self._record_decision(decision, fence=fence, attempt_id=attempt_id, trigger=trigger)
-        reattached = await self._runtime.split_sessions.reattach(
-            state.conversation.id,
-            state.conversation.owner_id,
-            plan.binding.configuration,
-            plan.cursor,
-            worker_id=self._worker_id,
-            fence=fence,
-        )
-        if reattached is Reattach.ADOPTED:
-            await self._adopt_recovered_runtime(
-                state.conversation.id, decision, decision.reason_code, fence, attempt_id, trigger
-            )
-        return reattached
-
-    async def _adopt_recovered_runtime(
-        self,
-        conversation_id: UUID,
-        decision: RecoveryDecision,
-        reason: RecoveryReasonCode,
-        fence: int,
-        attempt_id: UUID | None,
-        trigger: RecoveryTrigger,
-    ) -> None:
-        """Pump the runtime recovery installed and complete the attempt."""
-        self._processor.set_fence(conversation_id, fence)
-        self._processor.ensure_pump(conversation_id)
-        await self._complete_attempt(
-            attempt_id,
-            result=RecoveryResultCode.SUCCESS.value,
-            reason_code=reason.value,
-            trigger=trigger,
-            action=decision.action,
-        )
-
-    async def _apply_handoff_fallback(
-        self,
-        state: ConversationState,
-        plan: HandoffFallbackPlan,
-        *,
-        fence: int,
-        attempt_id: UUID | None,
-        trigger: RecoveryTrigger,
-    ) -> None:
-        assert self._worker_id is not None
-        # Terminalize unobservable work first when still live.
-        if state.active_turn is not None or any(
-            a.status is ActivityStatus.RUNNING for a in state.activities.values()
-        ):
-            await self._apply_outcome_unknown(
-                state,
-                OutcomeUnknownPlan(
-                    reason_code=RecoveryReasonCode.RECOVERY_FALLBACK,
-                    observed_delivery_phase=plan.observed_delivery_phase,
-                    command_id=plan.command_id,
-                    turn_id=plan.turn_id,
-                ).to_decision(),
-                fence=fence,
-                attempt_id=None,  # complete after fallback
-                trigger=trigger,
-            )
-            state = await self._persistence.get_worker_snapshot(state.conversation.id)
-
-        binding = state.binding
-        if binding is None:
-            await self._complete_attempt(
-                attempt_id,
-                result=RecoveryResultCode.FAILED.value,
-                reason_code=RecoveryReasonCode.RECOVERY_FALLBACK.value,
-                trigger=trigger,
-                action=RecoveryAction.HANDOFF_FALLBACK,
-            )
-            return
-
-        handoff = await self._persistence.read_retained_handoff(state.conversation.id)
-        handoff_text = render_handoff(handoff)
-        # Whatever was live is settled by now, so deciding again would find
-        # nothing to do. A session start that is not attempted (its sandbox
-        # is not ready) leaves the handoff as what the next pass goes on with.
-        slot = self._owned.get(state.conversation.id)
-        if slot is not None:
-            slot.pending_handoff = plan
-        fallback = await self._runtime.recovery_handoff_fallback(
-            state.conversation.id,
-            state.conversation.owner_id,
-            binding.id,
-            binding.configuration,
-            handoff_text,
-            worker_id=self._worker_id,
-            fence=fence,
-        )
-        if slot is not None:
-            slot.pending_handoff = None
-        if fallback is None:
-            await self._complete_attempt(
-                attempt_id,
-                result=RecoveryResultCode.FAILED.value,
-                reason_code=RecoveryReasonCode.RECOVERY_FALLBACK.value,
-                trigger=trigger,
-                action=RecoveryAction.HANDOFF_FALLBACK,
-            )
-            return
-        managed, seed_usage = fallback
-
-        # Commit session rotation under the fence, then promote when observation needed.
-        state = await self._persistence.get_worker_snapshot(state.conversation.id)
-        await self._persistence.commit_session_rotation(
-            state.conversation.id,
-            state.conversation.version,
-            native_session_id=managed.session.native_session_id,
-            session_model=managed.session.session_model,
-            launch_snapshot=managed.launch,
-            session_usage=seed_usage,
-            worker_id=self._worker_id,
-            fence=fence,
-        )
-        await checkpoint(self._fault_callback, FaultPoint.AFTER_SESSION_ROTATION_COMMIT)
-        needs_observation = (
-            state.active_turn is not None
-            or any(a.status is ActivityStatus.RUNNING for a in state.activities.values())
-            or state.conversation.status.value in {"running", "waiting", "background_active"}
-        )
-        # After terminalization status may be idle; still promote if caller needed observation.
-        # For idle recovery, close candidate while retaining durable resume identity.
-        if needs_observation:
-            await self._runtime.promote_candidate(state.conversation.id, binding.id)
-            self._processor.set_fence(state.conversation.id, fence)
-            self._processor.ensure_pump(state.conversation.id)
-        else:
-            await self._runtime.close_candidate(binding.id)
-        await self._complete_attempt(
-            attempt_id,
-            result=RecoveryResultCode.SUCCESS.value,
-            reason_code=RecoveryReasonCode.RECOVERY_FALLBACK.value,
-            trigger=trigger,
-            action=RecoveryAction.HANDOFF_FALLBACK,
-        )
-
-    async def _complete_attempt(
-        self,
-        attempt_id: UUID | None,
-        *,
-        result: str,
-        reason_code: str,
-        trigger: RecoveryTrigger,
-        action: RecoveryAction,
-    ) -> None:
-        get_observability().record_recovery(
-            trigger=trigger,
-            action=action,
-            outcome=result,
-        )
-        if attempt_id is None:
-            return
-        with contextlib.suppress(Exception):
-            await self._persistence.complete_recovery_attempt(
-                attempt_id,
-                result=result,
-                reason_code=reason_code,
-                completed_at=self._clock(),
-            )
 
     async def _release_undelivered_claims(self) -> None:
         for conversation_id, fence in await self._active_fenced_conversations():
@@ -1259,7 +831,10 @@ class WorkerCoordinator:
         them once the lease is taken back (or another worker does). Every
         other runtime is closed.
         """
-        self._lifecycle = self._lifecycle.lease_lost()
+        self._phase = WorkerPhase.LEASE_LOST
+        self._initial_recovery_complete = False
+        self._lease_healthy = False
+        self._heartbeat_healthy = False
         self._processor.set_claims_enabled(False)
         await self._stop_recovery()
         self._forget_ownerships()
@@ -1268,17 +843,3 @@ class WorkerCoordinator:
             await self._runtime.split_sessions.detach_continuing()
         with contextlib.suppress(Exception):
             await self._runtime.close_all(deadline=time.monotonic() + self._policy.shutdown_budget)
-
-    async def _safe_publish(
-        self,
-        events: object,
-        *,
-        state: ConversationState | None = None,
-    ) -> None:
-        if not events:
-            return
-        get_observability().observe_committed_events(events, state=state)  # type: ignore[arg-type]
-        try:
-            await self._publisher.publish(events)  # type: ignore[arg-type]
-        except Exception:
-            logger.exception("publisher failed after recovery commit")

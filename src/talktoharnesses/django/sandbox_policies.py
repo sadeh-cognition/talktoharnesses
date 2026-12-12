@@ -190,7 +190,7 @@ def _check_companions(
 def approval_is_blocked(state: ConversationState, interaction_id: UUID) -> bool:
     from tth_types.harness import ApprovalRequestPayload
 
-    from talktoharnesses.command_policy import approval_command, check_approval_request
+    from talktoharnesses.command_policy import check_approval_request, has_approval_command
 
     binding = state.binding
     interaction = state.interactions.get(interaction_id)
@@ -199,7 +199,7 @@ def approval_is_blocked(state: ConversationState, interaction_id: UUID) -> bool:
     request = interaction.request
     if not isinstance(request, ApprovalRequestPayload):
         return False
-    if approval_command(request) is None:
+    if not has_approval_command(request):
         return False
     ref = binding.configuration.sandbox_policy
     revision = DjangoSandboxPolicyStore().resolve_sync(ref.id, ref.revision)

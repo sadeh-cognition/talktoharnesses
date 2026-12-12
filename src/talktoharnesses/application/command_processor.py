@@ -9,7 +9,7 @@ from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, NamedTuple, TypedDict
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from talktoharnesses.application.conflict_retry import retry_on_conflict
 from talktoharnesses.application.delta_batcher import DeltaBatcher
@@ -21,7 +21,6 @@ from talktoharnesses.application.event_dispatcher import (
     mark_command_delivery_started,
 )
 from talktoharnesses.application.faults import FaultCallback, FaultPoint, checkpoint
-from talktoharnesses.application.handoff import HandoffMark, handoff_mark, render_handoff
 from talktoharnesses.application.model_calls import read_turn_model_calls
 from talktoharnesses.application.observability import get_observability
 from talktoharnesses.application.persistence import (
@@ -29,6 +28,10 @@ from talktoharnesses.application.persistence import (
     Persistence,
 )
 from talktoharnesses.application.publisher import CommittedEventPublisher
+from talktoharnesses.application.switch_executor import (
+    SWITCH_COMMIT_ATTEMPTS as SWITCH_COMMIT_ATTEMPTS,
+)
+from talktoharnesses.application.switch_executor import SwitchCommandExecutor
 from talktoharnesses.application.turn_endings import (
     TurnEnding,
     active_turn_outcome_unknown,
@@ -54,19 +57,14 @@ from talktoharnesses.domain.events import (
 from talktoharnesses.domain.models import (
     AnswerInteractionPayload,
     Command,
-    ConversationHarnessBinding,
     InteractionAnswer,
     PendingInteraction,
     SteerPayload,
     SubmitTurnPayload,
-    SwitchHarnessPayload,
 )
 from talktoharnesses.domain.transitions import (
     ConversationState,
     apply_steer,
-    commit_switch,
-    conversation_busy,
-    fail_switch,
     fail_turn,
     start_turn,
 )
@@ -113,8 +111,6 @@ TRANSIENT_STARTUP_ERRORS = frozenset(
     }
 )
 MAX_TRANSIENT_STARTUP_ATTEMPTS = 3
-# Commits of a switch whose version moved for nothing that changes it.
-SWITCH_COMMIT_ATTEMPTS = 3
 
 
 def _startup_error_is_retryable(exc: BaseException, command: Command) -> bool:
@@ -156,22 +152,6 @@ async def _finish_delivery_cleanup(cleanup: Coroutine[Any, Any, None]) -> None:
     task.result()
     if cancellation is not None:
         raise cancellation
-
-
-# What committing events moves, which a switch does not decide on: the version
-# and event sequence, and the outgoing session's dedupe state, which the
-# switch resets anyway.
-_SWITCH_INDIFFERENT: Any = {
-    "conversation": {"version", "next_event_sequence", "updated_at"},
-    "seen_native_ids": True,
-    "seen_stream_offsets": True,
-    "split_stream": True,
-}
-
-
-def _switch_basis(state: ConversationState) -> dict[str, Any]:
-    """What a switch decided on in ``state``."""
-    return state.model_dump(exclude=_SWITCH_INDIFFERENT)
 
 
 def _changed_commands(before: ConversationState, after: ConversationState) -> tuple[Command, ...]:
@@ -322,6 +302,15 @@ class CommandProcessor:
         # which closing that runtime waits for; a runtime can close while the
         # processor runs, and the processor can stop with runtimes still open.
         self._model_call_reads: set[asyncio.Task[None]] = set()
+        self._switch_executor = SwitchCommandExecutor(
+            self,
+            persistence=persistence,
+            runtime_manager=runtime_manager,
+            clock=self._clock,
+            lease_seconds=lease_seconds,
+            fault_callback=fault_callback,
+            public_failure_message=_public_failure_message,
+        )
 
     @property
     def _running(self) -> bool:
@@ -359,11 +348,11 @@ class CommandProcessor:
         return slot
 
     async def start(self, worker_id: str) -> None:
-        if self._running:
+        if not isinstance(self._state, _ProcessorStopped):
             return
+        claims_enabled = self._state.claims_enabled
         self.initialize_worker(worker_id)
-        claims = self._state.claims_enabled if isinstance(self._state, _ProcessorStopped) else True
-        self._state = _ProcessorRunning(claims_enabled=claims)
+        self._state = _ProcessorRunning(claims_enabled=claims_enabled)
         self._claim_task = asyncio.create_task(self._claim_loop(), name=f"claim-{worker_id}")
 
     def initialize_worker(self, worker_id: str) -> None:
@@ -386,37 +375,43 @@ class CommandProcessor:
         return self._running and task is not None and not task.done()
 
     async def stop(self) -> None:
-        self._state = _ProcessorStopped(claims_enabled=False)
-        if self._claim_task is not None:
-            self._claim_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._claim_task
-            self._claim_task = None
-        cmd_tasks = [
-            task for slot in self._slots.values() for task in list(slot.command_tasks.values())
-        ]
-        for task in cmd_tasks:
-            task.cancel()
-        if cmd_tasks:
-            await asyncio.gather(*cmd_tasks, return_exceptions=True)
-        pumps = [slot.pump for slot in self._slots.values() if slot.pump is not None]
-        for task in pumps:
-            task.cancel()
-        if pumps:
-            await asyncio.gather(*pumps, return_exceptions=True)
-        batchers = [slot.batcher for slot in self._slots.values() if slot.batcher is not None]
-        for slot in self._slots.values():
-            slot.command_tasks.clear()
-            slot.pump = None
-            slot.batcher = None
-        for batcher in batchers:
-            with contextlib.suppress(Exception):
-                await batcher.close()
-        reads = list(self._model_call_reads)
-        for task in reads:
-            task.cancel()
-        if reads:
-            await asyncio.gather(*reads, return_exceptions=True)
+        if isinstance(self._state, _ProcessorRunning):
+            self._state = _ProcessorDraining()
+        elif isinstance(self._state, _ProcessorStopped):
+            self._state = _ProcessorStopped(claims_enabled=False)
+        try:
+            if self._claim_task is not None:
+                self._claim_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._claim_task
+                self._claim_task = None
+            cmd_tasks = [
+                task for slot in self._slots.values() for task in list(slot.command_tasks.values())
+            ]
+            for task in cmd_tasks:
+                task.cancel()
+            if cmd_tasks:
+                await asyncio.gather(*cmd_tasks, return_exceptions=True)
+            pumps = [slot.pump for slot in self._slots.values() if slot.pump is not None]
+            for task in pumps:
+                task.cancel()
+            if pumps:
+                await asyncio.gather(*pumps, return_exceptions=True)
+            batchers = [slot.batcher for slot in self._slots.values() if slot.batcher is not None]
+            for slot in self._slots.values():
+                slot.command_tasks.clear()
+                slot.pump = None
+                slot.batcher = None
+            for batcher in batchers:
+                with contextlib.suppress(Exception):
+                    await batcher.close()
+            reads = list(self._model_call_reads)
+            for task in reads:
+                task.cancel()
+            if reads:
+                await asyncio.gather(*reads, return_exceptions=True)
+        finally:
+            self._state = _ProcessorStopped(claims_enabled=False)
 
     def set_claims_enabled(self, enabled: bool) -> None:
         match self._state:
@@ -428,7 +423,13 @@ class CommandProcessor:
                 pass
 
     def begin_shutdown(self) -> None:
-        self._state = _ProcessorDraining()
+        match self._state:
+            case _ProcessorRunning():
+                self._state = _ProcessorDraining()
+            case _ProcessorStopped():
+                self._state = _ProcessorStopped(claims_enabled=False)
+            case _ProcessorDraining():
+                pass
 
     def set_fence(self, conversation_id: UUID, fence: int) -> None:
         self._slot(conversation_id).set_fence(fence)
@@ -644,7 +645,7 @@ class CommandProcessor:
 
         # Switching replaces the binding, so it must never resume the old one first.
         if command.kind == CommandKind.SWITCH_HARNESS:
-            await self._execute_switch(command, state)
+            await self._switch_executor.execute(command)
             return
 
         if await self._runtime.ensure_binding_current(command.conversation_id, state) is None:
@@ -981,7 +982,7 @@ class CommandProcessor:
             steer_succeeded=False,
         )
         queued = result.command or current
-        released = queued.release_to_accepted(clear_delivery_started=True)
+        released = queued.release_to_accepted()
         commands = dict(result.state.commands)
         commands[released.id] = released
         next_state = result.state.model_copy(update={"commands": commands})
@@ -994,232 +995,6 @@ class CommandProcessor:
             **self._fence_kwargs(command.conversation_id),
         )
         await self._safe_publish(committed, state=next_state)
-
-    async def _execute_switch(self, command: Command, _state: ConversationState) -> None:
-        """Durable harness switch: candidate first, current binding until commit."""
-        assert isinstance(command.payload, SwitchHarnessPayload)
-        conversation_id = command.conversation_id
-        prepared = await self._persistence.prepare_harness_switch(conversation_id)
-        state = prepared.state
-        commands = dict(state.commands)
-        commands[command.id] = command
-        state = state.model_copy(update={"commands": commands})
-        if state.binding is None:
-            raise DomainError(ErrorCode.INVALID_STATE, "conversation has no binding")
-        seeded_handoff = handoff_mark(prepared.handoff)
-        if conversation_busy(state):
-            logger.info(
-                "deferring switch until conversation is idle conversation=%s command=%s",
-                conversation_id,
-                command.id,
-            )
-            await self._release_to_accepted(command, state)
-            return
-
-        switch_payload = command.payload
-        configuration = switch_payload.configuration
-        harness_instance_id = switch_payload.harness_instance_id
-        binding_id = uuid4()
-        quiesced = False
-        lease_task: asyncio.Task[None] | None = None
-
-        try:
-            lease_task = self._spawn_lease_keepalive(command)
-
-            now = self._clock()
-            state, started_cmd = mark_command_delivery_started(state, command.id, now=now)
-            await self._persistence.update_command(
-                started_cmd,
-                **self._fence_kwargs(conversation_id),
-            )
-            await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERY_STARTED)
-            command = started_cmd
-            if self._draining:
-                return
-
-            candidate = await self._runtime.start_candidate(
-                conversation_id=conversation_id,
-                owner_id=state.conversation.owner_id,
-                binding_id=binding_id,
-                configuration=configuration,
-                **self._fence_kwargs(conversation_id),
-            )
-            seed_usage = await self._runtime.seed_candidate(
-                candidate, render_handoff(prepared.handoff)
-            )
-            await checkpoint(self._fault_callback, FaultPoint.AFTER_NATIVE_ACK)
-
-            if self._draining:
-                await self._runtime.close_candidate(binding_id)
-                return
-
-            now = self._clock()
-            # Update the durable command row only — keep prepared aggregate
-            # version so commit_harness_switch still observes OCC conflicts.
-            state, delivered_cmd = mark_command_delivered(state, command.id, now=now)
-            await self._persistence.update_command(
-                delivered_cmd,
-                **self._fence_kwargs(conversation_id),
-            )
-            await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERED)
-            command = delivered_cmd
-            get_observability().record_command(
-                kind=command.kind,
-                outcome=CommandStatus.DELIVERED.value,
-            )
-
-            await self._quiesce_pump(conversation_id)
-            quiesced = True
-
-            if lease_task is not None:
-                await self._cancel_lease_keepalive(lease_task)
-                lease_task = None
-                assert self._worker_id is not None
-                await self._persistence.renew_command_lease(
-                    command.id,
-                    self._worker_id,
-                    lease_duration=self._lease_seconds,
-                    fence=self._fence_for(conversation_id),
-                )
-
-            attempts = 0
-            while True:
-                attempts += 1
-                now = self._clock()
-                result = commit_switch(
-                    state,
-                    new_binding=ConversationHarnessBinding(
-                        id=binding_id,
-                        conversation_id=conversation_id,
-                        kind=configuration.kind,
-                        configuration=configuration,
-                        harness_instance_id=harness_instance_id,
-                        native_session_id=candidate.session.native_session_id,
-                        session_model=candidate.session.session_model,
-                        session_usage=seed_usage,
-                        launch_snapshot=candidate.launch,
-                        created_at=now,
-                    ),
-                    now=now,
-                )
-                settled = self._settled(command, now=now)
-                commands = dict(result.state.commands)
-                commands[settled.id] = settled
-                try:
-                    committed = await self._persistence.commit_harness_switch(
-                        conversation_id,
-                        state.conversation.version,
-                        result.state.model_copy(
-                            update={
-                                "commands": commands,
-                                # The new native session starts with an empty dedupe set.
-                                "seen_native_ids": frozenset(),
-                                "seen_stream_offsets": frozenset(),
-                            }
-                        ),
-                        result.events,
-                        command=settled,
-                        process=candidate.process_record,
-                        launch_history_entry=candidate.launch,
-                        **self._fence_kwargs(conversation_id),
-                    )
-                    break
-                except DomainError as exc:
-                    if (
-                        exc.code is not ErrorCode.OPTIMISTIC_CONFLICT
-                        or attempts == SWITCH_COMMIT_ATTEMPTS
-                    ):
-                        raise
-                    state = await self._reprepare_switch(state, seeded_handoff, command, exc)
-        except asyncio.CancelledError:
-            # Closing the candidate is non-negotiable even during shutdown.
-            await asyncio.shield(self._runtime.close_candidate(binding_id))
-            if quiesced and self._running:
-                self._ensure_pump(conversation_id)
-            raise
-        except Exception as exc:
-            await self._cancel_lease_keepalive(lease_task)
-            lease_task = None
-            await self._runtime.close_candidate(binding_id)
-            if quiesced:
-                self._ensure_pump(conversation_id)
-            await self._fail_switch(command, exc)
-            return
-        finally:
-            await self._cancel_lease_keepalive(lease_task)
-
-        await self._safe_publish(committed, state=result.state)
-        previous = self._runtime.get_runtime(conversation_id)
-        await self._runtime.promote_candidate(conversation_id, binding_id)
-        if previous is not None:
-            try:
-                await self._runtime.close_replaced_runtime(previous)
-            except Exception:
-                logger.exception(
-                    "failed to close replaced runtime conversation=%s",
-                    conversation_id,
-                )
-        self._ensure_pump(conversation_id)
-
-    async def _reprepare_switch(
-        self,
-        prepared: ConversationState,
-        seeded_handoff: HandoffMark,
-        command: Command,
-        conflict: DomainError,
-    ) -> ConversationState:
-        """The switch's state at the conversation's current version, or ``conflict``.
-
-        The outgoing runtime can commit while the candidate is seeded (a
-        silence warning, say), which moves the version but not what the
-        switch decided on. The switch goes on only if nothing else changed and
-        the retained handoff it seeded is still the conversation's.
-        """
-        fresh = await self._persistence.get_worker_snapshot(command.conversation_id)
-        commands = dict(fresh.commands)
-        commands[command.id] = command
-        fresh = fresh.model_copy(update={"commands": commands})
-        if _switch_basis(fresh) != _switch_basis(prepared):
-            raise conflict
-        handoff = await self._persistence.read_retained_handoff_mark(command.conversation_id)
-        if handoff != seeded_handoff:
-            raise conflict
-        return fresh
-
-    async def _fail_switch(self, command: Command, exc: BaseException) -> None:
-        """Settle the switch command and publish only harness_switch_failed."""
-        err = exc.code if isinstance(exc, DomainError) else ErrorCode.INVALID_STATE
-        logger.warning("harness switch failed code=%s", err.value, exc_info=exc)
-        code = err.value
-        message = _public_failure_message(exc, ErrorCode.INVALID_STATE)
-        get_observability().record_command(kind=command.kind, outcome="failed")
-
-        async def _settle() -> tuple[Sequence[ConversationEvent], ConversationState]:
-            # The outgoing runtime keeps committing until the pump is quiesced
-            # (a silence warning, say), so the failure reruns from a fresh
-            # snapshot. Left unsettled, the switch stays in flight and refuses
-            # every turn and switch until the worker restarts.
-            state = await self._persistence.get_worker_snapshot(command.conversation_id)
-            now = self._clock()
-            result = fail_switch(state, now=now, message=message, error_code=code)
-            settled = self._settled(
-                state.commands.get(command.id, command),
-                now=now,
-            )
-            commands = dict(result.state.commands)
-            commands[settled.id] = settled
-            committed = await self._persistence.commit_harness_switch_failure(
-                command.conversation_id,
-                state.conversation.version,
-                result.state.model_copy(update={"commands": commands}),
-                result.events,
-                command=settled,
-                **self._fence_kwargs(command.conversation_id),
-            )
-            return committed, result.state
-
-        committed, failed_state = await retry_on_conflict(_settle)
-        await self._safe_publish(committed, state=failed_state)
 
     async def _fail_undeliverable_command(self, command: Command, exc: DomainError) -> None:
         """Settle a command whose runtime can never start.
@@ -1281,7 +1056,7 @@ class CommandProcessor:
 
     async def _release_to_accepted(self, command: Command, state: ConversationState) -> None:
         """Return a claimed command to the accepted pool without executing it."""
-        released = command.release_to_accepted(clear_delivery_started=True)
+        released = command.release_to_accepted()
         commands = dict(state.commands)
         commands[released.id] = released
         await self._persistence.commit_turn_batch(

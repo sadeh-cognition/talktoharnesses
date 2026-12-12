@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 from talktoharnesses.application.command_processor import _ProcessorRunning
 from talktoharnesses.application.service import TalkToHarnessesService
-from talktoharnesses.application.worker_coordinator import WorkerPhase, _WorkerLifecycle
+from talktoharnesses.application.worker_coordinator import WorkerPhase
 
 
 def mark_worker_ready(service: TalkToHarnessesService) -> None:
@@ -15,12 +15,11 @@ def mark_worker_ready(service: TalkToHarnessesService) -> None:
     The service refuses new commands until its worker is ready for work; tests
     that never call ``start`` use this so it accepts them.
     """
-    service.coordinator._lifecycle = _WorkerLifecycle(
-        phase=WorkerPhase.RUNNING,
-        initial_recovery_complete=True,
-        draining=False,
-        lease_healthy=True,
-        heartbeat_healthy=True,
-    )
+    coordinator = service.coordinator
+    coordinator._phase = WorkerPhase.RUNNING
+    coordinator._initial_recovery_complete = True
+    coordinator._draining = False
+    coordinator._lease_healthy = True
+    coordinator._heartbeat_healthy = True
     service.processor._state = _ProcessorRunning(claims_enabled=True)
     service.processor._claim_task = Mock(done=Mock(return_value=False))

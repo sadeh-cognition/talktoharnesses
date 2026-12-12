@@ -88,6 +88,32 @@ def test_approval_argv_checks_a_reported_shell_line_as_a_line() -> None:
     assert check_argv(("printf", "git push"), "/repo").allowed
 
 
+def test_check_approval_request_honors_explicit_shell_vs_argv_form() -> None:
+    from tth_types.harness import ApprovalRequestPayload, CommandApprovalAction
+
+    from talktoharnesses.command_policy import check_approval_request, has_approval_command
+
+    shell_req = ApprovalRequestPayload(
+        tool_name="commandExecution",
+        command_args=("git status && git push",),
+        summary="shell",
+        action=CommandApprovalAction.from_shell_line("git status && git push"),
+    )
+    assert has_approval_command(shell_req)
+    decision = check_approval_request(shell_req, "/repo")
+    assert decision is not None and not decision.allowed
+
+    argv_req = ApprovalRequestPayload(
+        tool_name="commandExecution",
+        command_args=("printf", "git status && git push"),
+        summary="argv",
+        action=CommandApprovalAction.from_argv(("printf", "git status && git push")),
+    )
+    assert has_approval_command(argv_req)
+    argv_decision = check_approval_request(argv_req, "/repo")
+    assert argv_decision is not None and argv_decision.allowed
+
+
 @pytest.mark.parametrize(
     "command",
     [

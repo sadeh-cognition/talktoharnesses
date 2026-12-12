@@ -631,7 +631,12 @@ def test_submit_turn_is_refused_while_worker_is_not_ready(
 ) -> None:
     client = Client()
     cid = conversation_id
-    service.coordinator._lifecycle = service.coordinator._lifecycle.lease_lost()  # type: ignore[attr-defined]
+    from talktoharnesses.application.worker_coordinator import WorkerPhase
+
+    service.coordinator._phase = WorkerPhase.LEASE_LOST
+    service.coordinator._initial_recovery_complete = False
+    service.coordinator._lease_healthy = False
+    service.coordinator._heartbeat_healthy = False
 
     refused = client.post(
         f"/api/v1/conversations/{cid}/turns",

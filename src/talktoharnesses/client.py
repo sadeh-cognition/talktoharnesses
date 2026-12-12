@@ -51,6 +51,7 @@ from talktoharnesses.domain.models import (
     HarnessProjection,
     InteractionAuditProjection,
     InteractionProjection,
+    InteractionResolutionInput,
     MessageProjection,
     Page,
     PlanProjection,
@@ -253,13 +254,6 @@ class AsyncTalkToHarnessesClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    def _request_headers(
-        self,
-        *,
-        extra: Mapping[str, str] | None = None,
-    ) -> dict[str, str]:
-        return dict(extra) if extra else {}
-
     def _resolved_timeout(self, timeout: _Timeout) -> float | None:
         if isinstance(timeout, _UnsetType):
             return self._timeout
@@ -325,7 +319,7 @@ class AsyncTalkToHarnessesClient:
             path,
             params=query,
             json=json,
-            headers=self._request_headers(extra=headers),
+            headers=headers,
             timeout=self._resolved_timeout(timeout),
         )
         if response.status_code not in accepted_set:
@@ -568,7 +562,7 @@ class AsyncTalkToHarnessesClient:
             "GET",
             f"credentials/{kind.value}/logins/{login_id}/events",
             params={"after": after},
-            headers=self._request_headers(extra={"Accept": "text/event-stream"}),
+            headers={"Accept": "text/event-stream"},
             timeout=None,
         ) as response:
             if response.status_code != 200:
@@ -1371,19 +1365,12 @@ class AsyncTalkToHarnessesClient:
         create_rule: ApprovalRuleInput | None = None,
         timeout: _Timeout = _UNSET,
     ) -> CommandProjection:
-        if decision is not None and answers is not None:
-            raise ValueError("decision and answers are mutually exclusive")
-        if decision is None and answers is None:
-            raise ValueError("either decision or answers must be provided")
-        if create_rule is not None and decision is not ApprovalDecision.ALLOW_ONCE:
-            raise ValueError("create_rule requires decision=ApprovalDecision.ALLOW_ONCE")
-        body: dict[str, Any] = {}
-        if decision is not None:
-            body["decision"] = decision.value
-        if answers is not None:
-            body["answers"] = answers
-        if create_rule is not None:
-            body["create_rule"] = create_rule.model_dump(mode="json")
+        payload = InteractionResolutionInput(
+            decision=decision,
+            answers=answers,
+            create_rule=create_rule,
+        )
+        body = payload.model_dump(mode="json", exclude_none=True)
         response = await self._request(
             "POST",
             f"conversations/{conversation_id}/interactions/{interaction_id}/resolve",
@@ -1530,7 +1517,7 @@ class AsyncTalkToHarnessesClient:
                 await asyncio.sleep(next_delay)
                 next_delay = min(next_delay * 2, _BACKOFF_CAP_S)
 
-            headers = self._request_headers()
+            headers: dict[str, str] = {}
             if not first_attempt or cursor != 0:
                 headers["Last-Event-ID"] = str(cursor)
 

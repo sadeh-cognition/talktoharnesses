@@ -55,6 +55,16 @@ class CommandStatus(StrEnum):
     OUTCOME_UNKNOWN = "outcome_unknown"
 
 
+TERMINAL_COMMAND_STATUSES = frozenset(
+    {
+        CommandStatus.SETTLED,
+        CommandStatus.COALESCED,
+        CommandStatus.OUTCOME_UNKNOWN,
+    }
+)
+"""The statuses a command ends in."""
+
+
 class CommandKind(StrEnum):
     SUBMIT_TURN = "submit_turn"
     STEER = "steer"

@@ -374,3 +374,26 @@ async def test_duplicate_release_stream_does_not_orphan_expiry_task(
     assert entry.expiry is first_expiry
     assert not first_expiry.cancelled()
     await store.close(sid, reason="closed")
+
+
+async def test_closed_session_entry_cannot_transition_out_of_closed(
+    fake_adapter: FakeAdapter, tmp_path: Any
+) -> None:
+    del fake_adapter
+    client = AsyncClient()
+    sid = (await _create(client, _request(str(tmp_path)))).session_id
+    store = get_session_store()
+    entry = store.get(sid)
+    await store.close(sid, reason="closed")
+    assert entry.closed
+
+    entry.attach()
+    assert entry.closed
+    assert not entry.stream_attached
+
+    expiry = asyncio.create_task(asyncio.sleep(60))
+    entry.detach(expiry)
+    assert entry.closed
+    assert entry.expiry is None
+    await asyncio.gather(expiry, return_exceptions=True)
+    assert expiry.cancelled()

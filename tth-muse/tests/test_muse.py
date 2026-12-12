@@ -1096,6 +1096,7 @@ async def test_interrupt_reclaims_native_queued_turn(monkeypatch: pytest.MonkeyP
         host.queued = True
         turn = TurnRequest(turn_id=uuid4(), prompt="queued behind native continuation")
         await adapter.submit(session, turn)
+        assert adapter._normalizer.is_queued
         assert not await adapter.steer(session, SteerRequest(turn_id=turn.turn_id, prompt="later"))
         await adapter.interrupt(session)
         event = await asyncio.wait_for(anext(adapter.events(session)), 1)
@@ -1103,6 +1104,52 @@ async def test_interrupt_reclaims_native_queued_turn(monkeypatch: pytest.MonkeyP
         assert host.commands[-1]["method"] == "turn/unqueue"
     finally:
         await adapter.close(session)
+
+
+async def test_turn_started_before_queued_admit_stays_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, session, host = await start(monkeypatch)
+    try:
+        turn = TurnRequest(turn_id=uuid4(), prompt="raced start")
+        original_command = adapter._connection.command  # type: ignore[union-attr]
+
+        async def command_with_early_start(method: str, **params: Any) -> dict[str, Any]:
+            if method == "turn/start":
+                native_turn_id = cast(str, params["commandId"])
+                await adapter._notification(
+                    "turn/started",
+                    {"sessionId": session.native_session_id, "turnId": native_turn_id},
+                )
+                return {
+                    "status": "accepted",
+                    "disposition": "queued",
+                    "turnId": native_turn_id,
+                    "commandId": native_turn_id,
+                }
+            return await original_command(method, **params)
+
+        monkeypatch.setattr(adapter._connection, "command", command_with_early_start)
+        await adapter.submit(session, turn)
+        assert not adapter._normalizer.is_queued
+        assert await adapter.steer(session, SteerRequest(turn_id=turn.turn_id, prompt="steer now"))
+        await adapter.interrupt(session)
+        assert host.commands[-1]["method"] == "turn/interrupt"
+    finally:
+        await adapter.close(session)
+
+
+def test_normalizer_queued_admission_transitions_to_running_on_turn_started() -> None:
+    normalizer = MuseNormalizer()
+    normalizer.session_id = "s-1"
+    normalizer.begin_turn(uuid4())
+    assert not normalizer.is_queued
+
+    normalizer.mark_admitted("t-1", queued=True)
+    assert normalizer.is_queued
+
+    normalizer.on_notification("turn/started", {"sessionId": "s-1", "turnId": "t-1"})
+    assert not normalizer.is_queued
 
 
 def test_yolo_changes_host_sandbox_only_when_requested() -> None:

@@ -14,12 +14,13 @@ from tth_types.harness import (
 )
 from tth_types.sandbox import SandboxPolicyRef
 
-from talktoharnesses.domain.enums import ApprovalDecision, ApprovalRuleDecision, HarnessKind
+from talktoharnesses.domain.enums import HarnessKind
 from talktoharnesses.domain.models import (
     ApprovalRuleInput,
     HarnessConfiguration,
     HarnessMcpHeader,
     HarnessMcpServer,
+    InteractionResolutionInput,
 )
 from talktoharnesses.domain.turn_summaries import TurnSummaryQuery
 
@@ -234,24 +235,7 @@ class ApprovalRuleBody(ApprovalRuleInput):
     model_config = _REQUEST
 
 
-class ResolveInteractionBody(BaseModel):
+class ResolveInteractionBody(InteractionResolutionInput):
     model_config = _REQUEST
 
-    decision: ApprovalDecision | None = None
-    answers: dict[str, Any] | None = None
-    create_rule: ApprovalRuleBody | None = None
-
-    @model_validator(mode="after")
-    def _validate_resolution_variant(self) -> ResolveInteractionBody:
-        if self.decision is not None and self.answers is not None:
-            raise ValueError("decision and answers are mutually exclusive")
-        if self.decision is None and self.answers is None:
-            raise ValueError("either decision or answers must be provided")
-        if self.create_rule is not None:
-            if self.decision is None:
-                raise ValueError("create_rule is only valid with an approval decision")
-            if self.decision is not ApprovalDecision.ALLOW_ONCE:
-                raise ValueError("create_rule requires decision='allow_once'")
-            if self.create_rule.decision is not ApprovalRuleDecision.ALLOW:
-                raise ValueError("create_rule must be an allow rule")
-        return self
+    create_rule: ApprovalRuleBody | None = None  # pyrefly: ignore[bad-override]

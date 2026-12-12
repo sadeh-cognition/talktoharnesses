@@ -12,6 +12,9 @@ from pydantic import Field
 
 from talktoharnesses.application.handoff import HandoffDocument
 from talktoharnesses.domain.enums import (
+    TERMINAL_COMMAND_STATUSES as TERMINAL_COMMAND_STATUSES,
+)
+from talktoharnesses.domain.enums import (
     CommandStatus,
     ObservedDeliveryPhase,
     RecoveryAction,
@@ -29,13 +32,6 @@ from talktoharnesses.domain.models import (
 )
 from talktoharnesses.domain.transitions import ConversationState
 
-TERMINAL_COMMAND_STATUSES = frozenset(
-    {
-        CommandStatus.SETTLED,
-        CommandStatus.COALESCED,
-        CommandStatus.OUTCOME_UNKNOWN,
-    }
-)
 # Statuses a writer sets deliberately (terminal outcomes plus the explicit
 # release back to ACCEPTED used by failed-steer fallback); these overwrite the
 # stored command rather than merge with it.
@@ -206,9 +202,6 @@ class ManualInteractionResolution:
     resolution_event_sequence: int
     create_rule: ApprovalRule | None = None
     deciding_rule: ApprovalRule | None = None
-    provider_kind: str | None = None
-    provider_request_ids: dict[str, str] | None = None
-    mark_policy_evaluated: bool = False
     lease: WorkerFence | None = None
 
 
@@ -235,24 +228,6 @@ InteractionResolutionCommand = (
 
 
 @dataclass(frozen=True, slots=True)
-class RecoveryClassification:
-    command_id: UUID | None
-    turn_id: UUID | None
-    trigger: RecoveryTrigger
-    observed_delivery_phase: ObservedDeliveryPhase
-    action: RecoveryAction
-    reason_code: RecoveryReasonCode
-
-
-@dataclass(frozen=True, slots=True)
-class RecoveryCompletion:
-    attempt_id: UUID
-    classification: RecoveryClassification
-    result: RecoveryResultCode
-    completed_at: datetime
-
-
-@dataclass(frozen=True, slots=True)
 class RecoveryAttempt:
     id: UUID
     conversation_id: UUID
@@ -261,11 +236,11 @@ class RecoveryAttempt:
     turn_id: UUID | None
     worker_id: str
     fence: int
-    trigger: RecoveryTrigger | str
-    observed_delivery_phase: ObservedDeliveryPhase | str
-    action: RecoveryAction | str
-    result: RecoveryResultCode | str | None
-    reason_code: RecoveryReasonCode | str
+    trigger: RecoveryTrigger
+    observed_delivery_phase: ObservedDeliveryPhase
+    action: RecoveryAction
+    result: RecoveryResultCode | None
+    reason_code: RecoveryReasonCode
     started_at: datetime
     completed_at: datetime | None
 

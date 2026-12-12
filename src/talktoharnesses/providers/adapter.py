@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from tth_types.adapter import HarnessAdapter as HarnessAdapter
 from tth_types.adapter import HarnessInteractionRequest as HarnessInteractionRequest
@@ -11,9 +11,12 @@ from tth_types.adapter import ResumeSessionRequest as ResumeSessionRequest
 from tth_types.adapter import StartSessionRequest as StartSessionRequest
 from tth_types.adapter import SteerRequest as SteerRequest
 from tth_types.adapter import TurnRequest as TurnRequest
-from tth_types.harness import HarnessConfiguration
+from tth_types.harness import HarnessConfiguration, LaunchSnapshot
 
 from talktoharnesses.domain.models import SplitStreamCursor
+
+if TYPE_CHECKING:
+    from talktoharnesses.runtime.managed_runtime import SupervisedProcess
 
 
 @runtime_checkable
@@ -54,3 +57,28 @@ class SplitStreamAdapter(Protocol):
     def shares_sandbox(self, other: object) -> bool:
         """Whether ``other`` is an adapter whose session runs in this adapter's sandbox."""
         ...
+
+
+@runtime_checkable
+class RemoteTimeoutAdapter(Protocol):
+    """Adapters that manage their own split-side probe/start timeout budgets."""
+
+    remote: bool
+
+
+@runtime_checkable
+class RedactingAdapter(Protocol):
+    def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None: ...
+
+
+@runtime_checkable
+class ProbeLaunchAdapter(Protocol):
+    def last_probe_launch(self) -> LaunchSnapshot | None: ...
+
+
+@runtime_checkable
+class ProcessHandleAdapter(Protocol):
+    """Adapters that expose a split-supervised process handle after start/resume."""
+
+    @property
+    def process_handle(self) -> SupervisedProcess | None: ...

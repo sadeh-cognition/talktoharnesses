@@ -5,9 +5,8 @@ from __future__ import annotations
 import os
 import re
 import shlex
-from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import bashlex
 from bashlex.errors import ParsingError
@@ -242,25 +241,6 @@ def check_command(request: CommandCheck, rules: tuple[CommandRule, ...] = ()) ->
     return CommandDecision(allowed=reason is None, reason=reason)
 
 
-@dataclass(frozen=True, slots=True)
-class ExecCommand:
-    """A tokenized exec vector reported directly by a harness."""
-
-    argv: tuple[str, ...]
-    kind: Literal["argv"] = "argv"
-
-
-@dataclass(frozen=True, slots=True)
-class ShellCommand:
-    """A raw shell command line reported as a single string by a harness."""
-
-    command: str
-    kind: Literal["shell"] = "shell"
-
-
-ApprovalCommand = ExecCommand | ShellCommand
-
-
 def _is_shell_line(argv: tuple[str, ...], cwd: str) -> bool:
     """Legacy heuristic for untagged ``CommandApprovalAction`` values without
     ``command_form`` (stored records or older split images).
@@ -270,38 +250,26 @@ def _is_shell_line(argv: tuple[str, ...], cwd: str) -> bool:
     return not os.path.exists(os.path.join(cwd, argv[0]))
 
 
-def approval_command(request: ApprovalRequestPayload) -> ApprovalCommand | None:
-    """Return the typed command an approval asks to run, if any."""
-    if isinstance(request.action, CommandApprovalAction):
-        if request.action.command_form == "shell":
-            return ShellCommand(command=request.action.argv[0])
-        if request.action.command_form == "argv":
-            return ExecCommand(argv=request.action.argv)
-        return ExecCommand(argv=request.action.argv)
+def has_approval_command(request: ApprovalRequestPayload) -> bool:
+    """Whether ``request`` names a command for the command guard to evaluate."""
+    return isinstance(request.action, CommandApprovalAction) or bool(request.command_args)
+
+
+def _format_approval_command(request: ApprovalRequestPayload, cwd: str) -> str | None:
+    action = request.action
+    if isinstance(action, CommandApprovalAction):
+        if action.command_form == "shell":
+            return action.argv[0]
+        if action.command_form == "argv":
+            return shlex.join(action.argv)
+        return action.argv[0] if _is_shell_line(action.argv, cwd) else shlex.join(action.argv)
     if request.command_args:
-        return ExecCommand(argv=request.command_args)
+        return (
+            request.command_args[0]
+            if _is_shell_line(request.command_args, cwd)
+            else shlex.join(request.command_args)
+        )
     return None
-
-
-def approval_argv(request: ApprovalRequestPayload) -> tuple[str, ...] | None:
-    """The argv the command guard checks for an approval, if it names a command."""
-    if isinstance(request.action, CommandApprovalAction):
-        return request.action.argv
-    return request.command_args
-
-
-def check_approval_command(
-    command: ApprovalCommand,
-    cwd: str,
-    rules: tuple[CommandRule, ...] = (),
-) -> CommandDecision:
-    """Check a typed approval command without guessing argv vs shell line."""
-    match command:
-        case ShellCommand(command=line):
-            text = line
-        case ExecCommand(argv=argv):
-            text = shlex.join(argv)
-    return check_command(CommandCheck(command=text, cwd=cwd), rules)
 
 
 def check_approval_request(
@@ -310,16 +278,10 @@ def check_approval_request(
     rules: tuple[CommandRule, ...] = (),
 ) -> CommandDecision | None:
     """Check the command named by ``request``, honoring explicit ``command_form``."""
-    action = request.action
-    if isinstance(action, CommandApprovalAction):
-        if action.command_form == "shell":
-            return check_approval_command(ShellCommand(command=action.argv[0]), cwd, rules)
-        if action.command_form == "argv":
-            return check_approval_command(ExecCommand(argv=action.argv), cwd, rules)
-        return check_argv(action.argv, cwd, rules)
-    if request.command_args:
-        return check_argv(request.command_args, cwd, rules)
-    return None
+    command = _format_approval_command(request, cwd)
+    if command is None:
+        return None
+    return check_command(CommandCheck(command=command, cwd=cwd), rules)
 
 
 def check_argv(

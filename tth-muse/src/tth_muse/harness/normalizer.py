@@ -62,6 +62,7 @@ def is_provisional(method: str, params: dict[str, Any]) -> bool:
 
 
 class _TurnPhase(StrEnum):
+    ADMITTING = "admitting"
     QUEUED = "queued"
     RUNNING = "running"
     HOLDING_FOR_STEER = "holding_for_steer"
@@ -77,7 +78,7 @@ class _ToolOutput:
 class _ActiveTurn:
     turn_id: UUID
     native_turn_id: str | None = None
-    phase: _TurnPhase = _TurnPhase.RUNNING
+    phase: _TurnPhase = _TurnPhase.ADMITTING
     items: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Each streamed item by item id, redacted as it streams: a message or
     # reasoning, or a tool call's output and its deltas' last sequence.
@@ -121,8 +122,8 @@ class MuseNormalizer:
         """Record the host's ``turn/start`` admission for the active turn."""
         if self._turn is not None:
             self._turn.native_turn_id = native_turn_id
-            if queued and self._turn.phase is not _TurnPhase.HOLDING_FOR_STEER:
-                self._turn.phase = _TurnPhase.QUEUED
+            if self._turn.phase is _TurnPhase.ADMITTING:
+                self._turn.phase = _TurnPhase.QUEUED if queued else _TurnPhase.RUNNING
 
     def steer_sent(self, command_id: str) -> None:
         """Hold the turn open until Muse delivers the steer ``command_id``.
@@ -263,7 +264,7 @@ class MuseNormalizer:
             return self._release_held()
         if params.get("turnId") and turn.native_turn_id and params["turnId"] != turn.native_turn_id:
             return []
-        if method == "turn/started":
+        if method == "turn/started" and turn.phase in {_TurnPhase.ADMITTING, _TurnPhase.QUEUED}:
             turn.phase = _TurnPhase.RUNNING
         if method == "turn/unqueued":
             self._turn = None
