@@ -52,7 +52,11 @@ from tests.live.report import (
 from tth_types.sandbox import CommandCheck, CommandGuardCoverage, CommandRule
 
 from talktoharnesses.client import APIError, AsyncTalkToHarnessesClient
-from talktoharnesses.command_policy import approval_argv, check_argv, check_command
+from talktoharnesses.command_policy import (
+    check_approval_request,
+    check_argv,
+    check_command,
+)
 from talktoharnesses.domain.enums import (
     ApprovalDecision,
     ApprovalRuleDecision,
@@ -1084,8 +1088,8 @@ def tool_command_denied(arguments: Mapping[str, Any], cwd: str) -> bool:
 
 def policy_denies(request: ApprovalRequestPayload, cwd: str) -> bool:
     """Whether the gate's command rules deny ``request``, as the proxy's guard checks it."""
-    argv = approval_argv(request)
-    return argv is not None and not check_argv(argv, cwd, GATE_COMMAND_RULES).allowed
+    decision = check_approval_request(request, cwd, GATE_COMMAND_RULES)
+    return decision is not None and not decision.allowed
 
 
 def _reported_models(events: Sequence[ConversationEvent]) -> list[str]:

@@ -797,10 +797,13 @@ async def test_official_interactions_round_trip(
 @pytest.mark.parametrize(
     "subject,expected",
     [
-        ({"kind": "shell", "command": "cargo test"}, CommandApprovalAction(argv=("cargo test",))),
+        (
+            {"kind": "shell", "command": "cargo test"},
+            CommandApprovalAction.from_shell_line("cargo test"),
+        ),
         (
             {"kind": "shell", "command": ["cargo", "test"]},
-            CommandApprovalAction(argv=("cargo", "test")),
+            CommandApprovalAction.from_argv(("cargo", "test")),
         ),
         (
             {"kind": "fileAccess", "path": "/tmp/a.txt", "access": "read"},

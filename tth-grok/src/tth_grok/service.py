@@ -34,16 +34,12 @@ from tth_types.mcp import require_mcp_servers_supported
 from tth_types.split_api import CreateSessionRequest, ProbeRequest, ProbeResponse, SessionCreated
 
 from tth_grok.harness.adapter import GrokAdapter
-from tth_grok.harness.compatibility import load_grok_compatibility
+from tth_grok.harness.compatibility import comparable_probe_version, load_grok_compatibility
 from tth_grok.runtime.handle import ProcessHandle
 from tth_grok.runtime.spec import ProcessSpec
 from tth_grok.runtime.supervisor import ProcessSupervisor
 from tth_grok.sessions import SessionEntry, get_session_store
-from tth_grok.shared.compatibility import (
-    comparable_probe_version,
-    compare_dotted,
-    version_advisory,
-)
+from tth_grok.shared.compatibility import compare_dotted, version_advisory
 from tth_grok.shared.paths import resolve_directory, resolve_kind_executable
 from tth_grok.shared.policy import RuntimePolicy
 from tth_grok.shared.probe_handoff import ProbeHandoff

@@ -39,11 +39,7 @@ from tth_antigravity.runtime.handle import ProcessHandle
 from tth_antigravity.runtime.spec import ProcessSpec
 from tth_antigravity.runtime.supervisor import ProcessSupervisor
 from tth_antigravity.sessions import SessionEntry, get_session_store
-from tth_antigravity.shared.compatibility import (
-    comparable_probe_version,
-    compare_dotted,
-    version_advisory,
-)
+from tth_antigravity.shared.compatibility import compare_dotted, version_advisory
 from tth_antigravity.shared.paths import resolve_directory, resolve_kind_executable
 from tth_antigravity.shared.policy import RuntimePolicy
 from tth_antigravity.shared.probe_handoff import ProbeHandoff
@@ -165,7 +161,7 @@ def _advisory(capabilities: HarnessCapabilities) -> VersionAdvisory:
     doc = load_antigravity_compatibility()
     latest = doc.latest_verified.version if doc.latest_verified is not None else None
     return version_advisory(
-        probed=comparable_probe_version(capabilities),
+        probed=capabilities.version,
         floor=doc.floor.version,
         latest_verified=latest,
         compare=compare_dotted,

@@ -603,7 +603,7 @@ async def test_cross_owner_uuid_is_not_found() -> None:
             prompt="x",
             idempotency_key="k",
         )
-    assert exc.value.code is ErrorCode.INVALID_STATE  # get_snapshot style
+    assert exc.value.code is ErrorCode.NOT_FOUND
 
 
 @pytest.mark.asyncio

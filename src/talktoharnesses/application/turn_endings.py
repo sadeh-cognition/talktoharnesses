@@ -43,9 +43,7 @@ def release_queued_submit(state: ConversationState) -> tuple[ConversationState, 
         or command.delivery_started_at is not None
     ):
         return state, None
-    released = command.model_copy(
-        update={"status": CommandStatus.ACCEPTED, "worker_id": None, "lease_expires_at": None}
-    )
+    released = command.release_to_accepted()
     return state.model_copy(
         update={"commands": {**state.commands, released.id: released}}
     ), released
@@ -106,14 +104,7 @@ def refused_delivery(command_id: UUID, error: DomainError, *, now: datetime) -> 
                 state, now=now, turn_id=turn_id, error_code=error.code.value, message=message
             )
             state, events = result.state, result.events
-        settled = state.commands.get(command_id, command).model_copy(
-            update={
-                "status": CommandStatus.SETTLED,
-                "settled_at": now,
-                "worker_id": None,
-                "lease_expires_at": None,
-            }
-        )
+        settled = state.commands.get(command_id, command).settle(now)
         return state.model_copy(
             update={"commands": {**state.commands, settled.id: settled}}
         ), events
@@ -132,14 +123,7 @@ def _answer_left_unknown(state: ConversationState, command: Command) -> Conversa
     current = _answer_unsettled(state, command)
     if current is None:
         return None
-    failed = current.model_copy(
-        update={
-            "status": CommandStatus.OUTCOME_UNKNOWN,
-            "recovery_attempt_id": None,
-            "worker_id": None,
-            "lease_expires_at": None,
-        }
-    )
+    failed = current.mark_outcome_unknown(recovery_attempt_id=None)
     return state.model_copy(update={"commands": {**state.commands, failed.id: failed}})
 
 

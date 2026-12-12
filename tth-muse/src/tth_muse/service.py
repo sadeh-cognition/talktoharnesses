@@ -34,10 +34,7 @@ from tth_muse.runtime.handle import ProcessHandle
 from tth_muse.runtime.spec import ProcessSpec
 from tth_muse.runtime.supervisor import ProcessSupervisor
 from tth_muse.sessions import SessionEntry, get_session_store
-from tth_muse.shared.compatibility import (
-    comparable_probe_version,
-    version_advisory,
-)
+from tth_muse.shared.compatibility import version_advisory
 from tth_muse.shared.paths import resolve_directory, resolve_kind_executable
 from tth_muse.shared.policy import RuntimePolicy
 from tth_muse.shared.probe_handoff import ProbeHandoff
@@ -176,7 +173,7 @@ def _advisory(capabilities: HarnessCapabilities) -> VersionAdvisory:
     doc = load_muse_compatibility()
     latest = doc.latest_verified.version if doc.latest_verified is not None else None
     return version_advisory(
-        probed=comparable_probe_version(capabilities),
+        probed=capabilities.version,
         floor=doc.floor.version,
         latest_verified=latest,
         compare=compare_versions,

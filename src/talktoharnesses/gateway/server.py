@@ -13,6 +13,7 @@ import socket
 import struct
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from itertools import cycle, islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO, cast
@@ -25,7 +26,11 @@ from tth_types.enums import HarnessKind
 from tth_types.sandbox import CommandCheck, SandboxPolicyRevision
 
 from talktoharnesses.command_policy import check_command
-from talktoharnesses.gateway.credentials import CredentialVault, UnsupportedCredential
+from talktoharnesses.gateway.credentials import (
+    KIND_CREDENTIAL_SPECS,
+    CredentialVault,
+    UnsupportedCredential,
+)
 from talktoharnesses.gateway.routes import (
     GATEWAY_HOST,
     GATEWAY_PORT,
@@ -35,11 +40,10 @@ from talktoharnesses.gateway.routes import (
     META_API_HOST,
     ProviderRoute,
     TokenExchange,
-    kind_routes,
     normalized_path,
     permitted_request,
-    provider_route,
     public_address,
+    route_index,
     same_host,
     service_socket,
 )
@@ -119,20 +123,88 @@ class GatewayConfig(BaseModel):
         return value
 
 
+# Canonical credential-bearing request headers: shared across MCP stripping,
+# provider handle substitution, and general egress denial so they never drift.
+_AUTH_SUBSTITUTION_HEADERS = ("Authorization", "X-Api-Key", "Api-Key", "X-Goog-Api-Key")
+CREDENTIAL_REQUEST_HEADERS = (*_AUTH_SUBSTITUTION_HEADERS, "Cookie")
+_MCP_STRIPPED_HEADERS = (*CREDENTIAL_REQUEST_HEADERS, "Proxy-Authorization")
+
+_ROUTE_METADATA_KEY = "tth_route"
+
+
+@dataclass(frozen=True, slots=True)
+class _ControlRoute:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _CommandCheckRoute:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _McpRelayRoute:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _ProviderApiRoute:
+    route: ProviderRoute
+
+
+@dataclass(slots=True)
+class _TokenExchangeRoute:
+    route: ProviderRoute
+    lock_stream: TextIO | None = None
+
+    def release_lock(self) -> None:
+        stream, self.lock_stream = self.lock_stream, None
+        if stream is not None:
+            stream.close()
+
+
+@dataclass(frozen=True, slots=True)
+class _PolicyEgressRoute:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _DeniedRoute:
+    pass
+
+
+_FlowRoute = (
+    _ControlRoute
+    | _CommandCheckRoute
+    | _McpRelayRoute
+    | _ProviderApiRoute
+    | _TokenExchangeRoute
+    | _PolicyEgressRoute
+    | _DeniedRoute
+)
+
+_CONTROL_ROUTE = _ControlRoute()
+_COMMAND_CHECK_ROUTE = _CommandCheckRoute()
+_MCP_RELAY_ROUTE = _McpRelayRoute()
+_POLICY_EGRESS_ROUTE = _PolicyEgressRoute()
+_DENIED_ROUTE = _DeniedRoute()
+
+
 class PolicyGateway:
     def __init__(self, config: GatewayConfig) -> None:
         self.config = config
+        self._routes = route_index(config.kind)
         self.admitted_hosts = frozenset(
-            {rule.host for rule in config.revision.policy.egress}
-            | {route.rule.host for route in kind_routes(config.kind)}
+            {rule.host for rule in config.revision.policy.egress} | self._routes.hosts
         )
+        cred_spec = KIND_CREDENTIAL_SPECS[config.kind]
         self.vault = CredentialVault(
             kind=config.kind,
             seed=config.seed,
             auth_file=Path(config.auth_file) if config.auth_file else None,
             api_keys=config.api_keys,
             cursor_login_file=Path(config.cursor_login_file)
-            if config.kind is HarnessKind.CURSOR
+            if cred_spec.has_cursor_login_sidecar
             else None,
         )
         # denials_file, opened on the first denial it records.
@@ -176,10 +248,21 @@ class PolicyGateway:
         except OSError as error:
             logger.warning("denial_record_failed error=%s", type(error).__name__)
 
+    @staticmethod
+    def _flow_route(flow: http.HTTPFlow) -> _FlowRoute | None:
+        return cast(_FlowRoute | None, flow.metadata.get(_ROUTE_METADATA_KEY))
+
+    @staticmethod
+    def _set_route(flow: http.HTTPFlow, route: _FlowRoute) -> None:
+        previous = flow.metadata.get(_ROUTE_METADATA_KEY)
+        if isinstance(previous, _TokenExchangeRoute) and previous is not route:
+            previous.release_lock()
+        flow.metadata[_ROUTE_METADATA_KEY] = route
+
     def _deny(self, flow: http.HTTPFlow, reason: str = "egress_denied") -> None:
-        # Clear provider_route so _response() does not overwrite the gateway's
-        # own denial body with a masked upstream provider_request_failed error.
-        flow.metadata.pop("provider_route", None)
+        # Transition to _DENIED_ROUTE (which also releases any refresh lock) so
+        # _response() never overwrites the gateway's own denial body.
+        self._set_route(flow, _DENIED_ROUTE)
         # The response first: whatever recording the denial raises, it stays denied.
         flow.response = http.Response.make(
             403,
@@ -201,12 +284,10 @@ class PolicyGateway:
         without this a raise anywhere before a denial would allow the request.
         """
         self._unlock(flow)
-        for key in ("provider_route", "control"):
-            flow.metadata.pop(key, None)
         # The error's text can quote request values; its type cannot.
         logger.warning("gateway_error hook=%s error=%s", hook, type(error).__name__)
         with contextlib.suppress(Exception):
-            # _deny sets the response before anything in it can raise.
+            # _deny sets _DENIED_ROUTE and the response before anything in it can raise.
             self._deny(flow, "gateway_error")
 
     def http_connect(self, flow: http.HTTPFlow) -> None:
@@ -221,7 +302,7 @@ class PolicyGateway:
         elif flow.request.port != 443:
             self._deny(flow, "port_denied")
 
-    async def _refresh_lock(self, flow: http.HTTPFlow, exchange: TokenExchange) -> None:
+    async def _acquire_refresh_lock(self, exchange: TokenExchange) -> TextIO:
         stream = self.vault.exchange_file(exchange).with_suffix(".tth-refresh.lock").open("a")
         try:
             async with asyncio.timeout(30):
@@ -231,15 +312,16 @@ class PolicyGateway:
                         break
                     except BlockingIOError:
                         await asyncio.sleep(0.05)
-            flow.metadata["refresh_lock"] = stream
+            return stream
         except BaseException:
             stream.close()
             raise
 
-    @staticmethod
-    def _unlock(flow: http.HTTPFlow) -> None:
-        if stream := flow.metadata.pop("refresh_lock", None):
-            stream.close()
+    @classmethod
+    def _unlock(cls, flow: http.HTTPFlow) -> None:
+        route = cls._flow_route(flow)
+        if isinstance(route, _TokenExchangeRoute):
+            route.release_lock()
 
     async def requestheaders(self, flow: http.HTTPFlow) -> None:
         try:
@@ -257,7 +339,7 @@ class PolicyGateway:
             self.config.kind is HarnessKind.MUSE
             and request.host == GATEWAY_HOST
             and request.port == GATEWAY_PORT
-            and provider_route(self.config.kind, META_API_HOST, path, request.method) is not None
+            and self._routes.match(META_API_HOST, path, request.method) is not None
         ):
             request.scheme = "https"
             request.host = META_API_HOST
@@ -275,13 +357,14 @@ class PolicyGateway:
             request.path = request.path.removeprefix("/split")
             cast(Any, request.headers)["Host"] = f"{request.host}:8010"
             cast(Any, request.headers)["X-TTH-Split-Token"] = self.config.split_token
-            flow.metadata["control"] = True
+            self._set_route(flow, _CONTROL_ROUTE)
             return
         if (
             request.host == GATEWAY_HOST
             and path == "/__tth/command-check"
             and request.method == "POST"
         ):
+            self._set_route(flow, _COMMAND_CHECK_ROUTE)
             return
         if (
             request.host == GATEWAY_HOST
@@ -290,13 +373,14 @@ class PolicyGateway:
         ):
             # The host relay adds the server's real headers; anything the
             # agent supplies is discarded rather than forwarded.
-            for name in ("Authorization", "Cookie", "X-Api-Key", "Api-Key", "Proxy-Authorization"):
+            for name in _MCP_STRIPPED_HEADERS:
                 cast(Any, request.headers).pop(name, None)
             request.scheme = "http"
             request.host = "127.0.0.1"
             request.port = MCP_RELAY_PORT
             cast(Any, request.headers)["Host"] = f"127.0.0.1:{MCP_RELAY_PORT}"
             request.stream = True
+            self._set_route(flow, _MCP_RELAY_ROUTE)
             return
         if request.scheme != "https" or request.port != 443:
             admitted = request.host.lower().rstrip(".") in self.admitted_hosts
@@ -312,7 +396,7 @@ class PolicyGateway:
         if not all(same_host(name, request.host) for name in names):
             self._deny(flow)
             return
-        route = provider_route(self.config.kind, request.host, path, request.method)
+        route = self._routes.match(request.host, path, request.method)
         if route is None and not permitted_request(
             self.config.revision.policy, request.host, request.path, request.method
         ):
@@ -320,11 +404,13 @@ class PolicyGateway:
             return
         try:
             if route is not None:
-                flow.metadata["provider_route"] = route
                 if route.exchange is not None:
-                    await self._refresh_lock(flow, route.exchange)
+                    lock_stream = await self._acquire_refresh_lock(route.exchange)
+                    self._set_route(flow, _TokenExchangeRoute(route=route, lock_stream=lock_stream))
+                else:
+                    self._set_route(flow, _ProviderApiRoute(route=route))
                 self.vault.snapshot()
-                for name in ("Authorization", "X-Api-Key", "Api-Key", "X-Goog-Api-Key"):
+                for name in _AUTH_SUBSTITUTION_HEADERS:
                     if name in cast(Any, request.headers):
                         cast(Any, request.headers)[name] = self.vault.authentication_header(
                             cast(Any, request.headers)[name], route.provider
@@ -339,13 +425,13 @@ class PolicyGateway:
                 # a bidirectional stream. Only token exchanges need buffering.
                 request.stream = route.exchange is None
             else:
-                for name in ("Authorization", "Cookie", "X-Api-Key", "Api-Key"):
+                for name in CREDENTIAL_REQUEST_HEADERS:
                     if name in cast(Any, request.headers):
                         self._deny(flow, "service_credentials_unsupported")
                         return
+                self._set_route(flow, _POLICY_EGRESS_ROUTE)
             cast(Any, request.headers).pop("Proxy-Authorization", None)
         except (OSError, ValueError, TimeoutError):
-            self._unlock(flow)
             self._deny(flow, "credential_or_gateway_unavailable")
 
     def request(self, flow: http.HTTPFlow) -> None:
@@ -355,38 +441,39 @@ class PolicyGateway:
             self._fail_closed(flow, "request", error)
 
     def _request(self, flow: http.HTTPFlow) -> None:
-        if flow.response is not None or flow.metadata.get("control"):
+        if flow.response is not None:
             return
         request = flow.request
-        if (
-            request.host == GATEWAY_HOST
-            and request.path == "/__tth/command-check"
-            and request.method == "POST"
-        ):
-            try:
-                check = CommandCheck.model_validate_json(request.raw_content or b"")
-                decision = check_command(check, self.config.revision.policy.command_rules)
-                flow.response = http.Response.make(
-                    200, decision.model_dump_json(), {"Content-Type": "application/json"}
-                )
-            except ValueError:
-                self._deny(flow, "invalid_command_check")
-            return
-        route: ProviderRoute | None = flow.metadata.get("provider_route")
-        if route is None or route.exchange is None:
-            return
-        try:
-            if "application/x-www-form-urlencoded" in cast(Any, request.headers).get(
-                "Content-Type", ""
-            ):
-                document = {key: values[0] for key, values in parse_qs(request.get_text()).items()}
-                request.text = urlencode(self.vault.refresh_request(document, route.provider))
-            else:
-                document = json.loads(request.get_text() or "")
-                request.text = json.dumps(self.vault.refresh_request(document, route.provider))
-        except (ValueError, UnicodeError):
-            self._unlock(flow)
-            self._deny(flow, "credential_proxy_unsupported")
+        match self._flow_route(flow):
+            case _CommandCheckRoute():
+                try:
+                    check = CommandCheck.model_validate_json(request.raw_content or b"")
+                    decision = check_command(check, self.config.revision.policy.command_rules)
+                    flow.response = http.Response.make(
+                        200, decision.model_dump_json(), {"Content-Type": "application/json"}
+                    )
+                except ValueError:
+                    self._deny(flow, "invalid_command_check")
+            case _TokenExchangeRoute(route=route):
+                try:
+                    if "application/x-www-form-urlencoded" in cast(Any, request.headers).get(
+                        "Content-Type", ""
+                    ):
+                        document = {
+                            key: values[0] for key, values in parse_qs(request.get_text()).items()
+                        }
+                        request.text = urlencode(
+                            self.vault.refresh_request(document, route.provider)
+                        )
+                    else:
+                        document = json.loads(request.get_text() or "")
+                        request.text = json.dumps(
+                            self.vault.refresh_request(document, route.provider)
+                        )
+                except (ValueError, UnicodeError):
+                    self._deny(flow, "credential_proxy_unsupported")
+            case _:
+                return
 
     def server_connect(self, data: server_hooks.ServerConnectionHookData) -> None:
         try:
@@ -431,15 +518,15 @@ class PolicyGateway:
     def responseheaders(self, flow: http.HTTPFlow) -> None:
         if flow.response is None:
             return
-        if flow.metadata.get("control"):
+        flow_route = self._flow_route(flow)
+        if isinstance(flow_route, _ControlRoute):
             flow.response.stream = True
             return
         for name in ("Set-Cookie", "Authorization", "X-Api-Key"):
             cast(Any, flow.response.headers).pop(name, None)
-        route: ProviderRoute | None = flow.metadata.get("provider_route")
         # Inference and package downloads stream; token exchanges are buffered
         # so no credential-bearing response byte reaches the sandbox unchecked.
-        if flow.response.status_code < 400 and (route is None or route.exchange is None):
+        if flow.response.status_code < 400 and not isinstance(flow_route, _TokenExchangeRoute):
             flow.response.stream = True
 
     def response(self, flow: http.HTTPFlow) -> None:
@@ -450,32 +537,48 @@ class PolicyGateway:
             self._fail_closed(flow, "response", error)
 
     def _response(self, flow: http.HTTPFlow) -> None:
-        if flow.response is None or flow.metadata.get("control"):
+        if flow.response is None:
             return
-        route: ProviderRoute | None = flow.metadata.get("provider_route")
+        flow_route = self._flow_route(flow)
+        if isinstance(flow_route, _ControlRoute):
+            return
         try:
-            if route is not None and flow.response.status_code >= 400:
-                error_code = (
-                    _upstream_oauth_error(flow.response)
-                    if route.exchange is TokenExchange.REFRESH
-                    else None
-                ) or "provider_request_failed"
-                flow.response.content = json.dumps(
-                    {"error": error_code, "status": flow.response.status_code}
-                ).encode()
-                cast(Any, flow.response.headers)["Content-Type"] = "application/json"
-            elif route is not None and route.exchange is not None:
-                document = json.loads(flow.response.get_text() or "")
-                flow.response.text = json.dumps(
-                    self.vault.refreshed(document, route.provider, exchange=route.exchange)
-                )
+            match flow_route:
+                case _ProviderApiRoute():
+                    if flow.response.status_code >= 400:
+                        flow.response.content = json.dumps(
+                            {
+                                "error": "provider_request_failed",
+                                "status": flow.response.status_code,
+                            }
+                        ).encode()
+                        cast(Any, flow.response.headers)["Content-Type"] = "application/json"
+                case _TokenExchangeRoute(route=route):
+                    assert route.exchange is not None
+                    if flow.response.status_code >= 400:
+                        error_code = (
+                            _upstream_oauth_error(flow.response)
+                            if route.exchange is TokenExchange.REFRESH
+                            else None
+                        ) or "provider_request_failed"
+                        flow.response.content = json.dumps(
+                            {"error": error_code, "status": flow.response.status_code}
+                        ).encode()
+                        cast(Any, flow.response.headers)["Content-Type"] = "application/json"
+                    else:
+                        document = json.loads(flow.response.get_text() or "")
+                        flow.response.text = json.dumps(
+                            self.vault.refreshed(document, route.provider, exchange=route.exchange)
+                        )
+                case _:
+                    pass
         except (OSError, ValueError) as exc:
-            if route is not None and route.exchange is not None:
+            if isinstance(flow_route, _TokenExchangeRoute):
                 # Only UnsupportedCredential messages are safe to record; other
                 # errors (e.g. validation) can quote response values.
                 logger.warning(
                     "credential_exchange_rejected provider=%s detail=%s",
-                    route.provider,
+                    flow_route.route.provider,
                     exc if isinstance(exc, UnsupportedCredential) else type(exc).__name__,
                 )
             self._deny(flow, "credential_proxy_unsupported")

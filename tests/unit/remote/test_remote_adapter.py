@@ -808,8 +808,10 @@ async def test_a_closed_adapter_does_not_reopen_its_stream() -> None:
     class ClosesTheAdapter(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
             yield _frame(1, event)
+            from talktoharnesses.remote.adapter import _AdapterState
+
             # The runtime is closed (or detached) while the stream is read.
-            adapter._closed = True
+            adapter._state = _AdapterState.CLOSED
 
     split.streams.append(
         httpx.Response(
@@ -1849,8 +1851,10 @@ def test_adapters_share_a_sandbox_by_policy_scope_or_else_by_kind(
         )
 
     def bound(to: IsolatedSandbox, kind: HarnessKind = HarnessKind.CLAUDE) -> RemoteHarnessAdapter:
+        from talktoharnesses.remote.adapter import _BoundScopeTarget
+
         adapter = RemoteHarnessAdapter(kind, _resolving_to(to, tmp_path, monkeypatch))
-        adapter._endpoints = adapter._scope = to
+        adapter._target = _BoundScopeTarget(scope=to)
         return adapter
 
     one, other = scope("scope-1"), scope("scope-2")

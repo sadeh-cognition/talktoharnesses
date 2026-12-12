@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Callable, Coroutine, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, NamedTuple, TypedDict
 from uuid import UUID, uuid4
@@ -198,6 +199,83 @@ def _event_origin(managed: ManagedRuntime | None, state: ConversationState) -> E
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _Unfenced:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _Fenced:
+    fence: int
+
+
+@dataclass(frozen=True, slots=True)
+class _FenceLost:
+    pass
+
+
+_FenceState = _Unfenced | _Fenced | _FenceLost
+_UNFENCED = _Unfenced()
+_FENCE_LOST = _FenceLost()
+
+
+@dataclass(slots=True)
+class _ConversationSlot:
+    """Normalized per-conversation runtime state owned by ``CommandProcessor``."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    fence: _FenceState = _UNFENCED
+    pump: asyncio.Task[None] | None = None
+    batcher: DeltaBatcher | None = None
+    command_tasks: dict[UUID, asyncio.Task[None]] = field(default_factory=dict)
+
+    def set_fence(self, fence: int) -> None:
+        self.fence = _Fenced(fence)
+
+    def lose_fence(self) -> None:
+        self.fence = _FENCE_LOST
+        batcher, self.batcher = self.batcher, None
+        if batcher is not None:
+            batcher.abandon()
+
+    @property
+    def fence_lost(self) -> bool:
+        return isinstance(self.fence, _FenceLost)
+
+    def commit_kwargs(self, conversation_id: UUID, worker_id: str | None) -> _FenceCommitKwargs:
+        match self.fence:
+            case _FenceLost():
+                # Never fall back to an unfenced write once ownership was lost:
+                # another worker may own the conversation by now.
+                raise DomainError(
+                    ErrorCode.STALE_OWNER,
+                    "conversation fence was lost",
+                    details={"conversation_id": str(conversation_id)},
+                )
+            case _Fenced(fence=fence) if worker_id is not None:
+                return {"worker_id": worker_id, "fence": fence}
+            case _:
+                return {}
+
+
+@dataclass(frozen=True, slots=True)
+class _ProcessorStopped:
+    claims_enabled: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class _ProcessorRunning:
+    claims_enabled: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class _ProcessorDraining:
+    pass
+
+
+_ProcessorState = _ProcessorStopped | _ProcessorRunning | _ProcessorDraining
+
+
 class CommandProcessor:
     """Claim loop + per-conversation delivery and event pump.
 
@@ -234,34 +312,58 @@ class CommandProcessor:
         self._fault_callback = fault_callback
 
         self._worker_id: str | None = None
-        self._running = False
-        self._draining = False
-        # Coordinator disables claims until initial recovery finishes.
-        self._claims_enabled = True
-        self._fences: dict[UUID, int] = {}
-        # Conversations whose fence was dropped after an ownership loss. Writes
-        # for them must fail closed until a new claim installs a fresh fence.
-        self._lost_fences: set[UUID] = set()
+        self._state: _ProcessorState = _ProcessorStopped(claims_enabled=True)
+        self._slots: dict[UUID, _ConversationSlot] = {}
         self._claim_task: asyncio.Task[None] | None = None
         # Set when a command was accepted in this process (see ``wake``).
         self._claim_wake = asyncio.Event()
-        self._command_tasks: dict[UUID, asyncio.Task[None]] = {}
-        self._task_conversations: dict[UUID, UUID] = {}
-        self._conv_locks: dict[UUID, asyncio.Lock] = {}
-        self._pumps: dict[UUID, asyncio.Task[None]] = {}
-        self._batchers: dict[UUID, DeltaBatcher] = {}
         # Reads of ended turns' model calls (``_read_model_calls``), so stop()
         # can cancel them. Each is also on its runtime's ``model_call_reads``,
         # which closing that runtime waits for; a runtime can close while the
         # processor runs, and the processor can stop with runtimes still open.
         self._model_call_reads: set[asyncio.Task[None]] = set()
 
+    @property
+    def _running(self) -> bool:
+        return not isinstance(self._state, _ProcessorStopped)
+
+    @property
+    def _draining(self) -> bool:
+        return isinstance(self._state, _ProcessorDraining)
+
+    @property
+    def _claims_enabled(self) -> bool:
+        return not isinstance(self._state, _ProcessorDraining) and self._state.claims_enabled
+
+    @property
+    def active_pumps(self) -> dict[UUID, asyncio.Task[None]]:
+        return {cid: slot.pump for cid, slot in self._slots.items() if slot.pump is not None}
+
+    @property
+    def active_batchers(self) -> dict[UUID, DeltaBatcher]:
+        return {cid: slot.batcher for cid, slot in self._slots.items() if slot.batcher is not None}
+
+    @property
+    def active_command_tasks(self) -> dict[UUID, asyncio.Task[None]]:
+        return {
+            command_id: task
+            for slot in self._slots.values()
+            for command_id, task in slot.command_tasks.items()
+        }
+
+    def _slot(self, conversation_id: UUID) -> _ConversationSlot:
+        slot = self._slots.get(conversation_id)
+        if slot is None:
+            slot = _ConversationSlot()
+            self._slots[conversation_id] = slot
+        return slot
+
     async def start(self, worker_id: str) -> None:
         if self._running:
             return
         self.initialize_worker(worker_id)
-        self._running = True
-        self._draining = False
+        claims = self._state.claims_enabled if isinstance(self._state, _ProcessorStopped) else True
+        self._state = _ProcessorRunning(claims_enabled=claims)
         self._claim_task = asyncio.create_task(self._claim_loop(), name=f"claim-{worker_id}")
 
     def initialize_worker(self, worker_id: str) -> None:
@@ -284,28 +386,32 @@ class CommandProcessor:
         return self._running and task is not None and not task.done()
 
     async def stop(self) -> None:
-        self._running = False
-        self._claims_enabled = False
+        self._state = _ProcessorStopped(claims_enabled=False)
         if self._claim_task is not None:
             self._claim_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._claim_task
             self._claim_task = None
-        for task in list(self._command_tasks.values()):
+        cmd_tasks = [
+            task for slot in self._slots.values() for task in list(slot.command_tasks.values())
+        ]
+        for task in cmd_tasks:
             task.cancel()
-        if self._command_tasks:
-            await asyncio.gather(*self._command_tasks.values(), return_exceptions=True)
-        self._command_tasks.clear()
-        self._task_conversations.clear()
-        for task in list(self._pumps.values()):
+        if cmd_tasks:
+            await asyncio.gather(*cmd_tasks, return_exceptions=True)
+        pumps = [slot.pump for slot in self._slots.values() if slot.pump is not None]
+        for task in pumps:
             task.cancel()
-        if self._pumps:
-            await asyncio.gather(*self._pumps.values(), return_exceptions=True)
-        self._pumps.clear()
-        for batcher in list(self._batchers.values()):
+        if pumps:
+            await asyncio.gather(*pumps, return_exceptions=True)
+        batchers = [slot.batcher for slot in self._slots.values() if slot.batcher is not None]
+        for slot in self._slots.values():
+            slot.command_tasks.clear()
+            slot.pump = None
+            slot.batcher = None
+        for batcher in batchers:
             with contextlib.suppress(Exception):
                 await batcher.close()
-        self._batchers.clear()
         reads = list(self._model_call_reads)
         for task in reads:
             task.cancel()
@@ -313,15 +419,19 @@ class CommandProcessor:
             await asyncio.gather(*reads, return_exceptions=True)
 
     def set_claims_enabled(self, enabled: bool) -> None:
-        self._claims_enabled = enabled
+        match self._state:
+            case _ProcessorStopped():
+                self._state = _ProcessorStopped(claims_enabled=enabled)
+            case _ProcessorRunning():
+                self._state = _ProcessorRunning(claims_enabled=enabled)
+            case _ProcessorDraining():
+                pass
 
     def begin_shutdown(self) -> None:
-        self._draining = True
-        self._claims_enabled = False
+        self._state = _ProcessorDraining()
 
     def set_fence(self, conversation_id: UUID, fence: int) -> None:
-        self._fences[conversation_id] = fence
-        self._lost_fences.discard(conversation_id)
+        self._slot(conversation_id).set_fence(fence)
 
     def _lose_fence(self, conversation_id: UUID) -> None:
         """From here on nothing is written for the conversation.
@@ -331,35 +441,25 @@ class CommandProcessor:
         never waits, so this is safe to call from the batch's own flush and
         from the pump itself.
         """
-        self._fences.pop(conversation_id, None)
-        self._lost_fences.add(conversation_id)
-        batcher = self._batchers.pop(conversation_id, None)
-        if batcher is not None:
-            batcher.abandon()
+        self._slot(conversation_id).lose_fence()
 
     def ensure_pump(self, conversation_id: UUID) -> None:
         self._ensure_pump(conversation_id)
 
+    def _fence_for(self, conversation_id: UUID) -> int | None:
+        slot = self._slots.get(conversation_id)
+        if slot is not None and isinstance(slot.fence, _Fenced):
+            return slot.fence.fence
+        return None
+
     def _fence_kwargs(self, conversation_id: UUID) -> _FenceCommitKwargs:
-        fence = self._fences.get(conversation_id)
-        if fence is None and conversation_id in self._lost_fences:
-            # Never fall back to an unfenced write once ownership was lost:
-            # another worker may own the conversation by now.
-            raise DomainError(
-                ErrorCode.STALE_OWNER,
-                "conversation fence was lost",
-                details={"conversation_id": str(conversation_id)},
-            )
-        if self._worker_id is None or fence is None:
+        slot = self._slots.get(conversation_id)
+        if slot is None:
             return {}
-        return {"worker_id": self._worker_id, "fence": fence}
+        return slot.commit_kwargs(conversation_id, self._worker_id)
 
     def _lock_for(self, conversation_id: UUID) -> asyncio.Lock:
-        lock = self._conv_locks.get(conversation_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._conv_locks[conversation_id] = lock
-        return lock
+        return self._slot(conversation_id).lock
 
     async def _claim_loop(self) -> None:
         assert self._worker_id is not None
@@ -376,7 +476,8 @@ class CommandProcessor:
                     claimed_any = bool(claimed)
                     for claimed_command in claimed:
                         command = claimed_command.command
-                        existing = self._command_tasks.get(command.id)
+                        slot = self._slot(command.conversation_id)
+                        existing = slot.command_tasks.get(command.id)
                         if existing is not None and not existing.done():
                             # The claim query re-claims expired-lease commands;
                             # when the lease lapsed under our own still-running
@@ -387,18 +488,17 @@ class CommandProcessor:
                                 command.id,
                             )
                             continue
-                        self.set_fence(command.conversation_id, claimed_command.fence)
+                        slot.set_fence(claimed_command.fence)
                         await checkpoint(self._fault_callback, FaultPoint.AFTER_CLAIM_COMMIT)
                         task = asyncio.create_task(
                             self._handle_command(command),
                             name=f"cmd-{command.id}",
                         )
-                        self._command_tasks[command.id] = task
-                        self._task_conversations[command.id] = command.conversation_id
+                        slot.command_tasks[command.id] = task
                         task.add_done_callback(
-                            lambda done, command_id=command.id: (
-                                self._forget_command_task(command_id)
-                                if self._command_tasks.get(command_id) is done
+                            lambda done, cid=command.conversation_id, command_id=command.id: (
+                                self._forget_command_task(cid, command_id)
+                                if self._slot(cid).command_tasks.get(command_id) is done
                                 else None
                             )
                         )
@@ -434,9 +534,10 @@ class CommandProcessor:
                     command.id,
                 )
 
-    def _forget_command_task(self, command_id: UUID) -> None:
-        self._command_tasks.pop(command_id, None)
-        self._task_conversations.pop(command_id, None)
+    def _forget_command_task(self, conversation_id: UUID, command_id: UUID) -> None:
+        slot = self._slots.get(conversation_id)
+        if slot is not None:
+            slot.command_tasks.pop(command_id, None)
 
     async def let_go(self, conversation_id: UUID, *, reason: str) -> None:
         """Stop working on a conversation this worker no longer owns, fence
@@ -452,7 +553,14 @@ class CommandProcessor:
     async def let_go_of_all(self) -> None:
         """Stop working on every conversation: the worker lost its lease. Every
         fence goes before anything else stops; the caller lets go of the runtimes."""
-        conversations = {*self._fences, *self._pumps, *self._task_conversations.values()}
+        conversations = [
+            cid
+            for cid, slot in list(self._slots.items())
+            if isinstance(slot.fence, _Fenced)
+            or slot.pump is not None
+            or slot.batcher is not None
+            or slot.command_tasks
+        ]
         for conversation_id in conversations:
             self._lose_fence(conversation_id)
         for conversation_id in conversations:
@@ -466,13 +574,14 @@ class CommandProcessor:
         A sibling task could otherwise observe a shutdown error from the closed
         runtime and settle its command after the fence is gone.
         """
+        slot = self._slots.get(conversation_id)
+        if slot is None:
+            return
         current = asyncio.current_task()
         doomed = [
             task
-            for command_id, task in list(self._command_tasks.items())
-            if self._task_conversations.get(command_id) == conversation_id
-            and task is not current
-            and not task.done()
+            for task in list(slot.command_tasks.values())
+            if task is not current and not task.done()
         ]
         for task in doomed:
             task.cancel()
@@ -512,13 +621,7 @@ class CommandProcessor:
                     "command %s has an ambiguous prior delivery; marking outcome unknown",
                     command.id,
                 )
-                unknown = durable.model_copy(
-                    update={
-                        "status": CommandStatus.OUTCOME_UNKNOWN,
-                        "worker_id": None,
-                        "lease_expires_at": None,
-                    }
-                )
+                unknown = durable.mark_outcome_unknown()
                 await self._persistence.update_command(
                     unknown,
                     **self._fence_kwargs(command.conversation_id),
@@ -678,7 +781,8 @@ class CommandProcessor:
                 await self._fallback_failed_steer(started_cmd)
                 return
         elif command.kind == CommandKind.INTERRUPT:
-            batcher = self._batchers.get(command.conversation_id)
+            slot = self._slots.get(command.conversation_id)
+            batcher = slot.batcher if slot is not None else None
             if batcher is not None:
                 await batcher.flush()
             if self._broker is not None:
@@ -700,14 +804,7 @@ class CommandProcessor:
             )
         else:
             logger.warning("command kind %s not executable by worker", command.kind)
-            settled = started_cmd.model_copy(
-                update={
-                    "status": CommandStatus.SETTLED,
-                    "settled_at": self._clock(),
-                    "worker_id": None,
-                    "lease_expires_at": None,
-                }
-            )
+            settled = started_cmd.settle(self._clock())
             await self._persistence.update_command(
                 settled,
                 **self._fence_kwargs(command.conversation_id),
@@ -720,9 +817,7 @@ class CommandProcessor:
             return
 
         now = self._clock()
-        delivered_cmd = started_cmd.model_copy(
-            update={"status": CommandStatus.DELIVERED, "delivered_at": now}
-        )
+        delivered_cmd = started_cmd.mark_delivered(now)
         await self._persistence.update_command(
             delivered_cmd,
             **self._fence_kwargs(command.conversation_id),
@@ -779,17 +874,8 @@ class CommandProcessor:
                 if command.id in latest.commands:
                     _, delivered = mark_command_delivered(latest, command.id, now=now)
                 else:
-                    delivered = command.model_copy(
-                        update={"status": CommandStatus.DELIVERED, "delivered_at": now}
-                    )
-                settled = delivered.model_copy(
-                    update={
-                        "status": CommandStatus.SETTLED,
-                        "settled_at": now,
-                        "worker_id": None,
-                        "lease_expires_at": None,
-                    }
-                )
+                    delivered = command.mark_delivered(now)
+                settled = delivered.settle(now)
                 commands = dict(latest.commands)
                 commands[settled.id] = settled
                 settled_state = latest.model_copy(update={"commands": commands})
@@ -874,7 +960,8 @@ class CommandProcessor:
     def _letting_go(self, conversation_id: UUID) -> bool:
         """Whether the worker hands the conversation over (draining, or its fence
         lost), leaving its runtime and turn to whoever owns it next."""
-        return self._draining or conversation_id in self._lost_fences
+        slot = self._slots.get(conversation_id)
+        return self._draining or (slot is not None and slot.fence_lost)
 
     async def _mark_answer_outcome_unknown(self, command: Command) -> None:
         await self._commit_turn_ending(command.conversation_id, answer_outcome_unknown(command))
@@ -894,14 +981,7 @@ class CommandProcessor:
             steer_succeeded=False,
         )
         queued = result.command or current
-        released = queued.model_copy(
-            update={
-                "status": CommandStatus.ACCEPTED,
-                "worker_id": None,
-                "lease_expires_at": None,
-                "delivery_started_at": None,
-            }
-        )
+        released = queued.release_to_accepted(clear_delivery_started=True)
         commands = dict(result.state.commands)
         commands[released.id] = released
         next_state = result.state.model_copy(update={"commands": commands})
@@ -999,7 +1079,7 @@ class CommandProcessor:
                     command.id,
                     self._worker_id,
                     lease_duration=self._lease_seconds,
-                    fence=self._fences.get(conversation_id),
+                    fence=self._fence_for(conversation_id),
                 )
 
             attempts = 0
@@ -1196,26 +1276,12 @@ class CommandProcessor:
         await self._safe_publish(committed, state=state)
 
     def _settled(self, command: Command, *, now: datetime) -> Command:
-        return command.model_copy(
-            update={
-                "status": CommandStatus.SETTLED,
-                "delivered_at": command.delivered_at or now,
-                "settled_at": now,
-                "worker_id": None,
-                "lease_expires_at": None,
-            }
-        )
+        delivered = command if command.delivered_at is not None else command.mark_delivered(now)
+        return delivered.settle(now)
 
     async def _release_to_accepted(self, command: Command, state: ConversationState) -> None:
         """Return a claimed command to the accepted pool without executing it."""
-        released = command.model_copy(
-            update={
-                "status": CommandStatus.ACCEPTED,
-                "worker_id": None,
-                "lease_expires_at": None,
-                "delivery_started_at": None,
-            }
-        )
+        released = command.release_to_accepted(clear_delivery_started=True)
         commands = dict(state.commands)
         commands[released.id] = released
         await self._persistence.commit_turn_batch(
@@ -1233,12 +1299,15 @@ class CommandProcessor:
         The pump itself may ask (it lets go of a conversation whose write was
         refused): it ends on its own then.
         """
-        pump = self._pumps.pop(conversation_id, None)
+        slot = self._slots.get(conversation_id)
+        if slot is None:
+            return
+        pump, slot.pump = slot.pump, None
         if pump is not None and not pump.done() and pump is not asyncio.current_task():
             pump.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await pump
-        batcher = self._batchers.pop(conversation_id, None)
+        batcher, slot.batcher = slot.batcher, None
         if batcher is not None:
             with contextlib.suppress(Exception):
                 await batcher.close()
@@ -1267,10 +1336,10 @@ class CommandProcessor:
     def _ensure_pump(self, conversation_id: UUID) -> None:
         if self._draining:
             return
-        existing = self._pumps.get(conversation_id)
-        if existing is not None and not existing.done():
+        slot = self._slot(conversation_id)
+        if slot.pump is not None and not slot.pump.done():
             return
-        self._pumps[conversation_id] = asyncio.create_task(
+        slot.pump = asyncio.create_task(
             self._event_pump(conversation_id),
             name=f"event-pump-{conversation_id}",
         )
@@ -1345,7 +1414,8 @@ class CommandProcessor:
             return committed
 
         batcher = DeltaBatcher(conversation_id=conversation_id, flush=flush)
-        self._batchers[conversation_id] = batcher
+        slot = self._slot(conversation_id)
+        slot.batcher = batcher
 
         if isinstance(managed.adapter, SplitStreamAdapter):
             snapshot = await self._persistence.get_worker_snapshot(conversation_id)
@@ -1373,7 +1443,7 @@ class CommandProcessor:
             abandonment = error.abandonment
         except Exception:
             abandonment = self._stream_ended()
-            if conversation_id in self._lost_fences:
+            if slot.fence_lost:
                 # A write found the conversation owned by someone else; the
                 # runtime was let go where that was noticed.
                 logger.info("event pump stopped for %s: its fence was lost", conversation_id)
@@ -1381,17 +1451,17 @@ class CommandProcessor:
                 logger.exception("event pump failed for %s", conversation_id)
         finally:
             with contextlib.suppress(Exception):
-                if conversation_id in self._lost_fences:
+                if slot.fence_lost:
                     batcher.abandon()
                 elif stale_runtime:
                     await batcher.discard()
                 else:
                     await batcher.flush()
             current_task = asyncio.current_task()
-            if self._pumps.get(conversation_id) is current_task:
-                self._pumps.pop(conversation_id, None)
-            if self._batchers.get(conversation_id) is batcher:
-                self._batchers.pop(conversation_id, None)
+            if slot.pump is current_task:
+                slot.pump = None
+            if slot.batcher is batcher:
+                slot.batcher = None
             if stale_runtime and self._running and not self._draining:
                 await self._replace_stale_runtime(conversation_id)
             elif (
@@ -1667,7 +1737,7 @@ class CommandProcessor:
                     command.id,
                     worker_id,
                     lease_duration=self._lease_seconds,
-                    fence=self._fences.get(conversation_id),
+                    fence=self._fence_for(conversation_id),
                 )
                 await asyncio.sleep(max(0.01, self._lease_seconds / 3))
 

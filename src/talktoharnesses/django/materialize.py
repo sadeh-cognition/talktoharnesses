@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from enum import Flag, auto
+from typing import Any, get_args
 from uuid import UUID, uuid4
 
 from django.db import models
@@ -30,25 +31,51 @@ from talktoharnesses.django.search_materialize import (
     refresh_search_document_title_only,
     write_empty_search_document,
 )
-from talktoharnesses.domain.enums import InteractionStatus, MessageRole, ToolOutcome, TurnStatus
+from talktoharnesses.domain.enums import (
+    ActivityStatus,
+    ApprovalDecision,
+    InteractionStatus,
+    MessageRole,
+    ToolOutcome,
+    TurnStatus,
+)
 from talktoharnesses.domain.events import (
     ActivityCompletedPayload,
     ActivityStartedPayload,
     AssistantMessageCompletedPayload,
     AssistantMessageDeltaPayload,
     AssistantMessageStartedPayload,
+    CommandExitedPayload,
+    CommandOutputPayload,
+    CommandRequestedPayload,
     ConversationEvent,
+    ConversationMetadataChangedPayload,
     ConversationTitleUpdatedPayload,
     CostUpdatedPayload,
+    EventPayload,
+    FileChangeAppliedPayload,
+    FileChangeProposedPayload,
     HarnessSwitchedPayload,
+    HarnessSwitchFailedPayload,
     InteractionDraftUpdatedPayload,
     InteractionRequestedPayload,
     InteractionResolvedPayload,
     PlanCreatedPayload,
     PlanUpdatedPayload,
+    ProcessExitedPayload,
+    ProcessForcedTerminationPayload,
+    ProcessHealthPayload,
+    ProcessStderrTruncatedPayload,
+    ProtocolErrorPayload,
+    ProviderIncompatiblePayload,
+    ProviderWarningPayload,
     ReasoningCompletedPayload,
     ReasoningDeltaPayload,
     ReasoningStartedPayload,
+    RetentionExemptionChangedPayload,
+    SessionClosedPayload,
+    SessionFailedPayload,
+    SessionReapedPayload,
     SessionResumedPayload,
     SessionRotatedPayload,
     SessionStartedPayload,
@@ -65,83 +92,53 @@ from talktoharnesses.domain.events import (
     TurnOutcomeUnknownPayload,
     TurnQueuedPayload,
     TurnStartedPayload,
+    TurnSteeringPayload,
     TurnWaitingPayload,
     UsageUpdatedPayload,
+    WorkspaceSetupCompletedPayload,
+    WorkspaceSetupStartedPayload,
 )
 from talktoharnesses.domain.models import Turn, limit_tool_output_tail
 from talktoharnesses.domain.transitions import ConversationState
 
-# Payloads after which the search document is rebuilt. The rebuild reads every
-# message and tool of the conversation, so a running turn's messages and tools
-# are indexed once, when it ends, rather than on each completion: search does
-# not see a turn's text until then. A queued prompt is indexed (and titles the
-# conversation) at once, as are title changes and imported transcripts.
-# Snapshot saves call ``sync_snapshot_projections`` directly; pruned history
-# passes ``history_removed=True``.
-# Payloads that can add, edit, or import a user message (the only source of
-# ``title_derived``). Turn completions and native title updates never change
-# the earliest user message, so they skip the MessageRecord/TurnRecord join.
-_DERIVED_TITLE_PAYLOADS: tuple[type[object], ...] = (
-    TurnQueuedPayload,
-    TranscriptImportedPayload,
-)
+
+class ProjectionEffects(Flag):
+    """Side effects a committed event payload triggers during materialization."""
+
+    NONE = 0
+    # Event transitions active/queued turn state outside its row handler
+    # (e.g., entering/leaving WAITING on interactions).
+    SYNC_TURN_STATE = auto()
+    # Event may create the turn row for the first time in this batch.
+    CREATES_TURN = auto()
+    # Event introduces or changes the active binding row.
+    SYNC_BINDING = auto()
+    # Event requires rebuilding the full search body from messages and tools.
+    REBUILD_SEARCH_BODY = auto()
+    # Event can add, edit, or import the earliest user message (title_derived).
+    RECOMPUTE_DERIVED_TITLE = auto()
+    # Event changes only the title in the search document.
+    REFRESH_SEARCH_TITLE = auto()
+    # Event is a commutable streaming delta coalesced by _DeltaAppends.
+    DELTA = auto()
 
 
-# Payloads that change a turn's projection state through ``state.active_turn``
-# or ``state.queued_turn`` without dedicated turn-status handling in
-# ``_apply_event`` (e.g., entering/leaving WAITING on interactions). Pure
-# streaming delta and item batches never touch turn state and skip the
-# redundant TurnRecord UPDATE.
-_TURN_STATE_SYNC_PAYLOADS: tuple[type[object], ...] = (
-    TurnWaitingPayload,
-    InteractionRequestedPayload,
-    InteractionResolvedPayload,
-)
-
-# Payloads after which the full search body is rebuilt from messages and tools.
-# Title-only updates use ``refresh_search_document_title_only`` instead.
-_BODY_SEARCH_TEXT_PAYLOADS: tuple[type[object], ...] = (
-    TurnQueuedPayload,
-    TurnCompletedPayload,
-    TurnInterruptedPayload,
-    TurnFailedPayload,
-    TurnOutcomeUnknownPayload,
-    TurnCancelledPayload,
-    TranscriptImportedPayload,
-)
+@dataclass(frozen=True, slots=True)
+class _EventContext:
+    conversation_id: UUID
+    event: ConversationEvent
+    known_turns: set[UUID]
+    order_allocator: _ItemOrderAllocator
+    pending_meta: _PendingInteractionMeta | None
 
 
-def _touches_turn_state_sync(events: Sequence[ConversationEvent]) -> bool:
-    return any(isinstance(event.payload, _TURN_STATE_SYNC_PAYLOADS) for event in events)
+_EventHandler = Callable[[_EventContext, Any], None]
 
 
-def _touches_body_search_text(events: Sequence[ConversationEvent]) -> bool:
-    return any(isinstance(event.payload, _BODY_SEARCH_TEXT_PAYLOADS) for event in events)
-
-
-def _touches_title_only_search(events: Sequence[ConversationEvent]) -> bool:
-    return any(isinstance(event.payload, ConversationTitleUpdatedPayload) for event in events)
-
-
-def _touches_derived_title(events: Sequence[ConversationEvent]) -> bool:
-    return any(isinstance(event.payload, _DERIVED_TITLE_PAYLOADS) for event in events)
-
-
-# Payloads that introduce or change the active binding row (session
-# start/resume/rotate, harness switch, and transcript import/fork). All other
-# event batches leave binding history untouched; snapshot saves call
-# ``sync_snapshot_projections`` explicitly.
-_BINDING_PAYLOADS: tuple[type[object], ...] = (
-    SessionStartedPayload,
-    SessionResumedPayload,
-    SessionRotatedPayload,
-    HarnessSwitchedPayload,
-    TranscriptImportedPayload,
-)
-
-
-def _touches_binding(events: Sequence[ConversationEvent]) -> bool:
-    return any(isinstance(event.payload, _BINDING_PAYLOADS) for event in events)
+@dataclass(frozen=True, slots=True)
+class EventProjectionSpec:
+    effects: ProjectionEffects = ProjectionEffects.NONE
+    apply: _EventHandler | None = None
 
 
 def _upsert_state_turns(conversation_id: UUID, state: ConversationState) -> set[UUID]:
@@ -246,21 +243,27 @@ def materialize_projections(
         return
     cid = state.conversation.id
 
+    effects = ProjectionEffects.NONE
+    for event in events:
+        effects |= EVENT_PROJECTION_REGISTRY[type(event.payload)].effects
+
     # Only sync TurnRecord from state when an event transitions active/queued
-    # turn status outside _apply_event (e.g., entering/leaving WAITING).
+    # turn status outside its row handler (e.g., entering/leaving WAITING).
     # Pure delta and item batches skip the redundant TurnRecord UPDATE; turns
     # already present in state are known to exist.
-    if _touches_turn_state_sync(events):
+    if ProjectionEffects.SYNC_TURN_STATE in effects:
         known_turns = _upsert_state_turns(cid, state)
     else:
         known_turns = {
             turn.id for turn in (state.active_turn, state.queued_turn) if turn is not None
         }
-        # A TurnQueuedPayload or TurnStartedPayload in this batch may be
-        # creating the turn row for the first time; let _apply_event handle it.
-        for event in events:
-            if isinstance(event.payload, (TurnQueuedPayload, TurnStartedPayload)):
-                known_turns.discard(event.payload.turn_id)
+        if ProjectionEffects.CREATES_TURN in effects:
+            for event in events:
+                if (
+                    ProjectionEffects.CREATES_TURN
+                    in EVENT_PROJECTION_REGISTRY[type(event.payload)].effects
+                ):
+                    known_turns.discard(event.payload.turn_id)  # type: ignore[union-attr]
 
     order_allocator = _ItemOrderAllocator(cid)
 
@@ -284,13 +287,13 @@ def materialize_projections(
     if pending_meta is not None:
         pending_meta.flush()
 
-    if _touches_binding(events):
+    if ProjectionEffects.SYNC_BINDING in effects:
         sync_active_binding(state)
-    if history_removed or _touches_body_search_text(events):
-        if history_removed or _touches_derived_title(events):
+    if history_removed or ProjectionEffects.REBUILD_SEARCH_BODY in effects:
+        if history_removed or ProjectionEffects.RECOMPUTE_DERIVED_TITLE in effects:
             state = recompute_derived_title(state)
         refresh_search_document(state)
-    elif _touches_title_only_search(events):
+    elif ProjectionEffects.REFRESH_SEARCH_TITLE in effects:
         refresh_search_document_title_only(state)
 
 
@@ -567,6 +570,413 @@ def _append_tool_outputs(deltas: Mapping[UUID, str]) -> None:
         )
 
 
+def _apply_turn_queued(ctx: _EventContext, payload: TurnQueuedPayload) -> None:
+    conversation_id = ctx.conversation_id
+    ts = ctx.event.timestamp
+    existing = (
+        TurnRecord.objects.filter(turn_id=payload.turn_id)
+        .values_list("turn_id", "user_message_id")
+        .first()
+    )
+    if existing is None:
+        msg_id = uuid4() if payload.prompt else None
+        TurnRecord.objects.create(
+            turn_id=payload.turn_id,
+            conversation_id=conversation_id,
+            status=TurnStatus.QUEUED.value,
+            user_message_id=msg_id,
+            command_id=payload.command_id,
+            created_at=ts,
+            order_index=_next_order_index(conversation_id),
+        )
+        ctx.known_turns.add(payload.turn_id)
+        if payload.prompt and msg_id is not None:
+            MessageRecord.objects.create(
+                message_id=msg_id,
+                conversation_id=conversation_id,
+                turn_id=payload.turn_id,
+                role=MessageRole.USER.value,
+                text=payload.prompt,
+                sequence=0,
+                created_at=ts,
+                order_index=ctx.order_allocator.next(ctx.event.sequence),
+            )
+        return
+
+    # Existing turn (e.g., edit_queued_prompt): update turn and user message.
+    _, existing_msg_id = existing
+    ctx.known_turns.add(payload.turn_id)
+    turn_updates: dict[str, Any] = {
+        "conversation_id": conversation_id,
+        "status": TurnStatus.QUEUED.value,
+        "command_id": payload.command_id,
+    }
+    if payload.prompt:
+        msg_id = existing_msg_id or uuid4()
+        turn_updates["user_message_id"] = msg_id
+        TurnRecord.objects.filter(turn_id=payload.turn_id).update(**turn_updates)
+        _upsert_ordered_item(
+            MessageRecord,
+            msg_id,
+            ctx.event.sequence,
+            {
+                "conversation_id": conversation_id,
+                "turn_id": payload.turn_id,
+                "role": MessageRole.USER.value,
+                "text": payload.prompt,
+                "sequence": 0,
+                "created_at": ts,
+            },
+            ctx.order_allocator,
+            prefer_insert=existing_msg_id is None,
+        )
+    else:
+        TurnRecord.objects.filter(turn_id=payload.turn_id).update(**turn_updates)
+
+
+def _apply_turn_started(ctx: _EventContext, payload: TurnStartedPayload) -> None:
+    _ensure_turn(ctx.conversation_id, payload.turn_id, ctx.known_turns, at=ctx.event.timestamp)
+    TurnRecord.objects.filter(turn_id=payload.turn_id).update(
+        status=TurnStatus.RUNNING.value,
+        started_at=ctx.event.timestamp,
+        command_id=payload.command_id,
+    )
+
+
+def _terminal_turn_handler(
+    status: TurnStatus,
+    reason_fn: Callable[[Any], str | None],
+) -> _EventHandler:
+    def _apply(ctx: _EventContext, payload: Any) -> None:
+        TurnRecord.objects.filter(turn_id=payload.turn_id).update(
+            status=status.value,
+            completed_at=ctx.event.timestamp,
+            terminal_reason=reason_fn(payload),
+        )
+
+    return _apply
+
+
+def _apply_assistant_message_started(
+    ctx: _EventContext, payload: AssistantMessageStartedPayload
+) -> None:
+    _ensure_turn(ctx.conversation_id, payload.turn_id, ctx.known_turns, at=ctx.event.timestamp)
+    _upsert_ordered_item(
+        MessageRecord,
+        payload.message_id,
+        ctx.event.sequence,
+        {
+            "conversation_id": ctx.conversation_id,
+            "turn_id": payload.turn_id,
+            "role": MessageRole.ASSISTANT.value,
+            "text": "",
+            "sequence": 0,
+            "completed": False,
+            "created_at": ctx.event.timestamp,
+        },
+        ctx.order_allocator,
+        prefer_insert=True,
+    )
+
+
+def _apply_assistant_message_completed(
+    ctx: _EventContext, payload: AssistantMessageCompletedPayload
+) -> None:
+    del ctx
+    MessageRecord.objects.filter(message_id=payload.message_id).update(
+        text=payload.text,
+        completed=True,
+    )
+
+
+def _apply_reasoning_started(ctx: _EventContext, payload: ReasoningStartedPayload) -> None:
+    _ensure_turn(ctx.conversation_id, payload.turn_id, ctx.known_turns, at=ctx.event.timestamp)
+    upsert_row(
+        ReasoningRecord,
+        "reasoning_id",
+        payload.reasoning_id,
+        {
+            "conversation_id": ctx.conversation_id,
+            "turn_id": payload.turn_id,
+            "text": "",
+            "completed": False,
+        },
+    )
+
+
+def _apply_reasoning_completed(ctx: _EventContext, payload: ReasoningCompletedPayload) -> None:
+    del ctx
+    ReasoningRecord.objects.filter(reasoning_id=payload.reasoning_id).update(
+        text=payload.text,
+        completed=True,
+    )
+
+
+def _apply_plan(ctx: _EventContext, payload: PlanCreatedPayload | PlanUpdatedPayload) -> None:
+    _ensure_turn(ctx.conversation_id, payload.turn_id, ctx.known_turns, at=ctx.event.timestamp)
+    items = [item.model_dump(mode="json") for item in payload.items]
+    _upsert_ordered_item(
+        PlanRecord,
+        payload.plan_id,
+        ctx.event.sequence,
+        {"conversation_id": ctx.conversation_id, "turn_id": payload.turn_id, "items": items},
+        ctx.order_allocator,
+        prefer_insert=isinstance(payload, PlanCreatedPayload),
+    )
+
+
+def _apply_tool_requested(ctx: _EventContext, payload: ToolRequestedPayload) -> None:
+    _ensure_turn(ctx.conversation_id, payload.turn_id, ctx.known_turns, at=ctx.event.timestamp)
+    _upsert_ordered_item(
+        ToolRecord,
+        payload.tool_id,
+        ctx.event.sequence,
+        {
+            "conversation_id": ctx.conversation_id,
+            "turn_id": payload.turn_id,
+            "tool_name": payload.tool_name,
+            "arguments": dict(payload.arguments),
+            "outcome": ToolOutcome.UNKNOWN.value,
+        },
+        ctx.order_allocator,
+        prefer_insert=True,
+    )
+
+
+def _apply_tool_started(ctx: _EventContext, payload: ToolStartedPayload) -> None:
+    del ctx
+    ToolRecord.objects.filter(tool_id=payload.tool_id).update(tool_name=payload.tool_name)
+
+
+def _apply_tool_completed(ctx: _EventContext, payload: ToolCompletedPayload) -> None:
+    del ctx
+    ToolRecord.objects.filter(tool_id=payload.tool_id).update(
+        tool_name=payload.tool_name,
+        outcome=payload.outcome.value,
+        exit_status=payload.exit_status,
+        output_tail=payload.output_tail,
+    )
+
+
+def _apply_tool_failed(ctx: _EventContext, payload: ToolFailedPayload) -> None:
+    del ctx
+    ToolRecord.objects.filter(tool_id=payload.tool_id).update(
+        tool_name=payload.tool_name,
+        outcome=ToolOutcome.FAILURE.value,
+        output_tail=payload.message,
+    )
+
+
+def _apply_interaction_requested(ctx: _EventContext, payload: InteractionRequestedPayload) -> None:
+    defaults: dict[str, Any] = {
+        "conversation_id": ctx.conversation_id,
+        "turn_id": payload.turn_id,
+        "kind": payload.kind.value,
+        "status": InteractionStatus.PENDING.value,
+        "request": payload.request.model_dump(mode="json"),
+        "draft": None,
+        "created_at": ctx.event.timestamp,
+    }
+    if ctx.pending_meta is not None:
+        defaults.update(ctx.pending_meta.take_request(payload.interaction_id))
+    upsert_row(
+        InteractionRecord,
+        "interaction_id",
+        payload.interaction_id,
+        defaults,
+    )
+
+
+def _apply_interaction_draft_updated(
+    ctx: _EventContext, payload: InteractionDraftUpdatedPayload
+) -> None:
+    del ctx
+    InteractionRecord.objects.filter(interaction_id=payload.interaction_id).update(
+        status=InteractionStatus.DRAFT.value,
+        draft=payload.draft,
+    )
+
+
+def _apply_interaction_resolved(ctx: _EventContext, payload: InteractionResolvedPayload) -> None:
+    status = (
+        InteractionStatus.CANCELLED
+        if payload.decision is ApprovalDecision.CANCEL
+        else InteractionStatus.RESOLVED
+    )
+    updates: dict[str, Any] = {"status": status.value}
+    if ctx.pending_meta is not None:
+        updates.update(ctx.pending_meta.take_policy(payload.interaction_id))
+    InteractionRecord.objects.filter(interaction_id=payload.interaction_id).update(**updates)
+
+
+def _apply_activity_started(ctx: _EventContext, payload: ActivityStartedPayload) -> None:
+    upsert_row(
+        ActivityRecord,
+        "activity_id",
+        payload.activity_id,
+        {
+            "conversation_id": ctx.conversation_id,
+            "parent_turn_id": payload.parent_turn_id,
+            "parent_activity_id": payload.parent_activity_id,
+            "status": ActivityStatus.RUNNING.value,
+            "title": payload.title,
+            "summary": None,
+            "created_at": ctx.event.timestamp,
+            "completed_at": None,
+        },
+    )
+
+
+def _apply_activity_completed(ctx: _EventContext, payload: ActivityCompletedPayload) -> None:
+    ActivityRecord.objects.filter(activity_id=payload.activity_id).update(
+        status=payload.status.value,
+        summary=payload.summary,
+        completed_at=ctx.event.timestamp,
+    )
+
+
+def _apply_usage_updated(ctx: _EventContext, payload: UsageUpdatedPayload) -> None:
+    if payload.turn_id is None:
+        return
+    _ensure_turn(ctx.conversation_id, payload.turn_id, ctx.known_turns, at=ctx.event.timestamp)
+    upsert_row(
+        UsageRecordRow,
+        "turn_id",
+        payload.turn_id,
+        {
+            "conversation_id": ctx.conversation_id,
+            "input_tokens": payload.input_tokens,
+            "output_tokens": payload.output_tokens,
+            "total_tokens": payload.total_tokens,
+            "cached_input_tokens": payload.cached_input_tokens,
+        },
+    )
+
+
+def _apply_cost_updated(ctx: _EventContext, payload: CostUpdatedPayload) -> None:
+    if payload.turn_id is None:
+        return
+    upsert_row(
+        UsageRecordRow,
+        "turn_id",
+        payload.turn_id,
+        {
+            "conversation_id": ctx.conversation_id,
+            "cost": payload.cost,
+            "currency": payload.currency,
+        },
+    )
+
+
+_NO_OP = EventProjectionSpec()
+_BINDING_ONLY = EventProjectionSpec(effects=ProjectionEffects.SYNC_BINDING)
+_DELTA_ONLY = EventProjectionSpec(effects=ProjectionEffects.DELTA)
+
+# Exhaustive single source of truth for event projection effects and row handlers.
+EVENT_PROJECTION_REGISTRY: dict[type[Any], EventProjectionSpec] = {
+    SessionStartedPayload: _BINDING_ONLY,
+    SessionResumedPayload: _BINDING_ONLY,
+    SessionRotatedPayload: _BINDING_ONLY,
+    HarnessSwitchedPayload: _BINDING_ONLY,
+    SessionReapedPayload: _NO_OP,
+    SessionClosedPayload: _NO_OP,
+    SessionFailedPayload: _NO_OP,
+    WorkspaceSetupStartedPayload: _NO_OP,
+    WorkspaceSetupCompletedPayload: _NO_OP,
+    ProcessStderrTruncatedPayload: _NO_OP,
+    ProcessHealthPayload: _NO_OP,
+    ProcessExitedPayload: _NO_OP,
+    ProcessForcedTerminationPayload: _NO_OP,
+    HarnessSwitchFailedPayload: _NO_OP,
+    TurnQueuedPayload: EventProjectionSpec(
+        effects=(
+            ProjectionEffects.CREATES_TURN
+            | ProjectionEffects.REBUILD_SEARCH_BODY
+            | ProjectionEffects.RECOMPUTE_DERIVED_TITLE
+        ),
+        apply=_apply_turn_queued,
+    ),
+    TurnStartedPayload: EventProjectionSpec(
+        effects=ProjectionEffects.CREATES_TURN,
+        apply=_apply_turn_started,
+    ),
+    TurnSteeringPayload: _NO_OP,
+    TurnWaitingPayload: EventProjectionSpec(effects=ProjectionEffects.SYNC_TURN_STATE),
+    TurnCompletedPayload: EventProjectionSpec(
+        effects=ProjectionEffects.REBUILD_SEARCH_BODY,
+        apply=_terminal_turn_handler(TurnStatus.COMPLETED, lambda p: p.terminal_reason),
+    ),
+    TurnInterruptedPayload: EventProjectionSpec(
+        effects=ProjectionEffects.REBUILD_SEARCH_BODY,
+        apply=_terminal_turn_handler(TurnStatus.INTERRUPTED, lambda p: p.reason),
+    ),
+    TurnFailedPayload: EventProjectionSpec(
+        effects=ProjectionEffects.REBUILD_SEARCH_BODY,
+        apply=_terminal_turn_handler(TurnStatus.FAILED, lambda p: p.message),
+    ),
+    TurnOutcomeUnknownPayload: EventProjectionSpec(
+        effects=ProjectionEffects.REBUILD_SEARCH_BODY,
+        apply=_terminal_turn_handler(TurnStatus.OUTCOME_UNKNOWN, lambda p: p.message),
+    ),
+    TurnCancelledPayload: EventProjectionSpec(
+        effects=ProjectionEffects.REBUILD_SEARCH_BODY,
+        apply=_terminal_turn_handler(TurnStatus.INTERRUPTED, lambda _p: "cancelled"),
+    ),
+    AssistantMessageStartedPayload: EventProjectionSpec(apply=_apply_assistant_message_started),
+    AssistantMessageDeltaPayload: _DELTA_ONLY,
+    AssistantMessageCompletedPayload: EventProjectionSpec(apply=_apply_assistant_message_completed),
+    ReasoningStartedPayload: EventProjectionSpec(apply=_apply_reasoning_started),
+    ReasoningDeltaPayload: _DELTA_ONLY,
+    ReasoningCompletedPayload: EventProjectionSpec(apply=_apply_reasoning_completed),
+    PlanCreatedPayload: EventProjectionSpec(apply=_apply_plan),
+    PlanUpdatedPayload: EventProjectionSpec(apply=_apply_plan),
+    ToolRequestedPayload: EventProjectionSpec(apply=_apply_tool_requested),
+    ToolStartedPayload: EventProjectionSpec(apply=_apply_tool_started),
+    ToolOutputDeltaPayload: _DELTA_ONLY,
+    ToolCompletedPayload: EventProjectionSpec(apply=_apply_tool_completed),
+    ToolFailedPayload: EventProjectionSpec(apply=_apply_tool_failed),
+    CommandRequestedPayload: _NO_OP,
+    CommandOutputPayload: _NO_OP,
+    CommandExitedPayload: _NO_OP,
+    FileChangeProposedPayload: _NO_OP,
+    FileChangeAppliedPayload: _NO_OP,
+    ConversationTitleUpdatedPayload: EventProjectionSpec(
+        effects=ProjectionEffects.REFRESH_SEARCH_TITLE
+    ),
+    ConversationMetadataChangedPayload: _NO_OP,
+    RetentionExemptionChangedPayload: _NO_OP,
+    TranscriptImportedPayload: EventProjectionSpec(
+        effects=(
+            ProjectionEffects.SYNC_BINDING
+            | ProjectionEffects.REBUILD_SEARCH_BODY
+            | ProjectionEffects.RECOMPUTE_DERIVED_TITLE
+        )
+    ),
+    InteractionRequestedPayload: EventProjectionSpec(
+        effects=ProjectionEffects.SYNC_TURN_STATE,
+        apply=_apply_interaction_requested,
+    ),
+    InteractionDraftUpdatedPayload: EventProjectionSpec(apply=_apply_interaction_draft_updated),
+    InteractionResolvedPayload: EventProjectionSpec(
+        effects=ProjectionEffects.SYNC_TURN_STATE,
+        apply=_apply_interaction_resolved,
+    ),
+    ActivityStartedPayload: EventProjectionSpec(apply=_apply_activity_started),
+    ActivityCompletedPayload: EventProjectionSpec(apply=_apply_activity_completed),
+    UsageUpdatedPayload: EventProjectionSpec(apply=_apply_usage_updated),
+    CostUpdatedPayload: EventProjectionSpec(apply=_apply_cost_updated),
+    ProviderWarningPayload: _NO_OP,
+    ProviderIncompatiblePayload: _NO_OP,
+    ProtocolErrorPayload: _NO_OP,
+}
+_EXPECTED_EVENT_PAYLOAD_TYPES = set(get_args(get_args(EventPayload)[0]))
+assert set(EVENT_PROJECTION_REGISTRY) == _EXPECTED_EVENT_PAYLOAD_TYPES, (
+    f"EVENT_PROJECTION_REGISTRY mismatch: "
+    f"missing={_EXPECTED_EVENT_PAYLOAD_TYPES - set(EVENT_PROJECTION_REGISTRY)}, "
+    f"extra={set(EVENT_PROJECTION_REGISTRY) - _EXPECTED_EVENT_PAYLOAD_TYPES}"
+)
+
+
 def _apply_event(
     conversation_id: UUID,
     event: ConversationEvent,
@@ -575,316 +985,17 @@ def _apply_event(
     *,
     pending_meta: _PendingInteractionMeta | None = None,
 ) -> None:
-    payload = event.payload
-    ts = event.timestamp
-
-    if isinstance(payload, TurnQueuedPayload):
-        existing = (
-            TurnRecord.objects.filter(turn_id=payload.turn_id)
-            .values_list("turn_id", "user_message_id")
-            .first()
-        )
-        if existing is None:
-            msg_id = uuid4() if payload.prompt else None
-            TurnRecord.objects.create(
-                turn_id=payload.turn_id,
-                conversation_id=conversation_id,
-                status=TurnStatus.QUEUED.value,
-                user_message_id=msg_id,
-                command_id=payload.command_id,
-                created_at=ts,
-                order_index=_next_order_index(conversation_id),
-            )
-            known_turns.add(payload.turn_id)
-            if payload.prompt and msg_id is not None:
-                MessageRecord.objects.create(
-                    message_id=msg_id,
-                    conversation_id=conversation_id,
-                    turn_id=payload.turn_id,
-                    role=MessageRole.USER.value,
-                    text=payload.prompt,
-                    sequence=0,
-                    created_at=ts,
-                    order_index=order_allocator.next(event.sequence),
-                )
-            return
-
-        # Existing turn (e.g., edit_queued_prompt): update turn and user message.
-        _, existing_msg_id = existing
-        known_turns.add(payload.turn_id)
-        turn_updates: dict[str, Any] = {
-            "conversation_id": conversation_id,
-            "status": TurnStatus.QUEUED.value,
-            "command_id": payload.command_id,
-        }
-        if payload.prompt:
-            msg_id = existing_msg_id or uuid4()
-            turn_updates["user_message_id"] = msg_id
-            TurnRecord.objects.filter(turn_id=payload.turn_id).update(**turn_updates)
-            _upsert_ordered_item(
-                MessageRecord,
-                msg_id,
-                event.sequence,
-                {
-                    "conversation_id": conversation_id,
-                    "turn_id": payload.turn_id,
-                    "role": MessageRole.USER.value,
-                    "text": payload.prompt,
-                    "sequence": 0,
-                    "created_at": ts,
-                },
-                order_allocator,
-                prefer_insert=existing_msg_id is None,
-            )
-        else:
-            TurnRecord.objects.filter(turn_id=payload.turn_id).update(**turn_updates)
+    spec = EVENT_PROJECTION_REGISTRY[type(event.payload)]
+    if spec.apply is None:
         return
-
-    if isinstance(payload, TurnStartedPayload):
-        _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
-        TurnRecord.objects.filter(turn_id=payload.turn_id).update(
-            status=TurnStatus.RUNNING.value,
-            started_at=ts,
-            command_id=payload.command_id,
-        )
-        return
-
-    if isinstance(payload, TurnCompletedPayload):
-        TurnRecord.objects.filter(turn_id=payload.turn_id).update(
-            status=TurnStatus.COMPLETED.value,
-            completed_at=ts,
-            terminal_reason=payload.terminal_reason,
-        )
-        return
-
-    if isinstance(payload, TurnInterruptedPayload):
-        TurnRecord.objects.filter(turn_id=payload.turn_id).update(
-            status=TurnStatus.INTERRUPTED.value,
-            completed_at=ts,
-            terminal_reason=payload.reason,
-        )
-        return
-
-    if isinstance(payload, TurnFailedPayload):
-        TurnRecord.objects.filter(turn_id=payload.turn_id).update(
-            status=TurnStatus.FAILED.value,
-            completed_at=ts,
-            terminal_reason=payload.message,
-        )
-        return
-
-    if isinstance(payload, TurnOutcomeUnknownPayload):
-        TurnRecord.objects.filter(turn_id=payload.turn_id).update(
-            status=TurnStatus.OUTCOME_UNKNOWN.value,
-            completed_at=ts,
-            terminal_reason=payload.message,
-        )
-        return
-
-    if isinstance(payload, TurnCancelledPayload):
-        TurnRecord.objects.filter(turn_id=payload.turn_id).update(
-            status=TurnStatus.INTERRUPTED.value,
-            completed_at=ts,
-            terminal_reason="cancelled",
-        )
-        return
-
-    if isinstance(payload, AssistantMessageStartedPayload):
-        _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
-        _upsert_ordered_item(
-            MessageRecord,
-            payload.message_id,
-            event.sequence,
-            {
-                "conversation_id": conversation_id,
-                "turn_id": payload.turn_id,
-                "role": MessageRole.ASSISTANT.value,
-                "text": "",
-                "sequence": 0,
-                "completed": False,
-                "created_at": ts,
-            },
-            order_allocator,
-            prefer_insert=True,
-        )
-        return
-
-    if isinstance(payload, AssistantMessageCompletedPayload):
-        MessageRecord.objects.filter(message_id=payload.message_id).update(
-            text=payload.text,
-            completed=True,
-        )
-        return
-
-    if isinstance(payload, ReasoningStartedPayload):
-        _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
-        upsert_row(
-            ReasoningRecord,
-            "reasoning_id",
-            payload.reasoning_id,
-            {
-                "conversation_id": conversation_id,
-                "turn_id": payload.turn_id,
-                "text": "",
-                "completed": False,
-            },
-        )
-        return
-
-    if isinstance(payload, ReasoningCompletedPayload):
-        ReasoningRecord.objects.filter(reasoning_id=payload.reasoning_id).update(
-            text=payload.text,
-            completed=True,
-        )
-        return
-
-    if isinstance(payload, (PlanCreatedPayload, PlanUpdatedPayload)):
-        _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
-        items = [item.model_dump(mode="json") for item in payload.items]
-        _upsert_ordered_item(
-            PlanRecord,
-            payload.plan_id,
-            event.sequence,
-            {"conversation_id": conversation_id, "turn_id": payload.turn_id, "items": items},
-            order_allocator,
-            prefer_insert=isinstance(payload, PlanCreatedPayload),
-        )
-        return
-
-    if isinstance(payload, ToolRequestedPayload):
-        _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
-        _upsert_ordered_item(
-            ToolRecord,
-            payload.tool_id,
-            event.sequence,
-            {
-                "conversation_id": conversation_id,
-                "turn_id": payload.turn_id,
-                "tool_name": payload.tool_name,
-                "arguments": dict(payload.arguments),
-                "outcome": ToolOutcome.UNKNOWN.value,
-            },
-            order_allocator,
-            prefer_insert=True,
-        )
-        return
-
-    if isinstance(payload, ToolStartedPayload):
-        ToolRecord.objects.filter(tool_id=payload.tool_id).update(tool_name=payload.tool_name)
-        return
-
-    if isinstance(payload, ToolCompletedPayload):
-        ToolRecord.objects.filter(tool_id=payload.tool_id).update(
-            tool_name=payload.tool_name,
-            outcome=payload.outcome.value,
-            exit_status=payload.exit_status,
-            output_tail=payload.output_tail,
-        )
-        return
-
-    if isinstance(payload, ToolFailedPayload):
-        ToolRecord.objects.filter(tool_id=payload.tool_id).update(
-            tool_name=payload.tool_name,
-            outcome=ToolOutcome.FAILURE.value,
-            output_tail=payload.message,
-        )
-        return
-
-    if isinstance(payload, InteractionRequestedPayload):
-        defaults: dict[str, Any] = {
-            "conversation_id": conversation_id,
-            "turn_id": payload.turn_id,
-            "kind": payload.kind.value,
-            "status": InteractionStatus.PENDING.value,
-            "request": payload.request.model_dump(mode="json"),
-            "draft": None,
-            "created_at": ts,
-        }
-        if pending_meta is not None:
-            defaults.update(pending_meta.take_request(payload.interaction_id))
-        upsert_row(
-            InteractionRecord,
-            "interaction_id",
-            payload.interaction_id,
-            defaults,
-        )
-        return
-
-    if isinstance(payload, InteractionDraftUpdatedPayload):
-        InteractionRecord.objects.filter(interaction_id=payload.interaction_id).update(
-            status=InteractionStatus.DRAFT.value,
-            draft=payload.draft,
-        )
-        return
-
-    if isinstance(payload, InteractionResolvedPayload):
-        from talktoharnesses.domain.enums import ApprovalDecision
-
-        status = (
-            InteractionStatus.CANCELLED
-            if payload.decision is ApprovalDecision.CANCEL
-            else InteractionStatus.RESOLVED
-        )
-        updates: dict[str, Any] = {"status": status.value}
-        if pending_meta is not None:
-            updates.update(pending_meta.take_policy(payload.interaction_id))
-        InteractionRecord.objects.filter(interaction_id=payload.interaction_id).update(**updates)
-        return
-
-    if isinstance(payload, ActivityStartedPayload):
-        upsert_row(
-            ActivityRecord,
-            "activity_id",
-            payload.activity_id,
-            {
-                "conversation_id": conversation_id,
-                "parent_turn_id": payload.parent_turn_id,
-                "parent_activity_id": payload.parent_activity_id,
-                "status": "running",
-                "title": payload.title,
-                "summary": None,
-                "created_at": ts,
-                "completed_at": None,
-            },
-        )
-        return
-
-    if isinstance(payload, ActivityCompletedPayload):
-        ActivityRecord.objects.filter(activity_id=payload.activity_id).update(
-            status=payload.status.value,
-            summary=payload.summary,
-            completed_at=ts,
-        )
-        return
-
-    if isinstance(payload, UsageUpdatedPayload) and payload.turn_id is not None:
-        _ensure_turn(conversation_id, payload.turn_id, known_turns, at=ts)
-        upsert_row(
-            UsageRecordRow,
-            "turn_id",
-            payload.turn_id,
-            {
-                "conversation_id": conversation_id,
-                "input_tokens": payload.input_tokens,
-                "output_tokens": payload.output_tokens,
-                "total_tokens": payload.total_tokens,
-                "cached_input_tokens": payload.cached_input_tokens,
-            },
-        )
-        return
-
-    if isinstance(payload, CostUpdatedPayload) and payload.turn_id is not None:
-        upsert_row(
-            UsageRecordRow,
-            "turn_id",
-            payload.turn_id,
-            {
-                "conversation_id": conversation_id,
-                "cost": payload.cost,
-                "currency": payload.currency,
-            },
-        )
-        return
+    ctx = _EventContext(
+        conversation_id=conversation_id,
+        event=event,
+        known_turns=known_turns,
+        order_allocator=order_allocator,
+        pending_meta=pending_meta,
+    )
+    spec.apply(ctx, event.payload)
 
 
 def sync_active_binding(state: ConversationState) -> None:

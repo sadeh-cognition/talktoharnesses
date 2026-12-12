@@ -7,9 +7,9 @@ from collections.abc import Callable, Sequence
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
-from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
-from tth_types.harness import HarnessCapabilities, VersionAdvisory
+from tth_types.harness import VersionAdvisory
 
 _COMPAT = ConfigDict(extra="forbid", frozen=True)
 
@@ -151,18 +151,6 @@ def version_advisory(
         floor_version=floor,
         latest_verified=latest_verified,
     )
-
-
-def comparable_probe_version(capabilities: HarnessCapabilities) -> str:
-    """Extract the identity used for floor/advisory comparison."""
-    raw = capabilities.version
-    if capabilities.kind is HarnessKind.GROK:
-        return raw.split()[0] if raw.split() else raw
-    if capabilities.kind is HarnessKind.CURSOR:
-        return raw.split("-", 1)[0]
-    if capabilities.kind is HarnessKind.CLAUDE and "+cli-" in raw:
-        return raw.split("+cli-", 1)[1]
-    return raw
 
 
 def assert_supported_platform(

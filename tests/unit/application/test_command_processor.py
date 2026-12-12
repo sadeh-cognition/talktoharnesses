@@ -494,7 +494,7 @@ async def test_stop_waits_for_in_flight_command_tasks() -> None:
     await processor.stop()
 
     assert runtime.cancelled.is_set()
-    assert not processor._command_tasks
+    assert not processor.active_command_tasks
 
 
 @pytest.mark.asyncio
@@ -1240,19 +1240,21 @@ async def test_a_batch_refused_for_a_lost_lease_lets_go_of_the_turn() -> None:
     runtime.attach(state)
     publisher = RecordingPublisher()
     processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
+    from talktoharnesses.application.command_processor import _ProcessorRunning
+
     processor._worker_id = "worker-1"
-    processor._running = True
+    processor._state = _ProcessorRunning()
     processor.set_fence(conversation_id, 7)
     events_before = list(persistence.events.get(conversation_id, []))
 
     processor.ensure_pump(conversation_id)
-    pump = processor._pumps[conversation_id]
+    pump = processor.active_pumps[conversation_id]
     await asyncio.wait_for(asyncio.gather(pump, return_exceptions=True), timeout=2)
 
     # Let go of, for the new owner to reattach to; never closed or settled.
     assert runtime.let_go_reasons == ["stale_owner"]
-    assert conversation_id not in processor._pumps
-    assert conversation_id not in processor._batchers
+    assert conversation_id not in processor.active_pumps
+    assert conversation_id not in processor.active_batchers
     assert list(persistence.events.get(conversation_id, [])) == events_before
     assert publisher.events == []
     assert persistence.states[conversation_id].active_turn is not None
@@ -1285,12 +1287,14 @@ async def test_letting_go_of_everything_stops_pumps_without_writing() -> None:
         RecordingPublisher(),
         runtime,  # type: ignore[arg-type]
     )
+    from talktoharnesses.application.command_processor import _ProcessorRunning
+
     processor._worker_id = "worker-1"
-    processor._running = True
+    processor._state = _ProcessorRunning()
     processor.set_fence(conversation_id, 7)
     events_before = len(persistence.events.get(conversation_id, []))
     processor.ensure_pump(conversation_id)
-    pump = processor._pumps[conversation_id]
+    pump = processor.active_pumps[conversation_id]
 
     async def until(reached: Callable[[], bool]) -> None:
         while not reached():
@@ -1305,14 +1309,14 @@ async def test_letting_go_of_everything_stops_pumps_without_writing() -> None:
     # The next one is read and waits in its batch for the window to end.
     adapter.more.set()
     await asyncio.wait_for(
-        until(lambda: processor._batchers[conversation_id].state is not None), timeout=2
+        until(lambda: processor.active_batchers[conversation_id].state is not None), timeout=2
     )
 
     await asyncio.wait_for(processor.let_go_of_all(), timeout=2)
     await asyncio.sleep(0.1)
 
     assert pump.done()
-    assert not processor._pumps and not processor._batchers
+    assert not processor.active_pumps and not processor.active_batchers
     # The pending delta was dropped: its frame is replayed from the cursor.
     assert list(persistence.events.get(conversation_id, [])) == committed
     # The caller lets go of the runtimes; the pump's end closed nothing.
@@ -1341,8 +1345,7 @@ async def test_stale_owner_cancels_sibling_tasks_and_refuses_unfenced_writes() -
 
     sibling_id = uuid4()
     task = asyncio.create_task(in_flight())
-    processor._command_tasks[sibling_id] = task
-    processor._task_conversations[sibling_id] = conversation_id
+    processor._slot(conversation_id).command_tasks[sibling_id] = task
     await started.wait()
 
     await processor.let_go(conversation_id, reason="stale_owner")

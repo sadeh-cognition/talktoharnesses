@@ -101,7 +101,7 @@ async def test_grok_ask_user_question_blocks_until_canonical_answer() -> None:
                 },
                 "options": _options("allow_once", "reject_once"),
             },
-            CommandApprovalAction(argv=("tool", "a", "b")),
+            CommandApprovalAction.from_argv(("tool", "a", "b")),
             None,
             {ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY, ApprovalDecision.CANCEL},
             id="command-argv",

@@ -36,11 +36,15 @@ from talktoharnesses.application.model_calls import (
     turn_model_calls,
 )
 from talktoharnesses.application.persistence import (
+    AutomaticPolicyEvaluation,
+    CancelInteractionResolution,
     ClaimedCommand,
     CommittedInteractionResolution,
     ConversationOwnership,
     DryRunCounts,
+    InteractionResolutionCommand,
     LostLease,
+    ManualInteractionResolution,
     PruneResult,
     RecoveryAttempt,
     SwitchPreparation,
@@ -231,19 +235,19 @@ class MemoryPersistence:
             state = self.states[conversation_id]
         except KeyError as exc:
             raise DomainError(
-                ErrorCode.INVALID_STATE,
+                ErrorCode.NOT_FOUND,
                 "conversation not found",
                 details={"conversation_id": str(conversation_id)},
             ) from exc
         if state.conversation.owner_id != owner_id:
             raise DomainError(
-                ErrorCode.INVALID_STATE,
+                ErrorCode.NOT_FOUND,
                 "owner mismatch",
                 details={"conversation_id": str(conversation_id)},
             )
         if state.conversation.deleted_at is not None:
             raise DomainError(
-                ErrorCode.INVALID_STATE,
+                ErrorCode.NOT_FOUND,
                 "conversation not found",
                 details={"conversation_id": str(conversation_id)},
             )
@@ -254,7 +258,7 @@ class MemoryPersistence:
             state = self.states[conversation_id]
         except KeyError as exc:
             raise DomainError(
-                ErrorCode.INVALID_STATE,
+                ErrorCode.NOT_FOUND,
                 "conversation not found",
                 details={"conversation_id": str(conversation_id)},
             ) from exc
@@ -517,12 +521,7 @@ class MemoryPersistence:
                 else state
             )
             if state.conversation.version != expected_version:
-                self.states[conversation_id] = current.model_copy(
-                    update={
-                        "binding": state.binding,
-                        "idle_reap_eligible": state.idle_reap_eligible,
-                    }
-                )
+                self.states[conversation_id] = current.model_copy(update={"binding": state.binding})
             else:
                 self.states[conversation_id] = state
 
@@ -566,6 +565,83 @@ class MemoryPersistence:
         meta["provider_correlation"] = provider_correlation or {}
         meta["request_event_sequence"] = request_event_sequence
         return committed
+
+    async def resolve_interaction_command(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+        command: InteractionResolutionCommand,
+    ) -> CommittedInteractionResolution:
+        match command:
+            case AutomaticPolicyEvaluation(
+                interaction_id=iid, evaluated_at=evaluated_at, lease=lease
+            ):
+                current = self.states[conversation_id]
+                return await self.commit_interaction_resolution(
+                    conversation_id,
+                    owner_id,
+                    current.conversation.version,
+                    current,
+                    (),
+                    InteractionAnswer(interaction_id=iid, submitted_at=evaluated_at),
+                    automatic=True,
+                    resolution_event_sequence=0,
+                    mark_policy_evaluated=True,
+                    worker_id=lease.worker_id if lease is not None else None,
+                    fence=lease.fence if lease is not None else None,
+                )
+            case CancelInteractionResolution(
+                expected_version=expected_version,
+                state=state,
+                events=events,
+                answer=answer,
+                resolution_event_sequence=resolution_event_sequence,
+                lease=lease,
+            ):
+                return await self.commit_interaction_resolution(
+                    conversation_id,
+                    owner_id,
+                    expected_version,
+                    state,
+                    events,
+                    answer,
+                    automatic=False,
+                    resolution_event_sequence=resolution_event_sequence,
+                    suppress_answer_command=True,
+                    worker_id=lease.worker_id if lease is not None else None,
+                    fence=lease.fence if lease is not None else None,
+                )
+            case ManualInteractionResolution(
+                expected_version=expected_version,
+                state=state,
+                events=events,
+                answer=answer,
+                resolution_event_sequence=resolution_event_sequence,
+                create_rule=create_rule,
+                deciding_rule=deciding_rule,
+                provider_kind=provider_kind,
+                provider_request_ids=provider_request_ids,
+                mark_policy_evaluated=mark_policy_evaluated,
+                lease=lease,
+            ):
+                return await self.commit_interaction_resolution(
+                    conversation_id,
+                    owner_id,
+                    expected_version,
+                    state,
+                    events,
+                    answer,
+                    automatic=False,
+                    create_rule=create_rule,
+                    deciding_rule=deciding_rule,
+                    provider_kind=provider_kind,
+                    provider_request_ids=provider_request_ids,
+                    resolution_event_sequence=resolution_event_sequence,
+                    mark_policy_evaluated=mark_policy_evaluated,
+                    suppress_answer_command=False,
+                    worker_id=lease.worker_id if lease is not None else None,
+                    fence=lease.fence if lease is not None else None,
+                )
 
     async def commit_interaction_resolution(
         self,

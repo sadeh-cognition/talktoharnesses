@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Callable, Coroutine
+from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
@@ -103,11 +103,28 @@ _Pending = PendingAcpApproval | PendingElicitation
 @dataclass(eq=False, slots=True)
 class _TurnReservation:
     turn_id: UUID
-    admission: asyncio.Task[None] | None = None
+    admission: asyncio.Task[None] = field(init=False)
     prompt: asyncio.Task[None] | None = None
     interrupt: asyncio.Task[None] | None = None
     delivering: bool = False
-    cancelled: bool = False
+
+    @classmethod
+    def open(
+        cls,
+        turn_id: UUID,
+        admit: Callable[[_TurnReservation], Coroutine[Any, Any, None]],
+    ) -> _TurnReservation:
+        reservation = cls(turn_id=turn_id)
+        reservation.admission = asyncio.create_task(
+            admit(reservation),
+            name=f"antigravity-admission-{turn_id}",
+        )
+        reservation.admission.add_done_callback(_observe_admission)
+        return reservation
+
+    @property
+    def cancelled(self) -> bool:
+        return self.interrupt is not None
 
 
 class AntigravityAdapter:
@@ -132,13 +149,16 @@ class AntigravityAdapter:
         self._pending_interactions: dict[UUID, _Pending] = {}
         # ``allow_session`` grants, held here: agy offers no session-wide option.
         self._grants = SessionGrants()
-        self._closed = False
         self._config_options: tuple[AntigravitySelectConfigOption, ...] = ()
         # The session's own model and the one a turn override left active.
         self._models = TurnModels("Antigravity")
         self._effort: str | None = None
         self._redaction_patterns: tuple[str, ...] = ()
         self._turns = TurnIndexTracker()
+
+    @property
+    def _closed(self) -> bool:
+        return self._close_task is not None
 
     def bind_process(self, process: ProcessHandle) -> None:
         self._process = process
@@ -263,7 +283,6 @@ class AntigravityAdapter:
         reservation = self._turn
         if reservation is not None:
             if request.turn_id == reservation.turn_id:
-                assert reservation.admission is not None
                 await asyncio.shield(reservation.admission)
                 return
             raise DomainError(
@@ -274,13 +293,11 @@ class AntigravityAdapter:
                     "requested_turn_id": str(request.turn_id),
                 },
             )
-        reservation = _TurnReservation(request.turn_id)
-        self._turn = reservation
-        reservation.admission = asyncio.create_task(
-            self._admit_turn(reservation, session.native_session_id, request),
-            name=f"antigravity-admission-{request.turn_id}",
+        reservation = _TurnReservation.open(
+            request.turn_id,
+            lambda res: self._admit_turn(res, session.native_session_id or "", request),
         )
-        reservation.admission.add_done_callback(_observe_admission)
+        self._turn = reservation
         await asyncio.shield(reservation.admission)
 
     async def _admit_turn(
@@ -320,8 +337,7 @@ class AntigravityAdapter:
         except BaseException:
             self._turns.rollback(request.turn_id)
             self._normalizer.end_turn_context()
-            if reservation.interrupt is None or reservation.interrupt.done():
-                self._release_turn(reservation)
+            self._release_if_settled(reservation, finishing="admission")
             raise
 
     async def _watch_turn(self, reservation: _TurnReservation, future: asyncio.Future[Any]) -> None:
@@ -329,8 +345,22 @@ class AntigravityAdapter:
             await self._watch_prompt(future)
         finally:
             self._normalizer.end_turn_context()
-            if reservation.interrupt is None or reservation.interrupt.done():
-                self._release_turn(reservation)
+            self._release_if_settled(reservation, finishing="prompt")
+
+    def _release_if_settled(
+        self,
+        reservation: _TurnReservation,
+        *,
+        finishing: Literal["admission", "prompt", "interrupt"],
+    ) -> None:
+        prompt_settled = finishing in {"admission", "prompt"} or (
+            reservation.prompt is None or reservation.prompt.done()
+        )
+        interrupt_settled = finishing == "interrupt" or (
+            reservation.interrupt is None or reservation.interrupt.done()
+        )
+        if prompt_settled and interrupt_settled and self._turn is reservation:
+            self._turn = None
 
     def _release_turn(self, reservation: _TurnReservation) -> None:
         if self._turn is reservation:
@@ -376,7 +406,6 @@ class AntigravityAdapter:
     def _start_interrupt(
         self, reservation: _TurnReservation, session: HarnessSession
     ) -> asyncio.Task[None]:
-        reservation.cancelled = True
         if reservation.interrupt is None:
             reservation.interrupt = asyncio.create_task(
                 self._interrupt_turn(reservation, session), name="antigravity-interrupt"
@@ -386,10 +415,9 @@ class AntigravityAdapter:
 
     async def _interrupt_turn(self, reservation: _TurnReservation, session: HarnessSession) -> None:
         try:
-            if reservation.admission is not None:
-                # Configuration and writes already underway settle under the
-                # captured owner before cancellation is delivered.
-                await asyncio.gather(asyncio.shield(reservation.admission), return_exceptions=True)
+            # Configuration and writes already underway settle under the
+            # captured owner before cancellation is delivered.
+            await asyncio.gather(asyncio.shield(reservation.admission), return_exceptions=True)
             if not reservation.delivering:
                 self._normalizer.begin_turn(reservation.turn_id)
                 await self._emit_many(self._normalizer.on_prompt_terminal("cancelled"))
@@ -402,8 +430,7 @@ class AntigravityAdapter:
             for interaction_id, pending in list(self._pending_interactions.items()):
                 with contextlib.suppress(Exception):
                     await self._settle_interaction(interaction_id, _cancelled(pending), None)
-            if reservation.prompt is None or reservation.prompt.done():
-                self._release_turn(reservation)
+            self._release_if_settled(reservation, finishing="interrupt")
 
     async def _settle_interaction(
         self, interaction_id: UUID, result: dict[str, Any], decision: ApprovalDecision | None
@@ -478,7 +505,6 @@ class AntigravityAdapter:
 
     async def close(self, session: HarnessSession) -> None:
         if self._close_task is None:
-            self._closed = True
             reservation = self._turn
             if reservation is not None:
                 self._start_interrupt(reservation, session)

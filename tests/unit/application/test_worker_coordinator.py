@@ -17,7 +17,6 @@ from tests.unit.application.service_doubles import RecordingPublisher
 
 from talktoharnesses.application.command_processor import CommandProcessor
 from talktoharnesses.application.persistence import RecoveryAttempt
-from talktoharnesses.application.recovery import RecoveryDecision, RecoveryDecisionKind
 from talktoharnesses.application.worker_coordinator import WorkerCoordinator, _Recovered
 from talktoharnesses.domain.enums import (
     CommandKind,
@@ -170,9 +169,10 @@ def _own(
     worker_id: str = "worker-a",
 ) -> int:
     """Mark ownership without starting the heartbeat loop (avoids async teardown hangs)."""
+    from talktoharnesses.application.worker_coordinator import _OwnedConversation
+
     coordinator._worker_id = worker_id
-    coordinator._lease_healthy = True
-    coordinator._heartbeat_healthy = True
+    coordinator._lifecycle = coordinator._lifecycle.heartbeat_ok()
     coordinator._processor.initialize_worker(worker_id)
     fence = 1
     # MemoryPersistence ownership checks use wall-clock now(), not the coordinator clock.
@@ -181,7 +181,7 @@ def _own(
         fence,
         datetime.now(UTC) + timedelta(hours=1),
     )
-    coordinator._fences[conversation_id] = fence
+    coordinator._owned[conversation_id] = _OwnedConversation(fence=fence)
     coordinator._processor.set_fence(conversation_id, fence)
     return fence
 
@@ -581,12 +581,11 @@ async def test_handoff_fallback_without_binding_fails_attempt() -> None:
     runtime.recovery_handoff_fallback = AsyncMock()  # type: ignore[method-assign]
     # Force handoff path directly: no binding => failed attempt.
     state = await persistence.get_worker_snapshot(cid)
-    await coordinator._apply_decision(
+    from talktoharnesses.application.recovery import HandoffFallbackPlan
+
+    await coordinator._apply_plan(
         state,
-        RecoveryDecision(
-            kind=RecoveryDecisionKind.HANDOFF_FALLBACK,
-            action=RecoveryAction.HANDOFF_FALLBACK,
-            reason_code=RecoveryReasonCode.RECOVERY_FALLBACK,
+        HandoffFallbackPlan(
             observed_delivery_phase=ObservedDeliveryPhase.NONE,
             command_id=command_id,
             turn_id=turn_id,
@@ -767,10 +766,12 @@ async def test_release_undelivered_claims_and_worker_lease_lost() -> None:
         side_effect=lambda: calls.append("detach")
     )
     runtime.close_all = AsyncMock(side_effect=lambda **k: calls.append("close_all"))  # type: ignore[method-assign]
-    coordinator._fences[cid] = fence
+    from talktoharnesses.application.worker_coordinator import _OwnedConversation
+
+    coordinator._owned[cid] = _OwnedConversation(fence=fence)
     await coordinator._on_worker_lease_lost()
-    assert coordinator._lease_healthy is False
-    assert cid not in coordinator._fences
+    assert coordinator._lifecycle.lease_healthy is False
+    assert cid not in coordinator.owned_fences
     # Turns in flight are let go of before anything is closed, all in one go.
     assert calls == ["detach", "close_all"]
     # Nothing the command worker started may write under the lost lease.
@@ -905,7 +906,7 @@ async def test_a_drain_stops_recovery_between_batches() -> None:
     persistence.claim_expired_conversations = claim  # type: ignore[method-assign]
 
     async def shutdown_begins(*args: object, **kwargs: object) -> None:
-        coordinator._draining = True
+        coordinator._lifecycle = coordinator._lifecycle.begin_drain()
 
     coordinator._recover_without_sandbox = shutdown_begins  # type: ignore[method-assign]
 
@@ -1171,7 +1172,7 @@ async def test_recovery_waits_for_a_sandbox_that_is_not_ready(decision: str) -> 
         # Startup does not wait for the sandbox, and the conversation keeps
         # its slot, its lease and its native session meanwhile.
         assert coordinator.initial_recovery_complete is True
-        assert list(coordinator._waiting) == [cid]
+        assert list(coordinator.waiting_conversations) == [cid]
         assert cid in coordinator.owned_fences
         binding = persistence.states[cid].binding
         assert binding is not None and binding.requires_session_recreation is False
@@ -1183,7 +1184,7 @@ async def test_recovery_waits_for_a_sandbox_that_is_not_ready(decision: str) -> 
             ready = True
             await coordinator._recover_until_empty(trigger=RecoveryTrigger.TAKEOVER)
             assert starts == ["resume", "resume"]
-            assert coordinator._waiting == {}
+            assert coordinator.waiting_conversations == {}
             assert [a.result for a in persistence.recovery_attempts.values()] == ["success"]
     finally:
         await coordinator.finish_shutdown()
@@ -1206,14 +1207,14 @@ async def test_a_waiting_conversation_whose_session_a_command_started_is_left_al
     await coordinator.run_initial_recovery()
 
     try:
-        assert list(coordinator._waiting) == [cid]
+        assert list(coordinator.waiting_conversations) == [cid]
         runtime._runtimes[cid] = cast(
             ManagedRuntime, SimpleNamespace(closing=False, closed=False, adapter=None)
         )
         await coordinator._recover_until_empty(trigger=RecoveryTrigger.TAKEOVER)
 
         resume.assert_awaited_once()
-        assert coordinator._waiting == {}
+        assert coordinator.waiting_conversations == {}
         assert [a.result for a in persistence.recovery_attempts.values()] == ["no_action"]
     finally:
         runtime._runtimes.clear()
@@ -1243,7 +1244,7 @@ async def test_a_turn_left_on_its_split_is_reattached_to_by_a_later_recovery() -
         state = persistence.states[cid]
         assert state.active_turn is not None and state.split_stream is not None
         assert _lost_turn_messages(persistence, cid) == []
-        assert list(coordinator._waiting) == [cid]
+        assert list(coordinator.waiting_conversations) == [cid]
         assert [a.result for a in persistence.recovery_attempts.values()] == [None]
         # The sandbox is never prepared for a turn that may still run.
         runtime.prepare_launch_snapshot.assert_not_awaited()
@@ -1251,7 +1252,7 @@ async def test_a_turn_left_on_its_split_is_reattached_to_by_a_later_recovery() -
         await coordinator._recover_until_empty(trigger=RecoveryTrigger.TAKEOVER)
 
         assert reattach.await_count == 2
-        assert coordinator._waiting == {}
+        assert coordinator.waiting_conversations == {}
         assert persistence.states[cid].active_turn is not None
         assert [a.result for a in persistence.recovery_attempts.values()] == ["success"]
     finally:
@@ -1319,7 +1320,7 @@ async def test_a_lost_turn_is_settled_beside_the_session_a_command_started(curso
     await coordinator.run_initial_recovery()
 
     try:
-        assert coordinator._waiting == {}
+        assert coordinator.waiting_conversations == {}
         assert persistence.states[cid].active_turn is None
         assert _lost_turn_messages(persistence, cid) == ["turn_lost_on_restart"]
         # No second session is started, the turn is not reattached to on a
@@ -1361,13 +1362,13 @@ async def test_a_handoff_goes_on_once_its_sandbox_is_ready() -> None:
         # The lost turn does not wait for the sandbox to be settled.
         assert persistence.states[cid].active_turn is None
         assert persistence.states[cid].commands[command_id].status is CommandStatus.OUTCOME_UNKNOWN
-        assert list(coordinator._waiting) == [cid]
+        assert list(coordinator.waiting_conversations) == [cid]
         assert [a.result for a in persistence.recovery_attempts.values()] == [None]
 
         await coordinator._recover_until_empty(trigger=RecoveryTrigger.TAKEOVER)
 
         assert handoff.await_count == 2
-        assert coordinator._waiting == {}
+        assert coordinator.waiting_conversations == {}
         binding = persistence.states[cid].binding
         assert binding is not None and binding.native_session_id == "rotated-native"
         assert [a.result for a in persistence.recovery_attempts.values()] == ["success"]
@@ -1417,7 +1418,7 @@ async def test_a_conversation_owned_before_startup_recovery_waits_for_its_sandbo
     await coordinator.run_initial_recovery()
 
     resume.assert_awaited_once()
-    assert list(coordinator._waiting) == [cid]
+    assert list(coordinator.waiting_conversations) == [cid]
 
 
 @pytest.mark.asyncio
@@ -1440,7 +1441,7 @@ async def test_parked_conversations_that_hold_the_capacity_do_not_keep_the_worke
 
     try:
         # One is parked and holds the only slot; the other is still to claim.
-        assert len(coordinator._waiting) == 1
+        assert len(coordinator.waiting_conversations) == 1
         assert len(coordinator.owned_fences) == 1
         assert coordinator.initial_recovery_complete is True
     finally:
@@ -1522,7 +1523,7 @@ async def test_a_worker_that_lost_its_lease_reattaches_to_its_turns_once_it_has_
     processor.set_claims_enabled(True)
     await processor.start("worker-a")
     (first,) = _SplitSessionAdapter.made
-    assert runtime.get_runtime(cid) is not None and cid in processor._pumps
+    assert runtime.get_runtime(cid) is not None and cid in processor.active_pumps
     events_before = [event.type for event in persistence.events.get(cid, [])]
 
     # The worker lease runs out while the conversation's own is still valid,

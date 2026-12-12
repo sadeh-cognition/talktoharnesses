@@ -241,7 +241,7 @@ class CodexCommandApprovalParams(CodexApproval):
             tool_name="commandExecution",
             command_args=argv or None,
             summary=self.reason or "Codex command approval",
-            action=CommandApprovalAction(argv=argv) if argv else None,
+            action=CommandApprovalAction.from_argv(argv) if argv else None,
             available_decisions=self.offered_decisions,
         )
 

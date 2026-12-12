@@ -85,6 +85,11 @@ def parse_version_stdout(version_stdout: str) -> str:
     return complete
 
 
+def comparable_probe_version(capabilities: HarnessCapabilities) -> str:
+    """Extract the YYYY.MM.DD prefix from a probed Cursor version."""
+    return capabilities.version.split("-", 1)[0]
+
+
 def match_release(
     version_stdout: str,
     *,

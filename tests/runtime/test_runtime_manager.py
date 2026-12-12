@@ -293,7 +293,6 @@ async def test_background_activity_suppresses_reap(
     persistence.states[cid] = state.model_copy(
         update={
             "activities": {activity.id: activity},
-            "idle_reap_eligible": False,
             "conversation": state.conversation.model_copy(
                 update={"status": ConversationStatus.BACKGROUND_ACTIVE}
             ),
@@ -1405,9 +1404,23 @@ def _record_activity(
 ) -> None:
     """Leave the conversation as a committed event at ``at`` would: busy or idle since then."""
     state = persistence.states[cid]
+    activities: dict[UUID, BackgroundActivity] = (
+        {}
+        if idle
+        else {
+            (
+                act := BackgroundActivity(
+                    conversation_id=cid,
+                    parent_turn_id=uuid4(),
+                    status=ActivityStatus.RUNNING,
+                    created_at=at,
+                )
+            ).id: act
+        }
+    )
     persistence.states[cid] = state.model_copy(
         update={
-            "idle_reap_eligible": idle,
+            "activities": activities,
             "conversation": state.conversation.model_copy(update={"updated_at": at}),
         }
     )
@@ -1882,7 +1895,7 @@ async def test_close_idle_frees_slot_when_terminal_persist_fails(
         await mgr.close_idle(cid, reason="client_close")
 
     # The session close was reserved, then the terminal persist hit the delete.
-    assert exc.value.code is ErrorCode.INVALID_STATE
+    assert exc.value.code is ErrorCode.NOT_FOUND
     assert "session_closed" in {e.type for e in store.events[cid]}
     assert mgr.get_runtime(cid) is None
     assert not mgr._runtimes

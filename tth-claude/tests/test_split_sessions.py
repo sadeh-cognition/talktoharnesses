@@ -356,3 +356,21 @@ async def test_changed_duplicate_answer_is_refused(
     )
     assert len(fake_adapter.answers) == 1
     await get_session_store().close(sid, reason="closed")
+
+
+async def test_duplicate_release_stream_does_not_orphan_expiry_task(
+    fake_adapter: FakeAdapter, tmp_path: Any
+) -> None:
+    del fake_adapter
+    client = AsyncClient()
+    sid = (await _create(client, _request(str(tmp_path)))).session_id
+    store = get_session_store()
+    entry, _ = store.attach_stream(sid)
+    await store.release_stream(sid)
+    first_expiry = entry.expiry
+    assert first_expiry is not None
+    # A duplicate release while already detached must keep the existing expiry task.
+    await store.release_stream(sid)
+    assert entry.expiry is first_expiry
+    assert not first_expiry.cancelled()
+    await store.close(sid, reason="closed")

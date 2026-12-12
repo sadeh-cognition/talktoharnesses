@@ -748,3 +748,15 @@ async def test_cancel_waits_for_in_flight_adopt_and_reports_succeeded(
     managed = host.config.managed_logins()
     assert managed is not None and managed.exists(HarnessKind.CODEX)
     await host.flows.shutdown()
+
+
+async def test_resize_terminal_is_ignored_outside_waiting_phase(host: Host) -> None:
+    flow, terminal = await host.begin(HarnessKind.CODEX)
+    internal = host.flows._flows[flow.id]
+    # While still starting (not waiting for terminal input), resize_terminal is a no-op.
+    assert internal.snapshot().state == "starting"
+    columns_before, rows_before = internal.columns, internal.rows
+    internal.resize_terminal(100, 40)
+    assert (internal.columns, internal.rows) == (columns_before, rows_before)
+    await host.flows.cancel(flow.kind, flow.id)
+    assert terminal.closed.is_set()

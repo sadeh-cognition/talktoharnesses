@@ -17,45 +17,9 @@ import argparse
 import difflib
 import re
 import sys
-from dataclasses import dataclass
-from pathlib import Path
 
-from splits import KINDS, package_name, split_root
-
-
-@dataclass(frozen=True)
-class Split:
-    kind: str  # directory suffix, e.g. "prime-agent"
-    executable: str | None  # CLI name resolved from PATH, None for SDK-managed kinds
-
-    @property
-    def package(self) -> str:
-        return package_name(self.kind)
-
-    @property
-    def upper(self) -> str:
-        return self.kind.replace("-", "_").upper()
-
-    @property
-    def root(self) -> Path:
-        return split_root(self.kind)
-
-    @property
-    def group(self) -> str:
-        return "sdk" if self.executable is None else "supervised"
-
-
-SPLITS: tuple[Split, ...] = (
-    Split("grok", "grok"),
-    Split("cursor", "cursor-agent"),
-    Split("opencode", "opencode"),
-    Split("prime-agent", "prime-agent"),
-    Split("muse", "muse"),
-    Split("antigravity", "agy"),
-    Split("claude", None),
-    Split("codex", None),
-)
-assert {split.kind for split in SPLITS} == set(KINDS)
+from splits import SPLIT_SPECS as SPLITS
+from splits import SplitSpec as Split
 
 # Files that must be identical (after normalization) across every split that has
 # them. ``grouped`` files are allowed to differ between the supervised and the

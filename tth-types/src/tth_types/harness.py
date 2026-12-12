@@ -331,6 +331,24 @@ class CommandApprovalAction(BaseModel):
 
     kind: Literal["command"] = "command"
     argv: tuple[str, ...] = Field(min_length=1)
+    # Whether ``argv`` is a tokenized exec vector or a single raw shell line.
+    # ``None`` preserves wire compatibility with legacy persisted records and
+    # older split images that omit this marker.
+    command_form: Literal["argv", "shell"] | None = None
+
+    @model_validator(mode="after")
+    def _shell_form_is_single_string(self) -> CommandApprovalAction:
+        if self.command_form == "shell" and len(self.argv) != 1:
+            raise ValueError("shell command_form requires a single-element argv")
+        return self
+
+    @classmethod
+    def from_argv(cls, argv: tuple[str, ...]) -> CommandApprovalAction:
+        return cls(argv=argv, command_form="argv")
+
+    @classmethod
+    def from_shell_line(cls, command: str) -> CommandApprovalAction:
+        return cls(argv=(command,), command_form="shell")
 
 
 class FileApprovalAction(BaseModel):

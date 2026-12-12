@@ -190,12 +190,7 @@ def mark_command_delivery_started(
     command = state.commands.get(command_id)
     if command is None:
         raise DomainError(ErrorCode.INVALID_STATE, "command not found in aggregate")
-    updated = command.model_copy(
-        update={
-            "status": CommandStatus.DELIVERY_STARTED,
-            "delivery_started_at": now,
-        }
-    )
+    updated = command.start_delivery(now)
     commands = dict(state.commands)
     commands[command_id] = updated
     return state.model_copy(update={"commands": commands}), updated
@@ -210,12 +205,7 @@ def mark_command_delivered(
     command = state.commands.get(command_id)
     if command is None:
         raise DomainError(ErrorCode.INVALID_STATE, "command not found in aggregate")
-    updated = command.model_copy(
-        update={
-            "status": CommandStatus.DELIVERED,
-            "delivered_at": now,
-        }
-    )
+    updated = command.mark_delivered(now)
     commands = dict(state.commands)
     commands[command_id] = updated
     return state.model_copy(update={"commands": commands}), updated

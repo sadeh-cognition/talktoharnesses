@@ -632,7 +632,7 @@ async def test_health_ready_and_tokens(handler: RecordingHandler) -> None:
         _assert_url(handler.requests[-1], "auth/token/revoke")
 
         handler.respond(500, b"x")
-        client._token = "still-here"  # type: ignore[attr-defined]
+        client._auth.token = "still-here"  # type: ignore[union-attr]
         with pytest.raises(APIError):
             await client.revoke_token()
         assert client.token == "still-here"

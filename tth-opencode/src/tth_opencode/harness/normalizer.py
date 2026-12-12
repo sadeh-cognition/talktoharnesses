@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from decimal import Decimal
+from enum import StrEnum
 from typing import Any, cast
 from uuid import UUID, uuid5
 
@@ -58,41 +60,63 @@ def _stable_uuid(native_key: str) -> UUID:
     return uuid5(_NS, native_key)
 
 
+class _TurnPhase(StrEnum):
+    ACTIVE = "active"
+    HOLDING_FOR_STEER = "holding_for_steer"
+
+
+@dataclass(slots=True)
+class _ActiveTurn:
+    turn_id: UUID
+    root_message_id: str | None = None
+    phase: _TurnPhase = _TurnPhase.ACTIVE
+    message: StreamedMessage | None = None
+    # The model that writes the root session's message, noted before or
+    # while it streams.
+    message_model: str | None = None
+    # Counts the message deltas OpenCode sent this turn; a published
+    # delta carries its count as its sequence.
+    message_deltas: int = 0
+    has_assistant_message: bool = False
+    # The turn's reasoning parts by part id. A delta names only its part,
+    # so the part's announcement is what tells reasoning from the answer.
+    # A part starts with its first text: one that never had any is left out.
+    reasoning: dict[str, StreamedReasoning] = field(default_factory=dict)
+    child_sessions: set[str] = field(default_factory=set)
+    usage: TurnUsage = field(default_factory=TurnUsage)
+    cost: Decimal = field(default_factory=lambda: Decimal(0))
+    # Steer messages sent for the active turn that no assistant message answers yet.
+    steers: set[str] = field(default_factory=set)
+    # Error attached to the root session's last assistant message, in case
+    # OpenCode goes idle without emitting a separate ``session.error``.
+    pending_message_error: dict[str, object] | None = None
+
+    def close_streams(self) -> list[HarnessEvent]:
+        """Complete the turn's open reasoning and message, publishing what was held back."""
+        events: list[HarnessEvent] = []
+        for reasoning in self.reasoning.values():
+            events.extend(reasoning.complete())
+        if self.message is not None:
+            self.message.model = self.message_model
+            events.extend(self.message.complete())
+            self.message = None
+            self.message_model = None
+        return events
+
+
 class OpenCodeNormalizer:
     def __init__(self) -> None:
         self._native_session_id: str | None = None
-        self._active_turn_id: UUID | None = None
+        self._turn: _ActiveTurn | None = None
         self._resync_mode = False
-        self._message: StreamedMessage | None = None
-        # The model that writes the root session's message, noted before or
-        # while it streams.
-        self._message_model: str | None = None
-        # Counts the message deltas OpenCode sent this turn; a published
-        # delta carries its count as its sequence.
-        self._message_deltas = 0
-        self._has_assistant_message = False
-        # The turn's reasoning parts by part id. A delta names only its part,
-        # so the part's announcement is what tells reasoning from the answer.
-        # A part starts with its first text: one that never had any is left out.
-        self._reasoning: dict[str, StreamedReasoning] = {}
         self._seen_native_ids: set[str] = set()
         self._seen_offsets: set[str] = set()
         self._redaction_patterns: tuple[str, ...] = ()
         self._child_sessions: set[str] = set()
-        self._turn_child_sessions: set[str] = set()
-        self._root_message_id: str | None = None
-        self._usage = TurnUsage()
-        self._cost = Decimal(0)
-        # Steer messages sent for the active turn that no assistant message answers yet.
-        self._steers: set[str] = set()
-        self._held = False
-        # Error attached to the root session's last assistant message, in case
-        # OpenCode goes idle without emitting a separate ``session.error``.
-        self._pending_message_error: dict[str, object] | None = None
 
     @property
     def turn_active(self) -> bool:
-        return self._active_turn_id is not None
+        return self._turn is not None
 
     def steer_sent(self, message_id: str) -> None:
         """Keep the turn open until OpenCode answers the steer message ``message_id``.
@@ -101,14 +125,17 @@ class OpenCodeNormalizer:
         busy period, with an assistant message whose parent is the steer; one
         that lands as the session goes idle starts another busy period.
         """
-        if self._active_turn_id is not None:
-            self._steers.add(message_id)
+        if self._turn is not None:
+            self._turn.steers.add(message_id)
 
     def steer_rejected(self, message_id: str) -> list[HarnessEvent]:
         """Forget a steer OpenCode refused; end the turn if only it held the turn open."""
-        self._steers.discard(message_id)
-        if self._held and not self._steers:
-            self._held = False
+        turn = self._turn
+        if turn is None:
+            return []
+        turn.steers.discard(message_id)
+        if turn.phase is _TurnPhase.HOLDING_FOR_STEER and not turn.steers:
+            turn.phase = _TurnPhase.ACTIVE
             return self._session_status({"status": "idle"})
         return []
 
@@ -120,19 +147,7 @@ class OpenCodeNormalizer:
         self._resync_mode = resync
 
     def begin_turn(self, turn_id: UUID, *, root_message_id: str | None = None) -> None:
-        self._active_turn_id = turn_id
-        self._message = None
-        self._message_model = None
-        self._message_deltas = 0
-        self._has_assistant_message = False
-        self._reasoning = {}
-        self._turn_child_sessions.clear()
-        self._root_message_id = root_message_id
-        self._usage.reset()
-        self._cost = Decimal(0)
-        self._steers.clear()
-        self._held = False
-        self._pending_message_error = None
+        self._turn = _ActiveTurn(turn_id=turn_id, root_message_id=root_message_id)
 
     def import_seen(
         self,
@@ -156,8 +171,8 @@ class OpenCodeNormalizer:
             child = props.get("sessionID") or session_info.get("id")
             if isinstance(child, str):
                 self._child_sessions.add(child)
-                if self._active_turn_id is not None:
-                    self._turn_child_sessions.add(child)
+                if self._turn is not None:
+                    self._turn.child_sessions.add(child)
             return []
         session_id = props.get("sessionID") or props.get("session_id")
         if isinstance(session_id, str) and not self.accepts_session(session_id):
@@ -222,7 +237,7 @@ class OpenCodeNormalizer:
         return self._error_events(typed)
 
     def _error_events(self, typed: dict[str, object]) -> list[HarnessEvent]:
-        if self._active_turn_id is None:
+        if self._turn is None:
             return []
         name = str(typed.get("name") or "UnknownError")
         if name == "MessageAbortedError":
@@ -247,7 +262,8 @@ class OpenCodeNormalizer:
         OpenCode names the model ``providerID/modelID``, the form a harness or
         turn selects a model with.
         """
-        if self._active_turn_id is None or self._resync_mode:
+        turn = self._turn
+        if turn is None or self._resync_mode:
             return
         info = _mapping(props.get("info"))
         session_id = info.get("sessionID")
@@ -258,17 +274,20 @@ class OpenCodeNormalizer:
         provider_id = info.get("providerID")
         model_id = info.get("modelID")
         if isinstance(provider_id, str) and provider_id and isinstance(model_id, str) and model_id:
-            self._message_model = f"{provider_id}/{model_id}"
+            turn.message_model = f"{provider_id}/{model_id}"
         error = info.get("error")
-        self._pending_message_error = (
+        turn.pending_message_error = (
             cast(dict[str, object], error) if isinstance(error, dict) else None
         )
 
     def _steer_answered(self, props: dict[str, Any]) -> None:
+        turn = self._turn
+        if turn is None:
+            return
         info = _mapping(props.get("info"))
-        if info.get("role") == "assistant" and info.get("parentID") in self._steers:
-            self._steers.discard(cast(str, info["parentID"]))
-            self._held = False
+        if info.get("role") == "assistant" and info.get("parentID") in turn.steers:
+            turn.steers.discard(cast(str, info["parentID"]))
+            turn.phase = _TurnPhase.ACTIVE
 
     def accepts_session(self, session_id: str) -> bool:
         return session_id == self._native_session_id or session_id in self._child_sessions
@@ -279,8 +298,11 @@ class OpenCodeNormalizer:
     def usage_history_requests(self) -> tuple[tuple[str, str | None], ...]:
         if self._native_session_id is None:
             return ()
-        children = tuple((session_id, None) for session_id in sorted(self._turn_child_sessions))
-        return ((self._native_session_id, self._root_message_id), *children)
+        turn = self._turn
+        root_message_id = turn.root_message_id if turn is not None else None
+        child_sessions = turn.child_sessions if turn is not None else ()
+        children = tuple((session_id, None) for session_id in sorted(child_sessions))
+        return ((self._native_session_id, root_message_id), *children)
 
     def on_message_history(
         self,
@@ -315,7 +337,7 @@ class OpenCodeNormalizer:
         permission: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> list[HarnessEvent]:
-        if self._active_turn_id is None:
+        if self._turn is None:
             raise DomainError(ErrorCode.INVALID_STATE, "permission without active turn")
         del permission_id
         action = _approval_action(permission, metadata or {})
@@ -329,7 +351,7 @@ class OpenCodeNormalizer:
             operation = action.operation
         return [
             InteractionRequestedPayload(
-                turn_id=self._active_turn_id,
+                turn_id=self._turn.turn_id,
                 interaction_id=interaction_id,
                 kind=InteractionKind.APPROVAL,
                 request=ApprovalRequestPayload(
@@ -355,12 +377,12 @@ class OpenCodeNormalizer:
         questions: tuple[CanonicalQuestion, ...],
         interaction_id: UUID,
     ) -> list[HarnessEvent]:
-        if self._active_turn_id is None:
+        if self._turn is None:
             raise DomainError(ErrorCode.INVALID_STATE, "question without active turn")
         del question_id
         return [
             InteractionRequestedPayload(
-                turn_id=self._active_turn_id,
+                turn_id=self._turn.turn_id,
                 interaction_id=interaction_id,
                 kind=InteractionKind.STRUCTURED_QUESTION,
                 request=StructuredQuestionPayload(questions=questions),
@@ -368,43 +390,44 @@ class OpenCodeNormalizer:
         ]
 
     def on_outcome_unknown(self, message: str) -> list[HarnessEvent]:
-        if self._active_turn_id is None:
+        turn = self._turn
+        if turn is None:
             return []
-        events: list[HarnessEvent] = [
+        self._turn = None
+        return [
             TurnOutcomeUnknownPayload(
-                turn_id=self._active_turn_id,
+                turn_id=turn.turn_id,
                 message=message,
             )
         ]
-        self._active_turn_id = None
-        return events
 
     def _part_delta(self, props: dict[str, Any]) -> list[HarnessEvent]:
-        if self._active_turn_id is None or self._resync_mode:
+        turn = self._turn
+        if turn is None or self._resync_mode:
             return []
         message_id = str(props.get("messageID") or "")
         part_id = str(props.get("partID") or "")
-        field = str(props.get("field") or "")
+        field_name = str(props.get("field") or "")
         delta = str(props.get("delta") or "")
-        if field not in {"text", "content"} or not delta:
+        if field_name not in {"text", "content"} or not delta:
             return []
-        reasoning = self._reasoning.get(part_id)
+        reasoning = turn.reasoning.get(part_id)
         if reasoning is not None:
             return [] if reasoning.completed else reasoning.feed(delta)
-        sequence = self._message_deltas + 1
+        sequence = turn.message_deltas + 1
         key = f"{message_id}:{part_id}:{sequence}"
         if key in self._seen_offsets:
             return []
-        if self._message is None:
-            self._message = StreamedMessage(
-                self._active_turn_id,
+        if turn.message is None:
+            turn.message = StreamedMessage(
+                turn.turn_id,
                 _stable_uuid(f"msg:{message_id or part_id}"),
                 self._redaction_patterns,
             )
-            self._has_assistant_message = True
-        self._message_deltas = sequence
+            turn.has_assistant_message = True
+        turn.message_deltas = sequence
         self._seen_offsets.add(key)
-        return self._message.feed(delta, sequence=sequence)
+        return turn.message.feed(delta, sequence=sequence)
 
     def _part_updated(self, props: dict[str, Any]) -> list[HarnessEvent]:
         part = _mapping(props.get("part"))
@@ -424,20 +447,21 @@ class OpenCodeNormalizer:
         OpenCode announces the part before its text streams and sends it
         again, whole, when it ends (``time.end``).
         """
+        turn = self._turn
         session_id = part.get("sessionID")
         part_id = part.get("id")
         if (
-            self._active_turn_id is None
+            turn is None
             or self._resync_mode
             or not isinstance(session_id, str)
             or not self.accepts_session(session_id)
             or not isinstance(part_id, str)
         ):
             return []
-        reasoning = self._reasoning.get(part_id)
+        reasoning = turn.reasoning.get(part_id)
         if reasoning is None:
-            reasoning = self._reasoning[part_id] = StreamedReasoning(
-                self._active_turn_id,
+            reasoning = turn.reasoning[part_id] = StreamedReasoning(
+                turn.turn_id,
                 _stable_uuid(f"reasoning:{session_id}:{part_id}"),
                 self._redaction_patterns,
                 starts_with_text=True,
@@ -446,22 +470,11 @@ class OpenCodeNormalizer:
             return []
         return reasoning.complete(str(part.get("text") or ""))
 
-    def _close_streams(self) -> list[HarnessEvent]:
-        """Complete the turn's open reasoning and message, publishing what was held back."""
-        events: list[HarnessEvent] = []
-        for reasoning in self._reasoning.values():
-            events.extend(reasoning.complete())
-        if self._message is not None:
-            self._message.model = self._message_model
-            events.extend(self._message.complete())
-            self._message = None
-            self._message_model = None
-        return events
-
     def _tool_updated(self, part: dict[str, Any]) -> list[HarnessEvent]:
+        turn = self._turn
         session_id = part.get("sessionID")
         if (
-            self._active_turn_id is None
+            turn is None
             or self._resync_mode
             or not isinstance(session_id, str)
             or not self.accepts_session(session_id)
@@ -476,7 +489,7 @@ class OpenCodeNormalizer:
             return []
         tool_id = _stable_uuid(native_key)
         tool_name = self._redact(str(part["tool"]))
-        turn_id = self._active_turn_id
+        turn_id = turn.turn_id
         events: list[HarnessEvent] = []
         if f"{native_key}:started" not in self._seen_native_ids:
             events.extend(
@@ -515,23 +528,20 @@ class OpenCodeNormalizer:
         return events
 
     def _record_usage(self, part: OpenCodeStepFinishPart, session_id: str) -> None:
-        if (
-            self._active_turn_id is None
-            or self._resync_mode
-            or not self.accepts_session(session_id)
-        ):
+        turn = self._turn
+        if turn is None or self._resync_mode or not self.accepts_session(session_id):
             return
         native_key = f"opencode-step:{session_id}:{part.id}"
         if native_key in self._seen_native_ids:
             return
         self._seen_native_ids.add(native_key)
-        self._cost += Decimal(str(part.cost))
+        turn.cost += Decimal(str(part.cost))
         # A step that reports no total leaves the turn without one: a sum of
         # only the steps that did report would understate it. OpenCode's input
         # leaves out the cache reads (its total is input + output + cache
         # reads), so they are added back.
-        self._usage.add(
-            self._active_turn_id,
+        turn.usage.add(
+            turn.turn_id,
             input_tokens=input_with_cache_reads(part.tokens.input, part.tokens.cache.read),
             output_tokens=part.tokens.output,
             total_tokens=part.tokens.total,
@@ -539,7 +549,8 @@ class OpenCodeNormalizer:
         )
 
     def _session_status(self, props: dict[str, Any]) -> list[HarnessEvent]:
-        if self._active_turn_id is None:
+        turn = self._turn
+        if turn is None:
             return []
         status_obj = props.get("status")
         if isinstance(status_obj, dict):
@@ -550,50 +561,48 @@ class OpenCodeNormalizer:
         if status == "retry":
             return self._retry(_mapping(status_obj))
         if status in {"idle", "completed", "done"}:
-            if self._steers and not self._held:
+            if turn.steers and turn.phase is _TurnPhase.ACTIVE:
                 # A steer posted as the session went idle runs in the next busy
                 # period, whose idle ends the turn.
-                self._held = True
+                turn.phase = _TurnPhase.HOLDING_FOR_STEER
                 return []
-            if self._pending_message_error is not None:
-                return self._error_events(self._pending_message_error)
+            if turn.pending_message_error is not None:
+                return self._error_events(turn.pending_message_error)
             return self._complete_turn(status)
         if status in {"aborted", "interrupted", "cancelled"}:
             return self._interrupt_turn(status)
         if status in {"error", "failed"}:
-            if self._pending_message_error is not None:
-                return self._error_events(self._pending_message_error)
+            if turn.pending_message_error is not None:
+                return self._error_events(turn.pending_message_error)
             return self._fail_turn("opencode session status failed")
         return []
 
-    def _finish_turn_state(self) -> tuple[UUID, list[HarnessEvent]]:
-        assert self._active_turn_id is not None
-        turn_id = self._active_turn_id
-        events = self._close_streams()
-        self._steers.clear()
-        self._held = False
-        self._pending_message_error = None
-        self._active_turn_id = None
-        return turn_id, events
+    def _finish_turn_state(self) -> tuple[_ActiveTurn, list[HarnessEvent]]:
+        turn = self._turn
+        assert turn is not None
+        self._turn = None
+        return turn, turn.close_streams()
 
     def _complete_turn(self, status: str) -> list[HarnessEvent]:
-        turn_id, events = self._finish_turn_state()
-        if self._usage.reported:
-            events.extend(self._usage.report(turn_id))
+        turn, events = self._finish_turn_state()
+        if turn.usage.reported:
+            events.extend(turn.usage.report(turn.turn_id))
             # OpenCode qualifies its native message/step costs as USD in ACP usage.
-            events.append(CostUpdatedPayload(turn_id=turn_id, cost=str(self._cost), currency="USD"))
+            events.append(
+                CostUpdatedPayload(turn_id=turn.turn_id, cost=str(turn.cost), currency="USD")
+            )
         events.append(
             TurnCompletedPayload(
-                turn_id=turn_id,
+                turn_id=turn.turn_id,
                 terminal_reason=status,
-                has_assistant_message=self._has_assistant_message,
+                has_assistant_message=turn.has_assistant_message,
             )
         )
         return events
 
     def _interrupt_turn(self, reason: str) -> list[HarnessEvent]:
-        turn_id, events = self._finish_turn_state()
-        events.append(TurnInterruptedPayload(turn_id=turn_id, reason=reason))
+        turn, events = self._finish_turn_state()
+        events.append(TurnInterruptedPayload(turn_id=turn.turn_id, reason=reason))
         return events
 
     def _fail_turn(
@@ -603,10 +612,10 @@ class OpenCodeNormalizer:
         failure_detail: object = None,
         http_status: int | None = None,
     ) -> list[HarnessEvent]:
-        turn_id, events = self._finish_turn_state()
+        turn, events = self._finish_turn_state()
         events.append(
             TurnFailedPayload(
-                turn_id=turn_id,
+                turn_id=turn.turn_id,
                 error_code=provider_failure_code(
                     failure, detail=failure_detail, http_status=http_status
                 ),
@@ -646,7 +655,7 @@ def _approval_action(permission: str | None, metadata: dict[str, Any]) -> Approv
     if permission == "bash":
         command = metadata.get("command")
         if isinstance(command, str) and command:
-            return CommandApprovalAction(argv=(command,))
+            return CommandApprovalAction.from_shell_line(command)
         return None
     if permission != "edit":
         return None

@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from tth_types.usage import SessionUsageTotals, add_session_usage
 
 from talktoharnesses.domain._base import FROZEN, UtcDateTime, require_utc
@@ -19,7 +19,6 @@ from talktoharnesses.domain.enums import (
     CommandStatus,
     ConversationStatus,
     ErrorCode,
-    InteractionKind,
     InteractionStatus,
     TurnStatus,
 )
@@ -96,7 +95,6 @@ class ConversationState(BaseModel):
         default_factory=dict[UUID, BackgroundActivity]
     )
     capabilities: HarnessCapabilities | None = None
-    idle_reap_eligible: bool = True
     # Native provider identity / stream-offset dedupe (Phase 4).
     seen_native_ids: frozenset[str] = Field(default_factory=frozenset)
     seen_stream_offsets: frozenset[str] = Field(default_factory=frozenset)
@@ -105,6 +103,26 @@ class ConversationState(BaseModel):
     # Latest usage/cost reported by the active turn; folded into
     # ``binding.session_usage`` when the turn ends.
     active_turn_usage: SessionUsageTotals | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_legacy_cached_fields(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and "idle_reap_eligible" in data:
+            return {k: v for k, v in data.items() if k != "idle_reap_eligible"}
+        return data
+
+    @model_validator(mode="after")
+    def _validate_turn_invariants(self) -> ConversationState:
+        if self.active_turn is None and self.active_turn_usage is not None:
+            raise ValueError("active_turn_usage cannot be set without an active_turn")
+        if (self.queued_turn is None) != (self.queued_user_text is None):
+            raise ValueError("queued_turn and queued_user_text must be set or cleared together")
+        return self
+
+    @property
+    def idle_reap_eligible(self) -> bool:
+        """Derived from live work; never cached separately so it cannot drift."""
+        return not conversation_busy(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,22 +294,15 @@ def _recompute_status(state: ConversationState, now: datetime) -> ConversationSt
             status = ConversationStatus.WAITING
         else:
             status = ConversationStatus.RUNNING
-        reap = False
     elif _running_activities(state):
         status = ConversationStatus.BACKGROUND_ACTIVE
-        reap = False
-    elif state.queued_turn is not None:
-        status = ConversationStatus.IDLE
-        reap = False
     else:
         status = ConversationStatus.IDLE
-        reap = True
     return state.model_copy(
         update={
             "conversation": state.conversation.model_copy(
                 update={"status": status, "updated_at": _now(now)}
             ),
-            "idle_reap_eligible": reap,
         }
     )
 
@@ -329,13 +340,7 @@ def _queue_prompt(
         coalesced = True
         # Coalesce later commands into the executable queued command.
         if turn.command_id is not None and turn.command_id != command.id:
-            command = command.model_copy(
-                update={
-                    "status": CommandStatus.COALESCED,
-                    "coalesced_into_command_id": turn.command_id,
-                    "target_turn_id": turn.id,
-                }
-            )
+            command = command.coalesce_into(turn.command_id, target_turn_id=turn.id)
         else:
             command = command.model_copy(update={"target_turn_id": turn.id})
 
@@ -478,9 +483,7 @@ def cancel_queued_prompt(state: ConversationState, *, now: datetime) -> Transiti
     commands = dict(state.commands)
     if state.queued_turn.command_id and state.queued_turn.command_id in commands:
         cmd = commands[state.queued_turn.command_id]
-        commands[cmd.id] = cmd.model_copy(
-            update={"status": CommandStatus.SETTLED, "settled_at": _now(now)}
-        )
+        commands[cmd.id] = cmd.settle(_now(now), clear_lease=False)
 
     new_state = state.model_copy(
         update={
@@ -513,13 +516,7 @@ def start_turn(state: ConversationState, *, now: datetime) -> TransitionResult:
     commands = dict(state.commands)
     if turn.command_id and turn.command_id in commands:
         cmd = commands[turn.command_id]
-        commands[cmd.id] = cmd.model_copy(
-            update={
-                "status": CommandStatus.DELIVERY_STARTED,
-                "delivery_started_at": ts,
-                "target_turn_id": turn.id,
-            }
-        )
+        commands[cmd.id] = cmd.start_delivery(ts, target_turn_id=turn.id)
 
     new_state = state.model_copy(
         update={
@@ -534,7 +531,6 @@ def start_turn(state: ConversationState, *, now: datetime) -> TransitionResult:
                     "updated_at": ts,
                 }
             ),
-            "idle_reap_eligible": False,
         }
     )
     new_state, events = append_events(
@@ -645,9 +641,7 @@ def complete_turn(
     commands = dict(state.commands)
     if turn.command_id and turn.command_id in commands:
         cmd = commands[turn.command_id]
-        commands[cmd.id] = cmd.model_copy(
-            update={"status": CommandStatus.SETTLED, "settled_at": ts}
-        )
+        commands[cmd.id] = cmd.settle(ts, clear_lease=False)
 
     new_state = _clear_active_turn(state, commands=commands, ts=ts)
     new_state, events = append_events(
@@ -686,7 +680,7 @@ def register_activity(
     )
     activities = dict(state.activities)
     activities[activity.id] = activity
-    new_state = state.model_copy(update={"activities": activities, "idle_reap_eligible": False})
+    new_state = state.model_copy(update={"activities": activities})
     new_state, events = append_events(
         new_state,
         ts,
@@ -777,7 +771,7 @@ def _validate_interaction_answer(
     interaction: PendingInteraction,
     answer: InteractionAnswer,
 ) -> InteractionAnswer:
-    if interaction.kind is InteractionKind.APPROVAL:
+    if isinstance(interaction.request, ApprovalRequestPayload):
         if answer.answers is not None:
             raise DomainError(
                 ErrorCode.INVALID_STATE,
@@ -788,8 +782,6 @@ def _validate_interaction_answer(
                 ErrorCode.INVALID_STATE,
                 "approval interaction requires a decision",
             )
-        if not isinstance(interaction.request, ApprovalRequestPayload):
-            raise DomainError(ErrorCode.INVALID_STATE, "approval request payload mismatch")
         available = interaction.request.available_decisions
         if answer.decision not in available:
             raise DomainError(
@@ -797,7 +789,7 @@ def _validate_interaction_answer(
                 f"decision {answer.decision.value} not available for this interaction",
             )
         return answer
-    if interaction.kind is InteractionKind.STRUCTURED_QUESTION:
+    if isinstance(interaction.request, StructuredQuestionPayload):
         if answer.decision is not None:
             raise DomainError(
                 ErrorCode.INVALID_STATE,
@@ -808,8 +800,6 @@ def _validate_interaction_answer(
                 ErrorCode.INVALID_STATE,
                 "structured question requires answers",
             )
-        if not isinstance(interaction.request, StructuredQuestionPayload):
-            raise DomainError(ErrorCode.INVALID_STATE, "structured question payload mismatch")
         return answer.model_copy(
             update={"answers": canonical_answer_values(answer, interaction.request.questions)}
         )
@@ -879,7 +869,6 @@ def request_interaction(
             "conversation": state.conversation.model_copy(
                 update={"status": ConversationStatus.WAITING, "updated_at": _now(now)}
             ),
-            "idle_reap_eligible": False,
         }
     )
     new_state, events = append_events(
@@ -941,7 +930,7 @@ def submit_interaction_answer(
     if interaction_id not in state.interactions:
         raise DomainError(ErrorCode.INVALID_STATE, f"unknown interaction {interaction_id}")
 
-    if interaction_id in state.answers and not state.answers[interaction_id].is_draft:
+    if interaction_id in state.answers:
         # First write wins: return existing without mutation.
         return TransitionResult(state=state, events=(), command=None)
 
@@ -951,8 +940,6 @@ def submit_interaction_answer(
         InteractionStatus.SUBMITTED,
         InteractionStatus.CANCELLED,
     }:
-        if interaction_id in state.answers and not state.answers[interaction_id].is_draft:
-            return TransitionResult(state=state, events=(), command=None)
         raise DomainError(
             ErrorCode.INTERACTION_ALREADY_RESOLVED,
             "interaction already resolved",
@@ -1065,6 +1052,15 @@ def conversation_busy(state: ConversationState) -> bool:
     if state.queued_turn is not None:
         return True
     return bool(_running_activities(state))
+
+
+def has_live_work(state: ConversationState) -> bool:
+    """True when live work or an active conversation status requires observation."""
+    return conversation_busy(state) or state.conversation.status in {
+        ConversationStatus.RUNNING,
+        ConversationStatus.WAITING,
+        ConversationStatus.BACKGROUND_ACTIVE,
+    }
 
 
 def _metadata_event(conversation: Conversation) -> ConversationMetadataChangedPayload:
@@ -1215,9 +1211,7 @@ def interrupt_turn(
     commands = dict(state.commands)
     if turn.command_id and turn.command_id in commands:
         cmd = commands[turn.command_id]
-        commands[cmd.id] = cmd.model_copy(
-            update={"status": CommandStatus.SETTLED, "settled_at": ts}
-        )
+        commands[cmd.id] = cmd.settle(ts, clear_lease=False)
 
     new_state = _clear_active_turn(state, commands=commands, ts=ts)
     new_state, events = append_events(
@@ -1259,9 +1253,7 @@ def fail_turn(
     commands = dict(state.commands)
     if turn.command_id and turn.command_id in commands:
         cmd = commands[turn.command_id]
-        commands[cmd.id] = cmd.model_copy(
-            update={"status": CommandStatus.SETTLED, "settled_at": ts}
-        )
+        commands[cmd.id] = cmd.settle(ts, clear_lease=False)
 
     if queued:
         new_state = state.model_copy(
@@ -1304,11 +1296,7 @@ def mark_outcome_unknown(
     commands = dict(state.commands)
     if turn.command_id and turn.command_id in commands:
         cmd = commands[turn.command_id]
-        commands[cmd.id] = cmd.model_copy(
-            update={
-                "status": CommandStatus.OUTCOME_UNKNOWN,
-            }
-        )
+        commands[cmd.id] = cmd.mark_outcome_unknown()
 
     new_state = _clear_active_turn(state, commands=commands, ts=ts)
     new_state, events = append_events(

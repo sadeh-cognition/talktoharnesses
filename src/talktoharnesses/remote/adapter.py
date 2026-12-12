@@ -12,6 +12,8 @@ import contextlib
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from enum import Enum
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
@@ -60,6 +62,7 @@ from talktoharnesses.providers.effort import validate_service_tier
 from talktoharnesses.remote.handle import RemoteProcessHandle
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.sandbox import SplitEndpoint, rewrite_loopback_url
+from talktoharnesses.remote.sandbox_specs import HARNESS_SANDBOX_SPECS
 from talktoharnesses.remote.sandbox_workspace import (
     WorkspaceSetupOutcome,
     WorkspaceSetupStarted,
@@ -198,11 +201,64 @@ _NEWER_SESSION_FIELDS = {
 # The kinds whose splits apply a policy session's WorkspaceGrant: Codex adds
 # it to its own sandbox, and Claude Code accepts edits in its writable roots
 # as in the working directory. No other kind is sent one.
-_GRANT_KINDS = frozenset({HarnessKind.CODEX, HarnessKind.CLAUDE})
-# The kinds whose grant names Git directories. A split image built before
-# grants finds them by asking Git in the workspace, which a session can
-# steer, so it is refused rather than started without one.
-_GIT_GRANT_KINDS = frozenset({HarnessKind.CODEX})
+_GRANT_KINDS = frozenset(
+    kind for kind, spec in HARNESS_SANDBOX_SPECS.items() if spec.workspace_grant.sends_grant
+)
+_GIT_GRANT_KINDS = frozenset(
+    kind for kind, spec in HARNESS_SANDBOX_SPECS.items() if spec.workspace_grant.includes_git
+)
+
+
+class _AdapterState(Enum):
+    OPEN = "open"
+    DETACHED = "detached"
+    CLOSED = "closed"
+
+
+@dataclass(slots=True)
+class _FixedTarget:
+    endpoint: SplitEndpoint
+
+
+@dataclass(slots=True)
+class _KindSandboxTarget:
+    provider: SplitEndpointProvider
+    endpoint: ResolvedEndpoint | None = None
+
+
+@dataclass(slots=True)
+class _UnboundScopedTarget:
+    manager: ScopedSandboxManager
+
+
+@dataclass(slots=True)
+class _BoundScopeTarget:
+    scope: IsolatedSandbox
+    endpoint: ResolvedEndpoint | None = None
+
+
+_SplitTarget = _FixedTarget | _KindSandboxTarget | _UnboundScopedTarget | _BoundScopeTarget
+
+
+@dataclass(slots=True)
+class _AdapterSession:
+    session_id: UUID
+    binding_id: UUID
+    last_frame_id: int = 0
+    handle: RemoteProcessHandle | None = None
+    pending_replay: httpx.Response | None = None
+
+
+def _target_from_endpoints(
+    endpoints: SplitEndpointProvider | ScopedSandboxManager | SplitEndpoint,
+) -> _SplitTarget:
+    if isinstance(endpoints, SplitEndpoint):
+        return _FixedTarget(endpoints)
+    if isinstance(endpoints, ScopedSandboxManager):
+        return _UnboundScopedTarget(endpoints)
+    if isinstance(endpoints, IsolatedSandbox):
+        return _BoundScopeTarget(endpoints)
+    return _KindSandboxTarget(endpoints)
 
 
 def _refused_unknown_field(exc: DomainError, field: str) -> bool:
@@ -221,9 +277,10 @@ def _refused_unknown_field(exc: DomainError, field: str) -> bool:
 class RemoteHarnessAdapter:
     """HarnessAdapter implementation proxying to one split service session."""
 
-    # Duck-typed marker read by RuntimeManager: no local executable, no local
-    # spawn (the split owns the process).
+    # Capabilities read by RuntimeManager: no local executable/spawn (the split
+    # owns the process), and remote splits budget their own probe/start timeouts.
     sdk_managed = True
+    remote = True
 
     def __init__(
         self,
@@ -236,7 +293,7 @@ class RemoteHarnessAdapter:
     ) -> None:
         self.kind = kind
         self._sleep = sleep
-        self._endpoints = endpoints
+        self._target: _SplitTarget = _target_from_endpoints(endpoints)
         self._adapter_version = adapter_version
         self._client_type = client_factory or httpx.AsyncClient
         self._client: httpx.AsyncClient | None = None
@@ -244,37 +301,55 @@ class RemoteHarnessAdapter:
         self._required_paths: tuple[str, ...] = ()
         self._seen_native: set[str] = set()
         self._seen_offsets: set[str] = set()
-        self._session_id: UUID | None = None
         self._probe_launch: LaunchSnapshot | None = None
         self._probe_advisory: VersionAdvisory | None = None
         # The split's name for this adapter's last probe, handed to the session
         # create that follows it so the split need not probe again; used once.
         self._probe_id: UUID | None = None
-        self._handle: RemoteProcessHandle | None = None
-        self._endpoint: ResolvedEndpoint | None = None
-        # The policy scope this adapter holds in use until it closes.
-        self._scope: IsolatedSandbox | None = None
-        self._closed = False
-        # Where the split stream stands: the binding it serves and the last
-        # frame read. ``reattach`` opens the replay stream the next
-        # ``events`` call consumes.
-        self._binding_id: UUID | None = None
-        self._last_frame_id = 0
-        self._replay: httpx.Response | None = None
+        self._session: _AdapterSession | None = None
+        self._state: _AdapterState = _AdapterState.OPEN
+        self._acquired_scope: IsolatedSandbox | None = None
 
-    async def _bind_policy(self, configuration: HarnessConfiguration) -> None:
+    @property
+    def _closed(self) -> bool:
+        return self._state is not _AdapterState.OPEN
+
+    @property
+    def _scope(self) -> IsolatedSandbox | None:
+        return self._target.scope if isinstance(self._target, _BoundScopeTarget) else None
+
+    def _endpoint_provider(self) -> object:
+        match self._target:
+            case _FixedTarget(endpoint=endpoint):
+                return endpoint
+            case _KindSandboxTarget(provider=provider):
+                return provider
+            case _UnboundScopedTarget(manager=manager):
+                return manager
+            case _BoundScopeTarget(scope=scope):
+                return scope
+
+    async def _bind_policy(
+        self,
+        configuration: HarnessConfiguration,
+        *,
+        resolved_endpoint: ResolvedEndpoint | None = None,
+    ) -> None:
         if configuration.isolation_key is not None and not isinstance(
-            self._endpoints, ScopedSandboxManager | IsolatedSandbox
+            self._target, (_UnboundScopedTarget, _BoundScopeTarget)
         ):
             # One shared endpoint serves every harness of the kind, so the key
             # would isolate nothing.
             raise DomainError(ErrorCode.INVALID_STATE, "Sandbox isolation is not configured.")
-        if isinstance(self._endpoints, ScopedSandboxManager):
-            scope = await self._endpoints.for_configuration(configuration)
+        if isinstance(self._target, _UnboundScopedTarget):
+            scope = await self._target.manager.for_configuration(configuration)
             # No await between resolving and acquiring: the reaper must never
             # see this scope unused once it has been handed out.
             scope.acquire(self)
-            self._endpoints = self._scope = scope
+            self._acquired_scope = scope
+            self._target = _BoundScopeTarget(scope=scope, endpoint=resolved_endpoint)
+        elif resolved_endpoint is not None and isinstance(self._target, _BoundScopeTarget):
+            self._target.endpoint = resolved_endpoint
 
     # ------------------------------------------------------------------
     # Duck-typed hooks used by RuntimeManager / CommandProcessor
@@ -303,7 +378,7 @@ class RemoteHarnessAdapter:
             return False
         if self._scope is not None or other._scope is not None:
             return self._scope is other._scope
-        return self._endpoints is other._endpoints
+        return self._endpoint_provider() is other._endpoint_provider()
 
     def last_probe_launch(self) -> LaunchSnapshot | None:
         return self._probe_launch
@@ -313,20 +388,28 @@ class RemoteHarnessAdapter:
 
     @property
     def process_handle(self) -> RemoteProcessHandle | None:
-        return self._handle
+        return self._session.handle if self._session is not None else None
 
     # ------------------------------------------------------------------
     # HTTP plumbing
     # ------------------------------------------------------------------
 
     async def _resolved_endpoint(self) -> ResolvedEndpoint:
-        if isinstance(self._endpoints, SplitEndpoint):
-            return self._endpoints
-        if self._endpoint is None:
-            if isinstance(self._endpoints, ScopedSandboxManager):
+        match self._target:
+            case _FixedTarget(endpoint=endpoint):
+                return endpoint
+            case _UnboundScopedTarget():
                 raise DomainError(ErrorCode.SANDBOX_POLICY_REQUIRED, "Sandbox policy is not bound.")
-            self._endpoint = await self._endpoints.endpoint(self.kind, self._required_paths)
-        return self._endpoint
+            case _KindSandboxTarget(provider=provider, endpoint=endpoint):
+                if endpoint is None:
+                    endpoint = await provider.endpoint(self.kind, self._required_paths)
+                    self._target.endpoint = endpoint
+                return endpoint
+            case _BoundScopeTarget(scope=scope, endpoint=endpoint):
+                if endpoint is None:
+                    endpoint = await scope.endpoint(self.kind, self._required_paths)
+                    self._target.endpoint = endpoint
+                return endpoint
 
     async def _client_for_split(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -424,12 +507,15 @@ class RemoteHarnessAdapter:
                     # Closed or detached while it waited: asking again would
                     # open a client nothing closes any more.
                     raise
-                after = self._last_frame_id
+                after = self._session.last_frame_id if self._session is not None else 0
+
+    def _require_session(self) -> _AdapterSession:
+        if self._session is None:
+            raise DomainError(ErrorCode.INVALID_STATE, "remote adapter has no active session")
+        return self._session
 
     def _require_session_id(self) -> UUID:
-        if self._session_id is None:
-            raise DomainError(ErrorCode.INVALID_STATE, "remote adapter has no active session")
-        return self._session_id
+        return self._require_session().session_id
 
     async def prepare_workspace(
         self,
@@ -447,7 +533,7 @@ class RemoteHarnessAdapter:
         ``DomainError(WORKSPACE_SETUP_FAILED)`` when the script fails.
         """
         await self._bind_policy(configuration)
-        provider = self._endpoints
+        provider = self._endpoint_provider()
         if not isinstance(provider, WorkspaceSetupProvider):
             return None
         self._required_paths = (configuration.working_directory, *configuration.workspace_roots)
@@ -469,8 +555,8 @@ class RemoteHarnessAdapter:
     ) -> HarnessConfiguration:
         await self._bind_policy(configuration)
         configuration = configuration_for_split(configuration, await self._resolved_endpoint())
-        if isinstance(self._endpoints, SandboxPathProvider):
-            provider = self._endpoints
+        provider = self._endpoint_provider()
+        if isinstance(provider, SandboxPathProvider):
             paths = await asyncio.to_thread(
                 lambda: tuple(
                     provider.sandbox_path(self.kind, path)
@@ -585,9 +671,10 @@ class RemoteHarnessAdapter:
         # The split applies separate bounded probe, spawn, and start/resume
         # budgets. Keep the proxy request alive across the whole sequence and
         # retain its client-chosen id so rollback can always address it.
-        self._session_id = body.session_id
-        self._binding_id = body.binding_id
-        self._last_frame_id = 0
+        self._session = _AdapterSession(
+            session_id=body.session_id,
+            binding_id=body.binding_id,
+        )
         try:
             response = await self._post(
                 "/v1/sessions", _split_wire_json(body), timeout=_SESSION_CREATE_TIMEOUT
@@ -624,14 +711,14 @@ class RemoteHarnessAdapter:
                 "split returned a different session id",
                 details={"kind": self.kind.value},
             )
-        self._session_id = created.session_id
+        self._session.session_id = created.session_id
         self._probe_launch = (
             created.launch.model_copy(update={"sandbox_policy": configuration.sandbox_policy})
             if created.launch
             else None
         )
         if created.pid is not None:
-            self._handle = RemoteProcessHandle(
+            self._session.handle = RemoteProcessHandle(
                 pid=created.pid,
                 terminate=self._terminate_session,
             )
@@ -699,10 +786,12 @@ class RemoteHarnessAdapter:
 
     def split_cursor(self) -> SplitStreamCursor | None:
         """The split session and the last frame read from it."""
-        if self._session_id is None or self._binding_id is None:
+        if self._session is None:
             return None
         return SplitStreamCursor(
-            binding_id=self._binding_id, session_id=self._session_id, frame_id=self._last_frame_id
+            binding_id=self._session.binding_id,
+            session_id=self._session.session_id,
+            frame_id=self._session.last_frame_id,
         )
 
     async def reattach(
@@ -712,34 +801,27 @@ class RemoteHarnessAdapter:
         configuration: HarnessConfiguration,
         cursor: SplitStreamCursor,
     ) -> None:
-        """Take over a split session that outlived the proxy, resuming after ``cursor``.
-
-        Uses only a sandbox that is already running, as it is: nothing is
-        prepared, built or booted, and a sandbox whose preparation is underway
-        or failed is asked where it was last reached. Opens the replay stream
-        at once, so the split's cursor check is the one that counts: raises
-        NOT_FOUND when the sandbox or the session is gone and INVALID_CURSOR
-        when the split no longer holds the frames after the cursor. A session
-        that still counts the previous proxy's stream as attached, or a split
-        that cannot be reached, is asked again for a short while. The next
-        ``events`` call consumes the open stream.
-        """
-        if isinstance(self._endpoints, ScopedSandboxManager):
-            endpoint = await self._endpoints.running_endpoint(configuration, require_ready=False)
+        """Take over a split session that outlived the proxy, resuming after ``cursor``."""
+        if isinstance(self._target, _UnboundScopedTarget):
+            endpoint = await self._target.manager.running_endpoint(
+                configuration, require_ready=False
+            )
             if endpoint is None:
                 raise DomainError(
                     ErrorCode.NOT_FOUND,
                     "sandbox is not running",
                     details={"kind": self.kind.value},
                 )
-            await self._bind_policy(configuration)
-            self._endpoint = endpoint
+            await self._bind_policy(configuration, resolved_endpoint=endpoint)
         # Addressable before the stream opens, so a failed reattach's rollback
         # still closes the split session.
-        self._session_id = cursor.session_id
-        self._binding_id = cursor.binding_id
-        self._last_frame_id = cursor.frame_id
-        self._replay = await self._open_event_stream_patiently(
+        active = _AdapterSession(
+            session_id=cursor.session_id,
+            binding_id=cursor.binding_id,
+            last_frame_id=cursor.frame_id,
+        )
+        self._session = active
+        active.pending_replay = await self._open_event_stream_patiently(
             cursor.session_id, after=cursor.frame_id, waits=_ReopenWaits()
         )
         logger.info(
@@ -766,7 +848,8 @@ class RemoteHarnessAdapter:
         self,
         session: HarnessSession,
     ) -> AsyncIterator[HarnessEvent | HarnessInteractionRequest]:
-        sid = self._require_session_id()
+        active = self._require_session()
+        sid = active.session_id
 
         async def _gen() -> AsyncIterator[HarnessEvent | HarnessInteractionRequest]:
             frames: dict[str, int] = {}
@@ -777,10 +860,10 @@ class RemoteHarnessAdapter:
                 sid,
                 session.conversation_id,
             )
-            response, self._replay = self._replay, None
+            response, active.pending_replay = active.pending_replay, None
             # A session's first stream replays nothing; a later one resumes
             # after the last frame read.
-            after = None if response is None else self._last_frame_id
+            after = None if response is None else active.last_frame_id
             waits = _ReopenWaits()
             try:
                 while True:
@@ -796,7 +879,7 @@ class RemoteHarnessAdapter:
                         # The session is gone, or the split stayed out of reach.
                         outcome = f"{outcome}; not reopened: {error!r}"
                         return
-                    opened, before = time.monotonic(), self._last_frame_id
+                    opened, before = time.monotonic(), active.last_frame_id
                     try:
                         async for item in self._read_stream(response, sid, frames):
                             yield item
@@ -814,7 +897,7 @@ class RemoteHarnessAdapter:
                     # sent. Every frame read so far was handed on, so the
                     # stream resumes after the last one, without loss or
                     # repetition.
-                    response, after = None, self._last_frame_id
+                    response, after = None, active.last_frame_id
                     delay: float | None = 0.0
                     if after > before or time.monotonic() - opened >= _STREAM_HELD_SECONDS:
                         waits.reset()
@@ -843,8 +926,8 @@ class RemoteHarnessAdapter:
                     outcome,
                     frames,
                 )
-                if self._handle is not None:
-                    self._handle.mark_stream_closed()
+                if active.handle is not None:
+                    active.handle.mark_stream_closed()
 
         return _gen()
 
@@ -862,8 +945,8 @@ class RemoteHarnessAdapter:
             for sse in decoder.feed(chunk):
                 name = sse.event or "?"
                 frames[name] = frames.get(name, 0) + 1
-                if sse.id is not None and sse.id.isdigit():
-                    self._last_frame_id = int(sse.id)
+                if sse.id is not None and sse.id.isdigit() and self._session is not None:
+                    self._session.last_frame_id = int(sse.id)
                 if sse.event == FRAME_END:
                     return
                 item = self._decode_frame(sse.event, sse.data)
@@ -897,21 +980,21 @@ class RemoteHarnessAdapter:
             )
         if event_name == FRAME_PROCESS:
             process = ProcessFrame.model_validate_json(data)
-            if self._handle is not None:
-                self._handle.on_frame(process)
+            if self._session is not None and self._session.handle is not None:
+                self._session.handle.on_frame(process)
             return None
         return None
 
     async def close(self, session: HarnessSession) -> None:
         if self._closed:
             return
-        sid = self._session_id
+        sid = self._session.session_id if self._session is not None else None
         # No client means no request ever reached the split, so there is no
         # remote session to delete. Resolving an endpoint here would also
         # re-enter SandboxManager.endpoint() during startup rollback and could
         # kick off a fresh prepare (image build) for a sandbox that just failed.
         client = self._client
-        self._closed = True
+        self._state = _AdapterState.CLOSED
         try:
             if sid is not None and client is not None:
                 try:
@@ -943,19 +1026,19 @@ class RemoteHarnessAdapter:
         """
         if self._closed:
             return
-        self._closed = True
+        self._state = _AdapterState.DETACHED
         logger.info(
             "split session detached kind=%s session=%s after=%s",
             self.kind.value,
-            self._session_id,
-            self._last_frame_id,
+            self._session.session_id if self._session is not None else None,
+            self._session.last_frame_id if self._session is not None else 0,
         )
         await self._drop_stream()
 
     async def _drop_stream(self) -> None:
         """What closing and detaching share: this process's stream and client go."""
-        if self._handle is not None:
-            self._handle.mark_stream_closed()
+        if self._session is not None and self._session.handle is not None:
+            self._session.handle.mark_stream_closed()
         await self.aclose()
 
     async def aclose(self) -> None:
@@ -965,10 +1048,11 @@ class RemoteHarnessAdapter:
         session but do open the client; they call this to avoid leaking a
         connection pool per probe and holding the scope in use.
         """
-        if self._scope is not None:
-            self._scope.release(self)
-        if self._replay is not None:
-            replay, self._replay = self._replay, None
+        if self._acquired_scope is not None:
+            scope, self._acquired_scope = self._acquired_scope, None
+            scope.release(self)
+        if self._session is not None and self._session.pending_replay is not None:
+            replay, self._session.pending_replay = self._session.pending_replay, None
             with contextlib.suppress(Exception):
                 await replay.aclose()
         if self._client is None:
@@ -981,9 +1065,9 @@ class RemoteHarnessAdapter:
             logger.debug("split client close failed", exc_info=True)
 
     async def _terminate_session(self, reason: str | None) -> None:
-        sid = self._session_id
-        if sid is None:
+        if self._session is None:
             return
+        sid = self._session.session_id
         body = TerminateRequest(reason=reason).model_dump_json()
         try:
             await self._post(f"/v1/sessions/{sid}/terminate", body)

@@ -348,7 +348,7 @@ def test_session_status_idle_completed_aborted_error() -> None:
     completed = n.on_server_event(_status(status="idle"))
     assert any(isinstance(e, AssistantMessageCompletedPayload) for e in completed)
     assert any(isinstance(e, TurnCompletedPayload) for e in completed)
-    assert n._active_turn_id is None
+    assert not n.turn_active
 
     n.begin_turn(uuid4())
     done = n.on_server_event(_status(status="completed"))
@@ -759,7 +759,7 @@ def _approval(permission: str | None, metadata: dict[str, object]) -> ApprovalRe
 
 def test_bash_permission_maps_command_from_metadata() -> None:
     request = _approval("bash", {"command": "git status --short"})
-    assert request.action == CommandApprovalAction(argv=("git status --short",))
+    assert request.action == CommandApprovalAction.from_shell_line("git status --short")
     assert request.command_args == ("git status --short",)
     assert request.path is None
     assert request.operation is None

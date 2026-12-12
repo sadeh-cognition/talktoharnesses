@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, cast
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -59,29 +61,68 @@ def is_provisional(method: str, params: dict[str, Any]) -> bool:
     return False
 
 
+class _TurnPhase(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    HOLDING_FOR_STEER = "holding_for_steer"
+
+
+@dataclass(slots=True)
+class _ToolOutput:
+    stream: StreamedText
+    sequence: int = 0
+
+
+@dataclass(slots=True)
+class _ActiveTurn:
+    turn_id: UUID
+    native_turn_id: str | None = None
+    phase: _TurnPhase = _TurnPhase.RUNNING
+    items: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Each streamed item by item id, redacted as it streams: a message or
+    # reasoning, or a tool call's output and its deltas' last sequence.
+    streams: dict[str, StreamedMessage | StreamedReasoning] = field(default_factory=dict)
+    outputs: dict[str, _ToolOutput] = field(default_factory=dict)
+    usage: TurnUsage = field(default_factory=TurnUsage)
+    usage_sequence: int = -1
+    has_message: bool = False
+    # Steer command ids not yet delivered into the active native turn.
+    steers: list[str] = field(default_factory=list)
+
+
 class MuseNormalizer:
     def __init__(self) -> None:
-        self.turn_id: UUID | None = None
-        self.native_turn_id: str | None = None
-        self.turn_started = False
+        self._turn: _ActiveTurn | None = None
         self.session_id: str | None = None
         self.patterns: tuple[str, ...] = ()
         # Last push cursor observed for this session: the anchor for
         # re-subscribing after the host's push delivery dies.
         self.last_view_cursor: str | None = None
-        self._items: dict[str, dict[str, Any]] = {}
-        # Each streamed item by item id, redacted as it streams: a message or
-        # reasoning, or a tool call's output and its deltas' last sequence.
-        self._streams: dict[str, StreamedMessage | StreamedReasoning] = {}
-        self._outputs: dict[str, tuple[StreamedText, int]] = {}
         self._seen: set[str] = set()
-        self._usage = TurnUsage()
-        self._usage_sequence = -1
-        self._has_message = False
-        # Steer command ids not yet delivered into the active native turn, and
-        # whether a completed native turn is held open for one of them.
-        self._steers: list[str] = []
-        self._held = False
+
+    @property
+    def turn_id(self) -> UUID | None:
+        return self._turn.turn_id if self._turn is not None else None
+
+    @property
+    def native_turn_id(self) -> str | None:
+        return self._turn.native_turn_id if self._turn is not None else None
+
+    @native_turn_id.setter
+    def native_turn_id(self, value: str | None) -> None:
+        if self._turn is not None:
+            self._turn.native_turn_id = value
+
+    @property
+    def is_queued(self) -> bool:
+        return self._turn is not None and self._turn.phase is _TurnPhase.QUEUED
+
+    def mark_admitted(self, native_turn_id: str, *, queued: bool) -> None:
+        """Record the host's ``turn/start`` admission for the active turn."""
+        if self._turn is not None:
+            self._turn.native_turn_id = native_turn_id
+            if queued and self._turn.phase is not _TurnPhase.HOLDING_FOR_STEER:
+                self._turn.phase = _TurnPhase.QUEUED
 
     def steer_sent(self, command_id: str) -> None:
         """Hold the turn open until Muse delivers the steer ``command_id``.
@@ -91,29 +132,27 @@ class MuseNormalizer:
         steer's command id, once the steered native turn completes. Its reply
         belongs to the steered TTH turn.
         """
-        if self.turn_id is not None:
-            self._steers.append(command_id)
+        if self._turn is not None:
+            self._turn.steers.append(command_id)
 
     def steer_rejected(self, command_id: str) -> list[ev.HarnessEvent]:
         """Forget a steer Muse refused; end the turn if only it held the turn open."""
-        if command_id in self._steers:
-            self._steers.remove(command_id)
-        if self._held and not self._steers:
+        turn = self._turn
+        if turn is None:
+            return []
+        if command_id in turn.steers:
+            turn.steers.remove(command_id)
+        if turn.phase is _TurnPhase.HOLDING_FOR_STEER and not turn.steers:
             return self._release_held()
         return []
 
     def _release_held(self) -> list[ev.HarnessEvent]:
-        assert self.turn_id is not None
-        event = ev.TurnCompletedPayload(
-            turn_id=self.turn_id, has_assistant_message=self._has_message
-        )
-        self._clear_turn()
-        return [event]
-
-    def _clear_turn(self) -> None:
-        self.turn_id = None
-        self._steers.clear()
-        self._held = False
+        turn = self._turn
+        assert turn is not None
+        self._turn = None
+        return [
+            ev.TurnCompletedPayload(turn_id=turn.turn_id, has_assistant_message=turn.has_message)
+        ]
 
     def redact(self, text: str) -> str:
         return redact(text, self.patterns)
@@ -125,17 +164,7 @@ class MuseNormalizer:
         return frozenset(), frozenset(self._seen)
 
     def begin_turn(self, turn_id: UUID) -> None:
-        self.turn_id = turn_id
-        self.native_turn_id = None
-        self.turn_started = False
-        self._items.clear()
-        self._streams.clear()
-        self._outputs.clear()
-        self._usage.reset()
-        self._usage_sequence = -1
-        self._has_message = False
-        self._steers.clear()
-        self._held = False
+        self._turn = _ActiveTurn(turn_id=turn_id)
 
     def classify(self, method: str, params: dict[str, Any]) -> str:
         """How a paged view event relates to what push delivery forwarded.
@@ -147,18 +176,19 @@ class MuseNormalizer:
         nothing about delivery either way. Identity, not view cursor: paged
         reads number their cursors differently from push delivery.
         """
-        if self.turn_id is None or params.get("sessionId") != self.session_id:
+        turn = self._turn
+        if turn is None or params.get("sessionId") != self.session_id:
             return "irrelevant"
         if is_provisional(method, params):
             return "irrelevant"
         if method in _ITEM_METHODS:
             item = _dict(params.get("item"))
-            if self.native_turn_id and item.get("turnId") != self.native_turn_id:
+            if turn.native_turn_id and item.get("turnId") != turn.native_turn_id:
                 return "irrelevant"
             item_id = item.get("itemId")
             if item.get("kind") not in _ITEM_KINDS or not isinstance(item_id, str):
                 return "irrelevant"
-            stored = self._items.get(item_id)
+            stored = turn.items.get(item_id)
             if stored is None:
                 return "new"
             if method == "item/completed" and not self._completed(stored):
@@ -168,9 +198,9 @@ class MuseNormalizer:
             sequence = _source_sequence(params)
             if sequence is None:
                 return "irrelevant"
-            return "new" if sequence > self._usage_sequence else "known"
+            return "new" if sequence > turn.usage_sequence else "known"
         if method == "turn/completed":
-            if not self.native_turn_id or params.get("turnId") != self.native_turn_id:
+            if not turn.native_turn_id or params.get("turnId") != turn.native_turn_id:
                 return "irrelevant"
             return "new"
         return "irrelevant"
@@ -183,19 +213,20 @@ class MuseNormalizer:
         return str(item.get("status")) in _TERMINAL_ITEM_STATUSES
 
     def disconnected(self, message: str) -> list[ev.HarnessEvent]:
-        if self.turn_id is None:
+        turn = self._turn
+        if turn is None:
             return []
-        event = ev.TurnOutcomeUnknownPayload(turn_id=self.turn_id, message=message)
-        self._clear_turn()
-        return [event]
+        self._turn = None
+        return [ev.TurnOutcomeUnknownPayload(turn_id=turn.turn_id, message=message)]
 
     def drop_reason(self, params: dict[str, Any]) -> str:
         """Why ``on_notification`` would ignore a frame with these params."""
-        if self.turn_id is None:
+        turn = self._turn
+        if turn is None:
             return "no_active_turn"
         if params.get("sessionId") != self.session_id:
             return "other_session"
-        if params.get("turnId") and self.native_turn_id and params["turnId"] != self.native_turn_id:
+        if params.get("turnId") and turn.native_turn_id and params["turnId"] != turn.native_turn_id:
             return "other_turn"
         # Either a method with no TTH mapping or a viewCursor replay that was
         # already forwarded.
@@ -205,42 +236,50 @@ class MuseNormalizer:
         cursor = params.get("viewCursor")
         if isinstance(cursor, str) and cursor and params.get("sessionId") == self.session_id:
             self.last_view_cursor = cursor
-        if self.turn_id is None or params.get("sessionId") != self.session_id:
+        turn = self._turn
+        if turn is None or params.get("sessionId") != self.session_id:
             return []
         key = f"{self.session_id}:{cursor}:{method}" if cursor else None
         if key is not None:
             if key in self._seen:
                 return []
             self._seen.add(key)
-        if method == "turn/started" and self._held and params.get("turnId") in self._steers:
+        if (
+            method == "turn/started"
+            and turn.phase is _TurnPhase.HOLDING_FOR_STEER
+            and params.get("turnId") in turn.steers
+        ):
             # Muse runs the held steer as its own native turn: follow it.
-            self.native_turn_id = cast(str, params["turnId"])
-            self._steers.remove(self.native_turn_id)
-            self._held = False
+            turn.native_turn_id = cast(str, params["turnId"])
+            turn.steers.remove(turn.native_turn_id)
+            turn.phase = _TurnPhase.RUNNING
             return []
-        if method == "session/statusChanged" and self._held and params.get("status") == "idle":
+        if (
+            method == "session/statusChanged"
+            and turn.phase is _TurnPhase.HOLDING_FOR_STEER
+            and params.get("status") == "idle"
+        ):
             # Idle again after the steered turn completed: the steer will not run.
             return self._release_held()
-        if params.get("turnId") and self.native_turn_id and params["turnId"] != self.native_turn_id:
+        if params.get("turnId") and turn.native_turn_id and params["turnId"] != turn.native_turn_id:
             return []
         if method == "turn/started":
-            self.turn_started = True
+            turn.phase = _TurnPhase.RUNNING
         if method == "turn/unqueued":
-            event = ev.TurnInterruptedPayload(turn_id=self.turn_id)
-            self._clear_turn()
-            return [event]
+            self._turn = None
+            return [ev.TurnInterruptedPayload(turn_id=turn.turn_id)]
         if method == "session/tokenUsage":
             # Replayed after a push recovery, the same durable fact must not
             # be added to the turn's cumulative usage twice.
             sequence = _source_sequence(params)
             if sequence is not None:
-                if sequence <= self._usage_sequence:
+                if sequence <= turn.usage_sequence:
                     return []
-                self._usage_sequence = sequence
+                turn.usage_sequence = sequence
             usage = _dict(params.get("usage"))
             return list(
-                self._usage.add(
-                    self.turn_id,
+                turn.usage.add(
+                    turn.turn_id,
                     input_tokens=params.get("promptTokens"),
                     output_tokens=usage.get("outputTokens"),
                     total_tokens=params.get("totalTokens"),
@@ -253,34 +292,34 @@ class MuseNormalizer:
             # aggregate counts it cache-inclusive; the two are on different
             # scales, so the aggregate is used only by older hosts that report
             # nothing while the turn runs.
-            if not self._usage.reported:
+            if not turn.usage.reported:
                 usage = _dict(params.get("usage"))
                 result.extend(
-                    self._usage.replace(
-                        self.turn_id,
+                    turn.usage.replace(
+                        turn.turn_id,
                         input_tokens=usage.get("inputTokens"),
                         output_tokens=usage.get("outputTokens"),
                         cached_input_tokens=usage.get("cachedTokens"),
                     )
                 )
             terminal = params.get("terminal")
-            if terminal == "completed" and self._steers:
-                self._held = True
+            if terminal == "completed" and turn.steers:
+                turn.phase = _TurnPhase.HOLDING_FOR_STEER
                 return result
             if terminal == "completed":
                 result.append(
                     ev.TurnCompletedPayload(
-                        turn_id=self.turn_id, has_assistant_message=self._has_message
+                        turn_id=turn.turn_id, has_assistant_message=turn.has_message
                     )
                 )
             elif terminal == "cancelled":
-                result.append(ev.TurnInterruptedPayload(turn_id=self.turn_id))
+                result.append(ev.TurnInterruptedPayload(turn_id=turn.turn_id))
             elif terminal == "failed":
                 error = _dict(params.get("error"))
                 reason = str(error.get("message") or params.get("reason") or "Muse turn failed")
                 result.append(
                     ev.TurnFailedPayload(
-                        turn_id=self.turn_id,
+                        turn_id=turn.turn_id,
                         # The error may word the provider's reason beside its message.
                         error_code=provider_failure_code(reason, detail=error),
                         message=self.redact(reason),
@@ -289,103 +328,102 @@ class MuseNormalizer:
             else:
                 result.append(
                     ev.TurnOutcomeUnknownPayload(
-                        turn_id=self.turn_id, message="Unknown Muse terminal state"
+                        turn_id=turn.turn_id, message="Unknown Muse terminal state"
                     )
                 )
-            self._clear_turn()
+            self._turn = None
             return result
         if method in {"item/started", "item/updated", "item/completed"}:
-            return self._item(method, _dict(params.get("item")))
+            return self._item(turn, method, _dict(params.get("item")))
         if method == "item/delta":
             item_id = params["itemId"]
-            item = self._items.get(item_id)
-            field = str(params.get("field", ""))
+            item = turn.items.get(item_id)
+            field_name = str(params.get("field", ""))
             if item is None or (
-                field not in {"text", "output"} and not field.startswith("summary.")
+                field_name not in {"text", "output"} and not field_name.startswith("summary.")
             ):
                 return []
-            stream = self._streams.get(item_id)
+            stream = turn.streams.get(item_id)
             if stream is not None:
                 return stream.feed(params["delta"])
-            return self._output(item, self._outputs[item_id][0].feed(params["delta"]))
+            return self._output(turn, item, turn.outputs[item_id].stream.feed(params["delta"]))
         return []
 
     def _id(self, item: dict[str, Any]) -> UUID:
         return uuid5(NAMESPACE_URL, f"muse:{self.session_id}:{item['itemId']}")
 
-    def _output(self, item: dict[str, Any], text: str) -> list[ev.HarnessEvent]:
+    def _output(self, turn: _ActiveTurn, item: dict[str, Any], text: str) -> list[ev.HarnessEvent]:
         """A tool call's next output delta; none for no text."""
-        assert self.turn_id is not None
         if not text:
             return []
-        output, sequence = self._outputs[item["itemId"]]
-        self._outputs[item["itemId"]] = (output, sequence + 1)
+        output = turn.outputs[item["itemId"]]
+        output.sequence += 1
         return [
             ev.ToolOutputDeltaPayload(
-                turn_id=self.turn_id, tool_id=self._id(item), sequence=sequence + 1, text=text
+                turn_id=turn.turn_id, tool_id=self._id(item), sequence=output.sequence, text=text
             )
         ]
 
-    def _open(self, item: dict[str, Any], identity: UUID) -> list[ev.HarnessEvent]:
+    def _open(
+        self, turn: _ActiveTurn, item: dict[str, Any], identity: UUID
+    ) -> list[ev.HarnessEvent]:
         """Start streaming an item Muse announced: its message, reasoning or tool call."""
-        assert self.turn_id is not None
         if item["kind"] == "agentMessage":
             stream: StreamedMessage | StreamedReasoning = StreamedMessage(
-                self.turn_id, identity, self.patterns
+                turn.turn_id, identity, self.patterns
             )
         elif item["kind"] == "reasoning":
-            stream = StreamedReasoning(self.turn_id, identity, self.patterns)
+            stream = StreamedReasoning(turn.turn_id, identity, self.patterns)
         else:
-            self._outputs[item["itemId"]] = (StreamedText(self.patterns), 0)
+            turn.outputs[item["itemId"]] = _ToolOutput(stream=StreamedText(self.patterns))
             name = _tool_name(item)
             return [
                 ev.ToolRequestedPayload(
-                    turn_id=self.turn_id,
+                    turn_id=turn.turn_id,
                     tool_id=identity,
                     tool_name=name,
                     arguments={"raw": self.redact(str(item.get("args") or ""))},
                 ),
-                ev.ToolStartedPayload(turn_id=self.turn_id, tool_id=identity, tool_name=name),
+                ev.ToolStartedPayload(turn_id=turn.turn_id, tool_id=identity, tool_name=name),
             ]
-        self._streams[item["itemId"]] = stream
+        turn.streams[item["itemId"]] = stream
         return stream.start()
 
-    def _item(self, method: str, item: dict[str, Any]) -> list[ev.HarnessEvent]:
-        assert self.turn_id is not None
-        if self.native_turn_id and item.get("turnId") != self.native_turn_id:
+    def _item(self, turn: _ActiveTurn, method: str, item: dict[str, Any]) -> list[ev.HarnessEvent]:
+        if turn.native_turn_id and item.get("turnId") != turn.native_turn_id:
             return []
         kind = item.get("kind")
-        if kind == "userMessage" and item.get("commandId") in self._steers:
+        if kind == "userMessage" and item.get("commandId") in turn.steers:
             # Delivered inside the native turn: it no longer holds the turn open.
-            self._steers.remove(cast(str, item["commandId"]))
+            turn.steers.remove(cast(str, item["commandId"]))
         item_id = item.get("itemId")
         if kind not in {"agentMessage", "reasoning", "toolCall"} or not isinstance(item_id, str):
             return []
         identity = self._id(item)
         result: list[ev.HarnessEvent] = []
-        stored = self._items.get(item_id)
+        stored = turn.items.get(item_id)
         if stored is not None and self._completed(stored):
             # Already forwarded as complete (a paged replay of a pushed item).
             return []
-        if item_id not in self._items:
-            result.extend(self._open(item, identity))
-        self._items[item_id] = item
+        if item_id not in turn.items:
+            result.extend(self._open(turn, item, identity))
+        turn.items[item_id] = item
         if method != "item/completed":
             return result
-        stream = self._streams.get(item_id)
+        stream = turn.streams.get(item_id)
         if stream is not None:
             summary = item.get("summary")
             lines: list[object] = cast(list[object], summary) if isinstance(summary, list) else []
             whole = str(item.get("text") or "") or "\n".join(str(line) for line in lines)
             result.extend(stream.complete(whole))
             if isinstance(stream, StreamedMessage):
-                self._has_message = self._has_message or bool(stream.text)
+                turn.has_message = turn.has_message or bool(stream.text)
             return result
         # A tool's streamed output ends with it; its completion says the outcome.
-        result.extend(self._output(item, self._outputs[item_id][0].complete()))
+        result.extend(self._output(turn, item, turn.outputs[item_id].stream.complete()))
         result.append(
             ev.ToolCompletedPayload(
-                turn_id=self.turn_id,
+                turn_id=turn.turn_id,
                 tool_id=identity,
                 tool_name=_tool_name(item),
                 outcome={

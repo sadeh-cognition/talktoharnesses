@@ -608,19 +608,19 @@ async def test_a_target_urlsplit_misreads_is_denied(tmp_path: Path, path: str) -
 async def test_a_hook_that_raises_denies_instead_of_forwarding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from talktoharnesses.gateway import server
+    from talktoharnesses.gateway import routes, server
 
     proxy = gateway(tmp_path)
 
     def broken(*args: object) -> None:
         raise RuntimeError("secret detail")
 
-    monkeypatch.setattr(server, "provider_route", broken)
+    monkeypatch.setattr(routes.RouteIndex, "match", broken)
     request = tunnelled("api.openai.com", "/v1/responses", "POST")
     await proxy.requestheaders(request)
     assert request.response is not None and request.response.status_code == 403
     assert json.loads(request.response.content or b"")["error"] == "gateway_error"
-    assert "provider_route" not in request.metadata
+    assert request.metadata.get("tth_route") is server._DENIED_ROUTE
     # A denial whose recording fails stays the same denial.
     monkeypatch.undo()
     proxy.config = proxy.config.model_copy(
@@ -1179,3 +1179,49 @@ async def test_non_refresh_routes_still_mask_oauth_error_codes(tmp_path: Path) -
     )
     proxy.response(inference)
     assert inference.response.json() == {"error": "provider_request_failed", "status": 400}
+
+
+async def test_x_goog_api_key_is_stripped_on_mcp_and_denied_on_general_egress(
+    tmp_path: Path,
+) -> None:
+    from tth_types.sandbox import EgressRule
+
+    auth = tmp_path / "auth.json"
+    atomic_json(auth, {"tokens": {"access_token": "real-access"}})
+    proxy = PolicyGateway(
+        GatewayConfig(
+            revision=SandboxPolicyRevision(
+                ref=SandboxPolicyRef(id=uuid4(), revision=1),
+                policy=SandboxPolicy(
+                    project_root="/repo",
+                    egress=(EgressRule(host="docs.example", path="/api", methods=("GET",)),),
+                ),
+            ),
+            kind=HarnessKind.ANTIGRAVITY,
+            seed="scope",
+            control_token="host-only",
+            split_token="split-only",
+            split_address="172.20.0.2",
+            auth_file=str(auth),
+        )
+    )
+    # MCP relay strips X-Goog-Api-Key along with other provider credential headers.
+    mcp = flow(
+        "http://tth-gateway.invalid:8080/__tth/mcp/handle/sub",
+        "POST",
+        **{"X-Goog-Api-Key": "fake-google-key", "Content-Type": "application/json"},
+    )
+    await proxy.requestheaders(mcp)
+    assert mcp.response is None
+    assert "X-Goog-Api-Key" not in mcp.request.headers
+
+    # General egress denies requests carrying X-Goog-Api-Key.
+    egress = tunnelled(
+        "docs.example",
+        "/api",
+        "GET",
+        headers=(("X-Goog-Api-Key", "fake-google-key"),),
+    )
+    await proxy.requestheaders(egress)
+    assert egress.response is not None and egress.response.status_code == 403
+    assert json.loads(egress.response.content or b"")["error"] == "service_credentials_unsupported"

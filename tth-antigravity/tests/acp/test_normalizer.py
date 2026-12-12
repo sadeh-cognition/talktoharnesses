@@ -566,7 +566,7 @@ def test_permission_action_comes_from_the_tool_calls_own_input() -> None:
     )[0]
     assert isinstance(asked, InteractionRequestedPayload)
     assert isinstance(asked.request, ApprovalRequestPayload)
-    assert asked.request.action == CommandApprovalAction(argv=(command,))
+    assert asked.request.action == CommandApprovalAction.from_shell_line(command)
     assert asked.request.command_args == (command,)
 
     # A tool call it never reported still carries no action.
@@ -722,7 +722,7 @@ def test_a_partial_approval_input_takes_the_command_the_tool_call_reported() -> 
     )[0]
     assert isinstance(asked, InteractionRequestedPayload)
     assert isinstance(asked.request, ApprovalRequestPayload)
-    assert asked.request.action == CommandApprovalAction(argv=("touch x",))
+    assert asked.request.action == CommandApprovalAction.from_shell_line("touch x")
 
 
 def test_a_zero_token_count_is_reported_not_dropped() -> None:

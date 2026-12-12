@@ -613,7 +613,7 @@ class AcpSessionNormalizer:
                 # agy's run_command input: one shell command line.
                 command_line = input_map.get("CommandLine")
                 if isinstance(command_line, str) and command_line:
-                    return CommandApprovalAction(argv=(command_line,))
+                    return CommandApprovalAction.from_shell_line(command_line)
                 file_operation = _FILE_TOOL_OPERATIONS.get(str(tool_name))
                 file_path = input_map.get("Path")
                 if file_operation is not None and isinstance(file_path, str) and file_path:
@@ -622,11 +622,11 @@ class AcpSessionNormalizer:
                     )
                 cmd = input_map.get("command")
                 if isinstance(cmd, str) and cmd:
-                    return CommandApprovalAction(argv=(cmd,))
+                    return CommandApprovalAction.from_shell_line(cmd)
                 if isinstance(cmd, list):
                     raw_cmd = cast(list[object], cmd)
                     if raw_cmd and all(isinstance(item, str) for item in raw_cmd):
-                        return CommandApprovalAction(argv=tuple(cast(list[str], raw_cmd)))
+                        return CommandApprovalAction.from_argv(tuple(cast(list[str], raw_cmd)))
                 path = input_map.get("path")
                 op_raw = input_map.get("operation")
                 if isinstance(path, str) and isinstance(op_raw, str):

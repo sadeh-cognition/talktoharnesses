@@ -28,14 +28,21 @@ from talktoharnesses.application.handoff import (
 )
 from talktoharnesses.application.persistence import (
     TERMINAL_COMMAND_STATUSES,
+    AutomaticPolicyEvaluation,
+    CancelInteractionResolution,
     ClaimedCommand,
     CommittedInteractionResolution,
+    ConversationLease,
     ConversationOwnership,
     DryRunCounts,
+    InteractionResolutionCommand,
+    LeaseStatus,
     LostLease,
+    ManualInteractionResolution,
     PruneResult,
     RecoveryAttempt,
     SwitchPreparation,
+    WorkerFence,
     merge_command_progress,
 )
 from talktoharnesses.domain.approval_matching import (
@@ -500,7 +507,7 @@ class DjangoPersistence:
         )
         if state_json is None:
             raise DomainError(
-                ErrorCode.INVALID_STATE,
+                ErrorCode.NOT_FOUND,
                 "conversation not found",
                 details={"conversation_id": str(conversation_id)},
             )
@@ -517,7 +524,7 @@ class DjangoPersistence:
         )
         if state_json is None:
             raise DomainError(
-                ErrorCode.INVALID_STATE,
+                ErrorCode.NOT_FOUND,
                 "conversation not found",
                 details={"conversation_id": str(conversation_id)},
             )
@@ -794,7 +801,7 @@ class DjangoPersistence:
         if lease_duration is not None and commands:
             locked_row = _locked_for_commit().filter(conversation_id=conversation_id).first()
             if locked_row is None:
-                raise DomainError(ErrorCode.INVALID_STATE, "conversation not found")
+                raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
             expires = _db_datetime(getattr(locked_row, "db_now", None)) + timedelta(
                 seconds=lease_duration
             )
@@ -874,7 +881,7 @@ class DjangoPersistence:
             else _locked_for_commit().filter(conversation_id=conversation_id).first()
         )
         if row is None:
-            raise DomainError(ErrorCode.INVALID_STATE, "conversation not found")
+            raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
         self._require_owner_on_row(row, worker_id, fence)
         if row.version != expected_version:
             raise _conflict(expected_version, row.version)
@@ -1012,6 +1019,383 @@ class DjangoPersistence:
         )
 
     @_db_thread
+    @_db_thread
+    async def resolve_interaction_command(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+        command: InteractionResolutionCommand,
+    ) -> CommittedInteractionResolution: ...
+
+    @transaction.atomic
+    def _resolve_interaction_command(
+        self,
+        conversation_id: UUID,
+        owner_id: str,
+        command: InteractionResolutionCommand,
+    ) -> CommittedInteractionResolution:
+        match command:
+            case AutomaticPolicyEvaluation(
+                interaction_id=iid, evaluated_at=evaluated_at, lease=lease
+            ):
+                return self._resolve_automatic_policy(
+                    conversation_id=conversation_id,
+                    owner_id=owner_id,
+                    interaction_id=iid,
+                    evaluated_at=evaluated_at,
+                    lease=lease,
+                )
+            case CancelInteractionResolution(
+                expected_version=expected_version,
+                state=state,
+                events=events,
+                answer=answer,
+                resolution_event_sequence=resolution_event_sequence,
+                lease=lease,
+            ):
+                return self._commit_explicit_interaction_resolution(
+                    conversation_id=conversation_id,
+                    owner_id=owner_id,
+                    expected_version=expected_version,
+                    state=state,
+                    events=events,
+                    answer=answer,
+                    resolution_event_sequence=resolution_event_sequence,
+                    suppress_answer_command=True,
+                    lease=lease,
+                )
+            case ManualInteractionResolution(
+                expected_version=expected_version,
+                state=state,
+                events=events,
+                answer=answer,
+                resolution_event_sequence=resolution_event_sequence,
+                create_rule=create_rule,
+                deciding_rule=deciding_rule,
+                provider_kind=provider_kind,
+                provider_request_ids=provider_request_ids,
+                mark_policy_evaluated=mark_policy_evaluated,
+                lease=lease,
+            ):
+                return self._commit_explicit_interaction_resolution(
+                    conversation_id=conversation_id,
+                    owner_id=owner_id,
+                    expected_version=expected_version,
+                    state=state,
+                    events=events,
+                    answer=answer,
+                    resolution_event_sequence=resolution_event_sequence,
+                    create_rule=create_rule,
+                    deciding_rule=deciding_rule,
+                    provider_kind=provider_kind,
+                    provider_request_ids=provider_request_ids,
+                    mark_policy_evaluated=mark_policy_evaluated,
+                    suppress_answer_command=False,
+                    lease=lease,
+                )
+
+    def _lock_interaction_for_resolution(
+        self,
+        *,
+        conversation_id: UUID,
+        owner_id: str,
+        interaction_id: UUID,
+        lease: WorkerFence | None,
+    ) -> tuple[
+        ConversationAggregate,
+        ConversationState,
+        InteractionRecord,
+        CommittedInteractionResolution | None,
+    ]:
+        row = (
+            _locked_aggregates()
+            .filter(conversation_id=conversation_id, owner_id=owner_id)
+            .only(*_COMMIT_COLUMNS, "state")
+            .first()
+        )
+        if row is None:
+            raise not_found("conversation")
+        self._require_owner_on_row(
+            row,
+            lease.worker_id if lease is not None else None,
+            lease.fence if lease is not None else None,
+        )
+        existing_data = (
+            InteractionAnswerRecord.objects.filter(interaction_id=interaction_id)
+            .values_list("data", flat=True)
+            .first()
+        )
+        if existing_data is not None:
+            stored = _load(InteractionAnswer, existing_data)
+            return (
+                row,
+                _load(ConversationState, row.state),
+                InteractionRecord(interaction_id=interaction_id),
+                CommittedInteractionResolution(
+                    answer=stored,
+                    command=None,
+                    was_first_write=False,
+                    audit=None,
+                ),
+            )
+        current_state = _load(ConversationState, row.state)
+        interaction_row = (
+            InteractionRecord.objects.select_for_update()
+            .filter(interaction_id=interaction_id)
+            .only("interaction_id", "provider_correlation", "policy_evaluated_at")
+            .first()
+        )
+        if interaction_row is None:
+            raise not_found("interaction")
+        return row, current_state, interaction_row, None
+
+    def _resolve_automatic_policy(
+        self,
+        *,
+        conversation_id: UUID,
+        owner_id: str,
+        interaction_id: UUID,
+        evaluated_at: datetime,
+        lease: WorkerFence | None,
+    ) -> CommittedInteractionResolution:
+        row, current_state, interaction_row, existing = self._lock_interaction_for_resolution(
+            conversation_id=conversation_id,
+            owner_id=owner_id,
+            interaction_id=interaction_id,
+            lease=lease,
+        )
+        if existing is not None:
+            return existing
+
+        from talktoharnesses.django.materialize import InteractionProjectionMeta
+        from talktoharnesses.django.sandbox_policies import approval_is_blocked
+
+        blocked = approval_is_blocked(current_state, interaction_id)
+        interaction = current_state.interactions.get(interaction_id)
+        if blocked:
+            matched_rule, matched_decision = None, None
+        else:
+            matched_rule, matched_decision = self._match_and_lock_automatic_rule(
+                owner_id=owner_id,
+                conversation_id=conversation_id,
+                state=current_state,
+                interaction=interaction,
+            )
+        immediate: ApprovalDecision | None = None
+        if blocked:
+            immediate = ApprovalDecision.DENY
+        elif matched_decision is ApprovalRuleDecision.ALLOW:
+            immediate = ApprovalDecision.ALLOW_ONCE
+        elif matched_decision is ApprovalRuleDecision.DENY:
+            immediate = ApprovalDecision.DENY
+        available = (
+            interaction.request.available_decisions
+            if interaction is not None and isinstance(interaction.request, ApprovalRequestPayload)
+            else ()
+        )
+        if (
+            immediate is None
+            or immediate not in available
+            or (matched_rule is None and not blocked)
+        ):
+            interaction_row.policy_evaluated_at = current_state.conversation.updated_at
+            interaction_row.save(update_fields=("policy_evaluated_at",))
+            return CommittedInteractionResolution(
+                answer=InteractionAnswer(
+                    interaction_id=interaction_id,
+                    submitted_at=evaluated_at,
+                ),
+                command=None,
+                was_first_write=False,
+                audit=None,
+            )
+
+        automatic_result = submit_interaction_answer(
+            current_state,
+            InteractionAnswer(interaction_id=interaction_id, decision=immediate),
+            now=evaluated_at,
+            automatic=True,
+        )
+        state = automatic_result.state
+        events = automatic_result.events
+        answer = state.answers[interaction_id]
+        resolution_event_sequence = events[-1].sequence
+        expected_version = current_state.conversation.version
+        if row.version != expected_version:
+            raise _conflict(expected_version, row.version)
+
+        self._commit_batch(
+            conversation_id,
+            expected_version,
+            state,
+            events,
+            worker_id=lease.worker_id if lease is not None else None,
+            fence=lease.fence if lease is not None else None,
+            locked_row=row,
+            interaction_meta=InteractionProjectionMeta(
+                interaction_id=interaction_id,
+                policy_evaluated_at=answer.submitted_at or state.conversation.updated_at,
+            ),
+        )
+        audit = self._persist_interaction_answer(
+            conversation_id=conversation_id,
+            owner_id=owner_id,
+            state=state,
+            interaction_id=interaction_id,
+            answer=answer,
+            interaction_row=interaction_row,
+            automatic=True,
+            live_rule=matched_rule,
+            provider_kind=None,
+            provider_request_ids=None,
+            resolution_event_sequence=resolution_event_sequence,
+            suppress_answer_command=False,
+        )
+        return CommittedInteractionResolution(
+            answer=answer,
+            command=None,
+            was_first_write=True,
+            audit=audit,
+            committed_state=state,
+            committed_events=tuple(events),
+        )
+
+    def _commit_explicit_interaction_resolution(
+        self,
+        *,
+        conversation_id: UUID,
+        owner_id: str,
+        expected_version: int,
+        state: ConversationState,
+        events: Sequence[ConversationEvent],
+        answer: InteractionAnswer,
+        resolution_event_sequence: int,
+        create_rule: ApprovalRule | None = None,
+        deciding_rule: ApprovalRule | None = None,
+        provider_kind: str | None = None,
+        provider_request_ids: dict[str, str] | None = None,
+        mark_policy_evaluated: bool = False,
+        suppress_answer_command: bool = False,
+        lease: WorkerFence | None = None,
+    ) -> CommittedInteractionResolution:
+        iid = answer.interaction_id
+        row, current_state, interaction_row, existing = self._lock_interaction_for_resolution(
+            conversation_id=conversation_id,
+            owner_id=owner_id,
+            interaction_id=iid,
+            lease=lease,
+        )
+        if existing is not None:
+            return existing
+
+        from talktoharnesses.django.materialize import InteractionProjectionMeta
+        from talktoharnesses.django.sandbox_policies import approval_is_blocked
+
+        blocked = approval_is_blocked(current_state, iid)
+        if blocked and answer.decision not in {
+            None,
+            ApprovalDecision.DENY,
+            ApprovalDecision.CANCEL,
+        }:
+            raise DomainError(
+                ErrorCode.SANDBOX_POLICY_DENIED, "The project command guard denied this command."
+            )
+        if row.version != expected_version:
+            raise _conflict(expected_version, row.version)
+
+        live_rule: ApprovalRule | None = None
+        if create_rule is not None:
+            locked_interaction = state.interactions.get(iid)
+            ctx = self._match_context(owner_id, conversation_id, state)
+            if (
+                create_rule.decision is not ApprovalRuleDecision.ALLOW
+                or answer.decision is not ApprovalDecision.ALLOW_ONCE
+                or not rule_matches_request(
+                    create_rule,
+                    action=_request_action(locked_interaction),
+                    tool_name=_request_tool_name(locked_interaction),
+                    ctx=ctx,
+                )
+            ):
+                raise DomainError(
+                    ErrorCode.INVALID_STATE,
+                    "create-and-allow rule does not match the locked interaction",
+                )
+            ApprovalRuleRecord.objects.create(
+                rule_id=create_rule.id,
+                principal_id=create_rule.principal_id,
+                decision=create_rule.decision.value,
+                scope_kind=create_rule.scope.kind,
+                scope=_json(create_rule.scope),
+                matcher_kind=create_rule.matcher.kind,
+                matcher=_json(create_rule.matcher),
+                created_at=create_rule.created_at,
+                updated_at=create_rule.updated_at,
+            )
+            live_rule = create_rule
+        elif deciding_rule is not None:
+            rule_row = (
+                ApprovalRuleRecord.objects.select_for_update()
+                .filter(rule_id=deciding_rule.id, principal_id=owner_id)
+                .first()
+            )
+            if rule_row is None:
+                raise not_found("approval rule")
+            live_rule = _rule_domain_from_row(rule_row)
+
+        evaluated_at = (
+            answer.submitted_at or state.conversation.updated_at if mark_policy_evaluated else None
+        )
+        if events:
+            self._commit_batch(
+                conversation_id,
+                expected_version,
+                state,
+                events,
+                worker_id=lease.worker_id if lease is not None else None,
+                fence=lease.fence if lease is not None else None,
+                locked_row=row,
+                interaction_meta=(
+                    InteractionProjectionMeta(interaction_id=iid, policy_evaluated_at=evaluated_at)
+                    if evaluated_at is not None
+                    else None
+                ),
+            )
+        elif mark_policy_evaluated:
+            InteractionRecord.objects.filter(interaction_id=iid).update(
+                policy_evaluated_at=state.conversation.updated_at
+            )
+            return CommittedInteractionResolution(
+                answer=answer,
+                command=None,
+                was_first_write=False,
+                audit=None,
+            )
+
+        audit = self._persist_interaction_answer(
+            conversation_id=conversation_id,
+            owner_id=owner_id,
+            state=state,
+            interaction_id=iid,
+            answer=answer,
+            interaction_row=interaction_row,
+            automatic=False,
+            live_rule=live_rule,
+            provider_kind=provider_kind,
+            provider_request_ids=provider_request_ids,
+            resolution_event_sequence=resolution_event_sequence,
+            suppress_answer_command=suppress_answer_command,
+        )
+        return CommittedInteractionResolution(
+            answer=answer,
+            command=None,
+            was_first_write=True,
+            audit=audit,
+            committed_state=state,
+            committed_events=tuple(events),
+        )
+
+    @_db_thread
     async def commit_interaction_resolution(
         self,
         conversation_id: UUID,
@@ -1057,205 +1441,45 @@ class DjangoPersistence:
         fence: int | None = None,
     ) -> CommittedInteractionResolution:
         iid = interaction_id or answer.interaction_id
-        row = (
-            _locked_aggregates()
-            .filter(conversation_id=conversation_id, owner_id=owner_id)
-            .only(*_COMMIT_COLUMNS, "state")
-            .first()
-        )
-        if row is None:
-            raise not_found("conversation")
-        self._require_owner_on_row(row, worker_id, fence)
-        existing_data = (
-            InteractionAnswerRecord.objects.filter(interaction_id=iid)
-            .values_list("data", flat=True)
-            .first()
-        )
-        if existing_data is not None:
-            stored = _load(InteractionAnswer, existing_data)
-            return CommittedInteractionResolution(
-                answer=stored,
-                command=None,
-                was_first_write=False,
-                audit=None,
-            )
-
-        current_state = _load(ConversationState, row.state)
-        interaction_row = (
-            InteractionRecord.objects.select_for_update()
-            .filter(interaction_id=iid)
-            .only("interaction_id", "provider_correlation", "policy_evaluated_at")
-            .first()
-        )
-        if interaction_row is None:
-            raise not_found("interaction")
-
-        from talktoharnesses.django.sandbox_policies import approval_is_blocked
-
-        blocked = approval_is_blocked(current_state, iid)
-        if (
-            blocked
-            and not automatic
-            and answer.decision
-            not in {
-                None,
-                ApprovalDecision.DENY,
-                ApprovalDecision.CANCEL,
-            }
-        ):
-            raise DomainError(
-                ErrorCode.SANDBOX_POLICY_DENIED, "The project command guard denied this command."
-            )
-        live_rule: ApprovalRule | None = None
+        try:
+            lease = WorkerFence.from_optional(worker_id, fence)
+        except ValueError as exc:
+            raise _stale_owner(conversation_id=conversation_id) from exc
+        command: InteractionResolutionCommand
         if automatic:
-            interaction = current_state.interactions.get(iid)
-            if blocked:
-                matched_rule, matched_decision = None, None
-            else:
-                matched_rule, matched_decision = self._match_and_lock_automatic_rule(
-                    owner_id=owner_id,
-                    conversation_id=conversation_id,
-                    state=current_state,
-                    interaction=interaction,
-                )
-            immediate = None
-            if blocked:
-                immediate = ApprovalDecision.DENY
-            elif matched_decision is ApprovalRuleDecision.ALLOW:
-                immediate = ApprovalDecision.ALLOW_ONCE
-            elif matched_decision is ApprovalRuleDecision.DENY:
-                immediate = ApprovalDecision.DENY
-            available = (
-                interaction.request.available_decisions
-                if interaction is not None
-                and isinstance(interaction.request, ApprovalRequestPayload)
-                else ()
+            command = AutomaticPolicyEvaluation(
+                interaction_id=iid,
+                evaluated_at=answer.submitted_at or state.conversation.updated_at,
+                lease=lease,
             )
-            if (
-                immediate is None
-                or immediate not in available
-                or (matched_rule is None and not blocked)
-            ):
-                interaction_row.policy_evaluated_at = current_state.conversation.updated_at
-                interaction_row.save(update_fields=("policy_evaluated_at",))
-                return CommittedInteractionResolution(
-                    answer=answer,
-                    command=None,
-                    was_first_write=False,
-                    audit=None,
-                )
-            live_rule = matched_rule
-            automatic_result = submit_interaction_answer(
-                current_state,
-                InteractionAnswer(interaction_id=iid, decision=immediate),
-                now=answer.submitted_at or state.conversation.updated_at,
-                automatic=True,
+        elif suppress_answer_command:
+            command = CancelInteractionResolution(
+                expected_version=expected_version,
+                state=state,
+                events=events,
+                answer=answer
+                if answer.interaction_id == iid
+                else answer.model_copy(update={"interaction_id": iid}),
+                resolution_event_sequence=resolution_event_sequence,
+                lease=lease,
             )
-            state = automatic_result.state
-            events = automatic_result.events
-            answer = state.answers[iid]
-            resolution_event_sequence = events[-1].sequence
-            expected_version = current_state.conversation.version
-
-        if row.version != expected_version:
-            raise _conflict(expected_version, row.version)
-
-        if create_rule is not None:
-            ApprovalRuleRecord.objects.create(
-                rule_id=create_rule.id,
-                principal_id=create_rule.principal_id,
-                decision=create_rule.decision.value,
-                scope_kind=create_rule.scope.kind,
-                scope=_json(create_rule.scope),
-                matcher_kind=create_rule.matcher.kind,
-                matcher=_json(create_rule.matcher),
-                created_at=create_rule.created_at,
-                updated_at=create_rule.updated_at,
+        else:
+            command = ManualInteractionResolution(
+                expected_version=expected_version,
+                state=state,
+                events=events,
+                answer=answer
+                if answer.interaction_id == iid
+                else answer.model_copy(update={"interaction_id": iid}),
+                resolution_event_sequence=resolution_event_sequence,
+                create_rule=create_rule,
+                deciding_rule=deciding_rule,
+                provider_kind=provider_kind,
+                provider_request_ids=provider_request_ids,
+                mark_policy_evaluated=mark_policy_evaluated,
+                lease=lease,
             )
-            live_rule = create_rule
-        elif not automatic and deciding_rule is not None:
-            rule_row = (
-                ApprovalRuleRecord.objects.select_for_update()
-                .filter(rule_id=deciding_rule.id, principal_id=owner_id)
-                .first()
-            )
-            if rule_row is None:
-                raise not_found("approval rule")
-            live_rule = _rule_domain_from_row(rule_row)
-
-        locked_interaction = state.interactions.get(iid)
-        if create_rule is not None:
-            ctx = self._match_context(owner_id, conversation_id, state)
-            if (
-                create_rule.decision is not ApprovalRuleDecision.ALLOW
-                or answer.decision is not ApprovalDecision.ALLOW_ONCE
-                or not rule_matches_request(
-                    create_rule,
-                    action=_request_action(locked_interaction),
-                    tool_name=_request_tool_name(locked_interaction),
-                    ctx=ctx,
-                )
-            ):
-                raise DomainError(
-                    ErrorCode.INVALID_STATE,
-                    "create-and-allow rule does not match the locked interaction",
-                )
-
-        from talktoharnesses.django.materialize import InteractionProjectionMeta
-
-        evaluated_at = (
-            answer.submitted_at or state.conversation.updated_at
-            if (mark_policy_evaluated or automatic)
-            else None
-        )
-        if events:
-            self._commit_batch(
-                conversation_id,
-                expected_version,
-                state,
-                events,
-                worker_id=worker_id,
-                fence=fence,
-                locked_row=row,
-                interaction_meta=(
-                    InteractionProjectionMeta(interaction_id=iid, policy_evaluated_at=evaluated_at)
-                    if evaluated_at is not None
-                    else None
-                ),
-            )
-        elif mark_policy_evaluated:
-            InteractionRecord.objects.filter(interaction_id=iid).update(
-                policy_evaluated_at=state.conversation.updated_at
-            )
-            return CommittedInteractionResolution(
-                answer=answer,
-                command=None,
-                was_first_write=False,
-                audit=None,
-            )
-
-        audit = self._persist_interaction_answer(
-            conversation_id=conversation_id,
-            owner_id=owner_id,
-            state=state,
-            interaction_id=iid,
-            answer=answer,
-            interaction_row=interaction_row,
-            automatic=automatic,
-            live_rule=live_rule,
-            provider_kind=provider_kind,
-            provider_request_ids=provider_request_ids,
-            resolution_event_sequence=resolution_event_sequence,
-            suppress_answer_command=suppress_answer_command,
-        )
-        return CommittedInteractionResolution(
-            answer=answer,
-            command=None,
-            was_first_write=True,
-            audit=audit,
-            committed_state=state,
-            committed_events=tuple(events),
-        )
+        return self._resolve_interaction_command(conversation_id, owner_id, command)
 
     @staticmethod
     def _match_context(
@@ -2460,19 +2684,21 @@ class DjangoPersistence:
         worker_id: str | None,
         fence: int | None,
     ) -> None:
-        if worker_id is None and fence is None:
+        try:
+            required = WorkerFence.from_optional(worker_id, fence)
+        except ValueError as exc:
+            raise _stale_owner(conversation_id=row.conversation_id) from exc
+        if required is None:
             return
-        if worker_id is None or fence is None:
-            raise _stale_owner(conversation_id=row.conversation_id)
         # Rows from ``_locked_aggregates`` carry the clock of their own read.
         db_now = getattr(row, "db_now", None)
         now = _db_datetime(db_now) if db_now is not None else _db_now()
-        if (
-            row.runtime_worker_id != worker_id
-            or row.runtime_fence != fence
-            or row.runtime_lease_expires_at is None
-            or row.runtime_lease_expires_at < now
-        ):
+        lease = ConversationLease(
+            worker_id=row.runtime_worker_id,
+            fence=int(row.runtime_fence),
+            expires_at=row.runtime_lease_expires_at,
+        )
+        if not lease.matches(required, now):
             raise _stale_owner(conversation_id=row.conversation_id)
 
     def _require_conversation_owner(
@@ -2483,7 +2709,7 @@ class DjangoPersistence:
     ) -> ConversationAggregate:
         row = _locked_leases().filter(conversation_id=conversation_id).first()
         if row is None:
-            raise DomainError(ErrorCode.INVALID_STATE, "conversation not found")
+            raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
         self._require_owner_on_row(row, worker_id, fence)
         return row
 
@@ -2518,18 +2744,15 @@ class DjangoPersistence:
         updated_rows: list[ConversationAggregate] = []
         candidates: list[tuple[ConversationAggregate, bool]] = []
         for row in rows:
-            live_other = (
-                row.runtime_worker_id is not None
-                and row.runtime_worker_id != worker_id
-                and row.runtime_lease_expires_at is not None
-                and row.runtime_lease_expires_at >= now
+            lease = ConversationLease(
+                worker_id=row.runtime_worker_id,
+                fence=int(row.runtime_fence),
+                expires_at=row.runtime_lease_expires_at,
             )
-            if live_other:
+            status = lease.classify(worker_id, now)
+            if status is LeaseStatus.HELD_BY_OTHER:
                 continue
-            same_worker = row.runtime_worker_id == worker_id and (
-                row.runtime_lease_expires_at is None or row.runtime_lease_expires_at >= now
-            )
-            if same_worker:
+            if status is LeaseStatus.HELD_BY_SELF:
                 fence = int(row.runtime_fence)
                 row.runtime_worker_id = worker_id
                 row.runtime_fence = fence
@@ -2537,12 +2760,7 @@ class DjangoPersistence:
                 fences[row.conversation_id] = fence
                 updated_rows.append(row)
                 continue
-            taking_over = (
-                row.runtime_worker_id is not None
-                and row.runtime_worker_id != worker_id
-                and (row.runtime_lease_expires_at is None or row.runtime_lease_expires_at < now)
-            )
-            candidates.append((row, taking_over))
+            candidates.append((row, status is LeaseStatus.EXPIRED_TAKEOVER))
 
         if candidates:
             candidate_ids = [row.conversation_id for row, _ in candidates]
@@ -2762,12 +2980,12 @@ class DjangoPersistence:
         taken: list[tuple[ConversationAggregate, UUID]] = []
         missing_binding_rows: list[ConversationAggregate] = []
         for row in rows:
-            if (
-                row.runtime_worker_id is not None
-                and row.runtime_worker_id != worker_id
-                and row.runtime_lease_expires_at is not None
-                and row.runtime_lease_expires_at >= now
-            ):
+            lease = ConversationLease(
+                worker_id=row.runtime_worker_id,
+                fence=int(row.runtime_fence),
+                expires_at=row.runtime_lease_expires_at,
+            )
+            if lease.classify(worker_id, now) is LeaseStatus.HELD_BY_OTHER:
                 continue
             binding_id = cast(UUID | None, getattr(row, "active_binding_id", None))
             if binding_id is None:
@@ -2885,7 +3103,12 @@ class DjangoPersistence:
         lost: list[LostLease] = []
         renewed: list[UUID] = []
         for conversation_id, fence, expires_at, _ in rows:
-            if expires_at is None or expires_at < now:
+            lease = ConversationLease(
+                worker_id=worker_id,
+                fence=int(fence),
+                expires_at=expires_at,
+            )
+            if not lease.is_live(now):
                 lost.append(LostLease(conversation_id=conversation_id, fence=int(fence)))
             else:
                 renewed.append(conversation_id)
@@ -2931,7 +3154,7 @@ class DjangoPersistence:
     ) -> None:
         row = _locked_leases().filter(conversation_id=conversation_id).first()
         if row is None:
-            raise DomainError(ErrorCode.INVALID_STATE, "conversation not found")
+            raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
         self._require_owner_on_row(row, worker_id, fence)
         row.runtime_worker_id = None
         row.runtime_lease_expires_at = None

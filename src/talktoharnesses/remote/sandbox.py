@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 import httpx
 from pydantic import BaseModel
@@ -49,6 +49,7 @@ from talktoharnesses.remote.sandbox_auth import HostCredentials as HostCredentia
 from talktoharnesses.remote.sandbox_mounts import MountedPath, resolve_mount
 from talktoharnesses.remote.sandbox_sessions import SPLIT_PORT as _CONTAINER_PORT
 from talktoharnesses.remote.sandbox_sessions import health_field, require_no_sessions
+from talktoharnesses.remote.sandbox_specs import HARNESS_SANDBOX_SPECS
 from talktoharnesses.remote.sandbox_workspace import TOOLCHAIN_ENV as TOOLCHAIN_ENV
 from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupFailed as WorkspaceSetupFailed
 from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupOutcome as WorkspaceSetupOutcome
@@ -58,34 +59,21 @@ from talktoharnesses.remote.workspace_preparation import WorkspacePreparation
 logger = logging.getLogger(__name__)
 
 DEFAULT_PORTS: dict[HarnessKind, int] = {
-    HarnessKind.GROK: 8111,
-    HarnessKind.CURSOR: 8112,
-    HarnessKind.CODEX: 8113,
-    HarnessKind.CLAUDE: 8114,
-    HarnessKind.OPENCODE: 8115,
-    HarnessKind.PRIME_AGENT: 8116,
-    HarnessKind.MUSE: 8117,
-    HarnessKind.ANTIGRAVITY: 8118,
+    kind: spec.default_port for kind, spec in HARNESS_SANDBOX_SPECS.items()
 }
 
 # Host credential sources. Scoped sandboxes receive opaque handles, never these values.
 DEFAULT_ENV_PASSTHROUGH: dict[HarnessKind, tuple[str, ...]] = {
-    HarnessKind.GROK: ("XAI_API_KEY",),
-    HarnessKind.CURSOR: ("CURSOR_API_KEY",),
-    HarnessKind.CODEX: ("OPENAI_API_KEY",),
-    HarnessKind.CLAUDE: ("ANTHROPIC_API_KEY",),
-    HarnessKind.OPENCODE: ("OPENCODE_API_KEY",),
-    HarnessKind.PRIME_AGENT: (),
-    HarnessKind.MUSE: ("META_API_KEY",),
-    # agy authenticates with it only when no Google login was seeded.
-    HarnessKind.ANTIGRAVITY: ("GEMINI_API_KEY",),
+    kind: spec.default_env_passthrough for kind, spec in HARNESS_SANDBOX_SPECS.items()
 }
 
 # Kinds whose sandboxes may start without any host credential. Unset, that is
 # OpenCode, whose free models need none (as every kind could before credentials
 # were checked); a value, even blank, replaces the default.
 CREDENTIAL_OPTIONAL_ENV = "TTH_SANDBOX_CREDENTIAL_OPTIONAL"
-DEFAULT_CREDENTIAL_OPTIONAL = frozenset({HarnessKind.OPENCODE})
+DEFAULT_CREDENTIAL_OPTIONAL = frozenset(
+    kind for kind, spec in HARNESS_SANDBOX_SPECS.items() if spec.credential_optional
+)
 
 # An operator-only split test/embedding hook a kind may pass through: a Python
 # import path, not a credential.
@@ -107,15 +95,140 @@ def _split_port_env(kind: HarnessKind) -> str:
 
 
 def security_options(kind: HarnessKind) -> list[str]:
-    options = ["no-new-privileges:true"]
-    if kind is HarnessKind.CODEX:
-        # Codex runs its own nested sandbox (Landlock + seccomp), and
-        # installing those syscall filters is blocked by Docker's default
-        # seccomp profile. Only the seccomp layer is relaxed, only for this
-        # kind; no-new-privileges, cap_drop=ALL, and the pids/memory limits
-        # still apply.
-        options.append("seccomp=unconfined")
-    return options
+    return ["no-new-privileges:true", *HARNESS_SANDBOX_SPECS[kind].extra_security_opts]
+
+
+@dataclass(frozen=True, slots=True)
+class BindMountSpec:
+    target: str
+    source: str
+    read_only: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ContainerSpec:
+    """Single source of truth for creating and matching a split container."""
+
+    image: str
+    name: str
+    environment: Mapping[str, str]
+    volumes: Mapping[str, str]
+    binds: tuple[BindMountSpec, ...]
+    security_opts: tuple[str, ...]
+    pids_limit: int
+    memory_limit: int
+    checked_env_keys: frozenset[str] | None = None
+    ports: Mapping[str, tuple[str, int]] | None = None
+    network: str | None = None
+    network_disabled: bool = False
+    dns: tuple[str, ...] | None = None
+    labels: Mapping[str, str] | None = None
+    exact_mounts: bool = False
+    check_bind_rw: bool = False
+
+    def to_run_kwargs(
+        self,
+        mount_type: Any,
+        bind_builder: Any,
+    ) -> dict[str, Any]:
+        mounts: list[Any] = [
+            mount_type(target=target, source=volume_name, type="volume")
+            for target, volume_name in self.volumes.items()
+        ]
+        for bind in self.binds:
+            mounts.append(
+                bind_builder(mount_type, bind.target, bind.source, read_only=bind.read_only)
+            )
+        kwargs: dict[str, Any] = {
+            "name": self.name,
+            "detach": True,
+            "init": True,
+            "restart_policy": {"Name": "unless-stopped"},
+            "mounts": mounts,
+            "environment": dict(self.environment),
+            "cap_drop": ["ALL"],
+            "security_opt": list(self.security_opts),
+            "pids_limit": self.pids_limit,
+            "mem_limit": self.memory_limit,
+        }
+        if self.ports is not None:
+            kwargs["ports"] = dict(self.ports)
+        if self.network is not None:
+            kwargs["network"] = self.network
+        if self.network_disabled:
+            kwargs["network_disabled"] = True
+        if self.dns is not None:
+            kwargs["dns"] = list(self.dns)
+        if self.labels is not None:
+            kwargs["labels"] = dict(self.labels)
+        return kwargs
+
+    def matches(self, container: Any) -> bool:
+        tags = list(getattr(container.image, "tags", []) or [])
+        if self.image not in tags:
+            return False
+        attrs: dict[str, Any] = container.attrs
+        actual_env = docker_ops.image_environment(attrs.get("Config"))
+        if self.checked_env_keys is not None:
+            if any(
+                actual_env.get(key) != self.environment.get(key) for key in self.checked_env_keys
+            ):
+                return False
+        elif any(actual_env.get(key) != value for key, value in self.environment.items()):
+            return False
+
+        host_config: dict[str, Any] = attrs.get("HostConfig", {})
+        if set(host_config.get("SecurityOpt", [])) != set(self.security_opts):
+            return False
+        if host_config.get("PidsLimit") != self.pids_limit:
+            return False
+        if host_config.get("Memory") != self.memory_limit:
+            return False
+
+        if self.ports is not None:
+            port_bindings = host_config.get("PortBindings", {})
+            for container_port, (host_ip, host_port) in self.ports.items():
+                bindings = cast(object, port_bindings.get(container_port))
+                if not isinstance(bindings, list) or not bindings:
+                    return False
+                first = cast(object, bindings[0])
+                if not isinstance(first, dict):
+                    return False
+                binding = cast(dict[str, Any], first)
+                if binding.get("HostIp") != host_ip or binding.get("HostPort") != str(host_port):
+                    return False
+        elif host_config.get("PortBindings"):
+            return False
+
+        if self.network_disabled:
+            extra_hosts = cast("list[str]", host_config.get("ExtraHosts") or [])
+            if extra_hosts or host_config.get("NetworkMode") != "none":
+                return False
+        if self.network is not None:
+            if set(attrs["NetworkSettings"]["Networks"]) != {self.network}:
+                return False
+            if set(host_config.get("CapDrop", [])) != {"ALL"}:
+                return False
+        if self.dns is not None and host_config.get("Dns") != list(self.dns):
+            return False
+
+        actual_mounts = {mount.get("Destination"): mount for mount in attrs.get("Mounts", [])}
+        expected_targets = {*self.volumes, *(bind.target for bind in self.binds)}
+        if self.exact_mounts and set(actual_mounts) != expected_targets:
+            return False
+        for target, volume_name in self.volumes.items():
+            mount = actual_mounts.get(target)
+            if mount is None or mount.get("Name") != volume_name:
+                return False
+            if not self.exact_mounts and mount.get("Type") != "volume":
+                return False
+        for bind in self.binds:
+            mount = actual_mounts.get(bind.target)
+            if mount is None or mount.get("Type") != "bind":
+                return False
+            if self.check_bind_rw and mount.get("RW") != (not bind.read_only):
+                return False
+        return True
 
 
 # Every harness sandbox's pids limit unless TTH_SANDBOX_PIDS_LIMIT sets one.
@@ -275,9 +388,11 @@ class SandboxConfig(BaseModel):
         names = tuple(
             name for name in self.env_passthrough.get(kind, ()) if name != SPLIT_ADAPTER_FACTORY_ENV
         )
+        resolved = self.resolved_auth_file(kind, environ)
         return HostCredentials(
             kind=kind,
-            auth_file=self.auth_file(kind, environ),
+            auth_file=resolved.path if resolved is not None else None,
+            auth_file_source=resolved.source if resolved is not None else None,
             api_keys={name: value for name in names if (value := environ.get(name, "").strip())},
             api_key_variables=names,
             default_auth_file=sandbox_auth.default_auth_file(
@@ -286,21 +401,33 @@ class SandboxConfig(BaseModel):
             optional=kind in self.credential_optional,
         )
 
+    def resolved_auth_file(
+        self, kind: HarnessKind, environ: Mapping[str, str]
+    ) -> sandbox_auth.ResolvedAuthFile | None:
+        """``kind``'s login file together with its provenance."""
+        configured = self.auth_files.get(kind)
+        if configured is not None:
+            return sandbox_auth.ResolvedAuthFile(configured, "configured_file")
+        spec = sandbox_auth.AUTH_FILE_DEFAULTS[kind]
+        if self.login_file_configured(kind, environ):
+            path = sandbox_auth.auth_file_from_env(environ, spec)
+            return (
+                sandbox_auth.ResolvedAuthFile(path, "configured_file") if path is not None else None
+            )
+        managed = self.managed_logins()
+        if managed is not None and managed.exists(kind):
+            return sandbox_auth.ResolvedAuthFile(str(managed.file(kind)), "managed_login")
+        path = sandbox_auth.auth_file_from_env(environ, spec)
+        return sandbox_auth.ResolvedAuthFile(path, "host_login") if path is not None else None
+
     def auth_file(self, kind: HarnessKind, environ: Mapping[str, str]) -> str | None:
         """``kind``'s login file: the one configured at startup, else the login
         made through the API, else as ``environ`` resolves it now, so a login
         created or deleted needs no proxy restart. Setting the kind's variable,
         even blank, rules out the other two.
         """
-        configured = self.auth_files.get(kind)
-        if configured is not None:
-            return configured
-        spec = sandbox_auth.AUTH_FILE_DEFAULTS[kind]
-        if not self.login_file_configured(kind, environ):
-            managed = self.managed_logins()
-            if managed is not None and managed.exists(kind):
-                return str(managed.file(kind))
-        return sandbox_auth.auth_file_from_env(environ, spec)
+        resolved = self.resolved_auth_file(kind, environ)
+        return resolved.path if resolved is not None else None
 
     def login_file_configured(self, kind: HarnessKind, environ: Mapping[str, str]) -> bool:
         """Whether the operator fixed ``kind``'s login file with its
@@ -428,6 +555,9 @@ class SplitEndpoint:
     loopback_alias: str | None = None
 
 
+SandboxRecordStatus = Literal["preparing", "ready", "failed"]
+
+
 class SandboxRecordData(BaseModel):
     """One sandbox the proxy has spawned, as persisted in the sandbox store."""
 
@@ -438,7 +568,7 @@ class SandboxRecordData(BaseModel):
     host_port: int
     base_url: str
     split_token: str
-    status: str  # "preparing" | "ready" | "failed"
+    status: SandboxRecordStatus
     created_at: datetime
     updated_at: datetime
     last_ready_at: datetime | None = None
@@ -812,6 +942,33 @@ class SandboxManager:
         }
         return environment
 
+    def _container_spec(
+        self,
+        kind: HarnessKind,
+        *,
+        image: str,
+        name: str,
+        environment: dict[str, str],
+    ) -> ContainerSpec:
+        return ContainerSpec(
+            image=image,
+            name=name,
+            environment=environment,
+            checked_env_keys=frozenset(
+                {*_MANAGED_ENV_KEYS, *self.config.env_passthrough.get(kind, ())}
+            ),
+            volumes={"/home/agent": f"{name}-home", "/data": f"{name}-data"},
+            binds=tuple(
+                BindMountSpec(target=str(Path(root)), source=str(Path(root)))
+                for root in self._mount_roots()
+            ),
+            ports={f"{_CONTAINER_PORT}/tcp": ("127.0.0.1", self._port_for(kind))},
+            network_disabled=True,
+            security_opts=tuple(security_options(kind)),
+            pids_limit=self.config.pids_limit,
+            memory_limit=self.config.memory_limit,
+        )
+
     def _container_matches(
         self,
         container: Any,
@@ -821,63 +978,9 @@ class SandboxManager:
         name: str,
         environment: dict[str, str],
     ) -> bool:
-        tags = list(getattr(container.image, "tags", []) or [])
-        if image not in tags:
-            return False
-
-        attrs: dict[str, Any] = container.attrs
-        actual_environment = docker_ops.image_environment(attrs.get("Config"))
-        managed_environment = {
-            *_MANAGED_ENV_KEYS,
-            *self.config.env_passthrough.get(kind, ()),
-        }
-        if any(
-            actual_environment.get(env_name) != environment.get(env_name)
-            for env_name in managed_environment
-        ):
-            return False
-
-        bindings = cast(
-            object,
-            attrs.get("HostConfig", {}).get("PortBindings", {}).get(f"{_CONTAINER_PORT}/tcp"),
+        return self._container_spec(kind, image=image, name=name, environment=environment).matches(
+            container
         )
-        if not isinstance(bindings, list) or not bindings:
-            return False
-        first_binding = cast(object, bindings[0])
-        if not isinstance(first_binding, dict):
-            return False
-        binding = cast(dict[str, Any], first_binding)
-        if binding.get("HostIp") != "127.0.0.1" or binding.get("HostPort") != str(
-            self._port_for(kind)
-        ):
-            return False
-
-        actual_security_options = attrs.get("HostConfig", {}).get("SecurityOpt", [])
-        if set(actual_security_options) != set(security_options(kind)):
-            return False
-        if attrs.get("HostConfig", {}).get("PidsLimit") != self.config.pids_limit:
-            return False
-        if attrs.get("HostConfig", {}).get("Memory") != self.config.memory_limit:
-            return False
-
-        extra_hosts = cast("list[str]", attrs.get("HostConfig", {}).get("ExtraHosts") or [])
-        if extra_hosts or attrs.get("HostConfig", {}).get("NetworkMode") != "none":
-            return False
-
-        actual_mounts = {mount.get("Destination"): mount for mount in attrs.get("Mounts", [])}
-        expected_volumes = {
-            "/home/agent": f"{name}-home",
-            "/data": f"{name}-data",
-        }
-        for target, volume_name in expected_volumes.items():
-            mount = actual_mounts.get(target)
-            if mount is None or mount.get("Type") != "volume" or mount.get("Name") != volume_name:
-                return False
-        for root in self._mount_roots():
-            mount = actual_mounts.get(str(Path(root)))
-            if mount is None or mount.get("Type") != "bind":
-                return False
-        return True
 
     def _docker_client(self, kind: HarnessKind | None) -> Any:
         """``kind`` names the sandbox in failures; ``None`` for work shared by every kind."""
@@ -1007,32 +1110,8 @@ class SandboxManager:
         image: str,
         environment: dict[str, str],
     ) -> None:
-        mounts: list[Any] = [
-            mount_type(target="/home/agent", source=f"{name}-home", type="volume"),
-            mount_type(target="/data", source=f"{name}-data", type="volume"),
-        ]
-        for root in self._mount_roots():
-            # Identical container path: harness configs and git worktrees
-            # embed absolute host paths.
-            host_path = str(Path(root))
-            mounts.append(self._bind(mount_type, host_path, host_path))
-        client.containers.run(
-            image,
-            name=name,
-            detach=True,
-            init=True,
-            restart_policy={"Name": "unless-stopped"},
-            ports={f"{_CONTAINER_PORT}/tcp": ("127.0.0.1", self._port_for(kind))},
-            mounts=mounts,
-            environment=environment,
-            # Lets containers reach a collector on the host at the
-            # host.docker.internal endpoint _environment injects.
-            network_disabled=True,
-            cap_drop=["ALL"],
-            security_opt=security_options(kind),
-            pids_limit=self.config.pids_limit,
-            mem_limit=self.config.memory_limit,
-        )
+        spec = self._container_spec(kind, image=image, name=name, environment=environment)
+        client.containers.run(spec.image, **spec.to_run_kwargs(mount_type, self._bind))
 
     async def _wait_healthy(self, kind: HarnessKind, base_url: str) -> None:
         deadline = asyncio.get_running_loop().time() + self.config.health_timeout

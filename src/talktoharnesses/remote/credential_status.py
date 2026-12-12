@@ -8,12 +8,12 @@ one to fail.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 from tth_types.credentials import (
     CredentialReason,
     CredentialSource,
-    CredentialState,
     CredentialStatus,
 )
 from tth_types.enums import ErrorCode, HarnessKind
@@ -26,6 +26,24 @@ from talktoharnesses.remote.sandbox_auth import AUTH_FILE_DEFAULTS, HostCredenti
 __all__ = ["credential_statuses"]
 
 
+@dataclass(frozen=True, slots=True)
+class _Authenticated:
+    source: CredentialSource
+
+
+@dataclass(frozen=True, slots=True)
+class _Unauthenticated:
+    problem: DomainError
+
+
+@dataclass(frozen=True, slots=True)
+class _Unsupported:
+    source: CredentialSource
+
+
+_CredentialOutcome = _Authenticated | _Unauthenticated | _Unsupported
+
+
 def credential_statuses(
     config: SandboxConfig, environ: Mapping[str, str]
 ) -> tuple[CredentialStatus, ...]:
@@ -34,55 +52,52 @@ def credential_statuses(
     return tuple(_status(config, kind, environ) for kind in HarnessKind)
 
 
+def _evaluate(kind: HarnessKind, credentials: HostCredentials) -> _CredentialOutcome:
+    problem = credentials.problem()
+    if problem is not None:
+        return _Unauthenticated(problem)
+    resolved = credentials.resolved_auth_file
+    if resolved is None and not credentials.api_keys:
+        # A kind that may start without a credential still reports having none.
+        return _Unauthenticated(credentials.missing())
+    if credentials.api_keys:
+        try:
+            _read_api_keys(kind, credentials.api_keys)
+        except ValueError:
+            return _Unsupported("api_key")
+    if resolved is not None:
+        try:
+            _read(kind, credentials)
+        except MissingLogin:
+            return _Unauthenticated(credentials.missing())
+        except (OSError, ValueError):
+            return _Unsupported(resolved.source)
+        return _Authenticated("api_key" if credentials.api_keys else resolved.source)
+    return _Authenticated("api_key")
+
+
 def _status(
     config: SandboxConfig, kind: HarnessKind, environ: Mapping[str, str]
 ) -> CredentialStatus:
     credentials = config.host_credentials(kind, environ)
     spec = AUTH_FILE_DEFAULTS[kind]
-    configured = config.login_file_configured(kind, environ)
     managed = config.managed_logins()
     has_managed_login = managed is not None and managed.exists(kind)
-    file_source: CredentialSource = "host_login"
-    if configured:
-        file_source = "configured_file"
-    elif managed is not None and credentials.auth_file == str(managed.file(kind)):
-        file_source = "managed_login"
-    source: CredentialSource | None = None
-    unsupported = False
-    problem = credentials.problem()
-    if problem is None and not credentials.auth_file and not credentials.api_keys:
-        # A kind that may start without a credential still reports having none.
-        problem = credentials.missing()
-    elif problem is None:
-        try:
-            if credentials.api_keys:
-                _read_api_keys(kind, credentials.api_keys)
-        except ValueError:
-            unsupported = True
-            source = "api_key"
-        else:
-            if credentials.auth_file:
-                try:
-                    _read(kind, credentials)
-                except MissingLogin:
-                    problem = credentials.missing()
-                except (OSError, ValueError):
-                    unsupported = True
-                    source = file_source
-                else:
-                    source = "api_key" if credentials.api_keys else file_source
-            else:
-                source = "api_key"
-    state: CredentialState = "authenticated" if source else "unauthenticated"
-    reason: CredentialReason | None = None
-    message: str | None = None
-    if unsupported:
-        state = "unknown"
-        reason = "unsupported_login"
-        message = public_message(ErrorCode.CREDENTIAL_PROXY_UNSUPPORTED)
-    elif problem is not None:
-        reason = _reason(problem)
-        message = public_message(problem.code, details=problem.details)
+    outcome = _evaluate(kind, credentials)
+    match outcome:
+        case _Authenticated(source=source):
+            state = "authenticated"
+            reason: CredentialReason | None = None
+            message: str | None = None
+        case _Unsupported(source=source):
+            state = "unknown"
+            reason = "unsupported_login"
+            message = public_message(ErrorCode.CREDENTIAL_PROXY_UNSUPPORTED)
+        case _Unauthenticated(problem=problem):
+            state = "unauthenticated"
+            source = None
+            reason = _reason(problem)
+            message = public_message(problem.code, details=problem.details)
     return CredentialStatus(
         kind=kind,
         state=state,

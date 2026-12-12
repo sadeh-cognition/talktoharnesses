@@ -10,6 +10,7 @@ import signal
 import sys
 import time
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 from typing import Any, cast
 from uuid import UUID
 
@@ -28,6 +29,11 @@ from tth_opencode.shared.redaction import StreamingTextRedactor
 STDERR_RETENTION_BYTES = 10 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class _ForcedTermination:
+    reason: str | None = None
 
 
 class ProcessHandle:
@@ -63,7 +69,7 @@ class ProcessHandle:
         self._events_consumer_taken = False
         self._shutdown_task: asyncio.Task[None] | None = None
         self._tree_terminated = False
-        self._forced = False
+        self._forced: _ForcedTermination | None = None
         self._exit_code: int | None = None
         self._exit_event = asyncio.Event()
         self._last_stdout_at = time.monotonic()
@@ -98,11 +104,11 @@ class ProcessHandle:
 
     @property
     def forced(self) -> bool:
-        return self._forced
+        return self._forced is not None
 
     @property
     def forced_reason(self) -> str | None:
-        return getattr(self, "_forced_reason", None)
+        return self._forced.reason if self._forced is not None else None
 
     @property
     def stderr_truncated(self) -> bool:
@@ -191,8 +197,7 @@ class ProcessHandle:
     async def force_terminate(self, *, reason: str | None = "forced") -> None:
         if not self._tree_terminated:
             if self._process.returncode is None:
-                self._forced = True
-                self._forced_reason = reason
+                self._forced = _ForcedTermination(reason)
             if self._shutdown_task is not None:
                 await self._kill_tree(hard=True)
         await self.shutdown(timeout=self._policy.terminate_escalation + 1)
@@ -220,7 +225,7 @@ class ProcessHandle:
     async def _shutdown(self, timeout: float) -> None:
         try:
             async with asyncio.timeout(timeout):
-                if self._process.returncode is None and self._forced:
+                if self._process.returncode is None and self._forced is not None:
                     await self._kill_tree()
                 elif self._process.returncode is None:
                     await self._signal_group(graceful=True)
@@ -229,16 +234,14 @@ class ProcessHandle:
                             self._process.wait(), timeout=self._policy.graceful_close_timeout
                         )
                     except TimeoutError:
-                        self._forced = True
-                        self._forced_reason = "graceful_close_timeout"
+                        self._forced = _ForcedTermination("graceful_close_timeout")
                         await self._kill_tree()
                 # Root exit does not establish that its process group/job is empty.
                 await self._kill_tree(hard=True)
                 await self.wait()
         except TimeoutError:
             if self._process.returncode is None:
-                self._forced = True
-                self._forced_reason = "shutdown_timeout"
+                self._forced = _ForcedTermination("shutdown_timeout")
                 await self._kill_tree(hard=True)
         finally:
             try:
@@ -272,11 +275,11 @@ class ProcessHandle:
         if self._exit_event.is_set():
             return
         self._exit_code = code
-        if self._forced:
+        if self._forced is not None:
             self._emit(
                 ProcessForcedTerminationEvent(
                     process_id=self.process_id,
-                    reason=getattr(self, "_forced_reason", None),
+                    reason=self._forced.reason,
                 )
             )
         else:

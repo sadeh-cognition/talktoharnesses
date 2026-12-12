@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any, Generic, Literal, TypedDict, TypeVar, cast
 from uuid import UUID, uuid4
@@ -333,6 +334,75 @@ class Command(BaseModel):
             raise ValueError(msg)
         return self
 
+    def is_ambiguous_delivery(self) -> bool:
+        """True when native delivery may have started without a settled outcome."""
+        return self.status is CommandStatus.DELIVERY_STARTED or (
+            self.status is CommandStatus.CLAIMED and self.delivery_started_at is not None
+        )
+
+    def is_terminal(self) -> bool:
+        return self.status in {
+            CommandStatus.SETTLED,
+            CommandStatus.OUTCOME_UNKNOWN,
+            CommandStatus.COALESCED,
+        }
+
+    def start_delivery(self, now: datetime, *, target_turn_id: UUID | None = None) -> Command:
+        update: dict[str, Any] = {
+            "status": CommandStatus.DELIVERY_STARTED,
+            "delivery_started_at": now,
+        }
+        if target_turn_id is not None:
+            update["target_turn_id"] = target_turn_id
+        return self.model_copy(update=update)
+
+    def mark_delivered(self, now: datetime) -> Command:
+        return self.model_copy(
+            update={
+                "status": CommandStatus.DELIVERED,
+                "delivered_at": now,
+            }
+        )
+
+    def settle(self, now: datetime, *, clear_lease: bool = True) -> Command:
+        update: dict[str, Any] = {
+            "status": CommandStatus.SETTLED,
+            "settled_at": now,
+        }
+        if clear_lease:
+            update["worker_id"] = None
+            update["lease_expires_at"] = None
+        return self.model_copy(update=update)
+
+    def release_to_accepted(self, *, clear_delivery_started: bool = False) -> Command:
+        update: dict[str, Any] = {
+            "status": CommandStatus.ACCEPTED,
+            "worker_id": None,
+            "lease_expires_at": None,
+        }
+        if clear_delivery_started:
+            update["delivery_started_at"] = None
+        return self.model_copy(update=update)
+
+    def coalesce_into(self, target_command_id: UUID, *, target_turn_id: UUID) -> Command:
+        return self.model_copy(
+            update={
+                "status": CommandStatus.COALESCED,
+                "coalesced_into_command_id": target_command_id,
+                "target_turn_id": target_turn_id,
+            }
+        )
+
+    def mark_outcome_unknown(self, *, recovery_attempt_id: UUID | None = None) -> Command:
+        return self.model_copy(
+            update={
+                "status": CommandStatus.OUTCOME_UNKNOWN,
+                "recovery_attempt_id": recovery_attempt_id,
+                "worker_id": None,
+                "lease_expires_at": None,
+            }
+        )
+
 
 # ---------------------------------------------------------------------------
 # Interactions and activities
@@ -350,6 +420,16 @@ class PendingInteraction(BaseModel):
     request: InteractionRequestPayload
     draft: dict[str, Any] | None = None
     created_at: UtcDateTime
+
+    @model_validator(mode="after")
+    def _kind_matches_request(self) -> PendingInteraction:
+        if self.kind.value != self.request.kind:
+            msg = (
+                f"interaction kind {self.kind.value!r} does not match "
+                f"request kind {self.request.kind!r}"
+            )
+            raise ValueError(msg)
+        return self
 
 
 # ---------------------------------------------------------------------------

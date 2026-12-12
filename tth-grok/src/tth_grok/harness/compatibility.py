@@ -104,6 +104,12 @@ def parse_version_stdout(version_stdout: str) -> tuple[str, str, str]:
     return match.group("version"), match.group("build"), channel
 
 
+def comparable_probe_version(capabilities: HarnessCapabilities) -> str:
+    """Extract the dotted Grok version from a probed capabilities banner."""
+    parts = capabilities.version.split()
+    return parts[0] if parts else capabilities.version
+
+
 def match_release(
     version_stdout: str,
     *,

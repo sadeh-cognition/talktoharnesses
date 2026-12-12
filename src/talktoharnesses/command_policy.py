@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 import re
 import shlex
+from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import bashlex
 from bashlex.errors import ParsingError
@@ -241,18 +242,45 @@ def check_command(request: CommandCheck, rules: tuple[CommandRule, ...] = ()) ->
     return CommandDecision(allowed=reason is None, reason=reason)
 
 
-def _is_shell_line(argv: tuple[str, ...], cwd: str) -> bool:
-    """Whether an approval's argv is a provider's whole shell line, ``(line,)``.
+@dataclass(frozen=True, slots=True)
+class ExecCommand:
+    """A tokenized exec vector reported directly by a harness."""
 
-    Approval actions carry no marker for this. A lone word without shell
-    syntax means the same either way; a lone string that names an existing
-    file (``/opt/my tools/run``) is a program. The file check sees only this
-    process's filesystem, so a sandbox-only path is read as a line, which still
-    checks its first word as the program.
+    argv: tuple[str, ...]
+    kind: Literal["argv"] = "argv"
+
+
+@dataclass(frozen=True, slots=True)
+class ShellCommand:
+    """A raw shell command line reported as a single string by a harness."""
+
+    command: str
+    kind: Literal["shell"] = "shell"
+
+
+ApprovalCommand = ExecCommand | ShellCommand
+
+
+def _is_shell_line(argv: tuple[str, ...], cwd: str) -> bool:
+    """Legacy heuristic for untagged ``CommandApprovalAction`` values without
+    ``command_form`` (stored records or older split images).
     """
     if len(argv) != 1 or not any(char in _SHELL_SYNTAX for char in argv[0]):
         return False
     return not os.path.exists(os.path.join(cwd, argv[0]))
+
+
+def approval_command(request: ApprovalRequestPayload) -> ApprovalCommand | None:
+    """Return the typed command an approval asks to run, if any."""
+    if isinstance(request.action, CommandApprovalAction):
+        if request.action.command_form == "shell":
+            return ShellCommand(command=request.action.argv[0])
+        if request.action.command_form == "argv":
+            return ExecCommand(argv=request.action.argv)
+        return ExecCommand(argv=request.action.argv)
+    if request.command_args:
+        return ExecCommand(argv=request.command_args)
+    return None
 
 
 def approval_argv(request: ApprovalRequestPayload) -> tuple[str, ...] | None:
@@ -262,14 +290,41 @@ def approval_argv(request: ApprovalRequestPayload) -> tuple[str, ...] | None:
     return request.command_args
 
 
+def check_approval_command(
+    command: ApprovalCommand,
+    cwd: str,
+    rules: tuple[CommandRule, ...] = (),
+) -> CommandDecision:
+    """Check a typed approval command without guessing argv vs shell line."""
+    match command:
+        case ShellCommand(command=line):
+            text = line
+        case ExecCommand(argv=argv):
+            text = shlex.join(argv)
+    return check_command(CommandCheck(command=text, cwd=cwd), rules)
+
+
+def check_approval_request(
+    request: ApprovalRequestPayload,
+    cwd: str,
+    rules: tuple[CommandRule, ...] = (),
+) -> CommandDecision | None:
+    """Check the command named by ``request``, honoring explicit ``command_form``."""
+    action = request.action
+    if isinstance(action, CommandApprovalAction):
+        if action.command_form == "shell":
+            return check_approval_command(ShellCommand(command=action.argv[0]), cwd, rules)
+        if action.command_form == "argv":
+            return check_approval_command(ExecCommand(argv=action.argv), cwd, rules)
+        return check_argv(action.argv, cwd, rules)
+    if request.command_args:
+        return check_argv(request.command_args, cwd, rules)
+    return None
+
+
 def check_argv(
     argv: tuple[str, ...], cwd: str, rules: tuple[CommandRule, ...] = ()
 ) -> CommandDecision:
-    """Check an approval's argv, or the shell line an adapter reported as one.
-
-    Claude, OpenCode, Muse, Cursor and Grok report a shell command string as
-    ``(line,)``. Joining that would quote the whole line into one word that no
-    rule matches.
-    """
+    """Check an approval's argv, or a legacy untagged shell line reported as ``(line,)``."""
     command = argv[0] if _is_shell_line(argv, cwd) else shlex.join(argv)
     return check_command(CommandCheck(command=command, cwd=cwd), rules)

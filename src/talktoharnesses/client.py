@@ -76,7 +76,7 @@ except ModuleNotFoundError as exc:  # pragma: no cover - exercised in packaging 
         ) from exc
     raise
 
-from talktoharnesses._client_auth import TokenProviderAuth
+from talktoharnesses._client_auth import StaticBearerAuth, TokenProviderAuth
 
 __all__ = [
     "APIError",
@@ -225,25 +225,24 @@ class AsyncTalkToHarnessesClient:
         if on_token_rejected is not None and token_provider is None:
             raise ValueError("on_token_rejected requires token_provider")
         self._base_url = _normalize_base_url(base_url)
-        self._token = token
-        self._token_provider = token_provider
+        self._auth: StaticBearerAuth | TokenProviderAuth = (
+            TokenProviderAuth(token_provider, on_token_rejected)
+            if token_provider is not None
+            else StaticBearerAuth(token)
+        )
         self._timeout = timeout
         self._command_retry_seconds = command_retry_seconds
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
             timeout=timeout,
-            auth=(
-                TokenProviderAuth(token_provider, on_token_rejected)
-                if token_provider is not None
-                else None
-            ),
+            auth=self._auth,
             headers={"User-Agent": f"talktoharnesses/{__version__}"},
             verify=verify,
         )
 
     @property
     def token(self) -> str | None:
-        return self._token
+        return self._auth.token if isinstance(self._auth, StaticBearerAuth) else None
 
     async def __aenter__(self) -> AsyncTalkToHarnessesClient:
         return self
@@ -259,12 +258,7 @@ class AsyncTalkToHarnessesClient:
         *,
         extra: Mapping[str, str] | None = None,
     ) -> dict[str, str]:
-        headers: dict[str, str] = {}
-        if self._token is not None:
-            headers["Authorization"] = f"Bearer {self._token}"
-        if extra:
-            headers.update(extra)
-        return headers
+        return dict(extra) if extra else {}
 
     def _resolved_timeout(self, timeout: _Timeout) -> float | None:
         if isinstance(timeout, _UnsetType):
@@ -374,18 +368,18 @@ class AsyncTalkToHarnessesClient:
         return self._parse_model(ReadinessProjection, response)
 
     async def rotate_token(self, *, timeout: _Timeout = _UNSET) -> TokenProjection:
-        if self._token_provider is not None:
+        if not isinstance(self._auth, StaticBearerAuth):
             raise ValueError("Rotate tokens through the token_provider's credential store")
         response = await self._request("POST", "auth/token/rotate", accepted=200, timeout=timeout)
         projection = self._parse_model(TokenProjection, response)
-        self._token = projection.token
+        self._auth.token = projection.token
         return projection
 
     async def revoke_token(self, *, timeout: _Timeout = _UNSET) -> None:
-        if self._token_provider is not None:
+        if not isinstance(self._auth, StaticBearerAuth):
             raise ValueError("Revoke tokens through the token_provider's credential store")
         await self._request("POST", "auth/token/revoke", accepted=204, timeout=timeout)
-        self._token = None
+        self._auth.token = None
 
     # ------------------------------------------------------------------
     # Harnesses
@@ -1377,6 +1371,12 @@ class AsyncTalkToHarnessesClient:
         create_rule: ApprovalRuleInput | None = None,
         timeout: _Timeout = _UNSET,
     ) -> CommandProjection:
+        if decision is not None and answers is not None:
+            raise ValueError("decision and answers are mutually exclusive")
+        if decision is None and answers is None:
+            raise ValueError("either decision or answers must be provided")
+        if create_rule is not None and decision is not ApprovalDecision.ALLOW_ONCE:
+            raise ValueError("create_rule requires decision=ApprovalDecision.ALLOW_ONCE")
         body: dict[str, Any] = {}
         if decision is not None:
             body["decision"] = decision.value

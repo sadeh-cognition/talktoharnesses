@@ -134,3 +134,131 @@ def test_command_kind_must_match_payload() -> None:
             payload=SubmitTurnPayload(prompt="do work"),
             created_at=datetime.now(UTC),
         )
+
+
+def test_pending_interaction_kind_must_match_request() -> None:
+    from tth_types.harness import ApprovalRequestPayload, StructuredQuestionPayload
+
+    from talktoharnesses.domain import InteractionKind, PendingInteraction
+
+    now = datetime.now(UTC)
+    with pytest.raises(ValidationError):
+        PendingInteraction(
+            conversation_id=uuid4(),
+            turn_id=uuid4(),
+            kind=InteractionKind.APPROVAL,
+            request=StructuredQuestionPayload(questions=()),
+            requested_event_sequence=1,
+            created_at=now,
+        )
+    with pytest.raises(ValidationError):
+        PendingInteraction(
+            conversation_id=uuid4(),
+            turn_id=uuid4(),
+            kind=InteractionKind.STRUCTURED_QUESTION,
+            request=ApprovalRequestPayload(tool_name="Bash"),
+            requested_event_sequence=1,
+            created_at=now,
+        )
+
+
+def test_create_session_request_mode_invariants() -> None:
+    from tth_types.split_api import CreateSessionRequest
+
+    cfg = HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp")
+    with pytest.raises(ValidationError, match="native_session_id"):
+        CreateSessionRequest(
+            mode="resume",
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            adapter_version="0.1.0",
+            configuration=cfg,
+        )
+    with pytest.raises(ValidationError, match="start"):
+        CreateSessionRequest(
+            mode="start",
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            adapter_version="0.1.0",
+            configuration=cfg,
+            native_session_id="native-1",
+        )
+    with pytest.raises(ValidationError, match="start"):
+        CreateSessionRequest(
+            mode="start",
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            adapter_version="0.1.0",
+            configuration=cfg,
+            session_model="claude-sonnet-4-6",
+        )
+
+
+def test_command_approval_action_form_and_policy_honors_explicit_form() -> None:
+    from tth_types.harness import ApprovalRequestPayload, CommandApprovalAction
+    from tth_types.sandbox import CommandRule
+
+    from talktoharnesses.command_policy import check_approval_request
+
+    with pytest.raises(ValidationError):
+        CommandApprovalAction(argv=("git", "status"), command_form="shell")
+
+    rules = (CommandRule(argv=("git", "status")),)
+    # Explicit shell form is parsed as a shell line, so the deny rule matches `git status`.
+    shell_decision = check_approval_request(
+        ApprovalRequestPayload(
+            tool_name="Bash", action=CommandApprovalAction.from_shell_line("git status")
+        ),
+        cwd="/tmp",
+        rules=rules,
+    )
+    assert shell_decision is not None and not shell_decision.allowed
+    # Explicit argv form with one element is NEVER split into ("git", "status").
+    argv_decision = check_approval_request(
+        ApprovalRequestPayload(
+            tool_name="Bash", action=CommandApprovalAction.from_argv(("git status",))
+        ),
+        cwd="/tmp",
+        rules=rules,
+    )
+    assert argv_decision is not None and argv_decision.allowed
+
+
+def test_conversation_state_invariants_and_legacy_idle_reap_field() -> None:
+    from tth_types.usage import SessionUsageTotals
+
+    from talktoharnesses.domain import ConversationState, Turn, TurnStatus
+
+    now = datetime.now(UTC)
+    base = ConversationState(
+        conversation=Conversation(owner_id="u1", created_at=now, updated_at=now)
+    )
+    assert base.idle_reap_eligible is True
+
+    # Legacy snapshots carrying stored idle_reap_eligible still deserialize cleanly.
+    raw = base.model_dump()
+    raw["idle_reap_eligible"] = False
+    reloaded = ConversationState.model_validate(raw)
+    assert reloaded.idle_reap_eligible is True
+
+    # active_turn_usage requires active_turn.
+    with pytest.raises(ValidationError):
+        ConversationState.model_validate(
+            {
+                **base.model_dump(),
+                "active_turn_usage": SessionUsageTotals(
+                    input_tokens=1, output_tokens=1
+                ).model_dump(),
+            }
+        )
+
+    # queued_turn and queued_user_text must be set together.
+    turn = Turn(conversation_id=base.conversation.id, status=TurnStatus.QUEUED, created_at=now)
+    with pytest.raises(ValidationError):
+        ConversationState.model_validate(
+            {**base.model_dump(), "queued_turn": turn.model_dump(), "queued_user_text": None}
+        )
+    with pytest.raises(ValidationError):
+        ConversationState.model_validate(
+            {**base.model_dump(), "queued_turn": None, "queued_user_text": "orphan"}
+        )

@@ -134,15 +134,18 @@ def _now() -> datetime:
 
 
 def _run_worker(svc: TalkToHarnessesService) -> None:
-    coordinator = svc.coordinator
-    coordinator._lease_healthy = True
-    coordinator._heartbeat_healthy = True
-    coordinator._initial_recovery_complete = True
-    coordinator._draining = False
-    coordinator._phase = WorkerPhase.RUNNING
+    from talktoharnesses.application.command_processor import _ProcessorRunning
+    from talktoharnesses.application.worker_coordinator import _WorkerLifecycle
+
+    svc.coordinator._lifecycle = _WorkerLifecycle(
+        phase=WorkerPhase.RUNNING,
+        initial_recovery_complete=True,
+        draining=False,
+        lease_healthy=True,
+        heartbeat_healthy=True,
+    )
     svc.processor.initialize_worker("p10")
-    svc.processor._running = True
-    svc.processor._claims_enabled = True
+    svc.processor._state = _ProcessorRunning(claims_enabled=True)
 
     class _HealthyClaimTask:
         def done(self) -> bool:

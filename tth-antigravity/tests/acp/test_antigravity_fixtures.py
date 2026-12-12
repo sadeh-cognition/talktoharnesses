@@ -98,8 +98,8 @@ def test_the_recorded_command_turn_normalizes() -> None:
             (request,) = normalizer.on_permission_request(msg["params"], interaction_id=uuid4())
             approval = request.request  # type: ignore[attr-defined]
             assert approval.tool_name == "run_command"
-            assert approval.action == CommandApprovalAction(
-                argv=("echo tth-probe-ok > probe.txt && cat probe.txt",)
+            assert approval.action == CommandApprovalAction.from_shell_line(
+                "echo tth-probe-ok > probe.txt && cat probe.txt"
             )
     requested = [e for e in events if isinstance(e, ToolRequestedPayload)]
     assert [e.tool_name for e in requested] == ["run_command"]
@@ -198,8 +198,8 @@ def test_the_recorded_1_5_14_session_normalizes_modes_usage_and_question() -> No
             (request,) = normalizer.on_permission_request(msg["params"], interaction_id=uuid4())
             approval = request.request  # type: ignore[attr-defined]
             assert approval.tool_name == "run_command"
-            assert approval.action == CommandApprovalAction(
-                argv=("echo tth-probe-ok > probe.txt && cat probe.txt",)
+            assert approval.action == CommandApprovalAction.from_shell_line(
+                "echo tth-probe-ok > probe.txt && cat probe.txt"
             )
         elif method == "elicitation/create":
             questions, _ = elicitation_questions(

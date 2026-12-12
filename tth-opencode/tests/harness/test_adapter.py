@@ -1084,7 +1084,7 @@ async def test_permission_request_carries_structured_command_action(
     adapter, session, event = await _started_with_permission(client, 19520)
     request = event.payload.request
     assert isinstance(request, ApprovalRequestPayload)
-    assert request.action == CommandApprovalAction(argv=("git status --short",))
+    assert request.action == CommandApprovalAction.from_shell_line("git status --short")
     assert request.command_args == ("git status --short",)
     assert event.provider_correlation == {"permission_id": "per_1"}
     await adapter.close(session)

@@ -253,12 +253,12 @@ async def test_cancelled_retirement_keeps_command_lock_and_shutdown_waits_for_se
     try:
         await asyncio.wait_for(runtime.retiring.wait(), 1)
         processor.set_claims_enabled(False)
-        answer_task = processor._command_tasks[command.id]
-        assert queued.id in processor._command_tasks
+        answer_task = processor.active_command_tasks[command.id]
+        assert queued.id in processor.active_command_tasks
         answer_task.cancel()
         await asyncio.sleep(0)
         assert not answer_task.done()
-        assert processor._command_tasks[command.id] is answer_task
+        assert processor.active_command_tasks[command.id] is answer_task
         assert processor._lock_for(cid).locked()
         assert not queued_entered.is_set()
         assert not publisher.events
@@ -280,7 +280,7 @@ async def test_cancelled_retirement_keeps_command_lock_and_shutdown_waits_for_se
         p.allow_settlement.set()
         await asyncio.wait_for(shutdown, 1)
         assert answer_task.cancelled()
-        assert not processor._command_tasks
+        assert not processor.active_command_tasks
         assert not processor._lock_for(cid).locked()
         assert not queued_entered.is_set()
         assert p.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
@@ -318,23 +318,25 @@ async def test_ownership_loss_joins_blocked_retirement_without_stale_writes(sour
     try:
         await asyncio.wait_for(runtime.retiring.wait(), 1)
         processor.set_claims_enabled(False)
-        answer_task = processor._command_tasks[command.id]
+        answer_task = processor.active_command_tasks[command.id]
         before = await p.get_worker_snapshot(cid)
         _, fence, deadline = p.ownership[cid]
         p.ownership[cid] = ("new-owner", fence + 1, deadline)
         if source == "stale_owner":
             cleanup = asyncio.create_task(processor.let_go(cid, reason="stale_owner"))
         else:
+            from talktoharnesses.application.worker_coordinator import _OwnedConversation
+
             coordinator = WorkerCoordinator(
                 p, cast(RuntimeManager, runtime), publisher, processor, _now, RuntimePolicy()
             )
-            coordinator._fences[cid] = fence
+            coordinator._owned[cid] = _OwnedConversation(fence=fence)
             cleanup = asyncio.create_task(coordinator._on_lost_lease(cid))
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         assert not cleanup.done()
         assert not answer_task.done()
-        assert processor._command_tasks[command.id] is answer_task
+        assert processor.active_command_tasks[command.id] is answer_task
         assert processor._lock_for(cid).locked()
         with pytest.raises(DomainError) as excinfo:
             processor._fence_kwargs(cid)
@@ -346,7 +348,7 @@ async def test_ownership_loss_joins_blocked_retirement_without_stale_writes(sour
         assert answer_task.done()
         assert runtime.retired.is_set()
         assert not processor._lock_for(cid).locked()
-        assert not processor._command_tasks
+        assert not processor.active_command_tasks
         assert await p.get_worker_snapshot(cid) == before
         assert not p.failure_batches
         assert not publisher.events
@@ -385,7 +387,7 @@ async def test_answer_only_settlement_is_also_joined_through_cancellation(failur
     shutdown = None
     try:
         await asyncio.wait_for(p.settling.wait(), 1)
-        answer_task = processor._command_tasks[command.id]
+        answer_task = processor.active_command_tasks[command.id]
         answer_task.cancel()
         shutdown = asyncio.create_task(processor.stop())
         await asyncio.sleep(0)
@@ -768,7 +770,7 @@ async def test_failed_answer_retires_busy_runtime_before_next_submit(conflict: b
         async def commit_turn_batch(self, *args: Any, **kwargs: Any) -> Any:
             if any(event.type == "turn_outcome_unknown" for event in args[3]):
                 assert adapters[0].closed
-                assert cid not in processor._pumps
+                assert cid not in processor.active_pumps
                 if self.conflicts:
                     self.conflicts -= 1
                     raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "concurrent write")
@@ -793,7 +795,9 @@ async def test_failed_answer_retires_busy_runtime_before_next_submit(conflict: b
     await runtime.start(
         conversation_id=cid, owner_id="owner", configuration=state.binding.configuration
     )
-    processor._running = True
+    from talktoharnesses.application.command_processor import _ProcessorRunning
+
+    processor._state = _ProcessorRunning()
     processor.ensure_pump(cid)
     await asyncio.wait_for(adapters[0].streaming.wait(), 1)
     try:

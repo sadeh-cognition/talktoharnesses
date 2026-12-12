@@ -51,7 +51,7 @@ from tth_claude.harness.native_frames import (
 )
 from tth_claude.harness.normalizer import ClaudeNormalizer
 from tth_claude.harness.probe import CLAUDE_MODES, probe_claude
-from tth_claude.harness.rtk_hook import build_pre_tool_use_hook
+from tth_claude.harness.rtk_hook import PermissionMode, build_pre_tool_use_hook
 from tth_claude.shared.model_calls import TurnIndexTracker
 from tth_claude.shared.questions import canonical_answer_values, canonical_questions
 
@@ -64,7 +64,6 @@ ClientFactory = Callable[[Any], Any]
 # The raw message stream of a connected client (``native_transport``).
 TransportResolver = Callable[[Any], NativeTransport]
 _ClaudeEffort = Literal["low", "medium", "high", "max"]
-_PermissionMode = Literal["default", "acceptEdits", "plan", "bypassPermissions"]
 _MODE_IDS = frozenset(mode.id for mode in CLAUDE_MODES)
 # Stream failures in a row (no message between them) the reader retries.
 _STREAM_RETRIES = 3
@@ -104,7 +103,7 @@ def _claude_effort(value: str | None) -> _ClaudeEffort | None:
     return cast(_ClaudeEffort | None, value)
 
 
-def _permission_mode(config: HarnessConfiguration) -> _PermissionMode:
+def _permission_mode(config: HarnessConfiguration) -> PermissionMode:
     """The SDK permission mode a configuration names; yolo alone bypasses.
 
     No mode and an empty one both mean the default, as they do to the proxy.
@@ -124,7 +123,7 @@ def _permission_mode(config: HarnessConfiguration) -> _PermissionMode:
             "unsupported Claude mode",
             details={"mode": config.mode},
         )
-    return cast(_PermissionMode, mode)
+    return cast(PermissionMode, mode)
 
 
 def _additional_directories(grant: WorkspaceGrant | None, cwd: str) -> list[Path | str]:
@@ -637,11 +636,9 @@ class ClaudeAdapter:
         # that runs in no turn, which ``can_use_tool`` never sees in yolo or
         # for ``acceptEdits``' file edits.
         hook = build_pre_tool_use_hook(
-            yolo=config.yolo,
+            permission_mode=permission_mode,
             sandbox_policy=config.sandbox_policy is not None,
             cwd=config.working_directory,
-            accept_edits=permission_mode == "acceptEdits",
-            plan=permission_mode == "plan",
             turn_active=lambda: self._lifecycle.active,
         )
         return ClaudeAgentOptions(

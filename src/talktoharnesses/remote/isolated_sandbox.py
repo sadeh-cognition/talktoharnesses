@@ -34,6 +34,8 @@ from talktoharnesses.remote.mcp_relay import ROUTES_FILE, ensure_mcp_relay, regi
 from talktoharnesses.remote.mount_plan import MountPlan, resolve_workspace_paths
 from talktoharnesses.remote.sandbox import (
     SPLIT_ADAPTER_FACTORY_ENV,
+    BindMountSpec,
+    ContainerSpec,
     HostCredentials,
     SandboxConfig,
     SandboxManager,
@@ -43,6 +45,10 @@ from talktoharnesses.remote.sandbox import (
 )
 from talktoharnesses.remote.sandbox_paths import git_directories
 from talktoharnesses.remote.sandbox_sessions import require_no_sessions
+from talktoharnesses.remote.sandbox_specs import (  # noqa: F401
+    CLAUDE_LOGIN_ENTRY_FEATURE,
+    HARNESS_SANDBOX_SPECS,
+)
 from talktoharnesses.remote.sandbox_workspace import TOOLCHAIN_ENV
 from talktoharnesses.remote.scope_layout import SCOPE_LABEL, ScopeLayout
 from talktoharnesses.remote.service_relay import ensure_service_relay
@@ -59,34 +65,36 @@ CA_MOUNT_PATHS = ("/etc/tth/ca.pem", "/etc/ssl/certs/ca-certificates.crt")
 GATEWAY_FEATURES_LABEL = "io.talktoharnesses.gateway-features"
 LOCAL_SERVICES_FEATURE = "local-services"
 DENIED_PATHS_FEATURE = "denied-paths"
-# Claude Code 2.1.322 keeps the host's MCP server logins next to its own in
-# ~/.claude/.credentials.json. A gateway built before the vault left them out
-# refuses the whole file on every request, with nothing but a provider error
-# in the turn. The file can gain them at any time, so every Claude Code sandbox
-# that runs on a login file needs this feature.
-CLAUDE_LOGIN_ENTRY_FEATURE = "claude-login-entry"
-# The kinds every gateway image serves. A gateway parses its configuration
-# strictly, so one built before a later kind refuses a sandbox of that kind;
-# a later kind's image feature is kind_feature(kind).
-_ORIGINAL_GATEWAY_KINDS = frozenset(
-    {
-        HarnessKind.GROK,
-        HarnessKind.CURSOR,
-        HarnessKind.CODEX,
-        HarnessKind.CLAUDE,
-        HarnessKind.OPENCODE,
-        HarnessKind.PRIME_AGENT,
-        HarnessKind.MUSE,
-    }
-)
-
 # Policy fields the gateway never reads, left out of its configuration.
 _UNREAD_POLICY_FIELDS = {"image_dockerfile", "providers", "companion_repositories"}
 
 
 def kind_feature(kind: HarnessKind) -> str | None:
     """The gateway feature a sandbox of ``kind`` needs, None for the first kinds."""
-    return None if kind in _ORIGINAL_GATEWAY_KINDS else f"kind-{kind.value}"
+    return HARNESS_SANDBOX_SPECS[kind].gateway_feature
+
+
+class ScopeIdentity(BaseModel):
+    """Persisted scope secret seed and split bearer token (``identity.json``)."""
+
+    seed: str
+    split_token: str
+
+    @classmethod
+    def generate(cls) -> ScopeIdentity:
+        return cls(seed=secrets.token_hex(32), split_token=secrets.token_urlsafe(32))
+
+    @classmethod
+    def load(cls, path: Path) -> ScopeIdentity:
+        return cls.model_validate_json(path.read_text())
+
+    @classmethod
+    def load_or_create(cls, path: Path) -> ScopeIdentity:
+        if not path.exists():
+            identity = cls.generate()
+            atomic_json(path, identity.model_dump())
+            return identity
+        return cls.load(path)
 
 
 class SandboxMounts(BaseModel):
@@ -239,7 +247,7 @@ class IsolatedSandbox(SandboxManager):
         """
         if not servers:
             return servers
-        seed = json.loads((self.state / "identity.json").read_text())["seed"]
+        seed = ScopeIdentity.load(self.state / "identity.json").seed
         virtual = await asyncio.to_thread(register_mcp_servers, self.state, seed, servers)
         await asyncio.to_thread(ensure_mcp_relay, self.state)
         return virtual
@@ -393,10 +401,11 @@ class IsolatedSandbox(SandboxManager):
             )
             if wanted
         ]
-        if (feature := kind_feature(kind)) is not None:
-            required.append(feature)
-        if kind is HarnessKind.CLAUDE and auth_file is not None:
-            required.append(CLAUDE_LOGIN_ENTRY_FEATURE)
+        spec = HARNESS_SANDBOX_SPECS[kind]
+        if spec.gateway_feature is not None:
+            required.append(spec.gateway_feature)
+        if spec.login_gateway_feature is not None and auth_file is not None:
+            required.append(spec.login_gateway_feature)
         if required:
             labels: dict[str, str] = (
                 client.images.get(self.gateway_image).attrs["Config"].get("Labels") or {}
@@ -457,16 +466,10 @@ class IsolatedSandbox(SandboxManager):
             self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
             client = self._docker_client(kind)
             self._ensure_gateway_image(client, kind, auth_file)
-            identity_path = self.state / "identity.json"
-            if not identity_path.exists():
-                atomic_json(
-                    identity_path,
-                    {"seed": secrets.token_hex(32), "split_token": secrets.token_urlsafe(32)},
-                )
-            identity = json.loads(identity_path.read_text())
+            identity = ScopeIdentity.load_or_create(self.state / "identity.json")
             vault = CredentialVault(
                 kind=kind,
-                seed=identity["seed"],
+                seed=identity.seed,
                 auth_file=Path(auth_file) if auth_file else None,
                 api_keys=keys,
             )
@@ -531,7 +534,7 @@ class IsolatedSandbox(SandboxManager):
                 environment = {
                     **TOOLCHAIN_ENV,
                     **virtual_env,
-                    "TTH_SPLIT_TOKEN": identity["split_token"],
+                    "TTH_SPLIT_TOKEN": identity.split_token,
                     "HTTPS_PROXY": _GATEWAY_PROXY,
                     "https_proxy": _GATEWAY_PROXY,
                     "NO_PROXY": no_proxy,
@@ -606,9 +609,9 @@ class IsolatedSandbox(SandboxManager):
                     mode="json", exclude={"policy": _UNREAD_POLICY_FIELDS}
                 ),
                 "kind": kind.value,
-                "seed": identity["seed"],
+                "seed": identity.seed,
                 "control_token": token,
-                "split_token": identity["split_token"],
+                "split_token": identity.split_token,
                 "split_address": address,
                 "auth_file": gateway_auth,
                 "auth_source": str(source) if source is not None else None,
@@ -683,6 +686,36 @@ class IsolatedSandbox(SandboxManager):
             self.gateway_address = self._gateway_address(gateway)
             self._serve_relays()
 
+    def _container_spec(
+        self,
+        kind: HarnessKind,
+        *,
+        image: str,
+        name: str,
+        environment: dict[str, str],
+    ) -> ContainerSpec:
+        return ContainerSpec(
+            image=image,
+            name=name,
+            environment=environment,
+            volumes={
+                "/home/agent": self.layout.home_volume,
+                "/data": self.layout.data_volume,
+            },
+            binds=tuple(
+                BindMountSpec(target=target, source=str(source), read_only=read_only)
+                for target, (source, read_only) in self._split_binds().items()
+            ),
+            network=self.layout.network,
+            dns=("127.0.0.1",),
+            security_opts=tuple(security_options(kind)),
+            pids_limit=self.config.pids_limit,
+            memory_limit=self.config.memory_limit,
+            labels={SCOPE_LABEL: name},
+            exact_mounts=True,
+            check_bind_rw=True,
+        )
+
     def _container_matches(
         self,
         container: Any,
@@ -692,39 +725,9 @@ class IsolatedSandbox(SandboxManager):
         name: str,
         environment: dict[str, str],
     ) -> bool:
-        attrs = container.attrs
-        actual_env = docker_ops.image_environment(attrs["Config"])
-        mounts = {mount["Destination"]: mount for mount in attrs.get("Mounts", [])}
-        expected_paths = {
-            *self._mount_roots(),
-            "/home/agent",
-            "/data",
-            *CA_MOUNT_PATHS,
-        }
-        return (
-            image in (container.image.tags or [])
-            and self._mounts_match(container)
-            and set(mounts) == expected_paths
-            and all(actual_env.get(key) == value for key, value in environment.items())
-            and set(attrs["NetworkSettings"]["Networks"]) == {self.layout.network}
-            and set(attrs["HostConfig"].get("CapDrop", [])) == {"ALL"}
-            and set(attrs["HostConfig"].get("SecurityOpt", [])) == set(security_options(kind))
-            and attrs["HostConfig"].get("PidsLimit") == self.config.pids_limit
-            and attrs["HostConfig"].get("Memory") == self.config.memory_limit
-            and attrs["HostConfig"].get("Dns") == ["127.0.0.1"]
-            and not attrs["HostConfig"].get("PortBindings")
-            and all(
-                mounts[m.destination]["Type"] == "bind"
-                and mounts[m.destination]["RW"] == (not m.read_only)
-                for m in self.mount_plan.mounts
-            )
-            and mounts["/home/agent"].get("Name") == self.layout.home_volume
-            and mounts["/data"].get("Name") == self.layout.data_volume
-            and all(
-                mounts[target]["Type"] == "bind" and not mounts[target]["RW"]
-                for target in CA_MOUNT_PATHS
-            )
-        )
+        return self._mounts_match(container) and self._container_spec(
+            kind, image=image, name=name, environment=environment
+        ).matches(container)
 
     def _mounts_match(self, container: Any) -> bool:
         """Blocking; ``container`` has the binds recorded at its creation, and
@@ -768,30 +771,8 @@ class IsolatedSandbox(SandboxManager):
         image: str,
         environment: dict[str, str],
     ) -> None:
-        mounts = [
-            mount_type(target="/home/agent", source=self.layout.home_volume, type="volume"),
-            mount_type(target="/data", source=self.layout.data_volume, type="volume"),
-            *(
-                self._bind(mount_type, target, source, read_only=read_only)
-                for target, (source, read_only) in self._split_binds().items()
-            ),
-        ]
-        container = client.containers.run(
-            image,
-            name=name,
-            detach=True,
-            init=True,
-            mounts=mounts,
-            environment=environment,
-            network=self.layout.network,
-            dns=["127.0.0.1"],
-            cap_drop=["ALL"],
-            security_opt=security_options(kind),
-            pids_limit=self.config.pids_limit,
-            mem_limit=self.config.memory_limit,
-            restart_policy={"Name": "unless-stopped"},
-            labels={SCOPE_LABEL: name},
-        )
+        spec = self._container_spec(kind, image=image, name=name, environment=environment)
+        container = client.containers.run(spec.image, **spec.to_run_kwargs(mount_type, self._bind))
         container.reload()
         recorded = SandboxMounts.inspect(container).model_copy(
             update={"requested": self._requested_sources()}

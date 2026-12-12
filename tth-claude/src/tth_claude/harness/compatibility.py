@@ -128,3 +128,9 @@ def enforce_published_operation(
         platform=platform,
         enforce=enforce_published,
     )
+
+
+def comparable_probe_version(capabilities: HarnessCapabilities) -> str:
+    """Extract the Claude CLI version from ``<sdk>+cli-<cli>``."""
+    raw = capabilities.version
+    return raw.split("+cli-", 1)[1] if "+cli-" in raw else raw
