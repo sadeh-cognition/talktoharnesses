@@ -11,12 +11,25 @@ produces, and each adapter keeps only its wire-shape mapping.
 
 from __future__ import annotations
 
-from typing import TypedDict
+from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
+from math import isfinite
+from typing import Literal, TypedDict
 from uuid import UUID
 
-from tth_types.events import UsageUpdatedPayload
+from pydantic import BaseModel, Field
 
-__all__ = ["TurnUsage", "UsageFields", "input_with_cache_reads"]
+from tth_types.base import FROZEN
+from tth_types.events import CostUpdatedPayload, UsageUpdatedPayload
+
+__all__ = [
+    "SessionUsageBaseline",
+    "SessionUsageTotals",
+    "TurnUsage",
+    "UsageFields",
+    "add_session_usage",
+    "input_with_cache_reads",
+]
 
 
 class UsageFields(TypedDict, total=False):
@@ -33,6 +46,32 @@ class UsageFields(TypedDict, total=False):
     cached_input_tokens: int | None
 
 
+_TokenField = Literal[
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "cached_input_tokens",
+]
+_TOKEN_FIELDS: tuple[_TokenField, ...] = (
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "cached_input_tokens",
+)
+
+
+_TokenCounts = dict[_TokenField, int]
+
+
+def _to_usage_fields(counts: Mapping[_TokenField, int]) -> UsageFields:
+    return {
+        "input_tokens": counts.get("input_tokens"),
+        "output_tokens": counts.get("output_tokens"),
+        "total_tokens": counts.get("total_tokens"),
+        "cached_input_tokens": counts.get("cached_input_tokens"),
+    }
+
+
 def _counted(value: object) -> int | None:
     """The value if it is a token count, else ``None``.
 
@@ -42,6 +81,240 @@ def _counted(value: object) -> int | None:
     if type(value) is int and value >= 0:
         return value
     return None
+
+
+def _counted_from_mapping(mapping: Mapping[str, object]) -> _TokenCounts:
+    return {
+        name: count for name in _TOKEN_FIELDS if (count := _counted(mapping.get(name))) is not None
+    }
+
+
+def _counted_from_attrs(obj: object) -> _TokenCounts:
+    return {
+        name: count
+        for name in _TOKEN_FIELDS
+        if (count := _counted(getattr(obj, name))) is not None
+    }
+
+
+def _sum_tokens(left: _TokenCounts | None, right: _TokenCounts | None) -> _TokenCounts | None:
+    if not right:
+        return left or None
+    if not left:
+        return right
+    return {
+        name: left.get(name, 0) + right.get(name, 0)
+        for name in _TOKEN_FIELDS
+        if name in left or name in right
+    }
+
+
+def _parse_nonnegative_cost(value: str | None) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        amount = Decimal(value)
+    except (InvalidOperation, ValueError):
+        return None
+    if not amount.is_finite() or amount < 0:
+        return None
+    return amount
+
+
+def _normalize_currency(currency: str | None) -> str | None:
+    if currency is None:
+        return None
+    stripped = currency.strip().upper()
+    return stripped or None
+
+
+class SessionUsageTotals(BaseModel):
+    """Cumulative per-turn usage and cost recorded on a native session so far.
+
+    Passed back to an adapter on resume so a provider whose native result frames
+    report session-cumulative totals (such as Claude Code's ``modelUsage`` and
+    ``total_cost_usd``) can subtract prior turns' spend and emit per-turn deltas.
+    """
+
+    model_config = FROZEN
+
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
+    total_tokens: int | None = Field(default=None, ge=0)
+    cached_input_tokens: int | None = Field(default=None, ge=0)
+    cost: str | None = None
+    currency: str | None = None
+
+    def with_usage(self, payload: UsageUpdatedPayload) -> SessionUsageTotals:
+        """Return a copy whose token counts are superseded by ``payload``.
+
+        Empty or all-invalid payloads are ignored so they cannot erase prior
+        valid token counts.
+        """
+        counts = _counted_from_attrs(payload)
+        if not counts:
+            return self
+        return self.model_copy(update=dict(_to_usage_fields(counts)))
+
+    def with_cost(self, payload: CostUpdatedPayload) -> SessionUsageTotals:
+        """Return a copy whose cost and currency are superseded by ``payload``.
+
+        Invalid or negative costs are ignored so they cannot clobber a prior
+        valid cost or leave an orphaned currency behind.
+        """
+        parsed = _parse_nonnegative_cost(payload.cost)
+        if parsed is None:
+            return self
+        return self.model_copy(
+            update={
+                "cost": format(parsed, "f"),
+                "currency": _normalize_currency(payload.currency),
+            }
+        )
+
+    @classmethod
+    def record(
+        cls,
+        current: SessionUsageTotals | None,
+        payload: UsageUpdatedPayload | CostUpdatedPayload,
+    ) -> SessionUsageTotals | None:
+        """Fold a turn's latest usage or cost payload into ``current``.
+
+        Returns ``current`` unchanged (including ``None``) when ``payload``
+        carries no valid token count or cost, so empty/invalid payloads never
+        clobber prior figures or materialize an empty model.
+        """
+        base = current if current is not None else cls()
+        updated = (
+            base.with_usage(payload)
+            if isinstance(payload, UsageUpdatedPayload)
+            else base.with_cost(payload)
+        )
+        return current if updated is base else updated
+
+    def _token_counts(self) -> _TokenCounts:
+        return _counted_from_attrs(self)
+
+
+def add_session_usage(
+    prior: SessionUsageTotals | None,
+    delta: SessionUsageTotals | None,
+) -> SessionUsageTotals | None:
+    """Fold one turn's reported usage and cost into a session's cumulative totals."""
+    if delta is None:
+        return prior
+    if prior is None:
+        prior = SessionUsageTotals()
+
+    prior_cost = _parse_nonnegative_cost(prior.cost)
+    delta_cost = _parse_nonnegative_cost(delta.cost)
+    prior_currency = _normalize_currency(prior.currency) if prior_cost is not None else None
+    delta_currency = _normalize_currency(delta.currency) if delta_cost is not None else None
+
+    cost: str | None = format(prior_cost, "f") if prior_cost is not None else None
+    currency: str | None = prior_currency
+    if delta_cost is not None:
+        if prior_cost is None:
+            cost = format(delta_cost, "f")
+            currency = delta_currency
+        elif prior_currency == delta_currency:
+            cost = format(prior_cost + delta_cost, "f")
+
+    summed = _sum_tokens(prior._token_counts(), delta._token_counts())
+    if summed is None and cost is None:
+        return None
+    tokens: UsageFields = _to_usage_fields(summed) if summed is not None else {}
+    return SessionUsageTotals(
+        **tokens,
+        cost=cost,
+        currency=currency,
+    )
+
+
+def _delta_and_next(
+    cumulative: UsageFields,
+    baseline: _TokenCounts | None,
+) -> tuple[UsageFields, _TokenCounts | None]:
+    """Per-turn delta and next baseline for a session-cumulative frame.
+
+    Invalid or negative counts are filtered first so they cannot trigger a
+    spurious counter reset or leak into the delta. A real counter reset
+    (any valid count below its prior baseline) emits the normalized frame and
+    resets the baseline to it; a monotonic advance preserves any prior category
+    baseline omitted by the frame.
+    """
+    normalized = _counted_from_mapping(cumulative)
+    if not normalized:
+        return {}, baseline
+    if baseline is None or any(
+        name in baseline and normalized[name] < baseline[name] for name in normalized
+    ):
+        return _to_usage_fields(normalized), normalized
+    delta: _TokenCounts = {
+        name: total - baseline.get(name, 0) for name, total in normalized.items()
+    }
+    return _to_usage_fields(delta), {**baseline, **normalized}
+
+
+class SessionUsageBaseline:
+    """Track session-cumulative usage and cost so each turn emits its own delta.
+
+    Providers whose native result frames report session-cumulative totals
+    across turns and across resume (such as Claude Code's ``modelUsage`` and
+    ``total_cost_usd``) seed this baseline on start/resume, read per-turn
+    deltas against it, and fold fallback per-turn readings when a turn ends
+    without a cumulative frame.
+    """
+
+    def __init__(self, *, currency: str = "USD") -> None:
+        self._currency = currency.strip().upper()
+        self._tokens: _TokenCounts | None = None
+        self._cost: Decimal | None = None
+
+    def seed(self, totals: SessionUsageTotals | None) -> None:
+        """Seed the prior session cumulative totals when starting or resuming."""
+        if totals is None:
+            self._tokens = None
+            self._cost = None
+            return
+        self._tokens = totals._token_counts() or None
+        prior_currency = _normalize_currency(totals.currency)
+        if prior_currency is None or prior_currency == self._currency:
+            self._cost = _parse_nonnegative_cost(totals.cost)
+        else:
+            self._cost = None
+
+    def delta(self, cumulative: UsageFields) -> UsageFields:
+        """Per-turn delta against the current baseline without advancing it."""
+        turn_delta, _ = _delta_and_next(cumulative, self._tokens)
+        return turn_delta
+
+    def commit_cumulative(self, cumulative: UsageFields) -> UsageFields:
+        """Return per-turn delta from ``cumulative`` and advance the baseline."""
+        turn_delta, self._tokens = _delta_and_next(cumulative, self._tokens)
+        return turn_delta
+
+    def commit_turn(self, turn_usage: UsageFields | None) -> None:
+        """Fold a per-turn usage reading into the baseline."""
+        if turn_usage is None:
+            return
+        self._tokens = _sum_tokens(self._tokens, _counted_from_mapping(turn_usage))
+
+    def commit_cost(self, total_cost: float | None) -> Decimal | None:
+        """Per-turn delta from a session-cumulative cost, advancing the baseline."""
+        if (
+            total_cost is None
+            or isinstance(total_cost, bool)
+            or not isfinite(total_cost)
+            or total_cost < 0
+        ):
+            return None
+        reported = Decimal(str(total_cost))
+        prior = self._cost
+        self._cost = reported
+        if prior is None or reported < prior:
+            return reported
+        return reported - prior
 
 
 def input_with_cache_reads(input_tokens: object, cache_read_tokens: object) -> int | None:
@@ -68,15 +341,16 @@ def _counted_fields(
     output_tokens: object,
     total_tokens: object,
     cached_input_tokens: object,
-) -> dict[str, int]:
+) -> _TokenCounts:
     """The canonical fields that carry a token count, by payload field name."""
-    fields = {
-        "input_tokens": _counted(input_tokens),
-        "output_tokens": _counted(output_tokens),
-        "total_tokens": _counted(total_tokens),
-        "cached_input_tokens": _counted(cached_input_tokens),
-    }
-    return {name: value for name, value in fields.items() if value is not None}
+    return _counted_from_mapping(
+        {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": total_tokens,
+            "cached_input_tokens": cached_input_tokens,
+        }
+    )
 
 
 class TurnUsage:
@@ -95,8 +369,8 @@ class TurnUsage:
     """
 
     def __init__(self) -> None:
-        self._totals: dict[str, int] = {}
-        self._counts: dict[str, int] = {}
+        self._totals: _TokenCounts = {}
+        self._counts: dict[_TokenField, int] = {}
         self._frames = 0
         self._frame_ids: set[str] = set()
         self._final = False
@@ -186,20 +460,19 @@ class TurnUsage:
         """
         return self._payloads(turn_id)
 
-    def _payloads(self, turn_id: UUID | None) -> list[UsageUpdatedPayload]:
-        reported = {
+    def fields(self) -> UsageFields | None:
+        """The turn's currently reportable token totals as canonical ``UsageFields``."""
+        reported: _TokenCounts = {
             name: value
             for name, value in self._totals.items()
             if self._counts.get(name) == self._frames
         }
         if not reported:
+            return None
+        return _to_usage_fields(reported)
+
+    def _payloads(self, turn_id: UUID | None) -> list[UsageUpdatedPayload]:
+        current = self.fields()
+        if current is None:
             return []
-        return [
-            UsageUpdatedPayload(
-                turn_id=turn_id,
-                input_tokens=reported.get("input_tokens"),
-                output_tokens=reported.get("output_tokens"),
-                total_tokens=reported.get("total_tokens"),
-                cached_input_tokens=reported.get("cached_input_tokens"),
-            )
-        ]
+        return [UsageUpdatedPayload(turn_id=turn_id, **current)]

@@ -23,6 +23,7 @@ from tth_types.harness import (
     WorkspaceGrant,
 )
 from tth_types.process import ProcessEvent
+from tth_types.usage import SessionUsageTotals
 
 # ---------------------------------------------------------------------------
 # Health
@@ -83,6 +84,8 @@ class CreateSessionRequest(BaseModel):
     native_session_id: str | None = None
     # ResumeSessionRequest.session_model, for mode == "resume".
     session_model: str | None = None
+    # ResumeSessionRequest.session_usage, for mode == "resume".
+    session_usage: SessionUsageTotals | None = None
     # What the session's sandbox policy lets it write, for the harness's own
     # sandbox; None without a policy.
     workspace_grant: WorkspaceGrant | None = None

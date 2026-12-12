@@ -964,7 +964,9 @@ class CommandProcessor:
                 configuration=configuration,
                 **self._fence_kwargs(conversation_id),
             )
-            await self._runtime.seed_candidate(candidate, render_handoff(prepared.handoff))
+            seed_usage = await self._runtime.seed_candidate(
+                candidate, render_handoff(prepared.handoff)
+            )
             await checkpoint(self._fault_callback, FaultPoint.AFTER_NATIVE_ACK)
 
             if self._draining:
@@ -1014,6 +1016,7 @@ class CommandProcessor:
                         harness_instance_id=harness_instance_id,
                         native_session_id=candidate.session.native_session_id,
                         session_model=candidate.session.session_model,
+                        session_usage=seed_usage,
                         launch_snapshot=candidate.launch,
                         created_at=now,
                     ),

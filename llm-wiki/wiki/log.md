@@ -15,6 +15,17 @@ verified_against_commit: 78003994d9fe93108ce5a6bc3591ab2e2ef904d9
 
 Entries are appended using `## [YYYY-MM-DD] operation | Title`.
 
+## [2026-12-12] repair | Emit per-turn Claude usage and cost deltas across turns and resume
+
+- Claude Code's `modelUsage` and `total_cost_usd` are session-cumulative across
+  turns and `--resume`. `tth_types.usage.SessionUsageBaseline` now tracks the
+  session baseline and computes per-turn deltas (with counter-reset protection),
+  while the proxy folds per-turn and handoff-seed usage/cost into
+  `binding.session_usage` and forwards it on resume with stale-split fallback.
+- Updated [Report Harness Token Usage](requirements/report-harness-token-usage.md)
+  (current behavior, implementation evidence, test evidence) against baseline
+  `d649ddde` plus this working tree. Acceptance criteria are unchanged.
+
 ## [2026-10-18] repair | Fix code review findings in the containerized proxy and grants
 
 - Run directories beside the project are admitted only under a policy that

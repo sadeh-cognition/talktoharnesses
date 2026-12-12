@@ -45,6 +45,7 @@ from talktoharnesses.domain.transitions import (
     fail_turn,
     interrupt_turn,
     mark_outcome_unknown,
+    record_turn_usage,
     remember_native_ids,
     request_interaction,
 )
@@ -95,6 +96,10 @@ def dispatch_harness_event(
 
     if isinstance(event, ConversationTitleUpdatedPayload):
         result = apply_native_title(state, title_native=event.title_native, now=now)
+        return DispatchResult(result.state, result.events)
+
+    if isinstance(event, (UsageUpdatedPayload, CostUpdatedPayload)):
+        result = record_turn_usage(state, event, now=now)
         return DispatchResult(result.state, result.events)
 
     if isinstance(event, InteractionRequestedPayload):
@@ -162,8 +167,6 @@ def dispatch_harness_event(
             ToolOutputDeltaPayload,
             ToolCompletedPayload,
             ToolFailedPayload,
-            UsageUpdatedPayload,
-            CostUpdatedPayload,
             InteractionResolvedPayload,
         ),
     ):

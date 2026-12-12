@@ -8,9 +8,21 @@ from uuid import uuid4
 import pytest
 
 from talktoharnesses.application.event_dispatcher import EventOrigin, dispatch_harness_event
-from talktoharnesses.domain.events import CostUpdatedPayload, HarnessEvent, ProviderWarningPayload
-from talktoharnesses.domain.models import SplitStreamCursor
-from talktoharnesses.domain.transitions import new_conversation_state
+from talktoharnesses.domain.enums import HarnessKind
+from talktoharnesses.domain.events import (
+    CostUpdatedPayload,
+    HarnessEvent,
+    ProviderWarningPayload,
+    TurnCompletedPayload,
+    UsageUpdatedPayload,
+)
+from talktoharnesses.domain.models import (
+    ConversationHarnessBinding,
+    HarnessConfiguration,
+    SessionUsageTotals,
+    SplitStreamCursor,
+)
+from talktoharnesses.domain.transitions import new_conversation_state, start_turn, submit_turn
 
 
 @pytest.mark.parametrize(
@@ -43,3 +55,60 @@ def test_event_records_the_split_frame_it_came_from() -> None:
     # Committed with the event, so a reattach replays only later frames.
     assert result.state.split_stream == cursor
     assert dispatch_harness_event(state, payload, now=now).state.split_stream is None
+
+
+def test_dispatch_folds_active_turn_usage_and_cost_into_binding_on_terminal() -> None:
+    now = datetime(2026, 8, 21, tzinfo=UTC)
+    cid = uuid4()
+    binding = ConversationHarnessBinding(
+        conversation_id=cid,
+        kind=HarnessKind.CLAUDE,
+        configuration=HarnessConfiguration(
+            kind=HarnessKind.CLAUDE,
+            working_directory="/tmp/ws",
+            model="claude-sonnet",
+            mode="default",
+        ),
+        native_session_id="sess-1",
+        created_at=now,
+    )
+    state = new_conversation_state(owner_id="owner", now=now, binding=binding, conversation_id=cid)
+    state = submit_turn(state, prompt="hello", idempotency_key="k1", now=now).state
+    state = start_turn(state, now=now).state
+    assert state.active_turn is not None
+    turn_id = state.active_turn.id
+
+    r_usage = dispatch_harness_event(
+        state,
+        UsageUpdatedPayload(
+            turn_id=turn_id, input_tokens=500, output_tokens=20, cached_input_tokens=400
+        ),
+        now=now,
+    )
+    assert r_usage.terminal is False
+    assert r_usage.state.active_turn_usage == SessionUsageTotals(
+        input_tokens=500, output_tokens=20, cached_input_tokens=400
+    )
+
+    r_cost = dispatch_harness_event(
+        r_usage.state,
+        CostUpdatedPayload(turn_id=turn_id, cost="0.0125", currency="USD"),
+        now=now,
+    )
+    assert r_cost.terminal is False
+
+    r_done = dispatch_harness_event(
+        r_cost.state,
+        TurnCompletedPayload(turn_id=turn_id, terminal_reason="end_turn"),
+        now=now,
+    )
+    assert r_done.terminal is True
+    assert r_done.state.active_turn_usage is None
+    assert r_done.state.binding is not None
+    assert r_done.state.binding.session_usage == SessionUsageTotals(
+        input_tokens=500,
+        output_tokens=20,
+        cached_input_tokens=400,
+        cost="0.0125",
+        currency="USD",
+    )

@@ -9,6 +9,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
+from tth_types.usage import SessionUsageTotals, add_session_usage
 
 from talktoharnesses.domain._base import FROZEN, UtcDateTime, require_utc
 from talktoharnesses.domain.enums import (
@@ -29,6 +30,7 @@ from talktoharnesses.domain.events import (
     ConversationEvent,
     ConversationMetadataChangedPayload,
     ConversationTitleUpdatedPayload,
+    CostUpdatedPayload,
     EventPayload,
     HarnessSwitchedPayload,
     HarnessSwitchFailedPayload,
@@ -51,6 +53,7 @@ from talktoharnesses.domain.events import (
     TurnStartedPayload,
     TurnSteeringPayload,
     TurnWaitingPayload,
+    UsageUpdatedPayload,
 )
 from talktoharnesses.domain.models import (
     ApprovalRequestPayload,
@@ -99,6 +102,9 @@ class ConversationState(BaseModel):
     seen_stream_offsets: frozenset[str] = Field(default_factory=frozenset)
     # The split session and frame the committed events came from (Phase B).
     split_stream: SplitStreamCursor | None = None
+    # Latest usage/cost reported by the active turn; folded into
+    # ``binding.session_usage`` when the turn ends.
+    active_turn_usage: SessionUsageTotals | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +116,60 @@ class TransitionResult:
 
 def _now(now: datetime) -> datetime:
     return require_utc(now)
+
+
+def _active_turn_matches(state: ConversationState, turn_id: UUID | None) -> bool:
+    if state.active_turn is None:
+        return False
+    return turn_id is None or turn_id == state.active_turn.id
+
+
+def record_turn_usage(
+    state: ConversationState,
+    payload: UsageUpdatedPayload | CostUpdatedPayload,
+    *,
+    now: datetime,
+) -> TransitionResult:
+    """Record the active turn's latest token totals or cost and append the event."""
+    if _active_turn_matches(state, payload.turn_id):
+        updated = SessionUsageTotals.record(state.active_turn_usage, payload)
+        if updated is not state.active_turn_usage:
+            state = state.model_copy(update={"active_turn_usage": updated})
+    new_state, events = append_events(state, _now(now), [payload])
+    return TransitionResult(state=new_state, events=events)
+
+
+def _binding_after_turn_end(
+    state: ConversationState,
+) -> ConversationHarnessBinding | None:
+    """Fold ``state.active_turn_usage`` into ``state.binding.session_usage``."""
+    binding = state.binding
+    if binding is None or state.active_turn_usage is None:
+        return binding
+    merged = add_session_usage(binding.session_usage, state.active_turn_usage)
+    if merged == binding.session_usage:
+        return binding
+    return binding.model_copy(update={"session_usage": merged})
+
+
+def _clear_active_turn(
+    state: ConversationState,
+    *,
+    commands: dict[UUID, Command],
+    ts: datetime,
+) -> ConversationState:
+    """Clear the active turn and fold its reported usage into ``binding.session_usage``."""
+    return state.model_copy(
+        update={
+            "active_turn": None,
+            "active_turn_usage": None,
+            "binding": _binding_after_turn_end(state),
+            "commands": commands,
+            "conversation": state.conversation.model_copy(
+                update={"active_turn_id": None, "updated_at": ts}
+            ),
+        }
+    )
 
 
 def _replace_conversation(state: ConversationState, **kwargs: Any) -> ConversationState:
@@ -589,15 +649,7 @@ def complete_turn(
             update={"status": CommandStatus.SETTLED, "settled_at": ts}
         )
 
-    new_state = state.model_copy(
-        update={
-            "active_turn": None,
-            "commands": commands,
-            "conversation": state.conversation.model_copy(
-                update={"active_turn_id": None, "updated_at": ts}
-            ),
-        }
-    )
+    new_state = _clear_active_turn(state, commands=commands, ts=ts)
     new_state, events = append_events(
         new_state,
         ts,
@@ -1167,15 +1219,7 @@ def interrupt_turn(
             update={"status": CommandStatus.SETTLED, "settled_at": ts}
         )
 
-    new_state = state.model_copy(
-        update={
-            "active_turn": None,
-            "commands": commands,
-            "conversation": state.conversation.model_copy(
-                update={"active_turn_id": None, "updated_at": ts}
-            ),
-        }
-    )
+    new_state = _clear_active_turn(state, commands=commands, ts=ts)
     new_state, events = append_events(
         new_state,
         ts,
@@ -1224,15 +1268,7 @@ def fail_turn(
             update={"queued_turn": None, "queued_user_text": None, "commands": commands}
         )
     else:
-        new_state = state.model_copy(
-            update={
-                "active_turn": None,
-                "commands": commands,
-                "conversation": state.conversation.model_copy(
-                    update={"active_turn_id": None, "updated_at": ts}
-                ),
-            }
-        )
+        new_state = _clear_active_turn(state, commands=commands, ts=ts)
     new_state, events = append_events(
         new_state,
         ts,
@@ -1274,15 +1310,7 @@ def mark_outcome_unknown(
             }
         )
 
-    new_state = state.model_copy(
-        update={
-            "active_turn": None,
-            "commands": commands,
-            "conversation": state.conversation.model_copy(
-                update={"active_turn_id": None, "updated_at": ts}
-            ),
-        }
-    )
+    new_state = _clear_active_turn(state, commands=commands, ts=ts)
     new_state, events = append_events(
         new_state,
         ts,
@@ -1344,6 +1372,7 @@ def start_session(
         update={
             "native_session_id": native_session_id,
             "session_model": session_model,
+            "session_usage": None,
             "launch_snapshot": launch,
             "requires_session_recreation": False,
         }
@@ -1491,6 +1520,7 @@ def rotate_session(
         update={
             "native_session_id": None,
             "session_model": None,
+            "session_usage": None,
             "requires_session_recreation": True,
         }
     )
@@ -1682,6 +1712,7 @@ __all__ = [
     "new_conversation_state",
     "pin_conversation",
     "reap_session",
+    "record_turn_usage",
     "register_activity",
     "remember_native_ids",
     "cancel_open_interactions",

@@ -12,6 +12,8 @@ from functools import partial
 from typing import Literal, cast
 from uuid import UUID, uuid4
 
+from tth_types.usage import SessionUsageTotals
+
 from talktoharnesses.application.faults import FaultCallback, FaultPoint, checkpoint
 from talktoharnesses.application.model_calls import CLOSE_GRACE_SECONDS
 from talktoharnesses.application.observability import get_observability
@@ -25,6 +27,7 @@ from talktoharnesses.domain.errors import (
 )
 from talktoharnesses.domain.events import (
     ConversationEvent,
+    CostUpdatedPayload,
     EventPayload,
     InteractionRequestedPayload,
     ProcessExitedPayload,
@@ -35,6 +38,7 @@ from talktoharnesses.domain.events import (
     TurnFailedPayload,
     TurnInterruptedPayload,
     TurnOutcomeUnknownPayload,
+    UsageUpdatedPayload,
 )
 from talktoharnesses.domain.models import (
     HarnessCapabilities,
@@ -435,6 +439,7 @@ class RuntimeManager:
                             native_session_id=native_session_id,
                             launch=launch,
                             session_model=binding.session_model,
+                            session_usage=binding.session_usage,
                         )
                     ),
                     timeout=self._policy.start_resume_timeout,
@@ -515,7 +520,7 @@ class RuntimeManager:
         *,
         worker_id: str,
         fence: int,
-    ) -> ManagedRuntime | None:
+    ) -> tuple[ManagedRuntime, SessionUsageTotals | None] | None:
         """Start/seed a candidate for recovery fallback; caller commits rotation.
 
         On rejection closes the candidate and marks requires_session_recreation.
@@ -532,9 +537,9 @@ class RuntimeManager:
                 worker_id=worker_id,
                 fence=fence,
             )
-            await self.seed_candidate(candidate, handoff_text)
+            seed_usage = await self.seed_candidate(candidate, handoff_text)
             await checkpoint(self._fault_callback, FaultPoint.AFTER_FALLBACK_SEED)
-            return candidate
+            return candidate, seed_usage
         except Exception as exc:
             with contextlib.suppress(Exception):
                 await self.close_candidate(binding_id)
@@ -705,6 +710,7 @@ class RuntimeManager:
                         native_session_id=resume_native_id,
                         launch=launch,
                         session_model=binding.session_model,
+                        session_usage=binding.session_usage,
                     )
                 )
             session = await _await_start_resume(
@@ -1140,19 +1146,21 @@ class RuntimeManager:
         handoff_text: str,
         *,
         timeout: float | None = None,
-    ) -> None:
+    ) -> SessionUsageTotals | None:
         """Submit the retained handoff as one synthetic turn and drain its terminal.
 
         Candidate content events are discarded: nothing seeded here is
-        materialized or published. Any interaction request, non-successful
-        terminal, foreign turn, timeout, or stream end rejects the candidate.
+        materialized or published. Any reported usage or cost is returned so
+        the new binding records the native session's baseline before any later
+        resume. Any interaction request, non-successful terminal, foreign turn,
+        timeout, or stream end rejects the candidate.
         """
         if not handoff_text:
-            return
+            return None
         budget = self._policy.handoff_seed_timeout if timeout is None else timeout
         turn_id = uuid4()
         try:
-            await asyncio.wait_for(
+            seed_usage = await asyncio.wait_for(
                 self._drain_seed(managed, handoff_text, turn_id=turn_id),
                 timeout=budget,
             )
@@ -1162,6 +1170,7 @@ class RuntimeManager:
                 "candidate handoff seeding timed out",
                 details={"conversation_id": str(managed.conversation_id)},
             ) from exc
+        return seed_usage
 
     async def _drain_seed(
         self,
@@ -1169,11 +1178,12 @@ class RuntimeManager:
         handoff_text: str,
         *,
         turn_id: UUID,
-    ) -> None:
+    ) -> SessionUsageTotals | None:
         await managed.adapter.submit(
             managed.session,
             TurnRequest(turn_id=turn_id, command_id=uuid4(), prompt=handoff_text),
         )
+        turn_usage: SessionUsageTotals | None = None
         async for event in managed.adapter.events(managed.session):
             if isinstance(event, (HarnessInteractionRequest, InteractionRequestedPayload)):
                 raise DomainError(
@@ -1186,9 +1196,11 @@ class RuntimeManager:
                     ErrorCode.PROTOCOL_ERROR,
                     "candidate emitted an event for an unexpected turn",
                 )
-            if isinstance(event, TurnCompletedPayload):
-                return
-            if isinstance(
+            if isinstance(event, (UsageUpdatedPayload, CostUpdatedPayload)):
+                turn_usage = SessionUsageTotals.record(turn_usage, event)
+            elif isinstance(event, TurnCompletedPayload):
+                return turn_usage
+            elif isinstance(
                 event,
                 (TurnFailedPayload, TurnInterruptedPayload, TurnOutcomeUnknownPayload),
             ):

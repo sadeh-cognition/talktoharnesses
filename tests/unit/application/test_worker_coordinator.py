@@ -499,11 +499,20 @@ async def test_recovery_falls_through_to_handoff(
     else:
         runtime.prepare_launch_snapshot = AsyncMock(return_value=probe)  # type: ignore[method-assign]
     runtime.resume_for_recovery = AsyncMock(side_effect=resume_error)  # type: ignore[method-assign]
+    from tth_types.usage import SessionUsageTotals
+
+    seed_usage = SessionUsageTotals(
+        input_tokens=400,
+        output_tokens=25,
+        cached_input_tokens=300,
+        cost="0.0042",
+        currency="USD",
+    )
     candidate = SimpleNamespace(
         session=SimpleNamespace(native_session_id="rotated-native", session_model=session_model),
         launch=_launch(),
     )
-    runtime.recovery_handoff_fallback = AsyncMock(return_value=candidate)  # type: ignore[method-assign]
+    runtime.recovery_handoff_fallback = AsyncMock(return_value=(candidate, seed_usage))  # type: ignore[method-assign]
     runtime.close_candidate = AsyncMock()  # type: ignore[method-assign]
     runtime.promote_candidate = AsyncMock()  # type: ignore[method-assign]
 
@@ -520,8 +529,9 @@ async def test_recovery_falls_through_to_handoff(
     binding = persistence.states[cid].binding
     assert binding is not None
     assert binding.native_session_id == "rotated-native"
-    # The rotated session's own model replaces the old session's.
+    # The rotated session's own model and seed usage replace the old session's.
     assert binding.session_model == session_model
+    assert binding.session_usage == seed_usage
 
 
 @pytest.mark.asyncio
@@ -1340,7 +1350,7 @@ async def test_a_handoff_goes_on_once_its_sandbox_is_ready() -> None:
         session=SimpleNamespace(native_session_id="rotated-native", session_model=None),
         launch=_launch(),
     )
-    handoff = AsyncMock(side_effect=[_sandbox_preparing(), candidate])
+    handoff = AsyncMock(side_effect=[_sandbox_preparing(), (candidate, None)])
     runtime.recovery_handoff_fallback = handoff  # type: ignore[method-assign]
     runtime.close_candidate = AsyncMock()  # type: ignore[method-assign]
     runtime.promote_candidate = AsyncMock()  # type: ignore[method-assign]

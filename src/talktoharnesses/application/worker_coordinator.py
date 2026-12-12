@@ -1053,7 +1053,7 @@ class WorkerCoordinator:
             action=RecoveryAction.HANDOFF_FALLBACK,
             reason_code=RecoveryReasonCode.RECOVERY_FALLBACK,
         )
-        managed = await self._runtime.recovery_handoff_fallback(
+        fallback = await self._runtime.recovery_handoff_fallback(
             state.conversation.id,
             state.conversation.owner_id,
             binding.id,
@@ -1063,7 +1063,7 @@ class WorkerCoordinator:
             fence=fence,
         )
         self._handoffs.pop(state.conversation.id, None)
-        if managed is None:
+        if fallback is None:
             await self._complete_attempt(
                 attempt_id,
                 result=RecoveryResultCode.FAILED.value,
@@ -1072,6 +1072,7 @@ class WorkerCoordinator:
                 action=RecoveryAction.HANDOFF_FALLBACK,
             )
             return
+        managed, seed_usage = fallback
 
         # Commit session rotation under the fence, then promote when observation needed.
         state = await self._persistence.get_worker_snapshot(state.conversation.id)
@@ -1081,6 +1082,7 @@ class WorkerCoordinator:
             native_session_id=managed.session.native_session_id,
             session_model=managed.session.session_model,
             launch_snapshot=managed.launch,
+            session_usage=seed_usage,
             worker_id=self._worker_id,
             fence=fence,
         )

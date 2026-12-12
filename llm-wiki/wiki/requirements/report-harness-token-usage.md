@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/adapters
   - status/partially-implemented
-last_verified: 2026-11-21
-verified_against_commit: 1320d16585096f1fc5285b38960dc284bbef3188
+last_verified: 2026-12-12
+verified_against_commit: d649ddde81650e9fc98a69460627cf56ef2e8e0e
 sources:
   - raw/product/harness-token-usage-requirements.md
   - raw/engineering/live-testing-token-usage.md
@@ -59,11 +59,20 @@ report a turn makes stays on one scale. They carry no total, so the running
 reports omit that category until the terminal frame supplies it. Codex counts
 per thread rather than per turn: the turn's totals are the difference between
 the thread's running total and the reading taken before the turn's first
-request, which a dropped or replayed notification cannot distort. Claude
-accumulates per-assistant-message usage while a turn runs, and its terminal
-result supersedes that running total with per-model usage aggregated with a
-top-level fallback; the Anthropic per-message usage block carries no total, so
-the running reports omit that category too. Anthropic's `input_tokens`
+request, which a dropped or replayed notification cannot distort. Claude accumulates per-assistant-message usage while a turn runs, and its terminal
+result supersedes that running total with per-model usage (`modelUsage`) aggregated
+with a top-level `usage` fallback; the Anthropic per-message usage block carries no
+total, so the running reports omit that category too. Because Claude Code's
+`modelUsage` and `total_cost_usd` are session-cumulative across turns and across
+`--resume`, `tth_types.usage.SessionUsageBaseline` subtracts the session's prior
+totals on each turn so `usage_updated` and `cost_updated` report per-turn deltas
+rather than re-reporting earlier turns (falling back to the reported figures if the
+CLI resets its counters). The proxy accumulates committed per-turn usage and cost
+onto `binding.session_usage` (including synthetic handoff seed turns via
+`seed_candidate`) and forwards it on `ResumeSessionRequest.session_usage` /
+`CreateSessionRequest.session_usage` so a resumed Claude process starts with the
+right baseline (dropping the field with a warning if a stale split image rejects it).
+Anthropic's `input_tokens`
 (`inputTokens` in `modelUsage`) leaves out cache reads, which it reports as
 `cache_read_input_tokens` (`cacheReadInputTokens`), so since 2026-11-19 the
 Claude adapter reports `input_tokens` as the reported input plus the cache
@@ -76,8 +85,10 @@ reads), so their adapters add `tokens.cache.read` and `cacheRead` back through
 the same helper. Cache creation tokens are not
 added. Input Claude did not report stays unreported rather than being made up
 from cache reads alone, and without a cache-read figure the reported input
-stands. A steered turn's carried query usage is already canonical and is only
-summed, so no query's cache reads are added twice. Before 2026-11-19 Claude's
+stands. On a steered Claude turn, `modelUsage` deltas are computed from the
+pre-turn session baseline rather than summed across queries, while top-level
+fallback query usage is already canonical and summed across queries so no
+query's cache reads are added twice. Before 2026-11-19 Claude's
 `input_tokens` was its fresh uncached input. OpenCode aggregates unique
 `step-finish` parts and reconciles message history before terminal. Prime Agent
 aggregates assistant-message usage. Muse Code accumulates MSP per-completion
@@ -179,13 +190,19 @@ usage requirement.
 - `tth-cursor/src/tth_cursor/acp/normalizer.py` (Cursor ACP usage mapping)
 - `tth-cursor/src/tth_cursor/harness/adapter.py` (terminal response usage)
 - `src/talktoharnesses/domain/events.py` (`UsageUpdatedPayload`)
-- `tth-types/src/tth_types/usage.py` (`TurnUsage`, the shared accumulator)
-- `tth-types/src/tth_types/events.py` (`UsageUpdatedPayload`, which documents
-  the cache-inclusive meaning of `input_tokens`)
-- `tth-types/src/tth_types/usage.py` (`input_with_cache_reads`, the one rule
-  for adding cache reads a provider reports apart back into input)
-- `tth-claude/src/tth_claude/harness/normalizer.py` (Claude's cache-read input
-  added back on both usage paths)
+- `tth-types/src/tth_types/usage.py` (`TurnUsage`, `SessionUsageTotals`,
+  `SessionUsageBaseline`, `add_session_usage`, and `input_with_cache_reads`)
+- `tth-types/src/tth_types/adapter.py` and `tth-types/src/tth_types/split_api.py`
+  (`ResumeSessionRequest.session_usage` and `CreateSessionRequest.session_usage`)
+- `src/talktoharnesses/domain/models.py`, `src/talktoharnesses/domain/transitions.py`,
+  `src/talktoharnesses/application/event_dispatcher.py`,
+  `src/talktoharnesses/runtime/manager.py`, and
+  `src/talktoharnesses/remote/adapter.py` (`binding.session_usage` accumulation
+  across turns and handoff seeding, forwarded on resume with stale-split fallback)
+- `tth-claude/src/tth_claude/harness/normalizer.py`,
+  `tth-claude/src/tth_claude/harness/adapter.py`, and
+  `tth-claude/src/tth_claude/service.py` (Claude cache-read input added back and
+  session-cumulative `modelUsage`/`total_cost_usd` deltas via `SessionUsageBaseline`)
 - `tth-opencode/src/tth_opencode/harness/normalizer.py` (`_record_usage`) and
   `tth-prime-agent/src/tth_prime_agent/harness/normalizer.py`
   (`_record_usage`): the same for OpenCode steps and Prime Agent messages
@@ -207,7 +224,24 @@ usage requirement.
 - `tth-claude/tests/harness/test_normalizer.py`
   (`test_claude_input_includes_cache_reads_in_both_usage_blocks`,
   `test_result_model_usage_input_includes_cache_reads`,
-  `test_a_steered_turn_adds_each_querys_cache_reads_once`)
+  `test_a_steered_turn_adds_each_querys_cache_reads_once`),
+  `tth-claude/tests/harness/test_usage.py`
+  (`test_a_steered_turn_with_cumulative_model_usage_reports_turn_delta`,
+  `test_multi_turn_session_emits_per_turn_deltas_for_model_usage_and_cost`,
+  `test_resumed_normalizer_seeded_with_prior_usage_emits_exact_per_turn_deltas`,
+  `test_counter_reset_below_seeded_baseline_never_emits_negative_usage_or_cost`,
+  `test_steered_turn_final_result_without_usage_preserves_query2_live_usage_and_baseline`,
+  `test_resumed_claude_adapter_emits_per_turn_usage_and_cost_deltas`), and
+  `tth-claude/tests/test_split_api.py` (`test_resume_forwards_session_usage_to_adapter`)
+- `tests/unit/domain/test_transitions.py`
+  (`test_binding_accumulates_per_turn_session_usage_until_rotation_or_new_session`),
+  `tests/unit/application/test_event_dispatcher.py`
+  (`test_dispatch_folds_active_turn_usage_and_cost_into_binding_on_terminal`),
+  `tests/unit/remote/test_remote_adapter.py`
+  (`test_resume_sends_session_usage_and_retries_without_it_on_stale_split`), and
+  `tests/runtime/test_runtime_manager.py`
+  (`test_resume_forwards_recorded_session_usage_baseline`,
+  `test_seed_candidate_captures_seed_turn_usage_and_cost_for_post_rotation_resume`)
 - `tth-opencode/tests/harness/`
 - `tth-prime-agent/tests/harness/`
 - `tth-antigravity/tests/acp/test_antigravity_fixtures.py`

@@ -321,3 +321,30 @@ async def test_model_calls_of_an_unknown_session_are_404(fake_adapter: FakeAdapt
     client = AsyncClient()
     response = await client.get(f"/v1/sessions/{uuid4()}/turns/{uuid4()}/model-calls")
     assert response.status_code == 404
+
+
+async def test_resume_forwards_session_usage_to_adapter(
+    fake_adapter: FakeAdapter, tmp_path: Any
+) -> None:
+    from tth_types.usage import SessionUsageTotals
+
+    client = AsyncClient()
+    prior = SessionUsageTotals(
+        input_tokens=25_533,
+        output_tokens=342,
+        cached_input_tokens=8_360,
+        cost="0.0846",
+        currency="USD",
+    )
+    request = CreateSessionRequest(
+        mode="resume",
+        conversation_id=uuid4(),
+        binding_id=uuid4(),
+        configuration=_config(str(tmp_path)),
+        native_session_id="sess-resumed",
+        session_usage=prior,
+        adapter_version="test",
+    )
+    response = await _post(client, "/v1/sessions", request)
+    assert response.status_code == 201, response.content
+    assert [r.session_usage for r in fake_adapter.resume_requests] == [prior]

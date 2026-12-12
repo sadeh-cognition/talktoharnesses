@@ -191,17 +191,19 @@ class ScriptedClaudeClient(FakeClaudeClient):
         interrupted: bool = False,
         cost: float | None = None,
         usage: dict[str, int] | None = None,
+        model_usage: dict[str, dict[str, int | float]] | None = None,
         origin: dict[str, str] | None = None,
     ) -> None:
-        self.feed.put_nowait(
-            {
-                "type": "result",
-                "subtype": "error_during_execution" if interrupted else "success",
-                "session_id": self.session_id,
-                "is_error": interrupted,
-                "stop_reason": "tool_use" if interrupted else "end_turn",
-                "total_cost_usd": cost,
-                "usage": usage,
-                "origin": origin,
-            }
-        )
+        frame: dict[str, Any] = {
+            "type": "result",
+            "subtype": "error_during_execution" if interrupted else "success",
+            "session_id": self.session_id,
+            "is_error": interrupted,
+            "stop_reason": "tool_use" if interrupted else "end_turn",
+            "total_cost_usd": cost,
+            "usage": usage,
+            "origin": origin,
+        }
+        if model_usage is not None:
+            frame["modelUsage"] = model_usage
+        self.feed.put_nowait(frame)

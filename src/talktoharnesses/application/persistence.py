@@ -8,6 +8,7 @@ from typing import Protocol
 from uuid import UUID
 
 from tth_types.model_calls import ModelCallSections, TurnModelCalls, TurnModelCallsReport
+from tth_types.usage import SessionUsageTotals
 
 from talktoharnesses.application.handoff import HandoffDocument, HandoffMark
 from talktoharnesses.application.persistence_types import (
@@ -657,6 +658,7 @@ class Persistence(Protocol):
         native_session_id: str | None,
         session_model: str | None,
         launch_snapshot: LaunchSnapshot | None,
+        session_usage: SessionUsageTotals | None = None,
         worker_id: str | None = None,
         fence: int | None = None,
     ) -> None:

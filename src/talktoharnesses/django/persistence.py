@@ -97,6 +97,7 @@ from talktoharnesses.domain.models import (
     ProcessRecord,
     RetentionPolicyProjection,
     RetentionPreviewProjection,
+    SessionUsageTotals,
     ToolProjection,
     TurnProjection,
 )
@@ -2266,6 +2267,7 @@ class DjangoPersistence:
         native_session_id: str | None,
         session_model: str | None,
         launch_snapshot: LaunchSnapshot | None,
+        session_usage: SessionUsageTotals | None = None,
         worker_id: str | None = None,
         fence: int | None = None,
     ) -> None:
@@ -2275,6 +2277,7 @@ class DjangoPersistence:
             native_session_id,
             session_model,
             launch_snapshot,
+            session_usage,
             worker_id,
             fence,
         )
@@ -2287,6 +2290,7 @@ class DjangoPersistence:
         native_session_id: str | None,
         session_model: str | None,
         launch_snapshot: LaunchSnapshot | None,
+        session_usage: SessionUsageTotals | None = None,
         worker_id: str | None = None,
         fence: int | None = None,
     ) -> None:
@@ -2298,6 +2302,7 @@ class DjangoPersistence:
             update={
                 "native_session_id": native_session_id,
                 "session_model": session_model,
+                "session_usage": session_usage,
                 "launch_snapshot": launch_snapshot or state.binding.launch_snapshot,
                 "requires_session_recreation": False,
             }

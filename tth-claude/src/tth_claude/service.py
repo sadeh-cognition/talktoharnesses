@@ -202,6 +202,7 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
                     launch=launch,
                     workspace_grant=request.workspace_grant,
                     session_model=request.session_model,
+                    session_usage=request.session_usage,
                 )
             ),
             timeout=_policy.start_resume_timeout,

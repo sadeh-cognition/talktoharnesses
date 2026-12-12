@@ -51,6 +51,7 @@ from tth_types.split_api import (
     SteerResult,
     TerminateRequest,
 )
+from tth_types.usage import SessionUsageTotals
 
 from talktoharnesses._sse import SseDecoder
 from talktoharnesses.domain.events import HarnessEvent
@@ -190,6 +191,7 @@ def _split_wire_json(request: ProbeRequest | CreateSessionRequest) -> str:
 # warning logged when one is dropped for such an image.
 _NEWER_SESSION_FIELDS = {
     "session_model": "%s split image predates recorded session models; resuming without one",
+    "session_usage": "%s split image predates session usage baselines; resuming without one",
     "workspace_grant": "%s split image predates workspace grants; starting without one",
 }
 
@@ -524,6 +526,7 @@ class RemoteHarnessAdapter:
             configuration=request.configuration,
             native_session_id=None,
             session_model=None,
+            session_usage=None,
         )
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
@@ -534,6 +537,7 @@ class RemoteHarnessAdapter:
             configuration=request.configuration,
             native_session_id=request.native_session_id,
             session_model=request.session_model,
+            session_usage=request.session_usage,
         )
 
     async def _create_session(
@@ -545,6 +549,7 @@ class RemoteHarnessAdapter:
         configuration: HarnessConfiguration,
         native_session_id: str | None,
         session_model: str | None,
+        session_usage: SessionUsageTotals | None,
     ) -> HarnessSession:
         self._required_paths = (
             configuration.working_directory,
@@ -567,6 +572,7 @@ class RemoteHarnessAdapter:
                 "configuration": split_configuration,
                 "native_session_id": native_session_id,
                 "session_model": session_model,
+                "session_usage": session_usage,
                 "workspace_grant": grant,
                 "adapter_version": self._adapter_version,
                 "redaction_patterns": self._redaction_patterns,

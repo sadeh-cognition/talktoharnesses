@@ -13,6 +13,7 @@ from tth_types.model_calls import (
     TurnModelCalls,
     TurnModelCallsReport,
 )
+from tth_types.usage import SessionUsageTotals
 
 from talktoharnesses.application.cursors import (
     clamp_page_limit,
@@ -1398,6 +1399,7 @@ class MemoryPersistence:
         native_session_id: str | None,
         session_model: str | None,
         launch_snapshot: LaunchSnapshot | None,
+        session_usage: SessionUsageTotals | None = None,
         worker_id: str | None = None,
         fence: int | None = None,
     ) -> None:
@@ -1409,6 +1411,7 @@ class MemoryPersistence:
             update={
                 "native_session_id": native_session_id,
                 "session_model": session_model,
+                "session_usage": session_usage,
                 "launch_snapshot": launch_snapshot or state.binding.launch_snapshot,
                 "requires_session_recreation": False,
             }

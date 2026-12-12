@@ -200,13 +200,14 @@ async def _rotate_native_session(
         )
         return False
     try:
-        await runtime_manager.seed_candidate(candidate, render_handoff(result.handoff))
+        seed_usage = await runtime_manager.seed_candidate(candidate, render_handoff(result.handoff))
         await persistence.commit_session_rotation(
             result.conversation_id,
             result.version,
             native_session_id=candidate.session.native_session_id,
             session_model=candidate.session.session_model,
             launch_snapshot=candidate.launch,
+            session_usage=seed_usage,
         )
     except Exception:
         logger.warning(

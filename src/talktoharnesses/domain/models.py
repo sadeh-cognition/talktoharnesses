@@ -44,6 +44,7 @@ from tth_types.harness import VersionAdvisory as VersionAdvisory
 from tth_types.harness import limit_tool_name as limit_tool_name
 from tth_types.harness import limit_tool_output_tail as limit_tool_output_tail
 from tth_types.sandbox import CommandGuardCoverage, SandboxPolicyRef, command_guard_coverage
+from tth_types.usage import SessionUsageTotals as SessionUsageTotals
 
 from talktoharnesses.domain._base import FROZEN, UtcDateTime
 from talktoharnesses.domain.enums import (
@@ -136,6 +137,10 @@ class ConversationHarnessBinding(BaseModel):
     # previous runtime left in place is undone. None where the adapter does not
     # track it, and on bindings recorded before it was kept.
     session_model: str | None = None
+    # Cumulative per-turn usage and cost committed on this native session so
+    # far, passed back on resume so providers whose native result frames report
+    # session-cumulative totals emit per-turn deltas.
+    session_usage: SessionUsageTotals | None = None
     launch_snapshot: LaunchSnapshot | None = None
     requires_session_recreation: bool = False
     is_active: bool = True

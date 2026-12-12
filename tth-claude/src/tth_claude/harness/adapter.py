@@ -277,6 +277,7 @@ class ClaudeAdapter:
         )
         self._native_session_id = session_id
         self._normalizer.set_session(session_id, resync=False)
+        self._normalizer.seed_session_usage(None)
         self._turns.reset()
         self._turn_commands.clear()
         session = HarnessSession(
@@ -310,6 +311,7 @@ class ClaudeAdapter:
         session_id = request.native_session_id
         self._native_session_id = session_id
         self._normalizer.set_session(session_id, resync=False)
+        self._normalizer.seed_session_usage(request.session_usage)
         self._turns.reset()
         self._turn_commands.clear()
         self._turns.seed(await asyncio.to_thread(count_turns, session_id))

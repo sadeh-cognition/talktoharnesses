@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from math import isfinite
 from pathlib import PurePosixPath
 from typing import Any, cast
 from uuid import UUID, uuid4, uuid5
@@ -38,7 +37,13 @@ from tth_types.harness import (
     StructuredQuestionPayload,
 )
 from tth_types.turn_failures import provider_failure_code
-from tth_types.usage import TurnUsage, UsageFields, input_with_cache_reads
+from tth_types.usage import (
+    SessionUsageBaseline,
+    SessionUsageTotals,
+    TurnUsage,
+    UsageFields,
+    input_with_cache_reads,
+)
 
 from tth_claude.harness.schemas import (
     ClaudeAssistantMessage,
@@ -162,6 +167,12 @@ class ClaudeNormalizer:
         self._usage = TurnUsage()
         # Usage of the turn's earlier queries, when a steer continued the turn.
         self._carried: UsageFields | None = None
+        # Cumulative session baseline committed before the active turn began
+        # (seeded on resume; updated when a turn ends). Claude Code's
+        # ``modelUsage`` and ``total_cost_usd`` report session-cumulative
+        # totals across turns and across ``--resume``, so each turn's delta is
+        # computed against this baseline.
+        self._session_usage = SessionUsageBaseline(currency="USD")
         # Error tag on the last root assistant message, if Claude CLI marked it as an error.
         self._last_assistant_error: str | None = None
 
@@ -171,6 +182,10 @@ class ClaudeNormalizer:
     def set_session(self, native_session_id: str, *, resync: bool = False) -> None:
         self._native_session_id = native_session_id
         self._resync_mode = resync
+
+    def seed_session_usage(self, session_usage: SessionUsageTotals | None) -> None:
+        """Seed the prior session cumulative totals when starting or resuming."""
+        self._session_usage.seed(session_usage)
 
     def begin_turn(self, turn_id: UUID) -> None:
         self._active_turn_id = turn_id
@@ -190,15 +205,21 @@ class ClaudeNormalizer:
     def continue_after(self, msg: ClaudeResultMessage) -> list[HarnessEvent]:
         """Close a query's result without ending the turn: a steer runs as the next query.
 
-        Each result reports its own query's usage, so the turn's usage is the
-        sum of its queries'. The cost is the session's running total, so only
-        the last result's is reported.
+        ``modelUsage`` is session-cumulative, so the turn's usage so far is its
+        delta from the pre-turn session baseline. Without ``modelUsage``, the
+        top-level ``usage`` reports only its own query and is summed across the
+        turn's queries. ``total_cost_usd`` is also session-cumulative, so only
+        the last result's delta is reported in ``finish_turn``.
         """
         assert self._active_turn_id is not None
         self._check_session(msg)
         events = self._close_open_streams()
         self._last_assistant_error = None
-        self._carried = _summed(self._carried, _normalized_usage(msg))
+        cumulative = _model_usage(msg)
+        if cumulative is not None:
+            self._carried = self._session_usage.delta(cumulative)
+        else:
+            self._carried = _summed(self._carried, _top_level_usage(msg))
         if self._carried is not None:
             events.extend(self._usage.replace(self._active_turn_id, final=False, **self._carried))
         return events
@@ -346,6 +367,8 @@ class ClaudeNormalizer:
                     message=self._redact(message),
                 )
             )
+        self._fold_active_turn_usage()
+        self._carried = None
         self._active_turn_id = None
         self._last_assistant_error = None
         return events
@@ -554,23 +577,30 @@ class ClaudeNormalizer:
             raise DomainError(ErrorCode.INVALID_STATE, "result without active turn")
         self._check_session(msg)
         events = self._close_open_streams()
-        usage = _normalized_usage(msg)
-        if self._carried is not None:
-            usage = _summed(self._carried, usage)
+        cumulative = _model_usage(msg)
+        if cumulative is not None:
+            usage: UsageFields | None = self._session_usage.commit_cumulative(cumulative)
             self._carried = None
+        else:
+            usage = _top_level_usage(msg)
+            carried = self._carried
+            self._carried = None
+            if usage is not None:
+                if carried is not None:
+                    usage = _summed(carried, usage)
+                self._session_usage.commit_turn(usage)
+            else:
+                self._fold_active_turn_usage()
         if usage is not None:
             # The result reports the turn's own figures; they supersede what
             # the assistant messages added up to rather than adding to it.
             events.extend(self._usage.replace(self._active_turn_id, **usage))
-        if (
-            msg.total_cost_usd is not None
-            and isfinite(msg.total_cost_usd)
-            and msg.total_cost_usd >= 0
-        ):
+        delta_cost = self._session_usage.commit_cost(msg.total_cost_usd)
+        if delta_cost is not None:
             events.append(
                 CostUpdatedPayload(
                     turn_id=self._active_turn_id,
-                    cost=str(msg.total_cost_usd),
+                    cost=format(delta_cost, "f"),
                     currency="USD",
                 )
             )
@@ -632,6 +662,10 @@ class ClaudeNormalizer:
         self._message = None
         self._stream = None
         return events
+
+    def _fold_active_turn_usage(self) -> None:
+        """Fold any running assistant-message usage into the session baseline."""
+        self._session_usage.commit_turn(self._usage.fields())
 
     def _redact(self, text: str) -> str:
         return redact(text, self._redaction_patterns)
@@ -696,7 +730,7 @@ def _write_operation(file_path: str) -> FileOperation:
 
 
 def _as_int(value: object) -> int | None:
-    if isinstance(value, int) and not isinstance(value, bool):
+    if type(value) is int and value >= 0:
         return value
     return None
 
@@ -719,12 +753,10 @@ def _message_usage(usage: dict[str, Any]) -> UsageFields:
     }
 
 
-def _normalized_usage(msg: ClaudeResultMessage) -> UsageFields | None:
-    """A result's own query usage in canonical fields, read from the raw result.
+def _model_usage(msg: ClaudeResultMessage) -> UsageFields | None:
+    """Session-cumulative usage aggregated across ``modelUsage``, in canonical fields.
 
-    ``modelUsage`` wins when it carries a recognized figure, else the top-level
-    usage block. What it returns is canonical, cache reads inside the input,
-    and is only ever summed afterwards, never normalized again.
+    Returns ``None`` when ``modelUsage`` carries no recognized figure.
     """
     buckets: list[dict[str, Any]] = []
     for value in (msg.model_usage or {}).values():
@@ -732,26 +764,29 @@ def _normalized_usage(msg: ClaudeResultMessage) -> UsageFields | None:
             buckets.append(
                 {str(key): item for key, item in cast(dict[object, object], value).items()}
             )
-    if buckets:
-        normalized = _reported_usage(
-            {
-                # Per model, so one model's cache reads never stand in for
-                # another model's unreported input.
-                "input_tokens": _sum_values(
-                    [
-                        input_with_cache_reads(
-                            bucket.get("inputTokens"), bucket.get("cacheReadInputTokens")
-                        )
-                        for bucket in buckets
-                    ]
-                ),
-                "output_tokens": _sum_reported(buckets, "outputTokens"),
-                "total_tokens": _sum_if_complete(buckets, "totalTokens"),
-                "cached_input_tokens": _sum_reported(buckets, "cacheReadInputTokens"),
-            }
-        )
-        if normalized is not None:
-            return normalized
+    if not buckets:
+        return None
+    return _reported_usage(
+        {
+            # Per model, so one model's cache reads never stand in for
+            # another model's unreported input.
+            "input_tokens": _sum_values(
+                [
+                    input_with_cache_reads(
+                        bucket.get("inputTokens"), bucket.get("cacheReadInputTokens")
+                    )
+                    for bucket in buckets
+                ]
+            ),
+            "output_tokens": _sum_reported(buckets, "outputTokens"),
+            "total_tokens": _sum_if_complete(buckets, "totalTokens"),
+            "cached_input_tokens": _sum_reported(buckets, "cacheReadInputTokens"),
+        }
+    )
+
+
+def _top_level_usage(msg: ClaudeResultMessage) -> UsageFields | None:
+    """A result's top-level fallback usage block, in canonical fields."""
     if not msg.usage:
         return None
     return _reported_usage(_message_usage(msg.usage))

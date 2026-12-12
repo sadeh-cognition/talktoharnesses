@@ -19,6 +19,7 @@ from tth_types.harness import (
     WorkspaceGrant,
 )
 from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
+from tth_types.usage import SessionUsageTotals
 
 
 class StartSessionRequest(BaseModel):
@@ -46,6 +47,9 @@ class ResumeSessionRequest(BaseModel):
     session_model: str | None = None
     # What the session's sandbox policy lets it write; None without a policy.
     workspace_grant: WorkspaceGrant | None = None
+    # Cumulative per-turn usage and cost recorded on this native session before
+    # resume; None when nothing has been recorded yet.
+    session_usage: SessionUsageTotals | None = None
 
 
 class TurnRequest(BaseModel):

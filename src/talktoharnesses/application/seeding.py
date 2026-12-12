@@ -285,11 +285,12 @@ class ConversationSeeder:
                 binding_id=binding_id,
                 configuration=configuration,
             )
-            await self._runtime.seed_candidate(candidate, render_handoff(handoff))
+            seed_usage = await self._runtime.seed_candidate(candidate, render_handoff(handoff))
             active = binding.model_copy(
                 update={
                     "native_session_id": candidate.session.native_session_id,
                     "session_model": candidate.session.session_model,
+                    "session_usage": seed_usage,
                     "launch_snapshot": candidate.launch,
                     "is_active": True,
                 }

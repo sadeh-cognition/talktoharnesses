@@ -416,6 +416,131 @@ async def test_fresh_adapter_after_reap_resume(
 
 
 @pytest.mark.asyncio
+async def test_resume_forwards_recorded_session_usage_baseline(
+    persistence: MemoryPersistence,
+    short_policy: RuntimePolicy,
+) -> None:
+    from tth_types.usage import SessionUsageTotals
+
+    created: list[FakeAdapter] = []
+
+    def factory() -> FakeAdapter:
+        adapter = FakeAdapter()
+        created.append(adapter)
+        return adapter
+
+    reg = AdapterRegistry()
+    reg.register(HarnessKind.OPENCODE, factory)
+    policy = short_policy.model_copy(
+        update={"idle_reap_timeout": 0.0, "graceful_close_timeout": 0.2}
+    )
+    mgr = RuntimeManager(persistence, reg, policy=policy)
+    cid = conversation_id_of(persistence)
+    config = persistence.states[cid].binding.configuration  # type: ignore[union-attr]
+    session = await mgr.start(conversation_id=cid, owner_id="owner-1", configuration=config)
+    native = session.native_session_id
+    assert native
+    assert await mgr.reap_if_eligible(cid)
+
+    prior = SessionUsageTotals(
+        input_tokens=25_533,
+        cached_input_tokens=8_360,
+        output_tokens=342,
+        cost="0.0846",
+        currency="USD",
+    )
+    state = persistence.states[cid]
+    assert state.binding is not None
+    persistence.states[cid] = state.model_copy(
+        update={"binding": state.binding.model_copy(update={"session_usage": prior})}
+    )
+
+    await mgr.resume(
+        conversation_id=cid,
+        owner_id="owner-1",
+        configuration=config,
+        native_session_id=native,
+    )
+    assert [r.session_usage for r in created[1].resume_requests] == [prior]
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_seed_candidate_captures_seed_turn_usage_and_cost_for_post_rotation_resume(
+    persistence: MemoryPersistence,
+    short_policy: RuntimePolicy,
+) -> None:
+    from tth_types.events import (
+        CostUpdatedPayload,
+        HarnessEvent,
+        TurnCompletedPayload,
+        UsageUpdatedPayload,
+    )
+    from tth_types.usage import SessionUsageTotals
+
+    class UsageSeedingAdapter(FakeAdapter):
+        def _seed_events(self, turn_id: UUID) -> tuple[HarnessEvent, ...]:
+            return (
+                UsageUpdatedPayload(
+                    turn_id=turn_id, input_tokens=1_200, output_tokens=45, cached_input_tokens=800
+                ),
+                CostUpdatedPayload(turn_id=turn_id, cost="0.0091", currency="USD"),
+                TurnCompletedPayload(turn_id=turn_id, terminal_reason="end_turn"),
+            )
+
+    created: list[UsageSeedingAdapter] = []
+
+    def factory() -> UsageSeedingAdapter:
+        adapter = UsageSeedingAdapter()
+        created.append(adapter)
+        return adapter
+
+    reg = AdapterRegistry()
+    reg.register(HarnessKind.OPENCODE, factory)
+    mgr = RuntimeManager(persistence, reg, policy=short_policy)
+    cid = conversation_id_of(persistence)
+    state = persistence.states[cid]
+    assert state.binding is not None
+    config = state.binding.configuration
+
+    candidate = await mgr.start_candidate(
+        conversation_id=cid,
+        owner_id="owner-1",
+        binding_id=state.binding.id,
+        configuration=config,
+    )
+    seed_usage = await mgr.seed_candidate(candidate, "prior handoff context")
+    expected = SessionUsageTotals(
+        input_tokens=1_200,
+        output_tokens=45,
+        cached_input_tokens=800,
+        cost="0.0091",
+        currency="USD",
+    )
+    assert seed_usage == expected
+
+    await persistence.commit_session_rotation(
+        cid,
+        state.conversation.version,
+        native_session_id=candidate.session.native_session_id,
+        session_model=candidate.session.session_model,
+        launch_snapshot=candidate.launch,
+        session_usage=seed_usage,
+    )
+    await mgr.close_candidate(state.binding.id)
+
+    assert candidate.session.native_session_id is not None
+    await mgr.resume(
+        conversation_id=cid,
+        owner_id="owner-1",
+        configuration=config,
+        native_session_id=candidate.session.native_session_id,
+    )
+    assert [r.session_usage for r in created[1].resume_requests] == [expected]
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_launch_snapshot_survives_adapter_start_timeout(
     short_policy: RuntimePolicy,
     workdir: Path,
@@ -1002,7 +1127,7 @@ async def test_recovery_handoff_fallback_success_and_failure(
     registry.register(HarnessKind.OPENCODE, ResumingSdkAdapter)
     mgr = RuntimeManager(store, registry, policy=short_policy)
 
-    candidate = await mgr.recovery_handoff_fallback(
+    fallback = await mgr.recovery_handoff_fallback(
         cid,
         "owner-1",
         binding_id,
@@ -1011,7 +1136,9 @@ async def test_recovery_handoff_fallback_success_and_failure(
         worker_id="worker-a",
         fence=2,
     )
-    assert candidate is not None
+    assert fallback is not None
+    candidate, seed_usage = fallback
+    assert seed_usage is None
     assert mgr.get_candidate(binding_id) is candidate
     await mgr.close_candidate(binding_id)
 

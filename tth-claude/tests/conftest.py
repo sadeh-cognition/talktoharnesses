@@ -58,6 +58,7 @@ class FakeAdapter:
         self.interrupted = False
         self.closed = False
         self.session: HarnessSession | None = None
+        self.resume_requests: list[ResumeSessionRequest] = []
 
     # hooks
     def set_redaction_patterns(self, patterns: tuple[str, ...]) -> None:
@@ -93,6 +94,7 @@ class FakeAdapter:
         return self.session
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
+        self.resume_requests.append(request)
         self.session = HarnessSession(
             conversation_id=request.conversation_id,
             binding_id=request.binding_id,

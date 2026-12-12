@@ -402,6 +402,40 @@ async def test_resume_sends_the_native_session_and_its_model_in_body() -> None:
     assert body["session_model"] == "model-1"
 
 
+async def test_resume_sends_session_usage_and_retries_without_it_on_stale_split() -> None:
+    from tth_types.usage import SessionUsageTotals
+
+    prior = SessionUsageTotals(
+        input_tokens=25_533,
+        output_tokens=342,
+        cached_input_tokens=8_360,
+        cost="0.0846",
+        currency="USD",
+    )
+    request = _resume_request().model_copy(update={"session_usage": prior})
+
+    split = FakeSplit()
+    adapter = _adapter(split)
+    await adapter.resume(request)
+    _, _, body = split.requests[0]
+    assert body["session_usage"] == {
+        "input_tokens": 25_533,
+        "output_tokens": 342,
+        "cached_input_tokens": 8_360,
+        "cost": "0.0846",
+        "currency": "USD",
+    }
+
+    stale_split = FakeSplit()
+    stale_split.stale_fields = frozenset({"session_usage"})
+    stale_adapter = _adapter(stale_split)
+    session = await stale_adapter.resume(request)
+    assert session.native_session_id == "native-1"
+    sent = [b for _method, path, b in stale_split.requests if path == "/v1/sessions"]
+    assert "session_usage" in sent[0]
+    assert "session_usage" not in sent[1]
+
+
 async def test_resume_on_a_split_image_that_predates_session_models_sends_none() -> None:
     """A stale split image refuses the field; the resume goes ahead without it
     instead of failing over to a handoff."""

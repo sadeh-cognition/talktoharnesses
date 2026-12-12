@@ -47,19 +47,25 @@ from talktoharnesses.domain import (
     submit_turn,
     update_interaction_draft,
 )
-from talktoharnesses.domain.events import ProviderWarningPayload
+from talktoharnesses.domain.events import (
+    CostUpdatedPayload,
+    ProviderWarningPayload,
+    UsageUpdatedPayload,
+)
 from talktoharnesses.domain.models import (
     ApprovalRequestPayload,
     Command,
     ConversationHarnessBinding,
     InteractionAnswer,
     PendingInteraction,
+    SessionUsageTotals,
     SwitchHarnessPayload,
 )
 from talktoharnesses.domain.transitions import (
     ConversationState,
     append_events,
     append_supervision_events,
+    record_turn_usage,
     runtime_idle,
     switch_in_flight,
 )
@@ -499,6 +505,81 @@ def test_the_binding_records_the_session_model_until_the_session_rotates() -> No
     r = rotate_session(r.state, now=_now())
     assert r.state.binding is not None
     assert r.state.binding.session_model is None
+
+
+def test_binding_accumulates_per_turn_session_usage_until_rotation_or_new_session() -> None:
+    launch = _launch()
+    state = start_session(
+        _idle(), now=_now(), native_session_id="n1", launch=launch, session_model="claude"
+    ).state
+
+    # Turn 1: live usage superseded by final usage + cost, folded into binding on completion.
+    r1 = submit_turn(state, now=_now(), prompt="turn 1", idempotency_key="k1")
+    state = start_turn(r1.state, now=_now()).state
+    assert state.active_turn is not None
+    t1 = state.active_turn.id
+    u1_live = record_turn_usage(
+        state,
+        UsageUpdatedPayload(turn_id=t1, input_tokens=100, output_tokens=10, cached_input_tokens=50),
+        now=_now(),
+    )
+    assert len(u1_live.events) == 1
+    state = record_turn_usage(
+        u1_live.state,
+        UsageUpdatedPayload(
+            turn_id=t1, input_tokens=25_533, output_tokens=342, cached_input_tokens=8_360
+        ),
+        now=_now(),
+    ).state
+    state = record_turn_usage(
+        state, CostUpdatedPayload(turn_id=t1, cost="0.0846", currency="USD"), now=_now()
+    ).state
+    state = complete_turn(state, now=_now(), terminal_reason="end_turn").state
+    assert state.active_turn_usage is None
+    assert state.binding is not None
+    assert state.binding.session_usage == SessionUsageTotals(
+        input_tokens=25_533,
+        output_tokens=342,
+        cached_input_tokens=8_360,
+        cost="0.0846",
+        currency="USD",
+    )
+
+    # Turn 2: folded on completion, summing into cumulative session_usage.
+    r2 = submit_turn(state, now=_now(), prompt="turn 2", idempotency_key="k2")
+    state = start_turn(r2.state, now=_now()).state
+    assert state.active_turn is not None
+    t2 = state.active_turn.id
+    state = record_turn_usage(
+        state,
+        UsageUpdatedPayload(
+            turn_id=t2, input_tokens=24_826, output_tokens=9, cached_input_tokens=24_822
+        ),
+        now=_now(),
+    ).state
+    state = record_turn_usage(
+        state, CostUpdatedPayload(turn_id=t2, cost="0.0195", currency="USD"), now=_now()
+    ).state
+    state = complete_turn(state, now=_now(), terminal_reason="end_turn").state
+    assert state.binding is not None
+    assert state.binding.session_usage == SessionUsageTotals(
+        input_tokens=50_359,
+        output_tokens=351,
+        cached_input_tokens=33_182,
+        cost="0.1041",
+        currency="USD",
+    )
+
+    # Session rotation and fresh session start both clear session_usage.
+    rotated = rotate_session(state, now=_now()).state
+    assert rotated.binding is not None
+    assert rotated.binding.session_usage is None
+
+    restarted = start_session(
+        state, now=_now(), native_session_id="n2", launch=launch, session_model="claude"
+    ).state
+    assert restarted.binding is not None
+    assert restarted.binding.session_usage is None
 
 
 def test_fail_session() -> None:

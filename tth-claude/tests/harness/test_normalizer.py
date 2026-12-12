@@ -728,7 +728,7 @@ def test_result_model_usage_input_includes_cache_reads(
 
 
 def test_a_steered_turn_adds_each_querys_cache_reads_once() -> None:
-    """Carried query usage is canonical already and is summed, not normalized again."""
+    """Carried top-level query usage is canonical already and is summed, not normalized again."""
     normalizer = ClaudeNormalizer()
     normalizer.set_session("sess-1")
     turn_id = uuid4()
@@ -738,12 +738,10 @@ def test_a_steered_turn_adds_each_querys_cache_reads_once() -> None:
         return ClaudeResultMessage(
             subtype="success",
             session_id="sess-1",
-            model_usage={
-                "claude-a": {
-                    "inputTokens": input_tokens,
-                    "outputTokens": 1,
-                    "cacheReadInputTokens": cache_reads,
-                }
+            usage={
+                "input_tokens": input_tokens,
+                "output_tokens": 1,
+                "cache_read_input_tokens": cache_reads,
             },
         )
 
