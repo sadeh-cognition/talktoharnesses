@@ -29,7 +29,7 @@ from talktoharnesses.domain.enums import (
     RecoveryTrigger,
 )
 from talktoharnesses.domain.errors import not_attempted
-from talktoharnesses.domain.transitions import ConversationState
+from talktoharnesses.domain.transitions import ConversationState, has_live_work
 from talktoharnesses.runtime.manager import RuntimeManager
 from talktoharnesses.runtime.split_sessions import Reattach
 
@@ -82,12 +82,11 @@ class RecoveryExecutor:
                 attempt_id,
                 command_id=decision.command_id,
                 turn_id=decision.turn_id,
-                trigger=trigger.value,
-                observed_delivery_phase=decision.observed_delivery_phase.value,
-                action=decision.action.value,
-                reason_code=decision.reason_code.value,
-                worker_id=lease.worker_id,
-                fence=lease.fence,
+                trigger=trigger,
+                observed_delivery_phase=decision.observed_delivery_phase,
+                action=decision.action,
+                reason_code=decision.reason_code,
+                lease=lease,
             )
 
     async def apply_decision(
@@ -105,16 +104,16 @@ class RecoveryExecutor:
             case RecoveryDecisionKind.NO_ACTION | RecoveryDecisionKind.LEAVE_CLAIMABLE:
                 await self.complete_attempt(
                     attempt_id,
-                    result=RecoveryResultCode.NO_ACTION.value,
-                    reason_code=decision.reason_code.value,
+                    result=RecoveryResultCode.NO_ACTION,
+                    reason_code=decision.reason_code,
                     trigger=trigger,
                     action=decision.action,
                 )
             case RecoveryDecisionKind.RECLAIM:
                 await self.complete_attempt(
                     attempt_id,
-                    result=RecoveryResultCode.SUCCESS.value,
-                    reason_code=decision.reason_code.value,
+                    result=RecoveryResultCode.SUCCESS,
+                    reason_code=decision.reason_code,
                     trigger=trigger,
                     action=decision.action,
                 )
@@ -186,14 +185,13 @@ class RecoveryExecutor:
             attempt_id=attempt_id,
             command_id=decision.command_id,
             turn_id=decision.turn_id,
-            trigger=trigger.value,
-            observed_delivery_phase=decision.observed_delivery_phase.value,
-            action=decision.action.value,
-            result=RecoveryResultCode.SUCCESS.value,
-            reason_code=reason.value,
+            trigger=trigger,
+            observed_delivery_phase=decision.observed_delivery_phase,
+            action=decision.action,
+            result=RecoveryResultCode.SUCCESS,
+            reason_code=reason,
             completed_at=now,
-            worker_id=lease.worker_id,
-            fence=lease.fence,
+            lease=lease,
         )
 
         await safe_publish(
@@ -229,8 +227,7 @@ class RecoveryExecutor:
                 state.conversation.owner_id,
                 binding.configuration,
                 binding.native_session_id,
-                worker_id=lease.worker_id,
-                fence=lease.fence,
+                lease=lease,
                 expected_binding_kind=binding.kind,
                 previous_launch=binding.launch_snapshot,
             )
@@ -265,8 +262,7 @@ class RecoveryExecutor:
             state.conversation.owner_id,
             target.binding.configuration,
             target.cursor,
-            worker_id=lease.worker_id,
-            fence=lease.fence,
+            lease=lease,
         )
         if reattached is Reattach.ADOPTED:
             await self.adopt_recovered_runtime(
@@ -288,8 +284,8 @@ class RecoveryExecutor:
         self._processor.ensure_pump(conversation_id)
         await self.complete_attempt(
             attempt_id,
-            result=RecoveryResultCode.SUCCESS.value,
-            reason_code=reason.value,
+            result=RecoveryResultCode.SUCCESS,
+            reason_code=reason,
             trigger=trigger,
             action=decision.action,
         )
@@ -328,8 +324,8 @@ class RecoveryExecutor:
         if binding is None:
             await self.complete_attempt(
                 attempt_id,
-                result=RecoveryResultCode.FAILED.value,
-                reason_code=RecoveryReasonCode.RECOVERY_FALLBACK.value,
+                result=RecoveryResultCode.FAILED,
+                reason_code=RecoveryReasonCode.RECOVERY_FALLBACK,
                 trigger=trigger,
                 action=RecoveryAction.HANDOFF_FALLBACK,
             )
@@ -347,15 +343,14 @@ class RecoveryExecutor:
             binding.id,
             binding.configuration,
             handoff_text,
-            worker_id=lease.worker_id,
-            fence=lease.fence,
+            lease=lease,
         )
         self._pending_handoffs.pop(conversation_id, None)
         if fallback is None:
             await self.complete_attempt(
                 attempt_id,
-                result=RecoveryResultCode.FAILED.value,
-                reason_code=RecoveryReasonCode.RECOVERY_FALLBACK.value,
+                result=RecoveryResultCode.FAILED,
+                reason_code=RecoveryReasonCode.RECOVERY_FALLBACK,
                 trigger=trigger,
                 action=RecoveryAction.HANDOFF_FALLBACK,
             )
@@ -371,15 +366,10 @@ class RecoveryExecutor:
             session_model=managed.session.session_model,
             launch_snapshot=managed.launch,
             session_usage=seed_usage,
-            worker_id=lease.worker_id,
-            fence=lease.fence,
+            lease=lease,
         )
         await checkpoint(self._fault_callback, FaultPoint.AFTER_SESSION_ROTATION_COMMIT)
-        needs_observation = (
-            state.active_turn is not None
-            or any(a.status is ActivityStatus.RUNNING for a in state.activities.values())
-            or state.conversation.status.value in {"running", "waiting", "background_active"}
-        )
+        needs_observation = has_live_work(state)
         # After terminalization status may be idle; still promote if caller needed observation.
         # For idle recovery, close candidate while retaining durable resume identity.
         if needs_observation:
@@ -390,8 +380,8 @@ class RecoveryExecutor:
             await self._runtime.close_candidate(binding.id)
         await self.complete_attempt(
             attempt_id,
-            result=RecoveryResultCode.SUCCESS.value,
-            reason_code=RecoveryReasonCode.RECOVERY_FALLBACK.value,
+            result=RecoveryResultCode.SUCCESS,
+            reason_code=RecoveryReasonCode.RECOVERY_FALLBACK,
             trigger=trigger,
             action=RecoveryAction.HANDOFF_FALLBACK,
         )
@@ -400,8 +390,8 @@ class RecoveryExecutor:
         self,
         attempt_id: UUID | None,
         *,
-        result: str,
-        reason_code: str,
+        result: RecoveryResultCode,
+        reason_code: RecoveryReasonCode,
         trigger: RecoveryTrigger,
         action: RecoveryAction,
     ) -> None:

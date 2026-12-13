@@ -117,8 +117,7 @@ async def test_setup_inspection_respects_policy_and_preserves_writable_failures(
             lambda: now,
             conversation_id=cid,
             binding_id=binding_id,
-            worker_id=None,
-            fence=None,
+            lease=None,
             refresh=refresh,
         )
 

@@ -378,7 +378,7 @@ async def test_apply_native_resume_success() -> None:
     runtime.resume_for_recovery.assert_awaited_once()
     resume_await = runtime.resume_for_recovery.await_args
     assert resume_await is not None
-    assert resume_await.kwargs["fence"] == fence
+    assert resume_await.kwargs["lease"].fence == fence
     assert cid in coordinator.owned_fences
     # Live work without a turn in flight stays delivered after the resume.
     assert persistence.states[cid].commands[command_id].status is CommandStatus.DELIVERED
@@ -787,7 +787,7 @@ async def test_release_undelivered_claims_and_worker_lease_lost() -> None:
     assert calls == ["detach", "close_all"]
     # Nothing the command worker started may write under the lost lease.
     with pytest.raises(DomainError) as exc:
-        coordinator._processor.fence_kwargs(cid)
+        coordinator._processor.worker_fence(cid)
     assert exc.value.code is ErrorCode.STALE_OWNER
 
 
@@ -829,7 +829,7 @@ class _BlockedClaims:
         self.release = asyncio.Event()
 
     async def __call__(
-        self, worker_id: str, limit: int, *, lease_duration: float, trigger: str
+        self, worker_id: str, limit: int, *, lease_duration: float, trigger: RecoveryTrigger
     ) -> list[object]:
         self.calls += 1
         self.claiming.set()
@@ -885,10 +885,10 @@ async def test_losing_the_worker_lease_stops_a_running_recovery() -> None:
 async def test_heartbeat_starts_takeover_recovery_only_after_startup_recovery() -> None:
     coordinator, persistence, _ = _coordinator(policy=RuntimePolicy(lease_renewal_interval=0.01))
     claim = persistence.claim_expired_conversations
-    triggers: list[str] = []
+    triggers: list[RecoveryTrigger] = []
 
     async def recording_claim(
-        worker_id: str, limit: int, *, lease_duration: float, trigger: str
+        worker_id: str, limit: int, *, lease_duration: float, trigger: RecoveryTrigger
     ) -> Sequence[object]:
         triggers.append(trigger)
         return await claim(worker_id, limit, lease_duration=lease_duration, trigger=trigger)
@@ -900,9 +900,9 @@ async def test_heartbeat_starts_takeover_recovery_only_after_startup_recovery() 
     assert triggers == []
 
     await coordinator.run_initial_recovery()
-    await _wait_until(lambda: RecoveryTrigger.TAKEOVER.value in triggers)
+    await _wait_until(lambda: RecoveryTrigger.TAKEOVER in triggers)
 
-    assert triggers[0] == RecoveryTrigger.STARTUP.value
+    assert triggers[0] is RecoveryTrigger.STARTUP
     await coordinator.finish_shutdown()
 
 
@@ -1033,7 +1033,7 @@ async def test_conversations_waiting_for_their_sandbox_count_against_capacity() 
     limits: list[int] = []
 
     async def recording_claim(
-        worker_id: str, limit: int, *, lease_duration: float, trigger: str
+        worker_id: str, limit: int, *, lease_duration: float, trigger: RecoveryTrigger
     ) -> Sequence[object]:
         limits.append(limit)
         return await claim(worker_id, limit, lease_duration=lease_duration, trigger=trigger)

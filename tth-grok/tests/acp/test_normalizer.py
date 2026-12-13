@@ -262,7 +262,7 @@ def test_tool_call_update_branches_and_redaction_lists() -> None:
             "update": {
                 "sessionUpdate": "tool_call_update",
                 "toolCallId": "t1",
-                "content": "out-",
+                "content": "output line one\n",
                 "status": "running",
             },
         }
@@ -283,7 +283,7 @@ def test_tool_call_update_branches_and_redaction_lists() -> None:
     )
     completed = next(e for e in done if isinstance(e, ToolCompletedPayload))
     assert completed.outcome is ToolOutcome.SUCCESS
-    assert "out-ok" in completed.output_tail
+    assert "output line one\nok" in completed.output_tail
 
     failed = n.on_session_update(
         {
@@ -745,3 +745,72 @@ def test_a_zero_token_count_is_reported_not_dropped() -> None:
     assert usage[0].input_tokens == 0
     assert usage[0].output_tokens == 5
     assert usage[0].cached_input_tokens == 0
+
+
+def test_tool_output_deltas_redact_split_secrets_and_flush_on_completion() -> None:
+    n = _n()
+    n.set_redaction_patterns(("SECRET123",))
+    n.on_session_update(
+        {
+            "sessionId": "sess-1",
+            "update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "bash"},
+        }
+    )
+
+    def tool_update(**fields: object) -> list[object]:
+        return list(
+            n.on_session_update(
+                {
+                    "sessionId": "sess-1",
+                    "update": {"sessionUpdate": "tool_call_update", "toolCallId": "t1", **fields},
+                }
+            )
+        )
+
+    events = [
+        *tool_update(content="token=SEC"),
+        *tool_update(content="RET123 tail"),
+        *tool_update(content=" end=SECR"),
+        *tool_update(status="completed"),
+    ]
+
+    deltas = [e.text for e in events if isinstance(e, ToolOutputDeltaPayload)]
+    assert not any("SECRET123" in text or "RET123" in text for text in deltas)
+    assert "".join(deltas) == "token=[REDACTED] tail end=SECR"
+    (completed,) = [e for e in events if isinstance(e, ToolCompletedPayload)]
+    assert completed.output_tail == "token=[REDACTED] tail end=SECR"
+
+    plain = _n()
+    plain.on_session_update(
+        {
+            "sessionId": "sess-1",
+            "update": {"sessionUpdate": "tool_call", "toolCallId": "t2", "title": "bash"},
+        }
+    )
+    plain_events = [
+        *plain.on_session_update(
+            {
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "t2",
+                    "content": "hello ",
+                },
+            }
+        ),
+        *plain.on_session_update(
+            {
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "t2",
+                    "content": "world",
+                    "status": "completed",
+                },
+            }
+        ),
+    ]
+    assert [e.text for e in plain_events if isinstance(e, ToolOutputDeltaPayload)] == [
+        "hello ",
+        "world",
+    ]

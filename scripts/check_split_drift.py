@@ -25,6 +25,7 @@ from splits import SplitSpec as Split
 # them. ``grouped`` files are allowed to differ between the supervised and the
 # SDK-managed splits, but must match within each group.
 VENDORED_SOURCE: dict[str, bool] = {
+    "acp/base_normalizer.py": False,
     "acp/connection.py": False,
     "acp/framing.py": False,
     "acp/grants.py": False,

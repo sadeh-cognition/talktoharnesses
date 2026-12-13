@@ -8,7 +8,7 @@ prints one line per kind, sorted by kind::
 
 ``kind`` is the image slug (``prime-agent``) and the API key variables are
 comma-separated, possibly none. The values are the defaults, before any
-``TTH_SANDBOX_ENV_<KIND>`` override. Agentbahn's Compose installer runs it in
+``TTH_SANDBOX_ENV_<KIND>`` override. A downstream Compose installer runs it in
 the proxy image to find and mount the logins on the host, so it never keeps a
 copy of this table. It needs no Django settings.
 """

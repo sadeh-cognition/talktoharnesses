@@ -9,6 +9,7 @@ from enum import Enum, StrEnum
 from typing import Protocol
 from uuid import UUID
 
+from talktoharnesses.application.persistence_types import WorkerFence
 from talktoharnesses.domain.models import LaunchSnapshot, ProcessRecord
 from talktoharnesses.providers.adapter import HarnessAdapter, HarnessSession
 from talktoharnesses.runtime.events import ProcessEvent
@@ -100,8 +101,7 @@ class ManagedRuntime:
     process: SupervisedProcess | None
     process_record: ProcessRecord
     launch: LaunchSnapshot
-    worker_id: str | None = None
-    fence: int | None = None
+    lease: WorkerFence | None = None
     tasks: list[asyncio.Task[None]] = field(default_factory=_empty_tasks)
     # Reads of ended turns' model calls still asking the adapter; closing the
     # session waits for them a short while (they need the session), and
@@ -122,6 +122,13 @@ class ManagedRuntime:
     def begin_close(self) -> bool:
         """Transition ACTIVE -> CLOSING; returns False if already leaving."""
         if self.phase is not RuntimePhase.ACTIVE:
+            return False
+        self.phase = RuntimePhase.CLOSING
+        return True
+
+    def begin_force_close(self) -> bool:
+        """Transition ACTIVE/CLOSING -> CLOSING; returns False only if already CLOSED."""
+        if self.phase is RuntimePhase.CLOSED:
             return False
         self.phase = RuntimePhase.CLOSING
         return True

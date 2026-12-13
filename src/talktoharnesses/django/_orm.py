@@ -7,18 +7,16 @@ from typing import Any, TypeVar
 
 from django.db import models
 from django.db.models.functions import Now
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel
 
+from talktoharnesses.domain.approval_rules import MATCHER_ADAPTER as MATCHER_ADAPTER
+from talktoharnesses.domain.approval_rules import SCOPE_ADAPTER as SCOPE_ADAPTER
 from talktoharnesses.domain.enums import ErrorCode
 from talktoharnesses.domain.errors import DomainError
-from talktoharnesses.domain.models import ApprovalMatcher, ApprovalRuleScope
 
 from .models import ConversationAggregate
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
-
-SCOPE_ADAPTER: TypeAdapter[ApprovalRuleScope] = TypeAdapter(ApprovalRuleScope)
-MATCHER_ADAPTER: TypeAdapter[ApprovalMatcher] = TypeAdapter(ApprovalMatcher)
 
 LEASE_COLUMNS: tuple[str, ...] = (
     "conversation_id",

@@ -870,3 +870,67 @@ async def test_worker_moves_the_binding_onto_the_latest_revision(tmp_path: Path)
     assert await service.refresh_sandbox_policy("owner", cid, idempotency_key="k2") is None
 
     await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_switch_stale_owner_after_quiesce_closes_candidate_and_lets_go(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """STALE_OWNER during switch commit closes candidate, avoids ensure_pump/_fail, and lets go."""
+    service, persistence, publisher, _adapters = _service(tmp_path)
+    cid, target_id = await _conversation_on_grok(service, tmp_path)
+
+    closed_candidates: list[UUID] = []
+    original_close_candidate = service._runtime.close_candidate
+
+    async def spy_close_candidate(binding_id: UUID) -> None:
+        closed_candidates.append(binding_id)
+        await original_close_candidate(binding_id)
+
+    ensure_pump_calls: list[UUID] = []
+    original_ensure_pump = service.processor.ensure_pump
+
+    def spy_ensure_pump(conversation_id: UUID) -> None:
+        ensure_pump_calls.append(conversation_id)
+        original_ensure_pump(conversation_id)
+
+    let_go_calls: list[tuple[UUID, str]] = []
+    original_let_go = service.processor.let_go
+
+    async def spy_let_go(conversation_id: UUID, *, reason: str) -> None:
+        let_go_calls.append((conversation_id, reason))
+        await original_let_go(conversation_id, reason=reason)
+
+    failure_commits: list[UUID] = []
+    original_fail_commit = persistence.commit_harness_switch_failure
+
+    async def spy_fail_commit(*args: object, **kwargs: object) -> Sequence[ConversationEvent]:
+        failure_commits.append(cid)
+        return await original_fail_commit(*args, **kwargs)  # type: ignore[arg-type]
+
+    async def raise_stale_owner(*_args: object, **_kwargs: object) -> Sequence[ConversationEvent]:
+        raise DomainError(ErrorCode.STALE_OWNER, "stale conversation owner")
+
+    monkeypatch.setattr(service._runtime, "close_candidate", spy_close_candidate)
+    monkeypatch.setattr(service.processor, "ensure_pump", spy_ensure_pump)
+    monkeypatch.setattr(service.processor, "let_go", spy_let_go)
+    monkeypatch.setattr(persistence, "commit_harness_switch_failure", spy_fail_commit)
+    monkeypatch.setattr(persistence, "commit_harness_switch", raise_stale_owner)
+
+    await service.switch_harness("owner", cid, harness_id=target_id, idempotency_key="k-stale")
+    claimed = await _claim(persistence, CommandKind.SWITCH_HARNESS)
+    service.processor._worker_id = "worker-1"
+    service.processor.set_fence(cid, 1)
+
+    await service.processor._handle_command(claimed)
+
+    assert len(closed_candidates) == 1
+    assert ensure_pump_calls == []
+    assert failure_commits == []
+    assert let_go_calls == [(cid, "stale_owner")]
+    assert not any(event.type == "harness_switch_failed" for event in publisher.events)
+    with pytest.raises(DomainError) as exc:
+        service.processor.worker_fence(cid)
+    assert exc.value.code is ErrorCode.STALE_OWNER
+    await service.stop()

@@ -19,7 +19,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from talktoharnesses.application.persistence import Persistence
+from talktoharnesses.application.persistence import Persistence, WorkerFence
 from talktoharnesses.application.recovery import turn_continues_on_split
 from talktoharnesses.domain.enums import ErrorCode, ProcessStatus
 from talktoharnesses.domain.errors import DomainError
@@ -156,8 +156,7 @@ class SplitSessions:
         configuration: HarnessConfiguration,
         cursor: SplitStreamCursor,
         *,
-        worker_id: str,
-        fence: int,
+        lease: WorkerFence,
     ) -> Reattach:
         """Take over the split session that outlived the conversation's previous owner.
 
@@ -174,7 +173,7 @@ class SplitSessions:
         try:
             async with self._runtimes._recovery_slot(conversation_id):
                 return await self._reattach_in_slot(
-                    conversation_id, owner_id, configuration, cursor, worker_id, fence
+                    conversation_id, owner_id, configuration, cursor, lease
                 )
         except Exception as error:  # noqa: BLE001
             if isinstance(error, DomainError) and error.code is ErrorCode.STALE_OWNER:
@@ -193,8 +192,7 @@ class SplitSessions:
         owner_id: str,
         configuration: HarnessConfiguration,
         cursor: SplitStreamCursor,
-        worker_id: str,
-        fence: int,
+        lease: WorkerFence,
     ) -> Reattach:
         state = await self._persistence.get_worker_snapshot(conversation_id)
         binding = state.binding
@@ -209,7 +207,7 @@ class SplitSessions:
         ):
             # Another binding's cursor, no recorded launch, or a harness that
             # runs on no split: nothing here can continue from the cursor.
-            await self._forget_cursor(conversation_id, "cursor names no session", worker_id, fence)
+            await self._forget_cursor(conversation_id, "cursor names no session", lease)
             return Reattach.GIVEN_UP
         adapter.import_seen(state.seen_native_ids, state.seen_stream_offsets)
         session = HarnessSession(
@@ -237,10 +235,10 @@ class SplitSessions:
                     raise
                 # The cursor goes before the session: should clearing it fail,
                 # the session is still there for whoever reads the cursor next.
-                await self._forget_cursor(conversation_id, repr(verdict), worker_id, fence)
+                await self._forget_cursor(conversation_id, repr(verdict), lease)
             else:
                 process_record = await self._record_process(
-                    conversation_id, binding.id, launch, worker_id, fence
+                    conversation_id, binding.id, launch, lease
                 )
         except BaseException:
             # Interrupted (a shutdown, a lost lease) or failed here, which says
@@ -271,8 +269,7 @@ class SplitSessions:
                 process=None,
                 process_record=process_record,
                 launch=launch,
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
         )
         return Reattach.ADOPTED
@@ -282,8 +279,7 @@ class SplitSessions:
         conversation_id: UUID,
         binding_id: UUID,
         launch: LaunchSnapshot,
-        worker_id: str,
-        fence: int,
+        lease: WorkerFence,
     ) -> ProcessRecord:
         """Commit the process row of the incarnation that reattached.
 
@@ -305,15 +301,14 @@ class SplitSessions:
                 process_record,
                 launch,
                 (),
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
 
         await self._commit_on_current_state(conversation_id, commit)
         return process_record
 
     async def _forget_cursor(
-        self, conversation_id: UUID, given_up: str, worker_id: str, fence: int
+        self, conversation_id: UUID, given_up: str, lease: WorkerFence
     ) -> None:
         """Clear the committed cursor of a split session whose reattach is given up.
 
@@ -337,8 +332,7 @@ class SplitSessions:
                 None,
                 None,
                 (),
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
 
         await self._commit_on_current_state(conversation_id, commit)

@@ -28,6 +28,7 @@ from tth_types.process import (
 from tth_types.split_api import ProcessFrame, ProcessSnapshot
 
 from talktoharnesses.application.persistence import ConversationLease
+from talktoharnesses.application.persistence_types import WorkerFence
 from talktoharnesses.domain import DomainError, ErrorCode, HarnessKind, append_events, submit_turn
 from talktoharnesses.domain.enums import (
     ActivityStatus,
@@ -965,8 +966,7 @@ async def test_resume_for_recovery_happy_path(
         "owner-1",
         configuration,
         "native-resume-1",
-        worker_id="worker-a",
-        fence=3,
+        lease=WorkerFence(worker_id="worker-a", fence=3),
         expected_binding_kind=HarnessKind.OPENCODE,
         previous_launch=previous,
     )
@@ -1008,8 +1008,7 @@ async def test_resume_records_the_session_model_the_adapter_settled_on(
         "owner-1",
         configuration,
         "native-resume-1",
-        worker_id="worker-a",
-        fence=3,
+        lease=WorkerFence(worker_id="worker-a", fence=3),
         expected_binding_kind=HarnessKind.OPENCODE,
         previous_launch=None,
     )
@@ -1095,8 +1094,7 @@ async def test_resume_for_recovery_rejects(
             "owner-1",
             configuration,
             "n1",
-            worker_id="worker-a",
-            fence=1,
+            lease=WorkerFence(worker_id="worker-a", fence=1),
             expected_binding_kind=expected_kind,
             previous_launch=None,
         )
@@ -1135,8 +1133,7 @@ async def test_recovery_handoff_fallback_success_and_failure(
         binding_id,
         state.binding.configuration,
         "handoff text",
-        worker_id="worker-a",
-        fence=2,
+        lease=WorkerFence(worker_id="worker-a", fence=2),
     )
     assert fallback is not None
     candidate, seed_usage = fallback
@@ -1152,8 +1149,7 @@ async def test_recovery_handoff_fallback_success_and_failure(
         uuid4(),
         state.binding.configuration,
         "handoff text",
-        worker_id="worker-a",
-        fence=2,
+        lease=WorkerFence(worker_id="worker-a", fence=2),
     )
     assert failed is None
     binding = store.states[cid].binding
@@ -1183,8 +1179,7 @@ async def test_recovery_keeps_a_session_whose_sandbox_is_not_ready(
             "owner-1",
             configuration,
             "n1",
-            worker_id="worker-a",
-            fence=1,
+            lease=WorkerFence(worker_id="worker-a", fence=1),
             expected_binding_kind=HarnessKind.OPENCODE,
             previous_launch=None,
         )
@@ -1197,7 +1192,12 @@ async def test_recovery_keeps_a_session_whose_sandbox_is_not_ready(
     assert binding is not None
     with pytest.raises(DomainError) as handed_off:
         await mgr.recovery_handoff_fallback(
-            cid, "owner-1", binding.id, configuration, "handoff text", worker_id="worker-a", fence=1
+            cid,
+            "owner-1",
+            binding.id,
+            configuration,
+            "handoff text",
+            lease=WorkerFence(worker_id="worker-a", fence=1),
         )
     assert handed_off.value.code is ErrorCode.SANDBOX_PREPARING
     assert mgr.get_candidate(binding.id) is None
@@ -1318,8 +1318,7 @@ async def test_recovery_handoff_recreation_flag_failure_is_swallowed(
         binding_id,
         state.binding.configuration,  # type: ignore[union-attr]
         "handoff",
-        worker_id="worker-a",
-        fence=1,
+        lease=WorkerFence(worker_id="worker-a", fence=1),
     )
     assert failed is None
     await mgr.shutdown()
@@ -2071,7 +2070,7 @@ async def _reattach(
     mgr: RuntimeManager, cid: UUID, configuration: HarnessConfiguration, cursor: SplitStreamCursor
 ) -> Reattach:
     return await mgr.split_sessions.reattach(
-        cid, "owner-1", configuration, cursor, worker_id="worker-a", fence=3
+        cid, "owner-1", configuration, cursor, lease=WorkerFence(worker_id="worker-a", fence=3)
     )
 
 
@@ -2538,8 +2537,7 @@ async def test_a_start_an_outdated_sandbox_defers_closes_the_idle_sessions_there
             "owner-1",
             configuration,
             "native-1",
-            worker_id="worker-a",
-            fence=1,
+            lease=WorkerFence(worker_id="worker-a", fence=1),
             expected_binding_kind=HarnessKind.OPENCODE,
             previous_launch=None,
         )
@@ -2594,8 +2592,7 @@ async def test_a_session_commits_its_stream_cursor_when_it_starts(
             "owner-1",
             configuration,
             "native-1",
-            worker_id="worker-a",
-            fence=3,
+            lease=WorkerFence(worker_id="worker-a", fence=3),
             expected_binding_kind=HarnessKind.OPENCODE,
             previous_launch=None,
         )
@@ -2637,3 +2634,95 @@ async def test_letting_go_detaches_a_turn_in_flight_and_closes_an_idle_session(
     # Letting go of a conversation that has no runtime is a no-op.
     await mgr.split_sessions.let_go(cid, reason="lease_lost")
     await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_force_phase_forces_runtime_already_in_closing_phase(
+    workdir: Path, now: datetime
+) -> None:
+    """A runtime stuck in CLOSING when graceful shutdown times out is still force-closed."""
+    from talktoharnesses.runtime.managed_runtime import RuntimePhase
+
+    store = MemoryPersistence()
+    state = make_state(now=now, workdir=workdir)
+    store.seed(state)
+    assert state.binding is not None
+
+    terminated: list[str | None] = []
+
+    async def terminate(reason: str | None) -> None:
+        terminated.append(reason)
+
+    adapter = _RemoteFakeAdapter()
+    adapter.process_handle = RemoteProcessHandle(pid=5151, terminate=terminate)
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.OPENCODE, lambda: adapter)
+    manager = RuntimeManager(
+        store,
+        registry,
+        policy=RuntimePolicy(idle_reap=60, shutdown_budget=2, graceful_close_timeout=0.5),
+    )
+    await manager.start(
+        conversation_id=state.conversation.id,
+        owner_id="owner-1",
+        configuration=state.binding.configuration,
+    )
+    managed = manager._runtimes[state.conversation.id]
+    # Simulate graceful close having transitioned ACTIVE -> CLOSING before timing out.
+    assert managed.begin_close() is True
+    assert managed.phase is RuntimePhase.CLOSING
+
+    await manager._force_all(asyncio.get_running_loop().time() + 1.0)
+
+    assert terminated[0] == "shutdown"
+    assert managed.process is not None and managed.process.forced_reason == "shutdown"
+    assert managed.phase is RuntimePhase.CLOSED
+    assert managed.terminal_persisted is True
+    assert manager.live_runtime_count() == 0
+    types = [event.type for event in store.events[state.conversation.id]]
+    assert types.count("process_forced_termination") == 1
+    assert types.count("session_closed") == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_force_phase_skips_runtime_already_closed_idempotently(
+    workdir: Path, now: datetime
+) -> None:
+    """A runtime already in CLOSED is skipped by _force_all without duplicate teardown."""
+    from talktoharnesses.runtime.managed_runtime import RuntimePhase
+
+    store = MemoryPersistence()
+    state = make_state(now=now, workdir=workdir)
+    store.seed(state)
+    assert state.binding is not None
+
+    terminated: list[str | None] = []
+
+    async def terminate(reason: str | None) -> None:
+        terminated.append(reason)
+
+    adapter = _RemoteFakeAdapter()
+    adapter.process_handle = RemoteProcessHandle(pid=5252, terminate=terminate)
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.OPENCODE, lambda: adapter)
+    manager = RuntimeManager(
+        store,
+        registry,
+        policy=RuntimePolicy(idle_reap=60, shutdown_budget=2, graceful_close_timeout=0.5),
+    )
+    await manager.start(
+        conversation_id=state.conversation.id,
+        owner_id="owner-1",
+        configuration=state.binding.configuration,
+    )
+    managed = manager._runtimes[state.conversation.id]
+    assert managed.mark_closed() is True
+    assert managed.phase is RuntimePhase.CLOSED
+    events_before = list(store.events[state.conversation.id])
+
+    await manager._force_all(asyncio.get_running_loop().time() + 1.0)
+
+    assert terminated == []
+    assert managed.phase is RuntimePhase.CLOSED
+    assert store.events[state.conversation.id] == events_before
+    assert manager.live_runtime_count() == 0

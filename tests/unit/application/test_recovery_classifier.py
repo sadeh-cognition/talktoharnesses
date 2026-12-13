@@ -430,3 +430,105 @@ def test_turn_in_flight_without_a_cursor_for_this_binding_is_lost(cursor_binding
     (decision,) = classify_conversation(state, now=_now(), supports_resume=True)
     assert decision.kind is RecoveryDecisionKind.OUTCOME_UNKNOWN
     assert decision.reason_code is RecoveryReasonCode.TURN_LOST_ON_RESTART
+
+
+def test_settle_outcome_unknown_preserves_historical_attempt_id_and_excludes_from_batch() -> None:
+    from talktoharnesses.application.recovery import (
+        RecoveryDecision,
+        settle_outcome_unknown,
+    )
+    from talktoharnesses.domain.enums import ObservedDeliveryPhase
+
+    prior_attempt_id = uuid4()
+    new_attempt_id = uuid4()
+    historical = _command(status=CommandStatus.OUTCOME_UNKNOWN).model_copy(
+        update={"recovery_attempt_id": prior_attempt_id}
+    )
+    turn = Turn(
+        conversation_id=uuid4(),
+        status=TurnStatus.RUNNING,
+        created_at=_now(),
+        started_at=_now(),
+    )
+    current = _command(
+        status=CommandStatus.DELIVERY_STARTED,
+        delivery_started_at=_now(),
+        turn_id=turn.id,
+    )
+    turn = turn.model_copy(update={"command_id": current.id})
+    state = _state(
+        status=ConversationStatus.RUNNING,
+        active_turn=turn,
+        commands={historical.id: historical, current.id: current},
+    )
+    decision = RecoveryDecision(
+        kind=RecoveryDecisionKind.OUTCOME_UNKNOWN,
+        action=RecoveryAction.OUTCOME_UNKNOWN,
+        reason_code=RecoveryReasonCode.DELIVERY_AMBIGUOUS,
+        observed_delivery_phase=ObservedDeliveryPhase.DELIVERY_STARTED,
+        command_id=current.id,
+        turn_id=turn.id,
+    )
+
+    batch = settle_outcome_unknown(state, decision, now=_now(), attempt_id=new_attempt_id)
+
+    assert batch.state.commands[historical.id].recovery_attempt_id == prior_attempt_id
+    assert historical.id not in {cmd.id for cmd in batch.commands}
+    assert batch.state.commands[current.id].status is CommandStatus.OUTCOME_UNKNOWN
+    assert batch.state.commands[current.id].recovery_attempt_id == new_attempt_id
+    assert [cmd.id for cmd in batch.commands] == [current.id]
+
+
+def test_settle_outcome_unknown_stamps_newly_transitioned_commands_once() -> None:
+    from talktoharnesses.application.recovery import (
+        RecoveryDecision,
+        settle_outcome_unknown,
+    )
+    from talktoharnesses.domain.enums import ObservedDeliveryPhase
+
+    new_attempt_id = uuid4()
+    turn = Turn(
+        conversation_id=uuid4(),
+        status=TurnStatus.RUNNING,
+        created_at=_now(),
+        started_at=_now(),
+    )
+    root = _command(
+        status=CommandStatus.DELIVERED,
+        delivered_at=_now(),
+        turn_id=turn.id,
+    )
+    secondary = _command(
+        status=CommandStatus.DELIVERY_STARTED,
+        delivery_started_at=_now(),
+        turn_id=turn.id,
+    )
+    unstamped_prior = _command(status=CommandStatus.OUTCOME_UNKNOWN)
+    turn = turn.model_copy(update={"command_id": root.id})
+    state = _state(
+        status=ConversationStatus.RUNNING,
+        active_turn=turn,
+        commands={
+            root.id: root,
+            secondary.id: secondary,
+            unstamped_prior.id: unstamped_prior,
+        },
+    )
+    decision = RecoveryDecision(
+        kind=RecoveryDecisionKind.OUTCOME_UNKNOWN,
+        action=RecoveryAction.OUTCOME_UNKNOWN,
+        reason_code=RecoveryReasonCode.DELIVERY_AMBIGUOUS,
+        observed_delivery_phase=ObservedDeliveryPhase.DELIVERY_STARTED,
+        command_id=secondary.id,
+        turn_id=turn.id,
+    )
+
+    batch = settle_outcome_unknown(state, decision, now=_now(), attempt_id=new_attempt_id)
+
+    batch_ids = [cmd.id for cmd in batch.commands]
+    assert len(batch_ids) == len(set(batch_ids))
+    assert set(batch_ids) == {root.id, secondary.id, unstamped_prior.id}
+    for cmd_id in (root.id, secondary.id, unstamped_prior.id):
+        settled = batch.state.commands[cmd_id]
+        assert settled.status is CommandStatus.OUTCOME_UNKNOWN
+        assert settled.recovery_attempt_id == new_attempt_id

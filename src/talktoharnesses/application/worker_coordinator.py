@@ -381,8 +381,7 @@ class WorkerCoordinator:
                 await task
         await self._stop_recovery()
 
-        live = getattr(self._runtime, "_runtimes", {})
-        cleanup_finished = len(live) == 0
+        cleanup_finished = self._runtime.live_runtime_count() == 0
 
         released_lease = False
         if cleanup_finished and self._worker_id is not None:
@@ -515,7 +514,7 @@ class WorkerCoordinator:
                     self._worker_id,
                     room,
                     lease_duration=self._policy.lease_duration,
-                    trigger=trigger.value,
+                    trigger=trigger,
                 )
                 if not ownerships:
                     claimable = False
@@ -580,9 +579,7 @@ class WorkerCoordinator:
         self._executor.clear_all_pending_handoffs()
 
     def _runtime_slots_used(self) -> int:
-        live = getattr(self._runtime, "_runtimes", {})
-        candidates = getattr(self._runtime, "_candidates", {})
-        return len(live) + len(candidates)
+        return self._runtime.active_slot_count()
 
     def _waiting_count(self) -> int:
         return sum(1 for slot in self._owned.values() if slot.waiting)
@@ -716,8 +713,8 @@ class WorkerCoordinator:
                     with contextlib.suppress(Exception):
                         await self._persistence.complete_recovery_attempt(
                             attempt_id,
-                            result=RecoveryResultCode.FAILED.value,
-                            reason_code=RecoveryReasonCode.WORKER_LOST.value,
+                            result=RecoveryResultCode.FAILED,
+                            reason_code=RecoveryReasonCode.WORKER_LOST,
                             completed_at=self._clock(),
                         )
                 with contextlib.suppress(Exception):
@@ -812,8 +809,7 @@ class WorkerCoordinator:
                     state.model_copy(update={"commands": commands}),
                     (),
                     tuple(released),
-                    worker_id=lease.worker_id,
-                    fence=lease.fence,
+                    lease=lease,
                 )
 
     async def _on_lost_lease(self, conversation_id: UUID) -> None:

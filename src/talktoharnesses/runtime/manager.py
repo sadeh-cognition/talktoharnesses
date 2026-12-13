@@ -16,7 +16,7 @@ from tth_types.usage import SessionUsageTotals
 from talktoharnesses.application.faults import FaultCallback, FaultPoint, checkpoint
 from talktoharnesses.application.model_calls import CLOSE_GRACE_SECONDS
 from talktoharnesses.application.observability import get_observability
-from talktoharnesses.application.persistence import Persistence
+from talktoharnesses.application.persistence import Persistence, WorkerFence
 from talktoharnesses.domain.enums import ErrorCode, HarnessKind, ProcessStatus, RecoveryReasonCode
 from talktoharnesses.domain.errors import (
     DomainError,
@@ -211,6 +211,14 @@ class RuntimeManager:
             return None
         return managed
 
+    def live_runtime_count(self) -> int:
+        """Number of currently tracked live conversation runtimes."""
+        return len(self._runtimes)
+
+    def active_slot_count(self) -> int:
+        """Total capacity slots currently occupied by live runtimes and candidates."""
+        return len(self._runtimes) + len(self._candidates)
+
     async def start(
         self,
         *,
@@ -218,8 +226,7 @@ class RuntimeManager:
         owner_id: str,
         configuration: HarnessConfiguration,
         adapter_version: str = "0",
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> HarnessSession:
         """Create adapter, start the remote session, persist lifecycle."""
         return await self._start_request(
@@ -228,8 +235,7 @@ class RuntimeManager:
             configuration=configuration,
             adapter_version=adapter_version,
             resume_native_id=None,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
 
     async def resume(
@@ -240,8 +246,7 @@ class RuntimeManager:
         configuration: HarnessConfiguration,
         native_session_id: str,
         adapter_version: str = "0",
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> HarnessSession:
         return await self._start_request(
             conversation_id=conversation_id,
@@ -249,8 +254,7 @@ class RuntimeManager:
             configuration=configuration,
             adapter_version=adapter_version,
             resume_native_id=native_session_id,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
 
     async def prepare_launch_snapshot(
@@ -276,8 +280,7 @@ class RuntimeManager:
         configuration: HarnessConfiguration,
         native_session_id: str,
         *,
-        worker_id: str,
-        fence: int,
+        lease: WorkerFence,
         expected_binding_kind: HarnessKind,
         previous_launch: LaunchSnapshot | None,
         adapter_version: str = "0",
@@ -299,8 +302,7 @@ class RuntimeManager:
                 owner_id=owner_id,
                 configuration=configuration,
                 native_session_id=native_session_id,
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
                 previous_launch=previous_launch,
                 adapter_version=adapter_version,
             )
@@ -340,8 +342,7 @@ class RuntimeManager:
         owner_id: str,
         configuration: HarnessConfiguration,
         native_session_id: str,
-        worker_id: str,
-        fence: int,
+        lease: WorkerFence,
         previous_launch: LaunchSnapshot | None,
         adapter_version: str,
     ) -> tuple[ManagedRuntime, RecoveryReasonCode]:
@@ -407,8 +408,7 @@ class RuntimeManager:
             process_record,
             None,
             (),
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
 
         handle: SupervisedProcess | None = None
@@ -431,8 +431,7 @@ class RuntimeManager:
                 process_record,
                 launch,
                 (),
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
 
             # A changed image or manifest since the crash reruns .tth/setup.sh
@@ -446,8 +445,7 @@ class RuntimeManager:
                     clock=self._clock,
                     conversation_id=conversation_id,
                     binding_id=binding.id,
-                    worker_id=worker_id,
-                    fence=fence,
+                    lease=lease,
                     refresh=lambda: self._persistence.get_worker_snapshot(conversation_id),
                 ),
             ):
@@ -503,8 +501,7 @@ class RuntimeManager:
                 process_record,
                 None,
                 result.events,
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
             get_observability().observe_committed_events(result.events, state=result.state)
             await checkpoint(self._fault_callback, FaultPoint.AFTER_NATIVE_RESUME_COMMIT)
@@ -518,8 +515,7 @@ class RuntimeManager:
                     process=handle,
                     process_record=process_record,
                     launch=launch,
-                    worker_id=worker_id,
-                    fence=fence,
+                    lease=lease,
                 )
             )
             return managed, reason
@@ -543,8 +539,7 @@ class RuntimeManager:
         configuration: HarnessConfiguration,
         handoff_text: str,
         *,
-        worker_id: str,
-        fence: int,
+        lease: WorkerFence,
     ) -> tuple[ManagedRuntime, SessionUsageTotals | None] | None:
         """Start/seed a candidate for recovery fallback; caller commits rotation.
 
@@ -559,8 +554,7 @@ class RuntimeManager:
                 owner_id=owner_id,
                 binding_id=binding_id,
                 configuration=configuration,
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
             seed_usage = await self.seed_candidate(candidate, handoff_text)
             await checkpoint(self._fault_callback, FaultPoint.AFTER_FALLBACK_SEED)
@@ -575,8 +569,7 @@ class RuntimeManager:
                 await self._persistence.commit_rotation_requires_recreation(
                     conversation_id,
                     state.conversation.version,
-                    worker_id=worker_id,
-                    fence=fence,
+                    lease=lease,
                 )
             except Exception:
                 logger.warning(
@@ -593,8 +586,7 @@ class RuntimeManager:
         configuration: HarnessConfiguration,
         adapter_version: str,
         resume_native_id: str | None,
-        worker_id: str | None,
-        fence: int | None,
+        lease: WorkerFence | None,
     ) -> HarnessSession:
         task = asyncio.current_task()
         assert task is not None
@@ -620,8 +612,7 @@ class RuntimeManager:
                     configuration=configuration,
                     adapter_version=adapter_version,
                     resume_native_id=resume_native_id,
-                    worker_id=worker_id,
-                    fence=fence,
+                    lease=lease,
                 )
         finally:
             async with self._global_lock:
@@ -635,8 +626,7 @@ class RuntimeManager:
         configuration: HarnessConfiguration,
         adapter_version: str,
         resume_native_id: str | None,
-        worker_id: str | None,
-        fence: int | None,
+        lease: WorkerFence | None,
     ) -> HarnessSession:
         state = await self._persistence.get_snapshot(conversation_id, owner_id)
         if state.binding is None:
@@ -662,8 +652,7 @@ class RuntimeManager:
                 process=process_record,
                 launch_history_entry=None,
                 events=(),
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
         except DomainError:
             raise
@@ -692,8 +681,7 @@ class RuntimeManager:
                 process=process_record,
                 launch_history_entry=launch,
                 events=(),
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
 
             # A repo-declared .tth/setup.sh runs in the sandbox before the
@@ -708,8 +696,7 @@ class RuntimeManager:
                     clock=self._clock,
                     conversation_id=conversation_id,
                     binding_id=binding.id,
-                    worker_id=worker_id,
-                    fence=fence,
+                    lease=lease,
                     refresh=lambda: self._persistence.get_snapshot(conversation_id, owner_id),
                 ),
             ):
@@ -776,8 +763,7 @@ class RuntimeManager:
                 process_record,
                 None,
                 result.events,
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
             get_observability().observe_committed_events(result.events, state=result.state)
 
@@ -790,8 +776,7 @@ class RuntimeManager:
                     process=handle,
                     process_record=process_record,
                     launch=launch,
-                    worker_id=worker_id,
-                    fence=fence,
+                    lease=lease,
                 )
             )
             return session
@@ -815,8 +800,7 @@ class RuntimeManager:
                     handle,
                     ErrorCode.RUNTIME_TIMEOUT.value,
                     "session startup cancelled during shutdown",
-                    worker_id=worker_id,
-                    fence=fence,
+                    lease=lease,
                 )
             )
             raise
@@ -836,8 +820,7 @@ class RuntimeManager:
                 handle,
                 ErrorCode.RUNTIME_TIMEOUT.value,
                 "session start/resume timed out",
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
             raise DomainError(
                 ErrorCode.RUNTIME_TIMEOUT,
@@ -860,8 +843,7 @@ class RuntimeManager:
                 handle,
                 exc.code.value,
                 public_message(exc.code, details=exc.details),
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
             raise
         except Exception as exc:
@@ -880,8 +862,7 @@ class RuntimeManager:
                 handle,
                 ErrorCode.RUNTIME_START_FAILED.value,
                 public_message(ErrorCode.RUNTIME_START_FAILED),
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
             raise _startup_failed(conversation_id) from exc
 
@@ -917,8 +898,7 @@ class RuntimeManager:
         error_code: str,
         message: str,
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> None:
         while True:
             try:
@@ -945,8 +925,7 @@ class RuntimeManager:
                     record,
                     None,
                     result.events,
-                    worker_id=worker_id,
-                    fence=fence,
+                    lease=lease,
                 )
                 get_observability().observe_committed_events(result.events, state=result.state)
                 return
@@ -972,8 +951,7 @@ class RuntimeManager:
         process: ProcessRecord,
         launch_history_entry: LaunchSnapshot | None,
         events: tuple[ConversationEvent, ...],
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> None:
         await self._persistence.commit_runtime_lifecycle(
             state.conversation.id,
@@ -982,8 +960,7 @@ class RuntimeManager:
             process,
             launch_history_entry,
             events,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
         get_observability().observe_committed_events(events, state=state)
 
@@ -1065,8 +1042,7 @@ class RuntimeManager:
         binding_id: UUID,
         configuration: HarnessConfiguration,
         adapter_version: str = "0",
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> ManagedRuntime:
         """Start a transient runtime with a new native session for ``binding_id``.
 
@@ -1155,8 +1131,7 @@ class RuntimeManager:
                 started_at=self._clock(),
             ),
             launch=launch,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
         self._candidates[binding_id] = managed
         return managed
@@ -1307,7 +1282,7 @@ class RuntimeManager:
         return None
 
     def _require_capacity(self) -> None:
-        if len(self._runtimes) + len(self._candidates) >= self._policy.max_runtimes:
+        if self.active_slot_count() >= self._policy.max_runtimes:
             raise DomainError(
                 ErrorCode.CONVERSATION_BUSY,
                 "runtime capacity reached",
@@ -1418,8 +1393,7 @@ class RuntimeManager:
                     process,
                     None,
                     events,
-                    worker_id=managed.worker_id,
-                    fence=managed.fence,
+                    lease=managed.lease,
                 )
             except DomainError as exc:
                 if exc.code is ErrorCode.OPTIMISTIC_CONFLICT:
@@ -1739,8 +1713,7 @@ class RuntimeManager:
                 None,
                 None,
                 result.events,
-                worker_id=managed.worker_id,
-                fence=managed.fence,
+                lease=managed.lease,
             )
         except DomainError as exc:
             if exc.code is ErrorCode.OPTIMISTIC_CONFLICT:
@@ -1820,8 +1793,7 @@ class RuntimeManager:
                     process,
                     None,
                     prior_events + process_events + session_events,
-                    worker_id=managed.worker_id,
-                    fence=managed.fence,
+                    lease=managed.lease,
                 )
             except DomainError as exc:
                 if exc.code is ErrorCode.OPTIMISTIC_CONFLICT:
@@ -2006,7 +1978,7 @@ class RuntimeManager:
 
         async def _force_one(managed: ManagedRuntime) -> None:
             async with self._lock_for(managed.conversation_id):
-                if not managed.begin_close():
+                if not managed.begin_force_close():
                     return
                 if managed.process is not None:
                     with contextlib.suppress(Exception):

@@ -1,13 +1,9 @@
-"""Payload, streaming state, and MCP name normalization for ACP tool calls."""
+"""MCP name normalization for Antigravity ACP tool calls."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
-from uuid import UUID
-
-from tth_antigravity.shared.redaction import StreamingTextRedactor
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,25 +41,3 @@ class McpToolNameNormalizer:
             if name.startswith(prefix) and (tool := name.removeprefix(prefix)):
                 return f"mcp__{server}__{tool}"
         return name
-
-
-@dataclass(slots=True)
-class ToolCallState:
-    id: UUID
-    name: str
-    input: dict[str, Any] | None = None
-    output: str = ""
-    redactor: StreamingTextRedactor | None = None
-    sequence: int = 0
-    rejected: bool = False
-
-    def stream(self, delta: str | None, patterns: tuple[str, ...]) -> str:
-        if self.redactor is None:
-            if delta is None:
-                return ""
-            self.redactor = StreamingTextRedactor(patterns)
-        if delta is None:
-            text = self.redactor.flush()
-            self.redactor = None
-            return text
-        return self.redactor.feed(delta)

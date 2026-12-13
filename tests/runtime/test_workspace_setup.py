@@ -12,6 +12,7 @@ import pytest
 from tests.runtime.fakes import FakeAdapter, ResumingSdkAdapter, make_state
 from tests.runtime.memory_persistence import MemoryPersistence
 
+from talktoharnesses.application.persistence_types import WorkerFence
 from talktoharnesses.domain import DomainError, ErrorCode, HarnessKind
 from talktoharnesses.domain.enums import ProcessStatus
 from talktoharnesses.domain.models import HarnessConfiguration
@@ -588,8 +589,7 @@ async def test_recovery_resume_runs_workspace_setup_with_events(
         "owner-1",
         state.binding.configuration,  # type: ignore[union-attr]
         "native-resume-1",
-        worker_id="worker-a",
-        fence=3,
+        lease=WorkerFence(worker_id="worker-a", fence=3),
         expected_binding_kind=HarnessKind.OPENCODE,
         previous_launch=None,
     )
@@ -628,8 +628,7 @@ async def test_recovery_resume_fails_when_workspace_setup_fails(
             "owner-1",
             configuration,
             "native-resume-1",
-            worker_id="worker-a",
-            fence=3,
+            lease=WorkerFence(worker_id="worker-a", fence=3),
             expected_binding_kind=HarnessKind.OPENCODE,
             previous_launch=None,
         )

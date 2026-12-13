@@ -78,8 +78,7 @@ class InteractionBroker:
         interaction: PendingInteraction,
         *,
         provider_correlation: Mapping[str, str] | None = None,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> None:
         """Force-commit a request, publish, then evaluate automatic policy."""
         state = await self._persistence.get_worker_snapshot(conversation_id)
@@ -116,8 +115,7 @@ class InteractionBroker:
             interaction_id=interaction.id,
             provider_correlation=dict(provider_correlation or {}),
             request_event_sequence=request_seq,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
         get_observability().observe_committed_events(committed, state=result.state)
         try:
@@ -128,8 +126,7 @@ class InteractionBroker:
         await self._evaluate_policy(
             conversation_id,
             interaction.id,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
             state=result.state,
         )
 
@@ -270,8 +267,7 @@ class InteractionBroker:
         self,
         conversation_id: UUID,
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> None:
         """Durably cancel open interactions and publish before adapter interrupt."""
         state = await self._persistence.get_worker_snapshot(conversation_id)
@@ -304,7 +300,7 @@ class InteractionBroker:
                     events=result.events,
                     answer=submitted,
                     resolution_event_sequence=result.events[-1].sequence,
-                    lease=WorkerFence.from_optional(worker_id, fence),
+                    lease=lease,
                 ),
             )
             if resolution.was_first_write:
@@ -364,8 +360,7 @@ class InteractionBroker:
         conversation_id: UUID,
         interaction_id: UUID,
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
         state: ConversationState | None = None,
     ) -> None:
         """``state`` is the one the caller has just committed, if any; the
@@ -385,7 +380,7 @@ class InteractionBroker:
             AutomaticPolicyEvaluation(
                 interaction_id=interaction_id,
                 evaluated_at=self._clock(),
-                lease=WorkerFence.from_optional(worker_id, fence),
+                lease=lease,
             ),
         )
         if not resolution.was_first_write:
@@ -406,8 +401,7 @@ class InteractionBroker:
             owner_id,
             interaction_id,
             state_after,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
 
     async def _publish_resolution(
@@ -415,7 +409,7 @@ class InteractionBroker:
         conversation_id: UUID,
         interaction_id: UUID,
         *,
-        committed_state: Any | None = None,
+        committed_state: ConversationState | None = None,
         committed_events: Sequence[ConversationEvent] = (),
     ) -> None:
         """Publish the interaction's resolution event: from ``committed_events``
@@ -446,7 +440,7 @@ class InteractionBroker:
         await self._publisher.publish((event,))
 
     @staticmethod
-    def _working_directory(state: Any) -> str | None:
+    def _working_directory(state: ConversationState) -> str | None:
         if state.binding is None or state.binding.launch_snapshot is None:
             return None
         return state.binding.launch_snapshot.working_directory
@@ -456,11 +450,10 @@ class InteractionBroker:
         conversation_id: UUID,
         owner_id: str,
         interaction_id: UUID,
-        state: Any,
+        state: ConversationState,
         *,
         idempotency_key: str | None = None,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> CommandProjection:
         existing = self._find_answer_command(state, interaction_id)
         if existing is not None:
@@ -488,13 +481,12 @@ class InteractionBroker:
             command,
             expected_version=state.conversation.version,
             state=released_state,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
         return CommandProjection.from_command(released)
 
     @staticmethod
-    def _find_answer_command(state: Any, interaction_id: UUID) -> Command | None:
+    def _find_answer_command(state: ConversationState, interaction_id: UUID) -> Command | None:
         for cmd in state.commands.values():
             if (
                 cmd.kind is CommandKind.ANSWER_INTERACTION
@@ -506,7 +498,7 @@ class InteractionBroker:
 
     @staticmethod
     def _validate_create_and_allow(
-        state: Any,
+        state: ConversationState,
         interaction_id: UUID,
         rule: ApprovalRule,
         decision: ApprovalDecision | None,

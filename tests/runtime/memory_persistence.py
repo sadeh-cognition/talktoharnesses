@@ -379,7 +379,9 @@ class MemoryPersistence:
         ):
             raise DomainError(ErrorCode.INVALID_STATE, "command lease not found for worker")
         if fence is not None:
-            self._require_owner(command.conversation_id, worker_id, fence)
+            self._require_owner(
+                command.conversation_id, WorkerFence(worker_id=worker_id, fence=fence)
+            )
         self.commands[command_id] = command.model_copy(
             update={"lease_expires_at": datetime.now(UTC) + timedelta(seconds=lease_duration)}
         )
@@ -388,12 +390,11 @@ class MemoryPersistence:
         self,
         command: Command,
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
         lease_duration: float | None = None,
     ) -> Command:
-        if worker_id is not None or fence is not None:
-            self._require_owner(command.conversation_id, worker_id, fence)
+        if lease is not None:
+            self._require_owner(command.conversation_id, lease)
         if lease_duration is not None:
             command = command.model_copy(
                 update={"lease_expires_at": datetime.now(UTC) + timedelta(seconds=lease_duration)}
@@ -412,8 +413,7 @@ class MemoryPersistence:
         state: ConversationState,
         events: Sequence[ConversationEvent],
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
         return await self.commit_turn_batch(
             conversation_id,
@@ -421,8 +421,7 @@ class MemoryPersistence:
             state,
             events,
             (),
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
 
     async def commit_turn_batch(
@@ -433,8 +432,7 @@ class MemoryPersistence:
         events: Sequence[ConversationEvent],
         commands: Sequence[Command] = (),
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
         lease_duration: float | None = None,
     ) -> Sequence[ConversationEvent]:
         if lease_duration is not None and commands:
@@ -452,8 +450,7 @@ class MemoryPersistence:
             None,
             None,
             events,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
         for command in commands:
             stored = self.commands.get(command.id)
@@ -472,11 +469,10 @@ class MemoryPersistence:
         launch_history_entry: LaunchSnapshot | None,
         events: Sequence[ConversationEvent],
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
-        if worker_id is not None or fence is not None:
-            self._require_owner(conversation_id, worker_id, fence)
+        if lease is not None:
+            self._require_owner(conversation_id, lease)
         current = self.states.get(conversation_id)
         if current is None:
             raise DomainError(
@@ -553,16 +549,14 @@ class MemoryPersistence:
         interaction_id: UUID,
         provider_correlation: dict[str, str] | None = None,
         request_event_sequence: int,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
         committed = await self.commit_turn_batch(
             conversation_id,
             expected_version,
             state,
             events,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
         meta = self.interaction_meta.setdefault(interaction_id, {})
         meta["provider_correlation"] = provider_correlation or {}
@@ -584,7 +578,7 @@ class MemoryPersistence:
             )
         lease = command.lease
         if lease is not None:
-            self._require_owner(conversation_id, lease.worker_id, lease.fence)
+            self._require_owner(conversation_id, lease)
 
         match command:
             case AutomaticPolicyEvaluation(interaction_id=iid, evaluated_at=evaluated_at):
@@ -690,8 +684,7 @@ class MemoryPersistence:
                 expected_version,
                 state,
                 events,
-                worker_id=lease.worker_id if lease is not None else None,
-                fence=lease.fence if lease is not None else None,
+                lease=lease,
             )
         if create_rule is not None:
             self.approval_rules[create_rule.id] = create_rule
@@ -748,11 +741,10 @@ class MemoryPersistence:
         *,
         expected_version: int,
         state: ConversationState,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Command:
-        if worker_id is not None or fence is not None:
-            self._require_owner(conversation_id, worker_id, fence)
+        if lease is not None:
+            self._require_owner(conversation_id, lease)
         meta = self.interaction_meta.setdefault(interaction_id, {})
         existing_id = meta.get("command_id")
         if isinstance(existing_id, UUID) and existing_id in self.commands:
@@ -1132,8 +1124,7 @@ class MemoryPersistence:
         command: Command,
         process: ProcessRecord | None = None,
         launch_history_entry: LaunchSnapshot | None = None,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
         committed = await self.commit_runtime_lifecycle(
             conversation_id,
@@ -1142,8 +1133,7 @@ class MemoryPersistence:
             process,
             launch_history_entry,
             events,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
         self.commands[command.id] = command
         return committed
@@ -1156,8 +1146,7 @@ class MemoryPersistence:
         events: Sequence[ConversationEvent],
         *,
         command: Command,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
         return await self.commit_turn_batch(
             conversation_id,
@@ -1165,8 +1154,7 @@ class MemoryPersistence:
             state,
             events,
             (command,),
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
 
     async def get_retention_policy(self, owner_id: str) -> RetentionPolicyProjection:
@@ -1416,11 +1404,10 @@ class MemoryPersistence:
         session_model: str | None,
         launch_snapshot: LaunchSnapshot | None,
         session_usage: SessionUsageTotals | None = None,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> None:
-        if worker_id is not None or fence is not None:
-            self._require_owner(conversation_id, worker_id, fence)
+        if lease is not None:
+            self._require_owner(conversation_id, lease)
         state = self._require_binding(conversation_id, expected_version)
         assert state.binding is not None
         binding = state.binding.model_copy(
@@ -1445,11 +1432,10 @@ class MemoryPersistence:
         conversation_id: UUID,
         expected_version: int,
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> None:
-        if worker_id is not None or fence is not None:
-            self._require_owner(conversation_id, worker_id, fence)
+        if lease is not None:
+            self._require_owner(conversation_id, lease)
         state = self._require_binding(conversation_id, expected_version)
         self.states[conversation_id] = mark_requires_recreation(state, now=datetime.now(UTC)).state
 
@@ -1526,7 +1512,7 @@ class MemoryPersistence:
         limit: int,
         *,
         lease_duration: float,
-        trigger: str = RecoveryTrigger.TAKEOVER.value,
+        trigger: RecoveryTrigger = RecoveryTrigger.TAKEOVER,
     ) -> Sequence[ConversationOwnership]:
         now = datetime.now(UTC)
         lease_expires = now + timedelta(seconds=lease_duration)
@@ -1598,7 +1584,7 @@ class MemoryPersistence:
                 turn_id=None,
                 worker_id=worker_id,
                 fence=fence,
-                trigger=RecoveryTrigger(trigger),
+                trigger=trigger,
                 observed_delivery_phase=ObservedDeliveryPhase.NONE,
                 action=RecoveryAction.NO_ACTION,
                 result=None,
@@ -1664,7 +1650,7 @@ class MemoryPersistence:
     ) -> None:
         if conversation_id not in self.states:
             raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
-        self._require_owner(conversation_id, worker_id, fence)
+        self._require_owner(conversation_id, WorkerFence(worker_id=worker_id, fence=fence))
         lease = self.ownership[conversation_id]
         self.ownership[conversation_id] = ConversationLease(
             worker_id=None, fence=lease.fence, expires_at=None
@@ -1694,8 +1680,8 @@ class MemoryPersistence:
         self,
         attempt_id: UUID,
         *,
-        result: str,
-        reason_code: str,
+        result: RecoveryResultCode,
+        reason_code: RecoveryReasonCode,
         completed_at: datetime,
     ) -> None:
         attempt = self.recovery_attempts.get(attempt_id)
@@ -1716,8 +1702,8 @@ class MemoryPersistence:
             trigger=attempt.trigger,
             observed_delivery_phase=attempt.observed_delivery_phase,
             action=attempt.action,
-            result=RecoveryResultCode(result),
-            reason_code=RecoveryReasonCode(reason_code),
+            result=result,
+            reason_code=reason_code,
             started_at=attempt.started_at,
             completed_at=completed_at,
         )
@@ -1734,16 +1720,15 @@ class MemoryPersistence:
         attempt_id: UUID | None,
         command_id: UUID | None,
         turn_id: UUID | None,
-        trigger: str,
-        observed_delivery_phase: str,
-        action: str,
-        result: str,
-        reason_code: str,
+        trigger: RecoveryTrigger,
+        observed_delivery_phase: ObservedDeliveryPhase,
+        action: RecoveryAction,
+        result: RecoveryResultCode,
+        reason_code: RecoveryReasonCode,
         completed_at: datetime,
-        worker_id: str,
-        fence: int,
+        lease: WorkerFence,
     ) -> Sequence[ConversationEvent]:
-        self._require_owner(conversation_id, worker_id, fence)
+        self._require_owner(conversation_id, lease)
         previous = self.states[conversation_id]
         for interaction_id, answer in state.answers.items():
             interaction = state.interactions.get(interaction_id)
@@ -1768,7 +1753,7 @@ class MemoryPersistence:
                     events=(),
                     answer=answer,
                     resolution_event_sequence=sequence,
-                    lease=WorkerFence(worker_id=worker_id, fence=fence),
+                    lease=lease,
                 ),
             )
         committed = await self.commit_turn_batch(
@@ -1777,8 +1762,7 @@ class MemoryPersistence:
             state,
             events,
             commands,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
         if interrupted_turn_id is not None:
             await self.mark_incomplete_assistant_messages_interrupted(
@@ -1793,8 +1777,7 @@ class MemoryPersistence:
                 observed_delivery_phase=observed_delivery_phase,
                 action=action,
                 reason_code=reason_code,
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
             await self.complete_recovery_attempt(
                 attempt_id,
@@ -1831,16 +1814,19 @@ class MemoryPersistence:
         *,
         command_id: UUID | None,
         turn_id: UUID | None,
-        trigger: str,
-        observed_delivery_phase: str,
-        action: str,
-        reason_code: str,
-        worker_id: str,
-        fence: int,
+        trigger: RecoveryTrigger,
+        observed_delivery_phase: ObservedDeliveryPhase,
+        action: RecoveryAction,
+        reason_code: RecoveryReasonCode,
+        lease: WorkerFence,
     ) -> None:
         attempt = self.recovery_attempts[attempt_id]
-        self._require_owner(attempt.conversation_id, worker_id, fence)
-        if attempt.worker_id != worker_id or attempt.fence != fence or attempt.result is not None:
+        self._require_owner(attempt.conversation_id, lease)
+        if (
+            attempt.worker_id != lease.worker_id
+            or attempt.fence != lease.fence
+            or attempt.result is not None
+        ):
             raise DomainError(ErrorCode.STALE_OWNER, "stale conversation owner")
         self.recovery_attempts[attempt_id] = RecoveryAttempt(
             id=attempt.id,
@@ -1850,11 +1836,11 @@ class MemoryPersistence:
             turn_id=turn_id,
             worker_id=attempt.worker_id,
             fence=attempt.fence,
-            trigger=RecoveryTrigger(trigger),
-            observed_delivery_phase=ObservedDeliveryPhase(observed_delivery_phase),
-            action=RecoveryAction(action),
+            trigger=trigger,
+            observed_delivery_phase=observed_delivery_phase,
+            action=action,
             result=None,
-            reason_code=RecoveryReasonCode(reason_code),
+            reason_code=reason_code,
             started_at=attempt.started_at,
             completed_at=None,
         )
@@ -1876,13 +1862,8 @@ class MemoryPersistence:
     def _require_owner(
         self,
         conversation_id: UUID,
-        worker_id: str | None,
-        fence: int | None,
+        expected: WorkerFence | None,
     ) -> None:
-        try:
-            expected = WorkerFence.from_optional(worker_id, fence)
-        except ValueError as exc:
-            raise _stale_owner(conversation_id=conversation_id) from exc
         if expected is None:
             return
         lease = self.ownership.get(conversation_id)

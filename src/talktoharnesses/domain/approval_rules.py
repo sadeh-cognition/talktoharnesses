@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Annotated, Any, Literal, cast
 from uuid import UUID, uuid4
 
@@ -72,6 +71,17 @@ ApprovalRuleScope = Annotated[
     | PrincipalGlobalRuleScope,
     Field(discriminator="kind"),
 ]
+
+_SCOPE_TYPES = (
+    ConversationRuleScope,
+    HarnessInstanceRuleScope,
+    ExecutableRuleScope,
+    SubjectRuleScope,
+    UserRuleScope,
+    PrincipalGlobalRuleScope,
+)
+
+SCOPE_ADAPTER: TypeAdapter[ApprovalRuleScope] = TypeAdapter(ApprovalRuleScope)
 
 
 class ExactArgvMatcher(BaseModel):
@@ -143,6 +153,18 @@ ApprovalMatcher = Annotated[
     Field(discriminator="kind"),
 ]
 
+_MATCHER_TYPES = (
+    ExactArgvMatcher,
+    ExactPathMatcher,
+    RecursiveDirectoryMatcher,
+    CommandPrefixMatcher,
+    AnyActionMatcher,
+    BlanketNetworkMatcher,
+    McpServerMatcher,
+)
+
+MATCHER_ADAPTER: TypeAdapter[ApprovalMatcher] = TypeAdapter(ApprovalMatcher)
+
 
 class ApprovalRuleInput(BaseModel):
     """Shared create/replace approval-rule body (no server-owned identity fields)."""
@@ -156,19 +178,25 @@ class ApprovalRuleInput(BaseModel):
     @field_validator("scope", mode="before")
     @classmethod
     def _scope(cls, value: object) -> ApprovalRuleScope:
-        encoded = value.model_dump_json() if isinstance(value, BaseModel) else json.dumps(value)
+        if isinstance(value, _SCOPE_TYPES):
+            return value
+        if isinstance(value, BaseModel):
+            value = value.model_dump()
         return cast(
             ApprovalRuleScope,
-            TypeAdapter(ApprovalRuleScope).validate_json(encoded),
+            SCOPE_ADAPTER.validate_python(value, strict=False),
         )
 
     @field_validator("matcher", mode="before")
     @classmethod
     def _matcher(cls, value: object) -> ApprovalMatcher:
-        encoded = value.model_dump_json() if isinstance(value, BaseModel) else json.dumps(value)
+        if isinstance(value, _MATCHER_TYPES):
+            return value
+        if isinstance(value, BaseModel):
+            value = value.model_dump()
         return cast(
             ApprovalMatcher,
-            TypeAdapter(ApprovalMatcher).validate_json(encoded),
+            MATCHER_ADAPTER.validate_python(value, strict=False),
         )
 
 

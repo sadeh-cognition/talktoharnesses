@@ -349,7 +349,7 @@ ARG NODE_MAJOR=22""",
         ),
         _run(
             [
-                'git config --system user.name "Agentbahn Sandbox Agent"',
+                'git config --system user.name "Sandbox Agent"',
                 'git config --system user.email "agent-sandbox@localhost"',
                 'git config --system safe.directory "*"',
             ]

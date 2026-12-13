@@ -762,7 +762,7 @@ async def test_claim_expired_conversations_and_lease_edges() -> None:
         "worker-live",
         10,
         lease_duration=30.0,
-        trigger=RecoveryTrigger.TAKEOVER.value,
+        trigger=RecoveryTrigger.TAKEOVER,
     )
     claimed_ids = {item.conversation_id for item in claimed}
     assert active.conversation.id in claimed_ids
@@ -843,6 +843,7 @@ async def test_expired_leases_of_a_reused_worker_id_are_claimed_again() -> None:
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
 async def test_fenced_session_rotation_and_stale_owner() -> None:
+    from talktoharnesses.application.persistence import WorkerFence
     from talktoharnesses.django.models import ConversationAggregate, ConversationBindingRecord
 
     now = datetime.now(UTC)
@@ -868,8 +869,7 @@ async def test_fenced_session_rotation_and_stale_owner() -> None:
         native_session_id="rotated-native",
         session_model="model-2",
         launch_snapshot=launch,
-        worker_id="worker-a",
-        fence=4,
+        lease=WorkerFence(worker_id="worker-a", fence=4),
     )
     rotated = await persistence.get_snapshot(state.conversation.id, "owner")
     assert rotated.binding is not None
@@ -885,16 +885,14 @@ async def test_fenced_session_rotation_and_stale_owner() -> None:
         await persistence.commit_rotation_requires_recreation(
             state.conversation.id,
             rotated.conversation.version,
-            worker_id="worker-b",
-            fence=4,
+            lease=WorkerFence(worker_id="worker-b", fence=4),
         )
     assert stale.value.code is ErrorCode.STALE_OWNER
 
     await persistence.commit_rotation_requires_recreation(
         state.conversation.id,
         rotated.conversation.version,
-        worker_id="worker-a",
-        fence=4,
+        lease=WorkerFence(worker_id="worker-a", fence=4),
     )
     marked = await persistence.get_snapshot(state.conversation.id, "owner")
     assert marked.binding is not None
@@ -906,8 +904,7 @@ async def test_fenced_session_rotation_and_stale_owner() -> None:
         await persistence.commit_rotation_requires_recreation(
             state.conversation.id,
             marked.conversation.version + 1,
-            worker_id="worker-a",
-            fence=4,
+            lease=WorkerFence(worker_id="worker-a", fence=4),
         )
     assert conflict.value.code is ErrorCode.OPTIMISTIC_CONFLICT
 
@@ -1160,6 +1157,8 @@ async def test_commit_recovery_batch_and_complete_attempt() -> None:
             payload=TurnOutcomeUnknownPayload(turn_id=turn.id, message="ambiguous"),
         ),
     )
+    from talktoharnesses.application.persistence import WorkerFence
+
     committed = await persistence.commit_recovery_batch(
         state.conversation.id,
         state.conversation.version,
@@ -1170,14 +1169,13 @@ async def test_commit_recovery_batch_and_complete_attempt() -> None:
         attempt_id=attempt_id,
         command_id=command.id,
         turn_id=turn.id,
-        trigger=RecoveryTrigger.TAKEOVER.value,
-        observed_delivery_phase=ObservedDeliveryPhase.DELIVERY_STARTED.value,
-        action=RecoveryAction.OUTCOME_UNKNOWN.value,
-        result=RecoveryResultCode.SUCCESS.value,
-        reason_code=RecoveryReasonCode.DELIVERY_AMBIGUOUS.value,
+        trigger=RecoveryTrigger.TAKEOVER,
+        observed_delivery_phase=ObservedDeliveryPhase.DELIVERY_STARTED,
+        action=RecoveryAction.OUTCOME_UNKNOWN,
+        result=RecoveryResultCode.SUCCESS,
+        reason_code=RecoveryReasonCode.DELIVERY_AMBIGUOUS,
         completed_at=now,
-        worker_id="worker-a",
-        fence=1,
+        lease=WorkerFence(worker_id="worker-a", fence=1),
     )
     assert committed
     attempt = await RecoveryAttemptRecord.objects.aget(attempt_id=attempt_id)
@@ -1186,8 +1184,8 @@ async def test_commit_recovery_batch_and_complete_attempt() -> None:
     with pytest.raises(DomainError) as done:
         await persistence.complete_recovery_attempt(
             attempt_id,
-            result=RecoveryResultCode.FAILED.value,
-            reason_code=RecoveryReasonCode.WORKER_LOST.value,
+            result=RecoveryResultCode.FAILED,
+            reason_code=RecoveryReasonCode.WORKER_LOST,
             completed_at=now,
         )
     assert done.value.code is ErrorCode.INVALID_STATE
@@ -1249,16 +1247,17 @@ async def test_update_and_get_open_recovery_attempt() -> None:
     assert open_attempt.id == attempt_id
     command_id = uuid4()
     turn_id = uuid4()
+    from talktoharnesses.application.persistence import WorkerFence
+
     await persistence.update_recovery_attempt(
         attempt_id,
         command_id=command_id,
         turn_id=turn_id,
-        trigger=RecoveryTrigger.TAKEOVER.value,
-        observed_delivery_phase=ObservedDeliveryPhase.DELIVERED.value,
-        action=RecoveryAction.NATIVE_RESUME.value,
-        reason_code=RecoveryReasonCode.UNCHANGED_LAUNCH.value,
-        worker_id="worker-a",
-        fence=2,
+        trigger=RecoveryTrigger.TAKEOVER,
+        observed_delivery_phase=ObservedDeliveryPhase.DELIVERED,
+        action=RecoveryAction.NATIVE_RESUME,
+        reason_code=RecoveryReasonCode.UNCHANGED_LAUNCH,
+        lease=WorkerFence(worker_id="worker-a", fence=2),
     )
     updated = await RecoveryAttemptRecord.objects.aget(attempt_id=attempt_id)
     assert updated.command_id == command_id
