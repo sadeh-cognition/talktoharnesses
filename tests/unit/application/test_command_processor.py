@@ -749,7 +749,7 @@ async def test_reclaimed_in_flight_command_is_not_delivered_twice() -> None:
         lease_seconds=0.04,
         poll_interval=0.005,
     )
-    processor._spawn_lease_keepalive = lambda command: None  # type: ignore[method-assign]
+    processor.spawn_lease_keepalive = lambda command: None  # type: ignore[method-assign]
 
     heartbeat = _refresh_ownership(persistence, state.conversation.id)
     await processor.start("worker-1")
@@ -1272,7 +1272,7 @@ async def test_a_batch_refused_for_a_lost_lease_lets_go_of_the_turn() -> None:
     assert publisher.events == []
     assert persistence.states[conversation_id].active_turn is not None
     with pytest.raises(DomainError) as exc:
-        processor._fence_kwargs(conversation_id)
+        processor.fence_kwargs(conversation_id)
     assert exc.value.code is ErrorCode.STALE_OWNER
 
 
@@ -1337,7 +1337,7 @@ async def test_letting_go_of_everything_stops_pumps_without_writing() -> None:
     # The caller lets go of the runtimes; the pump's end closed nothing.
     assert runtime.managed is not None and runtime.let_go_reasons == []
     with pytest.raises(DomainError) as exc:
-        processor._fence_kwargs(conversation_id)
+        processor.fence_kwargs(conversation_id)
     assert exc.value.code is ErrorCode.STALE_OWNER
 
 
@@ -1367,12 +1367,12 @@ async def test_stale_owner_cancels_sibling_tasks_and_refuses_unfenced_writes() -
 
     assert task.cancelled()
     with pytest.raises(DomainError) as exc:
-        processor._fence_kwargs(conversation_id)
+        processor.fence_kwargs(conversation_id)
     assert exc.value.code is ErrorCode.STALE_OWNER
 
     # A fresh claim installs a new fence and lifts the refusal.
     processor.set_fence(conversation_id, 8)
-    assert processor._fence_kwargs(conversation_id) == {
+    assert processor.fence_kwargs(conversation_id) == {
         "worker_id": "worker-1",
         "fence": 8,
     }
@@ -1675,26 +1675,26 @@ async def test_begin_shutdown_after_stop_stays_stopped_and_allows_restart() -> N
         poll_interval=0.01,
     )
     await processor.start("worker-1")
-    assert processor._running is True
-    assert processor._draining is False
+    assert processor.is_running is True
+    assert processor.is_draining is False
 
     processor.begin_shutdown()
-    assert processor._draining is True
+    assert processor.is_draining is True
     await processor.stop()
-    assert processor._running is False
-    assert processor._draining is False
+    assert processor.is_running is False
+    assert processor.is_draining is False
 
     # A second begin_shutdown (as service._shutdown_components invokes) must
     # not flip a stopped processor back to draining / running.
     processor.begin_shutdown()
-    assert processor._running is False
-    assert processor._draining is False
+    assert processor.is_running is False
+    assert processor.is_draining is False
     assert processor._claims_enabled is False
 
     processor.set_claims_enabled(True)
     await processor.start("worker-2")
-    assert processor._running is True
-    assert processor._draining is False
+    assert processor.is_running is True
+    assert processor.is_draining is False
     assert processor.claim_loop_healthy is True
     assert processor._worker_id == "worker-2"
     await processor.stop()
@@ -1722,7 +1722,7 @@ async def test_stop_keeps_draining_true_while_in_flight_tasks_unwind() -> None:
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            observed.append((processor._draining, processor._letting_go(cid)))
+            observed.append((processor.is_draining, processor._letting_go(cid)))
             raise
 
     slot = processor._slot(cid)

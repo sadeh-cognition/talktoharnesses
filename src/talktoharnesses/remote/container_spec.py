@@ -109,10 +109,10 @@ class ContainerSpec:
             if any(actual_labels.get(key) != value for key, value in self.labels.items()):
                 return False
 
-        host_config: dict[str, Any] = attrs.get("HostConfig", {})
-        if set(host_config.get("CapDrop", [])) != {"ALL"}:
+        host_config: dict[str, Any] = attrs.get("HostConfig") or {}
+        if set(host_config.get("CapDrop") or []) != {"ALL"}:
             return False
-        if set(host_config.get("SecurityOpt", [])) != set(self.security_opts):
+        if set(host_config.get("SecurityOpt") or []) != set(self.security_opts):
             return False
         if host_config.get("PidsLimit") != self.pids_limit:
             return False
@@ -120,7 +120,7 @@ class ContainerSpec:
             return False
 
         if self.ports is not None:
-            port_bindings = host_config.get("PortBindings", {})
+            port_bindings = host_config.get("PortBindings") or {}
             for container_port, (host_ip, host_port) in self.ports.items():
                 bindings = cast(object, port_bindings.get(container_port))
                 if not isinstance(bindings, list) or not bindings:
@@ -140,12 +140,13 @@ class ContainerSpec:
                 if extra_hosts or host_config.get("NetworkMode") != "none":
                     return False
             case AttachedNetwork(name=network_name, dns=dns):
-                if set(attrs["NetworkSettings"]["Networks"]) != {network_name}:
+                networks = (attrs.get("NetworkSettings") or {}).get("Networks") or {}
+                if set(networks) != {network_name}:
                     return False
                 if dns and host_config.get("Dns") != list(dns):
                     return False
 
-        actual_mounts = {mount.get("Destination"): mount for mount in attrs.get("Mounts", [])}
+        actual_mounts = {mount.get("Destination"): mount for mount in (attrs.get("Mounts") or [])}
         expected_targets = {*self.volumes, *(bind.target for bind in self.binds)}
         if self.exact_mounts and set(actual_mounts) != expected_targets:
             return False

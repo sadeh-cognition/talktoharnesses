@@ -76,34 +76,28 @@ class _StreamHost(Protocol):
     kind: HarnessKind
 
     @property
-    def _closed(self) -> bool: ...
+    def is_closed(self) -> bool: ...
 
-    @property
-    def _session(self) -> AdapterSession | None: ...
-
-    def _record_seen(
+    def record_seen(
         self,
         native_ids: tuple[str, ...],
         stream_offsets: tuple[str, ...],
     ) -> None: ...
 
-    async def _client_for_split(self) -> httpx.AsyncClient: ...
-
-    @property
-    def _sleep(self) -> Callable[[float], Awaitable[None]]: ...
+    async def client_for_split(self) -> httpx.AsyncClient: ...
 
 
 async def open_event_stream(
     host: _StreamHost,
-    sid: UUID,
+    active: AdapterSession,
     *,
     after: int | None,
 ) -> httpx.Response:
     """Open the split session's frame stream; ``after`` replays from a cursor."""
-    client = await host._client_for_split()
+    client = await host.client_for_split()
     request = client.build_request(
         "GET",
-        f"/v1/sessions/{sid}/events",
+        f"/v1/sessions/{active.session_id}/events",
         params={"after": after} if after is not None else None,
         timeout=_STREAM_TIMEOUT,
     )
@@ -124,10 +118,11 @@ async def open_event_stream(
 
 async def open_event_stream_patiently(
     host: _StreamHost,
-    sid: UUID,
+    active: AdapterSession,
     *,
     after: int | None,
     waits: ReopenWaits,
+    sleep: Callable[[float], Awaitable[None]],
 ) -> httpx.Response:
     """Open the session's frame stream, asking again after each wait
     ``waits`` still has while the session counts its previous stream as
@@ -141,57 +136,58 @@ async def open_event_stream_patiently(
     """
     while True:
         try:
-            return await open_event_stream(host, sid, after=after)
+            return await open_event_stream(host, active, after=after)
         except DomainError as error:
             asked_again = error.code is ErrorCode.CONVERSATION_BUSY or isinstance(
                 error, SplitDeliveryUncertain
             )
             delay = waits.next() if asked_again else None
-            if delay is None or host._closed:
+            if delay is None or host.is_closed:
                 raise
             logger.warning(
                 "split stream not open yet; retrying in %ss kind=%s session=%s error=%s",
                 delay,
                 host.kind.value,
-                sid,
+                active.session_id,
                 error,
             )
-            await host._sleep(delay)
-            if host._closed:
+            await sleep(delay)
+            if host.is_closed:
                 # Closed or detached while it waited: asking again would
                 # open a client nothing closes any more.
                 raise
-            after = host._session.last_frame_id if host._session is not None else 0
+            after = active.last_frame_id
 
 
 def decode_frame(
     host: _StreamHost,
+    active: AdapterSession,
     event_name: str | None,
     data: str,
 ) -> HarnessEvent | HarnessInteractionRequest | None:
     if event_name == FRAME_HARNESS_EVENT:
         frame = HarnessEventFrame.model_validate_json(data)
-        host._record_seen(frame.new_native_ids, frame.new_stream_offsets)
+        host.record_seen(frame.new_native_ids, frame.new_stream_offsets)
         return frame.item
     if event_name == FRAME_INTERACTION:
         interaction = InteractionFrame.model_validate_json(data)
-        host._record_seen(interaction.new_native_ids, interaction.new_stream_offsets)
+        host.record_seen(interaction.new_native_ids, interaction.new_stream_offsets)
         return HarnessInteractionRequest(
             payload=interaction.payload,
             provider_correlation=interaction.provider_correlation,
         )
     if event_name == FRAME_PROCESS:
         process = ProcessFrame.model_validate_json(data)
-        if host._session is not None and host._session.handle is not None:
-            host._session.handle.on_frame(process)
+        if active.handle is not None:
+            active.handle.on_frame(process)
         return None
     return None
 
 
 async def read_stream(
     host: _StreamHost,
+    active: AdapterSession,
     response: httpx.Response,
-    sid: UUID,
     frames: dict[str, int],
 ) -> AsyncIterator[HarnessEvent | HarnessInteractionRequest]:
     """What one stream of the session delivers, up to the split's end frame
@@ -205,16 +201,16 @@ async def read_stream(
         for sse in decoder.feed(chunk):
             name = sse.event or "?"
             frames[name] = frames.get(name, 0) + 1
-            if sse.id is not None and sse.id.isdigit() and host._session is not None:
-                host._session.last_frame_id = int(sse.id)
+            if sse.id is not None and sse.id.isdigit():
+                active.last_frame_id = int(sse.id)
             if sse.event == FRAME_END:
                 return
-            item = decode_frame(host, sse.event, sse.data)
+            item = decode_frame(host, active, sse.event, sse.data)
             if isinstance(item, HarnessInteractionRequest):
                 logger.info(
                     "split interaction received kind=%s session=%s id=%s",
                     host.kind.value,
-                    sid,
+                    active.session_id,
                     item.payload.interaction_id,
                 )
             if item is not None:
@@ -247,7 +243,7 @@ async def stream_session_events(
             try:
                 if response is None:
                     response = await open_event_stream_patiently(
-                        host, sid, after=after, waits=waits
+                        host, active, after=after, waits=waits, sleep=sleep
                     )
             except DomainError as error:
                 if after is None and not isinstance(error, SplitDeliveryUncertain):
@@ -258,7 +254,7 @@ async def stream_session_events(
                 return
             opened, before = time.monotonic(), active.last_frame_id
             try:
-                async for item in read_stream(host, response, sid, frames):
+                async for item in read_stream(host, active, response, frames):
                     yield item
                 outcome = "response ended"
             except httpx.HTTPError as exc:
@@ -280,7 +276,7 @@ async def stream_session_events(
                 waits.reset()
             else:
                 delay = waits.next()
-            if delay is None or host._closed:
+            if delay is None or host.is_closed:
                 return
             logger.warning(
                 "split event stream dropped kind=%s session=%s after=%s: %s; reopening in %ss",
@@ -292,7 +288,7 @@ async def stream_session_events(
             )
             if delay:
                 await sleep(delay)
-                if host._closed:
+                if host.is_closed:
                     return
     finally:
         logger.info(

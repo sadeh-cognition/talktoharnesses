@@ -12,7 +12,7 @@ from asgiref.sync import sync_to_async
 from django.db import connection, models, transaction
 from django.db.models.functions import Now
 from django.utils.dateparse import parse_datetime
-from pydantic import BaseModel, TypeAdapter
+from pydantic import TypeAdapter
 from tth_types.model_calls import ModelCallSections, TurnModelCalls, TurnModelCallsReport
 
 from talktoharnesses.application.cursors import (
@@ -43,8 +43,8 @@ from talktoharnesses.application.persistence import (
     merge_command_progress,
 )
 from talktoharnesses.django.interaction_store import (
-    DjangoInteractionStore,
     build_interaction_answer_and_audit,
+    resolve_interaction_command,
     rule_domain_from_row,
 )
 from talktoharnesses.domain.enums import (
@@ -114,7 +114,33 @@ from talktoharnesses.domain.turn_summaries import (
 )
 
 from . import harness_store, model_call_store, projection_store, retention_store
-from ._orm import upsert_row
+from ._orm import (
+    COMMIT_COLUMNS as _COMMIT_COLUMNS,
+)
+from ._orm import (
+    LEASE_COLUMNS as _LEASE_COLUMNS,
+)
+from ._orm import (
+    MATCHER_ADAPTER as _MATCHER_ADAPTER,
+)
+from ._orm import (
+    SCOPE_ADAPTER as _SCOPE_ADAPTER,
+)
+from ._orm import (
+    dump_json as _json,
+)
+from ._orm import (
+    load_model as _load,
+)
+from ._orm import (
+    locked_aggregates as _locked_aggregates,
+)
+from ._orm import (
+    optimistic_conflict as _conflict,
+)
+from ._orm import (
+    upsert_row,
+)
 from .models import (
     ApprovalRuleRecord,
     CommandRecord,
@@ -209,20 +235,6 @@ def _db_thread(
     return decorate(target, "_" + target.__name__)
 
 
-def _json(model: BaseModel) -> dict[str, object]:
-    return model.model_dump(mode="json")
-
-
-ModelT = TypeVar("ModelT", bound=BaseModel)
-
-
-def _load(model: type[ModelT], value: object) -> ModelT:
-    # Rows hold ``model_dump(mode="json")`` output. Domain models are strict, so
-    # validate in lax mode to accept the serialized UUID/enum/datetime forms
-    # without re-encoding the row to JSON text first.
-    return model.model_validate(value, strict=False)
-
-
 def _insert_events(
     conversation_id: UUID,
     events: Sequence[ConversationEvent],
@@ -249,14 +261,6 @@ def _insert_events(
     )
 
 
-def _conflict(expected: int, actual: int) -> DomainError:
-    return DomainError(
-        ErrorCode.OPTIMISTIC_CONFLICT,
-        "optimistic concurrency conflict",
-        details={"expected": expected, "actual": actual},
-    )
-
-
 def _db_now() -> datetime:
     """Read the database clock used by all lease comparisons and expiries."""
     with connection.cursor() as cursor:
@@ -278,30 +282,6 @@ def _db_datetime(value: object) -> datetime:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
-def _locked_aggregates() -> models.QuerySet[ConversationAggregate]:
-    """Aggregate rows locked for update, each read with the database clock.
-
-    ``db_now`` lets the owner check compare leases without a second query.
-    """
-    return ConversationAggregate.objects.select_for_update().annotate(db_now=Now())
-
-
-_LEASE_COLUMNS = (
-    "conversation_id",
-    "runtime_worker_id",
-    "runtime_fence",
-    "runtime_lease_expires_at",
-)
-
-_COMMIT_COLUMNS = (
-    *_LEASE_COLUMNS,
-    "version",
-    "next_event_sequence",
-    "deleted_at",
-)
-
-_SCOPE_ADAPTER: TypeAdapter[ApprovalRuleScope] = TypeAdapter(ApprovalRuleScope)
-_MATCHER_ADAPTER: TypeAdapter[ApprovalMatcher] = TypeAdapter(ApprovalMatcher)
 _ACTION_ADAPTER: TypeAdapter[ApprovalAction] = TypeAdapter(ApprovalAction)
 
 
@@ -991,11 +971,13 @@ class DjangoPersistence:
         owner_id: str,
         command: InteractionResolutionCommand,
     ) -> CommittedInteractionResolution:
-        return DjangoInteractionStore(
-            self,
-            locked_aggregates=_locked_aggregates,
-            commit_columns=_COMMIT_COLUMNS,
-        ).resolve_interaction_command(conversation_id, owner_id, command)
+        return resolve_interaction_command(
+            conversation_id,
+            owner_id,
+            command,
+            require_owner=self._require_owner_on_row,
+            commit_batch=self._commit_batch,
+        )
 
     @_db_thread
     async def release_interaction_answer(

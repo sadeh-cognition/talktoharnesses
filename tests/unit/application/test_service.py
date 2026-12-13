@@ -1170,13 +1170,13 @@ async def test_service_stop_then_restart_starts_fresh_claim_loop() -> None:
     assert service.processor.claim_loop_healthy is True
 
     await service.stop()
-    assert service.processor._running is False
-    assert service.processor._draining is False
+    assert service.processor.is_running is False
+    assert service.processor.is_draining is False
 
     await service.start(worker_id="worker-second")
     try:
-        assert service.processor._running is True
-        assert service.processor._draining is False
+        assert service.processor.is_running is True
+        assert service.processor.is_draining is False
         assert service.processor.claim_loop_healthy is True
         assert service.processor._worker_id == "worker-second"
     finally:

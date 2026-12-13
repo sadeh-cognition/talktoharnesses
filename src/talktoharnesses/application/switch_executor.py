@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
+from talktoharnesses.application._helpers import (
+    FenceCommitKwargs,
+    public_failure_message,
+    safe_publish,
+    settle_command,
+)
 from talktoharnesses.application.conflict_retry import retry_on_conflict
 from talktoharnesses.application.event_dispatcher import (
     mark_command_delivered,
@@ -18,6 +24,7 @@ from talktoharnesses.application.faults import FaultCallback, FaultPoint, checkp
 from talktoharnesses.application.handoff import HandoffMark, handoff_mark, render_handoff
 from talktoharnesses.application.observability import get_observability
 from talktoharnesses.application.persistence import Persistence
+from talktoharnesses.application.publisher import CommittedEventPublisher
 from talktoharnesses.domain.enums import CommandStatus, ErrorCode
 from talktoharnesses.domain.errors import DomainError
 from talktoharnesses.domain.events import ConversationEvent
@@ -58,36 +65,22 @@ def _switch_basis(state: ConversationState) -> dict[str, Any]:
 
 class _SwitchHost(Protocol):
     @property
-    def _worker_id(self) -> str | None: ...
+    def is_running(self) -> bool: ...
 
     @property
-    def _running(self) -> bool: ...
+    def is_draining(self) -> bool: ...
 
-    @property
-    def _draining(self) -> bool: ...
+    def fence_kwargs(self, conversation_id: UUID) -> FenceCommitKwargs: ...
 
-    def _fence_for(self, conversation_id: UUID) -> int | None: ...
+    def spawn_lease_keepalive(self, command: Command) -> asyncio.Task[None] | None: ...
 
-    def _fence_kwargs(self, conversation_id: UUID) -> Mapping[str, Any]: ...
+    async def cancel_lease_keepalive(self, lease_task: asyncio.Task[None] | None) -> None: ...
 
-    def _settled(self, command: Command, *, now: datetime) -> Command: ...
+    async def renew_command_lease(self, command: Command) -> None: ...
 
-    def _spawn_lease_keepalive(self, command: Command) -> asyncio.Task[None] | None: ...
+    async def quiesce_pump(self, conversation_id: UUID) -> None: ...
 
-    async def _cancel_lease_keepalive(self, lease_task: asyncio.Task[None] | None) -> None: ...
-
-    async def _release_to_accepted(self, command: Command, state: ConversationState) -> None: ...
-
-    async def _quiesce_pump(self, conversation_id: UUID) -> None: ...
-
-    def _ensure_pump(self, conversation_id: UUID) -> None: ...
-
-    async def _safe_publish(
-        self,
-        events: Sequence[ConversationEvent],
-        *,
-        state: ConversationState | None = None,
-    ) -> None: ...
+    def ensure_pump(self, conversation_id: UUID) -> None: ...
 
 
 class SwitchCommandExecutor:
@@ -98,19 +91,17 @@ class SwitchCommandExecutor:
         host: _SwitchHost,
         *,
         persistence: Persistence,
+        publisher: CommittedEventPublisher,
         runtime_manager: RuntimeManager,
         clock: Callable[[], datetime],
-        lease_seconds: float,
         fault_callback: FaultCallback,
-        public_failure_message: Callable[[BaseException, ErrorCode], str],
     ) -> None:
         self._host = host
         self._persistence = persistence
+        self._publisher = publisher
         self._runtime = runtime_manager
         self._clock = clock
-        self._lease_seconds = lease_seconds
         self._fault_callback = fault_callback
-        self._public_failure_message = public_failure_message
 
     async def execute(self, command: Command) -> None:
         """Durable harness switch: candidate first, current binding until commit."""
@@ -130,7 +121,7 @@ class SwitchCommandExecutor:
                 conversation_id,
                 command.id,
             )
-            await self._host._release_to_accepted(command, state)
+            await self._release_to_accepted(command, state)
             return
 
         switch_payload = command.payload
@@ -141,17 +132,17 @@ class SwitchCommandExecutor:
         lease_task: asyncio.Task[None] | None = None
 
         try:
-            lease_task = self._host._spawn_lease_keepalive(command)
+            lease_task = self._host.spawn_lease_keepalive(command)
 
             now = self._clock()
             state, started_cmd = mark_command_delivery_started(state, command.id, now=now)
             await self._persistence.update_command(
                 started_cmd,
-                **self._host._fence_kwargs(conversation_id),
+                **self._host.fence_kwargs(conversation_id),
             )
             await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERY_STARTED)
             command = started_cmd
-            if self._host._draining:
+            if self._host.is_draining:
                 return
 
             candidate = await self._runtime.start_candidate(
@@ -159,14 +150,14 @@ class SwitchCommandExecutor:
                 owner_id=state.conversation.owner_id,
                 binding_id=binding_id,
                 configuration=configuration,
-                **self._host._fence_kwargs(conversation_id),
+                **self._host.fence_kwargs(conversation_id),
             )
             seed_usage = await self._runtime.seed_candidate(
                 candidate, render_handoff(prepared.handoff)
             )
             await checkpoint(self._fault_callback, FaultPoint.AFTER_NATIVE_ACK)
 
-            if self._host._draining:
+            if self._host.is_draining:
                 await self._runtime.close_candidate(binding_id)
                 return
 
@@ -176,7 +167,7 @@ class SwitchCommandExecutor:
             state, delivered_cmd = mark_command_delivered(state, command.id, now=now)
             await self._persistence.update_command(
                 delivered_cmd,
-                **self._host._fence_kwargs(conversation_id),
+                **self._host.fence_kwargs(conversation_id),
             )
             await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERED)
             command = delivered_cmd
@@ -185,19 +176,13 @@ class SwitchCommandExecutor:
                 outcome=CommandStatus.DELIVERED.value,
             )
 
-            await self._host._quiesce_pump(conversation_id)
+            await self._host.quiesce_pump(conversation_id)
             quiesced = True
 
             if lease_task is not None:
-                await self._host._cancel_lease_keepalive(lease_task)
+                await self._host.cancel_lease_keepalive(lease_task)
                 lease_task = None
-                assert self._host._worker_id is not None
-                await self._persistence.renew_command_lease(
-                    command.id,
-                    self._host._worker_id,
-                    lease_duration=self._lease_seconds,
-                    fence=self._host._fence_for(conversation_id),
-                )
+                await self._host.renew_command_lease(command)
 
             attempts = 0
             while True:
@@ -219,7 +204,7 @@ class SwitchCommandExecutor:
                     ),
                     now=now,
                 )
-                settled = self._host._settled(command, now=now)
+                settled = settle_command(command, now=now)
                 commands = dict(result.state.commands)
                 commands[settled.id] = settled
                 try:
@@ -238,7 +223,7 @@ class SwitchCommandExecutor:
                         command=settled,
                         process=candidate.process_record,
                         launch_history_entry=candidate.launch,
-                        **self._host._fence_kwargs(conversation_id),
+                        **self._host.fence_kwargs(conversation_id),
                     )
                     break
                 except DomainError as exc:
@@ -251,21 +236,26 @@ class SwitchCommandExecutor:
         except asyncio.CancelledError:
             # Closing the candidate is non-negotiable even during shutdown.
             await asyncio.shield(self._runtime.close_candidate(binding_id))
-            if quiesced and self._host._running:
-                self._host._ensure_pump(conversation_id)
+            if quiesced and self._host.is_running:
+                self._host.ensure_pump(conversation_id)
             raise
         except Exception as exc:
-            await self._host._cancel_lease_keepalive(lease_task)
+            await self._host.cancel_lease_keepalive(lease_task)
             lease_task = None
             await self._runtime.close_candidate(binding_id)
             if quiesced:
-                self._host._ensure_pump(conversation_id)
+                self._host.ensure_pump(conversation_id)
             await self._fail(command, exc)
             return
         finally:
-            await self._host._cancel_lease_keepalive(lease_task)
+            await self._host.cancel_lease_keepalive(lease_task)
 
-        await self._host._safe_publish(committed, state=result.state)
+        await safe_publish(
+            self._publisher,
+            committed,
+            state=result.state,
+            fault_callback=self._fault_callback,
+        )
         previous = self._runtime.get_runtime(conversation_id)
         await self._runtime.promote_candidate(conversation_id, binding_id)
         if previous is not None:
@@ -276,7 +266,21 @@ class SwitchCommandExecutor:
                     "failed to close replaced runtime conversation=%s",
                     conversation_id,
                 )
-        self._host._ensure_pump(conversation_id)
+        self._host.ensure_pump(conversation_id)
+
+    async def _release_to_accepted(self, command: Command, state: ConversationState) -> None:
+        """Return a claimed command to the accepted pool without executing it."""
+        released = command.release_to_accepted()
+        commands = dict(state.commands)
+        commands[released.id] = released
+        await self._persistence.commit_turn_batch(
+            command.conversation_id,
+            state.conversation.version,
+            state.model_copy(update={"commands": commands}),
+            (),
+            (released,),
+            **self._host.fence_kwargs(command.conversation_id),
+        )
 
     async def _reprepare(
         self,
@@ -308,7 +312,7 @@ class SwitchCommandExecutor:
         err = exc.code if isinstance(exc, DomainError) else ErrorCode.INVALID_STATE
         logger.warning("harness switch failed code=%s", err.value, exc_info=exc)
         code = err.value
-        message = self._public_failure_message(exc, ErrorCode.INVALID_STATE)
+        message = public_failure_message(exc, ErrorCode.INVALID_STATE)
         get_observability().record_command(kind=command.kind, outcome="failed")
 
         async def _settle() -> tuple[Sequence[ConversationEvent], ConversationState]:
@@ -319,7 +323,7 @@ class SwitchCommandExecutor:
             state = await self._persistence.get_worker_snapshot(command.conversation_id)
             now = self._clock()
             result = fail_switch(state, now=now, message=message, error_code=code)
-            settled = self._host._settled(
+            settled = settle_command(
                 state.commands.get(command.id, command),
                 now=now,
             )
@@ -331,9 +335,14 @@ class SwitchCommandExecutor:
                 result.state.model_copy(update={"commands": commands}),
                 result.events,
                 command=settled,
-                **self._host._fence_kwargs(command.conversation_id),
+                **self._host.fence_kwargs(command.conversation_id),
             )
             return committed, result.state
 
         committed, failed_state = await retry_on_conflict(_settle)
-        await self._host._safe_publish(committed, state=failed_state)
+        await safe_publish(
+            self._publisher,
+            committed,
+            state=failed_state,
+            fault_callback=self._fault_callback,
+        )

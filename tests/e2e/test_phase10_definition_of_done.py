@@ -367,7 +367,7 @@ async def test_service_journey_owner_isolation(
     )
     assert any(event.type == "turn_interrupted" for event in interrupted)
 
-    await service.processor._quiesce_pump(conversation_id)
+    await service.processor.quiesce_pump(conversation_id)
     await service._runtime.close(conversation_id, reason="phase10-restart")
     resumed_turn = await service.submit_turn(
         owner_a,

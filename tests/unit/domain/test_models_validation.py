@@ -137,27 +137,30 @@ def test_command_kind_must_match_payload() -> None:
 
 
 def test_pending_interaction_kind_must_match_request() -> None:
-    from tth_types.harness import ApprovalRequestPayload, StructuredQuestionPayload
+    from tth_types.harness import (
+        ApprovalRequestPayload,
+        CanonicalQuestion,
+        StructuredQuestionPayload,
+    )
 
     from talktoharnesses.domain import InteractionKind, PendingInteraction
 
     now = datetime.now(UTC)
-    with pytest.raises(ValidationError):
+    question = CanonicalQuestion(id="q1", header="H", question="Q")
+    with pytest.raises(ValidationError, match="does not match request kind"):
         PendingInteraction(
             conversation_id=uuid4(),
             turn_id=uuid4(),
             kind=InteractionKind.APPROVAL,
-            request=StructuredQuestionPayload(questions=()),
-            requested_event_sequence=1,
+            request=StructuredQuestionPayload(questions=(question,)),
             created_at=now,
         )
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="does not match request kind"):
         PendingInteraction(
             conversation_id=uuid4(),
             turn_id=uuid4(),
             kind=InteractionKind.STRUCTURED_QUESTION,
             request=ApprovalRequestPayload(tool_name="Bash"),
-            requested_event_sequence=1,
             created_at=now,
         )
 
@@ -174,7 +177,7 @@ def test_create_session_request_mode_invariants() -> None:
             adapter_version="0.1.0",
             configuration=cfg,
         )
-    with pytest.raises(ValidationError, match="start"):
+    with pytest.raises(ValidationError, match="only valid when mode is 'resume'"):
         CreateSessionRequest(
             mode="start",
             conversation_id=uuid4(),
@@ -183,7 +186,7 @@ def test_create_session_request_mode_invariants() -> None:
             configuration=cfg,
             native_session_id="native-1",
         )
-    with pytest.raises(ValidationError, match="start"):
+    with pytest.raises(ValidationError, match="only valid when mode is 'resume'"):
         CreateSessionRequest(
             mode="start",
             conversation_id=uuid4(),

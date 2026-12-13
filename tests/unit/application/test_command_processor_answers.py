@@ -341,7 +341,7 @@ async def test_ownership_loss_joins_blocked_retirement_without_stale_writes(sour
         assert processor.active_command_tasks[command.id] is answer_task
         assert processor._lock_for(cid).locked()
         with pytest.raises(DomainError) as excinfo:
-            processor._fence_kwargs(cid)
+            processor.fence_kwargs(cid)
         assert excinfo.value.code is ErrorCode.STALE_OWNER
 
         runtime.allow_retirement.set()

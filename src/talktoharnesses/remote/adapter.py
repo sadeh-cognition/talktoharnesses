@@ -296,7 +296,11 @@ class RemoteHarnessAdapter:
             scope.acquire(self)
             self._target = _BoundScopeTarget(scope=scope, endpoint=resolved_endpoint, acquired=True)
 
-    def _record_seen(
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def record_seen(
         self,
         native_ids: tuple[str, ...],
         stream_offsets: tuple[str, ...],
@@ -363,7 +367,7 @@ class RemoteHarnessAdapter:
                     dynamic.endpoint = await provider.endpoint(self.kind, self._required_paths)
                 return dynamic.endpoint
 
-    async def _client_for_split(self) -> httpx.AsyncClient:
+    async def client_for_split(self) -> httpx.AsyncClient:
         if self._client is None:
             resolved = await self._resolved_endpoint()
             headers: dict[str, str] = {}
@@ -383,7 +387,7 @@ class RemoteHarnessAdapter:
         *,
         timeout: httpx.Timeout = _UNARY_TIMEOUT,
     ) -> httpx.Response:
-        client = await self._client_for_split()
+        client = await self.client_for_split()
         try:
             response = await client.post(
                 path,
@@ -657,7 +661,7 @@ class RemoteHarnessAdapter:
                 status=TurnModelCallsStatus.UNAVAILABLE,
                 reason="The session closed before the turn's model calls were read.",
             )
-        client = await self._client_for_split()
+        client = await self.client_for_split()
         path = f"/v1/sessions/{sid}/turns/{turn_id}/model-calls"
         try:
             response = await client.get(path, timeout=_MODEL_CALLS_TIMEOUT)
@@ -714,7 +718,7 @@ class RemoteHarnessAdapter:
         )
         self._session = active
         active.pending_replay = await open_event_stream_patiently(
-            self, cursor.session_id, after=cursor.frame_id, waits=ReopenWaits()
+            self, active, after=cursor.frame_id, waits=ReopenWaits(), sleep=self._sleep
         )
         logger.info(
             "split session reattached kind=%s session=%s conversation=%s after=%s",

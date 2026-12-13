@@ -588,6 +588,7 @@ async def test_handoff_fallback_without_binding_fails_attempt() -> None:
     runtime.recovery_handoff_fallback = AsyncMock()  # type: ignore[method-assign]
     # Force handoff path directly: no binding => failed attempt.
     state = await persistence.get_worker_snapshot(cid)
+    from talktoharnesses.application.persistence_types import WorkerFence
     from talktoharnesses.application.recovery import RecoveryDecision, RecoveryDecisionKind
 
     await coordinator._executor.apply_decision(
@@ -600,7 +601,7 @@ async def test_handoff_fallback_without_binding_fails_attempt() -> None:
             command_id=command_id,
             turn_id=turn_id,
         ),
-        fence=fence,
+        lease=WorkerFence(worker_id="worker-a", fence=fence),
         attempt_id=attempt_id,
         trigger=RecoveryTrigger.STARTUP,
     )
@@ -786,7 +787,7 @@ async def test_release_undelivered_claims_and_worker_lease_lost() -> None:
     assert calls == ["detach", "close_all"]
     # Nothing the command worker started may write under the lost lease.
     with pytest.raises(DomainError) as exc:
-        coordinator._processor._fence_kwargs(cid)
+        coordinator._processor.fence_kwargs(cid)
     assert exc.value.code is ErrorCode.STALE_OWNER
 
 

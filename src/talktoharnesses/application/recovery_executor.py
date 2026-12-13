@@ -6,14 +6,15 @@ import contextlib
 import logging
 from collections.abc import Callable
 from datetime import datetime
-from typing import Protocol
 from uuid import UUID
 
+from talktoharnesses.application._helpers import safe_publish
 from talktoharnesses.application.command_processor import CommandProcessor
 from talktoharnesses.application.faults import FaultCallback, FaultPoint, checkpoint
 from talktoharnesses.application.handoff import render_handoff
 from talktoharnesses.application.observability import get_observability
 from talktoharnesses.application.persistence import Persistence
+from talktoharnesses.application.persistence_types import WorkerFence
 from talktoharnesses.application.publisher import CommittedEventPublisher
 from talktoharnesses.application.recovery import (
     RecoveryDecision,
@@ -35,10 +36,6 @@ from talktoharnesses.runtime.split_sessions import Reattach
 logger = logging.getLogger(__name__)
 
 
-class _PendingHandoffSlot(Protocol):
-    pending_handoff: RecoveryDecision | None
-
-
 class RecoveryExecutor:
     """Executes classified ``RecoveryDecision`` outcomes under a coordinator's fence."""
 
@@ -50,8 +47,6 @@ class RecoveryExecutor:
         publisher: CommittedEventPublisher,
         command_processor: CommandProcessor,
         clock: Callable[[], datetime],
-        worker_id_provider: Callable[[], str | None],
-        slot_provider: Callable[[UUID], _PendingHandoffSlot | None],
         fault_callback: FaultCallback = None,
     ) -> None:
         self._persistence = persistence
@@ -59,24 +54,29 @@ class RecoveryExecutor:
         self._publisher = publisher
         self._processor = command_processor
         self._clock = clock
-        self._worker_id_provider = worker_id_provider
-        self._slot_provider = slot_provider
         self._fault_callback = fault_callback
+        self._pending_handoffs: dict[UUID, RecoveryDecision] = {}
 
-    def _require_worker_id(self) -> str:
-        worker_id = self._worker_id_provider()
-        assert worker_id is not None
-        return worker_id
+    def pending_handoff(self, conversation_id: UUID) -> RecoveryDecision | None:
+        """Return a deferred handoff decision parked when the sandbox was not ready."""
+        return self._pending_handoffs.get(conversation_id)
+
+    def clear_pending_handoff(self, conversation_id: UUID) -> None:
+        """Drop any deferred handoff decision recorded for ``conversation_id``."""
+        self._pending_handoffs.pop(conversation_id, None)
+
+    def clear_all_pending_handoffs(self) -> None:
+        """Drop all deferred handoff decisions (e.g. on worker lease loss or shutdown)."""
+        self._pending_handoffs.clear()
 
     async def record_decision(
         self,
         decision: RecoveryDecision,
         *,
-        fence: int,
+        lease: WorkerFence,
         attempt_id: UUID | None,
         trigger: RecoveryTrigger,
     ) -> None:
-        worker_id = self._require_worker_id()
         if attempt_id is not None:
             await self._persistence.update_recovery_attempt(
                 attempt_id,
@@ -86,8 +86,8 @@ class RecoveryExecutor:
                 observed_delivery_phase=decision.observed_delivery_phase.value,
                 action=decision.action.value,
                 reason_code=decision.reason_code.value,
-                worker_id=worker_id,
-                fence=fence,
+                worker_id=lease.worker_id,
+                fence=lease.fence,
             )
 
     async def apply_decision(
@@ -95,12 +95,12 @@ class RecoveryExecutor:
         state: ConversationState,
         decision: RecoveryDecision,
         *,
-        fence: int,
+        lease: WorkerFence,
         attempt_id: UUID | None,
         trigger: RecoveryTrigger,
     ) -> None:
         """Apply any concrete decision other than a reattach (handled by ``reattach``)."""
-        await self.record_decision(decision, fence=fence, attempt_id=attempt_id, trigger=trigger)
+        await self.record_decision(decision, lease=lease, attempt_id=attempt_id, trigger=trigger)
         match decision.kind:
             case RecoveryDecisionKind.NO_ACTION | RecoveryDecisionKind.LEAVE_CLAIMABLE:
                 await self.complete_attempt(
@@ -122,7 +122,7 @@ class RecoveryExecutor:
                 await self.apply_outcome_unknown(
                     state,
                     decision,
-                    fence=fence,
+                    lease=lease,
                     attempt_id=attempt_id,
                     trigger=trigger,
                 )
@@ -130,7 +130,7 @@ class RecoveryExecutor:
                 ok = await self.apply_native_resume(
                     state,
                     decision,
-                    fence=fence,
+                    lease=lease,
                     attempt_id=attempt_id,
                     trigger=trigger,
                 )
@@ -147,7 +147,7 @@ class RecoveryExecutor:
                         command_id=decision.command_id,
                         turn_id=decision.turn_id,
                     ),
-                    fence=fence,
+                    lease=lease,
                     attempt_id=attempt_id,
                     trigger=trigger,
                 )
@@ -155,7 +155,7 @@ class RecoveryExecutor:
                 await self.apply_handoff_fallback(
                     state,
                     decision,
-                    fence=fence,
+                    lease=lease,
                     attempt_id=attempt_id,
                     trigger=trigger,
                 )
@@ -167,11 +167,10 @@ class RecoveryExecutor:
         state: ConversationState,
         decision: RecoveryDecision,
         *,
-        fence: int,
+        lease: WorkerFence,
         attempt_id: UUID | None,
         trigger: RecoveryTrigger,
     ) -> None:
-        worker_id = self._require_worker_id()
         now = self._clock()
         reason = decision.reason_code
         settled = settle_outcome_unknown(state, decision, now=now, attempt_id=attempt_id)
@@ -193,11 +192,16 @@ class RecoveryExecutor:
             result=RecoveryResultCode.SUCCESS.value,
             reason_code=reason.value,
             completed_at=now,
-            worker_id=worker_id,
-            fence=fence,
+            worker_id=lease.worker_id,
+            fence=lease.fence,
         )
 
-        await self._safe_publish(committed, state=next_state)
+        await safe_publish(
+            self._publisher,
+            committed,
+            state=next_state,
+            context="recovery commit",
+        )
         get_observability().record_recovery(
             trigger=trigger,
             action=decision.action,
@@ -209,14 +213,13 @@ class RecoveryExecutor:
         state: ConversationState,
         decision: RecoveryDecision,
         *,
-        fence: int,
+        lease: WorkerFence,
         attempt_id: UUID | None,
         trigger: RecoveryTrigger,
     ) -> bool:
         """Resume the conversation's native session; False when the harness
         rejected it, so the caller falls back to a handoff. A resume that was
         not attempted raises."""
-        worker_id = self._require_worker_id()
         binding = state.binding
         if binding is None or not binding.native_session_id:
             return False
@@ -226,8 +229,8 @@ class RecoveryExecutor:
                 state.conversation.owner_id,
                 binding.configuration,
                 binding.native_session_id,
-                worker_id=worker_id,
-                fence=fence,
+                worker_id=lease.worker_id,
+                fence=lease.fence,
                 expected_binding_kind=binding.kind,
                 previous_launch=binding.launch_snapshot,
             )
@@ -239,7 +242,7 @@ class RecoveryExecutor:
             )
             return False
         await self.adopt_recovered_runtime(
-            state.conversation.id, decision, reason, fence, attempt_id, trigger
+            state.conversation.id, decision, reason, lease, attempt_id, trigger
         )
         return True
 
@@ -248,27 +251,26 @@ class RecoveryExecutor:
         state: ConversationState,
         decision: RecoveryDecision,
         *,
-        fence: int,
+        lease: WorkerFence,
         attempt_id: UUID | None,
         trigger: RecoveryTrigger,
     ) -> Reattach:
         """Try to continue the turn in flight on the split session that
         outlived the conversation's previous owner."""
-        worker_id = self._require_worker_id()
         target = decision.reattach_target
         assert target is not None
-        await self.record_decision(decision, fence=fence, attempt_id=attempt_id, trigger=trigger)
+        await self.record_decision(decision, lease=lease, attempt_id=attempt_id, trigger=trigger)
         reattached = await self._runtime.split_sessions.reattach(
             state.conversation.id,
             state.conversation.owner_id,
             target.binding.configuration,
             target.cursor,
-            worker_id=worker_id,
-            fence=fence,
+            worker_id=lease.worker_id,
+            fence=lease.fence,
         )
         if reattached is Reattach.ADOPTED:
             await self.adopt_recovered_runtime(
-                state.conversation.id, decision, decision.reason_code, fence, attempt_id, trigger
+                state.conversation.id, decision, decision.reason_code, lease, attempt_id, trigger
             )
         return reattached
 
@@ -277,12 +279,12 @@ class RecoveryExecutor:
         conversation_id: UUID,
         decision: RecoveryDecision,
         reason: RecoveryReasonCode,
-        fence: int,
+        lease: WorkerFence,
         attempt_id: UUID | None,
         trigger: RecoveryTrigger,
     ) -> None:
         """Pump the runtime recovery installed and complete the attempt."""
-        self._processor.set_fence(conversation_id, fence)
+        self._processor.set_fence(conversation_id, lease.fence)
         self._processor.ensure_pump(conversation_id)
         await self.complete_attempt(
             attempt_id,
@@ -297,11 +299,11 @@ class RecoveryExecutor:
         state: ConversationState,
         decision: RecoveryDecision,
         *,
-        fence: int,
+        lease: WorkerFence,
         attempt_id: UUID | None,
         trigger: RecoveryTrigger,
     ) -> None:
-        worker_id = self._require_worker_id()
+        conversation_id = state.conversation.id
         # Terminalize unobservable work first when still live.
         if state.active_turn is not None or any(
             a.status is ActivityStatus.RUNNING for a in state.activities.values()
@@ -316,11 +318,11 @@ class RecoveryExecutor:
                     command_id=decision.command_id,
                     turn_id=decision.turn_id,
                 ),
-                fence=fence,
+                lease=lease,
                 attempt_id=None,  # complete after fallback
                 trigger=trigger,
             )
-            state = await self._persistence.get_worker_snapshot(state.conversation.id)
+            state = await self._persistence.get_worker_snapshot(conversation_id)
 
         binding = state.binding
         if binding is None:
@@ -333,25 +335,22 @@ class RecoveryExecutor:
             )
             return
 
-        handoff = await self._persistence.read_retained_handoff(state.conversation.id)
+        handoff = await self._persistence.read_retained_handoff(conversation_id)
         handoff_text = render_handoff(handoff)
         # Whatever was live is settled by now, so deciding again would find
         # nothing to do. A session start that is not attempted (its sandbox
         # is not ready) leaves the handoff as what the next pass goes on with.
-        slot = self._slot_provider(state.conversation.id)
-        if slot is not None:
-            slot.pending_handoff = decision
+        self._pending_handoffs[conversation_id] = decision
         fallback = await self._runtime.recovery_handoff_fallback(
-            state.conversation.id,
+            conversation_id,
             state.conversation.owner_id,
             binding.id,
             binding.configuration,
             handoff_text,
-            worker_id=worker_id,
-            fence=fence,
+            worker_id=lease.worker_id,
+            fence=lease.fence,
         )
-        if slot is not None:
-            slot.pending_handoff = None
+        self._pending_handoffs.pop(conversation_id, None)
         if fallback is None:
             await self.complete_attempt(
                 attempt_id,
@@ -364,16 +363,16 @@ class RecoveryExecutor:
         managed, seed_usage = fallback
 
         # Commit session rotation under the fence, then promote when observation needed.
-        state = await self._persistence.get_worker_snapshot(state.conversation.id)
+        state = await self._persistence.get_worker_snapshot(conversation_id)
         await self._persistence.commit_session_rotation(
-            state.conversation.id,
+            conversation_id,
             state.conversation.version,
             native_session_id=managed.session.native_session_id,
             session_model=managed.session.session_model,
             launch_snapshot=managed.launch,
             session_usage=seed_usage,
-            worker_id=worker_id,
-            fence=fence,
+            worker_id=lease.worker_id,
+            fence=lease.fence,
         )
         await checkpoint(self._fault_callback, FaultPoint.AFTER_SESSION_ROTATION_COMMIT)
         needs_observation = (
@@ -384,9 +383,9 @@ class RecoveryExecutor:
         # After terminalization status may be idle; still promote if caller needed observation.
         # For idle recovery, close candidate while retaining durable resume identity.
         if needs_observation:
-            await self._runtime.promote_candidate(state.conversation.id, binding.id)
-            self._processor.set_fence(state.conversation.id, fence)
-            self._processor.ensure_pump(state.conversation.id)
+            await self._runtime.promote_candidate(conversation_id, binding.id)
+            self._processor.set_fence(conversation_id, lease.fence)
+            self._processor.ensure_pump(conversation_id)
         else:
             await self._runtime.close_candidate(binding.id)
         await self.complete_attempt(
@@ -420,17 +419,3 @@ class RecoveryExecutor:
                 reason_code=reason_code,
                 completed_at=self._clock(),
             )
-
-    async def _safe_publish(
-        self,
-        events: object,
-        *,
-        state: ConversationState | None = None,
-    ) -> None:
-        if not events:
-            return
-        get_observability().observe_committed_events(events, state=state)  # type: ignore[arg-type]
-        try:
-            await self._publisher.publish(events)  # type: ignore[arg-type]
-        except Exception:
-            logger.exception("publisher failed after recovery commit")

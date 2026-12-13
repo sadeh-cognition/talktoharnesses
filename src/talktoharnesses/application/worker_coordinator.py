@@ -22,6 +22,7 @@ from talktoharnesses.application.observability import (
     get_observability,
 )
 from talktoharnesses.application.persistence import ConversationOwnership, Persistence
+from talktoharnesses.application.persistence_types import WorkerFence
 from talktoharnesses.application.publisher import CommittedEventPublisher
 from talktoharnesses.application.recovery import (
     NeedsResumeProbe,
@@ -92,7 +93,6 @@ class _OwnedConversation:
     fence: int
     attempt_id: UUID | None = None
     waiting: bool = False
-    pending_handoff: RecoveryDecision | None = None
 
     def waiting_token(self) -> _Waiting:
         return _Waiting(self.fence, self.attempt_id)
@@ -139,12 +139,10 @@ class WorkerCoordinator:
     ) -> None:
         self._persistence = persistence
         self._runtime = runtime_manager
-        self._publisher = publisher
         self._processor = command_processor
         self._clock = clock
         self._policy = policy
         self._database_system: DatabaseSystem = database_system or _detect_database_system()
-        self._fault_callback = fault_callback
 
         self._worker_id: str | None = None
         self._owned: dict[UUID, _OwnedConversation] = {}
@@ -162,8 +160,6 @@ class WorkerCoordinator:
             publisher=publisher,
             command_processor=command_processor,
             clock=clock,
-            worker_id_provider=lambda: self._worker_id,
-            slot_provider=self._owned.get,
             fault_callback=fault_callback,
         )
 
@@ -317,9 +313,10 @@ class WorkerCoordinator:
         await self._release_undelivered_claims()
         await self._terminalize_inflight_deliveries()
 
-    async def _active_fenced_conversations(self) -> list[tuple[UUID, int]]:
+    async def _active_fenced_conversations(self) -> list[tuple[UUID, WorkerFence]]:
         """Fenced conversations currently holding a claimed or in-flight command."""
-        if self._worker_id is None or not self._owned:
+        worker_id = self._worker_id
+        if worker_id is None or not self._owned:
             return []
         try:
             active_ids = await self._persistence.list_conversations_with_active_commands(
@@ -328,13 +325,13 @@ class WorkerCoordinator:
         except Exception:
             active_ids = set(self._owned)
         return [
-            (conversation_id, slot.fence)
+            (conversation_id, WorkerFence(worker_id=worker_id, fence=slot.fence))
             for conversation_id, slot in list(self._owned.items())
             if conversation_id in active_ids
         ]
 
     async def _terminalize_inflight_deliveries(self) -> None:
-        for conversation_id, fence in await self._active_fenced_conversations():
+        for conversation_id, lease in await self._active_fenced_conversations():
             try:
                 state = await self._persistence.get_worker_snapshot(conversation_id)
                 if await self._runtime.split_sessions.continues(conversation_id, state=state):
@@ -359,7 +356,7 @@ class WorkerCoordinator:
                 await self._executor.apply_outcome_unknown(
                     state,
                     delivery_ambiguous(command, state),
-                    fence=fence,
+                    lease=lease,
                     attempt_id=None,
                     trigger=RecoveryTrigger.SHUTDOWN,
                 )
@@ -571,6 +568,7 @@ class WorkerCoordinator:
                 return
 
     def _remember_ownership(self, ownership: ConversationOwnership) -> None:
+        self._executor.clear_pending_handoff(ownership.conversation_id)
         self._owned[ownership.conversation_id] = _OwnedConversation(
             fence=ownership.fence,
             attempt_id=ownership.recovery_attempt_id,
@@ -579,6 +577,7 @@ class WorkerCoordinator:
 
     def _forget_ownerships(self) -> None:
         self._owned.clear()
+        self._executor.clear_all_pending_handoffs()
 
     def _runtime_slots_used(self) -> int:
         live = getattr(self._runtime, "_runtimes", {})
@@ -601,7 +600,8 @@ class WorkerCoordinator:
         """Recover a conversation as far as that goes without preparing its
         sandbox: reattach to its turn, or apply a decision that needs no
         runtime. The first pass, which runs for a whole batch at once."""
-        conversation_id, fence = ownership.conversation_id, ownership.fence
+        conversation_id = ownership.conversation_id
+        lease = WorkerFence(worker_id=ownership.worker_id, fence=ownership.fence)
         attempt_id = ownership.recovery_attempt_id
 
         async def recover() -> _Recovered:
@@ -612,11 +612,11 @@ class WorkerCoordinator:
             if plan.kind is RecoveryDecisionKind.REATTACH:
                 return _AFTER_REATTACH[
                     await self._executor.reattach(
-                        state, plan, fence=fence, attempt_id=attempt_id, trigger=trigger
+                        state, plan, lease=lease, attempt_id=attempt_id, trigger=trigger
                     )
                 ]
             await self._executor.apply_decision(
-                state, plan, fence=fence, attempt_id=attempt_id, trigger=trigger
+                state, plan, lease=lease, attempt_id=attempt_id, trigger=trigger
             )
             return _Recovered.DONE
 
@@ -634,21 +634,21 @@ class WorkerCoordinator:
         decision takes one; DONE, or PARKED for a later recovery to go on."""
 
         async def recover() -> _Recovered:
+            assert self._worker_id is not None
+            lease = WorkerFence(worker_id=self._worker_id, fence=fence)
             state = await self._persistence.get_worker_snapshot(conversation_id)
             probed = False
-            slot = self._owned.get(conversation_id)
             decision: RecoveryDecision
             if self._runtime.get_runtime(conversation_id) is not None:
-                if slot is not None:
-                    slot.pending_handoff = None
+                self._executor.clear_pending_handoff(conversation_id)
                 decision = self._decision_beside_runtime(state)
-            elif slot is not None and slot.pending_handoff is not None:
-                decision = slot.pending_handoff
+            elif (pending := self._executor.pending_handoff(conversation_id)) is not None:
+                decision = pending
             else:
                 decision, probed = await self._resolve_decision(state)
                 if decision.kind is RecoveryDecisionKind.REATTACH:
                     reattached = await self._executor.reattach(
-                        state, decision, fence=fence, attempt_id=attempt_id, trigger=trigger
+                        state, decision, lease=lease, attempt_id=attempt_id, trigger=trigger
                     )
                     if reattached is not Reattach.GIVEN_UP:
                         return _AFTER_REATTACH[reattached]
@@ -661,7 +661,7 @@ class WorkerCoordinator:
             if probed:
                 state = await self._persistence.get_worker_snapshot(conversation_id)
             await self._executor.apply_decision(
-                state, decision, fence=fence, attempt_id=attempt_id, trigger=trigger
+                state, decision, lease=lease, attempt_id=attempt_id, trigger=trigger
             )
             return _Recovered.DONE
 
@@ -725,7 +725,7 @@ class WorkerCoordinator:
                 slot = self._owned.get(conversation_id)
                 if slot is not None:
                     slot.attempt_id = None
-                    slot.pending_handoff = None
+                self._executor.clear_pending_handoff(conversation_id)
                 return _Recovered.DONE
 
     def _decision_beside_runtime(self, state: ConversationState) -> RecoveryDecision:
@@ -787,7 +787,7 @@ class WorkerCoordinator:
         return bool(launch.capabilities.supports_resume)
 
     async def _release_undelivered_claims(self) -> None:
-        for conversation_id, fence in await self._active_fenced_conversations():
+        for conversation_id, lease in await self._active_fenced_conversations():
             try:
                 state = await self._persistence.get_worker_snapshot(conversation_id)
             except Exception:
@@ -797,7 +797,7 @@ class WorkerCoordinator:
             for command in state.commands.values():
                 if (
                     command.status is CommandStatus.CLAIMED
-                    and command.worker_id == self._worker_id
+                    and command.worker_id == lease.worker_id
                     and command.delivery_started_at is None
                 ):
                     updated = command.release_to_accepted()
@@ -812,12 +812,13 @@ class WorkerCoordinator:
                     state.model_copy(update={"commands": commands}),
                     (),
                     tuple(released),
-                    worker_id=self._worker_id,
-                    fence=fence,
+                    worker_id=lease.worker_id,
+                    fence=lease.fence,
                 )
 
     async def _on_lost_lease(self, conversation_id: UUID) -> None:
         self._owned.pop(conversation_id, None)
+        self._executor.clear_pending_handoff(conversation_id)
         # A turn in flight stays on its split for whoever holds the lease
         # next, this worker included; nothing is written without it.
         await self._processor.let_go(conversation_id, reason="lease_lost")

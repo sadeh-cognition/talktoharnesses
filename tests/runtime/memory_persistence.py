@@ -1537,8 +1537,13 @@ class MemoryPersistence:
             if state.conversation.deleted_at is not None:
                 continue
             lease = self.ownership.get(conversation_id)
-            lease_expired = lease is not None and not lease.is_live(now)
-            unowned_active = lease is None and (
+            status = lease.classify(worker_id, now) if lease is not None else LeaseStatus.UNOWNED
+            if status in {LeaseStatus.HELD_BY_SELF, LeaseStatus.HELD_BY_OTHER}:
+                continue
+            lease_expired = (
+                lease is not None and lease.worker_id is not None and not lease.is_live(now)
+            )
+            unowned_active = (lease is None or lease.worker_id is None) and (
                 state.conversation.status in _ACTIVE_RECOVERY_STATUSES
             )
             expired_command_owner = any(
@@ -1552,8 +1557,6 @@ class MemoryPersistence:
                 for command in state.commands.values()
             )
             if not lease_expired and not unowned_active and not expired_command_owner:
-                continue
-            if lease is not None and lease.classify(worker_id, now) is LeaseStatus.HELD_BY_SELF:
                 continue
             fence = (lease.fence if lease is not None else 0) + 1
             self._mark_processes_orphaned(conversation_id, now=now)
@@ -1631,7 +1634,9 @@ class MemoryPersistence:
                 continue
             if not lease.is_live(now):
                 lost.append(LostLease(conversation_id=conversation_id, fence=lease.fence))
-                del self.ownership[conversation_id]
+                self.ownership[conversation_id] = ConversationLease(
+                    worker_id=None, fence=lease.fence, expires_at=None
+                )
                 continue
             self.ownership[conversation_id] = ConversationLease(
                 worker_id=worker_id, fence=lease.fence, expires_at=lease_expires
@@ -1657,8 +1662,13 @@ class MemoryPersistence:
         worker_id: str,
         fence: int,
     ) -> None:
+        if conversation_id not in self.states:
+            raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
         self._require_owner(conversation_id, worker_id, fence)
-        self.ownership.pop(conversation_id, None)
+        lease = self.ownership[conversation_id]
+        self.ownership[conversation_id] = ConversationLease(
+            worker_id=None, fence=lease.fence, expires_at=None
+        )
 
     async def get_conversation_ownership(
         self, conversation_id: UUID

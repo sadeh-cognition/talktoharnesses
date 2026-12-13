@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Generic, Literal, TypedDict, TypeVar
+from typing import Any, Generic, Literal, TypedDict, TypeVar
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -18,6 +18,7 @@ from tth_types.sandbox import CommandGuardCoverage, SandboxPolicyRef, command_gu
 
 from talktoharnesses.domain._base import FROZEN, UtcDateTime
 from talktoharnesses.domain.approval_rules import InteractionAuditProjection
+from talktoharnesses.domain.entities import Command, Conversation, ConversationHarnessBinding
 from talktoharnesses.domain.enums import (
     ActivityStatus,
     CommandKind,
@@ -30,9 +31,6 @@ from talktoharnesses.domain.enums import (
     ToolOutcome,
     TurnStatus,
 )
-
-if TYPE_CHECKING:
-    from talktoharnesses.domain.models import Command, Conversation, ConversationHarnessBinding
 
 T = TypeVar("T")
 

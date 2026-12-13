@@ -133,7 +133,7 @@ async def test_event_pump_routes_interaction_request_through_broker(
 
     await runtime.start(conversation_id=cid, owner_id="owner")
     await processor.start("w1")
-    processor._ensure_pump(cid)
+    processor.ensure_pump(cid)
     iid = adapter.push_interaction(turn_id, envelope=envelope)
 
     for _ in range(50):
