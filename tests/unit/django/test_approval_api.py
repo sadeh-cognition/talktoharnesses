@@ -197,6 +197,40 @@ def test_rule_and_audit_cross_owner_are_404(
 
 
 @pytest.mark.django_db
+def test_conversation_scope_missing_or_foreign_returns_404(
+    service: TalkToHarnessesService, two_users: Any
+) -> None:
+    user_a, user_b = two_users
+    header_a = _auth(user_a)
+    header_b = _auth(user_b)
+    client = Client()
+
+    foreign_cid = _create_conversation(client, header_b, _create_harness(client, header_b))
+    created = json_request(
+        client, "post", "/api/v1/approval-rules", _RULE_BODY, HTTP_AUTHORIZATION=header_a
+    )
+    assert created.status_code == 201, created.content
+    rule_id = created.json()["id"]
+
+    for scope_cid in (uuid4(), foreign_cid):
+        body = {
+            **_RULE_BODY,
+            "scope": {"kind": "conversation", "conversation_id": str(scope_cid)},
+        }
+        post_resp = json_request(
+            client, "post", "/api/v1/approval-rules", body, HTTP_AUTHORIZATION=header_a
+        )
+        assert post_resp.status_code == 404, post_resp.content
+        assert post_resp.json() == {"code": "not_found", "message": "not found"}
+
+        put_resp = json_request(
+            client, "put", f"/api/v1/approval-rules/{rule_id}", body, HTTP_AUTHORIZATION=header_a
+        )
+        assert put_resp.status_code == 404, put_resp.content
+        assert put_resp.json() == {"code": "not_found", "message": "not found"}
+
+
+@pytest.mark.django_db
 def test_resolve_create_and_allow_and_audit_list(
     service: TalkToHarnessesService, two_users: Any
 ) -> None:

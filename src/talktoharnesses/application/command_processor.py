@@ -436,12 +436,6 @@ class CommandProcessor:
             name=f"event-pump-{conversation_id}",
         )
 
-    def _fence_for(self, conversation_id: UUID) -> int | None:
-        slot = self._slots.get(conversation_id)
-        if slot is not None and isinstance(slot.fence, int):
-            return slot.fence
-        return None
-
     def fence_kwargs(self, conversation_id: UUID) -> FenceCommitKwargs:
         slot = self._slots.get(conversation_id)
         if slot is None:
@@ -1464,18 +1458,11 @@ class CommandProcessor:
         """
         if self._worker_id is None:
             return None
-        worker_id = self._worker_id
-        conversation_id = command.conversation_id
         parent_task = asyncio.current_task()
 
         async def renew_loop() -> None:
             while True:
-                await self._persistence.renew_command_lease(
-                    command.id,
-                    worker_id,
-                    lease_duration=self._lease_seconds,
-                    fence=self._fence_for(conversation_id),
-                )
+                await self.renew_command_lease(command)
                 await asyncio.sleep(max(0.01, self._lease_seconds / 3))
 
         def stop_on_lost_lease(task: asyncio.Task[None]) -> None:
@@ -1497,11 +1484,12 @@ class CommandProcessor:
         """Renew the durable command lease once under the current worker and fence."""
         if self._worker_id is None:
             return
+        fence = self.fence_kwargs(command.conversation_id).get("fence")
         await self._persistence.renew_command_lease(
             command.id,
             self._worker_id,
             lease_duration=self._lease_seconds,
-            fence=self._fence_for(command.conversation_id),
+            fence=fence,
         )
 
     async def _safe_publish(

@@ -1733,3 +1733,147 @@ async def test_stop_keeps_draining_true_while_in_flight_tasks_unwind() -> None:
     await processor.stop()
     assert observed == [(True, True), (True, True)]
     assert processor._state == _ProcessorStopped(claims_enabled=False)
+
+
+@pytest.mark.asyncio
+async def test_renew_command_lease_enforces_fence_state() -> None:
+    now, state = _bound_state()
+    cid = state.conversation.id
+    persistence = MemoryPersistence()
+    persistence.seed(state)
+    command = Command(
+        conversation_id=cid,
+        kind=CommandKind.INTERRUPT,
+        status=CommandStatus.CLAIMED,
+        idempotency_key="lease-fence-1",
+        payload=InterruptPayload(),
+        created_at=now,
+        worker_id="worker-1",
+        attempts=1,
+        lease_expires_at=now + timedelta(seconds=30),
+    )
+    persistence.commands[command.id] = command
+
+    recorded_fences: list[int | None] = []
+    original_renew = persistence.renew_command_lease
+
+    async def spy_renew(
+        command_id: UUID,
+        worker_id: str,
+        *,
+        lease_duration: float,
+        fence: int | None = None,
+    ) -> None:
+        recorded_fences.append(fence)
+        await original_renew(command_id, worker_id, lease_duration=lease_duration, fence=fence)
+
+    persistence.renew_command_lease = spy_renew  # type: ignore[method-assign]
+
+    processor = CommandProcessor(
+        persistence,
+        RecordingPublisher(),
+        _Runtime(persistence, _Adapter()),  # type: ignore[arg-type]
+    )
+    processor._worker_id = "worker-1"
+
+    # Unfenced slot passes fence=None.
+    await processor.renew_command_lease(command)
+    assert recorded_fences == [None]
+
+    # Fenced slot passes the integer fence.
+    from talktoharnesses.application.persistence_types import ConversationLease
+
+    persistence.ownership[cid] = ConversationLease(
+        worker_id="worker-1",
+        fence=7,
+        expires_at=datetime.now(UTC) + timedelta(seconds=60),
+    )
+    processor.set_fence(cid, 7)
+    await processor.renew_command_lease(command)
+    assert recorded_fences == [None, 7]
+
+    # Once the fence is lost, renew_command_lease fails closed with STALE_OWNER
+    # without issuing an unfenced persistence renewal.
+    processor._lose_fence(cid)
+    with pytest.raises(DomainError) as exc_info:
+        await processor.renew_command_lease(command)
+    assert exc_info.value.code is ErrorCode.STALE_OWNER
+    assert recorded_fences == [None, 7]
+
+
+@pytest.mark.asyncio
+async def test_spawn_lease_keepalive_cancels_parent_when_fence_is_lost() -> None:
+    now, state = _bound_state()
+    cid = state.conversation.id
+    persistence = MemoryPersistence()
+    persistence.seed(state)
+    command = Command(
+        conversation_id=cid,
+        kind=CommandKind.INTERRUPT,
+        status=CommandStatus.CLAIMED,
+        idempotency_key="lease-keepalive-1",
+        payload=InterruptPayload(),
+        created_at=now,
+        worker_id="worker-1",
+        attempts=1,
+        lease_expires_at=now + timedelta(seconds=30),
+    )
+    persistence.commands[command.id] = command
+
+    from talktoharnesses.application.persistence_types import ConversationLease
+
+    persistence.ownership[cid] = ConversationLease(
+        worker_id="worker-1",
+        fence=7,
+        expires_at=datetime.now(UTC) + timedelta(seconds=60),
+    )
+
+    first_tick = asyncio.Event()
+    recorded_fences: list[int | None] = []
+    original_renew = persistence.renew_command_lease
+
+    async def spy_renew(
+        command_id: UUID,
+        worker_id: str,
+        *,
+        lease_duration: float,
+        fence: int | None = None,
+    ) -> None:
+        recorded_fences.append(fence)
+        await original_renew(command_id, worker_id, lease_duration=lease_duration, fence=fence)
+        first_tick.set()
+
+    persistence.renew_command_lease = spy_renew  # type: ignore[method-assign]
+
+    processor = CommandProcessor(
+        persistence,
+        RecordingPublisher(),
+        _Runtime(persistence, _Adapter()),  # type: ignore[arg-type]
+        lease_seconds=0.03,
+    )
+    processor._worker_id = "worker-1"
+    processor.set_fence(cid, 7)
+
+    parent_cancelled = False
+
+    async def delivery_task() -> None:
+        nonlocal parent_cancelled
+        lease_task = processor.spawn_lease_keepalive(command)
+        assert lease_task is not None
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            parent_cancelled = True
+            raise
+        finally:
+            await processor.cancel_lease_keepalive(lease_task)
+
+    parent = asyncio.create_task(delivery_task())
+    await asyncio.wait_for(first_tick.wait(), timeout=2)
+    assert recorded_fences == [7]
+
+    processor._lose_fence(cid)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(parent, timeout=2)
+    assert parent_cancelled is True
+    assert recorded_fences == [7]

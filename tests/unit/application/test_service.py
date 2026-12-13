@@ -531,7 +531,7 @@ async def test_rule_scopes_are_owner_scoped_before_create_and_replace() -> None:
     )
     await service.create_approval_rule("owner", base)
 
-    with pytest.raises(DomainError):
+    with pytest.raises(DomainError) as exc_info:
         await service.create_approval_rule(
             "owner",
             base.model_copy(
@@ -543,13 +543,26 @@ async def test_rule_scopes_are_owner_scoped_before_create_and_replace() -> None:
                 }
             ),
         )
-    with pytest.raises(DomainError):
+    assert exc_info.value.code is ErrorCode.NOT_FOUND
+    with pytest.raises(DomainError) as missing_exc:
+        await service.create_approval_rule(
+            "owner",
+            base.model_copy(
+                update={
+                    "id": uuid4(),
+                    "scope": ConversationRuleScope(conversation_id=uuid4()),
+                }
+            ),
+        )
+    assert missing_exc.value.code is ErrorCode.NOT_FOUND
+    with pytest.raises(DomainError) as harness_exc:
         await service.replace_approval_rule(
             "owner",
             base.model_copy(
                 update={"scope": HarnessInstanceRuleScope(harness_instance_id=foreign_harness.id)}
             ),
         )
+    assert harness_exc.value.code is ErrorCode.NOT_FOUND
     with pytest.raises(DomainError):
         await service.create_approval_rule(
             "owner",

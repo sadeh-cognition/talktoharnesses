@@ -1534,7 +1534,7 @@ class TalkToHarnessesService:
                 rule.scope.conversation_id, owner_id
             ):
                 raise DomainError(
-                    ErrorCode.INVALID_STATE,
+                    ErrorCode.NOT_FOUND,
                     "conversation not found",
                     details={"conversation_id": str(rule.scope.conversation_id)},
                 )
