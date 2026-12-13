@@ -11,9 +11,7 @@ from uuid import UUID
 from pydantic import Field
 
 from talktoharnesses.application.handoff import HandoffDocument
-from talktoharnesses.domain.enums import (
-    TERMINAL_COMMAND_STATUSES as TERMINAL_COMMAND_STATUSES,
-)
+from talktoharnesses.domain.enums import TERMINAL_COMMAND_STATUSES as TERMINAL_COMMAND_STATUSES
 from talktoharnesses.domain.enums import (
     CommandStatus,
     ObservedDeliveryPhase,

@@ -37,7 +37,9 @@ from talktoharnesses.application.publisher import CommittedEventPublisher
 from talktoharnesses.application.switch_executor import (
     SWITCH_COMMIT_ATTEMPTS as SWITCH_COMMIT_ATTEMPTS,
 )
-from talktoharnesses.application.switch_executor import SwitchCommandExecutor
+from talktoharnesses.application.switch_executor import (
+    SwitchCommandExecutor,
+)
 from talktoharnesses.application.turn_endings import (
     TurnEnding,
     active_turn_outcome_unknown,

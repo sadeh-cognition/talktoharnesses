@@ -114,30 +114,14 @@ from talktoharnesses.domain.turn_summaries import (
 )
 
 from . import harness_store, model_call_store, projection_store, retention_store
-from ._orm import (
-    COMMIT_COLUMNS as _COMMIT_COLUMNS,
-)
-from ._orm import (
-    LEASE_COLUMNS as _LEASE_COLUMNS,
-)
-from ._orm import (
-    MATCHER_ADAPTER as _MATCHER_ADAPTER,
-)
-from ._orm import (
-    SCOPE_ADAPTER as _SCOPE_ADAPTER,
-)
-from ._orm import (
-    dump_json as _json,
-)
-from ._orm import (
-    load_model as _load,
-)
-from ._orm import (
-    locked_aggregates as _locked_aggregates,
-)
-from ._orm import (
-    optimistic_conflict as _conflict,
-)
+from ._orm import COMMIT_COLUMNS as _COMMIT_COLUMNS
+from ._orm import LEASE_COLUMNS as _LEASE_COLUMNS
+from ._orm import MATCHER_ADAPTER as _MATCHER_ADAPTER
+from ._orm import SCOPE_ADAPTER as _SCOPE_ADAPTER
+from ._orm import dump_json as _json
+from ._orm import load_model as _load
+from ._orm import locked_aggregates as _locked_aggregates
+from ._orm import optimistic_conflict as _conflict
 from ._orm import (
     upsert_row,
 )
