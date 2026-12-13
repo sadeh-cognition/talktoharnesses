@@ -227,8 +227,7 @@ class RecoveryExecutor:
                 state.conversation.owner_id,
                 binding.configuration,
                 binding.native_session_id,
-                worker_id=lease.worker_id,
-                fence=lease.fence,
+                lease=lease,
                 expected_binding_kind=binding.kind,
                 previous_launch=binding.launch_snapshot,
             )
@@ -263,8 +262,7 @@ class RecoveryExecutor:
             state.conversation.owner_id,
             target.binding.configuration,
             target.cursor,
-            worker_id=lease.worker_id,
-            fence=lease.fence,
+            lease=lease,
         )
         if reattached is Reattach.ADOPTED:
             await self.adopt_recovered_runtime(
@@ -345,8 +343,7 @@ class RecoveryExecutor:
             binding.id,
             binding.configuration,
             handoff_text,
-            worker_id=lease.worker_id,
-            fence=lease.fence,
+            lease=lease,
         )
         self._pending_handoffs.pop(conversation_id, None)
         if fallback is None:

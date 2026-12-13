@@ -386,31 +386,9 @@ class BaseAcpSessionNormalizer:
     def _decode_tool_content(self, content: object) -> str:
         return content if isinstance(content, str) else ""
 
-    def _apply_tool_output(
-        self,
-        events: list[HarnessEvent],
-        turn_id: UUID,
-        state: ToolCallState,
-        content: str,
-    ) -> None:
+    def _tool_output_delta(self, state: ToolCallState, content: str) -> str:
         state.output += content
-        state.sequence += 1
-        events.append(
-            ToolOutputDeltaPayload(
-                turn_id=turn_id,
-                tool_id=state.id,
-                sequence=state.sequence,
-                text=content,
-            )
-        )
-
-    def _flush_tool_output(
-        self,
-        events: list[HarnessEvent],
-        turn_id: UUID,
-        state: ToolCallState,
-    ) -> None:
-        return None
+        return content
 
     def _emit_tool_delta(
         self,
@@ -453,10 +431,10 @@ class BaseAcpSessionNormalizer:
         status = update.get("status")
         content = self._decode_tool_content(update.get("content"))
         if content:
-            self._apply_tool_output(events, turn_id, state, content)
+            self._emit_tool_delta(events, turn_id, state, self._tool_output_delta(state, content))
         terminal = status in ("completed", "success", "failed", "error")
         if terminal:
-            self._flush_tool_output(events, turn_id, state)
+            self._emit_tool_delta(events, turn_id, state, None)
         full = self._redact(state.output) if terminal else ""
         if status in ("completed", "success"):
             tail = limit_tool_output_tail(full)

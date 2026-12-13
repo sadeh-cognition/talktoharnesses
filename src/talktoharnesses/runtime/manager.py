@@ -280,8 +280,7 @@ class RuntimeManager:
         configuration: HarnessConfiguration,
         native_session_id: str,
         *,
-        worker_id: str,
-        fence: int,
+        lease: WorkerFence,
         expected_binding_kind: HarnessKind,
         previous_launch: LaunchSnapshot | None,
         adapter_version: str = "0",
@@ -303,8 +302,7 @@ class RuntimeManager:
                 owner_id=owner_id,
                 configuration=configuration,
                 native_session_id=native_session_id,
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
                 previous_launch=previous_launch,
                 adapter_version=adapter_version,
             )
@@ -344,8 +342,7 @@ class RuntimeManager:
         owner_id: str,
         configuration: HarnessConfiguration,
         native_session_id: str,
-        worker_id: str,
-        fence: int,
+        lease: WorkerFence,
         previous_launch: LaunchSnapshot | None,
         adapter_version: str,
     ) -> tuple[ManagedRuntime, RecoveryReasonCode]:
@@ -397,7 +394,6 @@ class RuntimeManager:
             else RecoveryReasonCode.EXECUTABLE_CHANGED
         )
 
-        lease = WorkerFence(worker_id=worker_id, fence=fence)
         process_id = uuid4()
         process_record = ProcessRecord(
             id=process_id,
@@ -543,8 +539,7 @@ class RuntimeManager:
         configuration: HarnessConfiguration,
         handoff_text: str,
         *,
-        worker_id: str,
-        fence: int,
+        lease: WorkerFence,
     ) -> tuple[ManagedRuntime, SessionUsageTotals | None] | None:
         """Start/seed a candidate for recovery fallback; caller commits rotation.
 
@@ -553,7 +548,6 @@ class RuntimeManager:
         lease, no free slot: :func:`not_attempted`) rejects nothing: its error
         is raised, and recovery tries again.
         """
-        lease = WorkerFence(worker_id=worker_id, fence=fence)
         try:
             candidate = await self.start_candidate(
                 conversation_id=conversation_id,

@@ -11,7 +11,6 @@ from uuid import UUID
 from tth_types.enums import FileOperation
 from tth_types.events import (
     AssistantMessageCompletedPayload,
-    HarnessEvent,
     TurnFailedPayload,
 )
 from tth_types.harness import (
@@ -64,27 +63,13 @@ class AcpSessionNormalizer(BaseAcpSessionNormalizer):
     def _decode_tool_content(self, content: object) -> str:
         return _tool_content_text(content)
 
-    def _apply_tool_output(
-        self,
-        events: list[HarnessEvent],
-        turn_id: UUID,
-        state: ToolCallState,
-        content: str,
-    ) -> None:
+    def _tool_output_delta(self, state: ToolCallState, content: str) -> str:
         # An ACP tool_call_update's content replaces the call's content, so
         # each one carries the whole output so far; only what extends the
         # output already reported is a delta.
         prev = state.output
         state.output = content
-        self._emit_tool_delta(events, turn_id, state, content[_overlap(prev, content) :])
-
-    def _flush_tool_output(
-        self,
-        events: list[HarnessEvent],
-        turn_id: UUID,
-        state: ToolCallState,
-    ) -> None:
-        self._emit_tool_delta(events, turn_id, state, None)
+        return content[_overlap(prev, content) :]
 
     def _normalize_usage_input_tokens(
         self, input_tokens: int | None, cached_input_tokens: int | None

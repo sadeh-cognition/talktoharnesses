@@ -378,7 +378,7 @@ async def test_apply_native_resume_success() -> None:
     runtime.resume_for_recovery.assert_awaited_once()
     resume_await = runtime.resume_for_recovery.await_args
     assert resume_await is not None
-    assert resume_await.kwargs["fence"] == fence
+    assert resume_await.kwargs["lease"].fence == fence
     assert cid in coordinator.owned_fences
     # Live work without a turn in flight stays delivered after the resume.
     assert persistence.states[cid].commands[command_id].status is CommandStatus.DELIVERED
