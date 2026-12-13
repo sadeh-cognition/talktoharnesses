@@ -1272,7 +1272,7 @@ async def test_a_batch_refused_for_a_lost_lease_lets_go_of_the_turn() -> None:
     assert publisher.events == []
     assert persistence.states[conversation_id].active_turn is not None
     with pytest.raises(DomainError) as exc:
-        processor.fence_kwargs(conversation_id)
+        processor.worker_fence(conversation_id)
     assert exc.value.code is ErrorCode.STALE_OWNER
 
 
@@ -1337,7 +1337,7 @@ async def test_letting_go_of_everything_stops_pumps_without_writing() -> None:
     # The caller lets go of the runtimes; the pump's end closed nothing.
     assert runtime.managed is not None and runtime.let_go_reasons == []
     with pytest.raises(DomainError) as exc:
-        processor.fence_kwargs(conversation_id)
+        processor.worker_fence(conversation_id)
     assert exc.value.code is ErrorCode.STALE_OWNER
 
 
@@ -1367,15 +1367,17 @@ async def test_stale_owner_cancels_sibling_tasks_and_refuses_unfenced_writes() -
 
     assert task.cancelled()
     with pytest.raises(DomainError) as exc:
-        processor.fence_kwargs(conversation_id)
+        processor.worker_fence(conversation_id)
     assert exc.value.code is ErrorCode.STALE_OWNER
 
     # A fresh claim installs a new fence and lifts the refusal.
+    from talktoharnesses.application.persistence import WorkerFence
+
     processor.set_fence(conversation_id, 8)
-    assert processor.fence_kwargs(conversation_id) == {
-        "worker_id": "worker-1",
-        "fence": 8,
-    }
+    assert processor.worker_fence(conversation_id) == WorkerFence(
+        worker_id="worker-1",
+        fence=8,
+    )
     await processor.stop()
 
 

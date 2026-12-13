@@ -265,3 +265,46 @@ def test_conversation_state_invariants_and_legacy_idle_reap_field() -> None:
         ConversationState.model_validate(
             {**base.model_dump(), "queued_turn": None, "queued_user_text": "orphan"}
         )
+
+
+def test_approval_rule_input_accepts_uuid_dict_string_dict_and_models() -> None:
+    from talktoharnesses.domain.approval_rules import (
+        ApprovalRuleInput,
+        ConversationRuleScope,
+        ExactArgvMatcher,
+    )
+    from talktoharnesses.domain.enums import ApprovalRuleDecision
+
+    conversation_id = uuid4()
+
+    # 1. Python dict containing a UUID instance (previously broke json.dumps).
+    from_uuid_dict = ApprovalRuleInput.model_validate(
+        {
+            "decision": ApprovalRuleDecision.ALLOW,
+            "scope": {"kind": "conversation", "conversation_id": conversation_id},
+            "matcher": {"kind": "exact_argv", "argv": ["git", "status"]},
+        }
+    )
+    assert from_uuid_dict.scope == ConversationRuleScope(conversation_id=conversation_id)
+    assert from_uuid_dict.matcher == ExactArgvMatcher(argv=("git", "status"))
+
+    # 2. JSON-string UUID dict.
+    from_str_dict = ApprovalRuleInput.model_validate(
+        {
+            "decision": ApprovalRuleDecision.ALLOW,
+            "scope": {"kind": "conversation", "conversation_id": str(conversation_id)},
+            "matcher": {"kind": "exact_argv", "argv": ("git", "status")},
+        }
+    )
+    assert from_str_dict == from_uuid_dict
+
+    # 3. Already-constructed BaseModel scope and matcher instances.
+    scope_model = ConversationRuleScope(conversation_id=conversation_id)
+    matcher_model = ExactArgvMatcher(argv=("git", "status"))
+    from_models = ApprovalRuleInput(
+        decision=ApprovalRuleDecision.ALLOW,
+        scope=scope_model,
+        matcher=matcher_model,
+    )
+    assert from_models.scope is scope_model
+    assert from_models.matcher is matcher_model

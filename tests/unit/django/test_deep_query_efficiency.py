@@ -15,7 +15,7 @@ from django.test.utils import CaptureQueriesContext
 from tests.phase8_fixtures import NOW, commit_turn, idle_state
 from tests.unit.django.test_materialize import _commit, _running_turn
 
-from talktoharnesses.application.persistence import DryRunCounts
+from talktoharnesses.application.persistence import DryRunCounts, WorkerFence
 from talktoharnesses.django.models import (
     ActivityRecord,
     CommandRecord,
@@ -33,6 +33,11 @@ from talktoharnesses.domain.enums import (
     HarnessKind,
     InteractionKind,
     InteractionStatus,
+    ObservedDeliveryPhase,
+    RecoveryAction,
+    RecoveryReasonCode,
+    RecoveryResultCode,
+    RecoveryTrigger,
     TurnStatus,
 )
 from talktoharnesses.domain.errors import DomainError
@@ -728,8 +733,7 @@ def test_command_lease_extension_uses_db_clock() -> None:
                 "lease_expires_at": stale_past,
             }
         ),
-        worker_id="w-clock",
-        fence=claimed[0].fence,
+        lease=WorkerFence(worker_id="w-clock", fence=claimed[0].fence),
         lease_duration=60.0,
     )
     assert updated.lease_expires_at is not None
@@ -783,14 +787,13 @@ def test_recovery_batch_ignores_historical_cancelled_answers_not_in_events() -> 
             attempt_id=None,
             command_id=None,
             turn_id=None,
-            trigger="takeover",
-            observed_delivery_phase="idle",
-            action="noop",
-            result="completed",
-            reason_code="none",
+            trigger=RecoveryTrigger.TAKEOVER,
+            observed_delivery_phase=ObservedDeliveryPhase.NONE,
+            action=RecoveryAction.NO_ACTION,
+            result=RecoveryResultCode.NO_ACTION,
+            reason_code=RecoveryReasonCode.NO_ACTION,
             completed_at=NOW,
-            worker_id="w-rec",
-            fence=1,
+            lease=WorkerFence(worker_id="w-rec", fence=1),
         )
 
     assert not any('"talktoharnesses_interaction_answer"' in sql for sql in _statements(queries))

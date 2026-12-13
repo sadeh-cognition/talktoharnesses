@@ -60,6 +60,7 @@ from talktoharnesses.gateway.routes import (
 def test_blocks_compound_and_wrapped_commands(command: str) -> None:
     decision = check_command(CommandCheck(command=command, cwd="/repo"))
     assert not decision.allowed and decision.reason
+    assert "agentbahn" not in decision.reason.lower()
 
 
 @pytest.mark.parametrize(

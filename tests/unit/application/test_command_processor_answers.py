@@ -20,6 +20,7 @@ from tests.unit.application.interaction_support import (
 from talktoharnesses.application.command_processor import CommandProcessor
 from talktoharnesses.application.faults import FaultPoint
 from talktoharnesses.application.interaction_broker import InteractionBroker
+from talktoharnesses.application.persistence import WorkerFence
 from talktoharnesses.application.turn_endings import active_turn_outcome_unknown
 from talktoharnesses.application.worker_coordinator import WorkerCoordinator
 from talktoharnesses.domain import (
@@ -172,8 +173,7 @@ class _AnswerFailurePersistence(MemoryPersistence):
         events: Sequence[ConversationEvent],
         commands: Sequence[Command] = (),
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
         lease_duration: float | None = None,
     ) -> Sequence[ConversationEvent]:
         committed = await super().commit_turn_batch(
@@ -182,8 +182,7 @@ class _AnswerFailurePersistence(MemoryPersistence):
             state,
             events,
             commands,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
             lease_duration=lease_duration,
         )
         if any(
@@ -341,7 +340,7 @@ async def test_ownership_loss_joins_blocked_retirement_without_stale_writes(sour
         assert processor.active_command_tasks[command.id] is answer_task
         assert processor._lock_for(cid).locked()
         with pytest.raises(DomainError) as excinfo:
-            processor.fence_kwargs(cid)
+            processor.worker_fence(cid)
         assert excinfo.value.code is ErrorCode.STALE_OWNER
 
         runtime.allow_retirement.set()

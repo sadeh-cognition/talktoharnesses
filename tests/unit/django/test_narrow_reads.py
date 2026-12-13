@@ -14,6 +14,7 @@ from django.test.utils import CaptureQueriesContext
 from tests.phase8_fixtures import NOW, commit_turn, idle_state
 from tests.unit.django.test_materialize import _commit, _running_turn
 
+from talktoharnesses.application.persistence import WorkerFence
 from talktoharnesses.django.models import ConversationAggregate
 from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.domain.events import ReasoningStartedPayload
@@ -157,8 +158,7 @@ def test_subsecond_lease_acquired_by_db_now_passes_fenced_commit() -> None:
         state.conversation.version,
         next_state,
         events,
-        worker_id="w-subsec",
-        fence=fence,
+        lease=WorkerFence(worker_id="w-subsec", fence=fence),
     )
 
 

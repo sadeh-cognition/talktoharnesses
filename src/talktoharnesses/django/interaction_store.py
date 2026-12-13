@@ -64,7 +64,7 @@ from talktoharnesses.domain.models import (
 )
 from talktoharnesses.domain.transitions import ConversationState, submit_interaction_answer
 
-RequireOwnerFn = Callable[[ConversationAggregate, str | None, int | None], None]
+RequireOwnerFn = Callable[[ConversationAggregate, WorkerFence | None], None]
 
 
 class CommitBatchFn(Protocol):
@@ -77,8 +77,7 @@ class CommitBatchFn(Protocol):
         state: ConversationState,
         events: Sequence[ConversationEvent],
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
         locked_row: ConversationAggregate | None = None,
         interaction_meta: InteractionProjectionMeta | None = None,
     ) -> Sequence[ConversationEvent]: ...
@@ -230,11 +229,7 @@ def _lock_interaction_for_resolution(
     )
     if row is None:
         raise not_found("conversation")
-    require_owner(
-        row,
-        lease.worker_id if lease is not None else None,
-        lease.fence if lease is not None else None,
-    )
+    require_owner(row, lease)
     existing_data = (
         InteractionAnswerRecord.objects.filter(interaction_id=interaction_id)
         .values_list("data", flat=True)
@@ -330,14 +325,12 @@ def _resolve_automatic_policy(
     if locked.row.version != expected_version:
         raise optimistic_conflict(expected_version, locked.row.version)
 
-    lease = command.lease
     commit_batch(
         conversation_id,
         expected_version,
         state,
         events,
-        worker_id=lease.worker_id if lease is not None else None,
-        fence=lease.fence if lease is not None else None,
+        lease=command.lease,
         locked_row=locked.row,
         interaction_meta=InteractionProjectionMeta(
             interaction_id=interaction_id,
@@ -438,15 +431,13 @@ def _commit_explicit_interaction_resolution(
                 raise not_found("approval rule")
             live_rule = rule_domain_from_row(rule_row)
 
-    lease = command.lease
     if command.events:
         commit_batch(
             conversation_id,
             command.expected_version,
             command.state,
             command.events,
-            worker_id=lease.worker_id if lease is not None else None,
-            fence=lease.fence if lease is not None else None,
+            lease=command.lease,
             locked_row=locked.row,
         )
 

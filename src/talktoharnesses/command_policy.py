@@ -93,7 +93,7 @@ def _reason(words: list[str], cwd: str, rules: tuple[CommandRule, ...]) -> str |
     if argv[0] in _DENIED_PROGRAMS:
         return "Privilege and mount commands are blocked."
     if any(tuple(argv[: len(prefix)]) == prefix for prefix in _PUBLISH):
-        return "Publication must run through Agentbahn's host publication step."
+        return "Direct publication commands are blocked by sandbox policy."
     if argv[:2] == ["git", "reset"] and "--hard" in argv[2:]:
         return "git reset --hard is blocked."
     if argv[:2] == ["git", "clean"] and any(

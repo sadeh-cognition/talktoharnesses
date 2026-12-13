@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 from uuid import UUID
 
 from talktoharnesses.application.observability import get_observability
-from talktoharnesses.application.persistence import Persistence
+from talktoharnesses.application.persistence import Persistence, WorkerFence
 from talktoharnesses.domain import DomainError, ErrorCode, append_events
 from talktoharnesses.domain.events import (
     EventPayload,
@@ -88,16 +88,14 @@ class WorkspaceSetupRecorder:
         *,
         conversation_id: UUID,
         binding_id: UUID,
-        worker_id: str | None,
-        fence: int | None,
+        lease: WorkerFence | None,
         refresh: Callable[[], Awaitable[ConversationState]],
     ) -> None:
         self._persistence = persistence
         self._clock = clock
         self._conversation_id = conversation_id
         self._binding_id = binding_id
-        self._worker_id = worker_id
-        self._fence = fence
+        self._lease = lease
         # Reads the conversation the way the opening path does (owner-scoped
         # for client starts, worker-scoped for recovery).
         self._refresh = refresh
@@ -193,8 +191,7 @@ class WorkspaceSetupRecorder:
                     None,
                     None,
                     events,
-                    worker_id=self._worker_id,
-                    fence=self._fence,
+                    lease=self._lease,
                 )
             except DomainError as exc:
                 if exc.code is ErrorCode.OPTIMISTIC_CONFLICT:

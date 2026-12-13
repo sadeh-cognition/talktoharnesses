@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from tests.runtime.memory_persistence import MemoryPersistence
 
-from talktoharnesses.application.persistence_types import ConversationLease
+from talktoharnesses.application.persistence_types import ConversationLease, WorkerFence
 from talktoharnesses.domain.enums import (
     CommandKind,
     CommandStatus,
@@ -103,7 +103,9 @@ async def test_stale_fence_rejected_after_takeover() -> None:
         }
     )
     with pytest.raises(DomainError) as exc:
-        await persistence.update_command(stale, worker_id="worker-a", fence=fence_a)
+        await persistence.update_command(
+            stale, lease=WorkerFence(worker_id="worker-a", fence=fence_a)
+        )
     assert exc.value.code is ErrorCode.STALE_OWNER
 
     with pytest.raises(DomainError) as exc2:
@@ -113,8 +115,7 @@ async def test_stale_fence_rejected_after_takeover() -> None:
             state,
             (),
             (),
-            worker_id="worker-a",
-            fence=fence_a,
+            lease=WorkerFence(worker_id="worker-a", fence=fence_a),
         )
     assert exc2.value.code is ErrorCode.STALE_OWNER
 
@@ -138,8 +139,7 @@ async def test_second_worker_cannot_claim_live_owned_conversation() -> None:
     )
     await persistence.update_command(
         released,
-        worker_id="worker-a",
-        fence=claimed_a[0].fence,
+        lease=WorkerFence(worker_id="worker-a", fence=claimed_a[0].fence),
     )
     persistence.accepted_queue.append(command.id)
 

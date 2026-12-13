@@ -149,14 +149,6 @@ class WorkerFence:
     worker_id: str
     fence: int
 
-    @classmethod
-    def from_optional(cls, worker_id: str | None, fence: int | None) -> WorkerFence | None:
-        if worker_id is None and fence is None:
-            return None
-        if worker_id is None or fence is None:
-            raise ValueError("worker_id and fence must both be set or both be None")
-        return cls(worker_id=worker_id, fence=fence)
-
 
 class LeaseStatus(Enum):
     UNOWNED = "unowned"

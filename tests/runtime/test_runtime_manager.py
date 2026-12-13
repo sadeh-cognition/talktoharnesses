@@ -2637,3 +2637,95 @@ async def test_letting_go_detaches_a_turn_in_flight_and_closes_an_idle_session(
     # Letting go of a conversation that has no runtime is a no-op.
     await mgr.split_sessions.let_go(cid, reason="lease_lost")
     await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_force_phase_forces_runtime_already_in_closing_phase(
+    workdir: Path, now: datetime
+) -> None:
+    """A runtime stuck in CLOSING when graceful shutdown times out is still force-closed."""
+    from talktoharnesses.runtime.managed_runtime import RuntimePhase
+
+    store = MemoryPersistence()
+    state = make_state(now=now, workdir=workdir)
+    store.seed(state)
+    assert state.binding is not None
+
+    terminated: list[str | None] = []
+
+    async def terminate(reason: str | None) -> None:
+        terminated.append(reason)
+
+    adapter = _RemoteFakeAdapter()
+    adapter.process_handle = RemoteProcessHandle(pid=5151, terminate=terminate)
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.OPENCODE, lambda: adapter)
+    manager = RuntimeManager(
+        store,
+        registry,
+        policy=RuntimePolicy(idle_reap=60, shutdown_budget=2, graceful_close_timeout=0.5),
+    )
+    await manager.start(
+        conversation_id=state.conversation.id,
+        owner_id="owner-1",
+        configuration=state.binding.configuration,
+    )
+    managed = manager._runtimes[state.conversation.id]
+    # Simulate graceful close having transitioned ACTIVE -> CLOSING before timing out.
+    assert managed.begin_close() is True
+    assert managed.phase is RuntimePhase.CLOSING
+
+    await manager._force_all(asyncio.get_running_loop().time() + 1.0)
+
+    assert terminated[0] == "shutdown"
+    assert managed.process is not None and managed.process.forced_reason == "shutdown"
+    assert managed.phase is RuntimePhase.CLOSED
+    assert managed.terminal_persisted is True
+    assert manager.live_runtime_count() == 0
+    types = [event.type for event in store.events[state.conversation.id]]
+    assert types.count("process_forced_termination") == 1
+    assert types.count("session_closed") == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_force_phase_skips_runtime_already_closed_idempotently(
+    workdir: Path, now: datetime
+) -> None:
+    """A runtime already in CLOSED is skipped by _force_all without duplicate teardown."""
+    from talktoharnesses.runtime.managed_runtime import RuntimePhase
+
+    store = MemoryPersistence()
+    state = make_state(now=now, workdir=workdir)
+    store.seed(state)
+    assert state.binding is not None
+
+    terminated: list[str | None] = []
+
+    async def terminate(reason: str | None) -> None:
+        terminated.append(reason)
+
+    adapter = _RemoteFakeAdapter()
+    adapter.process_handle = RemoteProcessHandle(pid=5252, terminate=terminate)
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.OPENCODE, lambda: adapter)
+    manager = RuntimeManager(
+        store,
+        registry,
+        policy=RuntimePolicy(idle_reap=60, shutdown_budget=2, graceful_close_timeout=0.5),
+    )
+    await manager.start(
+        conversation_id=state.conversation.id,
+        owner_id="owner-1",
+        configuration=state.binding.configuration,
+    )
+    managed = manager._runtimes[state.conversation.id]
+    assert managed.mark_closed() is True
+    assert managed.phase is RuntimePhase.CLOSED
+    events_before = list(store.events[state.conversation.id])
+
+    await manager._force_all(asyncio.get_running_loop().time() + 1.0)
+
+    assert terminated == []
+    assert managed.phase is RuntimePhase.CLOSED
+    assert store.events[state.conversation.id] == events_before
+    assert manager.live_runtime_count() == 0

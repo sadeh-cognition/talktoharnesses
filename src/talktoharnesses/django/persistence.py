@@ -636,7 +636,9 @@ class DjangoPersistence:
         if row is None:
             raise DomainError(ErrorCode.INVALID_STATE, "command lease not found for worker")
         if fence is not None:
-            self._require_conversation_owner(row.conversation_id, worker_id, fence)
+            self._require_conversation_owner(
+                row.conversation_id, WorkerFence(worker_id=worker_id, fence=fence)
+            )
         expires_at = _db_datetime(getattr(row, "db_now", None)) + timedelta(seconds=lease_duration)
         command = _load(Command, row.data).model_copy(update={"lease_expires_at": expires_at})
         CommandRecord.objects.filter(
@@ -650,8 +652,7 @@ class DjangoPersistence:
         self,
         command: Command,
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
         lease_duration: float | None = None,
     ) -> Command: ...
 
@@ -659,13 +660,12 @@ class DjangoPersistence:
     def _update_command(
         self,
         command: Command,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
         lease_duration: float | None = None,
     ) -> Command:
         row: ConversationAggregate | None = None
-        if worker_id is not None or fence is not None:
-            row = self._require_conversation_owner(command.conversation_id, worker_id, fence)
+        if lease is not None:
+            row = self._require_conversation_owner(command.conversation_id, lease)
         if lease_duration is not None:
             db_now = getattr(row, "db_now", None) if row is not None else None
             now = _db_datetime(db_now) if db_now is not None else _db_now()
@@ -681,8 +681,7 @@ class DjangoPersistence:
         state: ConversationState,
         events: Sequence[ConversationEvent],
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
         return await self.commit_turn_batch(
             conversation_id,
@@ -690,8 +689,7 @@ class DjangoPersistence:
             state,
             events,
             (),
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
 
     @_db_thread
@@ -703,8 +701,7 @@ class DjangoPersistence:
         events: Sequence[ConversationEvent],
         commands: Sequence[Command] = (),
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
         lease_duration: float | None = None,
     ) -> Sequence[ConversationEvent]: ...
 
@@ -716,8 +713,7 @@ class DjangoPersistence:
         state: ConversationState,
         events: Sequence[ConversationEvent],
         commands: Sequence[Command] = (),
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
         lease_duration: float | None = None,
     ) -> Sequence[ConversationEvent]:
         locked_row: ConversationAggregate | None = None
@@ -739,8 +735,7 @@ class DjangoPersistence:
             expected_version,
             state,
             events,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
             locked_row=locked_row,
         )
         self._settle_commands(commands)
@@ -756,8 +751,7 @@ class DjangoPersistence:
         launch_history_entry: LaunchSnapshot | None,
         events: Sequence[ConversationEvent],
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]: ...
 
     @transaction.atomic
@@ -769,8 +763,7 @@ class DjangoPersistence:
         process: ProcessRecord | None,
         launch_history_entry: LaunchSnapshot | None,
         events: Sequence[ConversationEvent],
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
         return self._commit_batch(
             conversation_id,
@@ -779,8 +772,7 @@ class DjangoPersistence:
             events,
             process=process,
             launch_history_entry=launch_history_entry,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
 
     def _lock_aggregate_for_commit(
@@ -789,8 +781,7 @@ class DjangoPersistence:
         expected_version: int,
         state: ConversationState,
         events: Sequence[ConversationEvent],
-        worker_id: str | None,
-        fence: int | None,
+        lease: WorkerFence | None,
         locked_row: ConversationAggregate | None = None,
     ) -> ConversationAggregate:
         """Lock the aggregate row and run every optimistic-concurrency check.
@@ -805,7 +796,7 @@ class DjangoPersistence:
         )
         if row is None:
             raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
-        self._require_owner_on_row(row, worker_id, fence)
+        self._require_owner_on_row(row, lease)
         if row.version != expected_version:
             raise _conflict(expected_version, row.version)
         if state.conversation.id != conversation_id:
@@ -829,8 +820,7 @@ class DjangoPersistence:
         commands: Sequence[Command] = (),
         process: ProcessRecord | None = None,
         launch_history_entry: LaunchSnapshot | None = None,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
         locked_row: ConversationAggregate | None = None,
         interaction_meta: InteractionProjectionMeta | None = None,
     ) -> Sequence[ConversationEvent]:
@@ -841,7 +831,7 @@ class DjangoPersistence:
         ``locked_row`` is the aggregate row when the caller locked it already.
         """
         row = self._lock_aggregate_for_commit(
-            conversation_id, expected_version, state, events, worker_id, fence, locked_row
+            conversation_id, expected_version, state, events, lease, locked_row
         )
         self._store_aggregate(row, state)
         _store_process_and_launch(conversation_id, process, launch_history_entry)
@@ -907,8 +897,7 @@ class DjangoPersistence:
         interaction_id: UUID,
         provider_correlation: dict[str, str] | None = None,
         request_event_sequence: int,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]: ...
 
     @transaction.atomic
@@ -922,8 +911,7 @@ class DjangoPersistence:
         interaction_id: UUID,
         provider_correlation: dict[str, str] | None = None,
         request_event_sequence: int,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
         from talktoharnesses.django.materialize import InteractionProjectionMeta
 
@@ -932,8 +920,7 @@ class DjangoPersistence:
             expected_version,
             state,
             events,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
             interaction_meta=InteractionProjectionMeta(
                 interaction_id=interaction_id,
                 provider_correlation=provider_correlation or {},
@@ -973,8 +960,7 @@ class DjangoPersistence:
         *,
         expected_version: int,
         state: ConversationState,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Command: ...
 
     @transaction.atomic
@@ -986,8 +972,7 @@ class DjangoPersistence:
         command: Command,
         expected_version: int,
         state: ConversationState,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Command:
         answer_row = (
             InteractionAnswerRecord.objects.select_for_update()
@@ -1014,7 +999,7 @@ class DjangoPersistence:
         )
         if row is None:
             raise not_found("conversation")
-        self._require_owner_on_row(row, worker_id, fence)
+        self._require_owner_on_row(row, lease)
         current_state = _load(ConversationState, row.state)
         _upsert_command_rows(conversation_id, (command,))
         InteractionAnswerRecord.objects.filter(interaction_id=interaction_id).update(
@@ -1623,8 +1608,7 @@ class DjangoPersistence:
         command: Command,
         process: ProcessRecord | None = None,
         launch_history_entry: LaunchSnapshot | None = None,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]: ...
 
     @transaction.atomic
@@ -1637,8 +1621,7 @@ class DjangoPersistence:
         command: Command,
         process: ProcessRecord | None = None,
         launch_history_entry: LaunchSnapshot | None = None,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
         # Binding history follows ``state.binding``: projection materialization
         # closes the previous active row and writes the accepted candidate's.
@@ -1649,8 +1632,7 @@ class DjangoPersistence:
             process,
             launch_history_entry,
             events,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
         self._settle_commands((command,))
         return committed
@@ -1663,8 +1645,7 @@ class DjangoPersistence:
         events: Sequence[ConversationEvent],
         *,
         command: Command,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
         # The unchanged current binding is re-synced, never closed or replaced.
         return await self.commit_turn_batch(
@@ -1673,8 +1654,7 @@ class DjangoPersistence:
             state,
             events,
             (command,),
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
 
     def _settle_commands(self, commands: Sequence[Command]) -> tuple[Command, ...]:
@@ -1800,8 +1780,7 @@ class DjangoPersistence:
         session_model: str | None,
         launch_snapshot: LaunchSnapshot | None,
         session_usage: SessionUsageTotals | None = None,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> None:
         await sync_to_async(self._commit_session_rotation, thread_sensitive=True)(
             conversation_id,
@@ -1810,8 +1789,7 @@ class DjangoPersistence:
             session_model,
             launch_snapshot,
             session_usage,
-            worker_id,
-            fence,
+            lease,
         )
 
     @transaction.atomic
@@ -1823,12 +1801,9 @@ class DjangoPersistence:
         session_model: str | None,
         launch_snapshot: LaunchSnapshot | None,
         session_usage: SessionUsageTotals | None = None,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> None:
-        row, state = self._lock_for_binding_update(
-            conversation_id, expected_version, worker_id=worker_id, fence=fence
-        )
+        row, state = self._lock_for_binding_update(conversation_id, expected_version, lease=lease)
         assert state.binding is not None
         binding = state.binding.model_copy(
             update={
@@ -1855,11 +1830,10 @@ class DjangoPersistence:
         conversation_id: UUID,
         expected_version: int,
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> None:
         await sync_to_async(self._commit_rotation_requires_recreation, thread_sensitive=True)(
-            conversation_id, expected_version, worker_id, fence
+            conversation_id, expected_version, lease
         )
 
     @transaction.atomic
@@ -1867,12 +1841,9 @@ class DjangoPersistence:
         self,
         conversation_id: UUID,
         expected_version: int,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> None:
-        row, state = self._lock_for_binding_update(
-            conversation_id, expected_version, worker_id=worker_id, fence=fence
-        )
+        row, state = self._lock_for_binding_update(conversation_id, expected_version, lease=lease)
         marked = mark_requires_recreation(state, now=datetime.now(UTC))
         self._store_binding_update(row, marked.state)
 
@@ -1881,13 +1852,12 @@ class DjangoPersistence:
         conversation_id: UUID,
         expected_version: int,
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> tuple[ConversationAggregate, ConversationState]:
         row = _locked_aggregates().filter(conversation_id=conversation_id).first()
         if row is None:
             raise not_found("conversation")
-        self._require_owner_on_row(row, worker_id, fence)
+        self._require_owner_on_row(row, lease)
         if row.version != expected_version:
             raise _conflict(expected_version, row.version)
         state = _load(ConversationState, row.state)
@@ -1989,13 +1959,8 @@ class DjangoPersistence:
     def _require_owner_on_row(
         self,
         row: ConversationAggregate,
-        worker_id: str | None,
-        fence: int | None,
+        required: WorkerFence | None,
     ) -> None:
-        try:
-            required = WorkerFence.from_optional(worker_id, fence)
-        except ValueError as exc:
-            raise _stale_owner(conversation_id=row.conversation_id) from exc
         if required is None:
             return
         # Rows from ``_locked_aggregates`` carry the clock of their own read.
@@ -2012,13 +1977,12 @@ class DjangoPersistence:
     def _require_conversation_owner(
         self,
         conversation_id: UUID,
-        worker_id: str | None,
-        fence: int | None,
+        lease: WorkerFence | None,
     ) -> ConversationAggregate:
         row = _locked_leases().filter(conversation_id=conversation_id).first()
         if row is None:
             raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
-        self._require_owner_on_row(row, worker_id, fence)
+        self._require_owner_on_row(row, lease)
         return row
 
     def _acquire_conversation_owners(
@@ -2229,7 +2193,7 @@ class DjangoPersistence:
         limit: int,
         *,
         lease_duration: float,
-        trigger: str = RecoveryTrigger.TAKEOVER.value,
+        trigger: RecoveryTrigger = RecoveryTrigger.TAKEOVER,
     ) -> Sequence[ConversationOwnership]: ...
 
     @transaction.atomic
@@ -2238,7 +2202,7 @@ class DjangoPersistence:
         worker_id: str,
         limit: int,
         lease_duration: float,
-        trigger: str = RecoveryTrigger.TAKEOVER.value,
+        trigger: RecoveryTrigger = RecoveryTrigger.TAKEOVER,
     ) -> tuple[ConversationOwnership, ...]:
         # Each OR branch is served by an index (lease expiry, recovery scan,
         # and the few active/expired commands via tth_command_claim_idx), and
@@ -2353,7 +2317,7 @@ class DjangoPersistence:
                     turn_id=None,
                     worker_id=worker_id,
                     fence=fence,
-                    trigger=trigger,
+                    trigger=trigger.value,
                     observed_delivery_phase=ObservedDeliveryPhase.NONE.value,
                     action=RecoveryAction.NO_ACTION.value,
                     result=None,
@@ -2463,7 +2427,7 @@ class DjangoPersistence:
         row = _locked_leases().filter(conversation_id=conversation_id).first()
         if row is None:
             raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
-        self._require_owner_on_row(row, worker_id, fence)
+        self._require_owner_on_row(row, WorkerFence(worker_id=worker_id, fence=fence))
         row.runtime_worker_id = None
         row.runtime_lease_expires_at = None
         row.save(update_fields=("runtime_worker_id", "runtime_lease_expires_at"))
@@ -2546,8 +2510,8 @@ class DjangoPersistence:
         self,
         attempt_id: UUID,
         *,
-        result: str,
-        reason_code: str,
+        result: RecoveryResultCode,
+        reason_code: RecoveryReasonCode,
         completed_at: datetime,
     ) -> None:
         await sync_to_async(self._complete_recovery_attempt, thread_sensitive=True)(
@@ -2567,14 +2531,13 @@ class DjangoPersistence:
         attempt_id: UUID | None,
         command_id: UUID | None,
         turn_id: UUID | None,
-        trigger: str,
-        observed_delivery_phase: str,
-        action: str,
-        result: str,
-        reason_code: str,
+        trigger: RecoveryTrigger,
+        observed_delivery_phase: ObservedDeliveryPhase,
+        action: RecoveryAction,
+        result: RecoveryResultCode,
+        reason_code: RecoveryReasonCode,
         completed_at: datetime,
-        worker_id: str,
-        fence: int,
+        lease: WorkerFence,
     ) -> Sequence[ConversationEvent]: ...
 
     @transaction.atomic
@@ -2589,25 +2552,23 @@ class DjangoPersistence:
         attempt_id: UUID | None,
         command_id: UUID | None,
         turn_id: UUID | None,
-        trigger: str,
-        observed_delivery_phase: str,
-        action: str,
-        result: str,
-        reason_code: str,
+        trigger: RecoveryTrigger,
+        observed_delivery_phase: ObservedDeliveryPhase,
+        action: RecoveryAction,
+        result: RecoveryResultCode,
+        reason_code: RecoveryReasonCode,
         completed_at: datetime,
-        worker_id: str,
-        fence: int,
+        lease: WorkerFence,
     ) -> Sequence[ConversationEvent]:
         row = _locked_for_commit().get(conversation_id=conversation_id)
-        self._require_owner_on_row(row, worker_id, fence)
+        self._require_owner_on_row(row, lease)
         committed = self._commit_batch(
             conversation_id,
             expected_version,
             state,
             events,
             commands=commands,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
             locked_row=row,
         )
         if interrupted_turn_id is not None:
@@ -2673,17 +2634,17 @@ class DjangoPersistence:
             updated = RecoveryAttemptRecord.objects.filter(
                 attempt_id=attempt_id,
                 conversation_id=conversation_id,
-                worker_id=worker_id,
-                fence=fence,
+                worker_id=lease.worker_id,
+                fence=lease.fence,
                 result__isnull=True,
             ).update(
                 command_id=command_id,
                 turn_id=turn_id,
-                trigger=trigger,
-                observed_delivery_phase=observed_delivery_phase,
-                action=action,
-                result=result,
-                reason_code=reason_code,
+                trigger=trigger.value,
+                observed_delivery_phase=observed_delivery_phase.value,
+                action=action.value,
+                result=result.value,
+                reason_code=reason_code.value,
                 completed_at=completed_at,
             )
             if not updated:
@@ -2694,16 +2655,16 @@ class DjangoPersistence:
     def _complete_recovery_attempt(
         self,
         attempt_id: UUID,
-        result: str,
-        reason_code: str,
+        result: RecoveryResultCode,
+        reason_code: RecoveryReasonCode,
         completed_at: datetime,
     ) -> None:
         updated = RecoveryAttemptRecord.objects.filter(
             attempt_id=attempt_id,
             result__isnull=True,
         ).update(
-            result=result,
-            reason_code=reason_code,
+            result=result.value,
+            reason_code=reason_code.value,
             completed_at=completed_at,
         )
         if not updated:
@@ -2727,12 +2688,11 @@ class DjangoPersistence:
         *,
         command_id: UUID | None,
         turn_id: UUID | None,
-        trigger: str,
-        observed_delivery_phase: str,
-        action: str,
-        reason_code: str,
-        worker_id: str,
-        fence: int,
+        trigger: RecoveryTrigger,
+        observed_delivery_phase: ObservedDeliveryPhase,
+        action: RecoveryAction,
+        reason_code: RecoveryReasonCode,
+        lease: WorkerFence,
     ) -> None:
         await sync_to_async(self._update_recovery_attempt, thread_sensitive=True)(
             attempt_id,
@@ -2742,8 +2702,7 @@ class DjangoPersistence:
             observed_delivery_phase,
             action,
             reason_code,
-            worker_id,
-            fence,
+            lease,
         )
 
     @transaction.atomic
@@ -2752,24 +2711,27 @@ class DjangoPersistence:
         attempt_id: UUID,
         command_id: UUID | None,
         turn_id: UUID | None,
-        trigger: str,
-        observed_delivery_phase: str,
-        action: str,
-        reason_code: str,
-        worker_id: str,
-        fence: int,
+        trigger: RecoveryTrigger,
+        observed_delivery_phase: ObservedDeliveryPhase,
+        action: RecoveryAction,
+        reason_code: RecoveryReasonCode,
+        lease: WorkerFence,
     ) -> None:
         attempt = RecoveryAttemptRecord.objects.select_for_update().get(attempt_id=attempt_id)
         row = _locked_leases().get(conversation_id=attempt.conversation_id)
-        self._require_owner_on_row(row, worker_id, fence)
-        if attempt.worker_id != worker_id or attempt.fence != fence or attempt.result is not None:
+        self._require_owner_on_row(row, lease)
+        if (
+            attempt.worker_id != lease.worker_id
+            or attempt.fence != lease.fence
+            or attempt.result is not None
+        ):
             raise _stale_owner(conversation_id=attempt.conversation_id)
         attempt.command_id = command_id
         attempt.turn_id = turn_id
-        attempt.trigger = trigger
-        attempt.observed_delivery_phase = observed_delivery_phase
-        attempt.action = action
-        attempt.reason_code = reason_code
+        attempt.trigger = trigger.value
+        attempt.observed_delivery_phase = observed_delivery_phase.value
+        attempt.action = action.value
+        attempt.reason_code = reason_code.value
         attempt.save(
             update_fields=(
                 "command_id",

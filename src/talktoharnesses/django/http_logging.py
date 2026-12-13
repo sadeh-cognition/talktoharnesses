@@ -30,7 +30,7 @@ DEFAULT_LOG_LEVEL = "DEBUG"
 LOG_LEVEL_ENV = "TTH_LOG_LEVEL"
 # Third-party loggers never go below WARNING, whatever the level above says.
 NOISY_LOGGERS = ("httpx", "httpcore", "urllib3", "docker", "uvicorn.access")
-# Timestamps carry an explicit UTC marker so they line up with agentbahn's
+# Timestamps carry an explicit UTC marker so they line up with host
 # records and the harness journals regardless of the process time zone.
 LOG_FORMAT = (
     "<green>{time:YYYY-MM-DDTHH:mm:ss.SSS!UTC}Z</green> | "

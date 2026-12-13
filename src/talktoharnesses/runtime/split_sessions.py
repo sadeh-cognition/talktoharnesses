@@ -19,7 +19,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from talktoharnesses.application.persistence import Persistence
+from talktoharnesses.application.persistence import Persistence, WorkerFence
 from talktoharnesses.application.recovery import turn_continues_on_split
 from talktoharnesses.domain.enums import ErrorCode, ProcessStatus
 from talktoharnesses.domain.errors import DomainError
@@ -271,8 +271,7 @@ class SplitSessions:
                 process=None,
                 process_record=process_record,
                 launch=launch,
-                worker_id=worker_id,
-                fence=fence,
+                lease=WorkerFence(worker_id=worker_id, fence=fence),
             )
         )
         return Reattach.ADOPTED
@@ -296,6 +295,7 @@ class SplitSessions:
             status=ProcessStatus.RUNNING,
             started_at=self._clock(),
         )
+        lease = WorkerFence(worker_id=worker_id, fence=fence)
 
         async def commit(state: ConversationState) -> None:
             await self._persistence.commit_runtime_lifecycle(
@@ -305,8 +305,7 @@ class SplitSessions:
                 process_record,
                 launch,
                 (),
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
 
         await self._commit_on_current_state(conversation_id, commit)
@@ -320,6 +319,7 @@ class SplitSessions:
         With it gone from the store, recovery decides again as for a
         conversation that has no split session.
         """
+        lease = WorkerFence(worker_id=worker_id, fence=fence)
 
         async def commit(state: ConversationState) -> None:
             logger.warning(
@@ -337,8 +337,7 @@ class SplitSessions:
                 None,
                 None,
                 (),
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
 
         await self._commit_on_current_state(conversation_id, commit)

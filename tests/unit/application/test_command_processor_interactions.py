@@ -22,6 +22,7 @@ from talktoharnesses.application import command_processor as command_processor_m
 from talktoharnesses.application.command_processor import CommandProcessor
 from talktoharnesses.application.delta_batcher import DeltaBatcher
 from talktoharnesses.application.interaction_broker import InteractionBroker
+from talktoharnesses.application.persistence import WorkerFence
 from talktoharnesses.domain import (
     ApprovalDecision,
     ApprovalRule,
@@ -68,8 +69,7 @@ class _RacingRequestPersistence(MemoryPersistence):
         interaction_id: UUID,
         provider_correlation: dict[str, str] | None = None,
         request_event_sequence: int,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
         self.attempts += 1
         if self.attempts <= self.conflicts:
@@ -82,8 +82,7 @@ class _RacingRequestPersistence(MemoryPersistence):
                 current.conversation.version,
                 changed,
                 concurrent_events,
-                worker_id=worker_id,
-                fence=fence,
+                lease=lease,
             )
         return await super().commit_interaction_request(
             conversation_id,
@@ -93,8 +92,7 @@ class _RacingRequestPersistence(MemoryPersistence):
             interaction_id=interaction_id,
             provider_correlation=provider_correlation,
             request_event_sequence=request_event_sequence,
-            worker_id=worker_id,
-            fence=fence,
+            lease=lease,
         )
 
 

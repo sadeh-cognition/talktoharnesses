@@ -47,6 +47,13 @@ from talktoharnesses.application.persistence_types import WorkerFence as WorkerF
 from talktoharnesses.application.persistence_types import (
     merge_command_progress as merge_command_progress,
 )
+from talktoharnesses.domain.enums import (
+    ObservedDeliveryPhase,
+    RecoveryAction,
+    RecoveryReasonCode,
+    RecoveryResultCode,
+    RecoveryTrigger,
+)
 from talktoharnesses.domain.events import ConversationEvent
 from talktoharnesses.domain.models import (
     ActivityProjection,
@@ -126,8 +133,7 @@ class Persistence(Protocol):
         self,
         command: Command,
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
         lease_duration: float | None = None,
     ) -> Command:
         """Update command delivery/settlement fields (optionally extending its lease on DB time)."""
@@ -140,8 +146,7 @@ class Persistence(Protocol):
         state: ConversationState,
         events: Sequence[ConversationEvent],
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
         """Atomically persist projection state and conversation events."""
         ...
@@ -154,8 +159,7 @@ class Persistence(Protocol):
         events: Sequence[ConversationEvent],
         commands: Sequence[Command] = (),
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
         lease_duration: float | None = None,
     ) -> Sequence[ConversationEvent]:
         """Atomically persist aggregate, events, and command rows (no process)."""
@@ -170,8 +174,7 @@ class Persistence(Protocol):
         launch_history_entry: LaunchSnapshot | None,
         events: Sequence[ConversationEvent],
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
         """Atomically update aggregate, process record/tail, launch history, events.
 
@@ -209,7 +212,7 @@ class Persistence(Protocol):
         limit: int,
         *,
         lease_duration: float,
-        trigger: str = "takeover",
+        trigger: RecoveryTrigger = RecoveryTrigger.TAKEOVER,
     ) -> Sequence[ConversationOwnership]:
         """Take over expired active conversations and start recovery attempts."""
         ...
@@ -270,8 +273,8 @@ class Persistence(Protocol):
         self,
         attempt_id: UUID,
         *,
-        result: str,
-        reason_code: str,
+        result: RecoveryResultCode,
+        reason_code: RecoveryReasonCode,
         completed_at: datetime,
     ) -> None:
         """Mark an in-progress recovery attempt terminal with fixed codes."""
@@ -289,14 +292,13 @@ class Persistence(Protocol):
         attempt_id: UUID | None,
         command_id: UUID | None,
         turn_id: UUID | None,
-        trigger: str,
-        observed_delivery_phase: str,
-        action: str,
-        result: str,
-        reason_code: str,
+        trigger: RecoveryTrigger,
+        observed_delivery_phase: ObservedDeliveryPhase,
+        action: RecoveryAction,
+        result: RecoveryResultCode,
+        reason_code: RecoveryReasonCode,
         completed_at: datetime,
-        worker_id: str,
-        fence: int,
+        lease: WorkerFence,
     ) -> Sequence[ConversationEvent]:
         """Atomically persist fenced recovery state, suppression, and attempt metadata."""
         ...
@@ -316,12 +318,11 @@ class Persistence(Protocol):
         *,
         command_id: UUID | None,
         turn_id: UUID | None,
-        trigger: str,
-        observed_delivery_phase: str,
-        action: str,
-        reason_code: str,
-        worker_id: str,
-        fence: int,
+        trigger: RecoveryTrigger,
+        observed_delivery_phase: ObservedDeliveryPhase,
+        action: RecoveryAction,
+        reason_code: RecoveryReasonCode,
+        lease: WorkerFence,
     ) -> None:
         """Persist the classifier decision while fenced ownership is current."""
         ...
@@ -354,8 +355,7 @@ class Persistence(Protocol):
         interaction_id: UUID,
         provider_correlation: dict[str, str] | None = None,
         request_event_sequence: int,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
         """Persist request transition, private correlation, and request event sequence."""
         ...
@@ -378,8 +378,7 @@ class Persistence(Protocol):
         *,
         expected_version: int,
         state: ConversationState,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Command:
         """Create or return the unique answer_interaction command after publication."""
         ...
@@ -540,8 +539,7 @@ class Persistence(Protocol):
         command: Command,
         process: ProcessRecord | None = None,
         launch_history_entry: LaunchSnapshot | None = None,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
         """Atomically commit a successful harness switch.
 
@@ -561,8 +559,7 @@ class Persistence(Protocol):
         events: Sequence[ConversationEvent],
         *,
         command: Command,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> Sequence[ConversationEvent]:
         """Atomically commit a failed harness switch against the unchanged binding.
 
@@ -642,8 +639,7 @@ class Persistence(Protocol):
         session_model: str | None,
         launch_snapshot: LaunchSnapshot | None,
         session_usage: SessionUsageTotals | None = None,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> None:
         """Commit successful post-prune rotation.
 
@@ -658,8 +654,7 @@ class Persistence(Protocol):
         conversation_id: UUID,
         expected_version: int,
         *,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        lease: WorkerFence | None = None,
     ) -> None:
         """Mark the active binding as requiring recreation after failed rotation.
 

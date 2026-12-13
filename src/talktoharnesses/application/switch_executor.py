@@ -10,7 +10,6 @@ from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 from talktoharnesses.application._helpers import (
-    FenceCommitKwargs,
     public_failure_message,
     safe_publish,
     settle_command,
@@ -23,7 +22,7 @@ from talktoharnesses.application.event_dispatcher import (
 from talktoharnesses.application.faults import FaultCallback, FaultPoint, checkpoint
 from talktoharnesses.application.handoff import HandoffMark, handoff_mark, render_handoff
 from talktoharnesses.application.observability import get_observability
-from talktoharnesses.application.persistence import Persistence
+from talktoharnesses.application.persistence import Persistence, WorkerFence
 from talktoharnesses.application.publisher import CommittedEventPublisher
 from talktoharnesses.domain.enums import CommandStatus, ErrorCode
 from talktoharnesses.domain.errors import DomainError
@@ -70,7 +69,7 @@ class _SwitchHost(Protocol):
     @property
     def is_draining(self) -> bool: ...
 
-    def fence_kwargs(self, conversation_id: UUID) -> FenceCommitKwargs: ...
+    def worker_fence(self, conversation_id: UUID) -> WorkerFence | None: ...
 
     def spawn_lease_keepalive(self, command: Command) -> asyncio.Task[None] | None: ...
 
@@ -138,7 +137,7 @@ class SwitchCommandExecutor:
             state, started_cmd = mark_command_delivery_started(state, command.id, now=now)
             await self._persistence.update_command(
                 started_cmd,
-                **self._host.fence_kwargs(conversation_id),
+                lease=self._host.worker_fence(conversation_id),
             )
             await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERY_STARTED)
             command = started_cmd
@@ -150,7 +149,7 @@ class SwitchCommandExecutor:
                 owner_id=state.conversation.owner_id,
                 binding_id=binding_id,
                 configuration=configuration,
-                **self._host.fence_kwargs(conversation_id),
+                lease=self._host.worker_fence(conversation_id),
             )
             seed_usage = await self._runtime.seed_candidate(
                 candidate, render_handoff(prepared.handoff)
@@ -167,7 +166,7 @@ class SwitchCommandExecutor:
             state, delivered_cmd = mark_command_delivered(state, command.id, now=now)
             await self._persistence.update_command(
                 delivered_cmd,
-                **self._host.fence_kwargs(conversation_id),
+                lease=self._host.worker_fence(conversation_id),
             )
             await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERED)
             command = delivered_cmd
@@ -223,7 +222,7 @@ class SwitchCommandExecutor:
                         command=settled,
                         process=candidate.process_record,
                         launch_history_entry=candidate.launch,
-                        **self._host.fence_kwargs(conversation_id),
+                        lease=self._host.worker_fence(conversation_id),
                     )
                     break
                 except DomainError as exc:
@@ -243,6 +242,8 @@ class SwitchCommandExecutor:
             await self._host.cancel_lease_keepalive(lease_task)
             lease_task = None
             await self._runtime.close_candidate(binding_id)
+            if isinstance(exc, DomainError) and exc.code is ErrorCode.STALE_OWNER:
+                raise
             if quiesced:
                 self._host.ensure_pump(conversation_id)
             await self._fail(command, exc)
@@ -279,7 +280,7 @@ class SwitchCommandExecutor:
             state.model_copy(update={"commands": commands}),
             (),
             (released,),
-            **self._host.fence_kwargs(command.conversation_id),
+            lease=self._host.worker_fence(command.conversation_id),
         )
 
     async def _reprepare(
@@ -335,7 +336,7 @@ class SwitchCommandExecutor:
                 result.state.model_copy(update={"commands": commands}),
                 result.events,
                 command=settled,
-                **self._host.fence_kwargs(command.conversation_id),
+                lease=self._host.worker_fence(command.conversation_id),
             )
             return committed, result.state
 

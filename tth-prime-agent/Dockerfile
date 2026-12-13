@@ -34,7 +34,7 @@ RUN if [ "${UID}" = 0 ] || [ "${GID}" = 0 ]; then echo "UID and GID must be the 
     && mkdir -p /data \
     && chown ${UID}:${GID} /data
 
-RUN git config --system user.name "Agentbahn Sandbox Agent" \
+RUN git config --system user.name "Sandbox Agent" \
     && git config --system user.email "agent-sandbox@localhost" \
     && git config --system safe.directory "*"
 

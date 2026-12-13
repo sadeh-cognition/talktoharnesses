@@ -12,7 +12,6 @@ from typing import Any, Literal, NamedTuple
 from uuid import UUID
 
 from talktoharnesses.application._helpers import (
-    FenceCommitKwargs,
     public_failure_message,
     safe_publish,
     settle_command,
@@ -27,11 +26,13 @@ from talktoharnesses.application.event_dispatcher import (
     mark_command_delivery_started,
 )
 from talktoharnesses.application.faults import FaultCallback, FaultPoint, checkpoint
+from talktoharnesses.application.interaction_broker import InteractionBroker
 from talktoharnesses.application.model_calls import read_turn_model_calls
 from talktoharnesses.application.observability import get_observability
 from talktoharnesses.application.persistence import (
     TERMINAL_COMMAND_STATUSES,
     Persistence,
+    WorkerFence,
 )
 from talktoharnesses.application.publisher import CommittedEventPublisher
 from talktoharnesses.application.switch_executor import (
@@ -208,7 +209,7 @@ class _ConversationSlot:
     def fence_lost(self) -> bool:
         return self.fence == "lost"
 
-    def commit_kwargs(self, conversation_id: UUID, worker_id: str | None) -> FenceCommitKwargs:
+    def worker_fence(self, conversation_id: UUID, worker_id: str | None) -> WorkerFence | None:
         if self.fence == "lost":
             # Never fall back to an unfenced write once ownership was lost:
             # another worker may own the conversation by now.
@@ -218,8 +219,8 @@ class _ConversationSlot:
                 details={"conversation_id": str(conversation_id)},
             )
         if isinstance(self.fence, int) and worker_id is not None:
-            return {"worker_id": worker_id, "fence": self.fence}
-        return {}
+            return WorkerFence(worker_id=worker_id, fence=self.fence)
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,7 +259,7 @@ class CommandProcessor:
         poll_interval: float = 0.05,
         idle_poll_interval: float = 0.25,
         clock: Callable[[], datetime] | None = None,
-        interaction_broker: object | None = None,
+        interaction_broker: InteractionBroker | None = None,
         fault_callback: FaultCallback = None,
     ) -> None:
         self._persistence = persistence
@@ -438,11 +439,11 @@ class CommandProcessor:
             name=f"event-pump-{conversation_id}",
         )
 
-    def fence_kwargs(self, conversation_id: UUID) -> FenceCommitKwargs:
+    def worker_fence(self, conversation_id: UUID) -> WorkerFence | None:
         slot = self._slots.get(conversation_id)
         if slot is None:
-            return {}
-        return slot.commit_kwargs(conversation_id, self._worker_id)
+            return None
+        return slot.worker_fence(conversation_id, self._worker_id)
 
     def _lock_for(self, conversation_id: UUID) -> asyncio.Lock:
         return self._slot(conversation_id).lock
@@ -610,7 +611,7 @@ class CommandProcessor:
                 unknown = durable.mark_outcome_unknown()
                 await self._persistence.update_command(
                     unknown,
-                    **self.fence_kwargs(command.conversation_id),
+                    lease=self.worker_fence(command.conversation_id),
                 )
                 get_observability().record_command(
                     kind=command.kind,
@@ -685,7 +686,7 @@ class CommandProcessor:
                 (),
                 (command,),
                 lease_duration=self._lease_seconds if self._worker_id is not None else None,
-                **self.fence_kwargs(command.conversation_id),
+                lease=self.worker_fence(command.conversation_id),
             )
             return
 
@@ -703,7 +704,7 @@ class CommandProcessor:
                 result.state,
                 result.events,
                 _changed_commands(state, result.state),
-                **self.fence_kwargs(command.conversation_id),
+                lease=self.worker_fence(command.conversation_id),
             )
             await self._safe_publish(committed, state=result.state)
             state = result.state
@@ -713,7 +714,7 @@ class CommandProcessor:
         started_cmd = await self._persistence.update_command(
             started_cmd,
             lease_duration=self._lease_seconds if self._worker_id is not None else None,
-            **self.fence_kwargs(command.conversation_id),
+            lease=self.worker_fence(command.conversation_id),
         )
         await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERY_STARTED)
         if self.is_draining:
@@ -772,9 +773,9 @@ class CommandProcessor:
             if batcher is not None:
                 await batcher.flush()
             if self._broker is not None:
-                await self._broker.cancel_open_for_interrupt(  # type: ignore[attr-defined]
+                await self._broker.cancel_open_for_interrupt(
                     command.conversation_id,
-                    **self.fence_kwargs(command.conversation_id),
+                    lease=self.worker_fence(command.conversation_id),
                 )
             logger.info(
                 "conversation %s: delivering interrupt command %s to adapter (active turn %s)",
@@ -793,7 +794,7 @@ class CommandProcessor:
             settled = started_cmd.settle(self._clock())
             await self._persistence.update_command(
                 settled,
-                **self.fence_kwargs(command.conversation_id),
+                lease=self.worker_fence(command.conversation_id),
             )
             return
 
@@ -806,7 +807,7 @@ class CommandProcessor:
         delivered_cmd = started_cmd.mark_delivered(now)
         await self._persistence.update_command(
             delivered_cmd,
-            **self.fence_kwargs(command.conversation_id),
+            lease=self.worker_fence(command.conversation_id),
         )
         await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERED)
         get_observability().record_command(
@@ -871,7 +872,7 @@ class CommandProcessor:
                     settled_state,
                     (),
                     (settled,),
-                    **self.fence_kwargs(command.conversation_id),
+                    lease=self.worker_fence(command.conversation_id),
                 )
 
             await retry_on_conflict(_settle)
@@ -977,7 +978,7 @@ class CommandProcessor:
             next_state,
             result.events,
             (released,),
-            **self.fence_kwargs(command.conversation_id),
+            lease=self.worker_fence(command.conversation_id),
         )
         await self._safe_publish(committed, state=next_state)
 
@@ -1031,7 +1032,7 @@ class CommandProcessor:
             state,
             tuple(events),
             tuple(rows.values()),
-            **self.fence_kwargs(command.conversation_id),
+            lease=self.worker_fence(command.conversation_id),
         )
         await self._safe_publish(committed, state=state)
 
@@ -1065,14 +1066,14 @@ class CommandProcessor:
                 owner_id=state.conversation.owner_id,
                 configuration=config,
                 native_session_id=native,
-                **self.fence_kwargs(state.conversation.id),
+                lease=self.worker_fence(state.conversation.id),
             )
         else:
             await self._runtime.start(
                 conversation_id=state.conversation.id,
                 owner_id=state.conversation.owner_id,
                 configuration=config,
-                **self.fence_kwargs(state.conversation.id),
+                lease=self.worker_fence(state.conversation.id),
             )
 
     async def _event_pump(self, conversation_id: UUID) -> None:
@@ -1105,7 +1106,7 @@ class CommandProcessor:
                         state,
                         events,
                         commands,
-                        **self.fence_kwargs(conversation_id),
+                        lease=self.worker_fence(conversation_id),
                     )
                     break
                 except DomainError as exc:
@@ -1272,7 +1273,7 @@ class CommandProcessor:
                 next_state,
                 events,
                 _changed_commands(state, next_state),
-                **self.fence_kwargs(conversation_id),
+                lease=self.worker_fence(conversation_id),
             )
             return next_state, committed, released
 
@@ -1334,11 +1335,11 @@ class CommandProcessor:
                 broker = self._broker
                 # accept_request reloads and rebases the same request.
                 await retry_on_conflict(
-                    lambda: broker.accept_request(  # type: ignore[attr-defined]
+                    lambda: broker.accept_request(
                         conversation_id,
                         pending,
                         provider_correlation=provider_correlation,
-                        **self.fence_kwargs(conversation_id),
+                        lease=self.worker_fence(conversation_id),
                     )
                 )
                 return True
@@ -1446,7 +1447,7 @@ class CommandProcessor:
                 next_state,
                 (),
                 (released,),
-                **self.fence_kwargs(conversation_id),
+                lease=self.worker_fence(conversation_id),
             )
 
         await retry_on_conflict(wake)
@@ -1486,12 +1487,12 @@ class CommandProcessor:
         """Renew the durable command lease once under the current worker and fence."""
         if self._worker_id is None:
             return
-        fence = self.fence_kwargs(command.conversation_id).get("fence")
+        lease = self.worker_fence(command.conversation_id)
         await self._persistence.renew_command_lease(
             command.id,
             self._worker_id,
             lease_duration=self._lease_seconds,
-            fence=fence,
+            fence=lease.fence if lease is not None else None,
         )
 
     async def _safe_publish(

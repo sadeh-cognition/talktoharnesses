@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from datetime import datetime
-from typing import TypedDict
 
 from talktoharnesses.application.faults import FaultCallback, FaultPoint, checkpoint
 from talktoharnesses.application.observability import get_observability
@@ -17,13 +16,6 @@ from talktoharnesses.domain.models import Command
 from talktoharnesses.domain.transitions import ConversationState
 
 logger = logging.getLogger(__name__)
-
-
-class FenceCommitKwargs(TypedDict, total=False):
-    """Typed keyword arguments forwarding a conversation's worker fence to persistence."""
-
-    worker_id: str
-    fence: int
 
 
 def settle_command(command: Command, *, now: datetime) -> Command:

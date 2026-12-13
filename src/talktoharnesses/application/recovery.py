@@ -448,36 +448,38 @@ def settle_outcome_unknown(
         next_state = activities.state
         events = tuple(events) + activities.events
 
+        updated_commands = dict(next_state.commands)
+        seen_ids: set[UUID] = set()
         if command is not None:
-            marked = next_state.commands.get(command.id, command).mark_outcome_unknown(
+            marked = updated_commands.get(command.id, command).mark_outcome_unknown(
                 recovery_attempt_id=attempt_id
             )
-            cmds = dict(next_state.commands)
-            cmds[marked.id] = marked
-            next_state = next_state.model_copy(update={"commands": cmds})
+            updated_commands[marked.id] = marked
             commands.append(marked)
+            seen_ids.add(marked.id)
 
         # A conversation-level ambiguous transition fences every delivery
-        # whose native outcome is unknown, including the delivered root.
-        for current in next_state.commands.values():
-            if current.is_ambiguous_delivery() and current.id not in {item.id for item in commands}:
+        # whose native outcome is unknown (including the delivered root), and
+        # stamps any commands newly flipped to OUTCOME_UNKNOWN by
+        # mark_outcome_unknown (or lacking a recovery attempt id) without
+        # overwriting historical OUTCOME_UNKNOWN commands.
+        for cmd_id, current in next_state.commands.items():
+            if cmd_id in seen_ids:
+                continue
+            prior = state.commands.get(cmd_id)
+            newly_unknown = current.status is CommandStatus.OUTCOME_UNKNOWN and (
+                prior is None
+                or prior.status is not CommandStatus.OUTCOME_UNKNOWN
+                or current.recovery_attempt_id is None
+            )
+            if current.is_ambiguous_delivery() or newly_unknown:
                 marked = current.mark_outcome_unknown(recovery_attempt_id=attempt_id)
+                updated_commands[cmd_id] = marked
                 commands.append(marked)
-                updated_commands = dict(next_state.commands)
-                updated_commands[marked.id] = marked
-                next_state = next_state.model_copy(update={"commands": updated_commands})
+                seen_ids.add(cmd_id)
 
-        # Collect any other commands flipped by mark_outcome_unknown and stamp
-        # their recovery attempt id.
-        for cmd in next_state.commands.values():
-            if cmd.status is CommandStatus.OUTCOME_UNKNOWN and cmd.id not in {
-                c.id for c in commands
-            }:
-                stamped = cmd.mark_outcome_unknown(recovery_attempt_id=attempt_id)
-                commands.append(stamped)
-                updated_commands = dict(next_state.commands)
-                updated_commands[stamped.id] = stamped
-                next_state = next_state.model_copy(update={"commands": updated_commands})
+        if seen_ids:
+            next_state = next_state.model_copy(update={"commands": updated_commands})
 
         interrupted_turn_id = (
             decision.turn_id

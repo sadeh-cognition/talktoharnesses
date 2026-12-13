@@ -87,6 +87,7 @@ def test_every_image_carries_node_corepack_and_uv_for_agents(kind: str) -> None:
     assert "apt-get install -y --no-install-recommends nodejs" in dockerfile
     assert "corepack enable" in dockerfile
     assert "COPY --from=uv /uv /bin/uv" in dockerfile
+    assert "agentbahn" not in dockerfile.lower()
 
 
 def test_common_prefix_is_shared_between_kinds_with_the_same_installs() -> None:
