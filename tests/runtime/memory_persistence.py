@@ -36,14 +36,21 @@ from talktoharnesses.application.model_calls import (
     turn_model_calls,
 )
 from talktoharnesses.application.persistence import (
+    AutomaticPolicyEvaluation,
+    CancelInteractionResolution,
     ClaimedCommand,
     CommittedInteractionResolution,
+    ConversationLease,
     ConversationOwnership,
     DryRunCounts,
+    InteractionResolutionCommand,
+    LeaseStatus,
     LostLease,
+    ManualInteractionResolution,
     PruneResult,
     RecoveryAttempt,
     SwitchPreparation,
+    WorkerFence,
     merge_command_progress,
 )
 from talktoharnesses.application.search_documents import (
@@ -205,7 +212,7 @@ class MemoryPersistence:
         # The turns an import or a fork copied in (``TurnRecord.copied``).
         self.copied_turns: set[UUID] = set()
         # Phase 9 ownership / recovery doubles.
-        self.ownership: dict[UUID, tuple[str, int, datetime]] = {}
+        self.ownership: dict[UUID, ConversationLease] = {}
         self.worker_leases: dict[str, dict[str, object]] = {}
         self.recovery_attempts: dict[UUID, RecoveryAttempt] = {}
         self.retention_policies: dict[str, RetentionPolicyProjection] = {}
@@ -231,19 +238,19 @@ class MemoryPersistence:
             state = self.states[conversation_id]
         except KeyError as exc:
             raise DomainError(
-                ErrorCode.INVALID_STATE,
+                ErrorCode.NOT_FOUND,
                 "conversation not found",
                 details={"conversation_id": str(conversation_id)},
             ) from exc
         if state.conversation.owner_id != owner_id:
             raise DomainError(
-                ErrorCode.INVALID_STATE,
+                ErrorCode.NOT_FOUND,
                 "owner mismatch",
                 details={"conversation_id": str(conversation_id)},
             )
         if state.conversation.deleted_at is not None:
             raise DomainError(
-                ErrorCode.INVALID_STATE,
+                ErrorCode.NOT_FOUND,
                 "conversation not found",
                 details={"conversation_id": str(conversation_id)},
             )
@@ -254,7 +261,7 @@ class MemoryPersistence:
             state = self.states[conversation_id]
         except KeyError as exc:
             raise DomainError(
-                ErrorCode.INVALID_STATE,
+                ErrorCode.NOT_FOUND,
                 "conversation not found",
                 details={"conversation_id": str(conversation_id)},
             ) from exc
@@ -473,7 +480,7 @@ class MemoryPersistence:
         current = self.states.get(conversation_id)
         if current is None:
             raise DomainError(
-                ErrorCode.INVALID_STATE,
+                ErrorCode.NOT_FOUND,
                 "conversation not found",
                 details={"conversation_id": str(conversation_id)},
             )
@@ -517,12 +524,7 @@ class MemoryPersistence:
                 else state
             )
             if state.conversation.version != expected_version:
-                self.states[conversation_id] = current.model_copy(
-                    update={
-                        "binding": state.binding,
-                        "idle_reap_eligible": state.idle_reap_eligible,
-                    }
-                )
+                self.states[conversation_id] = current.model_copy(update={"binding": state.binding})
             else:
                 self.states[conversation_id] = state
 
@@ -567,114 +569,129 @@ class MemoryPersistence:
         meta["request_event_sequence"] = request_event_sequence
         return committed
 
-    async def commit_interaction_resolution(
+    async def resolve_interaction_command(
         self,
         conversation_id: UUID,
         owner_id: str,
-        expected_version: int,
-        state: ConversationState,
-        events: Sequence[ConversationEvent],
-        answer: InteractionAnswer,
-        *,
-        automatic: bool = False,
-        create_rule: ApprovalRule | None = None,
-        deciding_rule: ApprovalRule | None = None,
-        provider_kind: str | None = None,
-        provider_request_ids: dict[str, str] | None = None,
-        resolution_event_sequence: int,
-        mark_policy_evaluated: bool = False,
-        interaction_id: UUID | None = None,
-        suppress_answer_command: bool = False,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        command: InteractionResolutionCommand,
     ) -> CommittedInteractionResolution:
-        from uuid import uuid4
+        current = self.states.get(conversation_id)
+        if current is None or current.conversation.owner_id != owner_id:
+            raise DomainError(
+                ErrorCode.NOT_FOUND,
+                "conversation not found",
+                details={"conversation_id": str(conversation_id)},
+            )
+        lease = command.lease
+        if lease is not None:
+            self._require_owner(conversation_id, lease.worker_id, lease.fence)
 
-        iid = interaction_id or answer.interaction_id
-        if worker_id is not None or fence is not None:
-            self._require_owner(conversation_id, worker_id, fence)
-        if iid in self.interaction_answers and not self.interaction_answers[iid].is_draft:
-            return CommittedInteractionResolution(
-                answer=self.interaction_answers[iid],
-                command=None,
-                was_first_write=False,
-                audit=None,
-            )
-        if automatic:
-            current = self.states[conversation_id]
-            interaction = current.interactions.get(iid)
-            action = (
-                interaction.request.action
-                if interaction is not None
-                and isinstance(interaction.request, ApprovalRequestPayload)
-                else None
-            )
-            match = select_matching_rule(
-                list(self.approval_rules.values()),
-                action=action,
-                tool_name=(
-                    interaction.request.tool_name
+        match command:
+            case AutomaticPolicyEvaluation(interaction_id=iid, evaluated_at=evaluated_at):
+                if iid in self.interaction_answers and not self.interaction_answers[iid].is_draft:
+                    return CommittedInteractionResolution(
+                        answer=self.interaction_answers[iid],
+                        command=None,
+                        was_first_write=False,
+                        audit=None,
+                    )
+                interaction = current.interactions.get(iid)
+                action = (
+                    interaction.request.action
                     if interaction is not None
                     and isinstance(interaction.request, ApprovalRequestPayload)
                     else None
-                ),
-                ctx=InteractionMatchContext(
-                    principal_id=owner_id,
-                    conversation_id=conversation_id,
-                    owner_id=owner_id,
-                    binding=current.binding,
-                    working_directory=(
-                        current.binding.launch_snapshot.working_directory
-                        if current.binding and current.binding.launch_snapshot
+                )
+                match_result = select_matching_rule(
+                    list(self.approval_rules.values()),
+                    action=action,
+                    tool_name=(
+                        interaction.request.tool_name
+                        if interaction is not None
+                        and isinstance(interaction.request, ApprovalRequestPayload)
                         else None
                     ),
-                    approval_subject=current.conversation.approval_subject,
-                ),
-            )
-            immediate = None
-            if match.decision is ApprovalRuleDecision.ALLOW:
-                immediate = ApprovalDecision.ALLOW_ONCE
-            elif match.decision is ApprovalRuleDecision.DENY:
-                immediate = ApprovalDecision.DENY
-            available = (
-                interaction.request.available_decisions
-                if interaction is not None
-                and isinstance(interaction.request, ApprovalRequestPayload)
-                else ()
-            )
-            if immediate is None or immediate not in available or match.rule is None:
-                self.interaction_meta.setdefault(iid, {})["policy_evaluated_at"] = (
-                    current.conversation.updated_at
+                    ctx=InteractionMatchContext(
+                        principal_id=owner_id,
+                        conversation_id=conversation_id,
+                        owner_id=owner_id,
+                        binding=current.binding,
+                        working_directory=(
+                            current.binding.launch_snapshot.working_directory
+                            if current.binding and current.binding.launch_snapshot
+                            else None
+                        ),
+                        approval_subject=current.conversation.approval_subject,
+                    ),
                 )
-                return CommittedInteractionResolution(
-                    answer=answer, command=None, was_first_write=False, audit=None
+                immediate: ApprovalDecision | None = None
+                if match_result.decision is ApprovalRuleDecision.ALLOW:
+                    immediate = ApprovalDecision.ALLOW_ONCE
+                elif match_result.decision is ApprovalRuleDecision.DENY:
+                    immediate = ApprovalDecision.DENY
+                available = (
+                    interaction.request.available_decisions
+                    if interaction is not None
+                    and isinstance(interaction.request, ApprovalRequestPayload)
+                    else ()
                 )
-            result = submit_interaction_answer(
-                current,
-                InteractionAnswer(interaction_id=iid, decision=immediate),
-                now=answer.submitted_at or state.conversation.updated_at,
-                automatic=True,
-            )
-            state = result.state
-            events = result.events
-            answer = state.answers[iid]
-            resolution_event_sequence = events[-1].sequence
-            deciding_rule = match.rule
-            expected_version = current.conversation.version
-        elif mark_policy_evaluated and not events:
-            meta = self.interaction_meta.setdefault(iid, {})
-            meta["policy_evaluated_at"] = state.conversation.updated_at
-            return CommittedInteractionResolution(
-                answer=answer, command=None, was_first_write=False, audit=None
-            )
+                if immediate is None or immediate not in available or match_result.rule is None:
+                    self.interaction_meta.setdefault(iid, {})["policy_evaluated_at"] = (
+                        current.conversation.updated_at
+                    )
+                    return CommittedInteractionResolution(
+                        answer=InteractionAnswer(interaction_id=iid, submitted_at=evaluated_at),
+                        command=None,
+                        was_first_write=False,
+                        audit=None,
+                    )
+                result = submit_interaction_answer(
+                    current,
+                    InteractionAnswer(interaction_id=iid, decision=immediate),
+                    now=evaluated_at,
+                    automatic=True,
+                )
+                state = result.state
+                events: Sequence[ConversationEvent] = result.events
+                answer = state.answers[iid]
+                resolution_event_sequence = events[-1].sequence
+                expected_version = current.conversation.version
+                deciding_rule: ApprovalRule | None = match_result.rule
+                create_rule: ApprovalRule | None = None
+                automatic = True
+                suppress_answer_command = False
+            case CancelInteractionResolution() | ManualInteractionResolution():
+                iid = command.answer.interaction_id
+                if iid in self.interaction_answers and not self.interaction_answers[iid].is_draft:
+                    return CommittedInteractionResolution(
+                        answer=self.interaction_answers[iid],
+                        command=None,
+                        was_first_write=False,
+                        audit=None,
+                    )
+                state = command.state
+                events = command.events
+                answer = command.answer
+                resolution_event_sequence = command.resolution_event_sequence
+                expected_version = command.expected_version
+                if isinstance(command, ManualInteractionResolution):
+                    create_rule = command.create_rule
+                    deciding_rule = command.deciding_rule
+                    suppress_answer_command = False
+                else:
+                    create_rule = None
+                    deciding_rule = None
+                    suppress_answer_command = True
+                automatic = False
+
         if events:
             await self.commit_turn_batch(
                 conversation_id,
                 expected_version,
                 state,
                 events,
-                worker_id=worker_id,
-                fence=fence,
+                worker_id=lease.worker_id if lease is not None else None,
+                fence=lease.fence if lease is not None else None,
             )
         if create_rule is not None:
             self.approval_rules[create_rule.id] = create_rule
@@ -684,17 +701,16 @@ class MemoryPersistence:
         meta["resolution_event_sequence"] = resolution_event_sequence
         if suppress_answer_command:
             meta["answer_command_suppressed"] = True
-        if mark_policy_evaluated or automatic:
+        if automatic:
             meta["policy_evaluated_at"] = answer.submitted_at or state.conversation.updated_at
         interaction = state.interactions.get(iid)
-        raw_correlation: dict[str, str] = provider_request_ids or {}
-        if provider_request_ids is None:
-            stored_correlation = self.interaction_meta.get(iid, {}).get("provider_correlation", {})
-            if isinstance(stored_correlation, dict):
-                raw_correlation = {
-                    str(key): str(value)
-                    for key, value in cast(dict[object, object], stored_correlation).items()
-                }
+        raw_correlation: dict[str, str] = {}
+        stored_correlation = self.interaction_meta.get(iid, {}).get("provider_correlation", {})
+        if isinstance(stored_correlation, dict):
+            raw_correlation = {
+                str(key): str(value)
+                for key, value in cast(dict[object, object], stored_correlation).items()
+            }
         audit = InteractionAuditProjection(
             id=uuid4(),
             principal_id=owner_id,
@@ -1520,9 +1536,14 @@ class MemoryPersistence:
                 break
             if state.conversation.deleted_at is not None:
                 continue
-            ownership = self.ownership.get(conversation_id)
-            lease_expired = ownership is not None and ownership[2] < now
-            unowned_active = ownership is None and (
+            lease = self.ownership.get(conversation_id)
+            status = lease.classify(worker_id, now) if lease is not None else LeaseStatus.UNOWNED
+            if status in {LeaseStatus.HELD_BY_SELF, LeaseStatus.HELD_BY_OTHER}:
+                continue
+            lease_expired = (
+                lease is not None and lease.worker_id is not None and not lease.is_live(now)
+            )
+            unowned_active = (lease is None or lease.worker_id is None) and (
                 state.conversation.status in _ACTIVE_RECOVERY_STATUSES
             )
             expired_command_owner = any(
@@ -1537,9 +1558,7 @@ class MemoryPersistence:
             )
             if not lease_expired and not unowned_active and not expired_command_owner:
                 continue
-            if ownership is not None and ownership[0] == worker_id and ownership[2] >= now:
-                continue
-            fence = (ownership[1] if ownership is not None else 0) + 1
+            fence = (lease.fence if lease is not None else 0) + 1
             self._mark_processes_orphaned(conversation_id, now=now)
             for attempt_id, attempt in list(self.recovery_attempts.items()):
                 if attempt.conversation_id == conversation_id and attempt.result is None:
@@ -1554,8 +1573,8 @@ class MemoryPersistence:
                         trigger=attempt.trigger,
                         observed_delivery_phase=attempt.observed_delivery_phase,
                         action=attempt.action,
-                        result=RecoveryResultCode.ABANDONED.value,
-                        reason_code=RecoveryReasonCode.WORKER_LOST.value,
+                        result=RecoveryResultCode.ABANDONED,
+                        reason_code=RecoveryReasonCode.WORKER_LOST,
                         started_at=attempt.started_at,
                         completed_at=now,
                     )
@@ -1579,15 +1598,17 @@ class MemoryPersistence:
                 turn_id=None,
                 worker_id=worker_id,
                 fence=fence,
-                trigger=trigger,
-                observed_delivery_phase=ObservedDeliveryPhase.NONE.value,
-                action=RecoveryAction.NO_ACTION.value,
+                trigger=RecoveryTrigger(trigger),
+                observed_delivery_phase=ObservedDeliveryPhase.NONE,
+                action=RecoveryAction.NO_ACTION,
                 result=None,
-                reason_code=RecoveryReasonCode.WORKER_LOST.value,
+                reason_code=RecoveryReasonCode.WORKER_LOST,
                 started_at=now,
                 completed_at=None,
             )
-            self.ownership[conversation_id] = (worker_id, fence, lease_expires)
+            self.ownership[conversation_id] = ConversationLease(
+                worker_id=worker_id, fence=fence, expires_at=lease_expires
+            )
             claimed.append(
                 ConversationOwnership(
                     conversation_id=conversation_id,
@@ -1608,22 +1629,30 @@ class MemoryPersistence:
         now = datetime.now(UTC)
         lease_expires = now + timedelta(seconds=lease_duration)
         lost: list[LostLease] = []
-        for conversation_id, (owner, fence, expires_at) in list(self.ownership.items()):
-            if owner != worker_id:
+        for conversation_id, lease in list(self.ownership.items()):
+            if lease.worker_id != worker_id:
                 continue
-            if expires_at < now:
-                lost.append(LostLease(conversation_id=conversation_id, fence=fence))
-                del self.ownership[conversation_id]
+            if not lease.is_live(now):
+                lost.append(LostLease(conversation_id=conversation_id, fence=lease.fence))
+                self.ownership[conversation_id] = ConversationLease(
+                    worker_id=None, fence=lease.fence, expires_at=None
+                )
                 continue
-            self.ownership[conversation_id] = (worker_id, fence, lease_expires)
+            self.ownership[conversation_id] = ConversationLease(
+                worker_id=worker_id, fence=lease.fence, expires_at=lease_expires
+            )
         return tuple(lost)
 
     async def expire_conversation_leases(self, worker_id: str) -> int:
         now = datetime.now(UTC)
         expired = 0
-        for conversation_id, (owner, fence, expires_at) in list(self.ownership.items()):
-            if owner == worker_id and expires_at >= now:
-                self.ownership[conversation_id] = (owner, fence, now - timedelta(microseconds=1))
+        for conversation_id, lease in list(self.ownership.items()):
+            if lease.worker_id == worker_id and lease.is_live(now):
+                self.ownership[conversation_id] = ConversationLease(
+                    worker_id=lease.worker_id,
+                    fence=lease.fence,
+                    expires_at=now - timedelta(microseconds=1),
+                )
                 expired += 1
         return expired
 
@@ -1633,21 +1662,25 @@ class MemoryPersistence:
         worker_id: str,
         fence: int,
     ) -> None:
+        if conversation_id not in self.states:
+            raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
         self._require_owner(conversation_id, worker_id, fence)
-        self.ownership.pop(conversation_id, None)
+        lease = self.ownership[conversation_id]
+        self.ownership[conversation_id] = ConversationLease(
+            worker_id=None, fence=lease.fence, expires_at=None
+        )
 
     async def get_conversation_ownership(
         self, conversation_id: UUID
     ) -> ConversationOwnership | None:
-        ownership = self.ownership.get(conversation_id)
-        if ownership is None:
+        lease = self.ownership.get(conversation_id)
+        if lease is None or lease.worker_id is None or lease.expires_at is None:
             return None
-        worker_id, fence, lease_expires_at = ownership
         return ConversationOwnership(
             conversation_id=conversation_id,
-            worker_id=worker_id,
-            fence=fence,
-            lease_expires_at=lease_expires_at,
+            worker_id=lease.worker_id,
+            fence=lease.fence,
+            lease_expires_at=lease.expires_at,
         )
 
     async def has_live_process(self, conversation_id: UUID) -> bool:
@@ -1683,8 +1716,8 @@ class MemoryPersistence:
             trigger=attempt.trigger,
             observed_delivery_phase=attempt.observed_delivery_phase,
             action=attempt.action,
-            result=result,
-            reason_code=reason_code,
+            result=RecoveryResultCode(result),
+            reason_code=RecoveryReasonCode(reason_code),
             started_at=attempt.started_at,
             completed_at=completed_at,
         )
@@ -1726,17 +1759,17 @@ class MemoryPersistence:
                 if event.type == "interaction_resolved"
                 and getattr(event.payload, "interaction_id", None) == interaction_id
             )
-            await self.commit_interaction_resolution(
+            await self.resolve_interaction_command(
                 conversation_id,
                 state.conversation.owner_id,
-                expected_version,
-                state,
-                (),
-                answer,
-                resolution_event_sequence=sequence,
-                suppress_answer_command=True,
-                worker_id=worker_id,
-                fence=fence,
+                CancelInteractionResolution(
+                    expected_version=expected_version,
+                    state=state,
+                    events=(),
+                    answer=answer,
+                    resolution_event_sequence=sequence,
+                    lease=WorkerFence(worker_id=worker_id, fence=fence),
+                ),
             )
         committed = await self.commit_turn_batch(
             conversation_id,
@@ -1817,11 +1850,11 @@ class MemoryPersistence:
             turn_id=turn_id,
             worker_id=attempt.worker_id,
             fence=attempt.fence,
-            trigger=trigger,
-            observed_delivery_phase=observed_delivery_phase,
-            action=action,
+            trigger=RecoveryTrigger(trigger),
+            observed_delivery_phase=ObservedDeliveryPhase(observed_delivery_phase),
+            action=RecoveryAction(action),
             result=None,
-            reason_code=reason_code,
+            reason_code=RecoveryReasonCode(reason_code),
             started_at=attempt.started_at,
             completed_at=None,
         )
@@ -1846,18 +1879,15 @@ class MemoryPersistence:
         worker_id: str | None,
         fence: int | None,
     ) -> None:
-        if worker_id is None and fence is None:
+        try:
+            expected = WorkerFence.from_optional(worker_id, fence)
+        except ValueError as exc:
+            raise _stale_owner(conversation_id=conversation_id) from exc
+        if expected is None:
             return
-        if worker_id is None or fence is None:
-            raise _stale_owner(conversation_id=conversation_id)
-        ownership = self.ownership.get(conversation_id)
+        lease = self.ownership.get(conversation_id)
         now = datetime.now(UTC)
-        if (
-            ownership is None
-            or ownership[0] != worker_id
-            or ownership[1] != fence
-            or ownership[2] < now
-        ):
+        if lease is None or not lease.matches(expected, now):
             raise _stale_owner(conversation_id=conversation_id)
 
     def _acquire_conversation_owner(
@@ -1869,11 +1899,13 @@ class MemoryPersistence:
         now: datetime,
     ) -> int | None:
         lease_expires = now + timedelta(seconds=lease_duration)
-        ownership = self.ownership.get(conversation_id)
-        if ownership is not None and ownership[0] != worker_id and ownership[2] >= now:
+        lease = self.ownership.get(conversation_id)
+        status = lease.classify(worker_id, now) if lease is not None else LeaseStatus.UNOWNED
+        if status is LeaseStatus.HELD_BY_OTHER:
             return None
-        if ownership is not None and ownership[0] == worker_id and ownership[2] >= now:
-            fence = ownership[1]
+        if status is LeaseStatus.HELD_BY_SELF:
+            assert lease is not None
+            fence = lease.fence
         else:
             # As DjangoPersistence: a command's claim never takes over a
             # conversation with a delivery in flight; recovery does.
@@ -1883,10 +1915,12 @@ class MemoryPersistence:
                 for command in self.commands.values()
             ):
                 return None
-            fence = (ownership[1] if ownership is not None else 0) + 1
-            if ownership is not None and ownership[0] != worker_id:
+            fence = (lease.fence if lease is not None else 0) + 1
+            if status is LeaseStatus.EXPIRED_TAKEOVER:
                 self._mark_processes_orphaned(conversation_id, now=now)
-        self.ownership[conversation_id] = (worker_id, fence, lease_expires)
+        self.ownership[conversation_id] = ConversationLease(
+            worker_id=worker_id, fence=fence, expires_at=lease_expires
+        )
         return fence
 
     def _mark_processes_orphaned(self, conversation_id: UUID, *, now: datetime) -> None:

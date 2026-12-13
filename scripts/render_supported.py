@@ -8,19 +8,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from splits import KINDS, ROOT, package_name, split_root
+from splits import ROOT, SPLIT_SPECS, SplitSpec
 
-TITLES = {
-    "grok": "Grok",
-    "cursor": "Cursor",
-    "codex": "Codex",
-    "claude": "Claude Code",
-    "prime-agent": "Prime Agent",
-    "opencode": "OpenCode",
-    "muse": "Muse Code",
-    "antigravity": "Antigravity",
-}
-assert set(TITLES) == set(KINDS)
 CAPABILITIES = (
     "supports_resume",
     "supports_interrupt",
@@ -32,27 +21,27 @@ CAPABILITIES = (
 KNOWN_PLATFORMS = frozenset({"linux", "darwin", "win32"})
 
 
-def load_documents() -> list[tuple[str, str, dict[str, Any]]]:
-    """Yield ``(kind, title, document)`` with kind as the HarnessKind value (underscored)."""
-    documents: list[tuple[str, str, dict[str, Any]]] = []
-    for kind in KINDS:
-        value = kind.replace("-", "_")
-        path = split_root(kind) / "src" / package_name(kind) / "data" / "compatibility"
-        path /= f"{value}.json"
+def load_documents() -> list[tuple[SplitSpec, dict[str, Any]]]:
+    """Yield ``(spec, document)`` for every registered split."""
+    documents: list[tuple[SplitSpec, dict[str, Any]]] = []
+    for spec in SPLIT_SPECS:
+        path = spec.root / "src" / spec.package / "data" / "compatibility"
+        path /= f"{spec.kind_value}.json"
         document = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(document, dict):
             raise ValueError(f"{path} must contain a JSON object")
-        documents.append((value, TITLES[kind], document))
+        documents.append((spec, document))
     return documents
 
 
-def validate_documents(documents: list[tuple[str, str, dict[str, Any]]], mode: str) -> None:
+def validate_documents(documents: list[tuple[SplitSpec, dict[str, Any]]], mode: str) -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     package_version = project["project"]["version"]
     if mode == "stable" and ".dev" in package_version.lower():
         raise ValueError("stable validation rejects a development proxy version")
 
-    for kind, _title, document in documents:
+    for spec, document in documents:
+        kind = spec.kind_value
         adapter_version = document.get("adapter_version")
         floor = document.get("floor")
         if not isinstance(adapter_version, str) or not adapter_version:
@@ -83,37 +72,18 @@ def validate_documents(documents: list[tuple[str, str, dict[str, Any]]], mode: s
             )
 
 
-def _floor_label(kind: str, floor: dict[str, Any]) -> str:
-    if kind == "codex":
+def _floor_label(spec: SplitSpec, floor: dict[str, Any]) -> str:
+    if spec.floor_style == "codex_sdk":
         return (
             f"SDK `{floor['sdk_version']}` + `{floor['runtime_package']}` "
             f"`{floor['runtime_version']}` (exact)"
         )
-    if kind == "claude":
+    if spec.floor_style == "claude_sdk":
         return f"SDK `{floor['sdk_version']}` + CLI `>= {floor['version']}`"
     return f"CLI `>= {floor['version']}`"
 
 
-# How each adapter applies ``HarnessConfiguration.mode``; the probe advertises
-# the modes a kind applies.
-MODES = {
-    "claude": "`default`, `acceptEdits` and `plan`, applied as the CLI's permission mode "
-    "(`bypassPermissions` is `yolo`).",
-    "codex": "`read_only`, `workspace_write` and `full_access`, applied as the sandbox level.",
-    "cursor": "the values of the session's ACP `mode` config option, read at probe.",
-    "opencode": "the selectable primary agents `opencode agent list` reports, read at probe.",
-    "grok": "none; any mode other than `default` is rejected.",
-    "muse": "none; any mode other than `default` is rejected (MSP takes only the approval policy).",
-    "prime_agent": "none; any mode is rejected (effort replaced it).",
-    "antigravity": "the values of the session's ACP `mode` config option, read at probe: "
-    "`default`, `accept-edits`, `auto` and `plan` on agy 1.5.14, none on 1.4.12. "
-    "`accept-edits` and `auto` let agy approve edits (and, in `auto`, commands it "
-    "judges safe, which bypass TTH's approval-only command guard) without asking TTH; "
-    "`plan` hands its plan to an execution model that edits, so no mode is read-only.",
-}
-
-
-def render(documents: list[tuple[str, str, dict[str, Any]]]) -> str:
+def render(documents: list[tuple[SplitSpec, dict[str, Any]]]) -> str:
     lines = [
         "# Supported Harnesses",
         "",
@@ -128,15 +98,15 @@ def render(documents: list[tuple[str, str, dict[str, Any]]]) -> str:
         "are accepted; `latest_verified` is advisory only.",
         "",
     ]
-    for kind, title, document in documents:
+    for spec, document in documents:
         floor = document["floor"]
         platforms = ", ".join(floor["platforms"])
         lines.extend(
             (
-                f"## {title}",
+                f"## {spec.title}",
                 "",
                 f"- Adapter version: `{document['adapter_version']}`",
-                f"- Floor: {_floor_label(kind, floor)} on {platforms}",
+                f"- Floor: {_floor_label(spec, floor)} on {platforms}",
             )
         )
         latest = document.get("latest_verified")
@@ -146,10 +116,10 @@ def render(documents: list[tuple[str, str, dict[str, Any]]]) -> str:
             identity = latest.get("identity") or latest["version"]
             lines.append(f"- Latest verified: `{identity}` on {latest['platform']}")
         lines.append("- Models and efforts are discovered at probe from the installed CLI.")
-        lines.append(f"- Modes: {MODES[kind]}")
-        if kind in {"grok", "cursor", "antigravity"}:
+        lines.append(f"- Modes: {spec.modes_doc}")
+        if spec.transport_style == "acp":
             lines.append(f"- ACP: v{floor['acp_protocol_version']}")
-        elif kind == "prime_agent":
+        elif spec.transport_style == "jsonl_rpc":
             lines.append("- Transport: JSONL RPC")
         capabilities = floor["capabilities"]
         cells = " | ".join("yes" if capabilities[name] else "no" for name in CAPABILITIES)

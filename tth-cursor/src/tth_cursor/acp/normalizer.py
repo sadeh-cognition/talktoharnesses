@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import Any, cast
 from uuid import UUID, uuid4, uuid5
 
@@ -70,6 +71,16 @@ def _as_list(value: object) -> list[object]:
     return cast(list[object], value)
 
 
+@dataclass(slots=True)
+class _ToolCallState:
+    id: UUID
+    name: str
+    input: dict[str, Any] | None = None
+    output: str = ""
+    sequence: int = 0
+    rejected: bool = False
+
+
 class AcpSessionNormalizer:
     """One normalizer instance per adapter/runtime."""
 
@@ -85,18 +96,12 @@ class AcpSessionNormalizer:
         self._offset_epoch = uuid4().hex[:12]
         self._streams = AcpTextStreams()
         self._plan_id: UUID | None = None
-        self._tools: dict[str, UUID] = {}
-        self._tool_names: dict[str, str] = {}
-        # Each tool call's raw input, unredacted: Cursor's permission request
-        # names the tool call but carries no input of its own.
-        self._tool_inputs: dict[str, dict[str, Any]] = {}
-        # The tool call each open permission request asks about, and the tool
-        # calls an answer rejected: Cursor still reports a rejected shell call
-        # ``completed``, with no output.
+        # Each in-flight tool call's state (id, name, unredacted input, output,
+        # sequence, and whether a permission answer rejected it); evicted on
+        # completion and turn end.
+        self._tools: dict[str, _ToolCallState] = {}
+        # The tool call each open permission request asks about.
         self._asked_tool_calls: dict[UUID, str] = {}
-        self._rejected_tool_calls: set[str] = set()
-        self._tool_outputs: dict[str, str] = {}
-        self._tool_seqs: dict[str, int] = {}
         self._seen_native_ids: set[str] = set()
         self._seen_offsets: set[str] = set()
         self._redaction_patterns: tuple[str, ...] = ()
@@ -113,6 +118,8 @@ class AcpSessionNormalizer:
         self._active_turn_id = turn_id
         self._resync_mode = False
         self._streams.clear()
+        self._tools.clear()
+        self._asked_tool_calls.clear()
         self._plan_id = None
         self._usage.reset()
 
@@ -135,6 +142,8 @@ class AcpSessionNormalizer:
     def end_turn_context(self) -> None:
         self._active_turn_id = None
         self._streams.clear()
+        self._tools.clear()
+        self._asked_tool_calls.clear()
 
     def note_seen_native(self, native_id: str) -> bool:
         """Return True if this native id was already seen (duplicate)."""
@@ -295,16 +304,16 @@ class AcpSessionNormalizer:
         tool_call_id = update.get("toolCallId")
         if not isinstance(tool_call_id, str):
             raise DomainError(ErrorCode.PROTOCOL_ERROR, "tool_call missing toolCallId")
-        if self.note_seen_native(tool_call_id) and tool_call_id in self._tools:
+        if self.note_seen_native(tool_call_id):
             return []
         tool_id = _stable_uuid(f"tool:{self._native_session_id}:{tool_call_id}")
-        self._tools[tool_call_id] = tool_id
         name = str(update.get("title") or update.get("kind") or "tool")
-        self._tool_names[tool_call_id] = name
+        state = self._tools.setdefault(tool_call_id, _ToolCallState(tool_id, name))
+        state.name = name
         raw_input = update.get("rawInput") or update.get("arguments")
         arguments: dict[str, Any] | None = _as_dict(raw_input) if raw_input is not None else {}
         if arguments:
-            self._tool_inputs[tool_call_id] = arguments
+            state.input = arguments
         if arguments is None:
             arguments = {"value": raw_input}
         arguments = self._redact(arguments)
@@ -329,32 +338,37 @@ class AcpSessionNormalizer:
         tool_call_id = update.get("toolCallId")
         if not isinstance(tool_call_id, str):
             raise DomainError(ErrorCode.PROTOCOL_ERROR, "tool_call_update missing toolCallId")
-        tool_id = self._tools.get(tool_call_id)
-        if tool_id is None:
-            tool_id = _stable_uuid(f"tool:{self._native_session_id}:{tool_call_id}")
-            self._tools[tool_call_id] = tool_id
-        name = self._tool_names.get(tool_call_id, str(update.get("title") or "tool"))
+        state = self._tools.get(tool_call_id)
+        if state is None:
+            if self.note_seen_native(tool_call_id):
+                return []
+            state = _ToolCallState(
+                _stable_uuid(f"tool:{self._native_session_id}:{tool_call_id}"),
+                str(update.get("title") or "tool"),
+            )
+            self._tools[tool_call_id] = state
+        tool_id, name = state.id, state.name
+        self.note_seen_native(tool_call_id)
         raw_input = _as_dict(update.get("rawInput"))
         if raw_input:
-            self._tool_inputs[tool_call_id] = raw_input
+            state.input = raw_input
         events: list[HarnessEvent] = []
         status = update.get("status")
         content = update.get("content")
         if isinstance(content, str) and content:
-            prev = self._tool_outputs.get(tool_call_id, "")
-            self._tool_outputs[tool_call_id] = prev + content
-            seq = self._tool_seqs.get(tool_call_id, 0) + 1
-            self._tool_seqs[tool_call_id] = seq
+            state.output += content
+            state.sequence += 1
             events.append(
                 ToolOutputDeltaPayload(
                     turn_id=turn_id,
                     tool_id=tool_id,
-                    sequence=seq,
+                    sequence=state.sequence,
                     text=content,
                 )
             )
+        terminal = status in ("completed", "success", "failed", "error")
         if status in ("completed", "success"):
-            full = self._tool_outputs.get(tool_call_id, "")
+            full = state.output
             tail = CanonicalToolResult(
                 turn_id=turn_id,
                 tool_name=name,
@@ -363,9 +377,7 @@ class AcpSessionNormalizer:
             ).output_tail
             raw_output = _as_dict(update.get("rawOutput")) or {}
             # A rejected call never ran, like a declined Codex command.
-            rejected = (
-                tool_call_id in self._rejected_tool_calls or raw_output.get("rejected") is True
-            )
+            rejected = state.rejected or raw_output.get("rejected") is True
             events.append(
                 ToolCompletedPayload(
                     turn_id=turn_id,
@@ -386,6 +398,8 @@ class AcpSessionNormalizer:
             )
         elif status in ("in_progress", "running"):
             events.append(ToolStartedPayload(turn_id=turn_id, tool_id=tool_id, tool_name=name))
+        if terminal:
+            del self._tools[tool_call_id]
         return events
 
     def _plan(self, update: dict[str, Any]) -> list[HarnessEvent]:
@@ -459,10 +473,11 @@ class AcpSessionNormalizer:
             if isinstance(tool_call_id, str):
                 self._asked_tool_calls[interaction_id] = tool_call_id
                 title = tool_call.get("title")
-                if isinstance(title, str) and title and tool_call_id in self._tool_names:
+                state = self._tools.get(tool_call_id)
+                if isinstance(title, str) and title and state is not None:
                     # Cursor's tool_call names an MCP call only "MCP: tool";
                     # its permission request names the server and tool.
-                    self._tool_names[tool_call_id] = title
+                    state.name = title
         summary_raw = params.get("description") or params.get("summary") or ""
         options_obj = params.get("options")
         options: list[dict[str, Any]] = []
@@ -509,7 +524,14 @@ class AcpSessionNormalizer:
         """Note how a permission request was answered; ``None`` if it never was."""
         tool_call_id = self._asked_tool_calls.pop(interaction_id, None)
         if tool_call_id is not None and decision is ApprovalDecision.DENY:
-            self._rejected_tool_calls.add(tool_call_id)
+            state = self._tools.get(tool_call_id)
+            if state is None:
+                state = _ToolCallState(
+                    _stable_uuid(f"tool:{self._native_session_id}:{tool_call_id}"),
+                    "tool",
+                )
+                self._tools[tool_call_id] = state
+            state.rejected = True
 
     def _available_decisions(
         self, options: Sequence[dict[str, Any]]
@@ -528,7 +550,10 @@ class AcpSessionNormalizer:
         """The input the permission request's tool call reported before it, if any."""
         tool_call = _as_dict(params.get("toolCall"))
         tool_call_id = tool_call.get("toolCallId") if tool_call is not None else None
-        return self._tool_inputs.get(tool_call_id) if isinstance(tool_call_id, str) else None
+        if not isinstance(tool_call_id, str):
+            return None
+        state = self._tools.get(tool_call_id)
+        return state.input if state is not None else None
 
     def _normalize_approval_action(
         self,
@@ -552,17 +577,18 @@ class AcpSessionNormalizer:
             tool_call_id = tool_call.get("toolCallId")
             if input_map is None and isinstance(tool_call_id, str):
                 # The input the tool call itself reported: still structured.
-                input_map = self._tool_inputs.get(tool_call_id)
+                state = self._tools.get(tool_call_id)
+                input_map = state.input if state is not None else None
             if input_map is not None:
                 if input_map.get("network") is True:
                     return NetworkApprovalAction()
                 cmd = input_map.get("command")
                 if isinstance(cmd, str) and cmd:
-                    return CommandApprovalAction(argv=(cmd,))
+                    return CommandApprovalAction.from_shell_line(cmd)
                 if isinstance(cmd, list):
                     raw_cmd = cast(list[object], cmd)
                     if raw_cmd and all(isinstance(item, str) for item in raw_cmd):
-                        return CommandApprovalAction(argv=tuple(cast(list[str], raw_cmd)))
+                        return CommandApprovalAction.from_argv(tuple(cast(list[str], raw_cmd)))
                 path = input_map.get("path")
                 op_raw = input_map.get("operation")
                 if isinstance(path, str) and isinstance(op_raw, str):

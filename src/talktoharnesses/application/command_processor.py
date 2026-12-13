@@ -6,10 +6,17 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Callable, Coroutine, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, NamedTuple, TypedDict
-from uuid import UUID, uuid4
+from typing import Any, Literal, NamedTuple
+from uuid import UUID
 
+from talktoharnesses.application._helpers import (
+    FenceCommitKwargs,
+    public_failure_message,
+    safe_publish,
+    settle_command,
+)
 from talktoharnesses.application.conflict_retry import retry_on_conflict
 from talktoharnesses.application.delta_batcher import DeltaBatcher
 from talktoharnesses.application.event_dispatcher import (
@@ -20,7 +27,6 @@ from talktoharnesses.application.event_dispatcher import (
     mark_command_delivery_started,
 )
 from talktoharnesses.application.faults import FaultCallback, FaultPoint, checkpoint
-from talktoharnesses.application.handoff import HandoffMark, handoff_mark, render_handoff
 from talktoharnesses.application.model_calls import read_turn_model_calls
 from talktoharnesses.application.observability import get_observability
 from talktoharnesses.application.persistence import (
@@ -28,6 +34,12 @@ from talktoharnesses.application.persistence import (
     Persistence,
 )
 from talktoharnesses.application.publisher import CommittedEventPublisher
+from talktoharnesses.application.switch_executor import (
+    SWITCH_COMMIT_ATTEMPTS as SWITCH_COMMIT_ATTEMPTS,
+)
+from talktoharnesses.application.switch_executor import (
+    SwitchCommandExecutor,
+)
 from talktoharnesses.application.turn_endings import (
     TurnEnding,
     active_turn_outcome_unknown,
@@ -53,19 +65,14 @@ from talktoharnesses.domain.events import (
 from talktoharnesses.domain.models import (
     AnswerInteractionPayload,
     Command,
-    ConversationHarnessBinding,
     InteractionAnswer,
     PendingInteraction,
     SteerPayload,
     SubmitTurnPayload,
-    SwitchHarnessPayload,
 )
 from talktoharnesses.domain.transitions import (
     ConversationState,
     apply_steer,
-    commit_switch,
-    conversation_busy,
-    fail_switch,
     fail_turn,
     start_turn,
 )
@@ -112,8 +119,6 @@ TRANSIENT_STARTUP_ERRORS = frozenset(
     }
 )
 MAX_TRANSIENT_STARTUP_ATTEMPTS = 3
-# Commits of a switch whose version moved for nothing that changes it.
-SWITCH_COMMIT_ATTEMPTS = 3
 
 
 def _startup_error_is_retryable(exc: BaseException, command: Command) -> bool:
@@ -130,11 +135,6 @@ def _startup_error_is_retryable(exc: BaseException, command: Command) -> bool:
     return (
         exc.code in TRANSIENT_STARTUP_ERRORS and command.attempts < MAX_TRANSIENT_STARTUP_ATTEMPTS
     )
-
-
-class _FenceCommitKwargs(TypedDict, total=False):
-    worker_id: str
-    fence: int
 
 
 _PendingHarnessInput = tuple[HarnessEvent, datetime, EventOrigin]
@@ -155,22 +155,6 @@ async def _finish_delivery_cleanup(cleanup: Coroutine[Any, Any, None]) -> None:
     task.result()
     if cancellation is not None:
         raise cancellation
-
-
-# What committing events moves, which a switch does not decide on: the version
-# and event sequence, and the outgoing session's dedupe state, which the
-# switch resets anyway.
-_SWITCH_INDIFFERENT: Any = {
-    "conversation": {"version", "next_event_sequence", "updated_at"},
-    "seen_native_ids": True,
-    "seen_stream_offsets": True,
-    "split_stream": True,
-}
-
-
-def _switch_basis(state: ConversationState) -> dict[str, Any]:
-    """What a switch decided on in ``state``."""
-    return state.model_dump(exclude=_SWITCH_INDIFFERENT)
 
 
 def _changed_commands(before: ConversationState, after: ConversationState) -> tuple[Command, ...]:
@@ -196,6 +180,64 @@ def _event_origin(managed: ManagedRuntime | None, state: ConversationState) -> E
         tuple(seen_offsets - state.seen_stream_offsets),
         adapter.split_cursor(),
     )
+
+
+_FenceState = Literal["unfenced", "lost"] | int
+
+
+@dataclass(slots=True)
+class _ConversationSlot:
+    """Normalized per-conversation runtime state owned by ``CommandProcessor``."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    fence: _FenceState = "unfenced"
+    pump: asyncio.Task[None] | None = None
+    batcher: DeltaBatcher | None = None
+    command_tasks: dict[UUID, asyncio.Task[None]] = field(default_factory=dict)
+
+    def set_fence(self, fence: int) -> None:
+        self.fence = fence
+
+    def lose_fence(self) -> None:
+        self.fence = "lost"
+        batcher, self.batcher = self.batcher, None
+        if batcher is not None:
+            batcher.abandon()
+
+    @property
+    def fence_lost(self) -> bool:
+        return self.fence == "lost"
+
+    def commit_kwargs(self, conversation_id: UUID, worker_id: str | None) -> FenceCommitKwargs:
+        if self.fence == "lost":
+            # Never fall back to an unfenced write once ownership was lost:
+            # another worker may own the conversation by now.
+            raise DomainError(
+                ErrorCode.STALE_OWNER,
+                "conversation fence was lost",
+                details={"conversation_id": str(conversation_id)},
+            )
+        if isinstance(self.fence, int) and worker_id is not None:
+            return {"worker_id": worker_id, "fence": self.fence}
+        return {}
+
+
+@dataclass(frozen=True, slots=True)
+class _ProcessorStopped:
+    claims_enabled: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class _ProcessorRunning:
+    claims_enabled: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class _ProcessorDraining:
+    pass
+
+
+_ProcessorState = _ProcessorStopped | _ProcessorRunning | _ProcessorDraining
 
 
 class CommandProcessor:
@@ -234,39 +276,71 @@ class CommandProcessor:
         self._fault_callback = fault_callback
 
         self._worker_id: str | None = None
-        self._running = False
-        self._draining = False
-        # Coordinator disables claims until initial recovery finishes.
-        self._claims_enabled = True
-        self._fences: dict[UUID, int] = {}
-        # Conversations whose fence was dropped after an ownership loss. Writes
-        # for them must fail closed until a new claim installs a fresh fence.
-        self._lost_fences: set[UUID] = set()
+        self._state: _ProcessorState = _ProcessorStopped(claims_enabled=True)
+        self._slots: dict[UUID, _ConversationSlot] = {}
         self._claim_task: asyncio.Task[None] | None = None
         # Set when a command was accepted in this process (see ``wake``).
         self._claim_wake = asyncio.Event()
-        self._command_tasks: dict[UUID, asyncio.Task[None]] = {}
-        self._task_conversations: dict[UUID, UUID] = {}
-        self._conv_locks: dict[UUID, asyncio.Lock] = {}
-        self._pumps: dict[UUID, asyncio.Task[None]] = {}
-        self._batchers: dict[UUID, DeltaBatcher] = {}
         # Reads of ended turns' model calls (``_read_model_calls``), so stop()
         # can cancel them. Each is also on its runtime's ``model_call_reads``,
         # which closing that runtime waits for; a runtime can close while the
         # processor runs, and the processor can stop with runtimes still open.
         self._model_call_reads: set[asyncio.Task[None]] = set()
+        self._switch_executor = SwitchCommandExecutor(
+            self,
+            persistence=persistence,
+            publisher=publisher,
+            runtime_manager=runtime_manager,
+            clock=self._clock,
+            fault_callback=fault_callback,
+        )
+
+    @property
+    def is_running(self) -> bool:
+        return not isinstance(self._state, _ProcessorStopped)
+
+    @property
+    def is_draining(self) -> bool:
+        return isinstance(self._state, _ProcessorDraining)
+
+    @property
+    def _claims_enabled(self) -> bool:
+        return not isinstance(self._state, _ProcessorDraining) and self._state.claims_enabled
+
+    @property
+    def active_pumps(self) -> dict[UUID, asyncio.Task[None]]:
+        return {cid: slot.pump for cid, slot in self._slots.items() if slot.pump is not None}
+
+    @property
+    def active_batchers(self) -> dict[UUID, DeltaBatcher]:
+        return {cid: slot.batcher for cid, slot in self._slots.items() if slot.batcher is not None}
+
+    @property
+    def active_command_tasks(self) -> dict[UUID, asyncio.Task[None]]:
+        return {
+            command_id: task
+            for slot in self._slots.values()
+            for command_id, task in slot.command_tasks.items()
+        }
+
+    def _slot(self, conversation_id: UUID) -> _ConversationSlot:
+        slot = self._slots.get(conversation_id)
+        if slot is None:
+            slot = _ConversationSlot()
+            self._slots[conversation_id] = slot
+        return slot
 
     async def start(self, worker_id: str) -> None:
-        if self._running:
+        if not isinstance(self._state, _ProcessorStopped):
             return
+        claims_enabled = self._state.claims_enabled
         self.initialize_worker(worker_id)
-        self._running = True
-        self._draining = False
+        self._state = _ProcessorRunning(claims_enabled=claims_enabled)
         self._claim_task = asyncio.create_task(self._claim_loop(), name=f"claim-{worker_id}")
 
     def initialize_worker(self, worker_id: str) -> None:
         """Install ownership before recovery can create event pumps."""
-        if self._running and self._worker_id != worker_id:
+        if self.is_running and self._worker_id != worker_id:
             raise DomainError(ErrorCode.INVALID_STATE, "command worker already started")
         self._worker_id = worker_id
 
@@ -281,47 +355,67 @@ class CommandProcessor:
     @property
     def claim_loop_healthy(self) -> bool:
         task = self._claim_task
-        return self._running and task is not None and not task.done()
+        return self.is_running and task is not None and not task.done()
 
     async def stop(self) -> None:
-        self._running = False
-        self._claims_enabled = False
-        if self._claim_task is not None:
-            self._claim_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._claim_task
-            self._claim_task = None
-        for task in list(self._command_tasks.values()):
-            task.cancel()
-        if self._command_tasks:
-            await asyncio.gather(*self._command_tasks.values(), return_exceptions=True)
-        self._command_tasks.clear()
-        self._task_conversations.clear()
-        for task in list(self._pumps.values()):
-            task.cancel()
-        if self._pumps:
-            await asyncio.gather(*self._pumps.values(), return_exceptions=True)
-        self._pumps.clear()
-        for batcher in list(self._batchers.values()):
-            with contextlib.suppress(Exception):
-                await batcher.close()
-        self._batchers.clear()
-        reads = list(self._model_call_reads)
-        for task in reads:
-            task.cancel()
-        if reads:
-            await asyncio.gather(*reads, return_exceptions=True)
+        if isinstance(self._state, _ProcessorRunning):
+            self._state = _ProcessorDraining()
+        elif isinstance(self._state, _ProcessorStopped):
+            self._state = _ProcessorStopped(claims_enabled=False)
+        try:
+            if self._claim_task is not None:
+                self._claim_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._claim_task
+                self._claim_task = None
+            cmd_tasks = [
+                task for slot in self._slots.values() for task in list(slot.command_tasks.values())
+            ]
+            for task in cmd_tasks:
+                task.cancel()
+            if cmd_tasks:
+                await asyncio.gather(*cmd_tasks, return_exceptions=True)
+            pumps = [slot.pump for slot in self._slots.values() if slot.pump is not None]
+            for task in pumps:
+                task.cancel()
+            if pumps:
+                await asyncio.gather(*pumps, return_exceptions=True)
+            batchers = [slot.batcher for slot in self._slots.values() if slot.batcher is not None]
+            for slot in self._slots.values():
+                slot.command_tasks.clear()
+                slot.pump = None
+                slot.batcher = None
+            for batcher in batchers:
+                with contextlib.suppress(Exception):
+                    await batcher.close()
+            reads = list(self._model_call_reads)
+            for task in reads:
+                task.cancel()
+            if reads:
+                await asyncio.gather(*reads, return_exceptions=True)
+        finally:
+            self._state = _ProcessorStopped(claims_enabled=False)
 
     def set_claims_enabled(self, enabled: bool) -> None:
-        self._claims_enabled = enabled
+        match self._state:
+            case _ProcessorStopped():
+                self._state = _ProcessorStopped(claims_enabled=enabled)
+            case _ProcessorRunning():
+                self._state = _ProcessorRunning(claims_enabled=enabled)
+            case _ProcessorDraining():
+                pass
 
     def begin_shutdown(self) -> None:
-        self._draining = True
-        self._claims_enabled = False
+        match self._state:
+            case _ProcessorRunning():
+                self._state = _ProcessorDraining()
+            case _ProcessorStopped():
+                self._state = _ProcessorStopped(claims_enabled=False)
+            case _ProcessorDraining():
+                pass
 
     def set_fence(self, conversation_id: UUID, fence: int) -> None:
-        self._fences[conversation_id] = fence
-        self._lost_fences.discard(conversation_id)
+        self._slot(conversation_id).set_fence(fence)
 
     def _lose_fence(self, conversation_id: UUID) -> None:
         """From here on nothing is written for the conversation.
@@ -331,40 +425,32 @@ class CommandProcessor:
         never waits, so this is safe to call from the batch's own flush and
         from the pump itself.
         """
-        self._fences.pop(conversation_id, None)
-        self._lost_fences.add(conversation_id)
-        batcher = self._batchers.pop(conversation_id, None)
-        if batcher is not None:
-            batcher.abandon()
+        self._slot(conversation_id).lose_fence()
 
     def ensure_pump(self, conversation_id: UUID) -> None:
-        self._ensure_pump(conversation_id)
+        if self.is_draining:
+            return
+        slot = self._slot(conversation_id)
+        if slot.pump is not None and not slot.pump.done():
+            return
+        slot.pump = asyncio.create_task(
+            self._event_pump(conversation_id),
+            name=f"event-pump-{conversation_id}",
+        )
 
-    def _fence_kwargs(self, conversation_id: UUID) -> _FenceCommitKwargs:
-        fence = self._fences.get(conversation_id)
-        if fence is None and conversation_id in self._lost_fences:
-            # Never fall back to an unfenced write once ownership was lost:
-            # another worker may own the conversation by now.
-            raise DomainError(
-                ErrorCode.STALE_OWNER,
-                "conversation fence was lost",
-                details={"conversation_id": str(conversation_id)},
-            )
-        if self._worker_id is None or fence is None:
+    def fence_kwargs(self, conversation_id: UUID) -> FenceCommitKwargs:
+        slot = self._slots.get(conversation_id)
+        if slot is None:
             return {}
-        return {"worker_id": self._worker_id, "fence": fence}
+        return slot.commit_kwargs(conversation_id, self._worker_id)
 
     def _lock_for(self, conversation_id: UUID) -> asyncio.Lock:
-        lock = self._conv_locks.get(conversation_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._conv_locks[conversation_id] = lock
-        return lock
+        return self._slot(conversation_id).lock
 
     async def _claim_loop(self) -> None:
         assert self._worker_id is not None
         wait = self._poll_interval
-        while self._running:
+        while self.is_running:
             claimed_any = False
             try:
                 if self._claims_enabled:
@@ -376,7 +462,8 @@ class CommandProcessor:
                     claimed_any = bool(claimed)
                     for claimed_command in claimed:
                         command = claimed_command.command
-                        existing = self._command_tasks.get(command.id)
+                        slot = self._slot(command.conversation_id)
+                        existing = slot.command_tasks.get(command.id)
                         if existing is not None and not existing.done():
                             # The claim query re-claims expired-lease commands;
                             # when the lease lapsed under our own still-running
@@ -387,18 +474,17 @@ class CommandProcessor:
                                 command.id,
                             )
                             continue
-                        self.set_fence(command.conversation_id, claimed_command.fence)
+                        slot.set_fence(claimed_command.fence)
                         await checkpoint(self._fault_callback, FaultPoint.AFTER_CLAIM_COMMIT)
                         task = asyncio.create_task(
                             self._handle_command(command),
                             name=f"cmd-{command.id}",
                         )
-                        self._command_tasks[command.id] = task
-                        self._task_conversations[command.id] = command.conversation_id
+                        slot.command_tasks[command.id] = task
                         task.add_done_callback(
-                            lambda done, command_id=command.id: (
-                                self._forget_command_task(command_id)
-                                if self._command_tasks.get(command_id) is done
+                            lambda done, cid=command.conversation_id, command_id=command.id: (
+                                self._forget_command_task(cid, command_id)
+                                if self._slot(cid).command_tasks.get(command_id) is done
                                 else None
                             )
                         )
@@ -434,9 +520,10 @@ class CommandProcessor:
                     command.id,
                 )
 
-    def _forget_command_task(self, command_id: UUID) -> None:
-        self._command_tasks.pop(command_id, None)
-        self._task_conversations.pop(command_id, None)
+    def _forget_command_task(self, conversation_id: UUID, command_id: UUID) -> None:
+        slot = self._slots.get(conversation_id)
+        if slot is not None:
+            slot.command_tasks.pop(command_id, None)
 
     async def let_go(self, conversation_id: UUID, *, reason: str) -> None:
         """Stop working on a conversation this worker no longer owns, fence
@@ -444,7 +531,7 @@ class CommandProcessor:
         runtime is let go of, not closed."""
         self._lose_fence(conversation_id)
         with contextlib.suppress(Exception):
-            await self._quiesce_pump(conversation_id)
+            await self.quiesce_pump(conversation_id)
         await self.cancel_conversation_commands(conversation_id)
         with contextlib.suppress(Exception):
             await self._runtime.split_sessions.let_go(conversation_id, reason=reason)
@@ -452,12 +539,19 @@ class CommandProcessor:
     async def let_go_of_all(self) -> None:
         """Stop working on every conversation: the worker lost its lease. Every
         fence goes before anything else stops; the caller lets go of the runtimes."""
-        conversations = {*self._fences, *self._pumps, *self._task_conversations.values()}
+        conversations = [
+            cid
+            for cid, slot in list(self._slots.items())
+            if isinstance(slot.fence, int)
+            or slot.pump is not None
+            or slot.batcher is not None
+            or slot.command_tasks
+        ]
         for conversation_id in conversations:
             self._lose_fence(conversation_id)
         for conversation_id in conversations:
             with contextlib.suppress(Exception):
-                await self._quiesce_pump(conversation_id)
+                await self.quiesce_pump(conversation_id)
             await self.cancel_conversation_commands(conversation_id)
 
     async def cancel_conversation_commands(self, conversation_id: UUID) -> None:
@@ -466,13 +560,14 @@ class CommandProcessor:
         A sibling task could otherwise observe a shutdown error from the closed
         runtime and settle its command after the fence is gone.
         """
+        slot = self._slots.get(conversation_id)
+        if slot is None:
+            return
         current = asyncio.current_task()
         doomed = [
             task
-            for command_id, task in list(self._command_tasks.items())
-            if self._task_conversations.get(command_id) == conversation_id
-            and task is not current
-            and not task.done()
+            for task in list(slot.command_tasks.values())
+            if task is not current and not task.done()
         ]
         for task in doomed:
             task.cancel()
@@ -480,7 +575,7 @@ class CommandProcessor:
             await asyncio.gather(*doomed, return_exceptions=True)
 
     async def _execute_command(self, command: Command) -> None:
-        if self._draining:
+        if self.is_draining:
             return
         state = await self._persistence.get_worker_snapshot(command.conversation_id)
         now = self._clock()
@@ -503,7 +598,7 @@ class CommandProcessor:
                     "command %s already delivered; not redelivering",
                     command.id,
                 )
-                self._ensure_pump(command.conversation_id)
+                self.ensure_pump(command.conversation_id)
                 return
             if durable.delivery_started_at is not None:
                 # A previous delivery reached the adapter call and its outcome
@@ -512,22 +607,16 @@ class CommandProcessor:
                     "command %s has an ambiguous prior delivery; marking outcome unknown",
                     command.id,
                 )
-                unknown = durable.model_copy(
-                    update={
-                        "status": CommandStatus.OUTCOME_UNKNOWN,
-                        "worker_id": None,
-                        "lease_expires_at": None,
-                    }
-                )
+                unknown = durable.mark_outcome_unknown()
                 await self._persistence.update_command(
                     unknown,
-                    **self._fence_kwargs(command.conversation_id),
+                    **self.fence_kwargs(command.conversation_id),
                 )
                 get_observability().record_command(
                     kind=command.kind,
                     outcome=CommandStatus.OUTCOME_UNKNOWN.value,
                 )
-                self._ensure_pump(command.conversation_id)
+                self.ensure_pump(command.conversation_id)
                 return
 
         # The aggregate command projection predates this worker's durable claim.
@@ -541,20 +630,20 @@ class CommandProcessor:
 
         # Switching replaces the binding, so it must never resume the old one first.
         if command.kind == CommandKind.SWITCH_HARNESS:
-            await self._execute_switch(command, state)
+            await self._switch_executor.execute(command)
             return
 
         if await self._runtime.ensure_binding_current(command.conversation_id, state) is None:
             # A cold sandbox start can outlive the claim lease; keep it
             # renewed so the claim loop cannot hand this command out again.
-            lease_task = self._spawn_lease_keepalive(command)
+            lease_task = self.spawn_lease_keepalive(command)
             try:
                 await self._ensure_runtime(state)
             except Exception as exc:
                 # Stop renewing before settling: a renew tick landing after
                 # the settle commit fails with "lease not found" and cancels
                 # this task between the durable write and the live publish.
-                await self._cancel_lease_keepalive(lease_task)
+                await self.cancel_lease_keepalive(lease_task)
                 lease_task = None
                 if _startup_error_is_retryable(exc, command):
                     raise
@@ -567,7 +656,7 @@ class CommandProcessor:
                 await self._fail_undeliverable_command(command, error)
                 return
             finally:
-                await self._cancel_lease_keepalive(lease_task)
+                await self.cancel_lease_keepalive(lease_task)
             state = await self._persistence.get_worker_snapshot(command.conversation_id)
             if command.id not in state.commands:
                 commands = dict(state.commands)
@@ -596,7 +685,7 @@ class CommandProcessor:
                 (),
                 (command,),
                 lease_duration=self._lease_seconds if self._worker_id is not None else None,
-                **self._fence_kwargs(command.conversation_id),
+                **self.fence_kwargs(command.conversation_id),
             )
             return
 
@@ -614,7 +703,7 @@ class CommandProcessor:
                 result.state,
                 result.events,
                 _changed_commands(state, result.state),
-                **self._fence_kwargs(command.conversation_id),
+                **self.fence_kwargs(command.conversation_id),
             )
             await self._safe_publish(committed, state=result.state)
             state = result.state
@@ -624,10 +713,10 @@ class CommandProcessor:
         started_cmd = await self._persistence.update_command(
             started_cmd,
             lease_duration=self._lease_seconds if self._worker_id is not None else None,
-            **self._fence_kwargs(command.conversation_id),
+            **self.fence_kwargs(command.conversation_id),
         )
         await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERY_STARTED)
-        if self._draining:
+        if self.is_draining:
             return
 
         adapter = managed.adapter
@@ -635,7 +724,7 @@ class CommandProcessor:
 
         if command.kind == CommandKind.ANSWER_INTERACTION:
             await self._execute_answer_delivery(started_cmd, state, adapter, session)
-            self._ensure_pump(command.conversation_id)
+            self.ensure_pump(command.conversation_id)
             return
 
         if command.kind == CommandKind.SUBMIT_TURN:
@@ -678,13 +767,14 @@ class CommandProcessor:
                 await self._fallback_failed_steer(started_cmd)
                 return
         elif command.kind == CommandKind.INTERRUPT:
-            batcher = self._batchers.get(command.conversation_id)
+            slot = self._slots.get(command.conversation_id)
+            batcher = slot.batcher if slot is not None else None
             if batcher is not None:
                 await batcher.flush()
             if self._broker is not None:
                 await self._broker.cancel_open_for_interrupt(  # type: ignore[attr-defined]
                     command.conversation_id,
-                    **self._fence_kwargs(command.conversation_id),
+                    **self.fence_kwargs(command.conversation_id),
                 )
             logger.info(
                 "conversation %s: delivering interrupt command %s to adapter (active turn %s)",
@@ -700,32 +790,23 @@ class CommandProcessor:
             )
         else:
             logger.warning("command kind %s not executable by worker", command.kind)
-            settled = started_cmd.model_copy(
-                update={
-                    "status": CommandStatus.SETTLED,
-                    "settled_at": self._clock(),
-                    "worker_id": None,
-                    "lease_expires_at": None,
-                }
-            )
+            settled = started_cmd.settle(self._clock())
             await self._persistence.update_command(
                 settled,
-                **self._fence_kwargs(command.conversation_id),
+                **self.fence_kwargs(command.conversation_id),
             )
             return
 
         await checkpoint(self._fault_callback, FaultPoint.AFTER_NATIVE_ACK)
 
-        if self._draining:
+        if self.is_draining:
             return
 
         now = self._clock()
-        delivered_cmd = started_cmd.model_copy(
-            update={"status": CommandStatus.DELIVERED, "delivered_at": now}
-        )
+        delivered_cmd = started_cmd.mark_delivered(now)
         await self._persistence.update_command(
             delivered_cmd,
-            **self._fence_kwargs(command.conversation_id),
+            **self.fence_kwargs(command.conversation_id),
         )
         await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERED)
         get_observability().record_command(
@@ -733,7 +814,7 @@ class CommandProcessor:
             outcome=CommandStatus.DELIVERED.value,
         )
 
-        self._ensure_pump(command.conversation_id)
+        self.ensure_pump(command.conversation_id)
 
     async def _execute_answer_delivery(
         self,
@@ -766,7 +847,7 @@ class CommandProcessor:
         try:
             await checkpoint(self._fault_callback, FaultPoint.AFTER_NATIVE_ACK)
 
-            if self._draining:
+            if self.is_draining:
                 return
 
             # The provider has the answer now. The turn's next events (the
@@ -779,17 +860,8 @@ class CommandProcessor:
                 if command.id in latest.commands:
                     _, delivered = mark_command_delivered(latest, command.id, now=now)
                 else:
-                    delivered = command.model_copy(
-                        update={"status": CommandStatus.DELIVERED, "delivered_at": now}
-                    )
-                settled = delivered.model_copy(
-                    update={
-                        "status": CommandStatus.SETTLED,
-                        "settled_at": now,
-                        "worker_id": None,
-                        "lease_expires_at": None,
-                    }
-                )
+                    delivered = command.mark_delivered(now)
+                settled = delivered.settle(now)
                 commands = dict(latest.commands)
                 commands[settled.id] = settled
                 settled_state = latest.model_copy(update={"commands": commands})
@@ -799,7 +871,7 @@ class CommandProcessor:
                     settled_state,
                     (),
                     (settled,),
-                    **self._fence_kwargs(command.conversation_id),
+                    **self.fence_kwargs(command.conversation_id),
                 )
 
             await retry_on_conflict(_settle)
@@ -838,7 +910,7 @@ class CommandProcessor:
             )
             return
         else:
-            await self._quiesce_pump(conversation_id)
+            await self.quiesce_pump(conversation_id)
             await self._end_unobservable_turn(conversation_id, settlement)
         get_observability().record_command(
             kind=command.kind,
@@ -863,7 +935,7 @@ class CommandProcessor:
             now=now,
             message=(
                 "the answer to an approval or question may not have reached the harness: "
-                + _public_failure_message(exc, ErrorCode.PROTOCOL_ERROR)
+                + public_failure_message(exc, ErrorCode.PROTOCOL_ERROR)
             ),
         )
         snapshot = await self._persistence.get_worker_snapshot(command.conversation_id)
@@ -874,7 +946,8 @@ class CommandProcessor:
     def _letting_go(self, conversation_id: UUID) -> bool:
         """Whether the worker hands the conversation over (draining, or its fence
         lost), leaving its runtime and turn to whoever owns it next."""
-        return self._draining or conversation_id in self._lost_fences
+        slot = self._slots.get(conversation_id)
+        return self.is_draining or (slot is not None and slot.fence_lost)
 
     async def _mark_answer_outcome_unknown(self, command: Command) -> None:
         await self._commit_turn_ending(command.conversation_id, answer_outcome_unknown(command))
@@ -894,14 +967,7 @@ class CommandProcessor:
             steer_succeeded=False,
         )
         queued = result.command or current
-        released = queued.model_copy(
-            update={
-                "status": CommandStatus.ACCEPTED,
-                "worker_id": None,
-                "lease_expires_at": None,
-                "delivery_started_at": None,
-            }
-        )
+        released = queued.release_to_accepted()
         commands = dict(result.state.commands)
         commands[released.id] = released
         next_state = result.state.model_copy(update={"commands": commands})
@@ -911,235 +977,9 @@ class CommandProcessor:
             next_state,
             result.events,
             (released,),
-            **self._fence_kwargs(command.conversation_id),
+            **self.fence_kwargs(command.conversation_id),
         )
         await self._safe_publish(committed, state=next_state)
-
-    async def _execute_switch(self, command: Command, _state: ConversationState) -> None:
-        """Durable harness switch: candidate first, current binding until commit."""
-        assert isinstance(command.payload, SwitchHarnessPayload)
-        conversation_id = command.conversation_id
-        prepared = await self._persistence.prepare_harness_switch(conversation_id)
-        state = prepared.state
-        commands = dict(state.commands)
-        commands[command.id] = command
-        state = state.model_copy(update={"commands": commands})
-        if state.binding is None:
-            raise DomainError(ErrorCode.INVALID_STATE, "conversation has no binding")
-        seeded_handoff = handoff_mark(prepared.handoff)
-        if conversation_busy(state):
-            logger.info(
-                "deferring switch until conversation is idle conversation=%s command=%s",
-                conversation_id,
-                command.id,
-            )
-            await self._release_to_accepted(command, state)
-            return
-
-        switch_payload = command.payload
-        configuration = switch_payload.configuration
-        harness_instance_id = switch_payload.harness_instance_id
-        binding_id = uuid4()
-        quiesced = False
-        lease_task: asyncio.Task[None] | None = None
-
-        try:
-            lease_task = self._spawn_lease_keepalive(command)
-
-            now = self._clock()
-            state, started_cmd = mark_command_delivery_started(state, command.id, now=now)
-            await self._persistence.update_command(
-                started_cmd,
-                **self._fence_kwargs(conversation_id),
-            )
-            await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERY_STARTED)
-            command = started_cmd
-            if self._draining:
-                return
-
-            candidate = await self._runtime.start_candidate(
-                conversation_id=conversation_id,
-                owner_id=state.conversation.owner_id,
-                binding_id=binding_id,
-                configuration=configuration,
-                **self._fence_kwargs(conversation_id),
-            )
-            seed_usage = await self._runtime.seed_candidate(
-                candidate, render_handoff(prepared.handoff)
-            )
-            await checkpoint(self._fault_callback, FaultPoint.AFTER_NATIVE_ACK)
-
-            if self._draining:
-                await self._runtime.close_candidate(binding_id)
-                return
-
-            now = self._clock()
-            # Update the durable command row only — keep prepared aggregate
-            # version so commit_harness_switch still observes OCC conflicts.
-            state, delivered_cmd = mark_command_delivered(state, command.id, now=now)
-            await self._persistence.update_command(
-                delivered_cmd,
-                **self._fence_kwargs(conversation_id),
-            )
-            await checkpoint(self._fault_callback, FaultPoint.AFTER_DELIVERED)
-            command = delivered_cmd
-            get_observability().record_command(
-                kind=command.kind,
-                outcome=CommandStatus.DELIVERED.value,
-            )
-
-            await self._quiesce_pump(conversation_id)
-            quiesced = True
-
-            if lease_task is not None:
-                await self._cancel_lease_keepalive(lease_task)
-                lease_task = None
-                assert self._worker_id is not None
-                await self._persistence.renew_command_lease(
-                    command.id,
-                    self._worker_id,
-                    lease_duration=self._lease_seconds,
-                    fence=self._fences.get(conversation_id),
-                )
-
-            attempts = 0
-            while True:
-                attempts += 1
-                now = self._clock()
-                result = commit_switch(
-                    state,
-                    new_binding=ConversationHarnessBinding(
-                        id=binding_id,
-                        conversation_id=conversation_id,
-                        kind=configuration.kind,
-                        configuration=configuration,
-                        harness_instance_id=harness_instance_id,
-                        native_session_id=candidate.session.native_session_id,
-                        session_model=candidate.session.session_model,
-                        session_usage=seed_usage,
-                        launch_snapshot=candidate.launch,
-                        created_at=now,
-                    ),
-                    now=now,
-                )
-                settled = self._settled(command, now=now)
-                commands = dict(result.state.commands)
-                commands[settled.id] = settled
-                try:
-                    committed = await self._persistence.commit_harness_switch(
-                        conversation_id,
-                        state.conversation.version,
-                        result.state.model_copy(
-                            update={
-                                "commands": commands,
-                                # The new native session starts with an empty dedupe set.
-                                "seen_native_ids": frozenset(),
-                                "seen_stream_offsets": frozenset(),
-                            }
-                        ),
-                        result.events,
-                        command=settled,
-                        process=candidate.process_record,
-                        launch_history_entry=candidate.launch,
-                        **self._fence_kwargs(conversation_id),
-                    )
-                    break
-                except DomainError as exc:
-                    if (
-                        exc.code is not ErrorCode.OPTIMISTIC_CONFLICT
-                        or attempts == SWITCH_COMMIT_ATTEMPTS
-                    ):
-                        raise
-                    state = await self._reprepare_switch(state, seeded_handoff, command, exc)
-        except asyncio.CancelledError:
-            # Closing the candidate is non-negotiable even during shutdown.
-            await asyncio.shield(self._runtime.close_candidate(binding_id))
-            if quiesced and self._running:
-                self._ensure_pump(conversation_id)
-            raise
-        except Exception as exc:
-            await self._cancel_lease_keepalive(lease_task)
-            lease_task = None
-            await self._runtime.close_candidate(binding_id)
-            if quiesced:
-                self._ensure_pump(conversation_id)
-            await self._fail_switch(command, exc)
-            return
-        finally:
-            await self._cancel_lease_keepalive(lease_task)
-
-        await self._safe_publish(committed, state=result.state)
-        previous = self._runtime.get_runtime(conversation_id)
-        await self._runtime.promote_candidate(conversation_id, binding_id)
-        if previous is not None:
-            try:
-                await self._runtime.close_replaced_runtime(previous)
-            except Exception:
-                logger.exception(
-                    "failed to close replaced runtime conversation=%s",
-                    conversation_id,
-                )
-        self._ensure_pump(conversation_id)
-
-    async def _reprepare_switch(
-        self,
-        prepared: ConversationState,
-        seeded_handoff: HandoffMark,
-        command: Command,
-        conflict: DomainError,
-    ) -> ConversationState:
-        """The switch's state at the conversation's current version, or ``conflict``.
-
-        The outgoing runtime can commit while the candidate is seeded (a
-        silence warning, say), which moves the version but not what the
-        switch decided on. The switch goes on only if nothing else changed and
-        the retained handoff it seeded is still the conversation's.
-        """
-        fresh = await self._persistence.get_worker_snapshot(command.conversation_id)
-        commands = dict(fresh.commands)
-        commands[command.id] = command
-        fresh = fresh.model_copy(update={"commands": commands})
-        if _switch_basis(fresh) != _switch_basis(prepared):
-            raise conflict
-        handoff = await self._persistence.read_retained_handoff_mark(command.conversation_id)
-        if handoff != seeded_handoff:
-            raise conflict
-        return fresh
-
-    async def _fail_switch(self, command: Command, exc: BaseException) -> None:
-        """Settle the switch command and publish only harness_switch_failed."""
-        err = exc.code if isinstance(exc, DomainError) else ErrorCode.INVALID_STATE
-        logger.warning("harness switch failed code=%s", err.value, exc_info=exc)
-        code = err.value
-        message = _public_failure_message(exc, ErrorCode.INVALID_STATE)
-        get_observability().record_command(kind=command.kind, outcome="failed")
-
-        async def _settle() -> tuple[Sequence[ConversationEvent], ConversationState]:
-            # The outgoing runtime keeps committing until the pump is quiesced
-            # (a silence warning, say), so the failure reruns from a fresh
-            # snapshot. Left unsettled, the switch stays in flight and refuses
-            # every turn and switch until the worker restarts.
-            state = await self._persistence.get_worker_snapshot(command.conversation_id)
-            now = self._clock()
-            result = fail_switch(state, now=now, message=message, error_code=code)
-            settled = self._settled(
-                state.commands.get(command.id, command),
-                now=now,
-            )
-            commands = dict(result.state.commands)
-            commands[settled.id] = settled
-            committed = await self._persistence.commit_harness_switch_failure(
-                command.conversation_id,
-                state.conversation.version,
-                result.state.model_copy(update={"commands": commands}),
-                result.events,
-                command=settled,
-                **self._fence_kwargs(command.conversation_id),
-            )
-            return committed, result.state
-
-        committed, failed_state = await retry_on_conflict(_settle)
-        await self._safe_publish(committed, state=failed_state)
 
     async def _fail_undeliverable_command(self, command: Command, exc: DomainError) -> None:
         """Settle a command whose runtime can never start.
@@ -1157,7 +997,7 @@ class CommandProcessor:
         base_version = state.conversation.version
         now = self._clock()
         events: list[ConversationEvent] = []
-        message = public_message(exc.code, details=exc.details)
+        message = public_failure_message(exc, ErrorCode.INVALID_STATE)
         doomed = [
             turn
             for turn in (state.active_turn, state.queued_turn)
@@ -1178,8 +1018,8 @@ class CommandProcessor:
                 state.commands.get(turn.command_id) if turn.command_id is not None else None
             )
             if turn_command is not None and turn_command.id != command.id:
-                rows[turn_command.id] = self._settled(turn_command, now=now)
-        settled = self._settled(state.commands.get(command.id, command), now=now)
+                rows[turn_command.id] = settle_command(turn_command, now=now)
+        settled = settle_command(state.commands.get(command.id, command), now=now)
         rows[settled.id] = settled
         commands = dict(state.commands)
         commands.update(rows)
@@ -1191,54 +1031,25 @@ class CommandProcessor:
             state,
             tuple(events),
             tuple(rows.values()),
-            **self._fence_kwargs(command.conversation_id),
+            **self.fence_kwargs(command.conversation_id),
         )
         await self._safe_publish(committed, state=state)
 
-    def _settled(self, command: Command, *, now: datetime) -> Command:
-        return command.model_copy(
-            update={
-                "status": CommandStatus.SETTLED,
-                "delivered_at": command.delivered_at or now,
-                "settled_at": now,
-                "worker_id": None,
-                "lease_expires_at": None,
-            }
-        )
-
-    async def _release_to_accepted(self, command: Command, state: ConversationState) -> None:
-        """Return a claimed command to the accepted pool without executing it."""
-        released = command.model_copy(
-            update={
-                "status": CommandStatus.ACCEPTED,
-                "worker_id": None,
-                "lease_expires_at": None,
-                "delivery_started_at": None,
-            }
-        )
-        commands = dict(state.commands)
-        commands[released.id] = released
-        await self._persistence.commit_turn_batch(
-            command.conversation_id,
-            state.conversation.version,
-            state.model_copy(update={"commands": commands}),
-            (),
-            (released,),
-            **self._fence_kwargs(command.conversation_id),
-        )
-
-    async def _quiesce_pump(self, conversation_id: UUID) -> None:
+    async def quiesce_pump(self, conversation_id: UUID) -> None:
         """Stop the current event pump and flush its pending delta batch.
 
         The pump itself may ask (it lets go of a conversation whose write was
         refused): it ends on its own then.
         """
-        pump = self._pumps.pop(conversation_id, None)
+        slot = self._slots.get(conversation_id)
+        if slot is None:
+            return
+        pump, slot.pump = slot.pump, None
         if pump is not None and not pump.done() and pump is not asyncio.current_task():
             pump.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await pump
-        batcher = self._batchers.pop(conversation_id, None)
+        batcher, slot.batcher = slot.batcher, None
         if batcher is not None:
             with contextlib.suppress(Exception):
                 await batcher.close()
@@ -1254,26 +1065,15 @@ class CommandProcessor:
                 owner_id=state.conversation.owner_id,
                 configuration=config,
                 native_session_id=native,
-                **self._fence_kwargs(state.conversation.id),
+                **self.fence_kwargs(state.conversation.id),
             )
         else:
             await self._runtime.start(
                 conversation_id=state.conversation.id,
                 owner_id=state.conversation.owner_id,
                 configuration=config,
-                **self._fence_kwargs(state.conversation.id),
+                **self.fence_kwargs(state.conversation.id),
             )
-
-    def _ensure_pump(self, conversation_id: UUID) -> None:
-        if self._draining:
-            return
-        existing = self._pumps.get(conversation_id)
-        if existing is not None and not existing.done():
-            return
-        self._pumps[conversation_id] = asyncio.create_task(
-            self._event_pump(conversation_id),
-            name=f"event-pump-{conversation_id}",
-        )
 
     async def _event_pump(self, conversation_id: UUID) -> None:
         managed = self._runtime.get_runtime(conversation_id)
@@ -1305,7 +1105,7 @@ class CommandProcessor:
                         state,
                         events,
                         commands,
-                        **self._fence_kwargs(conversation_id),
+                        **self.fence_kwargs(conversation_id),
                     )
                     break
                 except DomainError as exc:
@@ -1345,7 +1145,8 @@ class CommandProcessor:
             return committed
 
         batcher = DeltaBatcher(conversation_id=conversation_id, flush=flush)
-        self._batchers[conversation_id] = batcher
+        slot = self._slot(conversation_id)
+        slot.batcher = batcher
 
         if isinstance(managed.adapter, SplitStreamAdapter):
             snapshot = await self._persistence.get_worker_snapshot(conversation_id)
@@ -1373,7 +1174,7 @@ class CommandProcessor:
             abandonment = error.abandonment
         except Exception:
             abandonment = self._stream_ended()
-            if conversation_id in self._lost_fences:
+            if slot.fence_lost:
                 # A write found the conversation owned by someone else; the
                 # runtime was let go where that was noticed.
                 logger.info("event pump stopped for %s: its fence was lost", conversation_id)
@@ -1381,21 +1182,23 @@ class CommandProcessor:
                 logger.exception("event pump failed for %s", conversation_id)
         finally:
             with contextlib.suppress(Exception):
-                if conversation_id in self._lost_fences:
+                if slot.fence_lost:
                     batcher.abandon()
                 elif stale_runtime:
                     await batcher.discard()
                 else:
                     await batcher.flush()
             current_task = asyncio.current_task()
-            if self._pumps.get(conversation_id) is current_task:
-                self._pumps.pop(conversation_id, None)
-            if self._batchers.get(conversation_id) is batcher:
-                self._batchers.pop(conversation_id, None)
-            if stale_runtime and self._running and not self._draining:
+            if slot.pump is current_task:
+                slot.pump = None
+            if slot.batcher is batcher:
+                slot.batcher = None
+            if stale_runtime and self.is_running and not self.is_draining:
                 await self._replace_stale_runtime(conversation_id)
             elif (
-                abandonment is not None and self._running and not self._letting_go(conversation_id)
+                abandonment is not None
+                and self.is_running
+                and not self._letting_go(conversation_id)
             ):
                 await self._end_turn_of_ended_pump(conversation_id, managed, abandonment)
 
@@ -1417,7 +1220,7 @@ class CommandProcessor:
             current = await self._runtime.ensure_binding_current(conversation_id, snapshot)
             if current is None:
                 await self._ensure_runtime(snapshot)
-            self._ensure_pump(conversation_id)
+            self.ensure_pump(conversation_id)
         except Exception:
             logger.exception("failed to replace stale runtime for %s", conversation_id)
 
@@ -1469,7 +1272,7 @@ class CommandProcessor:
                 next_state,
                 events,
                 _changed_commands(state, next_state),
-                **self._fence_kwargs(conversation_id),
+                **self.fence_kwargs(conversation_id),
             )
             return next_state, committed, released
 
@@ -1535,7 +1338,7 @@ class CommandProcessor:
                         conversation_id,
                         pending,
                         provider_correlation=provider_correlation,
-                        **self._fence_kwargs(conversation_id),
+                        **self.fence_kwargs(conversation_id),
                     )
                 )
                 return True
@@ -1643,13 +1446,13 @@ class CommandProcessor:
                 next_state,
                 (),
                 (released,),
-                **self._fence_kwargs(conversation_id),
+                **self.fence_kwargs(conversation_id),
             )
 
         await retry_on_conflict(wake)
         self.wake()
 
-    def _spawn_lease_keepalive(self, command: Command) -> asyncio.Task[None] | None:
+    def spawn_lease_keepalive(self, command: Command) -> asyncio.Task[None] | None:
         """Renew the command lease periodically while a long delivery step runs.
 
         A renewal failure cancels the calling task: the lease is lost, so
@@ -1657,18 +1460,11 @@ class CommandProcessor:
         """
         if self._worker_id is None:
             return None
-        worker_id = self._worker_id
-        conversation_id = command.conversation_id
         parent_task = asyncio.current_task()
 
         async def renew_loop() -> None:
             while True:
-                await self._persistence.renew_command_lease(
-                    command.id,
-                    worker_id,
-                    lease_duration=self._lease_seconds,
-                    fence=self._fences.get(conversation_id),
-                )
+                await self.renew_command_lease(command)
                 await asyncio.sleep(max(0.01, self._lease_seconds / 3))
 
         def stop_on_lost_lease(task: asyncio.Task[None]) -> None:
@@ -1680,11 +1476,23 @@ class CommandProcessor:
         lease_task.add_done_callback(stop_on_lost_lease)
         return lease_task
 
-    async def _cancel_lease_keepalive(self, lease_task: asyncio.Task[None] | None) -> None:
+    async def cancel_lease_keepalive(self, lease_task: asyncio.Task[None] | None) -> None:
         if lease_task is None:
             return
         lease_task.cancel()
         await asyncio.gather(lease_task, return_exceptions=True)
+
+    async def renew_command_lease(self, command: Command) -> None:
+        """Renew the durable command lease once under the current worker and fence."""
+        if self._worker_id is None:
+            return
+        fence = self.fence_kwargs(command.conversation_id).get("fence")
+        await self._persistence.renew_command_lease(
+            command.id,
+            self._worker_id,
+            lease_duration=self._lease_seconds,
+            fence=fence,
+        )
 
     async def _safe_publish(
         self,
@@ -1692,18 +1500,9 @@ class CommandProcessor:
         *,
         state: ConversationState | None = None,
     ) -> None:
-        if not events:
-            return
-        get_observability().observe_committed_events(events, state=state)
-        try:
-            await self._publisher.publish(events)
-            await checkpoint(self._fault_callback, FaultPoint.AFTER_PUBLICATION)
-        except Exception:
-            logger.exception("publisher failed after commit; events remain durable")
-
-
-def _public_failure_message(exc: BaseException, default_code: ErrorCode) -> str:
-    return public_message(
-        exc.code if isinstance(exc, DomainError) else default_code,
-        details=exc.details if isinstance(exc, DomainError) else None,
-    )
+        await safe_publish(
+            self._publisher,
+            events,
+            state=state,
+            fault_callback=self._fault_callback,
+        )

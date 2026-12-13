@@ -7,6 +7,20 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 import httpx
 
 
+class StaticBearerAuth(httpx.Auth):
+    """Mutable static bearer token auth shared across HTTP and SSE requests."""
+
+    def __init__(self, token: str | None) -> None:
+        self.token = token
+
+    async def async_auth_flow(
+        self, request: httpx.Request
+    ) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        if self.token is not None:
+            request.headers["Authorization"] = f"Bearer {self.token}"
+        yield request
+
+
 class TokenProviderAuth(httpx.Auth):
     def __init__(
         self,

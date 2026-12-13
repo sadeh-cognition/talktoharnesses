@@ -18,29 +18,32 @@ from talktoharnesses.application.persistence_types import (
     TERMINAL_COMMAND_STATUSES as TERMINAL_COMMAND_STATUSES,
 )
 from talktoharnesses.application.persistence_types import (
-    ClaimedCommand as ClaimedCommand,
+    AutomaticPolicyEvaluation as AutomaticPolicyEvaluation,
 )
+from talktoharnesses.application.persistence_types import (
+    CancelInteractionResolution as CancelInteractionResolution,
+)
+from talktoharnesses.application.persistence_types import ClaimedCommand as ClaimedCommand
 from talktoharnesses.application.persistence_types import (
     CommittedInteractionResolution as CommittedInteractionResolution,
 )
+from talktoharnesses.application.persistence_types import ConversationLease as ConversationLease
 from talktoharnesses.application.persistence_types import (
     ConversationOwnership as ConversationOwnership,
 )
+from talktoharnesses.application.persistence_types import DryRunCounts as DryRunCounts
 from talktoharnesses.application.persistence_types import (
-    DryRunCounts as DryRunCounts,
+    InteractionResolutionCommand as InteractionResolutionCommand,
 )
+from talktoharnesses.application.persistence_types import LeaseStatus as LeaseStatus
+from talktoharnesses.application.persistence_types import LostLease as LostLease
 from talktoharnesses.application.persistence_types import (
-    LostLease as LostLease,
+    ManualInteractionResolution as ManualInteractionResolution,
 )
-from talktoharnesses.application.persistence_types import (
-    PruneResult as PruneResult,
-)
-from talktoharnesses.application.persistence_types import (
-    RecoveryAttempt as RecoveryAttempt,
-)
-from talktoharnesses.application.persistence_types import (
-    SwitchPreparation as SwitchPreparation,
-)
+from talktoharnesses.application.persistence_types import PruneResult as PruneResult
+from talktoharnesses.application.persistence_types import RecoveryAttempt as RecoveryAttempt
+from talktoharnesses.application.persistence_types import SwitchPreparation as SwitchPreparation
+from talktoharnesses.application.persistence_types import WorkerFence as WorkerFence
 from talktoharnesses.application.persistence_types import (
     merge_command_progress as merge_command_progress,
 )
@@ -357,33 +360,13 @@ class Persistence(Protocol):
         """Persist request transition, private correlation, and request event sequence."""
         ...
 
-    async def commit_interaction_resolution(
+    async def resolve_interaction_command(
         self,
         conversation_id: UUID,
         owner_id: str,
-        expected_version: int,
-        state: ConversationState,
-        events: Sequence[ConversationEvent],
-        answer: InteractionAnswer,
-        *,
-        automatic: bool = False,
-        create_rule: ApprovalRule | None = None,
-        deciding_rule: ApprovalRule | None = None,
-        provider_kind: str | None = None,
-        provider_request_ids: dict[str, str] | None = None,
-        resolution_event_sequence: int,
-        mark_policy_evaluated: bool = False,
-        interaction_id: UUID | None = None,
-        suppress_answer_command: bool = False,
-        worker_id: str | None = None,
-        fence: int | None = None,
+        command: InteractionResolutionCommand,
     ) -> CommittedInteractionResolution:
-        """Atomic first-write-wins resolution with optional rule create and audit.
-
-        Does not create the answer_interaction command (publication-gated release).
-        When no matching rule exists for automatic evaluation, callers may pass
-        empty events and ``mark_policy_evaluated=True`` to stamp evaluation only.
-        """
+        """Atomic first-write-wins resolution dispatched by typed resolution command."""
         ...
 
     async def release_interaction_answer(

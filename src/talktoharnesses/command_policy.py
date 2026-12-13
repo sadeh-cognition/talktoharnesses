@@ -242,34 +242,51 @@ def check_command(request: CommandCheck, rules: tuple[CommandRule, ...] = ()) ->
 
 
 def _is_shell_line(argv: tuple[str, ...], cwd: str) -> bool:
-    """Whether an approval's argv is a provider's whole shell line, ``(line,)``.
-
-    Approval actions carry no marker for this. A lone word without shell
-    syntax means the same either way; a lone string that names an existing
-    file (``/opt/my tools/run``) is a program. The file check sees only this
-    process's filesystem, so a sandbox-only path is read as a line, which still
-    checks its first word as the program.
+    """Legacy heuristic for untagged ``CommandApprovalAction`` values without
+    ``command_form`` (stored records or older split images).
     """
     if len(argv) != 1 or not any(char in _SHELL_SYNTAX for char in argv[0]):
         return False
     return not os.path.exists(os.path.join(cwd, argv[0]))
 
 
-def approval_argv(request: ApprovalRequestPayload) -> tuple[str, ...] | None:
-    """The argv the command guard checks for an approval, if it names a command."""
-    if isinstance(request.action, CommandApprovalAction):
-        return request.action.argv
-    return request.command_args
+def has_approval_command(request: ApprovalRequestPayload) -> bool:
+    """Whether ``request`` names a command for the command guard to evaluate."""
+    return isinstance(request.action, CommandApprovalAction) or bool(request.command_args)
+
+
+def _format_approval_command(request: ApprovalRequestPayload, cwd: str) -> str | None:
+    action = request.action
+    if isinstance(action, CommandApprovalAction):
+        if action.command_form == "shell":
+            return action.argv[0]
+        if action.command_form == "argv":
+            return shlex.join(action.argv)
+        return action.argv[0] if _is_shell_line(action.argv, cwd) else shlex.join(action.argv)
+    if request.command_args:
+        return (
+            request.command_args[0]
+            if _is_shell_line(request.command_args, cwd)
+            else shlex.join(request.command_args)
+        )
+    return None
+
+
+def check_approval_request(
+    request: ApprovalRequestPayload,
+    cwd: str,
+    rules: tuple[CommandRule, ...] = (),
+) -> CommandDecision | None:
+    """Check the command named by ``request``, honoring explicit ``command_form``."""
+    command = _format_approval_command(request, cwd)
+    if command is None:
+        return None
+    return check_command(CommandCheck(command=command, cwd=cwd), rules)
 
 
 def check_argv(
     argv: tuple[str, ...], cwd: str, rules: tuple[CommandRule, ...] = ()
 ) -> CommandDecision:
-    """Check an approval's argv, or the shell line an adapter reported as one.
-
-    Claude, OpenCode, Muse, Cursor and Grok report a shell command string as
-    ``(line,)``. Joining that would quote the whole line into one word that no
-    rule matches.
-    """
+    """Check an approval's argv, or a legacy untagged shell line reported as ``(line,)``."""
     command = argv[0] if _is_shell_line(argv, cwd) else shlex.join(argv)
     return check_command(CommandCheck(command=command, cwd=cwd), rules)

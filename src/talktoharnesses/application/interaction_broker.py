@@ -13,7 +13,13 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from talktoharnesses.application.observability import get_observability
-from talktoharnesses.application.persistence import Persistence
+from talktoharnesses.application.persistence import (
+    AutomaticPolicyEvaluation,
+    CancelInteractionResolution,
+    ManualInteractionResolution,
+    Persistence,
+    WorkerFence,
+)
 from talktoharnesses.application.publisher import CommittedEventPublisher
 from talktoharnesses.domain.approval_matching import (
     InteractionMatchContext,
@@ -180,7 +186,7 @@ class InteractionBroker:
             raise DomainError(ErrorCode.NOT_FOUND, "interaction not found")
 
         existing = self._find_answer_command(state, interaction_id)
-        if interaction_id in state.answers and not state.answers[interaction_id].is_draft:
+        if interaction_id in state.answers:
             if existing is not None:
                 return CommandProjection.from_command(existing)
             await self._publish_resolution(conversation_id, interaction_id)
@@ -225,17 +231,18 @@ class InteractionBroker:
 
         submitted = result.state.answers[interaction_id]
         resolution_seq = result.events[-1].sequence
-        resolution = await self._persistence.commit_interaction_resolution(
+        resolution = await self._persistence.resolve_interaction_command(
             conversation_id,
             owner_id,
-            state.conversation.version,
-            result.state,
-            result.events,
-            submitted,
-            automatic=False,
-            create_rule=create_rule,
-            deciding_rule=create_rule,
-            resolution_event_sequence=resolution_seq,
+            ManualInteractionResolution(
+                expected_version=state.conversation.version,
+                state=result.state,
+                events=result.events,
+                answer=submitted,
+                resolution_event_sequence=resolution_seq,
+                create_rule=create_rule,
+                deciding_rule=create_rule,
+            ),
         )
         if resolution.was_first_write:
             await self._publish_resolution(
@@ -288,18 +295,17 @@ class InteractionBroker:
             if not result.events:
                 continue
             submitted = result.state.answers[interaction_id]
-            resolution = await self._persistence.commit_interaction_resolution(
+            resolution = await self._persistence.resolve_interaction_command(
                 conversation_id,
                 owner_id,
-                state.conversation.version,
-                result.state,
-                result.events,
-                submitted,
-                automatic=False,
-                resolution_event_sequence=result.events[-1].sequence,
-                suppress_answer_command=True,
-                worker_id=worker_id,
-                fence=fence,
+                CancelInteractionResolution(
+                    expected_version=state.conversation.version,
+                    state=result.state,
+                    events=result.events,
+                    answer=submitted,
+                    resolution_event_sequence=result.events[-1].sequence,
+                    lease=WorkerFence.from_optional(worker_id, fence),
+                ),
             )
             if resolution.was_first_write:
                 state = result.state
@@ -369,22 +375,18 @@ class InteractionBroker:
         interaction = state.interactions.get(interaction_id)
         if interaction is None:
             return
-        if interaction_id in state.answers and not state.answers[interaction_id].is_draft:
+        if interaction_id in state.answers:
             return
 
         owner_id = state.conversation.owner_id
-        resolution = await self._persistence.commit_interaction_resolution(
+        resolution = await self._persistence.resolve_interaction_command(
             conversation_id,
             owner_id,
-            state.conversation.version,
-            state,
-            (),
-            InteractionAnswer(interaction_id=interaction_id, submitted_at=self._clock()),
-            automatic=True,
-            resolution_event_sequence=0,
-            mark_policy_evaluated=True,
-            worker_id=worker_id,
-            fence=fence,
+            AutomaticPolicyEvaluation(
+                interaction_id=interaction_id,
+                evaluated_at=self._clock(),
+                lease=WorkerFence.from_optional(worker_id, fence),
+            ),
         )
         if not resolution.was_first_write:
             return

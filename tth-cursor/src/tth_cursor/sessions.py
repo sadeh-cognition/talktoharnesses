@@ -15,7 +15,7 @@ import os
 from collections import deque
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
-from typing import Any, Literal, NamedTuple, TypeVar, cast
+from typing import Any, Generic, Literal, NamedTuple, TypeVar, cast
 from uuid import UUID, uuid4
 
 from tth_types.adapter import (
@@ -88,13 +88,22 @@ def _delivery_finished(task: asyncio.Task[None]) -> None:
 _Request = TypeVar("_Request", TurnRequest, InteractionAnswer)
 
 
+@dataclass(frozen=True, slots=True)
+class _Delivery(Generic[_Request]):
+    request: _Request
+    task: asyncio.Task[None]
+
+
+_StreamState = Literal["unattached", "attached", "closed"] | asyncio.Task[None]
+
+
 def _join_delivery(
-    prior: tuple[_Request, asyncio.Task[None]] | None,
+    prior: _Delivery[_Request] | None,
     request: _Request,
     deliver: Callable[[], Coroutine[Any, Any, None]],
     *,
     what: str,
-) -> tuple[_Request, asyncio.Task[None]]:
+) -> _Delivery[_Request]:
     """The delivery of ``request``: ``prior`` again for a duplicate, else a new one.
 
     The proxy sends a turn or an answer again when an attempt may not have
@@ -107,8 +116,8 @@ def _join_delivery(
     if prior is None:
         task = asyncio.create_task(deliver())
         task.add_done_callback(_delivery_finished)
-        return request, task
-    if prior[0] != request:
+        return _Delivery(request=request, task=task)
+    if prior.request != request:
         raise DomainError(ErrorCode.IDEMPOTENCY_CONFLICT, f"{what} changed")
     return prior
 
@@ -130,19 +139,30 @@ class SessionEntry:
     # Frames already written to a subscriber, oldest first.
     retained: deque[Frame] = field(default_factory=lambda: deque(maxlen=_RETAINED_FRAMES))
     last_sent_id: int = 0
-    # Closes the session unless a subscriber reattaches; set while detached.
-    expiry: asyncio.Task[None] | None = None
-    stream_attached: bool = False
-    closed: bool = False
+    stream_state: _StreamState = "unattached"
 
     # The latest turn submitted; the proxy submits a session's turns one at a time.
-    turn: tuple[TurnRequest, asyncio.Task[None]] | None = None
-    answers: dict[UUID, tuple[InteractionAnswer, asyncio.Task[None]]] = field(default_factory=dict)
+    turn: _Delivery[TurnRequest] | None = None
+    answers: dict[UUID, _Delivery[InteractionAnswer]] = field(default_factory=dict)
+
+    @property
+    def stream_attached(self) -> bool:
+        return self.stream_state == "attached"
+
+    @property
+    def closed(self) -> bool:
+        return self.stream_state == "closed"
+
+    @property
+    def expiry(self) -> asyncio.Task[None] | None:
+        return self.stream_state if isinstance(self.stream_state, asyncio.Task) else None
 
     async def submit(self, request: TurnRequest) -> None:
         """Deliver a turn once however often it is sent (:func:`_join_delivery`)."""
         prior = (
-            self.turn if self.turn is not None and self.turn[0].turn_id == request.turn_id else None
+            self.turn
+            if self.turn is not None and self.turn.request.turn_id == request.turn_id
+            else None
         )
         delivery = _join_delivery(
             prior,
@@ -151,7 +171,7 @@ class SessionEntry:
             what="turn submission",
         )
         self.turn = delivery
-        await asyncio.shield(delivery[1])
+        await asyncio.shield(delivery.task)
 
     async def answer_interaction(self, answer: InteractionAnswer) -> None:
         """Deliver an answer once however often it is sent (:func:`_join_delivery`)."""
@@ -162,13 +182,13 @@ class SessionEntry:
             what="interaction answer",
         )
         self.answers[answer.interaction_id] = delivery
-        await asyncio.shield(delivery[1])
+        await asyncio.shield(delivery.task)
 
     def deliveries(self) -> list[asyncio.Task[None]]:
         """The turn and answer deliveries started on this session."""
-        tasks = [task for _, task in self.answers.values()]
+        tasks = [delivery.task for delivery in self.answers.values()]
         if self.turn is not None:
-            tasks.append(self.turn[1])
+            tasks.append(self.turn.task)
         return tasks
 
     def frame(self, event_name: str, data_json: str) -> Frame:
@@ -210,11 +230,26 @@ class SessionEntry:
             )
         return replay
 
-    def cancel_expiry(self) -> None:
-        """Stop a pending expiry, unless it is the task closing the session."""
-        if self.expiry is not None and self.expiry is not asyncio.current_task():
-            self.expiry.cancel()
-            self.expiry = None
+    def _transition(self, new_state: _StreamState) -> None:
+        if self.stream_state == "closed":
+            if isinstance(new_state, asyncio.Task) and new_state is not asyncio.current_task():
+                new_state.cancel()
+            return
+        if (
+            isinstance(self.stream_state, asyncio.Task)
+            and self.stream_state is not asyncio.current_task()
+        ):
+            self.stream_state.cancel()
+        self.stream_state = new_state
+
+    def attach(self) -> None:
+        self._transition("attached")
+
+    def detach(self, expiry: asyncio.Task[None]) -> None:
+        self._transition(expiry)
+
+    def mark_closed(self) -> None:
+        self._transition("closed")
 
 
 class SessionStore:
@@ -275,8 +310,7 @@ class SessionStore:
                 details={"session_id": str(session_id)},
             )
         replay = entry.frames_after(after) if after is not None else []
-        entry.stream_attached = True
-        entry.cancel_expiry()
+        entry.attach()
         return entry, replay
 
     async def release_stream(self, session_id: UUID) -> None:
@@ -292,9 +326,10 @@ class SessionStore:
         if entry.ended or grace <= 0:
             await self.close(session_id, reason="stream_ended")
             return
-        entry.stream_attached = False
+        if entry.expiry is not None:
+            return
         logger.info("session %s detached; closing in %.0fs unless reattached", session_id, grace)
-        entry.expiry = asyncio.create_task(self._expire(session_id, grace))
+        entry.detach(asyncio.create_task(self._expire(session_id, grace)))
 
     async def _expire(self, session_id: UUID, grace: float) -> None:
         await asyncio.sleep(grace)
@@ -327,12 +362,11 @@ class SessionStore:
         entry = self._entries.pop(session_id, None)
         if entry is None or entry.closed:
             return
-        entry.closed = True
+        entry.mark_closed()
         deliveries = entry.deliveries()
         for task in deliveries:
             task.cancel()
         await asyncio.gather(*deliveries, return_exceptions=True)
-        entry.cancel_expiry()
         try:
             await asyncio.wait_for(
                 entry.adapter.close(entry.session),

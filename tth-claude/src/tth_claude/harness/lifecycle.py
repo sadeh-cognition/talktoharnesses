@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from uuid import UUID
 
 from tth_types.enums import ErrorCode
@@ -29,6 +30,101 @@ _UNREPORTED_LEFTOVER_GRACE = 5.0
 _FINAL_STATES = frozenset({"completed", "cancelled"})
 
 
+@dataclass(frozen=True, slots=True)
+class _HeldResult:
+    """A native turn's result held while the turn's messages still run, with its deadline."""
+
+    result: ClaudeResultMessage
+    timer: asyncio.TimerHandle
+
+
+@dataclass(slots=True)
+class _ActiveTurn:
+    """A turn's owned messages and any held native result awaiting lifecycle completion."""
+
+    prompt_command: str
+    commands: set[str]
+    reported: bool = False
+    held: _HeldResult | None = None
+
+    def cancel_held_timer(self) -> None:
+        if self.held is not None:
+            self.held.timer.cancel()
+            self.held = None
+
+
+class _LeftoverDrain:
+    """Messages an ended turn left behind, interrupted and drained before the next turn."""
+
+    def __init__(self, stop: Callable[[], asyncio.Task[None]]) -> None:
+        self._stop = stop
+        self._commands: set[str] = set()
+        self._drained = asyncio.Event()
+        self._drained.set()
+        self._stop_sent = False
+
+    def __contains__(self, command: str) -> bool:
+        return command in self._commands
+
+    def add_all(self, commands: set[str]) -> None:
+        if not commands:
+            return
+        self._commands |= commands
+        self._drained.clear()
+
+    def discard(self, command: str, *, reset_stop: bool = False) -> None:
+        self._commands.discard(command)
+        if not self._commands:
+            self._drained.set()
+            if reset_stop:
+                self._stop_sent = False
+
+    def note_native_turn_ended(self) -> None:
+        self._stop_sent = False
+
+    async def stop_once(self) -> None:
+        """Interrupt the native turn the CLI starts for leftover messages, once.
+
+        The CLI may report several leftovers started for one native turn;
+        that native turn's result lets the next one be interrupted.
+        """
+        if self._stop_sent:
+            return
+        self._stop_sent = True
+        await self._stop()
+
+    def clear(self) -> None:
+        self._commands.clear()
+        self._drained.set()
+        self._stop_sent = False
+
+    async def await_drained(self, lifecycle_seen: Callable[[], bool]) -> None:
+        if self._drained.is_set():
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _LEFTOVER_TIMEOUT
+        waiter = asyncio.ensure_future(self._drained.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {waiter}, timeout=min(_UNREPORTED_LEFTOVER_GRACE, _LEFTOVER_TIMEOUT)
+            )
+            if not done and lifecycle_seen():
+                done, _ = await asyncio.wait({waiter}, timeout=max(0.0, deadline - loop.time()))
+        finally:
+            waiter.cancel()
+        if done:
+            return
+        if not lifecycle_seen():
+            logger.warning(
+                "claude reported no message lifecycle; starting the turn without waiting "
+                "for %d leftover user messages",
+                len(self._commands),
+            )
+            self.clear()
+            return
+        raise DomainError(ErrorCode.PROTOCOL_ERROR, "claude never ended leftover user messages")
+
+
 class TurnLifecycle:
     """The one owner of turn transitions; the adapter forwards to it and emits.
 
@@ -47,31 +143,11 @@ class TurnLifecycle:
         self._emit = emit
         self._retire = retire
         self._stop = stop
-        # The CLI reports each user message's lifecycle under the uuid the
-        # adapter gives it (``command_lifecycle``: queued, started, completed,
-        # cancelled). The active turn's messages not yet ended: its prompt and
-        # its steers. The turn ends once none is left.
-        self._turn_commands: set[str] = set()
-        self._prompt_command: str | None = None
-        # Whether the CLI reported any of the turn's messages: a CLI that
-        # reports none leaves each result to end the turn.
-        self._turn_reported = False
         # Whether the CLI reported any message's lifecycle this session.
         self._lifecycle_seen = False
-        # Messages an ended turn left; the native turns the CLI runs for them
-        # belong to no turn, and each is interrupted as it starts.
-        self._leftovers: set[str] = set()
-        self._no_leftovers = asyncio.Event()
-        self._no_leftovers.set()
-        self._leftover_stop_sent = False
-        # A native turn's result, held while the turn's messages still run: it
-        # ends the turn once they end, or continues it when another starts.
-        self._held: ClaudeResultMessage | None = None
-        self._held_timer: asyncio.TimerHandle | None = None
-        # Set by a user interrupt, even with no turn active; only a new
-        # submission (``clear_interrupt``) clears it. It ends the active turn as
-        # interrupted, and stops a turn whose prompt has not reached the CLI yet.
         self._interrupted = False
+        self._turn: _ActiveTurn | None = None
+        self._leftovers = _LeftoverDrain(stop)
 
     @property
     def turn_id(self) -> UUID | None:
@@ -89,44 +165,44 @@ class TurnLifecycle:
             # Interrupted before its prompt reached the CLI: the turn ends here.
             self.fail("interrupted", "claude turn interrupted")
             return False
-        self._cancel_held_timer()
-        self._held = None
-        self._turn_commands = {command}
-        self._prompt_command = command
-        self._turn_reported = False
+        if self._turn is not None:
+            self._turn.cancel_held_timer()
+        self._turn = _ActiveTurn(prompt_command=command, commands={command})
         return True
 
     def add(self, command: str) -> None:
-        self._turn_commands.add(command)
+        if self._turn is not None:
+            self._turn.commands.add(command)
 
     def reject_prompt(self, command: str) -> None:
         """The caller receives the send error; any uncertain send stays owned."""
-        if command != self._prompt_command:
+        if self._turn is None or command != self._turn.prompt_command:
             return
         self.fail("provider_error", "send failed", stop=True, publish=False)
 
     def unsent(self, command: str) -> None:
-        self._turn_commands.discard(command)
         self._leftovers.discard(command)
-        if not self._leftovers:
-            self._no_leftovers.set()
-        if not self._turn_commands and self._held is not None:
-            self._finish_turn(self._held)
+        turn = self._turn
+        if turn is None:
+            return
+        turn.commands.discard(command)
+        if turn.held is not None and not turn.commands:
+            self._finish_turn(turn.held.result)
 
     def interrupt(self) -> None:
         """Record the user's interrupt for the active turn, or the next one."""
         self._interrupted = True
-        if self._held is not None:
+        if self._turn is not None and self._turn.held is not None:
             # Between native turns nothing runs for the CLI to stop, and the
             # turn's steers would start one: the turn ends on its last result.
-            self._finish_turn(self._held)
+            self._finish_turn(self._turn.held.result)
 
     def mark_interrupted(self, turn_id: UUID) -> None:
         """The CLI stops ``turn_id`` itself (a cancelled approval): it ends interrupted.
 
         A turn that already ended leaves the active one, if any, unmarked.
         """
-        if turn_id == self.turn_id:
+        if turn_id == self.turn_id and self._turn is not None:
             self._interrupted = True
 
     def clear_interrupt(self) -> None:
@@ -159,25 +235,25 @@ class TurnLifecycle:
             # trails a turn that ended early. Its end lets the next one be
             # interrupted too.
             if isinstance(message, ClaudeResultMessage):
-                self._leftover_stop_sent = False
+                self._leftovers.note_native_turn_ended()
             return
-        if self._held is not None and not isinstance(message, ClaudeSystemMessage):
+        if (
+            self._turn is not None
+            and self._turn.held is not None
+            and not isinstance(message, ClaudeSystemMessage)
+        ):
             # Another native turn of the turn runs: the held result was not its last.
-            self._continue_held()
+            self._continue_held(self._turn)
         if isinstance(message, ClaudeResultMessage):
             self._on_result(message)
         else:
             self._emit(self._normalizer.on_message(message))
 
     def close(self) -> None:
-        self._prompt_command = None
-        self._cancel_held_timer()
-        self._held = None
-        self._turn_commands.clear()
+        if self._turn is not None:
+            self._turn.cancel_held_timer()
+            self._turn = None
         self._leftovers.clear()
-        self._no_leftovers.set()
-        self._turn_reported = False
-        self._leftover_stop_sent = False
 
     async def await_drain(self) -> None:
         """Wait for the CLI to end the messages an ended turn left behind.
@@ -190,32 +266,7 @@ class TurnLifecycle:
         either: past ``_UNREPORTED_LEFTOVER_GRACE`` the turn starts, each
         result ending its turn as before lifecycle reports.
         """
-        if self._no_leftovers.is_set():
-            return
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + _LEFTOVER_TIMEOUT
-        waiter = asyncio.ensure_future(self._no_leftovers.wait())
-        try:
-            done, _ = await asyncio.wait(
-                {waiter}, timeout=min(_UNREPORTED_LEFTOVER_GRACE, _LEFTOVER_TIMEOUT)
-            )
-            if not done and self._lifecycle_seen:
-                done, _ = await asyncio.wait({waiter}, timeout=max(0.0, deadline - loop.time()))
-        finally:
-            waiter.cancel()
-        if done:
-            return
-        if not self._lifecycle_seen:
-            logger.warning(
-                "claude reported no message lifecycle; starting the turn without waiting "
-                "for %d leftover user messages",
-                len(self._leftovers),
-            )
-            self._leftovers.clear()
-            self._no_leftovers.set()
-            self._leftover_stop_sent = False
-            return
-        raise DomainError(ErrorCode.PROTOCOL_ERROR, "claude never ended leftover user messages")
+        await self._leftovers.await_drained(lambda: self._lifecycle_seen)
 
     def _on_injected_result(self, result: ClaudeResultMessage) -> None:
         """Close a native turn the CLI ran for a message it injected; it ends no turn.
@@ -228,78 +279,84 @@ class TurnLifecycle:
         and 269). During a turn the native turn's messages stream into it, so
         its usage counts there too.
         """
-        if self.active and self._held is None:
+        if self.active and (self._turn is None or self._turn.held is None):
             self._emit(self._normalizer.continue_after(result))
 
     def _on_result(self, result: ClaudeResultMessage) -> None:
         """End the turn on a native turn's result, or hold it while its messages run."""
+        turn = self._turn
+        if turn is None:
+            self._finish_turn(result)
+            return
         if (
             self._interrupted
             or self._normalizer.is_error_result(result)
-            or not self._turn_commands
-            or not self._turn_reported
+            or not turn.commands
+            or not turn.reported
         ):
-            if not self._turn_reported and self._turn_commands:
+            if not turn.reported and turn.commands:
                 logger.warning("claude reported no message lifecycle; its result ends the turn")
-                if len(self._turn_commands) == 1:
+                if len(turn.commands) == 1:
                     # With just one submission, this result proves its native
                     # completion even on a CLI without lifecycle reports.
-                    self._turn_commands.clear()
+                    turn.commands.clear()
             self._finish_turn(result)
             return
-        self._cancel_held_timer()
-        self._held = result
+        turn.cancel_held_timer()
         # Its native turn is over: its message completes now, whatever follows.
         self._emit(self._normalizer.close_streams())
-        self._held_timer = asyncio.get_running_loop().call_later(
+        timer = asyncio.get_running_loop().call_later(
             _LIFECYCLE_TIMEOUT, self._lifecycle_overdue, result
         )
+        turn.held = _HeldResult(result=result, timer=timer)
 
     async def _on_lifecycle(self, report: ClaudeCommandLifecycle) -> None:
         command = report.command_uuid
         self._lifecycle_seen = True
-        if command in self._turn_commands:
-            self._turn_reported = True
+        turn = self._turn
+        if turn is not None and command in turn.commands:
+            turn.reported = True
         if report.state == "started":
-            if command in self._turn_commands and self._held is not None:
+            if turn is not None and turn.held is not None and command in turn.commands:
                 # The CLI runs the turn's next native turn for this steer.
-                self._continue_held()
+                self._continue_held(turn)
             elif command in self._leftovers:
-                await self._stop_leftovers()
+                await self._leftovers.stop_once()
             return
         if report.state not in _FINAL_STATES:
             return
         if command in self._leftovers:
-            self._leftovers.discard(command)
-            if not self._leftovers:
-                self._no_leftovers.set()
-                self._leftover_stop_sent = False
+            self._leftovers.discard(command, reset_stop=True)
             return
-        if command in self._turn_commands:
-            self._turn_commands.discard(command)
-            if not self._turn_commands and self._held is not None:
-                self._finish_turn(self._held)
+        if turn is not None and command in turn.commands:
+            turn.commands.discard(command)
+            if turn.held is not None and not turn.commands:
+                self._finish_turn(turn.held.result)
 
-    def _continue_held(self) -> None:
+    def _continue_held(self, turn: _ActiveTurn) -> None:
         """The held result closes one native turn of a turn that goes on."""
-        held = self._held
-        assert held is not None
-        self._held = None
-        self._cancel_held_timer()
-        self._emit(self._normalizer.continue_after(held))
+        held = turn.held
+        if held is None:
+            return
+        turn.cancel_held_timer()
+        self._emit(self._normalizer.continue_after(held.result))
 
     def _lifecycle_overdue(self, result: ClaudeResultMessage) -> None:
-        if self._held is result:
+        if (
+            self._turn is not None
+            and self._turn.held is not None
+            and self._turn.held.result is result
+        ):
             logger.warning(
                 "claude never ended %d user messages of the turn; ending it on its last result",
-                len(self._turn_commands),
+                len(self._turn.commands),
             )
             self._finish_turn(result)
 
     def _finish_turn(self, result: ClaudeResultMessage) -> None:
         """End the active turn on ``result``; its messages still running become leftovers."""
-        self._held = None
-        self._cancel_held_timer()
+        if self._turn is not None:
+            self._turn.cancel_held_timer()
         try:
             events = self._normalizer.finish_turn(result, interrupted=self._interrupted)
         except DomainError as exc:
@@ -313,33 +370,17 @@ class TurnLifecycle:
         Even messages with no lifecycle report remain owned. ``stop`` interrupts
         at once whatever the CLI may still run for the turn, as after a failed stream.
         """
-        self._held = None
-        self._cancel_held_timer()
-        self._prompt_command = None
+        turn = self._turn
+        self._turn = None
+        commands: set[str] = set()
+        if turn is not None:
+            turn.cancel_held_timer()
+            commands = turn.commands
         self._emit(events)
-        commands, self._turn_commands = self._turn_commands, set()
-        self._turn_reported = False
         if not commands:
             return
-        self._leftovers |= commands
-        self._no_leftovers.clear()
+        self._leftovers.add_all(commands)
         if stop:
             # The stream failed mid-turn: the CLI may still run its native turn.
             # (After a result none runs; a leftover is stopped as it starts.)
             self._stop()
-
-    async def _stop_leftovers(self) -> None:
-        """Interrupt the native turn the CLI starts for leftover messages, once.
-
-        The CLI may report several leftovers started for one native turn;
-        that native turn's result lets the next one be interrupted.
-        """
-        if self._leftover_stop_sent:
-            return
-        self._leftover_stop_sent = True
-        await self._stop()
-
-    def _cancel_held_timer(self) -> None:
-        if self._held_timer is not None:
-            self._held_timer.cancel()
-            self._held_timer = None

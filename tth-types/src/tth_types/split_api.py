@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from tth_types.adapter import HarnessSession
 from tth_types.base import FROZEN
@@ -98,6 +98,23 @@ class CreateSessionRequest(BaseModel):
     # (ProbeResponse.probe_id): the split goes on with it instead of probing
     # again while it still has it. None probes.
     probe_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def _mode_matches_resume_fields(self) -> CreateSessionRequest:
+        if self.mode == "resume":
+            if not self.native_session_id:
+                raise ValueError("native_session_id is required when mode is 'resume'")
+        else:
+            if (
+                self.native_session_id is not None
+                or self.session_model is not None
+                or self.session_usage is not None
+            ):
+                raise ValueError(
+                    "native_session_id, session_model, and session_usage are only valid "
+                    "when mode is 'resume'"
+                )
+        return self
 
 
 class SessionCreated(BaseModel):

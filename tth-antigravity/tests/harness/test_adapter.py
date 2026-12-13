@@ -368,7 +368,7 @@ async def test_a_command_permission_is_an_approval_with_a_command_action(
     approval = request.payload.request
     assert isinstance(approval, ApprovalRequestPayload)
     assert approval.tool_name == "run_command"
-    assert approval.action == CommandApprovalAction(argv=("echo hi",))
+    assert approval.action == CommandApprovalAction.from_shell_line("echo hi")
     assert approval.summary == "echo hi"
     assert set(approval.available_decisions) == {
         ApprovalDecision.ALLOW_ONCE,
@@ -426,7 +426,7 @@ async def test_allow_session_covers_the_same_command_whatever_its_summary(
     asked = await _interaction(stream)
     approval = asked.payload.request
     assert isinstance(approval, ApprovalRequestPayload)
-    assert approval.action == CommandApprovalAction(argv=("echo bye",))
+    assert approval.action == CommandApprovalAction.from_shell_line("echo bye")
     await adapter.answer_interaction(
         session,
         InteractionAnswer(

@@ -27,6 +27,7 @@ from tth_types.process import (
 )
 from tth_types.split_api import ProcessFrame, ProcessSnapshot
 
+from talktoharnesses.application.persistence import ConversationLease
 from talktoharnesses.domain import DomainError, ErrorCode, HarnessKind, append_events, submit_turn
 from talktoharnesses.domain.enums import (
     ActivityStatus,
@@ -293,7 +294,6 @@ async def test_background_activity_suppresses_reap(
     persistence.states[cid] = state.model_copy(
         update={
             "activities": {activity.id: activity},
-            "idle_reap_eligible": False,
             "conversation": state.conversation.model_copy(
                 update={"status": ConversationStatus.BACKGROUND_ACTIVE}
             ),
@@ -924,7 +924,9 @@ def _recovery_manager(
     )
     store.seed(state.model_copy(update={"binding": binding}))
     cid = state.conversation.id
-    store.ownership[cid] = ("worker-a", fence, datetime.now(UTC) + timedelta(hours=1))
+    store.ownership[cid] = ConversationLease(
+        "worker-a", fence, datetime.now(UTC) + timedelta(hours=1)
+    )
     registry = AdapterRegistry()
     registry.register(HarnessKind.OPENCODE, adapter)
     return RuntimeManager(store, registry, policy=policy), store, cid, binding.configuration
@@ -1122,7 +1124,7 @@ async def test_recovery_handoff_fallback_success_and_failure(
     store.seed(state)
     cid = state.conversation.id
     binding_id = state.binding.id
-    store.ownership[cid] = ("worker-a", 2, datetime.now(UTC) + timedelta(hours=1))
+    store.ownership[cid] = ConversationLease("worker-a", 2, datetime.now(UTC) + timedelta(hours=1))
     registry = AdapterRegistry()
     registry.register(HarnessKind.OPENCODE, ResumingSdkAdapter)
     mgr = RuntimeManager(store, registry, policy=short_policy)
@@ -1405,9 +1407,23 @@ def _record_activity(
 ) -> None:
     """Leave the conversation as a committed event at ``at`` would: busy or idle since then."""
     state = persistence.states[cid]
+    activities: dict[UUID, BackgroundActivity] = (
+        {}
+        if idle
+        else {
+            (
+                act := BackgroundActivity(
+                    conversation_id=cid,
+                    parent_turn_id=uuid4(),
+                    status=ActivityStatus.RUNNING,
+                    created_at=at,
+                )
+            ).id: act
+        }
+    )
     persistence.states[cid] = state.model_copy(
         update={
-            "idle_reap_eligible": idle,
+            "activities": activities,
             "conversation": state.conversation.model_copy(update={"updated_at": at}),
         }
     )
@@ -1882,7 +1898,7 @@ async def test_close_idle_frees_slot_when_terminal_persist_fails(
         await mgr.close_idle(cid, reason="client_close")
 
     # The session close was reserved, then the terminal persist hit the delete.
-    assert exc.value.code is ErrorCode.INVALID_STATE
+    assert exc.value.code is ErrorCode.NOT_FOUND
     assert "session_closed" in {e.type for e in store.events[cid]}
     assert mgr.get_runtime(cid) is None
     assert not mgr._runtimes
@@ -2021,7 +2037,7 @@ def _reattach_setup(
     )
     store.seed(state.model_copy(update={"binding": binding}))
     cid = state.conversation.id
-    store.ownership[cid] = ("worker-a", 3, datetime.now(UTC) + timedelta(hours=1))
+    store.ownership[cid] = ConversationLease("worker-a", 3, datetime.now(UTC) + timedelta(hours=1))
     cursor = SplitStreamCursor(binding_id=binding.id, session_id=uuid4(), frame_id=9)
     return cid, binding.configuration, cursor
 
@@ -2238,7 +2254,9 @@ async def test_an_interrupted_reattach_leaves_the_session_for_the_next_owner(
             _ReattachingAdapter.hang = False
     else:
         # Another worker took the conversation over while the split answered.
-        store.ownership[cid] = ("worker-b", 4, datetime.now(UTC) + timedelta(hours=1))
+        store.ownership[cid] = ConversationLease(
+            "worker-b", 4, datetime.now(UTC) + timedelta(hours=1)
+        )
         with pytest.raises(DomainError) as exc:
             await _reattach(mgr, cid, configuration, cursor)
         assert exc.value.code is ErrorCode.STALE_OWNER
@@ -2496,7 +2514,9 @@ async def test_a_start_an_outdated_sandbox_defers_closes_the_idle_sessions_there
     assert starting.binding is not None
 
     starting_id = starting.conversation.id
-    store.ownership[starting_id] = ("worker-a", 1, datetime.now(UTC) + timedelta(hours=1))
+    store.ownership[starting_id] = ConversationLease(
+        "worker-a", 1, datetime.now(UTC) + timedelta(hours=1)
+    )
     configuration = starting.binding.configuration
 
     async def start_session() -> object:

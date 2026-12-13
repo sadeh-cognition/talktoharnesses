@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import Any, cast
 from uuid import UUID, uuid4, uuid5
 
@@ -76,6 +77,14 @@ def _as_list(value: object) -> list[object]:
     return cast(list[object], value)
 
 
+@dataclass(slots=True)
+class _ToolCallState:
+    id: UUID
+    name: str
+    output: str = ""
+    sequence: int = 0
+
+
 class AcpSessionNormalizer:
     """One normalizer instance per adapter/runtime."""
 
@@ -91,10 +100,7 @@ class AcpSessionNormalizer:
         self._offset_epoch = uuid4().hex[:12]
         self._streams = AcpTextStreams()
         self._plan_id: UUID | None = None
-        self._tools: dict[str, UUID] = {}
-        self._tool_names: dict[str, str] = {}
-        self._tool_outputs: dict[str, str] = {}
-        self._tool_seqs: dict[str, int] = {}
+        self._tools: dict[str, _ToolCallState] = {}
         self._seen_native_ids: set[str] = set()
         self._seen_offsets: set[str] = set()
         self._redaction_patterns: tuple[str, ...] = ()
@@ -124,6 +130,7 @@ class AcpSessionNormalizer:
         self._active_turn_id = turn_id
         self._resync_mode = False
         self._streams.clear()
+        self._tools.clear()
         self._plan_id = None
         self._usage.reset()
 
@@ -146,6 +153,7 @@ class AcpSessionNormalizer:
     def end_turn_context(self) -> None:
         self._active_turn_id = None
         self._streams.clear()
+        self._tools.clear()
 
     def note_seen_native(self, native_id: str) -> bool:
         """Return True if this native id was already seen (duplicate)."""
@@ -306,16 +314,16 @@ class AcpSessionNormalizer:
         tool_call_id = update.get("toolCallId")
         if not isinstance(tool_call_id, str):
             raise DomainError(ErrorCode.PROTOCOL_ERROR, "tool_call missing toolCallId")
-        if self.note_seen_native(tool_call_id) and tool_call_id in self._tools:
+        if self.note_seen_native(tool_call_id):
             return []
         tool_id = _stable_uuid(f"tool:{self._native_session_id}:{tool_call_id}")
-        self._tools[tool_call_id] = tool_id
         # An MCP call is named after its target, not Grok's ``use_tool``
         # wrapper, so callers can tell the servers' tools apart.
         name = grok_mcp_tool_call_name(update) or str(
             update.get("title") or update.get("kind") or "tool"
         )
-        self._tool_names[tool_call_id] = name
+        state = self._tools.setdefault(tool_call_id, _ToolCallState(tool_id, name))
+        state.name = name
         raw_input = update.get("rawInput") or update.get("arguments")
         arguments: dict[str, Any] | None = _as_dict(raw_input) if raw_input is not None else {}
         if arguments is None:
@@ -342,29 +350,34 @@ class AcpSessionNormalizer:
         tool_call_id = update.get("toolCallId")
         if not isinstance(tool_call_id, str):
             raise DomainError(ErrorCode.PROTOCOL_ERROR, "tool_call_update missing toolCallId")
-        tool_id = self._tools.get(tool_call_id)
-        if tool_id is None:
-            tool_id = _stable_uuid(f"tool:{self._native_session_id}:{tool_call_id}")
-            self._tools[tool_call_id] = tool_id
-        name = self._tool_names.get(tool_call_id, str(update.get("title") or "tool"))
+        state = self._tools.get(tool_call_id)
+        if state is None:
+            if self.note_seen_native(tool_call_id):
+                return []
+            state = _ToolCallState(
+                _stable_uuid(f"tool:{self._native_session_id}:{tool_call_id}"),
+                str(update.get("title") or "tool"),
+            )
+            self._tools[tool_call_id] = state
+        tool_id, name = state.id, state.name
+        self.note_seen_native(tool_call_id)
         events: list[HarnessEvent] = []
         status = update.get("status")
         content = update.get("content")
         if isinstance(content, str) and content:
-            prev = self._tool_outputs.get(tool_call_id, "")
-            self._tool_outputs[tool_call_id] = prev + content
-            seq = self._tool_seqs.get(tool_call_id, 0) + 1
-            self._tool_seqs[tool_call_id] = seq
+            state.output += content
+            state.sequence += 1
             events.append(
                 ToolOutputDeltaPayload(
                     turn_id=turn_id,
                     tool_id=tool_id,
-                    sequence=seq,
+                    sequence=state.sequence,
                     text=content,
                 )
             )
+        terminal = status in ("completed", "success", "failed", "error")
         if status in ("completed", "success"):
-            full = self._tool_outputs.get(tool_call_id, "")
+            full = state.output
             tail = CanonicalToolResult(
                 turn_id=turn_id,
                 tool_name=name,
@@ -391,6 +404,8 @@ class AcpSessionNormalizer:
             )
         elif status in ("in_progress", "running"):
             events.append(ToolStartedPayload(turn_id=turn_id, tool_id=tool_id, tool_name=name))
+        if terminal:
+            del self._tools[tool_call_id]
         return events
 
     def _plan(self, update: dict[str, Any]) -> list[HarnessEvent]:
@@ -546,11 +561,11 @@ class AcpSessionNormalizer:
                     return NetworkApprovalAction()
                 cmd = input_map.get("command")
                 if isinstance(cmd, str) and cmd:
-                    return CommandApprovalAction(argv=(cmd,))
+                    return CommandApprovalAction.from_shell_line(cmd)
                 if isinstance(cmd, list):
                     raw_cmd = cast(list[object], cmd)
                     if raw_cmd and all(isinstance(item, str) for item in raw_cmd):
-                        return CommandApprovalAction(argv=tuple(cast(list[str], raw_cmd)))
+                        return CommandApprovalAction.from_argv(tuple(cast(list[str], raw_cmd)))
                 path = input_map.get("path")
                 op_raw = input_map.get("operation")
                 if isinstance(path, str) and isinstance(op_raw, str):

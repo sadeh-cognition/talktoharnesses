@@ -6,6 +6,10 @@ from tests.phase8_fixtures import NOW, idle_state
 from tth_types.sandbox import CommandRule, SandboxPolicy, SaveSandboxPolicy
 
 from talktoharnesses.application.broker import InProcessCommittedEventBroker
+from talktoharnesses.application.persistence import (
+    AutomaticPolicyEvaluation,
+    ManualInteractionResolution,
+)
 from talktoharnesses.application.service import TalkToHarnessesService
 from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
@@ -154,19 +158,26 @@ async def test_frozen_command_policy_overrides_manual_and_saved_allow(
     )
 
     async def resolve():
-        return await persistence.commit_interaction_resolution(
+        if automatic:
+            return await persistence.resolve_interaction_command(
+                state.conversation.id,
+                "owner",
+                AutomaticPolicyEvaluation(interaction_id=interaction.id, evaluated_at=NOW),
+            )
+        return await persistence.resolve_interaction_command(
             state.conversation.id,
             "owner",
-            requested.state.conversation.version,
-            requested.state,
-            (),
-            InteractionAnswer(
-                interaction_id=interaction.id,
-                decision=None if automatic else ApprovalDecision.ALLOW_ONCE,
-                submitted_at=NOW,
+            ManualInteractionResolution(
+                expected_version=requested.state.conversation.version,
+                state=requested.state,
+                events=(),
+                answer=InteractionAnswer(
+                    interaction_id=interaction.id,
+                    decision=ApprovalDecision.ALLOW_ONCE,
+                    submitted_at=NOW,
+                ),
+                resolution_event_sequence=0,
             ),
-            automatic=automatic,
-            resolution_event_sequence=0,
         )
 
     if automatic:

@@ -592,7 +592,11 @@ async def test_switch_claimed_while_busy_is_released_to_accepted(tmp_path: Path)
 
     # The worker that runs the turn owns the conversation: a command's claim
     # never takes over one with a delivery in flight.
-    persistence.ownership[cid] = ("worker-1", 1, datetime.now(UTC) + timedelta(hours=1))
+    from talktoharnesses.application.persistence import ConversationLease
+
+    persistence.ownership[cid] = ConversationLease(
+        "worker-1", 1, datetime.now(UTC) + timedelta(hours=1)
+    )
     claimed = await _claim(persistence, CommandKind.SWITCH_HARNESS)
     service.processor._worker_id = "worker-1"
     created = len(adapters)

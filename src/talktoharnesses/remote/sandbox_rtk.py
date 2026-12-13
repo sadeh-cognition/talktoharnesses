@@ -19,12 +19,12 @@ Grok reads ``~/.grok/AGENTS.md`` as its global rules, Muse reads
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
 from typing import Any
 
 from tth_types.enums import HarnessKind
 
 from talktoharnesses.remote import docker_ops
+from talktoharnesses.remote.sandbox_specs import HARNESS_SANDBOX_SPECS, RtkInitSpec
 
 logger = logging.getLogger(__name__)
 
@@ -65,42 +65,8 @@ if target != codex_agents and codex_agents.exists():
         codex_agents.unlink()"""
 
 
-@dataclass(frozen=True)
-class RtkInitSpec:
-    """How ``rtk init --global`` seeds one kind's home."""
-
-    init_args: tuple[str, ...]
-    # Created before ``rtk init``: rtk 0.49 writes its files atomically via a
-    # temp file in the target directory and does not create missing parents.
-    home_directories: tuple[str, ...]
-    # For a kind without an RTK hook: the rules file (relative to the home)
-    # that RTK's Codex rules are inlined into after ``rtk init``.
-    rules_file: str | None = None
-
-
-# ``--codex`` rejects ``--auto-patch`` (nothing to patch: rules file only).
-_CODEX_RULES = RtkInitSpec(("--codex",), (".codex",), rules_file=".codex/AGENTS.md")
-
 RTK_INIT_SPECS: dict[HarnessKind, RtkInitSpec] = {
-    HarnessKind.CODEX: _CODEX_RULES,
-    # Cursor init also writes the Claude Code files under ~/.claude.
-    HarnessKind.CURSOR: RtkInitSpec(("--agent", "cursor", "--auto-patch"), (".claude", ".cursor")),
-    HarnessKind.OPENCODE: RtkInitSpec(
-        ("--opencode", "--auto-patch"), (".config/opencode/plugins",)
-    ),
-    # Grok appends ~/.grok/AGENTS.md to its system prompt; the Codex files
-    # rtk init leaves under ~/.grok's sibling ~/.codex are unread there.
-    HarnessKind.GROK: RtkInitSpec(("--codex",), (".codex", ".grok"), rules_file=".grok/AGENTS.md"),
-    # Muse reads its own ~/.config/muse/AGENTS.md as personal rules. Codex's
-    # ~/.codex/AGENTS.md is foreign to it: muse 1.4 reads that only with
-    # ``context.foreign_personal_rules`` on, which is now off by default.
-    HarnessKind.MUSE: RtkInitSpec(
-        ("--codex",), (".codex", ".config/muse"), rules_file=".config/muse/AGENTS.md"
-    ),
-    # agy reads ~/.gemini/GEMINI.md as its global rules (verified against agy 1.4.12, 1.5.14).
-    HarnessKind.ANTIGRAVITY: RtkInitSpec(
-        ("--codex",), (".codex", ".gemini"), rules_file=".gemini/GEMINI.md"
-    ),
+    kind: spec.rtk_init for kind, spec in HARNESS_SANDBOX_SPECS.items() if spec.rtk_init is not None
 }
 
 

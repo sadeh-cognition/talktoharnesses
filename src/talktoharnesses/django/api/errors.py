@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+from dataclasses import dataclass
 
 from django.http import HttpRequest, HttpResponse
 from ninja import NinjaAPI
@@ -20,41 +21,64 @@ from talktoharnesses.domain.models import ErrorProjection
 
 logger = logging.getLogger(__name__)
 
-_CONFLICT_CODES = frozenset(
-    {
-        ErrorCode.CONVERSATION_BUSY,
-        ErrorCode.IDEMPOTENCY_CONFLICT,
-        ErrorCode.HARNESS_IN_USE,
-        ErrorCode.OPTIMISTIC_CONFLICT,
-        ErrorCode.INTERACTION_ALREADY_RESOLVED,
-        ErrorCode.PROVIDER_INCOMPATIBLE,
-        ErrorCode.MODE_CHANGE_WHILE_ACTIVE,
-        ErrorCode.QUEUED_PROMPT_NOT_EDITABLE,
-        ErrorCode.NO_ACTIVE_TURN,
-        ErrorCode.NO_QUEUED_PROMPT,
-        ErrorCode.SANDBOX_PREPARING,
-        ErrorCode.SANDBOX_UNAVAILABLE,
-        ErrorCode.WORKSPACE_SETUP_FAILED,
-        ErrorCode.LOGIN_IN_PROGRESS,
-    }
-)
 
-_BAD_REQUEST_CODES = frozenset(
-    {
-        ErrorCode.INVALID_SEARCH_QUERY,
-        ErrorCode.SANDBOX_PATH_NOT_MOUNTED,
-    }
-)
+@dataclass(frozen=True, slots=True)
+class HttpErrorSpec:
+    status: int
+    retry_after: bool = False
 
-# Transient refusals: the raiser puts the retry delay in
-# details["retry_after_seconds"], sent as Retry-After.
-_SERVICE_UNAVAILABLE_CODES = frozenset({ErrorCode.WORKER_UNAVAILABLE})
 
-_UNPROCESSABLE_CODES = frozenset(
-    {
-        ErrorCode.INVALID_CURSOR,
-        ErrorCode.INVALID_STATE,  # blank idempotency, bad page limit, etc.
-    }
+_HTTP_400 = HttpErrorSpec(status=400)
+_HTTP_403 = HttpErrorSpec(status=403)
+_HTTP_404 = HttpErrorSpec(status=404)
+_HTTP_409 = HttpErrorSpec(status=409)
+_HTTP_422 = HttpErrorSpec(status=422)
+_HTTP_503_RETRY = HttpErrorSpec(status=503, retry_after=True)
+
+# Exhaustive mapping for every ErrorCode member: adding a new ErrorCode without
+# deciding its HTTP status fails immediately at import time.
+ERROR_HTTP_SPEC: dict[ErrorCode, HttpErrorSpec] = {
+    ErrorCode.NOT_FOUND: _HTTP_404,
+    ErrorCode.PERMISSION_DENIED: _HTTP_403,
+    ErrorCode.WORKER_UNAVAILABLE: _HTTP_503_RETRY,
+    ErrorCode.INVALID_SEARCH_QUERY: _HTTP_400,
+    ErrorCode.SANDBOX_PATH_NOT_MOUNTED: _HTTP_400,
+    ErrorCode.INVALID_CURSOR: _HTTP_422,
+    ErrorCode.INVALID_STATE: _HTTP_422,
+    ErrorCode.CONVERSATION_BUSY: _HTTP_409,
+    ErrorCode.IDEMPOTENCY_CONFLICT: _HTTP_409,
+    ErrorCode.HARNESS_IN_USE: _HTTP_409,
+    ErrorCode.OPTIMISTIC_CONFLICT: _HTTP_409,
+    ErrorCode.INTERACTION_ALREADY_RESOLVED: _HTTP_409,
+    ErrorCode.PROVIDER_INCOMPATIBLE: _HTTP_409,
+    ErrorCode.MODE_CHANGE_WHILE_ACTIVE: _HTTP_409,
+    ErrorCode.QUEUED_PROMPT_NOT_EDITABLE: _HTTP_409,
+    ErrorCode.NO_ACTIVE_TURN: _HTTP_409,
+    ErrorCode.NO_QUEUED_PROMPT: _HTTP_409,
+    ErrorCode.SANDBOX_PREPARING: _HTTP_409,
+    ErrorCode.SANDBOX_UNAVAILABLE: _HTTP_409,
+    ErrorCode.WORKSPACE_SETUP_FAILED: _HTTP_409,
+    ErrorCode.LOGIN_IN_PROGRESS: _HTTP_409,
+    ErrorCode.SANDBOX_POLICY_REQUIRED: _HTTP_409,
+    ErrorCode.SANDBOX_POLICY_DENIED: _HTTP_409,
+    ErrorCode.CREDENTIAL_PROXY_UNSUPPORTED: _HTTP_409,
+    ErrorCode.PERSISTENCE_REQUIRED: _HTTP_409,
+    ErrorCode.UNSUPPORTED_NATIVE_EVENT: _HTTP_409,
+    ErrorCode.PROTOCOL_ERROR: _HTTP_409,
+    ErrorCode.WORKING_DIRECTORY_NOT_FOUND: _HTTP_409,
+    ErrorCode.WORKSPACE_ROOT_NOT_FOUND: _HTTP_409,
+    ErrorCode.INVALID_EXECUTABLE: _HTTP_409,
+    ErrorCode.EXECUTABLE_OWNER_MISMATCH: _HTTP_409,
+    ErrorCode.RUNTIME_TIMEOUT: _HTTP_409,
+    ErrorCode.RUNTIME_START_FAILED: _HTTP_409,
+    ErrorCode.UNKNOWN_HARNESS_KIND: _HTTP_409,
+    ErrorCode.DUPLICATE_REGISTRATION: _HTTP_409,
+    ErrorCode.HARNESS_NOT_REGISTERED: _HTTP_409,
+    ErrorCode.STALE_OWNER: _HTTP_409,
+    ErrorCode.WORKER_LEASE_UNAVAILABLE: _HTTP_409,
+}
+assert set(ERROR_HTTP_SPEC) == set(ErrorCode), (
+    f"ERROR_HTTP_SPEC missing codes: {set(ErrorCode) - set(ERROR_HTTP_SPEC)}"
 )
 
 
@@ -76,29 +100,12 @@ def _json_error(
 
 def domain_error_response(exc: DomainError) -> HttpResponse:
     """Map a DomainError to a stable HTTP body without echoing raw messages."""
-    message = public_message(exc.code, details=exc.details)
     if isinstance(exc, AuthenticationFailed):
         return _json_error(AUTH_FAILURE_CODE, AUTH_FAILURE_MESSAGE, 401)
-    if exc.code is ErrorCode.NOT_FOUND:
-        return _json_error(exc.code.value, message, 404)
-    if exc.code is ErrorCode.PERMISSION_DENIED:
-        return _json_error(exc.code.value, message, 403)
-    # get_snapshot still uses INVALID_STATE for missing/owner mismatch.
-    # Inspect the internal message only for status routing — never echo it.
-    if exc.code is ErrorCode.INVALID_STATE and "not found" in exc.message.lower():
-        return _json_error(ErrorCode.NOT_FOUND.value, public_message(ErrorCode.NOT_FOUND), 404)
-    if exc.code is ErrorCode.INVALID_STATE and "owner mismatch" in exc.message.lower():
-        return _json_error(ErrorCode.NOT_FOUND.value, public_message(ErrorCode.NOT_FOUND), 404)
-    if exc.code in _SERVICE_UNAVAILABLE_CODES:
-        retry_after = exc.details.get("retry_after_seconds")
-        return _json_error(exc.code.value, message, 503, retry_after=retry_after)
-    if exc.code in _BAD_REQUEST_CODES:
-        return _json_error(exc.code.value, message, 400)
-    if exc.code in _CONFLICT_CODES:
-        return _json_error(exc.code.value, message, 409)
-    if exc.code in _UNPROCESSABLE_CODES or exc.code is ErrorCode.INVALID_CURSOR:
-        return _json_error(exc.code.value, message, 422)
-    return _json_error(exc.code.value, message, 409)
+    spec = ERROR_HTTP_SPEC[exc.code]
+    message = public_message(exc.code, details=exc.details)
+    retry_after = exc.details.get("retry_after_seconds") if spec.retry_after else None
+    return _json_error(exc.code.value, message, spec.status, retry_after=retry_after)
 
 
 def register_exception_handlers(api: NinjaAPI) -> None:

@@ -701,7 +701,7 @@ def _approval_action(
     if tool_name == "Bash":
         command = tool_input.get("command")
         if isinstance(command, str) and command.strip():
-            return CommandApprovalAction(argv=(command,))
+            return CommandApprovalAction.from_shell_line(command)
         return None
     target = _FILE_TOOL_TARGETS.get(tool_name)
     if target is None:

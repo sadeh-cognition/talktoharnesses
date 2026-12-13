@@ -14,12 +14,13 @@ from tth_types.harness import (
 )
 from tth_types.sandbox import SandboxPolicyRef
 
-from talktoharnesses.domain.enums import ApprovalDecision, HarnessKind
+from talktoharnesses.domain.enums import HarnessKind
 from talktoharnesses.domain.models import (
     ApprovalRuleInput,
     HarnessConfiguration,
     HarnessMcpHeader,
     HarnessMcpServer,
+    InteractionResolutionInput,
 )
 from talktoharnesses.domain.turn_summaries import TurnSummaryQuery
 
@@ -234,9 +235,7 @@ class ApprovalRuleBody(ApprovalRuleInput):
     model_config = _REQUEST
 
 
-class ResolveInteractionBody(BaseModel):
+class ResolveInteractionBody(InteractionResolutionInput):
     model_config = _REQUEST
 
-    decision: ApprovalDecision | None = None
-    answers: dict[str, Any] | None = None
-    create_rule: ApprovalRuleBody | None = None
+    create_rule: ApprovalRuleBody | None = None  # pyrefly: ignore[bad-override]

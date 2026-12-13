@@ -445,7 +445,7 @@ def test_file_permission_scope(
         (
             "Bash",
             {"command": "git status && ls"},
-            CommandApprovalAction(argv=("git status && ls",)),
+            CommandApprovalAction.from_shell_line("git status && ls"),
         ),
         ("Bash", {"command": "   "}, None),
         ("Bash", {"command": ["ls", "-la"]}, None),

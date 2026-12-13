@@ -10,73 +10,29 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError, public_message
 
 from talktoharnesses.remote import docker_ops
+from talktoharnesses.remote.sandbox_specs import HARNESS_SANDBOX_SPECS, AuthFileSpec
 
 logger = logging.getLogger(__name__)
 
+AuthFileSource = Literal["configured_file", "managed_login", "host_login"]
 
-@dataclass(frozen=True)
-class AuthFileSpec:
-    """Where a kind's credential file lives on the host and in the container."""
 
-    environment_variable: str
-    default_relative_path: Path
-    target_directory: str
-    target_filename: str = "auth.json"
+@dataclass(frozen=True, slots=True)
+class ResolvedAuthFile:
+    """A resolved host credential file together with where it came from."""
+
+    path: str
+    source: AuthFileSource
 
 
 AUTH_FILE_DEFAULTS: dict[HarnessKind, AuthFileSpec] = {
-    HarnessKind.MUSE: AuthFileSpec(
-        "TTH_SANDBOX_MUSE_AUTH_FILE",
-        Path(".config/muse/auth.json"),
-        "/home/agent/.config/muse",
-    ),
-    HarnessKind.GROK: AuthFileSpec(
-        "TTH_SANDBOX_GROK_AUTH_FILE",
-        Path(".grok/auth.json"),
-        "/home/agent/.grok",
-    ),
-    HarnessKind.CURSOR: AuthFileSpec(
-        "TTH_SANDBOX_CURSOR_AUTH_FILE",
-        Path(".config/cursor/auth.json"),
-        "/home/agent/.config/cursor",
-    ),
-    HarnessKind.CODEX: AuthFileSpec(
-        "TTH_SANDBOX_CODEX_AUTH_FILE",
-        Path(".codex/auth.json"),
-        "/home/agent/.codex",
-    ),
-    HarnessKind.CLAUDE: AuthFileSpec(
-        "TTH_SANDBOX_CLAUDE_AUTH_FILE",
-        Path(".claude/.credentials.json"),
-        "/home/agent/.claude",
-        target_filename=".credentials.json",
-    ),
-    HarnessKind.OPENCODE: AuthFileSpec(
-        "TTH_SANDBOX_OPENCODE_AUTH_FILE",
-        Path(".local/share/opencode/auth.json"),
-        "/home/agent/.local/share/opencode",
-    ),
-    # Prime Agent 0.10 reads its prime-inference key from its own login, never
-    # the Prime CLI's ~/.prime/config.json; `prime-agent` /login writes it.
-    HarnessKind.PRIME_AGENT: AuthFileSpec(
-        "TTH_SANDBOX_PRIME_AGENT_AUTH_FILE",
-        Path(".prime/agent/auth.json"),
-        "/home/agent/.prime/agent",
-    ),
-    # agy's Google login (`agy` then "Log in with Google"); agy acp signs in
-    # from it silently, and refreshes it through the gateway.
-    HarnessKind.ANTIGRAVITY: AuthFileSpec(
-        "TTH_SANDBOX_ANTIGRAVITY_AUTH_FILE",
-        Path(".gemini/antigravity-cli/antigravity-oauth-token"),
-        "/home/agent/.gemini/antigravity-cli",
-        target_filename="antigravity-oauth-token",
-    ),
+    kind: spec.auth_file for kind, spec in HARNESS_SANDBOX_SPECS.items()
 }
 
 
@@ -123,8 +79,8 @@ class HostCredentials:
     """Where one kind's sandboxes find their provider credential on this host."""
 
     kind: HarnessKind
-    # The native login file: set explicitly, or found under $HOME.
-    auth_file: str | None
+    # The native login file together with its provenance, if resolved.
+    resolved_auth_file: ResolvedAuthFile | None
     # The passthrough API key variables set to a non-blank value.
     api_keys: dict[str, str]
     # Every variable that would count as an API key for the kind.
@@ -133,6 +89,10 @@ class HostCredentials:
     default_auth_file: Path | None
     # The operator lets the kind start without any credential.
     optional: bool = False
+
+    @property
+    def auth_file(self) -> str | None:
+        return self.resolved_auth_file.path if self.resolved_auth_file is not None else None
 
     def problem(self) -> DomainError | None:
         """Why the kind's sandboxes cannot start on this host, or ``None``.

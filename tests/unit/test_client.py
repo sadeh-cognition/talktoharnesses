@@ -632,7 +632,7 @@ async def test_health_ready_and_tokens(handler: RecordingHandler) -> None:
         _assert_url(handler.requests[-1], "auth/token/revoke")
 
         handler.respond(500, b"x")
-        client._token = "still-here"  # type: ignore[attr-defined]
+        client._auth.token = "still-here"  # type: ignore[union-attr]
         with pytest.raises(APIError):
             await client.revoke_token()
         assert client.token == "still-here"
@@ -1029,6 +1029,15 @@ async def test_turn_control_and_interactions(handler: RecordingHandler) -> None:
             answers={"choice": "a"},
         )
         assert json.loads(handler.requests[-1].content) == {"answers": {"choice": "a"}}
+
+        deny_rule = _rule_input().model_copy(update={"decision": ApprovalRuleDecision.DENY})
+        with pytest.raises(ValueError, match="allow rule"):
+            await client.resolve_interaction(
+                _CONV_ID,
+                _INTERACTION_ID,
+                decision=ApprovalDecision.ALLOW_ONCE,
+                create_rule=deny_rule,
+            )
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -30,6 +31,7 @@ from tth_types.events import HarnessEvent, InteractionRequestedPayload
 from tth_types.harness import (
     ApprovalAction,
     ApprovalRequestPayload,
+    CanonicalQuestion,
     CommandApprovalAction,
     FileApprovalAction,
     HarnessCapabilities,
@@ -90,11 +92,11 @@ def _approval_action(subject: dict[str, Any]) -> ApprovalAction | None:
     if kind == "shell":
         command = subject.get("command")
         if isinstance(command, str) and command:
-            return CommandApprovalAction(argv=(command,))
+            return CommandApprovalAction.from_shell_line(command)
         if isinstance(command, list):
             raw_command = cast(list[object], command)
             if raw_command and all(isinstance(item, str) for item in raw_command):
-                return CommandApprovalAction(argv=tuple(cast(list[str], raw_command)))
+                return CommandApprovalAction.from_argv(tuple(cast(list[str], raw_command)))
     elif kind == "fileAccess":
         path = subject.get("path")
         operation = _FILE_ACCESS.get(str(subject.get("access")))
@@ -107,6 +109,22 @@ def _interaction_key(method: str, params: dict[str, Any]) -> str:
     native_id = params.get("approvalId" if method == "approval/requested" else "userInputId")
     requirement = _dict(params.get("currentRequirementId"))
     return f"{method}:{native_id}:{requirement.get('approvalId')}:{requirement.get('sourceIndex')}"
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingApproval:
+    approval_id: str
+    requirement_id: Any
+    choice_ids: dict[ApprovalDecision, str]
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingQuestion:
+    user_input_id: str
+    questions: tuple[CanonicalQuestion, ...]
+
+
+_PendingInteraction = _PendingApproval | _PendingQuestion
 
 
 class MuseAdapter:
@@ -141,15 +159,12 @@ class MuseAdapter:
         self._queue: asyncio.Queue[HarnessEvent | HarnessInteractionRequest | None] = (
             asyncio.Queue()
         )
-        self._pending: dict[
-            UUID, tuple[dict[str, Any], ApprovalRequestPayload | StructuredQuestionPayload]
-        ] = {}
+        self._pending: dict[UUID, _PendingInteraction] = {}
         self._interaction_keys: set[str] = set()
         self._answer_tasks: dict[UUID, asyncio.Task[None]] = {}
         # Muse keeps a set model for later turns, so a per-turn override is
         # undone by setting the session's own model on the next turn.
         self._models = TurnModels("muse")
-        self._queued = False
         self._closed = False
         self._config_dir: Path | None = None
         self._redaction_patterns: tuple[str, ...] = ()
@@ -373,9 +388,10 @@ class MuseAdapter:
                 "queued",
             }:
                 raise DomainError(ErrorCode.PROTOCOL_ERROR, "Muse did not admit a new turn")
-            self._normalizer.native_turn_id = result["turnId"]
+            self._normalizer.mark_admitted(
+                result["turnId"], queued=result["disposition"] == "queued"
+            )
             self._turn_run_ids[request.turn_id] = [str(result["turnId"])]
-            self._queued = result["disposition"] == "queued"
         except BaseException:
             await self._disconnected("Muse turn submission outcome is unknown")
             raise
@@ -385,7 +401,7 @@ class MuseAdapter:
         connection = self._require(session)
         if self._normalizer.turn_id != request.turn_id or not self._normalizer.native_turn_id:
             return False
-        if self._queued and not self._normalizer.turn_started:
+        if self._normalizer.is_queued:
             return False
         command_id = connection.mint_command_id()
         # Before sending: the native turn can complete, holding the turn, before the reply.
@@ -435,17 +451,14 @@ class MuseAdapter:
     async def interrupt(self, session: HarnessSession) -> None:
         connection = self._require(session)
         logger.info(
-            "muse interrupt requested turn_id=%s native_turn_id=%s queued=%s started=%s",
+            "muse interrupt requested turn_id=%s native_turn_id=%s queued=%s",
             self._normalizer.turn_id,
             self._normalizer.native_turn_id,
-            self._queued,
-            self._normalizer.turn_started,
+            self._normalizer.is_queued,
         )
         if self._normalizer.turn_id is not None:
             await connection.command(
-                "turn/unqueue"
-                if self._queued and not self._normalizer.turn_started
-                else "turn/interrupt",
+                "turn/unqueue" if self._normalizer.is_queued else "turn/interrupt",
                 sessionId=session.native_session_id,
                 turnId=self._normalizer.native_turn_id,
             )
@@ -507,14 +520,14 @@ class MuseAdapter:
             params.get("turnId"),
         )
         payload: ApprovalRequestPayload | StructuredQuestionPayload
+        pending_entry: _PendingInteraction
         if approval:
-            decisions = tuple(
-                dict.fromkeys(
-                    _DECISIONS[row["decision"]]
-                    for row in map(_dict, _list(params.get("availableChoices")))
-                    if row.get("decision") in _DECISIONS
-                )
-            )
+            choice_ids: dict[ApprovalDecision, str] = {}
+            for row in map(_dict, _list(params.get("availableChoices"))):
+                decision = _DECISIONS.get(str(row.get("decision")))
+                if decision is not None and decision not in choice_ids:
+                    choice_ids[decision] = str(row["choiceId"])
+            decisions = tuple(choice_ids)
             action = _approval_action(_dict(params.get("subject")))
             payload = ApprovalRequestPayload(
                 tool_name=self._normalizer.redact(str(params.get("toolName") or "tool")),
@@ -524,6 +537,11 @@ class MuseAdapter:
                 summary=self._normalizer.redact(str(params.get("rawArgs") or "")),
                 action=action,
                 available_decisions=decisions,
+            )
+            pending_entry = _PendingApproval(
+                approval_id=str(params["approvalId"]),
+                requirement_id=params["currentRequirementId"],
+                choice_ids=choice_ids,
             )
         else:
             questions = canonical_questions(
@@ -537,8 +555,12 @@ class MuseAdapter:
                 ]
             )
             payload = StructuredQuestionPayload(questions=questions)
+            pending_entry = _PendingQuestion(
+                user_input_id=str(params["userInputId"]),
+                questions=questions,
+            )
         identity = uuid4()
-        self._pending[identity] = (params, payload)
+        self._pending[identity] = pending_entry
         self._interaction_keys.add(key)
         await self._queue.put(
             HarnessInteractionRequest(
@@ -776,29 +798,23 @@ class MuseAdapter:
         pending = self._pending.get(answer.interaction_id)
         if pending is None:
             raise DomainError(ErrorCode.INVALID_STATE, "Muse has no matching pending interaction")
-        params, payload = pending
-        if isinstance(payload, ApprovalRequestPayload):
-            choice = next(
-                (
-                    row
-                    for row in map(_dict, _list(params.get("availableChoices")))
-                    if _DECISIONS.get(str(row.get("decision"))) == answer.decision
-                ),
-                None,
+        if isinstance(pending, _PendingApproval):
+            choice_id = (
+                pending.choice_ids.get(answer.decision) if answer.decision is not None else None
             )
-            if choice is None or answer.decision is None:
+            if choice_id is None:
                 raise DomainError(ErrorCode.INVALID_STATE, "Muse approval decision is unavailable")
             await connection.command(
                 "approval/decide",
                 sessionId=session.native_session_id,
-                approvalId=params["approvalId"],
-                requirementId=params["currentRequirementId"],
-                choiceId=choice["choiceId"],
+                approvalId=pending.approval_id,
+                requirementId=pending.requirement_id,
+                choiceId=choice_id,
             )
         else:
-            values = canonical_answer_values(answer, payload.questions)
+            values = canonical_answer_values(answer, pending.questions)
             answers: list[dict[str, Any]] = []
-            for question in payload.questions:
+            for question in pending.questions:
                 selected = values[question.id]
                 native: dict[str, Any] = {"questionId": question.id}
                 if any(
@@ -813,7 +829,7 @@ class MuseAdapter:
             await connection.command(
                 "userInput/answer",
                 sessionId=session.native_session_id,
-                userInputId=params["userInputId"],
+                userInputId=pending.user_input_id,
                 answers=answers,
             )
         del self._pending[answer.interaction_id]

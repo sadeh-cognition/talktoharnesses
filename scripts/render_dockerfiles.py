@@ -18,7 +18,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from splits import KINDS, ROOT, package_name, split_root
+from splits import KINDS, ROOT, SPLIT_BY_KIND
 
 # Blocks are written at column 0 and joined with blank lines, so each one is a
 # self-contained Dockerfile fragment without leading or trailing blank lines.
@@ -287,7 +287,7 @@ def _uv_sync(*extra: str) -> str:
 
 
 def render_dockerfile(split: Split) -> str:
-    package = package_name(split.kind)
+    package = SPLIT_BY_KIND[split.kind].package
     apt = [
         "apt-get update",
         "apt-get install -y --no-install-recommends "
@@ -393,8 +393,9 @@ CMD {json.dumps(command)}""",
 def rendered_files() -> dict[Path, str]:
     files = {ROOT / "tth-types" / ".dockerignore": DOCKERIGNORE}
     for split in SPLITS.values():
-        files[split_root(split.kind) / "Dockerfile"] = render_dockerfile(split)
-        files[split_root(split.kind) / ".dockerignore"] = DOCKERIGNORE
+        root = SPLIT_BY_KIND[split.kind].root
+        files[root / "Dockerfile"] = render_dockerfile(split)
+        files[root / ".dockerignore"] = DOCKERIGNORE
     return files
 
 

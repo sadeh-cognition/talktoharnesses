@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import shlex
 from abc import ABC, abstractmethod
 from typing import Any, ClassVar, Literal, cast
 
@@ -207,7 +206,7 @@ class CodexCommandApprovalParams(CodexApproval):
     thread_id: str | None = Field(default=None, alias="threadId")
     turn_id: str | None = Field(default=None, alias="turnId")
     item_id: str | None = Field(default=None, alias="itemId")
-    command: list[str] | None = None
+    command: str | list[str] | None = None
     cwd: str | None = None
     reason: str | None = None
     risk: Any | None = None
@@ -221,13 +220,6 @@ class CodexCommandApprovalParams(CodexApproval):
     command_actions: list[Any] | None = Field(default=None, alias="commandActions")
     available_decisions: list[Any] | None = Field(default=None, alias="availableDecisions")
 
-    @field_validator("command", mode="before")
-    @classmethod
-    def _coerce_command(cls, value: object) -> object:
-        if isinstance(value, str):
-            return shlex.split(value)
-        return value
-
     @field_validator("proposed_execpolicy_amendment", mode="before")
     @classmethod
     def _coerce_amendment(cls, value: object) -> object:
@@ -236,12 +228,25 @@ class CodexCommandApprovalParams(CodexApproval):
         return value
 
     def to_request(self) -> ApprovalRequestPayload:
-        argv = tuple(self.command or ())
+        if isinstance(self.command, str):
+            command_args = (self.command,) if self.command.strip() else None
+            action = (
+                CommandApprovalAction.from_shell_line(self.command)
+                if command_args is not None
+                else None
+            )
+        elif isinstance(self.command, list) and self.command:
+            argv = tuple(self.command)
+            command_args = argv
+            action = CommandApprovalAction.from_argv(argv)
+        else:
+            command_args = None
+            action = None
         return ApprovalRequestPayload(
             tool_name="commandExecution",
-            command_args=argv or None,
+            command_args=command_args,
             summary=self.reason or "Codex command approval",
-            action=CommandApprovalAction(argv=argv) if argv else None,
+            action=action,
             available_decisions=self.offered_decisions,
         )
 

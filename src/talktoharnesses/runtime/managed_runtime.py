@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from enum import Enum, StrEnum
 from typing import Protocol
 from uuid import UUID
 
@@ -19,6 +20,40 @@ def _empty_tasks() -> list[asyncio.Task[None]]:
 
 def _empty_task_set() -> set[asyncio.Task[None]]:
     return set()
+
+
+class RuntimePhase(Enum):
+    """Explicit lifecycle phase for one live conversation runtime."""
+
+    ACTIVE = "active"
+    CLOSING = "closing"
+    CLOSED = "closed"
+
+
+class SessionCloseAction(StrEnum):
+    CLOSE = "close"
+    REAP = "reap"
+
+
+class TeardownDisposition(Enum):
+    """Closed set of valid teardown instructions (eliminates invalid boolean states)."""
+
+    AFTER_CLOSE = (False, True)
+    DETACH_SPLIT = (False, False)
+    FORCE_ABORT = (True, True)
+
+    @property
+    def close_adapter(self) -> bool:
+        return self.value[0]
+
+    @property
+    def terminate_process(self) -> bool:
+        return self.value[1]
+
+
+TEARDOWN_AFTER_CLOSE = TeardownDisposition.AFTER_CLOSE
+TEARDOWN_DETACH_SPLIT = TeardownDisposition.DETACH_SPLIT
+TEARDOWN_FORCE_ABORT = TeardownDisposition.FORCE_ABORT
 
 
 class SupervisedProcess(Protocol):
@@ -72,7 +107,28 @@ class ManagedRuntime:
     # session waits for them a short while (they need the session), and
     # teardown leaves them be.
     model_call_reads: set[asyncio.Task[None]] = field(default_factory=_empty_task_set)
-    closing: bool = False
-    closed: bool = False
+    phase: RuntimePhase = RuntimePhase.ACTIVE
     terminal_persisted: bool = False
     stderr_truncation_persisted: bool = False
+
+    @property
+    def closing(self) -> bool:
+        return self.phase is RuntimePhase.CLOSING
+
+    @property
+    def closed(self) -> bool:
+        return self.phase is RuntimePhase.CLOSED
+
+    def begin_close(self) -> bool:
+        """Transition ACTIVE -> CLOSING; returns False if already leaving."""
+        if self.phase is not RuntimePhase.ACTIVE:
+            return False
+        self.phase = RuntimePhase.CLOSING
+        return True
+
+    def mark_closed(self) -> bool:
+        """Transition any non-CLOSED phase -> CLOSED; returns False if already closed."""
+        if self.phase is RuntimePhase.CLOSED:
+            return False
+        self.phase = RuntimePhase.CLOSED
+        return True

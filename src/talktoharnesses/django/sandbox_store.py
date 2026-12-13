@@ -11,18 +11,20 @@ from talktoharnesses.remote.sandbox import SandboxRecordData
 
 
 def _to_data(row: SandboxRecord) -> SandboxRecordData:
-    return SandboxRecordData(
-        kind=HarnessKind(row.kind),
-        scope=row.scope,
-        container_name=row.container_name,
-        image=row.image,
-        host_port=row.host_port,
-        base_url=row.base_url,
-        split_token=row.split_token,
-        status=row.status,
-        created_at=row.created_at,
-        updated_at=row.updated_at,
-        last_ready_at=row.last_ready_at,
+    return SandboxRecordData.model_validate(
+        {
+            "kind": HarnessKind(row.kind),
+            "scope": row.scope,
+            "container_name": row.container_name,
+            "image": row.image,
+            "host_port": row.host_port,
+            "base_url": row.base_url,
+            "split_token": row.split_token,
+            "status": row.status,
+            "created_at": row.created_at,
+            "updated_at": row.updated_at,
+            "last_ready_at": row.last_ready_at,
+        }
     )
 
 

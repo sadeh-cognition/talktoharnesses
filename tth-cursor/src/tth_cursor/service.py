@@ -34,16 +34,12 @@ from tth_types.mcp import require_mcp_servers_supported
 from tth_types.split_api import CreateSessionRequest, ProbeRequest, ProbeResponse, SessionCreated
 
 from tth_cursor.harness.adapter import CursorAdapter
-from tth_cursor.harness.compatibility import load_cursor_compatibility
+from tth_cursor.harness.compatibility import comparable_probe_version, load_cursor_compatibility
 from tth_cursor.runtime.handle import ProcessHandle
 from tth_cursor.runtime.spec import ProcessSpec
 from tth_cursor.runtime.supervisor import ProcessSupervisor
 from tth_cursor.sessions import SessionEntry, get_session_store
-from tth_cursor.shared.compatibility import (
-    comparable_probe_version,
-    compare_cursor_date,
-    version_advisory,
-)
+from tth_cursor.shared.compatibility import compare_cursor_date, version_advisory
 from tth_cursor.shared.paths import resolve_directory, resolve_kind_executable
 from tth_cursor.shared.policy import RuntimePolicy
 from tth_cursor.shared.probe_handoff import ProbeHandoff

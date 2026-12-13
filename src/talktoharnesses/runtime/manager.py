@@ -9,7 +9,6 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
-from typing import Literal, cast
 from uuid import UUID, uuid4
 
 from tth_types.usage import SessionUsageTotals
@@ -48,6 +47,7 @@ from talktoharnesses.domain.models import (
 )
 from talktoharnesses.domain.transitions import (
     ConversationState,
+    TransitionResult,
     append_events,
     append_supervision_events,
     close_session,
@@ -61,6 +61,10 @@ from talktoharnesses.providers.adapter import (
     HarnessAdapter,
     HarnessInteractionRequest,
     HarnessSession,
+    ProbeLaunchAdapter,
+    ProcessHandleAdapter,
+    RedactingAdapter,
+    RemoteTimeoutAdapter,
     ResumeSessionRequest,
     StartSessionRequest,
     TurnRequest,
@@ -73,8 +77,14 @@ from talktoharnesses.runtime.events import (
     ProcessSilenceWarningEvent,
     ProcessStderrTruncatedEvent,
 )
-from talktoharnesses.runtime.managed_runtime import ManagedRuntime as ManagedRuntime
-from talktoharnesses.runtime.managed_runtime import SupervisedProcess as SupervisedProcess
+from talktoharnesses.runtime.managed_runtime import (
+    TEARDOWN_AFTER_CLOSE,
+    TEARDOWN_FORCE_ABORT,
+    ManagedRuntime,
+    SessionCloseAction,
+    SupervisedProcess,
+    TeardownDisposition,
+)
 from talktoharnesses.runtime.paths import resolve_directory
 from talktoharnesses.runtime.policy import RuntimePolicy
 from talktoharnesses.runtime.split_sessions import SplitSessions, import_seen, with_stream_start
@@ -89,10 +99,25 @@ def _utc_now() -> datetime:
 
 def _remote_process_handle(adapter: HarnessAdapter) -> SupervisedProcess | None:
     """A remote adapter exposes the split-supervised process after start/resume."""
-    handle = getattr(adapter, "process_handle", None)
-    if handle is None:
-        return None
-    return cast(SupervisedProcess, handle)
+    if isinstance(adapter, ProcessHandleAdapter):
+        return adapter.process_handle
+    return None
+
+
+def _is_remote_adapter(adapter: HarnessAdapter) -> bool:
+    return isinstance(adapter, RemoteTimeoutAdapter) and adapter.remote is True
+
+
+def _apply_session_close_action(
+    state: ConversationState,
+    *,
+    action: SessionCloseAction,
+    now: datetime,
+    reason: str | None,
+) -> TransitionResult:
+    if action is SessionCloseAction.REAP:
+        return reap_session(state, now=now, reason=reason)
+    return close_session(state, now=now, reason=reason)
 
 
 async def _await_start_resume(
@@ -102,7 +127,7 @@ async def _await_start_resume(
     timeout: float,
 ) -> HarnessSession:
     """Let remote splits apply their staged probe/spawn/start budgets."""
-    if getattr(adapter, "remote", False) is True:
+    if _is_remote_adapter(adapter):
         return await operation
     return await asyncio.wait_for(operation, timeout=timeout)
 
@@ -969,9 +994,8 @@ class RuntimeManager:
     ) -> _LaunchPlan:
         """Create the adapter for one runtime; splits own executables and spawn."""
         adapter = self._registry.create(configuration.kind)
-        set_redaction_patterns = getattr(adapter, "set_redaction_patterns", None)
-        if callable(set_redaction_patterns):
-            set_redaction_patterns(self._redaction_patterns)
+        if isinstance(adapter, RedactingAdapter):
+            adapter.set_redaction_patterns(self._redaction_patterns)
         return _LaunchPlan(adapter=adapter)
 
     async def _probe_and_build_launch(
@@ -981,7 +1005,7 @@ class RuntimeManager:
         configuration: HarnessConfiguration,
         adapter_version: str,
     ) -> LaunchSnapshot:
-        if getattr(plan.adapter, "remote", False) is True:
+        if _is_remote_adapter(plan.adapter):
             # Remote splits budget their own probe and the sandbox reports a
             # retryable SANDBOX_PREPARING after its prepare grace. A local
             # timeout of the same length would always fire first and turn a
@@ -992,12 +1016,9 @@ class RuntimeManager:
                 plan.adapter.probe(configuration),
                 timeout=self._policy.start_resume_timeout,
             )
-        launch_getter = getattr(plan.adapter, "last_probe_launch", None)
-        if callable(launch_getter):
-            remote_launch = launch_getter()
+        if isinstance(plan.adapter, ProbeLaunchAdapter):
+            remote_launch = plan.adapter.last_probe_launch()
             if isinstance(remote_launch, LaunchSnapshot):
-                # Remote adapters return the split-resolved snapshot (container
-                # paths, split-side executable resolution).
                 return remote_launch
         return self._build_local_launch_snapshot(
             working_directory=configuration.working_directory,
@@ -1230,7 +1251,7 @@ class RuntimeManager:
         managed = self._candidates.pop(binding_id, None)
         if managed is None:
             return
-        managed.closed = True
+        managed.mark_closed()
         try:
             await asyncio.wait_for(
                 managed.adapter.close(managed.session),
@@ -1372,7 +1393,7 @@ class RuntimeManager:
 
             if isinstance(event, (ProcessExitedEvent, ProcessForcedTerminationEvent)):
                 managed.terminal_persisted = True
-                await self._teardown_runtime(managed, close_adapter=True)
+                await self._teardown_runtime(managed, disposition=TEARDOWN_FORCE_ABORT)
 
     async def _persist_process_event(
         self,
@@ -1527,7 +1548,7 @@ class RuntimeManager:
                 try:
                     await self._persist_terminal(managed)
                 finally:
-                    await self._teardown_runtime(managed, close_adapter=False)
+                    await self._teardown_runtime(managed, disposition=TEARDOWN_AFTER_CLOSE)
                 raise DomainError(
                     ErrorCode.RUNTIME_TIMEOUT,
                     "adapter interrupt timed out",
@@ -1546,19 +1567,18 @@ class RuntimeManager:
         managed: ManagedRuntime,
         *,
         reason: str | None,
-        session_action: str | None = "close",
+        session_action: SessionCloseAction | None = SessionCloseAction.CLOSE,
     ) -> None:
-        if managed.closing or managed.closed:
+        if not managed.begin_close():
             return
-        managed.closing = True
         try:
             await self._close_live_resources(managed)
             # Persist terminal status for both process-bound and SDK-managed runtimes.
             await self._persist_terminal(managed, session_action=session_action, reason=reason)
         finally:
             # A runtime that failed to settle must still leave the capacity
-            # slot; ``closing`` stays set, so no second close can reach it.
-            await self._teardown_runtime(managed, close_adapter=False)
+            # slot; ``CLOSING`` stays set, so no second close can reach it.
+            await self._teardown_runtime(managed, disposition=TEARDOWN_AFTER_CLOSE)
 
     async def _close_live_resources(self, managed: ManagedRuntime) -> None:
         """Close the adapter session; force the process when the graceful close fails.
@@ -1628,7 +1648,9 @@ class RuntimeManager:
                 # A timestamp ahead of this clock must not postpone the next
                 # look by more than one period.
                 return min(min_idle - idle_for, retry)
-            if await self._release_idle(managed, state, session_action="reap", reason="idle"):
+            if await self._release_idle(
+                managed, state, session_action=SessionCloseAction.REAP, reason="idle"
+            ):
                 return None
             # A prompt or switch was committed under this look.
             return retry
@@ -1669,7 +1691,7 @@ class RuntimeManager:
                 if not runtime_idle(current):
                     raise busy
                 if await self._release_idle(
-                    managed, current, session_action="close", reason=reason
+                    managed, current, session_action=SessionCloseAction.CLOSE, reason=reason
                 ):
                     return True
             raise busy
@@ -1689,7 +1711,7 @@ class RuntimeManager:
         # persist: just free the process and the capacity slot.
         logger.info("reaping runtime for deleted conversation %s", managed.conversation_id)
         managed.terminal_persisted = True
-        await self._teardown_runtime(managed, close_adapter=True)
+        await self._teardown_runtime(managed, disposition=TEARDOWN_FORCE_ABORT)
         return None
 
     async def _release_idle(
@@ -1697,7 +1719,7 @@ class RuntimeManager:
         managed: ManagedRuntime,
         state: ConversationState,
         *,
-        session_action: Literal["close", "reap"],
+        session_action: SessionCloseAction,
         reason: str,
     ) -> bool:
         """Reserve the session close under OCC, then free the runtime.
@@ -1706,10 +1728,9 @@ class RuntimeManager:
         reservation conflict; the runtime then stays live and False is returned.
         Caller holds the conversation lock.
         """
-        if session_action == "reap":
-            result = reap_session(state, now=self._clock(), reason=reason)
-        else:
-            result = close_session(state, now=self._clock(), reason=reason)
+        result = _apply_session_close_action(
+            state, action=session_action, now=self._clock(), reason=reason
+        )
         try:
             await self._persistence.commit_runtime_lifecycle(
                 managed.conversation_id,
@@ -1726,7 +1747,7 @@ class RuntimeManager:
                 return False
             raise
         get_observability().observe_committed_events(result.events, state=result.state)
-        managed.closing = True
+        managed.begin_close()
 
         # Close live resources; preserve native resume ID and launch history.
         try:
@@ -1735,14 +1756,14 @@ class RuntimeManager:
         finally:
             # The session close is already durable: the runtime must go even
             # when settling the process fails, or the slot stays pinned.
-            await self._teardown_runtime(managed, close_adapter=False)
+            await self._teardown_runtime(managed, disposition=TEARDOWN_AFTER_CLOSE)
         return True
 
     async def _persist_terminal(
         self,
         managed: ManagedRuntime,
         *,
-        session_action: str | None = None,
+        session_action: SessionCloseAction | None = None,
         reason: str | None = None,
     ) -> None:
         if managed.terminal_persisted:
@@ -1786,11 +1807,10 @@ class RuntimeManager:
                 event,
             )
             session_events: tuple[ConversationEvent, ...] = ()
-            if session_action == "close":
-                result = close_session(new_state, now=self._clock(), reason=reason)
-                new_state, session_events = result.state, result.events
-            elif session_action == "reap":
-                result = reap_session(new_state, now=self._clock(), reason=reason)
+            if session_action is not None:
+                result = _apply_session_close_action(
+                    new_state, action=session_action, now=self._clock(), reason=reason
+                )
                 new_state, session_events = result.state, result.events
             try:
                 await self._persistence.commit_runtime_lifecycle(
@@ -1867,15 +1887,12 @@ class RuntimeManager:
         self,
         managed: ManagedRuntime,
         *,
-        close_adapter: bool,
-        terminate_process: bool = True,
+        disposition: TeardownDisposition,
     ) -> None:
-        """Drop ``managed``: its tasks, its slot and, unless
-        ``terminate_process`` is off (a split goes on supervising it), its
-        process."""
-        if managed.closed:
+        """Drop ``managed`` according to ``disposition``: its tasks, its slot,
+        and (unless detached for a split) its process."""
+        if not managed.mark_closed():
             return
-        managed.closed = True
         replaced = self._runtimes.get(managed.conversation_id) is not managed
         current = asyncio.current_task()
         try:
@@ -1891,13 +1908,13 @@ class RuntimeManager:
             if others:
                 await asyncio.gather(*others, return_exceptions=True)
             managed.tasks.clear()
-            if close_adapter:
+            if disposition.close_adapter:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(
                         managed.adapter.close(managed.session),
                         timeout=self._policy.graceful_close_timeout,
                     )
-            if managed.process is not None and terminate_process:
+            if managed.process is not None and disposition.terminate_process:
                 with contextlib.suppress(Exception):
                     if managed.process.returncode is None:
                         await managed.process.force_terminate(reason="teardown")
@@ -1989,7 +2006,7 @@ class RuntimeManager:
 
         async def _force_one(managed: ManagedRuntime) -> None:
             async with self._lock_for(managed.conversation_id):
-                if managed.closed:
+                if not managed.begin_close():
                     return
                 if managed.process is not None:
                     with contextlib.suppress(Exception):
@@ -2003,11 +2020,11 @@ class RuntimeManager:
                 with contextlib.suppress(Exception):
                     await self._persist_terminal(
                         managed,
-                        session_action="close",
+                        session_action=SessionCloseAction.CLOSE,
                         reason="shutdown",
                     )
                 with contextlib.suppress(Exception):
-                    await self._teardown_runtime(managed, close_adapter=False)
+                    await self._teardown_runtime(managed, disposition=TEARDOWN_AFTER_CLOSE)
 
         force_tasks = [
             asyncio.create_task(_force_one(managed), name=f"force-{managed.conversation_id}")

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, cast
 from uuid import UUID, uuid5
 
@@ -82,27 +84,64 @@ def _result_text(value: object) -> str:
     return "".join(parts)
 
 
+class _TurnPhase(StrEnum):
+    AWAITING_PROMPT_ACK = "awaiting_prompt_ack"
+    RUNNING = "running"
+    HOLDING_FOR_STEER = "holding_for_steer"
+
+
+@dataclass(slots=True)
+class _ToolState:
+    tool_id: UUID
+    name: str
+    output: str = ""
+    sequence: int = 0
+
+    def append_output(self, accumulated: str) -> tuple[str, int] | None:
+        delta = (
+            accumulated[len(self.output) :] if accumulated.startswith(self.output) else accumulated
+        )
+        if not delta:
+            return None
+        self.output = accumulated
+        self.sequence += 1
+        return delta, self.sequence
+
+
+@dataclass(slots=True)
+class _ActiveTurn:
+    turn_id: UUID
+    phase: _TurnPhase = _TurnPhase.AWAITING_PROMPT_ACK
+    message: StreamedMessage | None = None
+    message_index: int = 0
+    reasoning: StreamedReasoning | None = None
+    reasoning_index: int = 0
+    tools: dict[str, _ToolState] = field(default_factory=dict)
+    has_assistant_message: bool = False
+    pending_terminal: TurnFailedPayload | TurnInterruptedPayload | None = None
+    interrupt_requested: bool = False
+    # Steers sent for the active turn that Prime Agent has not delivered yet.
+    steers: list[str] = field(default_factory=list)
+    usage: TurnUsage = field(default_factory=TurnUsage)
+
+    def close_streams(self) -> list[HarnessEvent]:
+        events: list[HarnessEvent] = []
+        for item in (self.reasoning, self.message):
+            if item is not None:
+                events.extend(item.complete())
+        self.reasoning = None
+        self.message = None
+        return events
+
+
 class PrimeAgentNormalizer:
     def __init__(self) -> None:
-        self._active_turn_id: UUID | None = None
-        self._message: StreamedMessage | None = None
-        self._message_index = 0
-        self._reasoning: StreamedReasoning | None = None
-        self._reasoning_index = 0
-        self._tools: dict[str, tuple[UUID, str, str, int]] = {}
-        self._has_assistant_message = False
-        self._pending_terminal: TurnFailedPayload | TurnInterruptedPayload | None = None
-        self._interrupt_requested = False
-        self._awaiting_prompt_ack = False
-        # Steers sent for the active turn that Prime Agent has not delivered yet.
-        self._steers: list[str] = []
-        self._steer_deferred = False
-        self._usage = TurnUsage()
+        self._turn: _ActiveTurn | None = None
         self._redaction_patterns: tuple[str, ...] = ()
 
     @property
     def turn_active(self) -> bool:
-        return self._active_turn_id is not None
+        return self._turn is not None
 
     def prompt_accepted(self) -> None:
         """The CLI acknowledged this turn's prompt; terminals now belong to it.
@@ -112,8 +151,10 @@ class PrimeAgentNormalizer:
         agent reports "already processing"); the residual ``agent_end`` must
         not terminate the new turn.
         """
-        self._awaiting_prompt_ack = False
-        self._pending_terminal = None
+        if self._turn is not None:
+            if self._turn.phase is _TurnPhase.AWAITING_PROMPT_ACK:
+                self._turn.phase = _TurnPhase.RUNNING
+            self._turn.pending_terminal = None
 
     def note_interrupt_requested(self) -> None:
         """Record that the adapter sent ``abort`` for the active turn.
@@ -122,8 +163,8 @@ class PrimeAgentNormalizer:
         frames and no aborted marker, so the terminal classification has to
         come from the adapter's own knowledge of the abort request.
         """
-        if self._active_turn_id is not None:
-            self._interrupt_requested = True
+        if self._turn is not None:
+            self._turn.interrupt_requested = True
 
     def steer_sent(self, prompt: str) -> None:
         """Hold the active turn open until Prime Agent delivers the steer ``prompt``.
@@ -132,14 +173,17 @@ class PrimeAgentNormalizer:
         queued: Prime Agent ends the run (``agent_end``) and starts another
         run for the steer, whose reply belongs to the steered turn.
         """
-        if self._active_turn_id is not None:
-            self._steers.append(prompt)
+        if self._turn is not None:
+            self._turn.steers.append(prompt)
 
     def steer_rejected(self, prompt: str) -> list[HarnessEvent]:
         """Forget a steer Prime Agent refused; end the turn if only it held the turn open."""
-        if prompt in self._steers:
-            self._steers.remove(prompt)
-        if self._steer_deferred and not self._steers:
+        turn = self._turn
+        if turn is None:
+            return []
+        if prompt in turn.steers:
+            turn.steers.remove(prompt)
+        if turn.phase is _TurnPhase.HOLDING_FOR_STEER and not turn.steers:
             return self._finish_turn()
         return []
 
@@ -147,21 +191,9 @@ class PrimeAgentNormalizer:
         self._redaction_patterns = tuple(sorted((p for p in patterns if p), key=len, reverse=True))
 
     def begin_turn(self, turn_id: UUID) -> None:
-        if self._active_turn_id is not None:
+        if self._turn is not None:
             raise DomainError(ErrorCode.INVALID_STATE, "prime agent turn already active")
-        self._active_turn_id = turn_id
-        self._message = None
-        self._message_index = 0
-        self._reasoning = None
-        self._reasoning_index = 0
-        self._tools.clear()
-        self._has_assistant_message = False
-        self._pending_terminal = None
-        self._interrupt_requested = False
-        self._awaiting_prompt_ack = True
-        self._steers.clear()
-        self._steer_deferred = False
-        self._usage.reset()
+        self._turn = _ActiveTurn(turn_id=turn_id)
 
     def on_event(self, raw: dict[str, Any]) -> list[HarnessEvent]:
         event_type = raw.get("type")
@@ -175,11 +207,12 @@ class PrimeAgentNormalizer:
             self._user_message(_mapping(raw.get("message")))
             return []
         if event_type == "agent_start":
-            if self._steer_deferred:
+            turn = self._turn
+            if turn is not None and turn.phase is _TurnPhase.HOLDING_FOR_STEER:
                 # The run after a held agent_end delivers the first queued steer.
-                self._steer_deferred = False
-                if self._steers:
-                    self._steers.pop(0)
+                turn.phase = _TurnPhase.RUNNING
+                if turn.steers:
+                    turn.steers.pop(0)
             return []
         if event_type == "session_action_update":
             return self._session_actions(_mapping(raw.get("actions")))
@@ -187,7 +220,7 @@ class PrimeAgentNormalizer:
             message = _mapping(raw.get("message"))
             self._record_usage(message)
             self._record_message_error(message)
-            return self._close_streams()
+            return self._turn.close_streams() if self._turn is not None else []
         if event_type == "tool_execution_start":
             return self._tool_start(raw)
         if event_type == "tool_execution_update":
@@ -197,7 +230,8 @@ class PrimeAgentNormalizer:
         if event_type == "agent_end":
             return self._agent_end()
         if event_type == "auto_retry_start":
-            self._pending_terminal = None
+            if self._turn is not None:
+                self._turn.pending_terminal = None
             return []
         if event_type == "extension_error":
             message = self._redact(str(raw.get("error") or "Prime Agent extension error"))
@@ -208,46 +242,46 @@ class PrimeAgentNormalizer:
         )
 
     def on_outcome_unknown(self, message: str) -> list[HarnessEvent]:
-        if self._active_turn_id is None:
+        turn = self._turn
+        if turn is None:
             return []
-        turn_id = self._active_turn_id
-        events = self._close_streams()
-        events.append(TurnOutcomeUnknownPayload(turn_id=turn_id, message=message))
-        self._active_turn_id = None
-        self._pending_terminal = None
-        self._steers.clear()
-        self._steer_deferred = False
+        self._turn = None
+        events = turn.close_streams()
+        events.append(TurnOutcomeUnknownPayload(turn_id=turn.turn_id, message=message))
         return events
 
     def _user_message(self, message: dict[str, Any]) -> None:
         """A steer delivered within the run no longer holds the turn open."""
-        if message.get("role") != "user" or not self._steers:
+        turn = self._turn
+        if turn is None or message.get("role") != "user" or not turn.steers:
             return
         text = _result_text({"content": message.get("content")})
-        if text in self._steers:
-            self._steers.remove(text)
+        if text in turn.steers:
+            turn.steers.remove(text)
 
     def _session_actions(self, actions: dict[str, Any]) -> list[HarnessEvent]:
         """End a held turn whose queued steers Prime Agent dropped instead of running."""
-        if not self._steer_deferred:
+        turn = self._turn
+        if turn is None or turn.phase is not _TurnPhase.HOLDING_FOR_STEER:
             return []
         idle = not actions.get("steering") and not actions.get("queuedCount")
         if idle and actions.get("active") is None:
-            self._steers.clear()
+            turn.steers.clear()
             return self._finish_turn()
         return []
 
     def _message_update(self, event: dict[str, Any]) -> list[HarnessEvent]:
-        if self._active_turn_id is None:
+        turn = self._turn
+        if turn is None:
             return []
         kind = str(event.get("type") or "")
         if kind in {"start", "text_start", "thinking_start", "done"}:
             return []
         # A block's end publishes what the redactor held back of it.
         if kind == "text_end":
-            return [] if self._message is None else self._message.flush()
+            return [] if turn.message is None else turn.message.flush()
         if kind == "thinking_end":
-            return [] if self._reasoning is None else self._reasoning.flush()
+            return [] if turn.reasoning is None else turn.reasoning.flush()
         if kind == "text_delta":
             delta = event.get("delta")
             return self._text_delta(delta if isinstance(delta, str) else "")
@@ -258,12 +292,11 @@ class PrimeAgentNormalizer:
             return []
         if kind == "error":
             reason = str(event.get("reason") or "error").lower()
-            turn_id = self._active_turn_id
-            events = self._close_streams()
+            events = turn.close_streams()
             if reason == "aborted":
-                self._pending_terminal = TurnInterruptedPayload(turn_id=turn_id, reason=reason)
+                turn.pending_terminal = TurnInterruptedPayload(turn_id=turn.turn_id, reason=reason)
             else:
-                self._pending_terminal = self._failed_turn(turn_id, event.get("error"))
+                turn.pending_terminal = self._failed_turn(turn.turn_id, event.get("error"))
             return events
         raise DomainError(
             ErrorCode.UNSUPPORTED_NATIVE_EVENT,
@@ -271,46 +304,45 @@ class PrimeAgentNormalizer:
         )
 
     def _text_delta(self, delta: str) -> list[HarnessEvent]:
-        if self._active_turn_id is None or not delta:
+        turn = self._turn
+        if turn is None or not delta:
             return []
-        if self._message is None:
-            self._message_index += 1
-            message_id = _stable_uuid(f"message:{self._active_turn_id}:{self._message_index}")
-            self._message = StreamedMessage(
-                self._active_turn_id, message_id, self._redaction_patterns
-            )
-            self._has_assistant_message = True
-        return self._message.feed(delta)
+        if turn.message is None:
+            turn.message_index += 1
+            message_id = _stable_uuid(f"message:{turn.turn_id}:{turn.message_index}")
+            turn.message = StreamedMessage(turn.turn_id, message_id, self._redaction_patterns)
+            turn.has_assistant_message = True
+        return turn.message.feed(delta)
 
     def _thinking_delta(self, delta: str) -> list[HarnessEvent]:
-        if self._active_turn_id is None or not delta:
+        turn = self._turn
+        if turn is None or not delta:
             return []
-        if self._reasoning is None:
-            self._reasoning_index += 1
-            reasoning_id = _stable_uuid(f"reasoning:{self._active_turn_id}:{self._reasoning_index}")
-            self._reasoning = StreamedReasoning(
-                self._active_turn_id, reasoning_id, self._redaction_patterns
-            )
-        return self._reasoning.feed(delta)
+        if turn.reasoning is None:
+            turn.reasoning_index += 1
+            reasoning_id = _stable_uuid(f"reasoning:{turn.turn_id}:{turn.reasoning_index}")
+            turn.reasoning = StreamedReasoning(turn.turn_id, reasoning_id, self._redaction_patterns)
+        return turn.reasoning.feed(delta)
 
     def _tool_start(self, raw: dict[str, Any]) -> list[HarnessEvent]:
-        if self._active_turn_id is None:
+        turn = self._turn
+        if turn is None:
             return []
         native_id = str(raw.get("toolCallId") or "")
         name = str(raw.get("toolName") or "tool")
         if not native_id:
             raise DomainError(ErrorCode.PROTOCOL_ERROR, "prime agent tool event missing toolCallId")
         tool_id = _stable_uuid(f"tool:{native_id}")
-        self._tools[native_id] = (tool_id, name, "", 0)
+        turn.tools[native_id] = _ToolState(tool_id=tool_id, name=name)
         return [
             ToolRequestedPayload(
-                turn_id=self._active_turn_id,
+                turn_id=turn.turn_id,
                 tool_id=tool_id,
                 tool_name=name,
                 arguments=self._redact_value(_mapping(raw.get("args"))),
             ),
             ToolStartedPayload(
-                turn_id=self._active_turn_id,
+                turn_id=turn.turn_id,
                 tool_id=tool_id,
                 tool_name=name,
             ),
@@ -323,81 +355,79 @@ class PrimeAgentNormalizer:
         )
 
     def _tool_output(self, native_id: str, accumulated: str) -> list[HarnessEvent]:
-        if self._active_turn_id is None or native_id not in self._tools:
+        turn = self._turn
+        if turn is None:
             return []
-        tool_id, name, previous, sequence = self._tools[native_id]
-        delta = accumulated[len(previous) :] if accumulated.startswith(previous) else accumulated
-        if not delta:
+        tool = turn.tools.get(native_id)
+        if tool is None:
             return []
-        sequence += 1
-        redacted = self._redact(delta)
-        self._tools[native_id] = (tool_id, name, accumulated, sequence)
+        appended = tool.append_output(accumulated)
+        if appended is None:
+            return []
+        delta, sequence = appended
         return [
             ToolOutputDeltaPayload(
-                turn_id=self._active_turn_id,
-                tool_id=tool_id,
+                turn_id=turn.turn_id,
+                tool_id=tool.tool_id,
                 sequence=sequence,
-                text=redacted,
+                text=self._redact(delta),
             )
         ]
 
     def _tool_end(self, raw: dict[str, Any]) -> list[HarnessEvent]:
-        if self._active_turn_id is None:
+        turn = self._turn
+        if turn is None:
             return []
         native_id = str(raw.get("toolCallId") or "")
         events = self._tool_output(native_id, _result_text(raw.get("result")))
-        tool = self._tools.pop(native_id, None)
+        tool = turn.tools.pop(native_id, None)
         if tool is None:
             return events
-        tool_id, name, output, _sequence = tool
         outcome = ToolOutcome.FAILURE if raw.get("isError") is True else ToolOutcome.SUCCESS
         events.append(
             ToolCompletedPayload(
-                turn_id=self._active_turn_id,
-                tool_id=tool_id,
-                tool_name=name,
+                turn_id=turn.turn_id,
+                tool_id=tool.tool_id,
+                tool_name=tool.name,
                 outcome=outcome,
-                output_tail=self._redact(output),
+                output_tail=self._redact(tool.output),
             )
         )
         return events
 
     def _agent_end(self) -> list[HarnessEvent]:
-        if self._active_turn_id is None:
+        turn = self._turn
+        if turn is None:
             return []
-        if self._awaiting_prompt_ack:
+        if turn.phase is _TurnPhase.AWAITING_PROMPT_ACK:
             # Residual processing from the previous turn ended; drop its
             # terminal instead of attributing it to the not-yet-started turn.
-            return self._close_streams()
-        if self._steers and self._pending_terminal is None and not self._interrupt_requested:
+            return turn.close_streams()
+        if turn.steers and turn.pending_terminal is None and not turn.interrupt_requested:
             # Prime Agent runs the queued steer next; its reply belongs to this turn.
-            self._steer_deferred = True
-            return self._close_streams()
+            turn.phase = _TurnPhase.HOLDING_FOR_STEER
+            return turn.close_streams()
         return self._finish_turn()
 
     def _finish_turn(self) -> list[HarnessEvent]:
-        if self._active_turn_id is None:
+        turn = self._turn
+        if turn is None:
             return []
-        turn_id = self._active_turn_id
-        events = self._close_streams()
-        events.extend(self._usage.report(turn_id))
-        if self._pending_terminal is not None:
-            events.append(self._pending_terminal)
-        elif self._interrupt_requested:
-            events.append(TurnInterruptedPayload(turn_id=turn_id, reason="aborted"))
+        self._turn = None
+        events = turn.close_streams()
+        events.extend(turn.usage.report(turn.turn_id))
+        if turn.pending_terminal is not None:
+            events.append(turn.pending_terminal)
+        elif turn.interrupt_requested:
+            events.append(TurnInterruptedPayload(turn_id=turn.turn_id, reason="aborted"))
         else:
             events.append(
                 TurnCompletedPayload(
-                    turn_id=turn_id,
+                    turn_id=turn.turn_id,
                     terminal_reason="end_turn",
-                    has_assistant_message=self._has_assistant_message,
+                    has_assistant_message=turn.has_assistant_message,
                 )
             )
-        self._active_turn_id = None
-        self._pending_terminal = None
-        self._interrupt_requested = False
-        self._steers.clear()
-        self._steer_deferred = False
         return events
 
     def _failed_turn(self, turn_id: UUID, raw_error: object) -> TurnFailedPayload:
@@ -410,9 +440,10 @@ class PrimeAgentNormalizer:
 
     def _record_message_error(self, message: dict[str, Any]) -> None:
         """Fail the turn if Prime Agent ended an assistant message with stopReason=error."""
+        turn = self._turn
         if (
-            self._active_turn_id is None
-            or self._awaiting_prompt_ack
+            turn is None
+            or turn.phase is _TurnPhase.AWAITING_PROMPT_ACK
             or message.get("role") != "assistant"
         ):
             return
@@ -421,43 +452,33 @@ class PrimeAgentNormalizer:
             if (
                 isinstance(stop_reason, str)
                 and stop_reason != "aborted"
-                and isinstance(self._pending_terminal, TurnFailedPayload)
+                and isinstance(turn.pending_terminal, TurnFailedPayload)
             ):
-                self._pending_terminal = None
+                turn.pending_terminal = None
             return
-        if self._pending_terminal is not None:
+        if turn.pending_terminal is not None:
             return
         # Pass only error-scoped fields so assistant content/thinking/model prose
         # cannot be scanned as provider error wording.
         error_fields = {k: v for k, v in message.items() if k in _MESSAGE_ERROR_KEYS}
-        self._pending_terminal = self._failed_turn(self._active_turn_id, error_fields)
+        turn.pending_terminal = self._failed_turn(turn.turn_id, error_fields)
 
     def _record_usage(self, message: dict[str, Any]) -> None:
-        if message.get("role") != "assistant":
+        turn = self._turn
+        if turn is None or message.get("role") != "assistant":
             return
         native_id = message.get("id")
         usage = _mapping(message.get("usage"))
         # Prime Agent's input leaves out the cache reads (its total is input +
         # output + cache reads), so they are added back.
-        self._usage.add(
-            self._active_turn_id,
+        turn.usage.add(
+            turn.turn_id,
             frame_id=native_id if isinstance(native_id, str) else None,
             input_tokens=input_with_cache_reads(usage.get("input"), usage.get("cacheRead")),
             output_tokens=usage.get("output"),
             total_tokens=usage.get("totalTokens"),
             cached_input_tokens=usage.get("cacheRead"),
         )
-
-    def _close_streams(self) -> list[HarnessEvent]:
-        if self._active_turn_id is None:
-            return []
-        events: list[HarnessEvent] = []
-        for item in (self._reasoning, self._message):
-            if item is not None:
-                events.extend(item.complete())
-        self._reasoning = None
-        self._message = None
-        return events
 
     def _redact(self, text: str) -> str:
         return redact(text, self._redaction_patterns)

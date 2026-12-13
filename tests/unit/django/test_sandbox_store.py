@@ -8,10 +8,12 @@ import pytest
 from tth_types.enums import HarnessKind
 
 from talktoharnesses.django.sandbox_store import DjangoSandboxStore
-from talktoharnesses.remote.sandbox import SandboxRecordData
+from talktoharnesses.remote.sandbox import SandboxRecordData, SandboxRecordStatus
 
 
-def _record(*, token: str = "token-1", status: str = "preparing") -> SandboxRecordData:
+def _record(
+    *, token: str = "token-1", status: SandboxRecordStatus = "preparing"
+) -> SandboxRecordData:
     now = datetime(2026, 8, 30, 12, 0, 0, tzinfo=UTC)
     return SandboxRecordData(
         kind=HarnessKind.GROK,

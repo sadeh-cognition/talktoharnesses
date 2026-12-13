@@ -757,7 +757,7 @@ async def test_a_stream_held_open_without_a_frame_is_not_counted_as_a_drop(
 ) -> None:
     """A turn waiting on an approval sends no frame for as long as it waits."""
     clock = _Clock()
-    monkeypatch.setattr("talktoharnesses.remote.adapter.time", clock)
+    monkeypatch.setattr("talktoharnesses.remote.split_stream.time", clock)
 
     class Held(_Chunks):
         async def __aiter__(self) -> AsyncIterator[bytes]:
@@ -780,7 +780,7 @@ async def test_the_time_a_stream_takes_to_be_refused_is_not_time_it_was_held_ope
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = _Clock()
-    monkeypatch.setattr("talktoharnesses.remote.adapter.time", clock)
+    monkeypatch.setattr("talktoharnesses.remote.split_stream.time", clock)
 
     class SlowToRefuse(_DroppingSplit):
         def handler(self, request: httpx.Request) -> httpx.Response:
@@ -1849,8 +1849,10 @@ def test_adapters_share_a_sandbox_by_policy_scope_or_else_by_kind(
         )
 
     def bound(to: IsolatedSandbox, kind: HarnessKind = HarnessKind.CLAUDE) -> RemoteHarnessAdapter:
+        from talktoharnesses.remote.adapter import _BoundScopeTarget
+
         adapter = RemoteHarnessAdapter(kind, _resolving_to(to, tmp_path, monkeypatch))
-        adapter._endpoints = adapter._scope = to
+        adapter._target = _BoundScopeTarget(scope=to)
         return adapter
 
     one, other = scope("scope-1"), scope("scope-2")

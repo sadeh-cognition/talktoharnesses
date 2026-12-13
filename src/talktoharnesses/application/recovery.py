@@ -13,21 +13,24 @@ from enum import StrEnum
 from uuid import UUID
 
 from talktoharnesses.domain.enums import (
-    ActivityStatus,
     CommandKind,
     CommandStatus,
-    ConversationStatus,
     ObservedDeliveryPhase,
     RecoveryAction,
     RecoveryReasonCode,
     TurnStatus,
 )
 from talktoharnesses.domain.events import ConversationEvent
-from talktoharnesses.domain.models import Command
+from talktoharnesses.domain.models import (
+    Command,
+    ConversationHarnessBinding,
+    SplitStreamCursor,
+)
 from talktoharnesses.domain.transitions import (
     ConversationState,
     fail_running_activities,
     fail_switch,
+    has_live_work,
     mark_outcome_unknown,
 )
 
@@ -44,6 +47,14 @@ class RecoveryDecisionKind(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class ReattachTarget:
+    """Surviving split binding and stream cursor for a ``REATTACH`` decision."""
+
+    binding: ConversationHarnessBinding
+    cursor: SplitStreamCursor
+
+
+@dataclass(frozen=True, slots=True)
 class RecoveryDecision:
     """Classifier output for one command (or conversation with no command)."""
 
@@ -53,117 +64,245 @@ class RecoveryDecision:
     observed_delivery_phase: ObservedDeliveryPhase
     command_id: UUID | None = None
     turn_id: UUID | None = None
+    reattach_target: ReattachTarget | None = None
+
+    @property
+    def needs_sandbox(self) -> bool:
+        return self.kind in {
+            RecoveryDecisionKind.NATIVE_RESUME,
+            RecoveryDecisionKind.HANDOFF_FALLBACK,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class NeedsResumeProbe:
+    """The concrete recovery decision depends on whether the harness supports resume."""
+
+    if_supported: RecoveryDecision
+    if_unsupported: RecoveryDecision
+
+    def resolve(self, *, supports_resume: bool) -> RecoveryDecision:
+        return self.if_supported if supports_resume else self.if_unsupported
+
+
+RecoveryPlan = RecoveryDecision | NeedsResumeProbe
+
+_STATUS_TO_PHASE: dict[CommandStatus, ObservedDeliveryPhase] = {
+    CommandStatus.ACCEPTED: ObservedDeliveryPhase.ACCEPTED,
+    CommandStatus.CLAIMED: ObservedDeliveryPhase.CLAIMED,
+    CommandStatus.DELIVERY_STARTED: ObservedDeliveryPhase.DELIVERY_STARTED,
+    CommandStatus.DELIVERED: ObservedDeliveryPhase.DELIVERED,
+    CommandStatus.SETTLED: ObservedDeliveryPhase.SETTLED,
+    CommandStatus.COALESCED: ObservedDeliveryPhase.COALESCED,
+    CommandStatus.OUTCOME_UNKNOWN: ObservedDeliveryPhase.OUTCOME_UNKNOWN,
+}
 
 
 def _phase_for(command: Command) -> ObservedDeliveryPhase:
-    status = command.status
-    if status is CommandStatus.ACCEPTED:
-        return ObservedDeliveryPhase.ACCEPTED
-    if status is CommandStatus.CLAIMED:
-        return ObservedDeliveryPhase.CLAIMED
-    if status is CommandStatus.DELIVERY_STARTED:
-        return ObservedDeliveryPhase.DELIVERY_STARTED
-    if status is CommandStatus.DELIVERED:
-        return ObservedDeliveryPhase.DELIVERED
-    if status is CommandStatus.SETTLED:
-        return ObservedDeliveryPhase.SETTLED
-    if status is CommandStatus.COALESCED:
-        return ObservedDeliveryPhase.COALESCED
-    if status is CommandStatus.OUTCOME_UNKNOWN:
-        return ObservedDeliveryPhase.OUTCOME_UNKNOWN
-    return ObservedDeliveryPhase.NONE
+    return _STATUS_TO_PHASE.get(command.status, ObservedDeliveryPhase.NONE)
 
 
-def _has_live_work(state: ConversationState) -> bool:
-    if state.active_turn is not None:
-        return True
-    if state.queued_turn is not None:
-        return True
-    if any(a.status is ActivityStatus.RUNNING for a in state.activities.values()):
-        return True
-    return state.conversation.status in {
-        ConversationStatus.RUNNING,
-        ConversationStatus.WAITING,
-        ConversationStatus.BACKGROUND_ACTIVE,
-    }
-
-
-def _resumable_native(state: ConversationState, *, supports_resume: bool) -> bool:
-    binding = state.binding
-    if binding is None:
-        return False
-    if not supports_resume:
-        return False
-    if not binding.native_session_id:
-        return False
-    return not binding.requires_session_recreation
-
-
-def _reattachable(state: ConversationState) -> bool:
-    """A split cursor for the current binding exists, so the turn may still run."""
+def _reattach_target(state: ConversationState) -> ReattachTarget | None:
     cursor = state.split_stream
     binding = state.binding
-    return cursor is not None and binding is not None and cursor.binding_id == binding.id
+    if cursor is not None and binding is not None and cursor.binding_id == binding.id:
+        return ReattachTarget(binding=binding, cursor=cursor)
+    return None
 
 
-def _continue_live_work(
-    state: ConversationState,
-    *,
-    supports_resume: bool,
-    phase: ObservedDeliveryPhase,
-    command_id: UUID | None,
-    turn_id: UUID | None,
-) -> RecoveryDecision:
-    """How recovery continues the live work a lost worker left behind.
-
-    A turn in flight survives only on the split session that outlived the
-    proxy: a native resume opens a fresh split session, which never runs it,
-    so without a reattach the turn is settled as lost.
-    """
-
-    def decide(
-        kind: RecoveryDecisionKind, action: RecoveryAction, reason: RecoveryReasonCode
-    ) -> RecoveryDecision:
-        return RecoveryDecision(
-            kind=kind,
-            action=action,
-            reason_code=reason,
-            observed_delivery_phase=phase,
-            command_id=command_id,
-            turn_id=turn_id,
-        )
-
-    resumable = _resumable_native(state, supports_resume=supports_resume)
-    if turn_needs_interrupt_messages(state, turn_id):
-        if _reattachable(state):
-            return decide(
-                RecoveryDecisionKind.REATTACH,
-                RecoveryAction.REATTACH,
-                RecoveryReasonCode.SESSION_REATTACHED,
-            )
-        if resumable:
-            return decide(
-                RecoveryDecisionKind.OUTCOME_UNKNOWN,
-                RecoveryAction.OUTCOME_UNKNOWN,
-                RecoveryReasonCode.TURN_LOST_ON_RESTART,
-            )
-    elif resumable:
-        return decide(
-            RecoveryDecisionKind.NATIVE_RESUME,
-            RecoveryAction.NATIVE_RESUME,
-            RecoveryReasonCode.UNCHANGED_LAUNCH,
-        )
-    return decide(
-        RecoveryDecisionKind.HANDOFF_FALLBACK,
-        RecoveryAction.HANDOFF_FALLBACK,
-        RecoveryReasonCode.RECOVERY_FALLBACK,
+def _binding_can_resume(state: ConversationState) -> bool:
+    binding = state.binding
+    return (
+        binding is not None
+        and bool(binding.native_session_id)
+        and not binding.requires_session_recreation
     )
 
 
-def _ambiguous_delivery(command: Command) -> bool:
-    if command.status is CommandStatus.DELIVERY_STARTED:
-        return True
-    return command.status is CommandStatus.CLAIMED and command.delivery_started_at is not None
+def _prioritized_commands(state: ConversationState) -> list[Command]:
+    interesting = [
+        c
+        for c in state.commands.values()
+        if c.status not in {CommandStatus.SETTLED, CommandStatus.COALESCED}
+    ]
+    # Ambiguous secondary commands terminalize the whole conversation before
+    # a delivered root command is allowed to resume it.
+    interesting.sort(
+        key=lambda c: (
+            0
+            if c.is_ambiguous_delivery()
+            else 1
+            if state.active_turn is not None and state.active_turn.command_id == c.id
+            else 2
+            if c.status is CommandStatus.DELIVERED
+            else 3,
+            c.created_at,
+        )
+    )
+    return interesting
+
+
+def _plan_live_work(
+    state: ConversationState,
+    *,
+    phase: ObservedDeliveryPhase,
+    command_id: UUID | None,
+    turn_id: UUID | None,
+) -> RecoveryPlan:
+    fallback = RecoveryDecision(
+        kind=RecoveryDecisionKind.HANDOFF_FALLBACK,
+        action=RecoveryAction.HANDOFF_FALLBACK,
+        reason_code=RecoveryReasonCode.RECOVERY_FALLBACK,
+        observed_delivery_phase=phase,
+        command_id=command_id,
+        turn_id=turn_id,
+    )
+    if turn_needs_interrupt_messages(state, turn_id):
+        target = _reattach_target(state)
+        if target is not None:
+            return RecoveryDecision(
+                kind=RecoveryDecisionKind.REATTACH,
+                action=RecoveryAction.REATTACH,
+                reason_code=RecoveryReasonCode.SESSION_REATTACHED,
+                observed_delivery_phase=phase,
+                command_id=command_id,
+                turn_id=turn_id,
+                reattach_target=target,
+            )
+        if _binding_can_resume(state):
+            return NeedsResumeProbe(
+                if_supported=RecoveryDecision(
+                    kind=RecoveryDecisionKind.OUTCOME_UNKNOWN,
+                    action=RecoveryAction.OUTCOME_UNKNOWN,
+                    reason_code=RecoveryReasonCode.TURN_LOST_ON_RESTART,
+                    observed_delivery_phase=phase,
+                    command_id=command_id,
+                    turn_id=turn_id,
+                ),
+                if_unsupported=fallback,
+            )
+        return fallback
+    if _binding_can_resume(state):
+        return NeedsResumeProbe(
+            if_supported=RecoveryDecision(
+                kind=RecoveryDecisionKind.NATIVE_RESUME,
+                action=RecoveryAction.NATIVE_RESUME,
+                reason_code=RecoveryReasonCode.UNCHANGED_LAUNCH,
+                observed_delivery_phase=phase,
+                command_id=command_id,
+                turn_id=turn_id,
+            ),
+            if_unsupported=fallback,
+        )
+    return fallback
+
+
+def _plan_command(
+    command: Command,
+    state: ConversationState,
+    *,
+    now: datetime,
+) -> RecoveryPlan:
+    phase = _phase_for(command)
+    turn_id = turn_of_command(command, state)
+
+    if command.is_terminal():
+        return RecoveryDecision(
+            kind=RecoveryDecisionKind.NO_ACTION,
+            action=RecoveryAction.NO_ACTION,
+            reason_code=RecoveryReasonCode.NO_ACTION,
+            observed_delivery_phase=phase,
+            command_id=command.id,
+            turn_id=turn_id,
+        )
+    if command.status is CommandStatus.ACCEPTED:
+        return RecoveryDecision(
+            kind=RecoveryDecisionKind.LEAVE_CLAIMABLE,
+            action=RecoveryAction.NO_ACTION,
+            reason_code=RecoveryReasonCode.NO_ACTION,
+            observed_delivery_phase=phase,
+            command_id=command.id,
+            turn_id=turn_id,
+        )
+    if (
+        command.status is CommandStatus.CLAIMED
+        and command.delivery_started_at is None
+        and (command.lease_expires_at is None or command.lease_expires_at < now)
+    ):
+        return RecoveryDecision(
+            kind=RecoveryDecisionKind.RECLAIM,
+            action=RecoveryAction.RECLAIM,
+            reason_code=RecoveryReasonCode.WORKER_LOST,
+            observed_delivery_phase=phase,
+            command_id=command.id,
+            turn_id=turn_id,
+        )
+    if command.is_ambiguous_delivery():
+        return RecoveryDecision(
+            kind=RecoveryDecisionKind.OUTCOME_UNKNOWN,
+            action=RecoveryAction.OUTCOME_UNKNOWN,
+            reason_code=RecoveryReasonCode.DELIVERY_AMBIGUOUS,
+            observed_delivery_phase=phase,
+            command_id=command.id,
+            turn_id=turn_id,
+        )
+    if command.status is CommandStatus.DELIVERED:
+        if not has_live_work(state):
+            return RecoveryDecision(
+                kind=RecoveryDecisionKind.INVARIANT_FAILURE,
+                action=RecoveryAction.INVARIANT_FAILURE,
+                reason_code=RecoveryReasonCode.INVARIANT_FAILURE,
+                observed_delivery_phase=phase,
+                command_id=command.id,
+                turn_id=turn_id,
+            )
+        return _plan_live_work(
+            state,
+            phase=phase,
+            command_id=command.id,
+            turn_id=turn_id,
+        )
+    if command.status is CommandStatus.CLAIMED:
+        return RecoveryDecision(
+            kind=RecoveryDecisionKind.NO_ACTION,
+            action=RecoveryAction.NO_ACTION,
+            reason_code=RecoveryReasonCode.NO_ACTION,
+            observed_delivery_phase=phase,
+            command_id=command.id,
+            turn_id=turn_id,
+        )
+    return RecoveryDecision(
+        kind=RecoveryDecisionKind.INVARIANT_FAILURE,
+        action=RecoveryAction.INVARIANT_FAILURE,
+        reason_code=RecoveryReasonCode.INVARIANT_FAILURE,
+        observed_delivery_phase=phase,
+        command_id=command.id,
+        turn_id=turn_id,
+    )
+
+
+def plan_conversation(state: ConversationState, *, now: datetime) -> RecoveryPlan:
+    """Compute the primary recovery plan for ``state`` in one pass.
+
+    Returns a ``NeedsResumeProbe`` only when knowing ``supports_resume``
+    actually changes the outcome; callers avoid double classification.
+    """
+    interesting = _prioritized_commands(state)
+    if interesting:
+        return _plan_command(interesting[0], state, now=now)
+    if has_live_work(state):
+        return _plan_live_work(
+            state,
+            phase=ObservedDeliveryPhase.NONE,
+            command_id=None,
+            turn_id=state.active_turn.id if state.active_turn else None,
+        )
+    return RecoveryDecision(
+        kind=RecoveryDecisionKind.NO_ACTION,
+        action=RecoveryAction.NO_ACTION,
+        reason_code=RecoveryReasonCode.NO_ACTION,
+        observed_delivery_phase=ObservedDeliveryPhase.NONE,
+    )
 
 
 def turn_of_command(command: Command, state: ConversationState) -> UUID | None:
@@ -197,95 +336,10 @@ def classify_command(
     supports_resume: bool,
 ) -> RecoveryDecision:
     """Classify recovery for one durable command against conversation state."""
-    phase = _phase_for(command)
-    turn_id = turn_of_command(command, state)
-
-    if command.status in {
-        CommandStatus.SETTLED,
-        CommandStatus.COALESCED,
-        CommandStatus.OUTCOME_UNKNOWN,
-    }:
-        return RecoveryDecision(
-            kind=RecoveryDecisionKind.NO_ACTION,
-            action=RecoveryAction.NO_ACTION,
-            reason_code=RecoveryReasonCode.NO_ACTION,
-            observed_delivery_phase=phase,
-            command_id=command.id,
-            turn_id=turn_id,
-        )
-
-    if command.status is CommandStatus.ACCEPTED:
-        return RecoveryDecision(
-            kind=RecoveryDecisionKind.LEAVE_CLAIMABLE,
-            action=RecoveryAction.NO_ACTION,
-            reason_code=RecoveryReasonCode.NO_ACTION,
-            observed_delivery_phase=phase,
-            command_id=command.id,
-            turn_id=turn_id,
-        )
-
-    if (
-        command.status is CommandStatus.CLAIMED
-        and command.delivery_started_at is None
-        and (command.lease_expires_at is None or command.lease_expires_at < now)
-    ):
-        return RecoveryDecision(
-            kind=RecoveryDecisionKind.RECLAIM,
-            action=RecoveryAction.RECLAIM,
-            reason_code=RecoveryReasonCode.WORKER_LOST,
-            observed_delivery_phase=phase,
-            command_id=command.id,
-            turn_id=turn_id,
-        )
-
-    if _ambiguous_delivery(command):
-        return RecoveryDecision(
-            kind=RecoveryDecisionKind.OUTCOME_UNKNOWN,
-            action=RecoveryAction.OUTCOME_UNKNOWN,
-            reason_code=RecoveryReasonCode.DELIVERY_AMBIGUOUS,
-            observed_delivery_phase=phase,
-            command_id=command.id,
-            turn_id=turn_id,
-        )
-
-    if command.status is CommandStatus.DELIVERED:
-        live = _has_live_work(state)
-        if not live:
-            return RecoveryDecision(
-                kind=RecoveryDecisionKind.INVARIANT_FAILURE,
-                action=RecoveryAction.INVARIANT_FAILURE,
-                reason_code=RecoveryReasonCode.INVARIANT_FAILURE,
-                observed_delivery_phase=phase,
-                command_id=command.id,
-                turn_id=turn_id,
-            )
-        return _continue_live_work(
-            state,
-            supports_resume=supports_resume,
-            phase=phase,
-            command_id=command.id,
-            turn_id=turn_id,
-        )
-
-    # Non-expired claimed without delivery marker: still owned; leave alone.
-    if command.status is CommandStatus.CLAIMED:
-        return RecoveryDecision(
-            kind=RecoveryDecisionKind.NO_ACTION,
-            action=RecoveryAction.NO_ACTION,
-            reason_code=RecoveryReasonCode.NO_ACTION,
-            observed_delivery_phase=phase,
-            command_id=command.id,
-            turn_id=turn_id,
-        )
-
-    return RecoveryDecision(
-        kind=RecoveryDecisionKind.INVARIANT_FAILURE,
-        action=RecoveryAction.INVARIANT_FAILURE,
-        reason_code=RecoveryReasonCode.INVARIANT_FAILURE,
-        observed_delivery_phase=phase,
-        command_id=command.id,
-        turn_id=turn_id,
-    )
+    plan = _plan_command(command, state, now=now)
+    if isinstance(plan, NeedsResumeProbe):
+        return plan.resolve(supports_resume=supports_resume)
+    return plan
 
 
 def classify_conversation(
@@ -296,60 +350,21 @@ def classify_conversation(
 ) -> tuple[RecoveryDecision, ...]:
     """Classify every non-terminal or in-flight command plus live-work fallback."""
     decisions: list[RecoveryDecision] = []
-    interesting = [
-        c
-        for c in state.commands.values()
-        if c.status
-        not in {
-            CommandStatus.SETTLED,
-            CommandStatus.COALESCED,
-        }
-        or (
-            c.status is CommandStatus.OUTCOME_UNKNOWN
-            # still report no_action when inspected
-        )
-    ]
-    # Ambiguous secondary commands terminalize the whole conversation before
-    # a delivered root command is allowed to resume it.
-    interesting.sort(
-        key=lambda c: (
-            0
-            if _ambiguous_delivery(c)
-            else 1
-            if state.active_turn is not None and state.active_turn.command_id == c.id
-            else 2
-            if c.status is CommandStatus.DELIVERED
-            else 3,
-            c.created_at,
-        )
-    )
     seen: set[UUID] = set()
-    for command in interesting:
+    for command in _prioritized_commands(state):
         if command.id in seen:
             continue
         seen.add(command.id)
         decisions.append(classify_command(command, state, now=now, supports_resume=supports_resume))
 
-    if not decisions and _has_live_work(state):
-        # Live conversation without a claimable command still needs inspection.
-        decisions.append(
-            _continue_live_work(
-                state,
-                supports_resume=supports_resume,
-                phase=ObservedDeliveryPhase.NONE,
-                command_id=None,
-                turn_id=state.active_turn.id if state.active_turn else None,
-            )
+    if not decisions:
+        plan = plan_conversation(state, now=now)
+        decision = (
+            plan.resolve(supports_resume=supports_resume)
+            if isinstance(plan, NeedsResumeProbe)
+            else plan
         )
-    elif not decisions:
-        decisions.append(
-            RecoveryDecision(
-                kind=RecoveryDecisionKind.NO_ACTION,
-                action=RecoveryAction.NO_ACTION,
-                reason_code=RecoveryReasonCode.NO_ACTION,
-                observed_delivery_phase=ObservedDeliveryPhase.NONE,
-            )
-        )
+        decisions.append(decision)
     return tuple(decisions)
 
 
@@ -360,10 +375,8 @@ def turn_continues_on_split(state: ConversationState, *, now: datetime) -> bool:
     settling it, and the process that starts next reattaches. Reattaching never
     depends on resume support, so no probe is needed to tell.
     """
-    return (
-        classify_conversation(state, now=now, supports_resume=True)[0].kind
-        is RecoveryDecisionKind.REATTACH
-    )
+    plan = plan_conversation(state, now=now)
+    return isinstance(plan, RecoveryDecision) and plan.kind is RecoveryDecisionKind.REATTACH
 
 
 def is_switch_command(command: Command | None) -> bool:
@@ -415,14 +428,7 @@ def settle_outcome_unknown(
             message=reason.value,
             error_code=reason.value,
         )
-        marked = command.model_copy(
-            update={
-                "status": CommandStatus.OUTCOME_UNKNOWN,
-                "recovery_attempt_id": attempt_id,
-                "worker_id": None,
-                "lease_expires_at": None,
-            }
-        )
+        marked = command.mark_outcome_unknown(recovery_attempt_id=attempt_id)
         cmds = dict(failed.state.commands)
         cmds[marked.id] = marked
         next_state = failed.state.model_copy(update={"commands": cmds})
@@ -443,13 +449,8 @@ def settle_outcome_unknown(
         events = tuple(events) + activities.events
 
         if command is not None:
-            marked = next_state.commands.get(command.id, command).model_copy(
-                update={
-                    "status": CommandStatus.OUTCOME_UNKNOWN,
-                    "recovery_attempt_id": attempt_id,
-                    "worker_id": None,
-                    "lease_expires_at": None,
-                }
+            marked = next_state.commands.get(command.id, command).mark_outcome_unknown(
+                recovery_attempt_id=attempt_id
             )
             cmds = dict(next_state.commands)
             cmds[marked.id] = marked
@@ -459,40 +460,24 @@ def settle_outcome_unknown(
         # A conversation-level ambiguous transition fences every delivery
         # whose native outcome is unknown, including the delivered root.
         for current in next_state.commands.values():
-            if (
-                current.status is CommandStatus.DELIVERY_STARTED
-                or (
-                    current.status is CommandStatus.CLAIMED
-                    and current.delivery_started_at is not None
-                )
-            ) and current.id not in {item.id for item in commands}:
-                marked = current.model_copy(
-                    update={
-                        "status": CommandStatus.OUTCOME_UNKNOWN,
-                        "recovery_attempt_id": attempt_id,
-                        "worker_id": None,
-                        "lease_expires_at": None,
-                    }
-                )
+            if current.is_ambiguous_delivery() and current.id not in {item.id for item in commands}:
+                marked = current.mark_outcome_unknown(recovery_attempt_id=attempt_id)
                 commands.append(marked)
                 updated_commands = dict(next_state.commands)
                 updated_commands[marked.id] = marked
                 next_state = next_state.model_copy(update={"commands": updated_commands})
 
-        # Collect any other commands flipped by mark_outcome_unknown.
+        # Collect any other commands flipped by mark_outcome_unknown and stamp
+        # their recovery attempt id.
         for cmd in next_state.commands.values():
             if cmd.status is CommandStatus.OUTCOME_UNKNOWN and cmd.id not in {
                 c.id for c in commands
             }:
-                commands.append(
-                    cmd.model_copy(
-                        update={
-                            "recovery_attempt_id": attempt_id,
-                            "worker_id": None,
-                            "lease_expires_at": None,
-                        }
-                    )
-                )
+                stamped = cmd.mark_outcome_unknown(recovery_attempt_id=attempt_id)
+                commands.append(stamped)
+                updated_commands = dict(next_state.commands)
+                updated_commands[stamped.id] = stamped
+                next_state = next_state.model_copy(update={"commands": updated_commands})
 
         interrupted_turn_id = (
             decision.turn_id

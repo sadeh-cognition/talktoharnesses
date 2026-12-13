@@ -748,3 +748,61 @@ async def test_cancel_waits_for_in_flight_adopt_and_reports_succeeded(
     managed = host.config.managed_logins()
     assert managed is not None and managed.exists(HarnessKind.CODEX)
     await host.flows.shutdown()
+
+
+async def test_resize_terminal_is_ignored_outside_terminal_waiting_phase(host: Host) -> None:
+    from tth_types.logins import CredentialsInteraction, DeviceCodeInteraction, LoginField
+
+    from talktoharnesses.remote.login_flows import _PromptReading, _WaitingPhase
+
+    flow, terminal = await host.begin(HarnessKind.CODEX)
+    internal = host.flows._flows[flow.id]
+    # While still starting (not waiting for terminal input), resize_terminal is a no-op.
+    assert internal.snapshot().state == "starting"
+    columns_before, rows_before = internal.columns, internal.rows
+    assert internal.resize_terminal(100, 40) is False
+    assert (internal.columns, internal.rows) == (columns_before, rows_before)
+
+    # Non-terminal waiting phases must not be overwritten by resize_terminal.
+    creds_phase = _WaitingPhase(
+        CredentialsInteraction(
+            fields=(LoginField(name="api_key", label="API key", secret=True),),
+        )
+    )
+    internal.phase = creds_phase
+    assert internal.resize_terminal(100, 40) is False
+    assert internal.phase == creds_phase
+
+    device_phase = _WaitingPhase(
+        DeviceCodeInteraction(url="https://example.test/device", code="ABCD-1234")
+    )
+    internal.phase = device_phase
+    assert internal.resize_terminal(100, 40) is False
+    assert internal.phase == device_phase
+
+    # Stale prompt readings return before _PromptReading.parse runs.
+    called = False
+    original_parse = _PromptReading.parse
+
+    def fail_if_called(
+        cls: type[_PromptReading], raw: dict[str, object], *, kind: HarnessKind
+    ) -> _PromptReading:
+        nonlocal called
+        called = True
+        return original_parse(raw, kind=kind)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(_PromptReading, "parse", classmethod(fail_if_called))
+    try:
+        await host.flows._apply(
+            internal,
+            terminal,
+            {"interaction": _DEVICE_CODE},
+            expected_read_from=internal.read_from + 1,
+        )
+        assert called is False
+    finally:
+        monkeypatch.undo()
+
+    await host.flows.cancel(flow.kind, flow.id)
+    assert terminal.closed.is_set()

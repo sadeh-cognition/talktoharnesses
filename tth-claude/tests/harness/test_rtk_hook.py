@@ -12,7 +12,11 @@ from typing import Any
 
 import pytest
 
-from tth_claude.harness.rtk_hook import build_pre_tool_use_hook, rtk_updated_input
+from tth_claude.harness.rtk_hook import (
+    PermissionMode,
+    build_pre_tool_use_hook,
+    rtk_updated_input,
+)
 
 REWRITE_SCRIPT = """#!/bin/sh
 cat >/dev/null
@@ -81,7 +85,7 @@ async def test_pre_tool_use_hook_forces_ask_and_rewrites_bash(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _install_fake_rtk(monkeypatch, tmp_path, REWRITE_SCRIPT)
-    hook = build_pre_tool_use_hook(yolo=False)
+    hook = build_pre_tool_use_hook(permission_mode="default")
 
     bash: dict[str, Any] = {"tool_name": "Bash", "tool_input": {"command": "git status"}}
     assert await hook(bash, "tool-1", None) == {
@@ -103,7 +107,7 @@ async def test_pre_tool_use_hook_in_yolo_only_rewrites(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _install_fake_rtk(monkeypatch, tmp_path, REWRITE_SCRIPT)
-    hook = build_pre_tool_use_hook(yolo=True)
+    hook = build_pre_tool_use_hook(permission_mode="bypassPermissions")
 
     bash: dict[str, Any] = {"tool_name": "Bash", "tool_input": {"command": "git status"}}
     assert await hook(bash, "tool-1", None) == {
@@ -121,18 +125,17 @@ async def test_pre_tool_use_hook_in_yolo_only_rewrites(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "modes",
-    [{"yolo": True}, {"yolo": False, "accept_edits": True}, {"yolo": False}],
+    "mode",
+    ["bypassPermissions", "acceptEdits", "default"],
     ids=["yolo", "accept-edits", "default"],
 )
 async def test_pre_tool_use_hook_denies_every_tool_outside_a_turn(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, modes: dict[str, bool]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: PermissionMode
 ) -> None:
     _install_fake_rtk(monkeypatch, tmp_path, REWRITE_SCRIPT)
     active = False
     hook = build_pre_tool_use_hook(
-        yolo=modes["yolo"],
-        accept_edits=modes.get("accept_edits", False),
+        permission_mode=mode,
         turn_active=lambda: active,
     )
     for tool_name, tool_input in (
@@ -150,11 +153,11 @@ async def test_pre_tool_use_hook_denies_every_tool_outside_a_turn(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("yolo", [False, True])
+@pytest.mark.parametrize("mode", ["default", "bypassPermissions"])
 async def test_command_guard_checks_rewritten_input_and_denies_even_in_yolo(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    yolo: bool,
+    mode: PermissionMode,
 ) -> None:
     _install_fake_rtk(monkeypatch, tmp_path, REWRITE_SCRIPT)
     received: list[dict[str, Any]] = []
@@ -174,7 +177,9 @@ async def test_command_guard_checks_rewritten_input_and_denies_even_in_yolo(
         thread.start()
         monkeypatch.setenv("TTH_COMMAND_CHECK_URL", f"http://127.0.0.1:{server.server_port}/check")
         try:
-            hook = build_pre_tool_use_hook(yolo=yolo, sandbox_policy=True, cwd="/project")
+            hook = build_pre_tool_use_hook(
+                permission_mode=mode, sandbox_policy=True, cwd="/project"
+            )
             result = await hook(
                 {"tool_name": "Bash", "tool_input": {"command": "git status"}}, None, None
             )
@@ -192,6 +197,6 @@ async def test_command_guard_denies_when_gateway_is_not_configured(
 ) -> None:
     _install_fake_rtk(monkeypatch, tmp_path, None)
     monkeypatch.delenv("TTH_COMMAND_CHECK_URL", raising=False)
-    hook = build_pre_tool_use_hook(yolo=True, sandbox_policy=True)
+    hook = build_pre_tool_use_hook(permission_mode="bypassPermissions", sandbox_policy=True)
     result = await hook({"tool_name": "Bash", "tool_input": {"command": "git status"}}, None, None)
     assert result["hookSpecificOutput"]["permissionDecision"] == "deny"

@@ -31,7 +31,7 @@ from talktoharnesses.domain.models import (
 )
 from talktoharnesses.domain.transitions import ConversationState
 from talktoharnesses.providers.adapter import HarnessAdapter, HarnessSession, SplitStreamAdapter
-from talktoharnesses.runtime.managed_runtime import ManagedRuntime
+from talktoharnesses.runtime.managed_runtime import TEARDOWN_DETACH_SPLIT, ManagedRuntime
 from talktoharnesses.runtime.policy import RuntimePolicy
 
 if TYPE_CHECKING:
@@ -433,7 +433,7 @@ class SplitSessions:
                 "conversation %s: leaving its turn running on the split for a reattach",
                 conversation_id,
             )
-            managed.closing = True
+            managed.begin_close()
             try:
                 await asyncio.wait_for(adapter.detach(), self._policy.graceful_close_timeout)
             except Exception:  # noqa: BLE001
@@ -445,9 +445,7 @@ class SplitSessions:
             finally:
                 # The split supervises the process from here on: terminating
                 # it would end the session the turn continues on.
-                await self._runtimes._teardown_runtime(
-                    managed, close_adapter=False, terminate_process=False
-                )
+                await self._runtimes._teardown_runtime(managed, disposition=TEARDOWN_DETACH_SPLIT)
             return True
 
     # ------------------------------------------------------------------

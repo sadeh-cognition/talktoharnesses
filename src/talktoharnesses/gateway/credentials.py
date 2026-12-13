@@ -9,9 +9,11 @@ import json
 import os
 import secrets
 import time
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 from pydantic import BaseModel, Field
 from tth_types.enums import HarnessKind
@@ -127,31 +129,108 @@ _METADATA_KEYS = frozenset(
 # For Google alone it passes through when it is no handle; any other provider's
 # refresh still carries only handles.
 _CLIENT_SECRET = "clientsecret"
-_PUBLIC_CLIENT_SECRET_PROVIDERS = frozenset({"google"})
 # Google's refresh response carries an id token that agy's login does not keep
 # (it stores the access and refresh tokens only). For Google alone it is left
 # out instead of failing the refresh; elsewhere an unmapped token is rejected.
 _ID_TOKEN = "idtoken"
-_UNKEPT_ID_TOKEN_PROVIDERS = frozenset({"google"})
-# agy keeps an RFC 3339 ``expiry`` next to its Google tokens; a refresh moves it
-# on. No other provider's ``expiry`` is rewritten.
-_RFC3339_EXPIRY_PROVIDERS = frozenset({"google"})
 # The entry of ``~/.claude/.credentials.json`` that holds Claude Code's own
 # Anthropic login.
 _CLAUDE_LOGIN_ENTRY = "claudeAiOauth"
-# Kinds whose login file also holds entries that are not the kind's own login,
-# with the name their errors use. The vault keeps the kind's own entries alone
-# (see ``CredentialVault._own_entries``).
-_SHARED_LOGIN_FILES = {
-    HarnessKind.PRIME_AGENT: "Prime Agent",
-    HarnessKind.CLAUDE: "Claude Code",
-}
 # How often a refresh takes the host's concurrent rewrite of the login file
 # into account before it writes regardless: the rotated tokens must be kept.
 _PERSIST_ATTEMPTS = 3
 
-# What tells one write of a file from the next: inode, mtime and size.
-FileStamp = tuple[int, int, int]
+
+class FileStamp(NamedTuple):
+    """What tells one write of a file from the next: inode, mtime and size."""
+
+    inode: int
+    mtime_ns: int
+    size: int
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialHandle:
+    """One virtual handle issued to a sandbox, paired with its real secret and path."""
+
+    secret: str
+    provider: str
+    path: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderRefreshSpec:
+    """Per-provider OAuth refresh exemptions.
+
+    All exemptions default to closed; each enabled flag is restricted to a
+    provider whose native client protocol requires it (see ``PROVIDER_REFRESH_SPECS``).
+    """
+
+    allow_public_client_secret: bool = False
+    drop_unkept_id_token: bool = False
+    rfc3339_expiry_field: str | None = None
+
+
+_DEFAULT_REFRESH_SPEC = ProviderRefreshSpec()
+PROVIDER_REFRESH_SPECS: Mapping[str, ProviderRefreshSpec] = {
+    # Google (agy) alone:
+    # - sends an installed-app client_secret that is public by design (Go's oauth2);
+    # - returns an id_token that agy's login does not store alongside access/refresh;
+    # - stores an RFC 3339 ``expiry`` alongside its tokens that refresh moves forward.
+    # Every other provider rejects non-handle secrets, rejects unmapped tokens, and
+    # leaves string ``expiry`` fields untouched.
+    "google": ProviderRefreshSpec(
+        allow_public_client_secret=True,
+        drop_unkept_id_token=True,
+        rfc3339_expiry_field="expiry",
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class SharedLoginFileSpec:
+    """How a kind filters its own login out of a login file shared with other providers.
+
+    Kinds whose login file also holds entries that are not the kind's own login
+    keep their own entries alone (see ``CredentialVault._own_entries``).
+    """
+
+    label: str
+    own_entry_key: str | None = None
+    fallback_to_api_key_if_missing_entry: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class KindCredentialSpec:
+    """Per-HarnessKind credential vault behavior consolidated in one exhaustive table."""
+
+    fallback_provider: str | None = None
+    shared_file: SharedLoginFileSpec | None = None
+    muse_api_origin_rewrite: bool = False
+
+
+KIND_CREDENTIAL_SPECS: Mapping[HarnessKind, KindCredentialSpec] = {
+    HarnessKind.GROK: KindCredentialSpec(),
+    HarnessKind.CURSOR: KindCredentialSpec(),
+    HarnessKind.CODEX: KindCredentialSpec(),
+    HarnessKind.CLAUDE: KindCredentialSpec(
+        shared_file=SharedLoginFileSpec(
+            label="Claude Code",
+            own_entry_key=_CLAUDE_LOGIN_ENTRY,
+            fallback_to_api_key_if_missing_entry=True,
+        ),
+    ),
+    HarnessKind.OPENCODE: KindCredentialSpec(),
+    HarnessKind.PRIME_AGENT: KindCredentialSpec(
+        fallback_provider="prime",
+        shared_file=SharedLoginFileSpec(label="Prime Agent"),
+    ),
+    HarnessKind.MUSE: KindCredentialSpec(muse_api_origin_rewrite=True),
+    HarnessKind.ANTIGRAVITY: KindCredentialSpec(),
+}
+assert set(KIND_CREDENTIAL_SPECS) == set(HarnessKind), (
+    f"KIND_CREDENTIAL_SPECS missing kinds: {set(HarnessKind) - set(KIND_CREDENTIAL_SPECS)}"
+)
 
 
 def key_name(value: str) -> str:
@@ -177,21 +256,23 @@ class CredentialVault:
         cursor_login_file: Path | None = None,
     ) -> None:
         self.kind = kind
+        self._spec = KIND_CREDENTIAL_SPECS[kind]
         self.seed = seed.encode()
         self.auth_file = auth_file
         self.api_keys = api_keys or {}
-        self.cursor_login_file = cursor_login_file
-        self._handles: dict[str, tuple[str, str, tuple[str, ...]]] = {}
+        self.cursor_login_file = cursor_login_file if kind is HarnessKind.CURSOR else None
+        self._handles: dict[str, CredentialHandle] = {}
 
     def _provider(self, path: tuple[str, ...]) -> str:
-        if self.kind in {HarnessKind.OPENCODE, HarnessKind.PRIME_AGENT}:
-            provider = self._known_provider(path)
-            if provider is not None:
-                return provider
-            if self.kind is HarnessKind.OPENCODE:
-                raise UnsupportedCredential("The OpenCode credential provider is not supported.")
-            return "prime"
-        return next(iter(KIND_PROVIDERS[self.kind]))
+        providers = KIND_PROVIDERS[self.kind]
+        if len(providers) == 1:
+            return next(iter(providers))
+        provider = self._known_provider(path)
+        if provider is not None:
+            return provider
+        if self._spec.fallback_provider is not None:
+            return self._spec.fallback_provider
+        raise UnsupportedCredential(f"The {self.kind.value} credential provider is not supported.")
 
     def _signature(self, path: tuple[str, ...], jwt_prefix: str = "") -> str:
         payload = json.dumps([path, jwt_prefix]).encode()
@@ -210,7 +291,7 @@ class CredentialVault:
                 identifier = prefix + "." + self._signature(path, prefix)
             except (ValueError, UnicodeError):
                 pass
-        self._handles[identifier] = (value, provider, path)
+        self._handles[identifier] = CredentialHandle(secret=value, provider=provider, path=path)
         return identifier
 
     def _virtualize(self, value: Any, path: tuple[str, ...] = ()) -> Any:
@@ -228,7 +309,7 @@ class CredentialVault:
             key = key_name(next((part for part in reversed(path) if not part.isdigit()), ""))
             if key in _SECRET_KEYS:
                 return self._handle(value, path)
-            if self.kind is HarnessKind.MUSE and key == "apibaseurl":
+            if self._spec.muse_api_origin_rewrite and key == "apibaseurl":
                 if value.rstrip("/") != f"https://{META_API_HOST}/v1":
                     raise UnsupportedCredential("The Muse API origin is not supported.")
                 # Muse's inference transport uses bundled roots. Its native
@@ -240,9 +321,9 @@ class CredentialVault:
                 )
         return value
 
-    def _own_entry(self, name: str) -> bool:
-        if self.kind is HarnessKind.CLAUDE:
-            return name == _CLAUDE_LOGIN_ENTRY
+    def _own_entry(self, name: str, shared: SharedLoginFileSpec) -> bool:
+        if shared.own_entry_key is not None:
+            return name == shared.own_entry_key
         return self._known_provider((name,)) is not None
 
     def _own_entries(self, document: Any) -> Any:
@@ -261,21 +342,21 @@ class CredentialVault:
         one. Claude Code alone runs on its API key then, with no login file in
         the sandbox: a host that signed out keeps the file for its MCP servers.
         """
-        label = _SHARED_LOGIN_FILES.get(self.kind)
-        if label is None:
+        shared = self._spec.shared_file
+        if shared is None:
             return document
         if not isinstance(document, dict):
-            raise UnsupportedCredential(f"The {label} credential file is not supported.")
+            raise UnsupportedCredential(f"The {shared.label} credential file is not supported.")
         entries = {
             str(name): entry
             for name, entry in cast(dict[str, Any], document).items()
-            if self._own_entry(str(name))
+            if self._own_entry(str(name), shared)
         }
         if entries:
             return entries
-        if self.kind is HarnessKind.CLAUDE and self.api_keys:
+        if shared.fallback_to_api_key_if_missing_entry and self.api_keys:
             return None
-        raise MissingLogin(f"The {label} credential file holds no {label} login.")
+        raise MissingLogin(f"The {shared.label} credential file holds no {shared.label} login.")
 
     def _known_provider(self, path: tuple[str, ...]) -> str | None:
         for part in path:
@@ -316,28 +397,31 @@ class CredentialVault:
         if self.cursor_login_file is not None and self.cursor_login_file.exists():
             login = CursorLoginTokens.model_validate_json(self.cursor_login_file.read_text())
             self._virtualize(login.model_dump(), ("cursor_login",))
-        if self.kind is HarnessKind.MUSE and document is None and "META_API_KEY" in env:
-            document = {
-                "schema_version": 1,
-                "providers": {
-                    "meta": {
-                        "mechanism": "api_key",
-                        "api_key": env["META_API_KEY"],
-                        "api_base_url": META_GATEWAY_BASE,
-                    }
-                },
-            }
-        if self.kind is HarnessKind.MUSE and document is not None:
-            if not isinstance(document, dict):
-                raise UnsupportedCredential("The Muse credential file is not supported.")
-            document = cast(dict[str, Any], document)
-            providers = document.get("providers")
-            meta = (
-                cast(dict[str, Any], providers).get("meta") if isinstance(providers, dict) else None
-            )
-            if not isinstance(meta, dict):
-                raise UnsupportedCredential("The Muse credential file is not supported.")
-            cast(dict[str, Any], meta)["api_base_url"] = META_GATEWAY_BASE
+        if self._spec.muse_api_origin_rewrite:
+            if document is None and "META_API_KEY" in env:
+                document = {
+                    "schema_version": 1,
+                    "providers": {
+                        "meta": {
+                            "mechanism": "api_key",
+                            "api_key": env["META_API_KEY"],
+                            "api_base_url": META_GATEWAY_BASE,
+                        }
+                    },
+                }
+            if document is not None:
+                if not isinstance(document, dict):
+                    raise UnsupportedCredential("The Muse credential file is not supported.")
+                document = cast(dict[str, Any], document)
+                providers = document.get("providers")
+                meta = (
+                    cast(dict[str, Any], providers).get("meta")
+                    if isinstance(providers, dict)
+                    else None
+                )
+                if not isinstance(meta, dict):
+                    raise UnsupportedCredential("The Muse credential file is not supported.")
+                cast(dict[str, Any], meta)["api_base_url"] = META_GATEWAY_BASE
         if not self._handles:
             raise UnsupportedCredential("No supported host credential was configured.")
         return env, document
@@ -353,14 +437,14 @@ class CredentialVault:
                 (
                     candidate
                     for candidate in self._handles.values()
-                    if candidate[1] == provider
-                    and hmac.compare_digest(signature, self._signature(candidate[2], prefix))
+                    if candidate.provider == provider
+                    and hmac.compare_digest(signature, self._signature(candidate.path, prefix))
                 ),
                 None,
             )
-        if record is None or record[1] != provider:
+        if record is None or record.provider != provider:
             raise UnsupportedCredential("The credential handle does not belong to this provider.")
-        return record[0]
+        return record.secret
 
     def authentication_header(self, value: str, provider: str) -> str:
         if value.lower().startswith("bearer "):
@@ -378,10 +462,14 @@ class CredentialVault:
         if not isinstance(document, dict):
             raise UnsupportedCredential("Unsupported token exchange format.")
         result = dict(cast(dict[str, Any], document))
-        public_secret = provider in _PUBLIC_CLIENT_SECRET_PROVIDERS
+        refresh_spec = PROVIDER_REFRESH_SPECS.get(provider, _DEFAULT_REFRESH_SPEC)
         for key, value in result.items():
             if key_name(key) in _SECRET_KEYS and isinstance(value, str):
-                if public_secret and key_name(key) == _CLIENT_SECRET and value not in self._handles:
+                if (
+                    refresh_spec.allow_public_client_secret
+                    and key_name(key) == _CLIENT_SECRET
+                    and value not in self._handles
+                ):
                     continue
                 result[key] = self.substitute(value, provider)
         return result
@@ -410,15 +498,16 @@ class CredentialVault:
             return self._virtualize(login.model_dump(), ("cursor_login",))
         if not isinstance(document, dict) or self.auth_file is None:
             raise UnsupportedCredential("Unsupported token refresh response.")
+        refresh_spec = PROVIDER_REFRESH_SPECS.get(provider, _DEFAULT_REFRESH_SPEC)
         text, stamp = _read_stamped(self.auth_file)
         native = json.loads(text)
         paths = {
-            key_name(path[-1]): path
-            for _, audience, path in self._handles.values()
-            if audience == provider and len(path) > 0
+            key_name(handle.path[-1]): handle.path
+            for handle in self._handles.values()
+            if handle.provider == provider and len(handle.path) > 0
         }
         rejected: set[str] = set()
-        if provider in _UNKEPT_ID_TOKEN_PROVIDERS and _ID_TOKEN not in paths:
+        if refresh_spec.drop_unkept_id_token and _ID_TOKEN not in paths:
             document = {
                 name: child
                 for name, child in cast(dict[str, Any], document).items()
@@ -470,8 +559,8 @@ class CredentialVault:
                             (time.time() + lifetime) * (1000 if value > 1e12 else 1)
                         )
                     elif (
-                        provider in _RFC3339_EXPIRY_PROVIDERS
-                        and key_name(field) == "expiry"
+                        refresh_spec.rfc3339_expiry_field is not None
+                        and key_name(field) == refresh_spec.rfc3339_expiry_field
                         and isinstance(value, str)
                     ):
                         parent[field] = datetime.fromtimestamp(
@@ -518,7 +607,7 @@ class CredentialVault:
 
 
 def _file_stamp(status: os.stat_result) -> FileStamp:
-    return status.st_ino, status.st_mtime_ns, status.st_size
+    return FileStamp(status.st_ino, status.st_mtime_ns, status.st_size)
 
 
 def _read_stamped(path: Path) -> tuple[str, FileStamp]:

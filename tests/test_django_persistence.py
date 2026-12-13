@@ -8,6 +8,10 @@ from uuid import uuid4
 import pytest
 from tth_types.sandbox import SandboxPolicyRef
 
+from talktoharnesses.application.persistence import (
+    AutomaticPolicyEvaluation,
+    ManualInteractionResolution,
+)
 from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.domain import (
     ApprovalDecision,
@@ -93,16 +97,10 @@ async def _resolve_automatically(
     now: datetime,
 ) -> InteractionResolutionResult:
     """Let the approval rules decide ``interaction``, as the policy evaluation does."""
-    return await persistence.commit_interaction_resolution(
+    return await persistence.resolve_interaction_command(
         pending.conversation.id,
         "owner",
-        pending.conversation.version,
-        pending,
-        (),
-        InteractionAnswer(interaction_id=interaction.id, submitted_at=now),
-        automatic=True,
-        resolution_event_sequence=0,
-        mark_policy_evaluated=True,
+        AutomaticPolicyEvaluation(interaction_id=interaction.id, evaluated_at=now),
     )
 
 
@@ -336,14 +334,16 @@ async def test_answer_release_merges_into_locked_newer_aggregate() -> None:
         now=now,
     )
     answer = resolved.state.answers[interaction.id]
-    await persistence.commit_interaction_resolution(
+    await persistence.resolve_interaction_command(
         state.conversation.id,
         "owner",
-        pending.conversation.version,
-        resolved.state,
-        resolved.events,
-        answer,
-        resolution_event_sequence=resolved.events[-1].sequence,
+        ManualInteractionResolution(
+            expected_version=pending.conversation.version,
+            state=resolved.state,
+            events=resolved.events,
+            answer=answer,
+            resolution_event_sequence=resolved.events[-1].sequence,
+        ),
     )
 
     newer = pin_conversation(resolved.state, now=now)
@@ -497,23 +497,27 @@ async def test_first_write_wins_resolution_race() -> None:
         InteractionAnswer(interaction_id=interaction.id, decision=ApprovalDecision.DENY),
         now=now,
     )
-    first = await persistence.commit_interaction_resolution(
+    first = await persistence.resolve_interaction_command(
         state.conversation.id,
         "owner",
-        pending.conversation.version,
-        allow.state,
-        allow.events,
-        allow.state.answers[interaction.id],
-        resolution_event_sequence=allow.events[-1].sequence,
+        ManualInteractionResolution(
+            expected_version=pending.conversation.version,
+            state=allow.state,
+            events=allow.events,
+            answer=allow.state.answers[interaction.id],
+            resolution_event_sequence=allow.events[-1].sequence,
+        ),
     )
-    second = await persistence.commit_interaction_resolution(
+    second = await persistence.resolve_interaction_command(
         state.conversation.id,
         "owner",
-        pending.conversation.version,
-        deny.state,
-        deny.events,
-        deny.state.answers[interaction.id],
-        resolution_event_sequence=deny.events[-1].sequence if deny.events else 0,
+        ManualInteractionResolution(
+            expected_version=pending.conversation.version,
+            state=deny.state,
+            events=deny.events,
+            answer=deny.state.answers[interaction.id],
+            resolution_event_sequence=deny.events[-1].sequence if deny.events else 0,
+        ),
     )
     assert first.was_first_write is True
     assert second.was_first_write is False
@@ -659,27 +663,31 @@ async def test_create_and_allow_loser_does_not_leave_orphan_rule() -> None:
         created_at=now,
         updated_at=now,
     )
-    first = await persistence.commit_interaction_resolution(
+    first = await persistence.resolve_interaction_command(
         state.conversation.id,
         "owner",
-        pending.conversation.version,
-        allow.state,
-        allow.events,
-        allow.state.answers[interaction.id],
-        create_rule=rule_a,
-        deciding_rule=rule_a,
-        resolution_event_sequence=allow.events[-1].sequence,
+        ManualInteractionResolution(
+            expected_version=pending.conversation.version,
+            state=allow.state,
+            events=allow.events,
+            answer=allow.state.answers[interaction.id],
+            create_rule=rule_a,
+            deciding_rule=rule_a,
+            resolution_event_sequence=allow.events[-1].sequence,
+        ),
     )
-    second = await persistence.commit_interaction_resolution(
+    second = await persistence.resolve_interaction_command(
         state.conversation.id,
         "owner",
-        pending.conversation.version,
-        allow.state,
-        allow.events,
-        allow.state.answers[interaction.id],
-        create_rule=rule_b,
-        deciding_rule=rule_b,
-        resolution_event_sequence=allow.events[-1].sequence,
+        ManualInteractionResolution(
+            expected_version=pending.conversation.version,
+            state=allow.state,
+            events=allow.events,
+            answer=allow.state.answers[interaction.id],
+            create_rule=rule_b,
+            deciding_rule=rule_b,
+            resolution_event_sequence=allow.events[-1].sequence,
+        ),
     )
     assert first.was_first_write is True
     assert second.was_first_write is False

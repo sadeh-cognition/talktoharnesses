@@ -559,7 +559,11 @@ def _recovery_fixture(
     binding = state.binding.model_copy(update={"native_session_id": "native-resume-1"})
     state = state.model_copy(update={"binding": binding})
     store.seed(state)
-    store.ownership[state.conversation.id] = ("worker-a", 3, datetime.now(UTC) + timedelta(hours=1))
+    from talktoharnesses.application.persistence import ConversationLease
+
+    store.ownership[state.conversation.id] = ConversationLease(
+        "worker-a", 3, datetime.now(UTC) + timedelta(hours=1)
+    )
     registry = AdapterRegistry()
     registry.register(HarnessKind.OPENCODE, lambda: adapter)
     return RuntimeManager(store, registry, policy=short_policy), store, state

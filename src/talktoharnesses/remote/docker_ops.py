@@ -20,6 +20,8 @@ from urllib.parse import urlsplit, urlunsplit
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 
+from talktoharnesses.remote.sandbox_specs import HARNESS_SANDBOX_SPECS
+
 logger = logging.getLogger(__name__)
 
 HOST_GATEWAY_ALIAS = "host.docker.internal"
@@ -42,7 +44,9 @@ def base_image(kind: HarnessKind, tag: str) -> str:
 # them, so a policy sandbox refuses it (see require_command_guard_hook).
 COMMAND_GUARD_LABEL = "io.talktoharnesses.command-guard"
 COMMAND_GUARD_HOOK = "pre-tool-use-hook"
-HOOKED_GUARD_KINDS = frozenset({HarnessKind.GROK})
+HOOKED_GUARD_KINDS = frozenset(
+    kind for kind, spec in HARNESS_SANDBOX_SPECS.items() if spec.requires_command_guard_hook
+)
 
 
 def require_command_guard_hook(client: Any, kind: HarnessKind, image: str) -> None:

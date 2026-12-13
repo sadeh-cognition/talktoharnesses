@@ -334,20 +334,55 @@ def _route_matches(rule: EgressRule, host: str, path: str, method: str) -> bool:
     )
 
 
+class RouteIndex:
+    """Host-indexed lookup over a harness kind's provider routes."""
+
+    def __init__(self, routes: tuple[ProviderRoute, ...]) -> None:
+        by_host: dict[str, list[ProviderRoute]] = {}
+        for route in routes:
+            by_host.setdefault(route.rule.host, []).append(route)
+        self._by_host: dict[str, tuple[ProviderRoute, ...]] = {
+            host: tuple(entries) for host, entries in by_host.items()
+        }
+        self.routes = routes
+        self.hosts: frozenset[str] = frozenset(self._by_host)
+
+    def match(self, host: str, path: str, method: str) -> ProviderRoute | None:
+        normalized_host = host.lower().rstrip(".")
+        candidates = self._by_host.get(normalized_host)
+        if not candidates:
+            return None
+        return next(
+            (route for route in candidates if _route_matches(route.rule, host, path, method)),
+            None,
+        )
+
+
 def kind_routes(kind: HarnessKind) -> tuple[ProviderRoute, ...]:
     """The provider routes a harness kind's sandbox may use."""
-    return tuple(
-        route
-        for route in PROVIDER_ROUTES
-        if route.provider in KIND_PROVIDERS[kind] and (route.kinds is None or kind in route.kinds)
+    return _KIND_ROUTE_INDEX[kind].routes
+
+
+_KIND_ROUTE_INDEX: dict[HarnessKind, RouteIndex] = {
+    kind: RouteIndex(
+        tuple(
+            route
+            for route in PROVIDER_ROUTES
+            if route.provider in KIND_PROVIDERS[kind]
+            and (route.kinds is None or kind in route.kinds)
+        )
     )
+    for kind in HarnessKind
+}
+
+
+def route_index(kind: HarnessKind) -> RouteIndex:
+    """Return the pre-built host-indexed provider routes for ``kind``."""
+    return _KIND_ROUTE_INDEX[kind]
 
 
 def provider_route(kind: HarnessKind, host: str, path: str, method: str) -> ProviderRoute | None:
-    return next(
-        (route for route in kind_routes(kind) if _route_matches(route.rule, host, path, method)),
-        None,
-    )
+    return _KIND_ROUTE_INDEX[kind].match(host, path, method)
 
 
 def permitted_request(policy: SandboxPolicy, host: str, raw_path: str, method: str) -> bool:

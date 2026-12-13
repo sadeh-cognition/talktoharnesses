@@ -2,29 +2,34 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from uuid import UUID
 
 from pydantic import Field
 
 from talktoharnesses.application.handoff import HandoffDocument
-from talktoharnesses.domain.enums import CommandStatus
+from talktoharnesses.domain.enums import TERMINAL_COMMAND_STATUSES as TERMINAL_COMMAND_STATUSES
+from talktoharnesses.domain.enums import (
+    CommandStatus,
+    ObservedDeliveryPhase,
+    RecoveryAction,
+    RecoveryReasonCode,
+    RecoveryResultCode,
+    RecoveryTrigger,
+)
 from talktoharnesses.domain.events import ConversationEvent
 from talktoharnesses.domain.models import (
+    ApprovalRule,
     Command,
     HarnessConfiguration,
+    InteractionAnswer,
     InteractionResolutionResult,
 )
 from talktoharnesses.domain.transitions import ConversationState
 
-TERMINAL_COMMAND_STATUSES = frozenset(
-    {
-        CommandStatus.SETTLED,
-        CommandStatus.COALESCED,
-        CommandStatus.OUTCOME_UNKNOWN,
-    }
-)
 # Statuses a writer sets deliberately (terminal outcomes plus the explicit
 # release back to ACCEPTED used by failed-steer fallback); these overwrite the
 # stored command rather than merge with it.
@@ -138,6 +143,89 @@ class ConversationOwnership:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkerFence:
+    """Paired worker identity and fencing token; half-populated fences cannot exist."""
+
+    worker_id: str
+    fence: int
+
+    @classmethod
+    def from_optional(cls, worker_id: str | None, fence: int | None) -> WorkerFence | None:
+        if worker_id is None and fence is None:
+            return None
+        if worker_id is None or fence is None:
+            raise ValueError("worker_id and fence must both be set or both be None")
+        return cls(worker_id=worker_id, fence=fence)
+
+
+class LeaseStatus(Enum):
+    UNOWNED = "unowned"
+    HELD_BY_SELF = "held_by_self"
+    HELD_BY_OTHER = "held_by_other"
+    EXPIRED_TAKEOVER = "expired_takeover"
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationLease:
+    """Authoritative classifier for a conversation row's runtime lease state."""
+
+    worker_id: str | None
+    fence: int
+    expires_at: datetime | None
+
+    def is_live(self, now: datetime) -> bool:
+        return self.worker_id is not None and self.expires_at is not None and self.expires_at >= now
+
+    def matches(self, lease: WorkerFence, now: datetime) -> bool:
+        return self.is_live(now) and self.worker_id == lease.worker_id and self.fence == lease.fence
+
+    def classify(self, worker_id: str, now: datetime) -> LeaseStatus:
+        if self.worker_id is None:
+            return LeaseStatus.UNOWNED
+        if self.expires_at is not None and self.expires_at >= now:
+            if self.worker_id == worker_id:
+                return LeaseStatus.HELD_BY_SELF
+            return LeaseStatus.HELD_BY_OTHER
+        if self.worker_id != worker_id:
+            return LeaseStatus.EXPIRED_TAKEOVER
+        return LeaseStatus.UNOWNED
+
+
+@dataclass(frozen=True, slots=True)
+class ManualInteractionResolution:
+    expected_version: int
+    state: ConversationState
+    events: Sequence[ConversationEvent]
+    answer: InteractionAnswer
+    resolution_event_sequence: int
+    create_rule: ApprovalRule | None = None
+    deciding_rule: ApprovalRule | None = None
+    lease: WorkerFence | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CancelInteractionResolution:
+    expected_version: int
+    state: ConversationState
+    events: Sequence[ConversationEvent]
+    answer: InteractionAnswer
+    resolution_event_sequence: int
+    lease: WorkerFence | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AutomaticPolicyEvaluation:
+    interaction_id: UUID
+    evaluated_at: datetime
+    lease: WorkerFence | None = None
+
+
+InteractionResolutionCommand = (
+    ManualInteractionResolution | CancelInteractionResolution | AutomaticPolicyEvaluation
+)
+
+
+@dataclass(frozen=True, slots=True)
 class RecoveryAttempt:
     id: UUID
     conversation_id: UUID
@@ -146,11 +234,11 @@ class RecoveryAttempt:
     turn_id: UUID | None
     worker_id: str
     fence: int
-    trigger: str
-    observed_delivery_phase: str
-    action: str
-    result: str | None
-    reason_code: str
+    trigger: RecoveryTrigger
+    observed_delivery_phase: ObservedDeliveryPhase
+    action: RecoveryAction
+    result: RecoveryResultCode | None
+    reason_code: RecoveryReasonCode
     started_at: datetime
     completed_at: datetime | None
 

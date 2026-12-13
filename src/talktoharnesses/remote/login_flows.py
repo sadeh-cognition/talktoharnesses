@@ -24,7 +24,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Literal, Protocol
+from typing import ClassVar, Literal, Protocol
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -137,6 +137,112 @@ class LoginPolicy:
     rows: int = 40
 
 
+@dataclass(frozen=True, slots=True)
+class _StartingPhase:
+    state: ClassVar[LoginState] = "starting"
+
+
+@dataclass(frozen=True, slots=True)
+class _WaitingPhase:
+    state: ClassVar[LoginState] = "waiting"
+    interaction: LoginInteraction
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifyingPhase:
+    state: ClassVar[LoginState] = "verifying"
+
+
+@dataclass(frozen=True, slots=True)
+class _SucceededPhase:
+    state: ClassVar[LoginState] = "succeeded"
+    finished_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class _CancelledPhase:
+    state: ClassVar[LoginState] = "cancelled"
+    finished_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class _FailedPhase:
+    state: ClassVar[LoginState] = "failed"
+    failure: LoginFailure
+    message: str
+    finished_at: float
+
+
+_FlowPhase = (
+    _StartingPhase
+    | _WaitingPhase
+    | _VerifyingPhase
+    | _SucceededPhase
+    | _CancelledPhase
+    | _FailedPhase
+)
+
+
+@dataclass(slots=True)
+class _OutputWindow:
+    """Bounded sliding byte window over CLI terminal output."""
+
+    buffer: bytearray = field(default_factory=bytearray)
+    start: int = 0
+    end: int = 0
+
+    def append(self, data: bytes, *, limit: int) -> None:
+        self.buffer += data
+        self.end += len(data)
+        excess = len(self.buffer) - limit
+        if excess > 0:
+            del self.buffer[:excess]
+            self.start += excess
+
+    def slice_from(self, offset: int) -> bytes:
+        index = max(offset - self.start, 0)
+        return bytes(self.buffer[index:])
+
+    def tail(self, size: int) -> bytes:
+        return bytes(self.buffer[-size:])
+
+    def page(self, after: int, *, page_size: int) -> LoginOutput:
+        offset = min(max(after, self.start), self.end)
+        start = offset - self.start
+        data = bytes(self.buffer[start : start + page_size])
+        return LoginOutput(
+            offset=offset,
+            end=offset + len(data),
+            data=base64.b64encode(data).decode("ascii"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _PromptReading:
+    """Validated result of one ``LoginTerminal.read_prompt`` pass."""
+
+    typed_input: str | None = None
+    prompt: Literal["terminal"] | LoginInteraction | None = None
+
+    @classmethod
+    def parse(cls, raw: Mapping[str, object], *, kind: HarnessKind) -> _PromptReading:
+        raw_input = raw.get("input")
+        typed_input = raw_input if isinstance(raw_input, str) and 0 < len(raw_input) <= 64 else None
+        if raw.get("terminal") is True:
+            return cls(typed_input=typed_input, prompt="terminal")
+        raw_interaction = raw.get("interaction")
+        if raw_interaction is None:
+            return cls(typed_input=typed_input)
+        try:
+            interaction = parse_login_interaction(raw_interaction)
+        except (ValidationError, TypeError, ValueError):
+            logger.warning("the %s image read an interaction that is not one", kind.value)
+            return cls(typed_input=typed_input)
+        if isinstance(interaction, TerminalInteraction):
+            return cls(typed_input=typed_input, prompt="terminal")
+        return cls(typed_input=typed_input, prompt=interaction)
+
+
 @dataclass(eq=False)
 class _Flow:
     id: UUID
@@ -147,17 +253,10 @@ class _Flow:
     columns: int
     rows: int
     terminal_only: bool
-    state: LoginState = "starting"
-    interaction: LoginInteraction | None = None
-    failure: LoginFailure | None = None
-    message: str | None = None
-    finished_at: float | None = None
+    phase: _FlowPhase = field(default_factory=_StartingPhase)
     # Bumped on every change of state or interaction.
     version: int = 0
-    output: bytearray = field(default_factory=bytearray)
-    # The offset of ``output[0]`` in everything the CLI wrote, and of its end.
-    output_start: int = 0
-    output_end: int = 0
+    output: _OutputWindow = field(default_factory=_OutputWindow)
     # Prompts are read from here on: what came before was answered.
     read_from: int = 0
     unread_since: float = 0.0
@@ -169,8 +268,22 @@ class _Flow:
     waiters: set[asyncio.Future[None]] = field(default_factory=set[asyncio.Future[None]])
 
     @property
+    def interaction(self) -> LoginInteraction | None:
+        return self.phase.interaction if isinstance(self.phase, _WaitingPhase) else None
+
+    @property
+    def finished_at(self) -> float | None:
+        if isinstance(self.phase, (_SucceededPhase, _CancelledPhase, _FailedPhase)):
+            return self.phase.finished_at
+        return None
+
+    @property
     def finished(self) -> bool:
-        return self.state in ("succeeded", "failed", "cancelled")
+        return self.finished_at is not None
+
+    @property
+    def output_end(self) -> int:
+        return self.output.end
 
     def wake(self) -> None:
         for waiter in self.waiters:
@@ -194,9 +307,8 @@ class _Flow:
         self.wake()
 
     def begin_verifying(self, now: float) -> None:
-        self.state = "verifying"
-        self.interaction = None
-        self.read_from = self.output_end
+        self.phase = _VerifyingPhase()
+        self.read_from = self.output.end
         self.unread_since = now
         self._changed()
 
@@ -208,8 +320,7 @@ class _Flow:
             or interaction == self.interaction
         ):
             return False
-        self.state = "waiting"
-        self.interaction = interaction
+        self.phase = _WaitingPhase(interaction)
         self._changed()
         return True
 
@@ -218,38 +329,46 @@ class _Flow:
             expected_read_from is not None and self.read_from != expected_read_from
         ):
             return False
-        self.state = "waiting"
-        self.interaction = TerminalInteraction(columns=self.columns, rows=self.rows)
+        self.phase = _WaitingPhase(TerminalInteraction(columns=self.columns, rows=self.rows))
         self._changed()
         return True
 
     def resize_terminal(self, columns: int, rows: int) -> bool:
-        if self.finished:
+        if not isinstance(self.interaction, TerminalInteraction):
             return False
         self.columns, self.rows = columns, rows
-        self.interaction = TerminalInteraction(columns=columns, rows=rows)
+        self.phase = _WaitingPhase(TerminalInteraction(columns=columns, rows=rows))
         self._changed()
         return True
 
     def finish(self, state: Literal["succeeded", "cancelled"], now: float) -> bool:
         if self.finished:
             return False
-        self.state = state
-        self.interaction = None
-        self.finished_at = now
+        self.phase = _SucceededPhase(now) if state == "succeeded" else _CancelledPhase(now)
         self._changed()
         return True
 
     def fail(self, failure: LoginFailure, message: str, now: float) -> bool:
         if self.finished:
             return False
-        self.failure = failure
-        self.message = message
-        self.state = "failed"
-        self.interaction = None
-        self.finished_at = now
+        self.phase = _FailedPhase(failure=failure, message=message, finished_at=now)
         self._changed()
         return True
+
+    def snapshot(self) -> LoginFlow:
+        failure = self.phase.failure if isinstance(self.phase, _FailedPhase) else None
+        message = self.phase.message if isinstance(self.phase, _FailedPhase) else None
+        return LoginFlow(
+            id=self.id,
+            kind=self.kind,
+            state=self.phase.state,
+            interaction=self.interaction,
+            failure=failure,
+            message=message,
+            output_end=self.output.end,
+            started_at=self.started_at,
+            expires_at=self.expires_at,
+        )
 
 
 async def _wait(event: asyncio.Event, timeout: float | None) -> bool:
@@ -368,9 +487,9 @@ class LoginFlows:
         """Answer the waiting flow's interaction."""
         flow = self._flow(kind, login_id)
         terminal = flow.terminal
-        interaction = flow.interaction
-        if flow.state != "waiting" or terminal is None or interaction is None:
+        if terminal is None or not isinstance(flow.phase, _WaitingPhase):
             raise DomainError(ErrorCode.INVALID_STATE, "the sign-in is not waiting for an answer")
+        interaction = flow.phase.interaction
         if isinstance(interaction, CredentialsInteraction):
             names = [item.name for item in interaction.fields]
             if answer.input is not None or answer.columns is not None:
@@ -514,12 +633,7 @@ class LoginFlows:
             loop.call_soon_threadsafe(flow.ended.set)
 
     def _received(self, flow: _Flow, data: bytes) -> None:
-        flow.output += data
-        flow.output_end += len(data)
-        excess = len(flow.output) - self.policy.output_limit
-        if excess > 0:
-            del flow.output[:excess]
-            flow.output_start += excess
+        flow.output.append(data, limit=self.policy.output_limit)
         flow.wake()
 
     async def _watch(self, flow: _Flow, terminal: LoginTerminal) -> None:
@@ -568,7 +682,7 @@ class LoginFlows:
         """Why a CLI that ended left no usable login."""
         if flow.unsupported_login:
             return "unsupported_login"
-        if status not in (0, None) and b"No module named" in bytes(flow.output[-4096:]):
+        if status not in (0, None) and b"No module named" in flow.output.tail(4096):
             return "unsupported_image"
         return "no_login"
 
@@ -606,8 +720,7 @@ class LoginFlows:
             parsed_end = flow.output_end
             if parsed_end <= read_from:
                 continue
-            start = max(read_from - flow.output_start, 0)
-            text = plain_text(bytes(flow.output[start:]))[-self.policy.prompt_limit :]
+            text = plain_text(flow.output.slice_from(read_from))[-self.policy.prompt_limit :]
             try:
                 reading = await asyncio.to_thread(terminal.read_prompt, text)
             except Exception:  # noqa: BLE001 - a broken parse still allows terminal fallback
@@ -626,25 +739,15 @@ class LoginFlows:
     ) -> None:
         if flow.finished or flow.read_from != expected_read_from:
             return
-        typed = reading.get("input")
-        if isinstance(typed, str) and 0 < len(typed) <= 64 and typed not in flow.typed:
-            flow.typed.add(typed)
-            await self._type(flow, terminal, typed)
-        if reading.get("terminal") is True:
+        parsed = _PromptReading.parse(reading, kind=flow.kind)
+        if parsed.typed_input is not None and parsed.typed_input not in flow.typed:
+            flow.typed.add(parsed.typed_input)
+            await self._type(flow, terminal, parsed.typed_input)
+        if parsed.prompt == "terminal":
             flow.offer_terminal(expected_read_from=expected_read_from)
             return
-        raw = reading.get("interaction")
-        if raw is None:
-            return
-        try:
-            interaction = parse_login_interaction(raw)
-        except (ValidationError, TypeError, ValueError):
-            logger.warning("the %s image read an interaction that is not one", flow.kind.value)
-            return
-        if isinstance(interaction, TerminalInteraction):
-            flow.offer_terminal(expected_read_from=expected_read_from)
-        else:
-            flow.offer_interaction(interaction, expected_read_from=expected_read_from)
+        if parsed.prompt is not None:
+            flow.offer_interaction(parsed.prompt, expected_read_from=expected_read_from)
 
     async def _type(self, flow: _Flow, terminal: LoginTerminal, text: str) -> None:
         try:
@@ -677,25 +780,10 @@ class LoginFlows:
         return changed
 
     def _snapshot(self, flow: _Flow) -> LoginFlow:
-        return LoginFlow(
-            id=flow.id,
-            kind=flow.kind,
-            state=flow.state,
-            interaction=flow.interaction,
-            failure=flow.failure,
-            message=flow.message,
-            output_end=flow.output_end,
-            started_at=flow.started_at,
-            expires_at=flow.expires_at,
-        )
+        return flow.snapshot()
 
     def _page(self, flow: _Flow, after: int) -> LoginOutput:
-        offset = min(max(after, flow.output_start), flow.output_end)
-        start = offset - flow.output_start
-        data = bytes(flow.output[start : start + self.policy.output_page])
-        return LoginOutput(
-            offset=offset, end=offset + len(data), data=base64.b64encode(data).decode("ascii")
-        )
+        return flow.output.page(after, page_size=self.policy.output_page)
 
     def _flow(self, kind: HarnessKind, login_id: UUID) -> _Flow:
         self._forget_old(time.monotonic())

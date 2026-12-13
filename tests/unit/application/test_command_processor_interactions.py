@@ -133,7 +133,7 @@ async def test_event_pump_routes_interaction_request_through_broker(
 
     await runtime.start(conversation_id=cid, owner_id="owner")
     await processor.start("w1")
-    processor._ensure_pump(cid)
+    processor.ensure_pump(cid)
     iid = adapter.push_interaction(turn_id, envelope=envelope)
 
     for _ in range(50):
@@ -179,7 +179,9 @@ async def test_failed_interaction_persistence_bounds_retries_and_terminalizes_tu
     commit = AsyncMock(side_effect=DomainError(code, "interaction commit rejected"))
     monkeypatch.setattr(p, "commit_interaction_request", commit)
     await runtime.start(conversation_id=cid, owner_id="owner")
-    processor._running = True
+    from talktoharnesses.application.command_processor import _ProcessorRunning
+
+    processor._state = _ProcessorRunning()
     iid = adapter.push_interaction(turn_id)
 
     await asyncio.wait_for(processor._event_pump(cid), timeout=1)
@@ -242,7 +244,9 @@ async def test_ended_event_stream_marks_active_turn_outcome_unknown(
     )
     cid, turn_id, claimed_command = await _seed_running_with_deferred_submit(p)
     await runtime.start(conversation_id=cid, owner_id="owner")
-    processor._running = True
+    from talktoharnesses.application.command_processor import _ProcessorRunning
+
+    processor._state = _ProcessorRunning()
     message_id = uuid4()
     adapter._queue.put_nowait(
         AssistantMessageStartedPayload(turn_id=turn_id, message_id=message_id)
@@ -287,7 +291,9 @@ async def test_an_event_the_dispatcher_refuses_ends_the_pump_and_its_turn_once(
     processor = CommandProcessor(p, publisher, cast(RuntimeManager, runtime), clock=_now)
     cid, turn_id, deferred = await _seed_running_with_deferred_submit(p)
     await runtime.start(conversation_id=cid, owner_id="owner")
-    processor._running = True
+    from talktoharnesses.application.command_processor import _ProcessorRunning
+
+    processor._state = _ProcessorRunning()
     message_id = uuid4()
 
     def delta(text: str, sequence: int) -> AssistantMessageDeltaPayload:
@@ -336,7 +342,9 @@ async def test_the_pump_of_a_replaced_runtime_leaves_the_new_one_and_its_turn() 
     processor = CommandProcessor(p, publisher, cast(RuntimeManager, runtime), clock=_now)
     cid, _ = await _seed_running(p, worker_id="worker")
     await runtime.start(conversation_id=cid, owner_id="owner")
-    processor._running = True
+    from talktoharnesses.application.command_processor import _ProcessorRunning
+
+    processor._state = _ProcessorRunning()
     pump = asyncio.create_task(processor._event_pump(cid))
     await asyncio.sleep(0)
     await runtime.start(conversation_id=cid, owner_id="owner")
@@ -450,7 +458,7 @@ async def test_interrupt_flushes_pending_deltas_before_cancelling_interactions()
         return await p.commit_turn_batch(cid, base_version, pending_state, events, commands)
 
     batcher = DeltaBatcher(conversation_id=cid, flush=flush, interval_ms=60_000)
-    processor._batchers[cid] = batcher
+    processor._slot(cid).batcher = batcher
     await processor._on_harness_event(
         cid,
         AssistantMessageDeltaPayload(

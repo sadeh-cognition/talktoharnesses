@@ -17,11 +17,13 @@ import os
 import signal
 import sys
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal
 
 from tth_claude.shared.command_check import command_allowed
 
 logger = logging.getLogger(__name__)
+
+PermissionMode = Literal["default", "acceptEdits", "plan", "bypassPermissions"]
 
 RTK_HOOK_TIMEOUT_SECONDS = 2.0
 
@@ -86,20 +88,20 @@ async def rtk_updated_input(tool_input: dict[str, Any]) -> dict[str, Any] | None
 
 def build_pre_tool_use_hook(
     *,
-    yolo: bool,
+    permission_mode: PermissionMode = "default",
     sandbox_policy: bool = False,
     cwd: str = "/",
-    accept_edits: bool = False,
-    plan: bool = False,
     turn_active: Callable[[], bool] | None = None,
 ) -> Callable[..., Awaitable[dict[str, Any]]]:
-    """SDK ``PreToolUse`` hook: RTK-rewrite Bash and, unless yolo, force the broker ask.
+    """SDK ``PreToolUse`` hook: RTK-rewrite Bash and enforce the permission mode.
 
     A forced ask skips the CLI's own permission check, mode included, so under
-    ``accept_edits`` file edits are left to that check: it accepts them inside
+    ``acceptEdits`` file edits are left to that check: it accepts them inside
     the working directories and still asks, through ``can_use_tool``, elsewhere.
     Under ``plan`` the hook enforces the mode itself: every tool outside
-    ``PLAN_MODE_TOOLS`` is denied without asking, MCP tools included.
+    ``PLAN_MODE_TOOLS`` is denied without asking, MCP tools included. Under
+    ``bypassPermissions`` (yolo) the hook only rewrites Bash and enforces the
+    project command guard.
 
     While ``turn_active`` reports no turn, every tool is denied, in every
     mode: the CLI calls ``can_use_tool`` for neither yolo's tools nor
@@ -118,17 +120,20 @@ def build_pre_tool_use_hook(
             output["permissionDecision"] = "deny"
             output["permissionDecisionReason"] = "No turn is running; this tool call is not run."
             return {"hookSpecificOutput": output}
-        if plan and input_data.get("tool_name") not in PLAN_MODE_TOOLS:
+        tool_name = input_data.get("tool_name")
+        if permission_mode == "plan" and tool_name not in PLAN_MODE_TOOLS:
             output["permissionDecision"] = "deny"
             output["permissionDecisionReason"] = (
                 "Plan mode: this harness only reads and plans; it does not run commands "
                 "or change files."
             )
             return {"hookSpecificOutput": output}
-        if not yolo and not (accept_edits and input_data.get("tool_name") in FILE_EDIT_TOOLS):
+        if permission_mode != "bypassPermissions" and not (
+            permission_mode == "acceptEdits" and tool_name in FILE_EDIT_TOOLS
+        ):
             # Keep tool execution on the can_use_tool → answer_interaction path.
             output["permissionDecision"] = "ask"
-        if input_data.get("tool_name") == "Bash":
+        if tool_name == "Bash":
             tool_input = input_data.get("tool_input")
             if isinstance(tool_input, dict):
                 updated = await rtk_updated_input(tool_input)

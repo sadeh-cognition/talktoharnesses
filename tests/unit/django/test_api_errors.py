@@ -114,11 +114,11 @@ def test_not_found_and_auth_remain_stable() -> None:
         "message": "not found",
     }
 
-    owner = domain_error_response(
-        DomainError(ErrorCode.INVALID_STATE, "owner mismatch for conversation")
+    invalid = domain_error_response(
+        DomainError(ErrorCode.INVALID_STATE, "internal state not found")
     )
-    assert owner.status_code == 404
-    assert json.loads(owner.content)["message"] == "not found"
+    assert invalid.status_code == 422
+    assert json.loads(invalid.content)["code"] == ErrorCode.INVALID_STATE.value
 
 
 def test_worker_not_ready_is_a_retryable_503() -> None:
