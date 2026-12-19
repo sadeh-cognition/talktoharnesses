@@ -25,7 +25,7 @@ detail lives in:
 
 ## Install
 
-Requires Python 3.11+.
+Requires Python 3.12+.
 
 ```bash
 # Core library

@@ -29,8 +29,8 @@ deploy/build-splits.sh v1 claude muse  # some kinds, custom tag
 
 The script wraps `docker buildx bake` (`docker-bake.hcl` at the repo root, one
 matrix target per kind), which builds the requested kinds concurrently and
-always builds `tth-policy-gateway` with the same tag. The gateway requires
-Python 3.12 or newer; the proxy package still supports Python 3.11. Every
+always builds `tth-policy-gateway` with the same tag. Both the proxy and
+gateway require Python 3.12 or newer. Every
 `tth-<kind>/Dockerfile` and `.dockerignore` is rendered from one template by
 `scripts/render_dockerfiles.py` (the static gate runs it with `--check`), so
 edit the template, not the generated files. The shared instructions come first

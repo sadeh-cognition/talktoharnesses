@@ -3,12 +3,12 @@ name = "tth-opencode"
 version = "0.1.0"
 description = "opencode harness split service for talktoharnesses"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = "MIT"
 authors = [{ name = "talktoharnesses contributors" }]
 dependencies = [
     "tth-types",
-    "django>=5.2,<5.3",
+    "django>=6.1.4",
     "django-ninja",
     "uvicorn",
     "opentelemetry-sdk>=1,<2",

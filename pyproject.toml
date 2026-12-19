@@ -3,7 +3,7 @@ name = "talktoharnesses"
 version = "2026.8.5"
 description = "Unified coding-agent harness interface and optional Django app scaffold"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "talktoharnesses contributors" }]
@@ -17,7 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 django = [
-    "django>=5.2,<5.3",
+    "django>=6.1.4",
     "django-ninja",
     "loguru",
     "PyJWT>=2.8",
