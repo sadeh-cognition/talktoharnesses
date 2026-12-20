@@ -270,6 +270,7 @@ class SandboxConfig(BaseModel):
                 sandbox_auth.default_auth_file(environ, spec) if spec is not None else None
             ),
             optional=kind in self.credential_optional,
+            uses_native_credentials=HARNESS_SANDBOX_SPECS[kind].uses_native_credentials,
         )
 
     def resolved_auth_file(

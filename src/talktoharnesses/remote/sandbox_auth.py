@@ -91,6 +91,9 @@ class HostCredentials:
     default_auth_file: Path | None
     # The operator lets the kind start without any credential.
     optional: bool = False
+    # False for kinds whose provider credentials stay behind a host relay rather
+    # than entering the sandbox via a native login file or passthrough API key.
+    uses_native_credentials: bool = True
 
     @property
     def auth_file(self) -> str | None:
@@ -103,6 +106,8 @@ class HostCredentials:
         when the credential is optional: a path that is gone is reported, never
         quietly replaced by the key or by nothing.
         """
+        if not self.uses_native_credentials:
+            return None
         spec = AUTH_FILE_DEFAULTS.get(self.kind)
         if self.auth_file is not None:
             if Path(self.auth_file).is_file():

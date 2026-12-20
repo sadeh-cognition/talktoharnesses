@@ -16,6 +16,8 @@ from tth_harness.providers.base import ToolDefinition
 
 logger = logging.getLogger(__name__)
 
+MAX_MCP_OUTPUT_CHARS = 32_000
+
 
 @dataclass(frozen=True, slots=True)
 class BoundMcpTool:
@@ -142,6 +144,8 @@ class McpBridge:
             text = "\n".join(parts) if parts else json.dumps(result)
         else:
             text = json.dumps(result)
+        if len(text) > MAX_MCP_OUTPUT_CHARS:
+            text = text[:MAX_MCP_OUTPUT_CHARS] + "\n... (MCP output truncated)"
         return (not is_error), text
 
     def _request_headers(self, server_name: str, base_headers: dict[str, str]) -> dict[str, str]:
@@ -204,7 +208,7 @@ class McpBridge:
 
         content_type = response.headers.get("content-type", "")
         if "text/event-stream" in content_type:
-            payload = _parse_sse_jsonrpc(response.text)
+            payload = _parse_sse_jsonrpc(response.text, expected_id=req_id)
         else:
             payload = response.json()
         if not isinstance(payload, dict):
@@ -215,8 +219,8 @@ class McpBridge:
         return result if isinstance(result, dict) else {}
 
 
-def _parse_sse_jsonrpc(text: str) -> dict[str, Any]:
-    last: dict[str, Any] = {}
+def _parse_sse_jsonrpc(text: str, *, expected_id: int | None = None) -> dict[str, Any]:
+    fallback: dict[str, Any] = {}
     for line in text.splitlines():
         if not line.startswith("data:"):
             continue
@@ -227,6 +231,10 @@ def _parse_sse_jsonrpc(text: str) -> dict[str, Any]:
             parsed = json.loads(raw)
         except json.JSONDecodeError:
             continue
-        if isinstance(parsed, dict):
-            last = parsed
-    return last
+        if not isinstance(parsed, dict):
+            continue
+        if expected_id is not None and parsed.get("id") == expected_id:
+            return parsed
+        if "result" in parsed or "error" in parsed:
+            fallback = parsed
+    return fallback

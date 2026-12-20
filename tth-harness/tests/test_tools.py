@@ -250,3 +250,69 @@ async def test_tools_edge_cases_and_session_store_permissions(
     )
     mode = stat.S_IMODE((sessions_dir / "sess-perm.json").stat().st_mode)
     assert mode == 0o600
+
+
+@pytest.mark.asyncio
+async def test_glob_supports_double_star_and_read_file_validates_before_approval(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "root.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (tmp_path / "src" / "sub").mkdir()
+    (tmp_path / "src" / "sub" / "b.py").write_text("b = 1\n", encoding="utf-8")
+
+    approvals: list[object] = []
+
+    async def record_and_allow(payload: object) -> InteractionAnswer:
+        approvals.append(payload)
+        return InteractionAnswer(
+            interaction_id=payload.interaction_id,  # type: ignore[attr-defined]
+            decision=ApprovalDecision.ALLOW_ONCE,
+        )
+
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=False,
+        request_interaction=record_and_allow,
+    )
+
+    invalid_read = await executor.execute(
+        turn_id=uuid4(),
+        name="read_file",
+        arguments={"path": "root.py", "start_line": 0},
+    )
+    assert invalid_read.outcome == ToolOutcome.FAILURE
+    assert approvals == []
+
+    yolo_executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=True,
+        request_interaction=record_and_allow,
+    )
+    deep = await yolo_executor.execute(
+        turn_id=uuid4(),
+        name="glob",
+        arguments={"pattern": "**/*.py"},
+    )
+    assert deep.outcome == ToolOutcome.SUCCESS
+    assert deep.output.splitlines() == ["root.py", "src/a.py", "src/sub/b.py"]
+
+    shallow = await yolo_executor.execute(
+        turn_id=uuid4(),
+        name="glob",
+        arguments={"pattern": "src/*.py"},
+    )
+    assert shallow.outcome == ToolOutcome.SUCCESS
+    assert shallow.output.splitlines() == ["src/a.py"]
+
+    large_shell = await yolo_executor.execute(
+        turn_id=uuid4(),
+        name="run_shell",
+        arguments={"command": "python3 -c \"print('x' * 200000)\""},
+    )
+    assert large_shell.outcome == ToolOutcome.SUCCESS
+    assert large_shell.output.endswith("... (output truncated)")
+    assert len(large_shell.output) <= 32_100

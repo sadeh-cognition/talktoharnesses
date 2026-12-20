@@ -120,11 +120,17 @@ def test_provider_configs_do_not_collide_with_sandbox_auth_or_managed_logins(
         {},
     )
 
-    # Host credentials must NOT pick up providers.json as a native sandbox login file.
+    # Host credentials must NOT pick up providers.json as a native sandbox login file,
+    # and explicitly clearing TTH_SANDBOX_CREDENTIAL_OPTIONAL must not block tth-harness.
     credentials = config.host_credentials(HarnessKind.HARNESS, {})
     assert credentials.auth_file is None
     assert credentials.api_keys == {}
     assert credentials.problem() is None
+    strict_config = SandboxConfig.from_env(
+        {"TTH_LOGIN_DIR": str(tmp_path / "logins"), "TTH_SANDBOX_CREDENTIAL_OPTIONAL": ""}
+    )
+    assert strict_config.credential_optional == frozenset()
+    assert strict_config.host_credentials(HarnessKind.HARNESS, {}).problem() is None
 
     # ManagedLogins.take must not wipe providers.json.
     managed = config.managed_logins()
@@ -186,9 +192,7 @@ async def _call_asgi(
     status = int(start["status"])
     raw_headers: list[tuple[bytes, bytes]] = list(start.get("headers") or ())
     resp_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in raw_headers}
-    chunks = [
-        bytes(msg.get("body") or b"") for msg in sent if msg["type"] == "http.response.body"
-    ]
+    chunks = [bytes(msg.get("body") or b"") for msg in sent if msg["type"] == "http.response.body"]
     return status, resp_headers, b"".join(chunks)
 
 

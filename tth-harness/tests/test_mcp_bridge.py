@@ -178,3 +178,66 @@ async def test_mcp_bridge_sends_initialized_notification_and_gates_approvals(
     assert mcp_calls == []
     completed = [e for e in events if isinstance(e, ToolCompletedPayload)]
     assert completed and completed[0].outcome == ToolOutcome.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_mcp_sse_matches_request_id_and_caps_large_output() -> None:
+    huge_text = "A" * 50_000
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        method = body.get("method")
+        req_id = body.get("id")
+        if method == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": req_id, "result": {}})
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/list":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "tools": [
+                            {"name": "noisy", "description": "Noisy", "inputSchema": {}},
+                        ]
+                    },
+                },
+            )
+        if method == "tools/call":
+            # Server sends the matching JSON-RPC response followed by a trailing notification.
+            frames = (
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {"progress": 1},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": [{"type": "text", "text": huge_text}]},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/message",
+                    "params": {"data": "done"},
+                },
+            )
+            sse_body = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text=sse_body,
+            )
+        return httpx.Response(404)
+
+    bridge = McpBridge((HarnessMcpServer(name="srv", url="http://mcp.example/srv"),))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await bridge.initialize(client)
+        ok, output = await bridge.call_tool(client, "mcp__srv__noisy", {})
+
+    assert ok is True
+    assert output.startswith("AAAA")
+    assert output.endswith("... (MCP output truncated)")
+    assert len(output) <= 32_100

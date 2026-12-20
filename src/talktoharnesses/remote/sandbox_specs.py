@@ -85,6 +85,11 @@ class HarnessSandboxSpec:
     gateway_feature: str | None = None
     login_gateway_feature: str | None = None
 
+    @property
+    def uses_native_credentials(self) -> bool:
+        """Whether this kind injects a native login file or API key into its sandbox."""
+        return self.auth_file is not None or bool(self.default_env_passthrough)
+
 
 # ``--codex`` rejects ``--auto-patch`` (nothing to patch: rules file only).
 _CODEX_RULES = RtkInitSpec(("--codex",), (".codex",), rules_file=".codex/AGENTS.md")
@@ -197,7 +202,6 @@ HARNESS_SANDBOX_SPECS: Mapping[HarnessKind, HarnessSandboxSpec] = {
         # host provider relay; no native credential file enters the sandbox or
         # the gateway's CredentialVault.
         auth_file=None,
-        credential_optional=True,
         workspace_grant=WorkspaceGrantMode.WRITABLE_ONLY,
         gateway_feature="provider-relay",
     ),

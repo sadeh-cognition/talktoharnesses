@@ -94,10 +94,27 @@ async def run_turn(
     emitted_assistant_message = False
     committed_any_step = False
     pending_tool_calls: list[ToolCall] = []
+    streamed_message: StreamedMessage | None = None
+    streamed_reasoning: StreamedReasoning | None = None
+    reported_model = f"{provider.id}/{raw_model}"
 
     def emit_all(events: Sequence[HarnessEvent]) -> None:
         for ev in events:
             emit(ev)
+
+    def close_open_streams() -> str:
+        nonlocal streamed_reasoning, streamed_message, emitted_assistant_message
+        if streamed_reasoning is not None:
+            emit_all(streamed_reasoning.complete())
+            streamed_reasoning = None
+        full_text = ""
+        if streamed_message is not None:
+            streamed_message.model = reported_model
+            emit_all(streamed_message.complete())
+            emitted_assistant_message = True
+            full_text = streamed_message.text
+            streamed_message = None
+        return full_text
 
     def repair_transcript(reason: str) -> None:
         """Keep ``messages`` protocol-valid after an interruption or error."""
@@ -123,8 +140,9 @@ async def run_turn(
         max_steps = MAX_TOOL_ITERATIONS if mode == "code" else 1
         completed_cleanly = False
         for _iteration in range(max_steps):
-            streamed_message: StreamedMessage | None = None
-            streamed_reasoning: StreamedReasoning | None = None
+            streamed_message = None
+            streamed_reasoning = None
+            reported_model = f"{provider.id}/{raw_model}"
             finished = CompletionFinished()
 
             async for event in provider.stream_completion(
@@ -158,17 +176,10 @@ async def run_turn(
                     )
                 elif isinstance(event, CompletionFinished):
                     finished = event
+                    if finished.model:
+                        reported_model = f"{provider.id}/{finished.model}"
 
-            if streamed_reasoning is not None:
-                emit_all(streamed_reasoning.complete())
-
-            reported_model = f"{provider.id}/{finished.model or raw_model}"
-            full_text = ""
-            if streamed_message is not None:
-                streamed_message.model = reported_model
-                emit_all(streamed_message.complete())
-                emitted_assistant_message = True
-                full_text = streamed_message.text
+            full_text = close_open_streams()
 
             has_tool_calls = bool(finished.tool_calls) and mode == "code"
             if full_text or has_tool_calls:
@@ -240,10 +251,12 @@ async def run_turn(
     except asyncio.CancelledError:
         if tool_executor is not None:
             tool_executor.terminate_processes()
+        close_open_streams()
         repair_transcript("Tool execution interrupted.")
         on_save()
         emit(TurnInterruptedPayload(turn_id=turn_id, reason="interrupted"))
     except DomainError as exc:
+        close_open_streams()
         repair_transcript("Tool execution aborted due to error.")
         on_save()
         emit(
@@ -254,6 +267,7 @@ async def run_turn(
             )
         )
     except Exception as exc:
+        close_open_streams()
         repair_transcript("Tool execution aborted due to error.")
         on_save()
         emit(
@@ -311,44 +325,66 @@ async def _execute_tool_call(
         )
         return message
 
-    if mcp_bridge is not None and mcp_bridge.has_tool(tool_call.name):
-        approved = await tool_executor.require_mcp_approval(
-            turn_id=turn_id,
-            tool_name=tool_call.name,
-            summary=f"Call MCP tool {tool_call.name}",
-            redaction_patterns=redaction_patterns,
-        )
-        if not approved:
-            message = "Permission denied to call MCP tool."
+    try:
+        if mcp_bridge is not None and mcp_bridge.has_tool(tool_call.name):
+            approved = await tool_executor.require_mcp_approval(
+                turn_id=turn_id,
+                tool_name=tool_call.name,
+                summary=f"Call MCP tool {tool_call.name}",
+                redaction_patterns=redaction_patterns,
+            )
+            if not approved:
+                message = "Permission denied to call MCP tool."
+                emit(
+                    ToolCompletedPayload(
+                        turn_id=turn_id,
+                        tool_id=tool_id,
+                        tool_name=tool_call.name,
+                        outcome=ToolOutcome.CANCELLED,
+                        output_tail=message,
+                    )
+                )
+                return message
+            ok, output = await mcp_bridge.call_tool(client, tool_call.name, tool_call.arguments)
+            outcome = ToolOutcome.SUCCESS if ok else ToolOutcome.FAILURE
             emit(
                 ToolCompletedPayload(
                     turn_id=turn_id,
                     tool_id=tool_id,
                     tool_name=tool_call.name,
-                    outcome=ToolOutcome.CANCELLED,
-                    output_tail=message,
+                    outcome=outcome,
+                    output_tail=limit_tool_output_tail(redact(output, redaction_patterns)),
                 )
             )
-            return message
-        ok, output = await mcp_bridge.call_tool(client, tool_call.name, tool_call.arguments)
-        outcome = ToolOutcome.SUCCESS if ok else ToolOutcome.FAILURE
+            return output
+
+        result = await tool_executor.execute(
+            turn_id=turn_id,
+            name=tool_call.name,
+            arguments=tool_call.arguments,
+            redaction_patterns=redaction_patterns,
+        )
+    except asyncio.CancelledError:
         emit(
             ToolCompletedPayload(
                 turn_id=turn_id,
                 tool_id=tool_id,
                 tool_name=tool_call.name,
-                outcome=outcome,
-                output_tail=limit_tool_output_tail(redact(output, redaction_patterns)),
+                outcome=ToolOutcome.CANCELLED,
+                output_tail="Tool execution interrupted.",
             )
         )
-        return output
-
-    result = await tool_executor.execute(
-        turn_id=turn_id,
-        name=tool_call.name,
-        arguments=tool_call.arguments,
-        redaction_patterns=redaction_patterns,
-    )
+        raise
+    except Exception as exc:
+        emit(
+            ToolFailedPayload(
+                turn_id=turn_id,
+                tool_id=tool_id,
+                tool_name=tool_call.name,
+                message=redact(str(exc) or type(exc).__name__, redaction_patterns),
+            )
+        )
+        raise
     emit(
         ToolCompletedPayload(
             turn_id=turn_id,

@@ -15,7 +15,7 @@ from tth_types.adapter import (
     StartSessionRequest,
     TurnRequest,
 )
-from tth_types.enums import ApprovalDecision, HarnessKind
+from tth_types.enums import ApprovalDecision, HarnessKind, ToolOutcome
 from tth_types.events import (
     AssistantMessageCompletedPayload,
     AssistantMessageDeltaPayload,
@@ -711,3 +711,135 @@ async def test_stale_steer_is_drained_and_does_not_leak_to_next_turn(tmp_path: P
         )
     assert len(seen_bodies) == 1
     assert "stale steer" not in json.dumps(seen_bodies[0])
+
+
+@pytest.mark.asyncio
+async def test_mid_stream_error_completes_open_message_and_reasoning_before_turn_failed(
+    tmp_path: Path,
+) -> None:
+    provider = OpenAICompatProvider(
+        HARNESS_PROVIDER_DEFINITIONS["openai"],
+        "http://tth-gateway.invalid:8080/__tth/provider",
+    )
+    secret = "sk-midstream-secret-999"
+    sse_payload = _sse(
+        {"model": "gpt-4.1-mini", "choices": [{"delta": {"reasoning_content": "thinking..."}}]},
+        {"model": "gpt-4.1-mini", "choices": [{"delta": {"content": f"partial {secret} end"}}]},
+        {"error": {"type": "server_error", "message": "upstream dropped"}},
+    )
+    events: list[object] = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=sse_payload))
+    ) as client:
+        await run_turn(
+            client=client,
+            provider=provider,
+            raw_model="gpt-4.1-mini",
+            mode="model",
+            effort=None,
+            service_tier=None,
+            turn_id=uuid4(),
+            prompt="hi",
+            messages=[],
+            working_directory=tmp_path,
+            tool_executor=None,
+            mcp_bridge=None,
+            steer_queue=asyncio.Queue(),
+            emit=events.append,
+            on_save=lambda: None,
+            redaction_patterns=(secret,),
+        )
+
+    assert all(isinstance(e, _DISPATCHABLE_ADAPTER_EVENTS) for e in events)
+    reasoning_done_idx = next(
+        i for i, e in enumerate(events) if isinstance(e, ReasoningCompletedPayload)
+    )
+    msg_done_idx = next(
+        i for i, e in enumerate(events) if isinstance(e, AssistantMessageCompletedPayload)
+    )
+    failed_idx = next(i for i, e in enumerate(events) if isinstance(e, TurnFailedPayload))
+    assert reasoning_done_idx < msg_done_idx < failed_idx
+    msg_done = events[msg_done_idx]
+    assert isinstance(msg_done, AssistantMessageCompletedPayload)
+    assert "partial" in msg_done.text
+    assert "end" in msg_done.text
+    assert secret not in msg_done.text
+
+
+@pytest.mark.asyncio
+async def test_interrupted_tool_emits_cancelled_completion_before_turn_interrupted(
+    tmp_path: Path,
+) -> None:
+    provider = OpenAICompatProvider(
+        HARNESS_PROVIDER_DEFINITIONS["openai"],
+        "http://tth-gateway.invalid:8080/__tth/provider",
+    )
+    sse_payload = _sse(
+        {
+            "model": "gpt-4.1-mini",
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_wait",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": "a.txt"}),
+                                },
+                            }
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        }
+    )
+    approval_started = asyncio.Event()
+
+    async def wait_forever(_payload: object) -> InteractionAnswer:
+        approval_started.set()
+        await asyncio.Future()
+        raise AssertionError("unreachable")
+
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=False,
+        request_interaction=wait_forever,
+    )
+    events: list[object] = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=sse_payload))
+    ) as client:
+        task = asyncio.create_task(
+            run_turn(
+                client=client,
+                provider=provider,
+                raw_model="gpt-4.1-mini",
+                mode="code",
+                effort=None,
+                service_tier=None,
+                turn_id=uuid4(),
+                prompt="read a.txt",
+                messages=[],
+                working_directory=tmp_path,
+                tool_executor=executor,
+                mcp_bridge=None,
+                steer_queue=asyncio.Queue(),
+                emit=events.append,
+                on_save=lambda: None,
+            )
+        )
+        await approval_started.wait()
+        task.cancel()
+        await task
+
+    assert all(isinstance(e, _DISPATCHABLE_ADAPTER_EVENTS) for e in events)
+    tool_done_idx = next(i for i, e in enumerate(events) if isinstance(e, ToolCompletedPayload))
+    interrupted_idx = next(i for i, e in enumerate(events) if isinstance(e, TurnInterruptedPayload))
+    assert tool_done_idx < interrupted_idx
+    tool_done = events[tool_done_idx]
+    assert isinstance(tool_done, ToolCompletedPayload)
+    assert tool_done.outcome == ToolOutcome.CANCELLED

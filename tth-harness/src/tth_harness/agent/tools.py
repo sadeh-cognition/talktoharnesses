@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import fnmatch
+import functools
 import math
 import os
 import re
@@ -34,10 +34,12 @@ from tth_harness.shared.redaction import redact
 
 MAX_READ_BYTES = 256 * 1024
 MAX_OUTPUT_CHARS = 32_000
+MAX_CAPTURE_BYTES = MAX_OUTPUT_CHARS * 4
 DEFAULT_SHELL_TIMEOUT = 120.0
 MAX_SHELL_TIMEOUT = 600.0
 DEFAULT_GREP_TIMEOUT = 30.0
 _IGNORED_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__"})
+_STREAM_CHUNK_BYTES = 8192
 
 RequestInteraction = Callable[[InteractionRequestedPayload], Awaitable[InteractionAnswer]]
 
@@ -162,6 +164,7 @@ class _SubprocessResult:
     stderr: bytes
     exit_code: int
     timed_out: bool = False
+    truncated: bool = False
 
 
 def _parse_positive_int(raw: Any, name: str) -> tuple[int | None, str | None]:
@@ -170,6 +173,138 @@ def _parse_positive_int(raw: Any, name: str) -> tuple[int | None, str | None]:
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
         return None, f"{name} must be a positive integer."
     return raw, None
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_glob_pattern(pattern: str) -> tuple[re.Pattern[str], bool]:
+    """Compile a POSIX glob supporting ``**`` directory wildcards.
+
+    Returns ``(regex, has_slash)``. Patterns without ``/`` match the basename
+    so ``*.py`` finds nested files; patterns containing ``/`` match the whole
+    relative path so ``src/*.py`` stays single-level while ``**/*.py`` matches
+    both top-level and nested files.
+    """
+    normalized = pattern.replace("\\", "/")
+    has_slash = "/" in normalized
+    parts: list[str] = ["^"]
+    i = 0
+    length = len(normalized)
+    while i < length:
+        if normalized.startswith("**/", i):
+            parts.append("(?:.+/)?")
+            i += 3
+        elif normalized.startswith("**", i):
+            parts.append(".*")
+            i += 2
+        elif normalized[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif normalized[i] == "?":
+            parts.append("[^/]")
+            i += 1
+        elif normalized[i] == "[":
+            close = normalized.find("]", i + 1)
+            if close == -1:
+                parts.append(r"\[")
+                i += 1
+            else:
+                body = normalized[i + 1 : close]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                parts.append(f"[{body}]")
+                i = close + 1
+        else:
+            parts.append(re.escape(normalized[i]))
+            i += 1
+    parts.append("$")
+    return re.compile("".join(parts)), has_slash
+
+
+def _glob_matches(rel: str, pattern: str) -> bool:
+    regex, has_slash = _compile_glob_pattern(pattern)
+    if has_slash:
+        return regex.match(rel) is not None
+    basename = rel.rsplit("/", 1)[-1]
+    return regex.match(rel) is not None or regex.match(basename) is not None
+
+
+def _walk_glob(base: Path, pattern: str) -> list[str]:
+    matches: list[str] = []
+    for root, dirs, files in os.walk(base):
+        dirs[:] = [d for d in dirs if d not in _IGNORED_DIRS]
+        for filename in files:
+            full = Path(root) / filename
+            rel = full.relative_to(base).as_posix()
+            if _glob_matches(rel, pattern):
+                matches.append(rel)
+                if len(matches) >= 500:
+                    break
+        if len(matches) >= 500:
+            break
+    matches.sort()
+    return matches
+
+
+def _python_grep(target: Path, regex: re.Pattern[str]) -> list[str]:
+    hits: list[str] = []
+    if target.is_file():
+        candidate_files = [target]
+    else:
+        candidate_files = []
+        for root, dirs, files in os.walk(target):
+            dirs[:] = [d for d in dirs if d not in _IGNORED_DIRS]
+            for filename in files:
+                candidate_files.append(Path(root) / filename)
+    for file_path in candidate_files:
+        if not file_path.is_file():
+            continue
+        try:
+            with file_path.open("rb") as stream:
+                raw = stream.read(MAX_READ_BYTES)
+        except OSError:
+            continue
+        content = raw.decode("utf-8", errors="ignore")
+        for idx, line in enumerate(content.splitlines(), start=1):
+            if regex.search(line):
+                hits.append(f"{file_path}:{idx}:{line}")
+                if len(hits) >= 200:
+                    break
+        if len(hits) >= 200:
+            break
+    return hits
+
+
+async def _read_stream_capped(
+    stream: asyncio.StreamReader | None,
+    limit: int,
+    *,
+    stop_event: asyncio.Event | None = None,
+) -> tuple[bytes, bool]:
+    """Read from ``stream`` retaining at most ``limit`` bytes in memory.
+
+    When ``stop_event`` is supplied, exceeding ``limit`` sets it and stops
+    reading immediately so the caller can terminate the producer; otherwise
+    excess bytes are drained and discarded so the child can exit cleanly.
+    """
+    if stream is None:
+        return b"", False
+    captured = bytearray()
+    truncated = False
+    while True:
+        chunk = await stream.read(_STREAM_CHUNK_BYTES)
+        if not chunk:
+            break
+        remaining = limit - len(captured)
+        if remaining > 0:
+            captured.extend(chunk[:remaining])
+            if len(chunk) > remaining:
+                truncated = True
+        else:
+            truncated = True
+        if truncated and stop_event is not None:
+            stop_event.set()
+            break
+    return bytes(captured), truncated
 
 
 class ToolExecutor:
@@ -209,6 +344,7 @@ class ToolExecutor:
         *,
         cwd: Path | None = None,
         timeout: float,
+        stop_on_limit: bool = False,
     ) -> _SubprocessResult:
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -218,12 +354,51 @@ class ToolExecutor:
             start_new_session=True,
         )
         self._active_processes.add(proc)
+        stop_event = asyncio.Event() if stop_on_limit else None
+
+        async def _collect() -> tuple[bytes, bytes, bool]:
+            stdout_task = asyncio.create_task(
+                _read_stream_capped(proc.stdout, MAX_CAPTURE_BYTES, stop_event=stop_event)
+            )
+            stderr_task = asyncio.create_task(
+                _read_stream_capped(proc.stderr, MAX_CAPTURE_BYTES, stop_event=stop_event)
+            )
+            try:
+                if stop_event is not None:
+                    stopper = asyncio.create_task(stop_event.wait())
+                    both = asyncio.gather(stdout_task, stderr_task)
+                    done, pending = await asyncio.wait(
+                        {both, stopper}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for task in pending:
+                        task.cancel()
+                    if stopper in done and stop_event.is_set():
+                        self._kill_process_tree(proc)
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await stopper
+                    (stdout_b, out_trunc), (stderr_b, err_trunc) = await asyncio.gather(
+                        stdout_task, stderr_task
+                    )
+                else:
+                    (stdout_b, out_trunc), (stderr_b, err_trunc) = await asyncio.gather(
+                        stdout_task, stderr_task
+                    )
+            except BaseException:
+                stdout_task.cancel()
+                stderr_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+                raise
+            await proc.wait()
+            return stdout_b, stderr_b, out_trunc or err_trunc
+
         try:
             try:
-                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+                stdout_b, stderr_b, truncated = await asyncio.wait_for(_collect(), timeout=timeout)
             except TimeoutError:
                 self._kill_process_tree(proc)
-                await proc.communicate()
+                with contextlib.suppress(BaseException):
+                    await proc.wait()
                 return _SubprocessResult(stdout=b"", stderr=b"", exit_code=-1, timed_out=True)
             except BaseException:
                 self._kill_process_tree(proc)
@@ -234,6 +409,7 @@ class ToolExecutor:
                 stdout=stdout_b,
                 stderr=stderr_b,
                 exit_code=proc.returncode if proc.returncode is not None else -1,
+                truncated=truncated,
             )
         finally:
             self._active_processes.discard(proc)
@@ -358,6 +534,12 @@ class ToolExecutor:
         raw_path = args.get("path")
         if not isinstance(raw_path, str) or not raw_path.strip():
             return ToolExecutionResult(ToolOutcome.FAILURE, "read_file requires a non-empty path.")
+        start_val, start_err = _parse_positive_int(args.get("start_line"), "start_line")
+        if start_err is not None:
+            return ToolExecutionResult(ToolOutcome.FAILURE, start_err)
+        end_val, end_err = _parse_positive_int(args.get("end_line"), "end_line")
+        if end_err is not None:
+            return ToolExecutionResult(ToolOutcome.FAILURE, end_err)
         path = self._resolve_path(raw_path)
         approved = await self._require_approval(
             turn_id=turn_id,
@@ -381,12 +563,6 @@ class ToolExecutor:
         truncated = len(raw) > MAX_READ_BYTES
         text = raw[:MAX_READ_BYTES].decode("utf-8", errors="replace")
         lines = text.splitlines()
-        start_val, start_err = _parse_positive_int(args.get("start_line"), "start_line")
-        if start_err is not None:
-            return ToolExecutionResult(ToolOutcome.FAILURE, start_err)
-        end_val, end_err = _parse_positive_int(args.get("end_line"), "end_line")
-        if end_err is not None:
-            return ToolExecutionResult(ToolOutcome.FAILURE, end_err)
         start = start_val or 1
         end = end_val if end_val is not None and end_val >= start else len(lines)
         selected = lines[start - 1 : end]
@@ -523,19 +699,7 @@ class ToolExecutor:
             return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to list files.")
         if not base.is_dir():
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Directory not found: {base}")
-        matches: list[str] = []
-        for root, dirs, files in os.walk(base):
-            dirs[:] = [d for d in dirs if d not in _IGNORED_DIRS]
-            for filename in files:
-                full = Path(root) / filename
-                rel = full.relative_to(base).as_posix()
-                if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(filename, pattern):
-                    matches.append(rel)
-                    if len(matches) >= 500:
-                        break
-            if len(matches) >= 500:
-                break
-        matches.sort()
+        matches = await asyncio.to_thread(_walk_glob, base, pattern)
         return ToolExecutionResult(
             ToolOutcome.SUCCESS, "\n".join(matches) if matches else "(no matches)"
         )
@@ -576,6 +740,7 @@ class ToolExecutor:
                     str(target),
                 ),
                 timeout=DEFAULT_GREP_TIMEOUT,
+                stop_on_limit=True,
             )
             if proc_result.timed_out:
                 return ToolExecutionResult(
@@ -583,44 +748,22 @@ class ToolExecutor:
                     f"Search timed out after {DEFAULT_GREP_TIMEOUT:.0f}s.",
                 )
             output = proc_result.stdout.decode("utf-8", errors="replace")
-            if proc_result.exit_code == 2:
+            if proc_result.exit_code == 2 and not proc_result.truncated:
                 return ToolExecutionResult(
                     ToolOutcome.FAILURE,
                     proc_result.stderr.decode("utf-8", errors="replace").strip(),
                 )
+            if len(output) > MAX_OUTPUT_CHARS or proc_result.truncated:
+                output = output[:MAX_OUTPUT_CHARS] + "\n... (output truncated)"
             return ToolExecutionResult(
                 ToolOutcome.SUCCESS,
-                output[:MAX_OUTPUT_CHARS] if output else "(no matches)",
+                output if output else "(no matches)",
             )
         try:
             regex = re.compile(pattern)
         except re.error as exc:
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Invalid regex: {exc}")
-        hits: list[str] = []
-        if target.is_file():
-            candidate_files = [target]
-        else:
-            candidate_files = []
-            for root, dirs, files in os.walk(target):
-                dirs[:] = [d for d in dirs if d not in _IGNORED_DIRS]
-                for filename in files:
-                    candidate_files.append(Path(root) / filename)
-        for file_path in candidate_files:
-            if not file_path.is_file():
-                continue
-            try:
-                with file_path.open("rb") as stream:
-                    raw = stream.read(MAX_READ_BYTES)
-            except OSError:
-                continue
-            content = raw.decode("utf-8", errors="ignore")
-            for idx, line in enumerate(content.splitlines(), start=1):
-                if regex.search(line):
-                    hits.append(f"{file_path}:{idx}:{line}")
-                    if len(hits) >= 200:
-                        break
-            if len(hits) >= 200:
-                break
+        hits = await asyncio.to_thread(_python_grep, target, regex)
         return ToolExecutionResult(
             ToolOutcome.SUCCESS, "\n".join(hits)[:MAX_OUTPUT_CHARS] if hits else "(no matches)"
         )
@@ -687,7 +830,8 @@ class ToolExecutor:
         combined = stdout
         if stderr:
             combined = f"{stdout}\n[stderr]\n{stderr}" if stdout else stderr
-        combined = combined[:MAX_OUTPUT_CHARS]
+        if len(combined) > MAX_OUTPUT_CHARS or proc_result.truncated:
+            combined = combined[:MAX_OUTPUT_CHARS] + "\n... (output truncated)"
         outcome = ToolOutcome.SUCCESS if exit_code == 0 else ToolOutcome.FAILURE
         return ToolExecutionResult(
             outcome, combined or f"(exited {exit_code})", exit_status=exit_code
