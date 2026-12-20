@@ -76,7 +76,7 @@ class HarnessSandboxSpec:
 
     default_port: int
     default_env_passthrough: tuple[str, ...]
-    auth_file: AuthFileSpec
+    auth_file: AuthFileSpec | None = None
     credential_optional: bool = False
     rtk_init: RtkInitSpec | None = None
     workspace_grant: WorkspaceGrantMode = WorkspaceGrantMode.NONE
@@ -189,6 +189,17 @@ HARNESS_SANDBOX_SPECS: Mapping[HarnessKind, HarnessSandboxSpec] = {
         # agy reads ~/.gemini/GEMINI.md as its global rules.
         rtk_init=RtkInitSpec(("--codex",), (".codex", ".gemini"), rules_file=".gemini/GEMINI.md"),
         gateway_feature=f"kind-{HarnessKind.ANTIGRAVITY.value}",
+    ),
+    HarnessKind.HARNESS: HarnessSandboxSpec(
+        default_port=8119,
+        default_env_passthrough=(),
+        # tth-harness reaches local and cloud providers exclusively through the
+        # host provider relay; no native credential file enters the sandbox or
+        # the gateway's CredentialVault.
+        auth_file=None,
+        credential_optional=True,
+        workspace_grant=WorkspaceGrantMode.WRITABLE_ONLY,
+        gateway_feature="provider-relay",
     ),
 }
 assert set(HARNESS_SANDBOX_SPECS) == set(HarnessKind), (

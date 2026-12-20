@@ -40,6 +40,7 @@ from talktoharnesses.domain.enums import ErrorCode
 from talktoharnesses.domain.errors import DomainError
 from talktoharnesses.remote.login_containers import DockerLoginContainers
 from talktoharnesses.remote.login_flows import LoginFlows
+from talktoharnesses.remote.provider_configs import HostProviderConfigs
 from talktoharnesses.remote.registry import build_remote_adapter_registry, running_sandbox_adapter
 from talktoharnesses.remote.sandbox import (
     SandboxConfig,
@@ -131,6 +132,7 @@ def _build_components() -> _Components:
         prepare_sandbox=sandboxes.prepare,
         credentials=sandboxes.credentials,
         provider_logins=logins,
+        provider_configs=HostProviderConfigs(config),
     )
     return _Components(service, ScopeReaper(sandboxes, ScopeReaperPolicy.from_env()), logins)
 

@@ -3,6 +3,7 @@ import json
 import os
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -154,14 +155,15 @@ async def test_unreachable_upstream_is_a_gateway_error(tmp_path: Path) -> None:
 async def test_relay_serves_the_sandbox_socket_once_per_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(mcp_relay, "_relays", {})
+    relays: dict[Path, Any] = {}
+    monkeypatch.setattr(mcp_relay._registry, "_relays", relays)
     # Sandbox state paths can exceed the Unix socket address limit.
     state = tmp_path / ("s" * 90)
     state.mkdir()
     ensure_mcp_relay(state)
-    thread = mcp_relay._relays[state.resolve()].thread
+    thread = relays[state.resolve()].thread
     ensure_mcp_relay(state)
-    assert mcp_relay._relays[state.resolve()].thread is thread
+    assert relays[state.resolve()].thread is thread
     socket_path = state / SOCKET_FILE
     assert socket_path.stat().st_mode & 0o777 == 0o600
     directory = os.open(state, os.O_RDONLY)
@@ -184,4 +186,4 @@ async def test_relay_serves_the_sandbox_socket_once_per_state(
     await asyncio.to_thread(stop_mcp_relay, state)
     assert not thread.is_alive()
     assert not socket_path.exists()
-    assert mcp_relay._relays == {}
+    assert relays == {}

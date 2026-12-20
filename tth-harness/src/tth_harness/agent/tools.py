@@ -1,0 +1,663 @@
+"""Workspace-scoped coding-agent tools with approval and command-guard enforcement."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import fnmatch
+import os
+import re
+import shutil
+import signal
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+from tth_types.enums import ApprovalDecision, FileOperation, InteractionKind, ToolOutcome
+from tth_types.events import (
+    CommandExitedPayload,
+    CommandOutputPayload,
+    CommandRequestedPayload,
+    FileChangeAppliedPayload,
+    FileChangeProposedPayload,
+    HarnessEvent,
+    InteractionRequestedPayload,
+)
+from tth_types.harness import (
+    ApprovalRequestPayload,
+    CommandApprovalAction,
+    FileApprovalAction,
+    InteractionAnswer,
+    StructuredQuestionPayload,
+    WorkspaceGrant,
+)
+
+from tth_harness.providers.base import ToolDefinition
+from tth_harness.shared.command_check import command_allowed, command_check_url
+from tth_harness.shared.questions import canonical_answer_values, canonical_questions
+
+MAX_READ_BYTES = 256 * 1024
+MAX_OUTPUT_CHARS = 32_000
+DEFAULT_SHELL_TIMEOUT = 120.0
+
+EmitEvent = Callable[[HarnessEvent], None]
+RequestInteraction = Callable[[InteractionRequestedPayload], Awaitable[InteractionAnswer]]
+
+
+BUILTIN_TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
+    ToolDefinition(
+        name="read_file",
+        description=(
+            "Read text contents of a file, optionally specifying 1-based start_line and end_line."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "File path (relative to working directory or absolute).",
+                },
+                "start_line": {"type": "integer", "minimum": 1},
+                "end_line": {"type": "integer", "minimum": 1},
+            },
+            "required": ["path"],
+        },
+    ),
+    ToolDefinition(
+        name="write_file",
+        description="Create or overwrite a file inside the writable workspace.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+            },
+            "required": ["path", "content"],
+        },
+    ),
+    ToolDefinition(
+        name="edit_file",
+        description="Replace an exact occurrence of old_text with new_text in a writable file.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "old_text": {"type": "string"},
+                "new_text": {"type": "string"},
+                "replace_all": {"type": "boolean"},
+            },
+            "required": ["path", "old_text", "new_text"],
+        },
+    ),
+    ToolDefinition(
+        name="glob",
+        description="Find files matching a glob pattern under a directory.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Glob pattern such as '**/*.py'."},
+                "path": {
+                    "type": "string",
+                    "description": "Base directory (default: working directory).",
+                },
+            },
+            "required": ["pattern"],
+        },
+    ),
+    ToolDefinition(
+        name="grep",
+        description="Search file contents using a regular expression.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string"},
+                "path": {
+                    "type": "string",
+                    "description": "File or directory to search (default: working directory).",
+                },
+            },
+            "required": ["pattern"],
+        },
+    ),
+    ToolDefinition(
+        name="run_shell",
+        description="Execute a shell command in the working directory.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "cwd": {"type": "string"},
+                "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 600},
+            },
+            "required": ["command"],
+        },
+    ),
+    ToolDefinition(
+        name="ask_user",
+        description="Ask the user a clarifying question when requirements are ambiguous.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "options": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "allow_other": {"type": "boolean"},
+            },
+            "required": ["question"],
+        },
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ToolExecutionResult:
+    outcome: ToolOutcome
+    output: str
+    exit_status: int | None = None
+
+
+class ToolExecutor:
+    """Executes built-in coding tools with sandbox path, approval, and guard checks."""
+
+    def __init__(
+        self,
+        *,
+        working_directory: Path,
+        workspace_grant: WorkspaceGrant | None,
+        yolo: bool,
+        emit: EmitEvent,
+        request_interaction: RequestInteraction,
+    ) -> None:
+        self.working_directory = working_directory.resolve()
+        self.workspace_grant = workspace_grant
+        self.yolo = yolo
+        self._emit = emit
+        self._request_interaction = request_interaction
+        self._session_allows: set[str] = set()
+        self._active_processes: set[asyncio.subprocess.Process] = set()
+
+    @staticmethod
+    def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is not None:
+            return
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+
+    def terminate_processes(self) -> None:
+        for proc in list(self._active_processes):
+            self._kill_process_tree(proc)
+
+    def _resolve_path(self, raw_path: str) -> Path:
+        candidate = Path(raw_path)
+        if not candidate.is_absolute():
+            candidate = self.working_directory / candidate
+        return candidate.resolve()
+
+    def _is_writable(self, path: Path) -> bool:
+        if self.workspace_grant is None:
+            return path == self.working_directory or path.is_relative_to(self.working_directory)
+        return any(
+            path == Path(root).resolve() or path.is_relative_to(Path(root).resolve())
+            for root in self.workspace_grant.writable
+        )
+
+    async def _require_approval(
+        self,
+        *,
+        turn_id: UUID,
+        tool_name: str,
+        summary: str,
+        action: CommandApprovalAction | FileApprovalAction,
+        session_key: str,
+        path: str | None = None,
+        operation: FileOperation | None = None,
+        command_args: tuple[str, ...] | None = None,
+    ) -> bool:
+        if self.yolo or session_key in self._session_allows:
+            return True
+        interaction_id = uuid4()
+        payload = InteractionRequestedPayload(
+            turn_id=turn_id,
+            interaction_id=interaction_id,
+            kind=InteractionKind.APPROVAL,
+            request=ApprovalRequestPayload(
+                tool_name=tool_name,
+                command_args=command_args,
+                path=path,
+                operation=operation,
+                summary=summary,
+                action=action,
+                available_decisions=(
+                    ApprovalDecision.ALLOW_ONCE,
+                    ApprovalDecision.ALLOW_SESSION,
+                    ApprovalDecision.DENY,
+                ),
+            ),
+        )
+        answer = await self._request_interaction(payload)
+        if answer.decision == ApprovalDecision.ALLOW_SESSION:
+            self._session_allows.add(session_key)
+            return True
+        return answer.decision == ApprovalDecision.ALLOW_ONCE
+
+    async def execute(
+        self, *, turn_id: UUID, name: str, arguments: dict[str, Any]
+    ) -> ToolExecutionResult:
+        if name == "read_file":
+            return await self._read_file(turn_id, arguments)
+        if name == "write_file":
+            return await self._write_file(turn_id, arguments)
+        if name == "edit_file":
+            return await self._edit_file(turn_id, arguments)
+        if name == "glob":
+            return await self._glob(turn_id, arguments)
+        if name == "grep":
+            return await self._grep(turn_id, arguments)
+        if name == "run_shell":
+            return await self._run_shell(turn_id, arguments)
+        if name == "ask_user":
+            return await self._ask_user(turn_id, arguments)
+        return ToolExecutionResult(ToolOutcome.FAILURE, f"Unknown tool: {name}")
+
+    async def _read_file(self, turn_id: UUID, args: dict[str, Any]) -> ToolExecutionResult:
+        raw_path = args.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return ToolExecutionResult(ToolOutcome.FAILURE, "read_file requires a non-empty path.")
+        path = self._resolve_path(raw_path)
+        approved = await self._require_approval(
+            turn_id=turn_id,
+            tool_name="read_file",
+            summary=f"Read {path}",
+            action=FileApprovalAction(path=str(path), operation=FileOperation.READ),
+            session_key=f"read:{path}",
+            path=str(path),
+            operation=FileOperation.READ,
+        )
+        if not approved:
+            return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to read file.")
+        if not path.is_file():
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"File not found: {path}")
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_READ_BYTES + 1)
+        except OSError as exc:
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"Could not read {path}: {exc}")
+        truncated = len(raw) > MAX_READ_BYTES
+        text = raw[:MAX_READ_BYTES].decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        start = max(1, int(args.get("start_line") or 1))
+        end_raw = args.get("end_line")
+        end = int(end_raw) if isinstance(end_raw, int) and end_raw >= start else len(lines)
+        selected = lines[start - 1 : end]
+        numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(selected, start=start))
+        if truncated:
+            numbered += "\n... (file truncated at 256 KiB)"
+        return ToolExecutionResult(ToolOutcome.SUCCESS, numbered)
+
+    async def _write_file(self, turn_id: UUID, args: dict[str, Any]) -> ToolExecutionResult:
+        raw_path = args.get("path")
+        content = args.get("content")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return ToolExecutionResult(ToolOutcome.FAILURE, "write_file requires path.")
+        if not isinstance(content, str):
+            return ToolExecutionResult(ToolOutcome.FAILURE, "write_file requires string content.")
+        path = self._resolve_path(raw_path)
+        if not self._is_writable(path):
+            return ToolExecutionResult(
+                ToolOutcome.FAILURE, f"Refused write outside writable workspace: {path}"
+            )
+        operation = FileOperation.MODIFY if path.exists() else FileOperation.CREATE
+        approved = await self._require_approval(
+            turn_id=turn_id,
+            tool_name="write_file",
+            summary=f"Write {path}",
+            action=FileApprovalAction(path=str(path), operation=operation),
+            session_key=f"write:{path}",
+            path=str(path),
+            operation=operation,
+        )
+        if not approved:
+            return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to write file.")
+        change_id = uuid4()
+        self._emit(
+            FileChangeProposedPayload(
+                turn_id=turn_id,
+                file_change_id=change_id,
+                path=str(path),
+                operation=operation,
+            )
+        )
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        except OSError as exc:
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"Could not write {path}: {exc}")
+        self._emit(
+            FileChangeAppliedPayload(
+                turn_id=turn_id,
+                file_change_id=change_id,
+                path=str(path),
+                operation=operation,
+            )
+        )
+        return ToolExecutionResult(
+            ToolOutcome.SUCCESS, f"Wrote {len(content)} characters to {path}"
+        )
+
+    async def _edit_file(self, turn_id: UUID, args: dict[str, Any]) -> ToolExecutionResult:
+        raw_path = args.get("path")
+        old_text = args.get("old_text")
+        new_text = args.get("new_text")
+        replace_all = bool(args.get("replace_all", False))
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return ToolExecutionResult(ToolOutcome.FAILURE, "edit_file requires path.")
+        if not isinstance(old_text, str) or not isinstance(new_text, str):
+            return ToolExecutionResult(
+                ToolOutcome.FAILURE, "edit_file requires old_text and new_text strings."
+            )
+        path = self._resolve_path(raw_path)
+        if not self._is_writable(path):
+            return ToolExecutionResult(
+                ToolOutcome.FAILURE, f"Refused edit outside writable workspace: {path}"
+            )
+        if not path.is_file():
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"File not found: {path}")
+        try:
+            current = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"Could not read {path}: {exc}")
+        count = current.count(old_text)
+        if count == 0:
+            return ToolExecutionResult(ToolOutcome.FAILURE, "old_text was not found in file.")
+        if count > 1 and not replace_all:
+            return ToolExecutionResult(
+                ToolOutcome.FAILURE,
+                f"old_text matched {count} times; provide more context or set replace_all=true.",
+            )
+        approved = await self._require_approval(
+            turn_id=turn_id,
+            tool_name="edit_file",
+            summary=f"Edit {path}",
+            action=FileApprovalAction(path=str(path), operation=FileOperation.MODIFY),
+            session_key=f"write:{path}",
+            path=str(path),
+            operation=FileOperation.MODIFY,
+        )
+        if not approved:
+            return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to edit file.")
+        change_id = uuid4()
+        self._emit(
+            FileChangeProposedPayload(
+                turn_id=turn_id,
+                file_change_id=change_id,
+                path=str(path),
+                operation=FileOperation.MODIFY,
+            )
+        )
+        updated = (
+            current.replace(old_text, new_text)
+            if replace_all
+            else current.replace(old_text, new_text, 1)
+        )
+        try:
+            path.write_text(updated, encoding="utf-8")
+        except OSError as exc:
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"Could not write {path}: {exc}")
+        self._emit(
+            FileChangeAppliedPayload(
+                turn_id=turn_id,
+                file_change_id=change_id,
+                path=str(path),
+                operation=FileOperation.MODIFY,
+            )
+        )
+        return ToolExecutionResult(
+            ToolOutcome.SUCCESS,
+            f"Updated {path} ({count if replace_all else 1} replacement(s)).",
+        )
+
+    async def _glob(self, turn_id: UUID, args: dict[str, Any]) -> ToolExecutionResult:
+        pattern = args.get("pattern")
+        if not isinstance(pattern, str) or not pattern.strip():
+            return ToolExecutionResult(ToolOutcome.FAILURE, "glob requires a pattern.")
+        base = self._resolve_path(str(args.get("path") or "."))
+        approved = await self._require_approval(
+            turn_id=turn_id,
+            tool_name="glob",
+            summary=f"List files in {base}",
+            action=FileApprovalAction(path=str(base), operation=FileOperation.READ),
+            session_key=f"read:{base}",
+            path=str(base),
+            operation=FileOperation.READ,
+        )
+        if not approved:
+            return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to list files.")
+        if not base.is_dir():
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"Directory not found: {base}")
+        matches: list[str] = []
+        for root, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if d not in {".git", "node_modules", ".venv", "__pycache__"}]
+            for filename in files:
+                full = Path(root) / filename
+                rel = full.relative_to(base).as_posix()
+                if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(filename, pattern):
+                    matches.append(rel)
+                    if len(matches) >= 500:
+                        break
+            if len(matches) >= 500:
+                break
+        matches.sort()
+        return ToolExecutionResult(
+            ToolOutcome.SUCCESS, "\n".join(matches) if matches else "(no matches)"
+        )
+
+    async def _grep(self, turn_id: UUID, args: dict[str, Any]) -> ToolExecutionResult:
+        pattern = args.get("pattern")
+        if not isinstance(pattern, str) or not pattern:
+            return ToolExecutionResult(ToolOutcome.FAILURE, "grep requires a pattern.")
+        target = self._resolve_path(str(args.get("path") or "."))
+        approved = await self._require_approval(
+            turn_id=turn_id,
+            tool_name="grep",
+            summary=f"Search {target}",
+            action=FileApprovalAction(path=str(target), operation=FileOperation.READ),
+            session_key=f"read:{target}",
+            path=str(target),
+            operation=FileOperation.READ,
+        )
+        if not approved:
+            return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to search files.")
+        if not target.exists():
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"Path not found: {target}")
+        rg_bin = shutil.which("rg")
+        if rg_bin is not None:
+            proc = await asyncio.create_subprocess_exec(
+                rg_bin,
+                "--no-heading",
+                "--line-number",
+                "--max-count",
+                "200",
+                "-e",
+                pattern,
+                "--",
+                str(target),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+            stdout, stderr = await proc.communicate()
+            output = stdout.decode("utf-8", errors="replace")
+            if proc.returncode == 2:
+                return ToolExecutionResult(
+                    ToolOutcome.FAILURE, stderr.decode("utf-8", errors="replace").strip()
+                )
+            return ToolExecutionResult(
+                ToolOutcome.SUCCESS,
+                output[:MAX_OUTPUT_CHARS] if output else "(no matches)",
+            )
+        try:
+            regex = re.compile(pattern)
+        except re.error as exc:
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"Invalid regex: {exc}")
+        hits: list[str] = []
+        files = [target] if target.is_file() else list(target.rglob("*"))
+        for file_path in files:
+            if not file_path.is_file() or any(
+                part in {".git", "node_modules", ".venv", "__pycache__"} for part in file_path.parts
+            ):
+                continue
+            try:
+                content = file_path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for idx, line in enumerate(content.splitlines(), start=1):
+                if regex.search(line):
+                    hits.append(f"{file_path}:{idx}:{line}")
+                    if len(hits) >= 200:
+                        break
+            if len(hits) >= 200:
+                break
+        return ToolExecutionResult(
+            ToolOutcome.SUCCESS, "\n".join(hits)[:MAX_OUTPUT_CHARS] if hits else "(no matches)"
+        )
+
+    async def _run_shell(self, turn_id: UUID, args: dict[str, Any]) -> ToolExecutionResult:
+        command = args.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return ToolExecutionResult(ToolOutcome.FAILURE, "run_shell requires a command.")
+        cwd = self._resolve_path(str(args.get("cwd") or "."))
+        if not cwd.is_dir():
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"Working directory not found: {cwd}")
+        timeout_raw = args.get("timeout_seconds")
+        timeout = (
+            float(timeout_raw)
+            if isinstance(timeout_raw, (int, float)) and timeout_raw > 0
+            else DEFAULT_SHELL_TIMEOUT
+        )
+        # Pre-execution project command guard runs even in yolo mode.
+        # In a policy sandbox (workspace_grant present), fail closed if the
+        # guard endpoint is not configured.
+        check_url = command_check_url()
+        if check_url is None and self.workspace_grant is not None:
+            return ToolExecutionResult(
+                ToolOutcome.FAILURE,
+                "Command blocked: sandbox command guard is not configured.",
+            )
+        if check_url is not None:
+            allowed = await asyncio.to_thread(command_allowed, command, str(cwd))
+            if not allowed:
+                return ToolExecutionResult(
+                    ToolOutcome.FAILURE,
+                    "Command blocked by the project's sandbox command guard.",
+                )
+        approved = await self._require_approval(
+            turn_id=turn_id,
+            tool_name="run_shell",
+            summary=command,
+            action=CommandApprovalAction.from_shell_line(command),
+            session_key=f"shell:{command}",
+            command_args=("/bin/bash", "-lc", command),
+        )
+        if not approved:
+            return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to run command.")
+
+        command_id = uuid4()
+        self._emit(
+            CommandRequestedPayload(
+                turn_id=turn_id,
+                command_id=command_id,
+                argv=("/bin/bash", "-lc", command),
+            )
+        )
+        proc = await asyncio.create_subprocess_exec(
+            "/bin/bash",
+            "-lc",
+            command,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        self._active_processes.add(proc)
+        try:
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            except TimeoutError:
+                self._kill_process_tree(proc)
+                await proc.communicate()
+                self._emit(
+                    CommandExitedPayload(turn_id=turn_id, command_id=command_id, exit_status=-1)
+                )
+                return ToolExecutionResult(
+                    ToolOutcome.FAILURE, f"Command timed out after {timeout:.0f}s.", exit_status=-1
+                )
+        finally:
+            self._active_processes.discard(proc)
+
+        stdout = stdout_b.decode("utf-8", errors="replace")
+        stderr = stderr_b.decode("utf-8", errors="replace")
+        if stdout:
+            self._emit(
+                CommandOutputPayload(
+                    turn_id=turn_id,
+                    command_id=command_id,
+                    stream="stdout",
+                    text=stdout[:MAX_OUTPUT_CHARS],
+                )
+            )
+        if stderr:
+            self._emit(
+                CommandOutputPayload(
+                    turn_id=turn_id,
+                    command_id=command_id,
+                    stream="stderr",
+                    text=stderr[:MAX_OUTPUT_CHARS],
+                )
+            )
+        exit_code = proc.returncode if proc.returncode is not None else -1
+        self._emit(
+            CommandExitedPayload(turn_id=turn_id, command_id=command_id, exit_status=exit_code)
+        )
+        combined = stdout
+        if stderr:
+            combined = f"{stdout}\n[stderr]\n{stderr}" if stdout else stderr
+        combined = combined[:MAX_OUTPUT_CHARS]
+        outcome = ToolOutcome.SUCCESS if exit_code == 0 else ToolOutcome.FAILURE
+        return ToolExecutionResult(
+            outcome, combined or f"(exited {exit_code})", exit_status=exit_code
+        )
+
+    async def _ask_user(self, turn_id: UUID, args: dict[str, Any]) -> ToolExecutionResult:
+        question = args.get("question")
+        if not isinstance(question, str) or not question.strip():
+            return ToolExecutionResult(ToolOutcome.FAILURE, "ask_user requires a question.")
+        raw_options = args.get("options")
+        q_id = "q1"
+        questions = canonical_questions(
+            [
+                {
+                    "id": q_id,
+                    "question": question,
+                    "options": raw_options if isinstance(raw_options, list) else [],
+                    "allow_other": bool(args.get("allow_other", True)),
+                }
+            ]
+        )
+        interaction_id = uuid4()
+        payload = InteractionRequestedPayload(
+            turn_id=turn_id,
+            interaction_id=interaction_id,
+            kind=InteractionKind.STRUCTURED_QUESTION,
+            request=StructuredQuestionPayload(questions=questions),
+        )
+        answer = await self._request_interaction(payload)
+        if answer.answers is None:
+            return ToolExecutionResult(ToolOutcome.CANCELLED, "User did not answer the question.")
+        normalized = canonical_answer_values(answer, questions)
+        return ToolExecutionResult(ToolOutcome.SUCCESS, ", ".join(normalized[q_id]))

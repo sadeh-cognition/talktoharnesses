@@ -20,6 +20,12 @@ META_GATEWAY_BASE = f"http://{GATEWAY_HOST}:{GATEWAY_PORT}/v1"
 MCP_ROUTE_PREFIX = "/__tth/mcp/"
 MCP_RELAY_PORT = 8081
 MCP_RELAY_SOCKET = "/state/mcp.sock"
+# Credential-free provider URLs handed to tth-harness. The gateway forwards
+# them to the host provider relay through a loopback listener bridged to a
+# Unix socket so neither API keys nor host URLs enter the sandbox.
+PROVIDER_ROUTE_PREFIX = "/__tth/provider/"
+PROVIDER_RELAY_PORT = 8082
+PROVIDER_RELAY_SOCKET = "/state/provider.sock"
 # A policy's local services: the gateway listens on its scope-network address
 # at each service's port and pipes connections to the host relay's socket
 # for the service, <state>/services/<name>.sock.
@@ -263,6 +269,7 @@ KIND_PROVIDERS: dict[HarnessKind, frozenset[str]] = {
     ),
     HarnessKind.PRIME_AGENT: frozenset({"openai", "anthropic", "xai", "prime"}),
     HarnessKind.ANTIGRAVITY: frozenset({"google"}),
+    HarnessKind.HARNESS: frozenset(),
 }
 
 

@@ -38,6 +38,9 @@ from talktoharnesses.gateway.routes import (
     MCP_RELAY_SOCKET,
     MCP_ROUTE_PREFIX,
     META_API_HOST,
+    PROVIDER_RELAY_PORT,
+    PROVIDER_RELAY_SOCKET,
+    PROVIDER_ROUTE_PREFIX,
     ProviderRoute,
     TokenExchange,
     normalized_path,
@@ -224,6 +227,16 @@ class PolicyGateway:
             previous.release_lock()
         flow.metadata[_ROUTE_METADATA_KEY] = route
 
+    @staticmethod
+    def _forward_to_relay(request: http.Request, port: int) -> None:
+        for name in _MCP_STRIPPED_HEADERS:
+            cast(Any, request.headers).pop(name, None)
+        request.scheme = "http"
+        request.host = "127.0.0.1"
+        request.port = port
+        cast(Any, request.headers)["Host"] = f"127.0.0.1:{port}"
+        request.stream = True
+
     def _deny(self, flow: http.HTTPFlow, reason: str = "egress_denied") -> None:
         # Transition to _StaticRoute.DENIED (which also releases any refresh lock)
         # so _response() never overwrites the gateway's own denial body.
@@ -338,13 +351,17 @@ class PolicyGateway:
         ):
             # The host relay adds the server's real headers; anything the
             # agent supplies is discarded rather than forwarded.
-            for name in _MCP_STRIPPED_HEADERS:
-                cast(Any, request.headers).pop(name, None)
-            request.scheme = "http"
-            request.host = "127.0.0.1"
-            request.port = MCP_RELAY_PORT
-            cast(Any, request.headers)["Host"] = f"127.0.0.1:{MCP_RELAY_PORT}"
-            request.stream = True
+            self._forward_to_relay(request, MCP_RELAY_PORT)
+            return
+        if (
+            self.config.kind is HarnessKind.HARNESS
+            and request.host == GATEWAY_HOST
+            and request.port == GATEWAY_PORT
+            and path.startswith(PROVIDER_ROUTE_PREFIX)
+        ):
+            # Only tth-harness may reach the host provider relay; credentials
+            # are injected on the host side after allowlist checks.
+            self._forward_to_relay(request, PROVIDER_RELAY_PORT)
             return
         if request.scheme != "https" or request.port != 443:
             admitted = request.host.lower().rstrip(".") in self.admitted_hosts
@@ -452,7 +469,13 @@ class PolicyGateway:
 
     def _server_connect(self, data: server_hooks.ServerConnectionHookData) -> None:
         address = data.server.address
-        if address in ((self.config.split_address, 8010), ("127.0.0.1", MCP_RELAY_PORT)):
+        if address in (
+            (self.config.split_address, 8010),
+            ("127.0.0.1", MCP_RELAY_PORT),
+        ) or (
+            self.config.kind is HarnessKind.HARNESS
+            and address == ("127.0.0.1", PROVIDER_RELAY_PORT)
+        ):
             return
         if address is None or address[0].lower().rstrip(".") not in self.admitted_hosts:
             reason = "egress_denied"
@@ -832,6 +855,12 @@ async def _serve(config: GatewayConfig) -> None:
         )
         # Not the server's context: its exit waits for every open connection.
         stack.callback(bridge.close)
+        provider_bridge = await asyncio.start_server(
+            lambda reader, writer: bridge_to_unix_socket(reader, writer, PROVIDER_RELAY_SOCKET),
+            "127.0.0.1",
+            PROVIDER_RELAY_PORT,
+        )
+        stack.callback(provider_bridge.close)
         try:
             await serve_local_services(config, stack)
         except (OSError, RuntimeError) as error:

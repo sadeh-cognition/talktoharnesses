@@ -25,14 +25,15 @@ def test_no_policy_means_no_guard(kind: HarnessKind, yolo: bool) -> None:
     assert command_guard_coverage(kind, yolo=yolo, policy=None) == "unavailable"
 
 
-@pytest.mark.parametrize("kind", [HarnessKind.CLAUDE, HarnessKind.GROK])
+@pytest.mark.parametrize("kind", [HarnessKind.CLAUDE, HarnessKind.GROK, HarnessKind.HARNESS])
 @pytest.mark.parametrize("yolo", [False, True])
 def test_hook_kinds_guard_before_execution_in_yolo_too(kind: HarnessKind, yolo: bool) -> None:
     assert command_guard_coverage(kind, yolo=yolo, policy=POLICY) == "pre_execution"
 
 
 @pytest.mark.parametrize(
-    "kind", sorted(set(HarnessKind) - {HarnessKind.CLAUDE, HarnessKind.GROK}, key=str)
+    "kind",
+    sorted(set(HarnessKind) - {HarnessKind.CLAUDE, HarnessKind.GROK, HarnessKind.HARNESS}, key=str),
 )
 def test_other_kinds_guard_approvals_and_nothing_in_yolo(kind: HarnessKind) -> None:
     assert command_guard_coverage(kind, yolo=False, policy=POLICY) == "approval_only"
@@ -72,6 +73,7 @@ def _service(**fields: object) -> dict[str, object]:
         # The gateway's own listeners.
         {"port": 8080},
         {"port": 8081},
+        {"port": 8082},
     ],
 )
 def test_local_service_rejects(fields: dict[str, object]) -> None:
@@ -115,7 +117,7 @@ def test_policy_without_local_services_serializes_as_before() -> None:
         '{"host":"pypi.org","path":"/","methods":["GET","HEAD"]},'
         '{"host":"files.pythonhosted.org","path":"/","methods":["GET","HEAD"]},'
         '{"host":"registry.npmjs.org","path":"/","methods":["GET","HEAD"]}],'
-        '"providers":["grok","cursor","codex","claude","opencode","prime_agent","muse","antigravity"],'
+        '"providers":["grok","cursor","codex","claude","opencode","prime_agent","muse","antigravity","harness"],'
         '"command_rules":[]},"repository_directory":null}'
     )
     served = SandboxPolicy(

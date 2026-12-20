@@ -25,6 +25,7 @@ from pydantic import BaseModel, TypeAdapter
 from tth_types.credentials import CredentialStatus
 from tth_types.logins import LoginAnswer, LoginFlow, LoginOutput, StartLogin
 from tth_types.model_calls import ModelCallSections, TurnModelCalls
+from tth_types.providers import HarnessProviderConfigUpdate, HarnessProviderStatus
 from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
 from talktoharnesses import __version__
@@ -104,6 +105,7 @@ _PAGE_INTERACTION_AUDIT = TypeAdapter(Page[InteractionAuditProjection])
 _HARNESS_MODELS = TypeAdapter(tuple[HarnessModelInfo, ...])
 _HARNESS_MODES = TypeAdapter(tuple[HarnessModeInfo, ...])
 _CREDENTIALS = TypeAdapter(tuple[CredentialStatus, ...])
+_HARNESS_PROVIDERS = TypeAdapter(tuple[HarnessProviderStatus, ...])
 _LOGINS = TypeAdapter(tuple[LoginFlow, ...])
 _HEALTH = TypeAdapter(dict[str, str])
 
@@ -464,6 +466,52 @@ class AsyncTalkToHarnessesClient:
             timeout=timeout,
         )
         return _CREDENTIALS.validate_json(response.content)
+
+    async def list_harness_providers(
+        self,
+        *,
+        timeout: _Timeout = _UNSET,
+    ) -> tuple[HarnessProviderStatus, ...]:
+        """Configuration status of every ``tth-harness`` provider on the host."""
+        response = await self._request(
+            "GET",
+            "credentials/harness/providers",
+            accepted=200,
+            timeout=timeout,
+        )
+        return _HARNESS_PROVIDERS.validate_json(response.content)
+
+    async def save_harness_provider(
+        self,
+        provider: str,
+        update: HarnessProviderConfigUpdate,
+        *,
+        timeout: _Timeout = _UNSET,
+    ) -> HarnessProviderStatus:
+        """Save a managed ``tth-harness`` provider configuration on the host."""
+        response = await self._request(
+            "PUT",
+            f"credentials/harness/providers/{provider}",
+            accepted=200,
+            json=update.model_dump(mode="json", exclude_unset=True),
+            timeout=timeout,
+        )
+        return self._parse_model(HarnessProviderStatus, response)
+
+    async def delete_harness_provider(
+        self,
+        provider: str,
+        *,
+        timeout: _Timeout = _UNSET,
+    ) -> HarnessProviderStatus:
+        """Remove a managed ``tth-harness`` provider configuration on the host."""
+        response = await self._request(
+            "DELETE",
+            f"credentials/harness/providers/{provider}",
+            accepted=200,
+            timeout=timeout,
+        )
+        return self._parse_model(HarnessProviderStatus, response)
 
     # Provider sign-ins need the ``manage_provider_logins`` permission.
 

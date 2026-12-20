@@ -10,6 +10,7 @@ from pathlib import Path
 from tth_types.enums import HarnessKind
 
 from talktoharnesses.remote.credential_table import credential_table
+from talktoharnesses.remote.sandbox_auth import AUTH_FILE_DEFAULTS
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -17,7 +18,8 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 def test_one_line_per_kind_with_its_login_and_api_keys() -> None:
     lines = credential_table()
 
-    assert len(lines) == len(HarnessKind) and lines == sorted(lines)
+    assert len(lines) == len(AUTH_FILE_DEFAULTS) and lines == sorted(lines)
+    assert all(not line.startswith(f"{HarnessKind.HARNESS.value}|") for line in lines)
     assert (
         "claude|TTH_SANDBOX_CLAUDE_AUTH_FILE|.claude/.credentials.json|ANTHROPIC_API_KEY" in lines
     )

@@ -902,6 +902,7 @@ def test_credentialed_kinds_follow_the_proxy_environment(tmp_path: Path) -> None
         # Optional by default.
         HarnessKind.OPENCODE,
         HarnessKind.MUSE,
+        HarnessKind.HARNESS,
     ]
     with pytest.raises(ValueError):
         credentialed_kinds({**environ, "TTH_SPLIT_PORT_CLAUDE": "not-a-port"})
@@ -1086,8 +1087,11 @@ def test_opencode_starts_without_a_credential_unless_the_operator_says_otherwise
     """OpenCode's free models need no credential, so upgrades keep them working."""
     environ = {"HOME": str(tmp_path)}
 
-    assert SandboxConfig.from_env(environ).credential_optional == {HarnessKind.OPENCODE}
-    assert credentialed_kinds(environ) == [HarnessKind.OPENCODE]
+    assert SandboxConfig.from_env(environ).credential_optional == {
+        HarnessKind.OPENCODE,
+        HarnessKind.HARNESS,
+    }
+    assert credentialed_kinds(environ) == [HarnessKind.OPENCODE, HarnessKind.HARNESS]
     blank = {**environ, "TTH_SANDBOX_CREDENTIAL_OPTIONAL": ""}
     assert SandboxConfig.from_env(blank).credential_optional == frozenset()
 

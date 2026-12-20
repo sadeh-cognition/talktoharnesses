@@ -14,6 +14,7 @@ class HarnessKind(StrEnum):
     PRIME_AGENT = "prime_agent"
     MUSE = "muse"
     ANTIGRAVITY = "antigravity"
+    HARNESS = "harness"
 
 
 class ConversationStatus(StrEnum):

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from talktoharnesses.remote.mcp_relay import stop_mcp_relay
+from talktoharnesses.remote.provider_relay import stop_provider_relay
 from talktoharnesses.remote.service_relay import stop_service_relay
 
 SCOPE_PREFIX = "tth-scope-"
@@ -105,6 +106,7 @@ class ScopeLayout:
         with self.locked():
             stop_mcp_relay(self.state)
             stop_service_relay(self.state)
+            stop_provider_relay(self.state)
             _remove(client.containers, self.name, force=True)
             _remove(client.containers, self.gateway, force=True)
             _remove(client.networks, self.network)

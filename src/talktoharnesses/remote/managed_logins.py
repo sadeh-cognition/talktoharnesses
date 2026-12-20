@@ -52,7 +52,7 @@ class ManagedLogins:
         return self.root / kind.value / AUTH_FILE_DEFAULTS[kind].target_filename
 
     def exists(self, kind: HarnessKind) -> bool:
-        return self.file(kind).is_file()
+        return kind in AUTH_FILE_DEFAULTS and self.file(kind).is_file()
 
     def adopt(self, kind: HarnessKind, content: bytes) -> None:
         """Keep ``content`` as ``kind``'s managed login, replacing any earlier one.
@@ -83,7 +83,7 @@ class ManagedLogins:
 
     def take(self, kind: HarnessKind) -> bytes | None:
         """Atomically remove ``kind``'s managed login and return its bytes, or ``None``."""
-        if not self.root.is_dir():
+        if kind not in AUTH_FILE_DEFAULTS or not self.root.is_dir():
             return None
         target = self.file(kind)
         staging = Path(tempfile.mkdtemp(prefix=".outgoing-", dir=self.root))

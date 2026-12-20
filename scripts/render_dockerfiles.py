@@ -242,6 +242,7 @@ SPLITS: dict[str, Split] = {
         ),
         Split("muse", root_installs=(RTK_INSTALL,), agent_installs=(MUSE_INSTALL,)),
         Split("antigravity", root_installs=(ANTIGRAVITY_INSTALL, RTK_INSTALL)),
+        Split("harness", extra_apt=("ripgrep",)),
     )
 }
 assert tuple(SPLITS) == KINDS

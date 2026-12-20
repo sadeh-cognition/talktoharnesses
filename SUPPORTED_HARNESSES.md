@@ -157,3 +157,21 @@ are accepted; `latest_verified` is advisory only.
 ### Notes
 
 - Live create/resume, approvals, allow-for-session, structured questions, rules, MCP, per-turn model, effort, interrupt and multi-interaction proven on linux through agy acp, the CLI's ACP stdio server, on a Google login seeded through the gateway. Permissions arrive as session/request_permission with one-time allow and deny options; ask_question arrives as an elicitation/create form. Model, thinking level and (from agy 1.5) mode are ACP configuration options; agy 1.4.12 advertises no modes. ACP has no mid-turn message, so steer is not published.
+
+## tth-harness
+
+- Adapter version: `2026.8.5`
+- Floor: CLI `>= 0.1.0` on linux
+- Latest verified: _none_
+- Models and efforts are discovered at probe from the installed CLI.
+- Modes: `code` (default, coding-agent tools and MCP) and `model` (tool-less inference).
+
+### Adapter capabilities
+
+| Resume | Interrupt | Steer | Multi-interaction | Nested | MCP servers |
+| --- | --- | --- | --- | --- | --- |
+| yes | yes | yes | yes | no | yes |
+
+### Notes
+
+- Built-in multi-provider coding-agent and model harness. Routes local providers (llama.cpp) and cloud providers (OpenAI, Anthropic, Google Gemini, Groq, OpenRouter) through the host provider relay so neither credentials nor host URLs enter the sandbox. Supports code mode (file/search/shell/MCP tools with pre-execution command guard and approvals) and model mode (tool-less inference).

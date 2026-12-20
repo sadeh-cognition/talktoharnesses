@@ -15,17 +15,12 @@ the proxy serves splits that were configured by an earlier process.
 
 from __future__ import annotations
 
-import asyncio
 import fcntl
 import hashlib
 import hmac
 import json
-import os
-import socket
-import threading
-from collections.abc import Awaitable, Callable, MutableMapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -34,51 +29,35 @@ from tth_types.harness import HarnessMcpHeader, HarnessMcpServer
 
 from talktoharnesses.gateway.credentials import atomic_json
 from talktoharnesses.gateway.routes import GATEWAY_HOST, GATEWAY_PORT, MCP_ROUTE_PREFIX
-from talktoharnesses.remote.docker_ops import HOST_GATEWAY_ALIAS, rewrite_loopback_url
+from talktoharnesses.remote.docker_ops import HOST_GATEWAY_ALIAS
 from talktoharnesses.remote.host_paths import in_container
+from talktoharnesses.remote.unix_http_relay import (
+    Receive,
+    Scope,
+    Send,
+    UnixRelayRegistry,
+    bind_unix_socket,
+    forward_http_request,
+    json_response,
+)
 
-if TYPE_CHECKING:
-    import uvicorn
+__all__ = [
+    "McpRelayApp",
+    "McpRoute",
+    "ROUTES_FILE",
+    "SOCKET_FILE",
+    "bind_unix_socket",
+    "ensure_mcp_relay",
+    "mcp_handle",
+    "register_mcp_servers",
+    "stop_mcp_relay",
+    "virtual_url",
+]
 
 ROUTES_FILE = "mcp-routes.json"
 SOCKET_FILE = "mcp.sock"
 
-Scope = MutableMapping[str, Any]
-Message = MutableMapping[str, Any]
-Receive = Callable[[], Awaitable[Message]]
-Send = Callable[[Message], Awaitable[None]]
-
-# Connection-scoped and sandbox-supplied credential headers never cross the relay.
-_DROPPED_REQUEST_HEADERS = frozenset(
-    {
-        "host",
-        "connection",
-        "keep-alive",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-        "content-length",
-        "authorization",
-        "cookie",
-        "x-api-key",
-        "api-key",
-    }
-)
-_DROPPED_RESPONSE_HEADERS = frozenset(
-    {
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-        "set-cookie",
-    }
-)
+_registry = UnixRelayRegistry(socket_filename=SOCKET_FILE, thread_prefix="tth-mcp-relay")
 
 
 class McpRoute(BaseModel):
@@ -171,122 +150,37 @@ class McpRelayApp:
         handle, _, rest = path.removeprefix(MCP_ROUTE_PREFIX).partition("/")
         route = self._route(handle) if path.startswith(MCP_ROUTE_PREFIX) else None
         if route is None:
-            await _respond(send, 404, {"error": "mcp_route_unknown"})
+            await json_response(send, 404, {"error": "mcp_route_unknown"})
             return
-        url = route.url
-        headers: list[tuple[str, str]] = []
-        if self.loopback_alias is not None:
-            url = rewrite_loopback_url(route.url, self.loopback_alias)
-            if url != route.url:
-                headers.append(("Host", urlsplit(route.url).netloc))
-        upstream = url.rstrip("/") + "/" + rest if rest or path.endswith("/") else url
-        query: bytes = scope.get("query_string", b"")
-        if query:
-            upstream += "?" + query.decode("latin-1")
-        headers.extend(
-            (name.decode("latin-1"), value.decode("latin-1"))
-            for name, value in scope["headers"]
-            if name.decode("latin-1").lower() not in _DROPPED_REQUEST_HEADERS
+        if rest or path.endswith("/"):
+            base_url = route.url.rstrip("/")
+            path_suffix = "/" + rest
+        else:
+            base_url = route.url
+            path_suffix = ""
+        await forward_http_request(
+            self._http(),
+            scope,
+            receive,
+            send,
+            method=scope["method"],
+            base_url=base_url,
+            path_suffix=path_suffix,
+            loopback_alias=self.loopback_alias,
+            injected_headers=((header.name, header.value) for header in route.headers),
+            unavailable_error="mcp_upstream_unavailable",
         )
-        headers.extend((header.name, header.value) for header in route.headers)
-        body = bytearray()
-        while True:
-            message = await receive()
-            if message["type"] == "http.disconnect":
-                return
-            body.extend(message.get("body", b""))
-            if not message.get("more_body"):
-                break
-        request = self._http().build_request(
-            scope["method"], upstream, headers=headers, content=bytes(body)
-        )
-        try:
-            response = await self._http().send(request, stream=True)
-        except httpx.HTTPError:
-            await _respond(send, 502, {"error": "mcp_upstream_unavailable"})
-            return
-        try:
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": response.status_code,
-                    "headers": [
-                        (name.encode("latin-1"), value.encode("latin-1"))
-                        for name, value in response.headers.multi_items()
-                        if name.lower() not in _DROPPED_RESPONSE_HEADERS
-                    ],
-                }
-            )
-            async for chunk in response.aiter_raw():
-                await send({"type": "http.response.body", "body": chunk, "more_body": True})
-            await send({"type": "http.response.body", "body": b""})
-        finally:
-            await response.aclose()
-
-
-async def _respond(send: Send, status: int, body: dict[str, str]) -> None:
-    await send(
-        {
-            "type": "http.response.start",
-            "status": status,
-            "headers": [(b"content-type", b"application/json")],
-        }
-    )
-    await send({"type": "http.response.body", "body": json.dumps(body).encode()})
-
-
-def bind_unix_socket(path: Path) -> socket.socket:
-    """A listening Unix socket at ``path``, readable by its owner only."""
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    path.unlink(missing_ok=True)
-    directory = os.open(path.parent, os.O_RDONLY)
-    try:
-        # Sandbox state paths can exceed the Unix socket path limit; binding
-        # through the directory descriptor keeps the address short.
-        target = str(path) if len(str(path)) < 100 else f"/proc/self/fd/{directory}/{path.name}"
-        sock.bind(target)
-    finally:
-        os.close(directory)
-    path.chmod(0o600)
-    sock.listen(128)
-    return sock
-
-
-class _Relay(NamedTuple):
-    thread: threading.Thread
-    server: uvicorn.Server
-
-
-_relays: dict[Path, _Relay] = {}
-_relays_lock = threading.Lock()
 
 
 def ensure_mcp_relay(state: Path) -> None:
     """Serve ``state``'s MCP routes from this process, idempotently."""
-    import uvicorn
-
-    state = state.resolve()
-    with _relays_lock:
-        running = _relays.get(state)
-        if running is not None and running.thread.is_alive():
-            return
-        sock = bind_unix_socket(state / SOCKET_FILE)
-        server = uvicorn.Server(
-            uvicorn.Config(
-                McpRelayApp(state, loopback_alias=HOST_GATEWAY_ALIAS if in_container() else None),
-                lifespan="off",
-                access_log=False,
-                log_level="warning",
-                timeout_keep_alive=30,
-            )
-        )
-        thread = threading.Thread(
-            target=lambda: asyncio.run(server.serve(sockets=[sock])),
-            name=f"tth-mcp-relay-{state.name}",
-            daemon=True,
-        )
-        thread.start()
-        _relays[state] = _Relay(thread, server)
+    resolved = state.resolve()
+    _registry.ensure(
+        resolved,
+        lambda: McpRelayApp(
+            resolved, loopback_alias=HOST_GATEWAY_ALIAS if in_container() else None
+        ),
+    )
 
 
 def stop_mcp_relay(state: Path) -> None:
@@ -294,10 +188,4 @@ def stop_mcp_relay(state: Path) -> None:
 
     Preparing the sandbox again restarts it from the persisted routes.
     """
-    state = state.resolve()
-    with _relays_lock:
-        relay = _relays.pop(state, None)
-    if relay is not None:
-        relay.server.should_exit = True
-        relay.thread.join(timeout=5)
-    (state / SOCKET_FILE).unlink(missing_ok=True)
+    _registry.stop(state)

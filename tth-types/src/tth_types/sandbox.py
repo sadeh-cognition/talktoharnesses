@@ -109,8 +109,8 @@ _RESERVED_SERVICE_NAMES = frozenset(
     }
 )
 _RESERVED_SERVICE_PREFIX = "tth-scope-"
-# The gateway's own listeners: GATEWAY_PORT and MCP_RELAY_PORT.
-_RESERVED_SERVICE_PORTS = frozenset({8080, 8081})
+# The gateway's own listeners: GATEWAY_PORT, MCP_RELAY_PORT and PROVIDER_RELAY_PORT.
+_RESERVED_SERVICE_PORTS = frozenset({8080, 8081, 8082})
 # Only the proxy resolves the upstream host, so Compose-style underscores pass.
 _HOST_LABEL = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
 
@@ -322,6 +322,6 @@ def command_guard_coverage(
     # hook: the proxy's policy sandbox refuses a Grok image whose label does not
     # declare it (an image built before the hook), and the split refuses a
     # policy session when the hook is not registered or the check URL is unset.
-    if kind in {HarnessKind.CLAUDE, HarnessKind.GROK}:
+    if kind in {HarnessKind.CLAUDE, HarnessKind.GROK, HarnessKind.HARNESS}:
         return "pre_execution"
     return "unavailable" if yolo else "approval_only"

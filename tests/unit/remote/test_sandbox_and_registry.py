@@ -601,7 +601,8 @@ def test_config_from_env_discovers_provider_auth_files(tmp_path: Path) -> None:
 
     # Default logins are looked up on use, not frozen at startup.
     assert config.auth_files == {}
-    assert {kind: config.auth_file(kind, environ) for kind in HarnessKind} == expected
+    assert {kind: config.auth_file(kind, environ) for kind in AUTH_FILE_DEFAULTS} == expected
+    assert config.auth_file(HarnessKind.HARNESS, environ) is None
 
 
 def test_config_from_env_warns_about_an_explicit_auth_file_that_is_missing(

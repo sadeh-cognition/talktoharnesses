@@ -19,7 +19,7 @@ group "default" {
 
 target "split" {
   name     = kind
-  matrix   = { kind = ["grok", "cursor", "codex", "claude", "opencode", "prime-agent", "muse", "antigravity"] }
+  matrix   = { kind = ["grok", "cursor", "codex", "claude", "opencode", "prime-agent", "muse", "antigravity", "harness"] }
   context  = "tth-${kind}"
   tags     = ["tth-${kind}:${TAG}"]
   args     = { UID = HOST_UID, GID = HOST_GID }

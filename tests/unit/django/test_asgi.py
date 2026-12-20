@@ -169,6 +169,7 @@ def test_default_registry_contains_all_phase7_adapters() -> None:
             HarnessKind.PRIME_AGENT,
             HarnessKind.MUSE,
             HarnessKind.ANTIGRAVITY,
+            HarnessKind.HARNESS,
         }
     )
 

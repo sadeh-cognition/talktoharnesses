@@ -1,0 +1,292 @@
+"""Unit tests for ``tth-harness`` host provider configs and HTTP relay."""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import MutableMapping
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from tth_types.errors import DomainError
+from tth_types.providers import HarnessProviderConfigUpdate
+
+from talktoharnesses.remote.provider_configs import (
+    configured_provider_descriptors,
+    delete_provider_config,
+    list_provider_statuses,
+    resolve_provider_upstream,
+    save_provider_config,
+)
+from talktoharnesses.remote.provider_relay import ProviderRelayApp
+from talktoharnesses.remote.sandbox import SandboxConfig
+
+
+def _sandbox_config(tmp_path: Path) -> SandboxConfig:
+    return SandboxConfig.from_env({"TTH_LOGIN_DIR": str(tmp_path / "logins")})
+
+
+def test_provider_configs_managed_and_env_precedence(tmp_path: Path) -> None:
+    config = _sandbox_config(tmp_path)
+    env = {
+        "TTH_LLAMA_CPP_BASE_URL": "http://127.0.0.1:8090",
+        "OPENAI_API_KEY": "sk-env-key",
+    }
+
+    initial = {item.id: item for item in list_provider_statuses(config, env)}
+    assert initial["llama_cpp"].configured is True
+    assert initial["llama_cpp"].source == "env"
+    assert initial["llama_cpp"].base_url == "http://127.0.0.1:8090"
+    assert initial["llama_cpp"].api_key_configured is False
+    assert initial["llama_cpp"].managed_api_key_configured is False
+    assert initial["openai"].configured is True
+    assert initial["openai"].source == "env"
+    assert initial["openai"].api_key_configured is True
+    assert initial["openai"].managed_api_key_configured is False
+    assert initial["anthropic"].configured is False
+    assert initial["anthropic"].source == "none"
+
+    saved_llama = save_provider_config(
+        config,
+        "llama_cpp",
+        HarnessProviderConfigUpdate(
+            base_url="http://host.docker.internal:8091/",
+            api_key="local-secret",
+        ),
+        env,
+    )
+    assert saved_llama.configured is True
+    assert saved_llama.source == "managed"
+    assert saved_llama.base_url == "http://host.docker.internal:8091"
+    assert saved_llama.api_key_configured is True
+    assert saved_llama.managed_api_key_configured is True
+    assert saved_llama.has_managed_config is True
+
+    # Verify stored file permissions are 0600.
+    stored_file = tmp_path / "logins" / "harness" / "providers.json"
+    assert stored_file.is_file()
+    assert (stored_file.stat().st_mode & 0o777) == 0o600
+
+    upstream = resolve_provider_upstream(config, "llama_cpp", env)
+    assert upstream is not None
+    assert upstream.base_url == "http://host.docker.internal:8091"
+    assert upstream.api_key == "local-secret"
+
+    # Managed cloud key works with zero env vars.
+    saved_anthropic = save_provider_config(
+        config,
+        "anthropic",
+        HarnessProviderConfigUpdate(api_key="sk-ant-managed"),
+        {},
+    )
+    assert saved_anthropic.configured is True
+    assert saved_anthropic.source == "managed"
+    assert saved_anthropic.base_url is None
+
+    # Safe descriptors never leak base_url or api_key.
+    descriptors = configured_provider_descriptors(config, {})
+    assert {item["id"] for item in descriptors} == {"llama_cpp", "anthropic"}
+    for item in descriptors:
+        assert set(item.keys()) == {"id", "label", "kind"}
+
+    # Deleting managed config reverts to env fallback.
+    reverted = delete_provider_config(config, "llama_cpp", env)
+    assert reverted.configured is True
+    assert reverted.source == "env"
+    assert reverted.base_url == "http://127.0.0.1:8090"
+    assert reverted.has_managed_config is False
+
+
+def test_provider_configs_do_not_collide_with_sandbox_auth_or_managed_logins(
+    tmp_path: Path,
+) -> None:
+    from tth_types.enums import HarnessKind
+
+    from talktoharnesses.remote.credential_status import credential_statuses
+
+    config = _sandbox_config(tmp_path)
+    save_provider_config(
+        config,
+        "llama_cpp",
+        HarnessProviderConfigUpdate(base_url="http://127.0.0.1:8090", api_key="secret"),
+        {},
+    )
+    save_provider_config(
+        config,
+        "openai",
+        HarnessProviderConfigUpdate(api_key="sk-test"),
+        {},
+    )
+
+    # Host credentials must NOT pick up providers.json as a native sandbox login file.
+    credentials = config.host_credentials(HarnessKind.HARNESS, {})
+    assert credentials.auth_file is None
+    assert credentials.api_keys == {}
+    assert credentials.problem() is None
+
+    # ManagedLogins.take must not wipe providers.json.
+    managed = config.managed_logins()
+    assert managed is not None
+    assert managed.exists(HarnessKind.HARNESS) is False
+    assert managed.take(HarnessKind.HARNESS) is None
+    assert (tmp_path / "logins" / "harness" / "providers.json").is_file()
+
+    # CredentialStatus reports authenticated without advertising a single-account sign-out.
+    by_kind = {item.kind: item for item in credential_statuses(config, {})}
+    harness_status = by_kind[HarnessKind.HARNESS]
+    assert harness_status.state == "authenticated"
+    assert harness_status.has_managed_login is False
+    assert harness_status.can_sign_in is False
+
+
+def test_provider_configs_validation(tmp_path: Path) -> None:
+    config = _sandbox_config(tmp_path)
+    with pytest.raises(DomainError):
+        save_provider_config(
+            config, "unknown_provider", HarnessProviderConfigUpdate(api_key="x"), {}
+        )
+    with pytest.raises(DomainError):
+        save_provider_config(config, "llama_cpp", HarnessProviderConfigUpdate(), {})
+    with pytest.raises(DomainError):
+        save_provider_config(config, "openai", HarnessProviderConfigUpdate(), {})
+
+
+async def _call_asgi(
+    app: ProviderRelayApp,
+    method: str,
+    path: str,
+    *,
+    headers: list[tuple[bytes, bytes]] | None = None,
+    body: bytes = b"",
+) -> tuple[int, dict[str, str], bytes]:
+    sent: list[MutableMapping[str, Any]] = []
+    received = False
+
+    async def receive() -> MutableMapping[str, Any]:
+        nonlocal received
+        if not received:
+            received = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        sent.append(message)
+
+    scope: MutableMapping[str, Any] = {
+        "type": "http",
+        "method": method,
+        "path": path,
+        "query_string": b"",
+        "headers": headers or [],
+    }
+    await app(scope, receive, send)
+    start = next(msg for msg in sent if msg["type"] == "http.response.start")
+    status = int(start["status"])
+    raw_headers: list[tuple[bytes, bytes]] = list(start.get("headers") or ())
+    resp_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in raw_headers}
+    chunks = [
+        bytes(msg.get("body") or b"") for msg in sent if msg["type"] == "http.response.body"
+    ]
+    return status, resp_headers, b"".join(chunks)
+
+
+@pytest.mark.asyncio
+async def test_provider_relay_allowlist_and_auth_injection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _sandbox_config(tmp_path)
+    save_provider_config(
+        config,
+        "llama_cpp",
+        HarnessProviderConfigUpdate(
+            base_url="http://127.0.0.1:8090",
+            api_key="host-secret",
+        ),
+        {},
+    )
+    save_provider_config(
+        config,
+        "anthropic",
+        HarnessProviderConfigUpdate(api_key="ant-secret"),
+        {},
+    )
+    for var in (
+        "TTH_LLAMA_CPP_BASE_URL",
+        "TTH_LLAMA_CPP_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "OPENROUTER_API_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    captured: list[httpx.Request] = []
+
+    class _AsyncBytes(httpx.AsyncByteStream):
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        async def __aiter__(self):
+            yield self._data
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            stream=_AsyncBytes(json.dumps({"data": [{"id": "qwen3-32b"}]}).encode("utf-8")),
+        )
+
+    app = ProviderRelayApp(
+        config,
+        transport=httpx.MockTransport(handler),
+        loopback_alias="host.docker.internal",
+    )
+
+    # 1. Safe catalog listing.
+    status, _headers, body = await _call_asgi(app, "GET", "/__tth/provider/_providers")
+    assert status == 200
+    payload = json.loads(body)
+    assert {item["id"] for item in payload["providers"]} == {"llama_cpp", "anthropic"}
+
+    # 2. Disallowed admin endpoint on llama.cpp is denied (403).
+    status, _headers, _body = await _call_asgi(
+        app, "POST", "/__tth/provider/llama_cpp/models/unload"
+    )
+    assert status == 403
+    status, _headers, _body = await _call_asgi(app, "GET", "/__tth/provider/llama_cpp/slots")
+    assert status == 403
+    status, _headers, _body = await _call_asgi(
+        app, "GET", "/__tth/provider/llama_cpp/v1/models/../../etc/passwd"
+    )
+    assert status == 403
+
+    # 3. Allowed llama.cpp route rewrites loopback -> host.docker.internal,
+    # strips sandbox Authorization, and injects host Bearer key.
+    status, _headers, _body = await _call_asgi(
+        app,
+        "GET",
+        "/__tth/provider/llama_cpp/models",
+        headers=[(b"authorization", b"Bearer sandbox-spoof")],
+    )
+    assert status == 200
+    assert len(captured) == 1
+    assert str(captured[0].url) == "http://host.docker.internal:8090/models"
+    assert captured[0].headers["authorization"] == "Bearer host-secret"
+
+    # 4. Anthropic route injects x-api-key and anthropic-version.
+    status, _headers, _body = await _call_asgi(
+        app,
+        "GET",
+        "/__tth/provider/anthropic/v1/models",
+        headers=[(b"x-api-key", b"spoofed")],
+    )
+    assert status == 200
+    assert str(captured[1].url) == "https://api.anthropic.com/v1/models"
+    assert captured[1].headers["x-api-key"] == "ant-secret"
+    assert captured[1].headers["anthropic-version"] == "2023-06-01"
+    assert "authorization" not in captured[1].headers
+    assert os.environ.get("ANTHROPIC_API_KEY") is None

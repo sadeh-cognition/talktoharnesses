@@ -27,12 +27,17 @@ from talktoharnesses.gateway.credentials import (
     UnsupportedCredential,
     atomic_json,
 )
-from talktoharnesses.gateway.routes import GATEWAY_HOST, GATEWAY_PORT
+from talktoharnesses.gateway.routes import (
+    GATEWAY_HOST,
+    GATEWAY_PORT,
+    PROVIDER_ROUTE_PREFIX,
+)
 from talktoharnesses.remote import custom_images, docker_ops, sandbox_auth, sandbox_rtk
 from talktoharnesses.remote.container_spec import AttachedNetwork, BindMountSpec, ContainerSpec
 from talktoharnesses.remote.host_paths import HostPaths
 from talktoharnesses.remote.mcp_relay import ROUTES_FILE, ensure_mcp_relay, register_mcp_servers
 from talktoharnesses.remote.mount_plan import MountPlan, resolve_workspace_paths
+from talktoharnesses.remote.provider_relay import ensure_provider_relay
 from talktoharnesses.remote.sandbox import (
     SPLIT_ADAPTER_FACTORY_ENV,
     HostCredentials,
@@ -221,6 +226,18 @@ class IsolatedSandbox(SandboxManager):
         if (self.state / ROUTES_FILE).exists():
             ensure_mcp_relay(self.state)
         ensure_service_relay(self.state, self.revision)
+        if self._serves_provider_relay():
+            ensure_provider_relay(self.state, self.config)
+
+    def _serves_provider_relay(self) -> bool:
+        config_path = self.layout.config_file
+        if not config_path.is_file():
+            return False
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return data.get("kind") == HarnessKind.HARNESS.value
 
     @contextlib.contextmanager
     def _serving_sessions_that_stay(self) -> Iterator[None]:
@@ -466,23 +483,27 @@ class IsolatedSandbox(SandboxManager):
             client = self._docker_client(kind)
             self._ensure_gateway_image(client, kind, auth_file)
             identity = ScopeIdentity.load_or_create(self.state / "identity.json")
-            vault = CredentialVault(
-                kind=kind,
-                seed=identity.seed,
-                auth_file=Path(auth_file) if auth_file else None,
-                api_keys=keys,
-            )
-            try:
-                virtual_env, virtual_auth = vault.snapshot()
-            except MissingLogin as exc:
-                # The file is there, the kind's login in it is not: the fix is
-                # the one for a host that never signed in.
-                raise credentials.missing() from exc
-            except (OSError, ValueError, UnsupportedCredential) as exc:
-                raise DomainError(
-                    ErrorCode.CREDENTIAL_PROXY_UNSUPPORTED,
-                    "The configured login cannot be proxied safely.",
-                ) from exc
+            if auth_file is None and not keys:
+                virtual_env: dict[str, str] = {}
+                virtual_auth: Any | None = None
+            else:
+                vault = CredentialVault(
+                    kind=kind,
+                    seed=identity.seed,
+                    auth_file=Path(auth_file) if auth_file else None,
+                    api_keys=keys,
+                )
+                try:
+                    virtual_env, virtual_auth = vault.snapshot()
+                except MissingLogin as exc:
+                    # The file is there, the kind's login in it is not: the fix is
+                    # the one for a host that never signed in.
+                    raise credentials.missing() from exc
+                except (OSError, ValueError, UnsupportedCredential) as exc:
+                    raise DomainError(
+                        ErrorCode.CREDENTIAL_PROXY_UNSUPPORTED,
+                        "The configured login cannot be proxied safely.",
+                    ) from exc
             network_name = self.layout.network
             try:
                 network = client.networks.get(network_name)
@@ -550,6 +571,10 @@ class IsolatedSandbox(SandboxManager):
                     "NODE_NO_WARNINGS": "1",
                     "TTH_COMMAND_CHECK_URL": f"{_GATEWAY_PROXY}/__tth/command-check",
                 }
+                if kind is HarnessKind.HARNESS:
+                    environment["TTH_PROVIDER_GATEWAY_URL"] = (
+                        f"{_GATEWAY_PROXY}{PROVIDER_ROUTE_PREFIX.rstrip('/')}"
+                    )
                 if adapter_factory:
                     environment[SPLIT_ADAPTER_FACTORY_ENV] = adapter_factory
                 # Before the home volume is seeded from the new image: never

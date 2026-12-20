@@ -23,7 +23,7 @@ from talktoharnesses.application.faults import FaultCallback
 from talktoharnesses.application.interaction_broker import InteractionBroker
 from talktoharnesses.application.observability import get_observability
 from talktoharnesses.application.persistence import Persistence
-from talktoharnesses.application.provider_logins import ProviderLogins
+from talktoharnesses.application.provider_logins import ProviderConfigs, ProviderLogins
 from talktoharnesses.application.publisher import CommittedEventPublisher
 from talktoharnesses.application.readiness import ProbeAdapterFactory, ReadinessProbeMonitor
 from talktoharnesses.application.seeding import ConversationSeeder
@@ -189,8 +189,10 @@ class TalkToHarnessesService:
         prepare_sandbox: SandboxReader = _unsandboxed,
         credentials: CredentialReader = _no_credentials,
         provider_logins: ProviderLogins | None = None,
+        provider_configs: ProviderConfigs | None = None,
     ) -> None:
         self._provider_logins = provider_logins
+        self._provider_configs = provider_configs
         self._sandbox_policies = sandbox_policies
         self._stop_sandbox = stop_sandbox
         self._sandbox_status = sandbox_status
@@ -489,6 +491,15 @@ class TalkToHarnessesService:
         if self._provider_logins is None:
             raise DomainError(ErrorCode.INVALID_STATE, "this host runs no provider sign-ins")
         return self._provider_logins
+
+    @property
+    def provider_configs(self) -> ProviderConfigs:
+        """Managed local/cloud provider configurations for ``tth-harness``."""
+        if self._provider_configs is None:
+            raise DomainError(
+                ErrorCode.INVALID_STATE, "this host keeps no tth-harness provider configurations"
+            )
+        return self._provider_configs
 
     async def get_harness_sandbox(self, owner_id: str, harness_id: UUID) -> SandboxStatus:
         """The harness's sandbox as this process sees it (:class:`SandboxStatus`)."""

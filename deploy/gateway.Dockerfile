@@ -19,5 +19,5 @@ ENV PATH=/app/.venv/bin:$PATH
 # or a policy listing a kind added since the label (kind-<kind>), or a Claude
 # Code sandbox on a login file (claude-login-entry), on a gateway image without
 # the feature (remote/isolated_sandbox.py GATEWAY_FEATURES_LABEL).
-LABEL io.talktoharnesses.gateway-features="local-services,denied-paths,kind-antigravity,claude-login-entry"
+LABEL io.talktoharnesses.gateway-features="local-services,denied-paths,kind-antigravity,claude-login-entry,provider-relay"
 ENTRYPOINT ["python", "-m", "talktoharnesses.gateway.server", "/state/config.json"]

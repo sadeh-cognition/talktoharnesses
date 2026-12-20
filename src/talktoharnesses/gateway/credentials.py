@@ -227,6 +227,7 @@ KIND_CREDENTIAL_SPECS: Mapping[HarnessKind, KindCredentialSpec] = {
     ),
     HarnessKind.MUSE: KindCredentialSpec(muse_api_origin_rewrite=True),
     HarnessKind.ANTIGRAVITY: KindCredentialSpec(),
+    HarnessKind.HARNESS: KindCredentialSpec(),
 }
 assert set(KIND_CREDENTIAL_SPECS) == set(HarnessKind), (
     f"KIND_CREDENTIAL_SPECS missing kinds: {set(HarnessKind) - set(KIND_CREDENTIAL_SPECS)}"
