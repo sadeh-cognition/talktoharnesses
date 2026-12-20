@@ -23,6 +23,8 @@ from tth_harness.providers.base import (
     ToolCall,
     ToolDefinition,
     UsageDelta,
+    raise_for_provider_http_error,
+    raise_for_provider_stream_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -184,10 +186,10 @@ class AnthropicProvider:
             async with client.stream("POST", url, json=body) as response:
                 if response.status_code >= 400:
                     detail = (await response.aread()).decode("utf-8", errors="replace")[:500]
-                    raise DomainError(
-                        ErrorCode.PROTOCOL_ERROR,
-                        f"Anthropic returned HTTP {response.status_code}: {detail}",
-                        details={"provider": self.id, "status_code": response.status_code},
+                    raise_for_provider_http_error(
+                        label=self.label,
+                        status_code=response.status_code,
+                        detail=detail,
                     )
                 async for line in response.aiter_lines():
                     if not line or not line.startswith("data:"):
@@ -203,18 +205,7 @@ class AnthropicProvider:
                         continue
                     event_type = event.get("type")
                     if event_type == "error":
-                        err = event.get("error")
-                        if isinstance(err, dict):
-                            err_type = str(err.get("type") or "error")
-                            err_msg = str(err.get("message") or err_type)
-                        else:
-                            err_type = "error"
-                            err_msg = str(err or "Anthropic stream error")
-                        raise DomainError(
-                            ErrorCode.PROTOCOL_ERROR,
-                            f"Anthropic stream error ({err_type}): {err_msg}",
-                            details={"provider": self.id, "error_type": err_type},
-                        )
+                        raise_for_provider_stream_error(label=self.label, error=event.get("error"))
                     if event_type == "message_start":
                         message = event.get("message")
                         if isinstance(message, dict):

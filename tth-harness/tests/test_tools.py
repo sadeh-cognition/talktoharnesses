@@ -474,3 +474,81 @@ async def test_read_file_pagination_cap_line_bounds_and_invalid_path(tmp_path: P
     assert len(tail_lines) == 3
     assert tail_lines[0].startswith(f"{tail_start}: line-{tail_start}-")
     assert tail_lines[-1].startswith(f"{total_lines}: line-{total_lines}-")
+
+
+@pytest.mark.asyncio
+async def test_run_shell_scopes_session_approval_by_cwd_and_checks_cwd_after_approval(
+    tmp_path: Path,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    approvals: list[object] = []
+    decisions = iter(
+        [
+            ApprovalDecision.ALLOW_SESSION,
+            ApprovalDecision.DENY,
+            ApprovalDecision.DENY,
+            ApprovalDecision.ALLOW_ONCE,
+        ]
+    )
+
+    async def responder(payload: object) -> InteractionAnswer:
+        approvals.append(payload)
+        return InteractionAnswer(
+            interaction_id=payload.interaction_id,  # type: ignore[attr-defined]
+            decision=next(decisions),
+        )
+
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=False,
+        request_interaction=responder,
+    )
+
+    # 1. ALLOW_SESSION in dir_a reuses approval in dir_a, but NOT in dir_b.
+    first = await executor.execute(
+        turn_id=uuid4(),
+        name="run_shell",
+        arguments={"command": "pwd", "cwd": str(dir_a)},
+    )
+    assert first.outcome == ToolOutcome.SUCCESS
+    assert len(approvals) == 1
+
+    repeat_same_dir = await executor.execute(
+        turn_id=uuid4(),
+        name="run_shell",
+        arguments={"command": "pwd", "cwd": str(dir_a)},
+    )
+    assert repeat_same_dir.outcome == ToolOutcome.SUCCESS
+    assert len(approvals) == 1
+
+    other_dir = await executor.execute(
+        turn_id=uuid4(),
+        name="run_shell",
+        arguments={"command": "pwd", "cwd": str(dir_b)},
+    )
+    assert other_dir.outcome == ToolOutcome.CANCELLED
+    assert len(approvals) == 2
+
+    # 2. Missing cwd does not leak existence before approval:
+    # denied -> CANCELLED, allowed -> FAILURE.
+    missing = tmp_path / "does_not_exist"
+    denied_missing = await executor.execute(
+        turn_id=uuid4(),
+        name="run_shell",
+        arguments={"command": "pwd", "cwd": str(missing)},
+    )
+    assert denied_missing.outcome == ToolOutcome.CANCELLED
+    assert len(approvals) == 3
+
+    allowed_missing = await executor.execute(
+        turn_id=uuid4(),
+        name="run_shell",
+        arguments={"command": "pwd", "cwd": str(missing)},
+    )
+    assert allowed_missing.outcome == ToolOutcome.FAILURE
+    assert "Working directory not found" in allowed_missing.output
+    assert len(approvals) == 4

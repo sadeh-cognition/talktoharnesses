@@ -537,8 +537,6 @@ class ToolExecutor:
         if not isinstance(command, str) or not command.strip():
             return ToolExecutionResult(ToolOutcome.FAILURE, "run_shell requires a command.")
         cwd = self._resolve_path(str(args.get("cwd") or "."))
-        if not cwd.is_dir():
-            return ToolExecutionResult(ToolOutcome.FAILURE, f"Working directory not found: {cwd}")
         timeout_raw = args.get("timeout_seconds")
         timeout = (
             min(float(timeout_raw), MAX_SHELL_TIMEOUT)
@@ -569,12 +567,14 @@ class ToolExecutor:
             tool_name="run_shell",
             summary=command,
             action=CommandApprovalAction.from_shell_line(command),
-            session_key=f"shell:{command}",
+            session_key=f"shell:{cwd}:{command}",
             command_args=("/bin/bash", "-lc", command),
             redaction_patterns=redaction_patterns,
         )
         if not approved:
             return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to run command.")
+        if not cwd.is_dir():
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"Working directory not found: {cwd}")
 
         proc_result = await self._subprocesses.run(
             ("/bin/bash", "-lc", command),

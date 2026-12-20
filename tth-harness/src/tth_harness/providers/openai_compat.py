@@ -27,6 +27,8 @@ from tth_harness.providers.base import (
     ToolCall,
     ToolDefinition,
     UsageDelta,
+    raise_for_provider_http_error,
+    raise_for_provider_stream_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -266,10 +268,10 @@ class OpenAICompatProvider:
             async with client.stream("POST", url, json=body) as response:
                 if response.status_code >= 400:
                     detail = (await response.aread()).decode("utf-8", errors="replace")[:500]
-                    raise DomainError(
-                        ErrorCode.PROTOCOL_ERROR,
-                        f"{self.label} returned HTTP {response.status_code}: {detail}",
-                        details={"provider": self.id, "status_code": response.status_code},
+                    raise_for_provider_http_error(
+                        label=self.label,
+                        status_code=response.status_code,
+                        detail=detail,
                     )
                 async for line in response.aiter_lines():
                     if not line or line.startswith(":"):
@@ -287,17 +289,7 @@ class OpenAICompatProvider:
                         continue
                     err = chunk.get("error")
                     if err is not None:
-                        if isinstance(err, dict):
-                            err_type = str(err.get("type") or err.get("code") or "error")
-                            err_msg = str(err.get("message") or err_type)
-                        else:
-                            err_type = "error"
-                            err_msg = str(err)
-                        raise DomainError(
-                            ErrorCode.PROTOCOL_ERROR,
-                            f"{self.label} stream error ({err_type}): {err_msg}",
-                            details={"provider": self.id, "error_type": err_type},
-                        )
+                        raise_for_provider_stream_error(label=self.label, error=err)
                     if isinstance(chunk.get("model"), str) and chunk["model"]:
                         resolved_model = chunk["model"]
 

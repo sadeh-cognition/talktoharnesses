@@ -4,12 +4,49 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, NoReturn, Protocol
 
 import httpx
 from tth_types.harness import HarnessModelInfo
+from tth_types.turn_failures import provider_failure_code
 
 MessageRole = Literal["system", "user", "assistant", "tool"]
+
+
+class ProviderError(Exception):
+    """Provider HTTP or SSE stream failure classified via ``provider_failure_code``."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+
+def raise_for_provider_http_error(
+    *,
+    label: str,
+    status_code: int,
+    detail: str,
+) -> NoReturn:
+    """Classify an HTTP >= 400 provider response and raise :class:`ProviderError`."""
+    code = provider_failure_code(detail, http_status=status_code)
+    raise ProviderError(code, f"{label} returned HTTP {status_code}: {detail}")
+
+
+def raise_for_provider_stream_error(
+    *,
+    label: str,
+    error: object,
+) -> NoReturn:
+    """Classify an in-stream SSE error payload and raise :class:`ProviderError`."""
+    if isinstance(error, dict):
+        err_type = str(error.get("type") or error.get("code") or "error")
+        err_msg = str(error.get("message") or err_type)
+    else:
+        err_type = "error"
+        err_msg = str(error or f"{label} stream error")
+    code = provider_failure_code(err_msg, detail=error)
+    raise ProviderError(code, f"{label} stream error ({err_type}): {err_msg}")
 
 
 @dataclass(frozen=True, slots=True)

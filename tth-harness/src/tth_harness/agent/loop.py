@@ -30,6 +30,7 @@ from tth_harness.providers.base import (
     ChatMessage,
     CompletionFinished,
     ModelProvider,
+    ProviderError,
     ReasoningDelta,
     TextDelta,
     ToolCall,
@@ -126,14 +127,14 @@ async def run_turn(
         iteration_text_parts.clear()
         return full_text
 
-    def repair_transcript(reason: str) -> None:
-        """Keep ``messages`` protocol-valid after an interruption or error."""
+    def finalize_transcript(closing_note: str) -> None:
+        """Keep ``messages`` protocol-valid at every turn exit."""
         if pending_tool_calls:
             for tc in pending_tool_calls:
                 messages.append(
                     ChatMessage(
                         role="tool",
-                        content=reason,
+                        content=closing_note,
                         tool_call_id=tc.id,
                         name=tc.name,
                     )
@@ -142,13 +143,14 @@ async def run_turn(
         if not committed_any_step:
             del messages[turn_start:]
             return
-        # Drop any trailing unanswered user message (e.g. a steer whose provider call failed).
+        # Drop any trailing unanswered user message (e.g. a steer whose provider
+        # call failed or returned an empty completion).
         while len(messages) > turn_start and messages[-1].role == "user":
             messages.pop()
         # Strict role-alternation providers (llama.cpp Jinja templates, Gemini)
         # reject a ``tool`` message followed directly by a new ``user`` turn.
         if len(messages) > turn_start and messages[-1].role == "tool":
-            messages.append(ChatMessage(role="assistant", content=reason))
+            messages.append(ChatMessage(role="assistant", content=closing_note))
 
     try:
         max_steps = MAX_TOOL_ITERATIONS if mode == "code" else 1
@@ -219,8 +221,6 @@ async def run_turn(
                         else:
                             messages.append(ChatMessage(role="user", content=steered))
                         continue
-                if not committed_any_step:
-                    del messages[turn_start:]
                 completed_cleanly = True
                 break
 
@@ -252,7 +252,7 @@ async def run_turn(
                 messages.append(ChatMessage(role="user", content=steered))
 
         if not completed_cleanly:
-            repair_transcript("Turn exceeded maximum tool iterations.")
+            finalize_transcript("Turn exceeded maximum tool iterations.")
             on_save()
             emit(
                 TurnFailedPayload(
@@ -262,6 +262,7 @@ async def run_turn(
                 )
             )
             return
+        finalize_transcript("Turn completed.")
         on_save()
         emit(
             TurnCompletedPayload(
@@ -273,12 +274,23 @@ async def run_turn(
         if tool_executor is not None:
             tool_executor.terminate_processes()
         close_open_streams()
-        repair_transcript("Tool execution interrupted.")
+        finalize_transcript("Tool execution interrupted.")
         on_save()
         emit(TurnInterruptedPayload(turn_id=turn_id, reason="interrupted"))
+    except ProviderError as exc:
+        close_open_streams()
+        finalize_transcript("Tool execution aborted due to error.")
+        on_save()
+        emit(
+            TurnFailedPayload(
+                turn_id=turn_id,
+                error_code=exc.code,
+                message=redact(exc.message, patterns),
+            )
+        )
     except DomainError as exc:
         close_open_streams()
-        repair_transcript("Tool execution aborted due to error.")
+        finalize_transcript("Tool execution aborted due to error.")
         on_save()
         emit(
             TurnFailedPayload(
@@ -289,7 +301,7 @@ async def run_turn(
         )
     except Exception as exc:
         close_open_streams()
-        repair_transcript("Tool execution aborted due to error.")
+        finalize_transcript("Tool execution aborted due to error.")
         on_save()
         emit(
             TurnFailedPayload(

@@ -10,14 +10,25 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from tth_types.errors import DomainError
-from tth_types.events import UsageUpdatedPayload
+from tth_types.events import TurnFailedPayload, UsageUpdatedPayload
 from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
+from tth_types.turn_failures import (
+    AUTHENTICATION_FAILED,
+    PROVIDER_ERROR,
+    PROVIDER_OVERLOADED,
+    PROVIDER_RATE_LIMITED,
+)
 
 from tth_harness.agent.loop import run_turn
 from tth_harness.agent.tools import ToolExecutor
 from tth_harness.providers.anthropic import AnthropicProvider, _format_anthropic_payload
-from tth_harness.providers.base import ChatMessage, CompletionFinished, ToolCall, UsageDelta
+from tth_harness.providers.base import (
+    ChatMessage,
+    CompletionFinished,
+    ProviderError,
+    ToolCall,
+    UsageDelta,
+)
 from tth_harness.providers.openai_compat import OpenAICompatProvider
 
 
@@ -61,7 +72,7 @@ async def test_anthropic_coalesces_consecutive_user_messages_and_surfaces_stream
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=error_sse))
     ) as client:
-        with pytest.raises(DomainError, match="overloaded_error"):
+        with pytest.raises(ProviderError, match="overloaded_error") as exc_info:
             async for _event in provider.stream_completion(
                 client,
                 model="claude-sonnet-4-5",
@@ -69,6 +80,7 @@ async def test_anthropic_coalesces_consecutive_user_messages_and_surfaces_stream
                 tools=[],
             ):
                 pass
+        assert exc_info.value.code == PROVIDER_OVERLOADED
 
 
 @pytest.mark.asyncio
@@ -125,7 +137,7 @@ async def test_openai_compat_surfaces_in_stream_sse_errors() -> None:
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=error_sse))
     ) as client:
-        with pytest.raises(DomainError, match="Too many requests"):
+        with pytest.raises(ProviderError, match="Too many requests") as exc_info:
             async for _event in provider.stream_completion(
                 client,
                 model="gpt-4.1-mini",
@@ -133,6 +145,7 @@ async def test_openai_compat_surfaces_in_stream_sse_errors() -> None:
                 tools=[],
             ):
                 pass
+        assert exc_info.value.code == PROVIDER_RATE_LIMITED
 
 
 @pytest.mark.asyncio
@@ -357,3 +370,81 @@ async def test_openai_compat_deduplicates_cumulative_usage_and_replays_valid_jso
     assistant_msgs = [m for m in recorded_bodies[1]["messages"] if m["role"] == "assistant"]
     replayed_args = assistant_msgs[0]["tool_calls"][0]["function"]["arguments"]
     assert json.loads(replayed_args) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider_id", "status_code", "body", "expected_code"),
+    [
+        (
+            "openai",
+            429,
+            b'{"error":"provider_request_failed","status":429}',
+            PROVIDER_RATE_LIMITED,
+        ),
+        (
+            "openai",
+            401,
+            b'{"error":"provider_request_failed","status":401}',
+            AUTHENTICATION_FAILED,
+        ),
+        (
+            "anthropic",
+            529,
+            b'{"error":"provider_request_failed","status":529}',
+            PROVIDER_OVERLOADED,
+        ),
+        (
+            "anthropic",
+            500,
+            b'{"error":"provider_request_failed","status":500}',
+            PROVIDER_ERROR,
+        ),
+        (
+            "anthropic",
+            200,
+            (
+                b'event: error\ndata: {"type":"error","error":'
+                b'{"type":"overloaded_error","message":"Overloaded"}}\n\n'
+            ),
+            PROVIDER_OVERLOADED,
+        ),
+    ],
+)
+async def test_run_turn_classifies_provider_failures_with_canonical_codes(
+    tmp_path: Path,
+    provider_id: str,
+    status_code: int,
+    body: bytes,
+    expected_code: str,
+) -> None:
+    spec = HARNESS_PROVIDER_DEFINITIONS[provider_id]
+    provider = (
+        AnthropicProvider(spec, "http://tth-gateway.invalid:8080/__tth/provider")
+        if spec.protocol == "anthropic"
+        else OpenAICompatProvider(spec, "http://tth-gateway.invalid:8080/__tth/provider")
+    )
+    events: list[object] = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(status_code, content=body))
+    ) as client:
+        await run_turn(
+            client=client,
+            provider=provider,
+            raw_model="test-model",
+            mode="model",
+            effort=None,
+            service_tier=None,
+            turn_id=uuid4(),
+            prompt="hello",
+            messages=[],
+            working_directory=tmp_path,
+            tool_executor=None,
+            mcp_bridge=None,
+            steer_queue=asyncio.Queue(),
+            emit=events.append,
+            on_save=lambda: None,
+        )
+    failed = [ev for ev in events if isinstance(ev, TurnFailedPayload)]
+    assert len(failed) == 1
+    assert failed[0].error_code == expected_code
