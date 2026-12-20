@@ -9,12 +9,11 @@ enter sandbox containers or status payloads.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import json
 import os
-import shutil
-import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +28,7 @@ from tth_types.providers import (
     ProviderConfigSource,
 )
 
+from talktoharnesses.gateway.credentials import atomic_write_text
 from talktoharnesses.remote.sandbox import SandboxConfig
 
 __all__ = [
@@ -111,16 +111,26 @@ def _read_store(path: Path | None) -> dict[str, _StoredProviderEntry]:
 def _write_store(path: Path, entries: dict[str, _StoredProviderEntry]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     document = _StoredProvidersDocument(providers=entries).model_dump(mode="json")
-    payload = json.dumps(document, indent=2, sort_keys=True).encode("utf-8")
-    staging = Path(tempfile.mkdtemp(prefix=".providers-", dir=path.parent))
-    try:
-        candidate = staging / path.name
-        descriptor = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(payload)
-        os.replace(candidate, path)
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
+    atomic_write_text(path, json.dumps(document, indent=2, sort_keys=True))
+
+
+@contextlib.contextmanager
+def _locked_store(
+    config: SandboxConfig,
+) -> Iterator[tuple[Path, dict[str, _StoredProviderEntry]]]:
+    path = _store_path(config)
+    if path is None:
+        raise DomainError(
+            ErrorCode.INVALID_STATE,
+            "This TalkToHarnesses host has no managed credential directory configured.",
+        )
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (path.parent / "providers.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield path, _read_store(path)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def _env_value(environ: Mapping[str, str], variable: str | None) -> str | None:
@@ -208,52 +218,40 @@ def save_provider_config(
 ) -> HarnessProviderStatus:
     """Blocking; persist a managed configuration for ``provider_id``."""
     spec = _require_spec(provider_id)
-    path = _store_path(config)
-    if path is None:
-        raise DomainError(
-            ErrorCode.INVALID_STATE,
-            "This TalkToHarnesses host has no managed credential directory configured.",
-        )
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (path.parent / "providers.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            entries = _read_store(path)
-            existing = entries.get(provider_id)
-            if spec.base_url_required:
-                base_url = (
-                    update.base_url
-                    if "base_url" in update.model_fields_set
-                    else (existing.base_url if existing else None)
-                )
-                if not base_url:
-                    raise DomainError(
-                        ErrorCode.INVALID_STATE,
-                        f"A base URL is required for {spec.label}.",
-                        details={"provider": provider_id},
-                    )
-            else:
-                base_url = None
-
-            if update.clear_api_key:
-                api_key = None
-            elif update.api_key is not None:
-                api_key = update.api_key
-            else:
-                api_key = existing.api_key if existing else None
-
-            if spec.api_key_required and not api_key:
+    with _locked_store(config) as (path, entries):
+        existing = entries.get(provider_id)
+        if spec.base_url_required:
+            base_url = (
+                update.base_url
+                if "base_url" in update.model_fields_set
+                else (existing.base_url if existing else None)
+            )
+            if not base_url:
                 raise DomainError(
                     ErrorCode.INVALID_STATE,
-                    f"An API key is required for {spec.label}.",
+                    f"A base URL is required for {spec.label}.",
                     details={"provider": provider_id},
                 )
+        else:
+            base_url = None
 
-            entries[provider_id] = _StoredProviderEntry(base_url=base_url, api_key=api_key)
-            _write_store(path, entries)
-            return _status_for(spec, entries[provider_id], environ)
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+        if update.clear_api_key:
+            api_key = None
+        elif update.api_key is not None:
+            api_key = update.api_key
+        else:
+            api_key = existing.api_key if existing else None
+
+        if spec.api_key_required and not api_key:
+            raise DomainError(
+                ErrorCode.INVALID_STATE,
+                f"An API key is required for {spec.label}.",
+                details={"provider": provider_id},
+            )
+
+        entries[provider_id] = _StoredProviderEntry(base_url=base_url, api_key=api_key)
+        _write_store(path, entries)
+        return _status_for(spec, entries[provider_id], environ)
 
 
 def delete_provider_config(
@@ -263,23 +261,11 @@ def delete_provider_config(
 ) -> HarnessProviderStatus:
     """Blocking; remove the managed configuration for ``provider_id``."""
     spec = _require_spec(provider_id)
-    path = _store_path(config)
-    if path is None:
-        raise DomainError(
-            ErrorCode.INVALID_STATE,
-            "This TalkToHarnesses host has no managed credential directory configured.",
-        )
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (path.parent / "providers.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            entries = _read_store(path)
-            if provider_id in entries:
-                entries.pop(provider_id)
-                _write_store(path, entries)
-            return _status_for(spec, None, environ)
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+    with _locked_store(config) as (path, entries):
+        if provider_id in entries:
+            entries.pop(provider_id)
+            _write_store(path, entries)
+        return _status_for(spec, None, environ)
 
 
 def resolve_provider_upstream(

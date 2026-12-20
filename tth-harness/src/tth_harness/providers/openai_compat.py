@@ -92,7 +92,7 @@ def _format_openai_messages(messages: Sequence[ChatMessage]) -> list[dict[str, A
                     "type": "function",
                     "function": {
                         "name": tc.name,
-                        "arguments": tc.raw_arguments or json.dumps(tc.arguments),
+                        "arguments": json.dumps(tc.arguments),
                     },
                 }
                 for tc in msg.tool_calls
@@ -259,6 +259,7 @@ class OpenAICompatProvider:
         tool_buffers: dict[int, dict[str, str]] = {}
         finish_reason: str | None = None
         resolved_model: str | None = None
+        latest_usage: UsageDelta | None = None
 
         try:
             async with client.stream("POST", url, json=body) as response:
@@ -301,7 +302,9 @@ class OpenAICompatProvider:
 
                     usage = chunk.get("usage")
                     if isinstance(usage, dict):
-                        yield _usage_from_openai(usage, chunk.get("timings"), resolved_model)
+                        latest_usage = _usage_from_openai(
+                            usage, chunk.get("timings"), resolved_model
+                        )
 
                     choices = chunk.get("choices")
                     if not isinstance(choices, list) or not choices:
@@ -349,6 +352,9 @@ class OpenAICompatProvider:
                 details={"provider": self.id},
             ) from exc
 
+        if latest_usage is not None:
+            yield latest_usage
+
         assembled: list[ToolCall] = []
         for idx in sorted(tool_buffers):
             slot = tool_buffers[idx]
@@ -360,7 +366,6 @@ class OpenAICompatProvider:
                     id=slot["id"] or f"call_{uuid4().hex[:12]}",
                     name=slot["name"],
                     arguments=args,
-                    raw_arguments=slot["arguments"],
                     parse_error=parse_error,
                 )
             )

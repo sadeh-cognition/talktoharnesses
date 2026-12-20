@@ -309,7 +309,6 @@ class AnthropicProvider:
                     id=entry["id"],
                     name=entry["name"],
                     arguments=args,
-                    raw_arguments=raw_json,
                     parse_error=parse_error,
                 )
             )

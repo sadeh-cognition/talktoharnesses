@@ -736,7 +736,12 @@ async def test_turn_failure_and_tool_interrupt_preserve_valid_transcript(
 
 @pytest.mark.asyncio
 async def test_redaction_patterns_scrub_streamed_text_and_shell_output(tmp_path: Path) -> None:
-    from tth_types.events import CommandOutputPayload, ToolCompletedPayload
+    from tth_types.events import (
+        CommandOutputPayload,
+        CommandRequestedPayload,
+        ToolCompletedPayload,
+        ToolRequestedPayload,
+    )
     from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
 
     from tth_harness.agent.loop import run_turn
@@ -827,3 +832,358 @@ async def test_redaction_patterns_scrub_streamed_text_and_shell_output(tmp_path:
     assert tool_done and all(secret not in (e.output_tail or "") for e in tool_done)
     msg_done = [e for e in events if isinstance(e, AssistantMessageCompletedPayload)]
     assert msg_done and secret not in msg_done[0].text
+    tool_reqs = [e for e in events if isinstance(e, ToolRequestedPayload)]
+    assert tool_reqs and all(secret not in json.dumps(e.arguments) for e in tool_reqs)
+    cmd_reqs = [e for e in events if isinstance(e, CommandRequestedPayload)]
+    assert cmd_reqs and all(secret not in " ".join(e.argv) for e in cmd_reqs)
+
+
+@pytest.mark.asyncio
+async def test_mcp_bridge_sends_initialized_notification_and_gates_approvals(
+    tmp_path: Path,
+) -> None:
+    from tth_types.enums import ApprovalDecision, InteractionKind, ToolOutcome
+    from tth_types.events import ToolCompletedPayload
+    from tth_types.harness import HarnessMcpServer, InteractionAnswer
+    from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
+
+    from tth_harness.agent.loop import run_turn
+    from tth_harness.agent.mcp_bridge import McpBridge
+    from tth_harness.agent.tools import ToolExecutor
+    from tth_harness.providers.openai_compat import OpenAICompatProvider
+
+    initialized_servers: set[str] = set()
+    mcp_calls: list[dict[str, object]] = []
+    llm_calls = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal llm_calls
+        if req.url.host == "mcp.example":
+            body = json.loads(req.content)
+            server = req.url.path.strip("/")
+            method = body.get("method")
+            if method == "initialize":
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": body["id"], "result": {"capabilities": {}}},
+                    headers={"mcp-session-id": f"sess-{server}"},
+                )
+            if method == "notifications/initialized":
+                initialized_servers.add(server)
+                return httpx.Response(202)
+            if method == "tools/list":
+                if server not in initialized_servers:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "error": {"code": -32600, "message": "not initialized"},
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "tools": [
+                                {
+                                    "name": "ping",
+                                    "description": "Ping",
+                                    "inputSchema": {"type": "object", "properties": {}},
+                                }
+                            ]
+                        },
+                    },
+                )
+            if method == "tools/call":
+                mcp_calls.append(body["params"])
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {"content": [{"type": "text", "text": "pong"}]},
+                    },
+                )
+        llm_calls += 1
+        if llm_calls == 1:
+            return httpx.Response(
+                200,
+                content=_sse(
+                    {
+                        "model": "gpt-4.1-mini",
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_mcp_1",
+                                            "function": {
+                                                "name": "mcp__srv_a__ping",
+                                                "arguments": "{}",
+                                            },
+                                        }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                    }
+                ),
+            )
+        return httpx.Response(
+            200,
+            content=_sse(
+                {
+                    "model": "gpt-4.1-mini",
+                    "choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}],
+                }
+            ),
+        )
+
+    bridge = McpBridge(
+        (
+            HarnessMcpServer(name="srv_a", url="http://mcp.example/srv_a"),
+            HarnessMcpServer(name="srv_b", url="http://mcp.example/srv_b"),
+        )
+    )
+    approval_requests: list[object] = []
+
+    async def deny_all(payload: object) -> InteractionAnswer:
+        approval_requests.append(payload)
+        return InteractionAnswer(
+            interaction_id=payload.interaction_id,  # type: ignore[attr-defined]
+            decision=ApprovalDecision.DENY,
+        )
+
+    events: list[object] = []
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=False,
+        emit=events.append,
+        request_interaction=deny_all,
+    )
+    provider = OpenAICompatProvider(
+        HARNESS_PROVIDER_DEFINITIONS["openai"],
+        "http://tth-gateway.invalid:8080/__tth/provider",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await bridge.initialize(client)
+        assert initialized_servers == {"srv_a", "srv_b"}
+        assert bridge.has_tool("mcp__srv_a__ping")
+        assert bridge.has_tool("mcp__srv_b__ping")
+        await run_turn(
+            client=client,
+            provider=provider,
+            raw_model="gpt-4.1-mini",
+            mode="code",
+            effort=None,
+            service_tier=None,
+            turn_id=uuid4(),
+            command_id=None,
+            prompt="call mcp",
+            messages=[],
+            working_directory=tmp_path,
+            tool_executor=executor,
+            mcp_bridge=bridge,
+            steer_queue=asyncio.Queue(),
+            emit=events.append,
+            on_save=lambda: None,
+        )
+
+    assert len(approval_requests) == 1
+    req_payload = approval_requests[0]
+    assert req_payload.kind == InteractionKind.APPROVAL  # type: ignore[attr-defined]
+    assert req_payload.request.tool_name == "mcp__srv_a__ping"  # type: ignore[attr-defined]
+    assert mcp_calls == []
+    completed = [e for e in events if isinstance(e, ToolCompletedPayload)]
+    assert completed and completed[0].outcome == ToolOutcome.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_openai_compat_deduplicates_cumulative_usage_and_replays_valid_json_after_parse_error(
+    tmp_path: Path,
+) -> None:
+    from tth_types.events import UsageUpdatedPayload
+    from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
+
+    from tth_harness.agent.loop import run_turn
+    from tth_harness.agent.tools import ToolExecutor
+    from tth_harness.providers.openai_compat import OpenAICompatProvider
+
+    recorded_bodies: list[dict[str, object]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        recorded_bodies.append(json.loads(req.content))
+        if len(recorded_bodies) == 1:
+            return httpx.Response(
+                200,
+                content=_sse(
+                    {
+                        "model": "gemini-2.5-flash",
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_bad",
+                                            "function": {
+                                                "name": "read_file",
+                                                "arguments": '{"path": ',
+                                            },
+                                        }
+                                    ]
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": 100,
+                            "completion_tokens": 5,
+                            "total_tokens": 105,
+                        },
+                    },
+                    {
+                        "model": "gemini-2.5-flash",
+                        "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+                        "usage": {
+                            "prompt_tokens": 100,
+                            "completion_tokens": 12,
+                            "total_tokens": 112,
+                        },
+                    },
+                ),
+            )
+        return httpx.Response(
+            200,
+            content=_sse(
+                {
+                    "model": "gemini-2.5-flash",
+                    "choices": [{"delta": {"content": "ok"}, "finish_reason": None}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 2, "total_tokens": 122},
+                },
+                {
+                    "model": "gemini-2.5-flash",
+                    "choices": [{"delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 4, "total_tokens": 124},
+                },
+            ),
+        )
+
+    events: list[object] = []
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=True,
+        emit=events.append,
+        request_interaction=lambda _p: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+    )
+    provider = OpenAICompatProvider(
+        HARNESS_PROVIDER_DEFINITIONS["gemini"],
+        "http://tth-gateway.invalid:8080/__tth/provider",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await run_turn(
+            client=client,
+            provider=provider,
+            raw_model="gemini-2.5-flash",
+            mode="code",
+            effort=None,
+            service_tier=None,
+            turn_id=uuid4(),
+            command_id=None,
+            prompt="check",
+            messages=[],
+            working_directory=tmp_path,
+            tool_executor=executor,
+            mcp_bridge=None,
+            steer_queue=asyncio.Queue(),
+            emit=events.append,
+            on_save=lambda: None,
+        )
+
+    # Usage should sum once per completion (100+120 input, 12+4 output), not per chunk.
+    usages = [e for e in events if isinstance(e, UsageUpdatedPayload)]
+    assert len(usages) == 2
+    assert usages[-1].input_tokens == 220
+    assert usages[-1].output_tokens == 16
+    assert usages[-1].total_tokens == 236
+    # Second request replays valid JSON in tool_calls[].function.arguments.
+    assistant_msgs = [
+        m for m in recorded_bodies[1]["messages"] if m["role"] == "assistant"  # type: ignore[index]
+    ]
+    replayed_args = assistant_msgs[0]["tool_calls"][0]["function"]["arguments"]
+    assert json.loads(replayed_args) == {}
+
+
+@pytest.mark.asyncio
+async def test_tools_edge_cases_and_session_store_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import stat
+
+    from tth_types.enums import ToolOutcome
+
+    from tth_harness.agent.session_store import SESSIONS_DIR_ENV, save_session
+    from tth_harness.agent.tools import ToolExecutor
+    from tth_harness.providers.base import ChatMessage
+
+    target = tmp_path / "sample.txt"
+    target.write_text("hello", encoding="utf-8")
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("needle-in-git\n", encoding="utf-8")
+    (tmp_path / "visible.txt").write_text("needle-visible\n", encoding="utf-8")
+
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=True,
+        emit=lambda _e: None,
+        request_interaction=lambda _p: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+    )
+
+    empty_edit = await executor.execute(
+        turn_id=uuid4(),
+        name="edit_file",
+        arguments={"path": str(target), "old_text": "", "new_text": "X", "replace_all": True},
+    )
+    assert empty_edit.outcome == ToolOutcome.FAILURE
+    assert target.read_text(encoding="utf-8") == "hello"
+
+    inf_shell = await executor.execute(
+        turn_id=uuid4(),
+        name="run_shell",
+        arguments={"command": "echo ok", "timeout_seconds": float("inf")},
+    )
+    assert inf_shell.outcome == ToolOutcome.SUCCESS
+
+    def _no_which(_name: str) -> None:
+        return None
+
+    monkeypatch.setattr(shutil, "which", _no_which)
+    grep_res = await executor.execute(
+        turn_id=uuid4(),
+        name="grep",
+        arguments={"pattern": "needle", "path": str(tmp_path)},
+    )
+    assert grep_res.outcome == ToolOutcome.SUCCESS
+    assert "needle-visible" in grep_res.output
+    assert "needle-in-git" not in grep_res.output
+
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setenv(SESSIONS_DIR_ENV, str(sessions_dir))
+    save_session(
+        "sess-perm",
+        model="openai/gpt-4.1-mini",
+        mode="code",
+        messages=[ChatMessage(role="user", content="hi")],
+    )
+    mode = stat.S_IMODE((sessions_dir / "sess-perm.json").stat().st_mode)
+    assert mode == 0o600

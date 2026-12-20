@@ -37,7 +37,7 @@ from tth_harness.providers.base import (
     ToolDefinition,
     UsageDelta,
 )
-from tth_harness.shared.redaction import redact
+from tth_harness.shared.redaction import redact, redact_value
 from tth_harness.shared.streamed_text import StreamedMessage, StreamedReasoning
 
 MAX_TOOL_ITERATIONS = 64
@@ -291,7 +291,7 @@ async def _execute_tool_call(
             turn_id=turn_id,
             tool_id=tool_id,
             tool_name=tool_call.name,
-            arguments=tool_call.arguments,
+            arguments=redact_value(tool_call.arguments, redaction_patterns),
         )
     )
     emit(ToolStartedPayload(turn_id=turn_id, tool_id=tool_id, tool_name=tool_call.name))
@@ -307,7 +307,37 @@ async def _execute_tool_call(
         )
         return f"Error parsing tool arguments: {tool_call.parse_error}"
 
+    if tool_executor is None:
+        message = "Tools are disabled in this mode."
+        emit(
+            ToolFailedPayload(
+                turn_id=turn_id,
+                tool_id=tool_id,
+                tool_name=tool_call.name,
+                message=message,
+            )
+        )
+        return message
+
     if mcp_bridge is not None and mcp_bridge.has_tool(tool_call.name):
+        approved = await tool_executor.require_mcp_approval(
+            turn_id=turn_id,
+            tool_name=tool_call.name,
+            summary=f"Call MCP tool {tool_call.name}",
+            redaction_patterns=redaction_patterns,
+        )
+        if not approved:
+            message = "Permission denied to call MCP tool."
+            emit(
+                ToolCompletedPayload(
+                    turn_id=turn_id,
+                    tool_id=tool_id,
+                    tool_name=tool_call.name,
+                    outcome=ToolOutcome.CANCELLED,
+                    output_tail=message,
+                )
+            )
+            return message
         ok, output = await mcp_bridge.call_tool(client, tool_call.name, tool_call.arguments)
         outcome = ToolOutcome.SUCCESS if ok else ToolOutcome.FAILURE
         emit(
@@ -321,20 +351,11 @@ async def _execute_tool_call(
         )
         return output
 
-    if tool_executor is None:
-        message = "Tools are disabled in this mode."
-        emit(
-            ToolFailedPayload(
-                turn_id=turn_id,
-                tool_id=tool_id,
-                tool_name=tool_call.name,
-                message=message,
-            )
-        )
-        return message
-
     result = await tool_executor.execute(
-        turn_id=turn_id, name=tool_call.name, arguments=tool_call.arguments
+        turn_id=turn_id,
+        name=tool_call.name,
+        arguments=tool_call.arguments,
+        redaction_patterns=redaction_patterns,
     )
     emit(
         ToolCompletedPayload(

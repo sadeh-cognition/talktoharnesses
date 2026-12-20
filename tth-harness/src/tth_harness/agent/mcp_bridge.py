@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Sequence
@@ -44,45 +45,65 @@ class McpBridge:
 
     async def initialize(self, client: httpx.AsyncClient) -> None:
         self._tools.clear()
-        for server in self._servers:
-            headers = {h.name: h.value for h in server.headers}
-            try:
-                await self._rpc(
-                    client,
-                    server.name,
-                    server.url,
-                    headers,
-                    "initialize",
-                    {
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": {},
-                        "clientInfo": {"name": "tth-harness", "version": "0.1.0"},
-                    },
-                )
-                result = await self._rpc(client, server.name, server.url, headers, "tools/list", {})
-            except Exception as exc:
-                logger.warning("Failed to initialize MCP server %s: %s", server.name, exc)
+        if not self._servers:
+            return
+        per_server = await asyncio.gather(
+            *(self._initialize_server(client, server) for server in self._servers)
+        )
+        for bound_tools in per_server:
+            for bound in bound_tools:
+                self._tools[bound.public_name] = bound
+
+    async def _initialize_server(
+        self, client: httpx.AsyncClient, server: HarnessMcpServer
+    ) -> list[BoundMcpTool]:
+        headers = {h.name: h.value for h in server.headers}
+        try:
+            await self._rpc(
+                client,
+                server.name,
+                server.url,
+                headers,
+                "initialize",
+                {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "tth-harness", "version": "0.1.0"},
+                },
+            )
+            await self._notify(
+                client,
+                server.name,
+                server.url,
+                headers,
+                "notifications/initialized",
+            )
+            result = await self._rpc(client, server.name, server.url, headers, "tools/list", {})
+        except Exception as exc:
+            logger.warning("Failed to initialize MCP server %s: %s", server.name, exc)
+            return []
+        raw_tools = result.get("tools") if isinstance(result, dict) else None
+        if not isinstance(raw_tools, list):
+            return []
+        discovered: list[BoundMcpTool] = []
+        for item in raw_tools:
+            if not isinstance(item, dict):
                 continue
-            raw_tools = result.get("tools") if isinstance(result, dict) else None
-            if not isinstance(raw_tools, list):
+            raw_name = item.get("name")
+            if not isinstance(raw_name, str) or not raw_name:
                 continue
-            for item in raw_tools:
-                if not isinstance(item, dict):
-                    continue
-                raw_name = item.get("name")
-                if not isinstance(raw_name, str) or not raw_name:
-                    continue
-                public_name = f"mcp__{server.name}__{raw_name}"
-                description = str(
-                    item.get("description") or f"MCP tool {raw_name} on {server.name}"
-                )
-                schema = item.get("inputSchema")
-                parameters: dict[str, Any] = (
-                    dict(schema)
-                    if isinstance(schema, dict)
-                    else {"type": "object", "properties": {}}
-                )
-                self._tools[public_name] = BoundMcpTool(
+            public_name = f"mcp__{server.name}__{raw_name}"
+            description = str(
+                item.get("description") or f"MCP tool {raw_name} on {server.name}"
+            )
+            schema = item.get("inputSchema")
+            parameters: dict[str, Any] = (
+                dict(schema)
+                if isinstance(schema, dict)
+                else {"type": "object", "properties": {}}
+            )
+            discovered.append(
+                BoundMcpTool(
                     public_name=public_name,
                     server_name=server.name,
                     tool_name=raw_name,
@@ -94,6 +115,8 @@ class McpBridge:
                         parameters=parameters,
                     ),
                 )
+            )
+        return discovered
 
     async def call_tool(
         self, client: httpx.AsyncClient, name: str, arguments: dict[str, Any]
@@ -125,6 +148,43 @@ class McpBridge:
             text = json.dumps(result)
         return (not is_error), text
 
+    def _request_headers(
+        self, server_name: str, base_headers: dict[str, str]
+    ) -> dict[str, str]:
+        headers = {
+            **base_headers,
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        session_id = self._session_ids.get(server_name)
+        if session_id:
+            headers["Mcp-Session-Id"] = session_id
+        return headers
+
+    async def _notify(
+        self,
+        client: httpx.AsyncClient,
+        server_name: str,
+        url: str,
+        base_headers: dict[str, str],
+        method: str,
+        params: dict[str, Any] | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        response = await client.post(
+            url,
+            headers=self._request_headers(server_name, base_headers),
+            json=payload,
+            timeout=60.0,
+        )
+        new_session_id = response.headers.get("mcp-session-id")
+        if new_session_id:
+            self._session_ids[server_name] = new_session_id
+        if response.status_code >= 400:
+            raise RuntimeError(f"HTTP {response.status_code}")
+
     async def _rpc(
         self,
         client: httpx.AsyncClient,
@@ -136,18 +196,9 @@ class McpBridge:
     ) -> dict[str, Any]:
         req_id = self._next_id
         self._next_id += 1
-        headers = {
-            **base_headers,
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-        }
-        session_id = self._session_ids.get(server_name)
-        if session_id:
-            headers["Mcp-Session-Id"] = session_id
-
         response = await client.post(
             url,
-            headers=headers,
+            headers=self._request_headers(server_name, base_headers),
             json={"jsonrpc": "2.0", "id": req_id, "method": method, "params": params},
             timeout=60.0,
         )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fnmatch
+import math
 import os
 import re
 import shutil
@@ -42,7 +43,9 @@ from tth_harness.shared.redaction import redact
 MAX_READ_BYTES = 256 * 1024
 MAX_OUTPUT_CHARS = 32_000
 DEFAULT_SHELL_TIMEOUT = 120.0
+MAX_SHELL_TIMEOUT = 600.0
 DEFAULT_GREP_TIMEOUT = 30.0
+_IGNORED_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__"})
 
 EmitEvent = Callable[[HarnessEvent], None]
 RequestInteraction = Callable[[InteractionRequestedPayload], Awaitable[InteractionAnswer]]
@@ -268,14 +271,27 @@ class ToolExecutor:
         turn_id: UUID,
         tool_name: str,
         summary: str,
-        action: CommandApprovalAction | FileApprovalAction,
+        action: CommandApprovalAction | FileApprovalAction | None,
         session_key: str,
         path: str | None = None,
         operation: FileOperation | None = None,
         command_args: tuple[str, ...] | None = None,
+        redaction_patterns: Sequence[str] = (),
     ) -> bool:
         if self.yolo or session_key in self._session_allows:
             return True
+        patterns = redaction_patterns or self._redaction_patterns
+        redacted_action = action
+        if isinstance(action, CommandApprovalAction) and patterns:
+            redacted_action = CommandApprovalAction(
+                argv=tuple(redact(arg, patterns) for arg in action.argv),
+                command_form=action.command_form,
+            )
+        redacted_command_args = (
+            tuple(redact(arg, patterns) for arg in command_args)
+            if command_args is not None
+            else None
+        )
         interaction_id = uuid4()
         payload = InteractionRequestedPayload(
             turn_id=turn_id,
@@ -283,11 +299,11 @@ class ToolExecutor:
             kind=InteractionKind.APPROVAL,
             request=ApprovalRequestPayload(
                 tool_name=tool_name,
-                command_args=command_args,
+                command_args=redacted_command_args,
                 path=path,
                 operation=operation,
-                summary=summary,
-                action=action,
+                summary=redact(summary, patterns),
+                action=redacted_action,
                 available_decisions=(
                     ApprovalDecision.ALLOW_ONCE,
                     ApprovalDecision.ALLOW_SESSION,
@@ -301,9 +317,41 @@ class ToolExecutor:
             return True
         return answer.decision == ApprovalDecision.ALLOW_ONCE
 
+    async def require_mcp_approval(
+        self,
+        *,
+        turn_id: UUID,
+        tool_name: str,
+        summary: str,
+        redaction_patterns: Sequence[str] | None = None,
+    ) -> bool:
+        patterns = (
+            tuple(redaction_patterns)
+            if redaction_patterns is not None
+            else self._redaction_patterns
+        )
+        return await self._require_approval(
+            turn_id=turn_id,
+            tool_name=tool_name,
+            summary=summary,
+            action=None,
+            session_key=f"mcp:{tool_name}",
+            redaction_patterns=patterns,
+        )
+
     async def execute(
-        self, *, turn_id: UUID, name: str, arguments: dict[str, Any]
+        self,
+        *,
+        turn_id: UUID,
+        name: str,
+        arguments: dict[str, Any],
+        redaction_patterns: Sequence[str] | None = None,
     ) -> ToolExecutionResult:
+        patterns = (
+            tuple(redaction_patterns)
+            if redaction_patterns is not None
+            else self._redaction_patterns
+        )
         if name == "read_file":
             return await self._read_file(turn_id, arguments)
         if name == "write_file":
@@ -315,7 +363,7 @@ class ToolExecutor:
         if name == "grep":
             return await self._grep(turn_id, arguments)
         if name == "run_shell":
-            return await self._run_shell(turn_id, arguments)
+            return await self._run_shell(turn_id, arguments, patterns)
         if name == "ask_user":
             return await self._ask_user(turn_id, arguments)
         return ToolExecutionResult(ToolOutcome.FAILURE, f"Unknown tool: {name}")
@@ -421,6 +469,10 @@ class ToolExecutor:
             return ToolExecutionResult(
                 ToolOutcome.FAILURE, "edit_file requires old_text and new_text strings."
             )
+        if not old_text:
+            return ToolExecutionResult(
+                ToolOutcome.FAILURE, "edit_file requires non-empty old_text."
+            )
         path = self._resolve_path(raw_path)
         if not self._is_writable(path):
             return ToolExecutionResult(
@@ -511,7 +563,7 @@ class ToolExecutor:
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Directory not found: {base}")
         matches: list[str] = []
         for root, dirs, files in os.walk(base):
-            dirs[:] = [d for d in dirs if d not in {".git", "node_modules", ".venv", "__pycache__"}]
+            dirs[:] = [d for d in dirs if d not in _IGNORED_DIRS]
             for filename in files:
                 full = Path(root) / filename
                 rel = full.relative_to(base).as_posix()
@@ -580,16 +632,23 @@ class ToolExecutor:
         except re.error as exc:
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Invalid regex: {exc}")
         hits: list[str] = []
-        files = [target] if target.is_file() else list(target.rglob("*"))
-        for file_path in files:
-            if not file_path.is_file() or any(
-                part in {".git", "node_modules", ".venv", "__pycache__"} for part in file_path.parts
-            ):
+        if target.is_file():
+            candidate_files = [target]
+        else:
+            candidate_files = []
+            for root, dirs, files in os.walk(target):
+                dirs[:] = [d for d in dirs if d not in _IGNORED_DIRS]
+                for filename in files:
+                    candidate_files.append(Path(root) / filename)
+        for file_path in candidate_files:
+            if not file_path.is_file():
                 continue
             try:
-                content = file_path.read_text(encoding="utf-8", errors="ignore")
+                with file_path.open("rb") as stream:
+                    raw = stream.read(MAX_READ_BYTES)
             except OSError:
                 continue
+            content = raw.decode("utf-8", errors="ignore")
             for idx, line in enumerate(content.splitlines(), start=1):
                 if regex.search(line):
                     hits.append(f"{file_path}:{idx}:{line}")
@@ -601,7 +660,9 @@ class ToolExecutor:
             ToolOutcome.SUCCESS, "\n".join(hits)[:MAX_OUTPUT_CHARS] if hits else "(no matches)"
         )
 
-    async def _run_shell(self, turn_id: UUID, args: dict[str, Any]) -> ToolExecutionResult:
+    async def _run_shell(
+        self, turn_id: UUID, args: dict[str, Any], redaction_patterns: Sequence[str] = ()
+    ) -> ToolExecutionResult:
         command = args.get("command")
         if not isinstance(command, str) or not command.strip():
             return ToolExecutionResult(ToolOutcome.FAILURE, "run_shell requires a command.")
@@ -610,9 +671,10 @@ class ToolExecutor:
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Working directory not found: {cwd}")
         timeout_raw = args.get("timeout_seconds")
         timeout = (
-            float(timeout_raw)
+            min(float(timeout_raw), MAX_SHELL_TIMEOUT)
             if isinstance(timeout_raw, (int, float))
             and not isinstance(timeout_raw, bool)
+            and math.isfinite(timeout_raw)
             and timeout_raw > 0
             else DEFAULT_SHELL_TIMEOUT
         )
@@ -639,6 +701,7 @@ class ToolExecutor:
             action=CommandApprovalAction.from_shell_line(command),
             session_key=f"shell:{command}",
             command_args=("/bin/bash", "-lc", command),
+            redaction_patterns=redaction_patterns,
         )
         if not approved:
             return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to run command.")
@@ -648,7 +711,7 @@ class ToolExecutor:
             CommandRequestedPayload(
                 turn_id=turn_id,
                 command_id=command_id,
-                argv=("/bin/bash", "-lc", command),
+                argv=("/bin/bash", "-lc", redact(command, redaction_patterns)),
             )
         )
         proc_result = await self._run_subprocess(
@@ -672,7 +735,7 @@ class ToolExecutor:
                     turn_id=turn_id,
                     command_id=command_id,
                     stream="stdout",
-                    text=redact(stdout[:MAX_OUTPUT_CHARS], self._redaction_patterns),
+                    text=redact(stdout[:MAX_OUTPUT_CHARS], redaction_patterns),
                 )
             )
         if stderr:
@@ -681,7 +744,7 @@ class ToolExecutor:
                     turn_id=turn_id,
                     command_id=command_id,
                     stream="stderr",
-                    text=redact(stderr[:MAX_OUTPUT_CHARS], self._redaction_patterns),
+                    text=redact(stderr[:MAX_OUTPUT_CHARS], redaction_patterns),
                 )
             )
         exit_code = proc_result.exit_code

@@ -259,7 +259,6 @@ class TthHarnessAdapter:
                 yolo=configuration.yolo,
                 emit=emit,
                 request_interaction=request_interaction,
-                redaction_patterns=self._redaction_patterns,
             )
 
         self._sessions[binding_id] = active

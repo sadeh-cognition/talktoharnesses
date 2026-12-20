@@ -28,7 +28,6 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
-    raw_arguments: str = ""
     parse_error: str | None = None
 
 
@@ -50,7 +49,6 @@ class ChatMessage:
                     "id": tc.id,
                     "name": tc.name,
                     "arguments": tc.arguments,
-                    "raw_arguments": tc.raw_arguments,
                 }
                 for tc in self.tool_calls
             ]
@@ -68,7 +66,6 @@ class ChatMessage:
                 id=str(item["id"]),
                 name=str(item["name"]),
                 arguments=dict(item.get("arguments") or {}),
-                raw_arguments=str(item.get("raw_arguments") or ""),
             )
             for item in raw_calls
             if isinstance(item, dict)
