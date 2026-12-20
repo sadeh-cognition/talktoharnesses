@@ -290,3 +290,46 @@ async def test_provider_relay_allowlist_and_auth_injection(
     assert captured[1].headers["anthropic-version"] == "2023-06-01"
     assert "authorization" not in captured[1].headers
     assert os.environ.get("ANTHROPIC_API_KEY") is None
+    await app.aclose()
+    assert app._client is None
+
+
+def test_unix_relay_registry_closes_app_client_on_stop(tmp_path: Path) -> None:
+    import time
+
+    from talktoharnesses.remote.unix_http_relay import (
+        BaseHttpRelayApp,
+        Receive,
+        Scope,
+        Send,
+        UnixRelayRegistry,
+        json_response,
+    )
+
+    closed = False
+
+    class _DummyRelayApp(BaseHttpRelayApp):
+        def __init__(self) -> None:
+            super().__init__(timeout=httpx.Timeout(5.0))
+
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            del receive
+            if scope["type"] != "http":
+                return
+            self._http()
+            await json_response(send, 200, {"ok": True})
+
+        async def aclose(self) -> None:
+            nonlocal closed
+            await super().aclose()
+            closed = True
+
+    registry = UnixRelayRegistry(socket_filename="dummy.sock", thread_prefix="test-relay")
+    registry.ensure(tmp_path, _DummyRelayApp)
+    sock_path = tmp_path / "dummy.sock"
+    deadline = time.monotonic() + 5.0
+    while not sock_path.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    registry.stop(tmp_path)
+    assert closed
+    assert not sock_path.exists()

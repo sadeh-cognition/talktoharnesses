@@ -27,6 +27,7 @@ from talktoharnesses.remote.provider_configs import (
 )
 from talktoharnesses.remote.sandbox import SandboxConfig
 from talktoharnesses.remote.unix_http_relay import (
+    BaseHttpRelayApp,
     Receive,
     Scope,
     Send,
@@ -49,7 +50,7 @@ _registry = UnixRelayRegistry(
 )
 
 
-class ProviderRelayApp:
+class ProviderRelayApp(BaseHttpRelayApp):
     """ASGI application forwarding ``tth-harness`` provider requests from a scope."""
 
     def __init__(
@@ -59,21 +60,14 @@ class ProviderRelayApp:
         transport: httpx.AsyncBaseTransport | None = None,
         loopback_alias: str | None = None,
     ) -> None:
+        super().__init__(
+            # Local model cold-loads (llama-server router mode) and OpenAI flex
+            # tier requests can take minutes before the first SSE chunk arrives.
+            timeout=httpx.Timeout(connect=10.0, read=900.0, write=60.0, pool=10.0),
+            transport=transport,
+            loopback_alias=loopback_alias,
+        )
         self.config = config
-        self.loopback_alias = loopback_alias
-        self._transport = transport
-        self._client: httpx.AsyncClient | None = None
-
-    def _http(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = httpx.AsyncClient(
-                transport=self._transport,
-                # Local model cold-loads (llama-server router mode) and OpenAI flex
-                # tier requests can take minutes before the first SSE chunk arrives.
-                timeout=httpx.Timeout(connect=10.0, read=900.0, write=60.0, pool=10.0),
-                follow_redirects=False,
-            )
-        return self._client
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":

@@ -283,6 +283,19 @@ class OpenAICompatProvider:
                         continue
                     if not isinstance(chunk, dict):
                         continue
+                    err = chunk.get("error")
+                    if err is not None:
+                        if isinstance(err, dict):
+                            err_type = str(err.get("type") or err.get("code") or "error")
+                            err_msg = str(err.get("message") or err_type)
+                        else:
+                            err_type = "error"
+                            err_msg = str(err)
+                        raise DomainError(
+                            ErrorCode.PROTOCOL_ERROR,
+                            f"{self.label} stream error ({err_type}): {err_msg}",
+                            details={"provider": self.id, "error_type": err_type},
+                        )
                     if isinstance(chunk.get("model"), str) and chunk["model"]:
                         resolved_model = chunk["model"]
 

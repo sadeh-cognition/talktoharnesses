@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -11,14 +11,8 @@ import httpx
 from tth_types.enums import ErrorCode, ToolOutcome
 from tth_types.errors import DomainError
 from tth_types.events import (
-    AssistantMessageCompletedPayload,
-    AssistantMessageDeltaPayload,
-    AssistantMessageStartedPayload,
     HarnessEvent,
     InteractionRequestedPayload,
-    ReasoningCompletedPayload,
-    ReasoningDeltaPayload,
-    ReasoningStartedPayload,
     ToolCompletedPayload,
     ToolFailedPayload,
     ToolRequestedPayload,
@@ -43,6 +37,8 @@ from tth_harness.providers.base import (
     ToolDefinition,
     UsageDelta,
 )
+from tth_harness.shared.redaction import redact
+from tth_harness.shared.streamed_text import StreamedMessage, StreamedReasoning
 
 MAX_TOOL_ITERATIONS = 64
 
@@ -78,14 +74,17 @@ async def run_turn(
     steer_queue: asyncio.Queue[str],
     emit: EmitEvent,
     on_save: Callable[[], None],
+    redaction_patterns: Sequence[str] = (),
 ) -> None:
     """Execute one turn, streaming canonical TTH events and mutating ``messages`` in place."""
+    patterns = tuple(redaction_patterns)
     emit(TurnStartedPayload(turn_id=turn_id, command_id=command_id))
 
     if mode == "code" and not any(m.role == "system" for m in messages):
         messages.insert(
             0, ChatMessage(role="system", content=code_mode_system_prompt(working_directory))
         )
+    turn_start = len(messages)
     messages.append(ChatMessage(role="user", content=prompt))
 
     tools: list[ToolDefinition] = []
@@ -99,16 +98,39 @@ async def run_turn(
     total_tokens: int | None = None
     total_cached: int | None = None
     emitted_assistant_message = False
+    committed_any_step = False
+    pending_tool_calls: list[ToolCall] = []
+
+    def emit_all(events: Sequence[HarnessEvent]) -> None:
+        for ev in events:
+            emit(ev)
+
+    def repair_transcript(reason: str) -> None:
+        """Keep ``messages`` protocol-valid after an interruption or error."""
+        if pending_tool_calls:
+            for tc in pending_tool_calls:
+                messages.append(
+                    ChatMessage(
+                        role="tool",
+                        content=reason,
+                        tool_call_id=tc.id,
+                        name=tc.name,
+                    )
+                )
+            pending_tool_calls.clear()
+        if not committed_any_step:
+            del messages[turn_start:]
+            return
+        # Drop any trailing unanswered user message (e.g. a steer whose provider call failed).
+        while len(messages) > turn_start and messages[-1].role == "user":
+            messages.pop()
 
     try:
         max_steps = MAX_TOOL_ITERATIONS if mode == "code" else 1
         completed_cleanly = False
         for _iteration in range(max_steps):
-            text_parts: list[str] = []
-            reasoning_parts: list[str] = []
-            message_id: UUID | None = None
-            reasoning_id: UUID | None = None
-            text_seq = 0
+            streamed_message: StreamedMessage | None = None
+            streamed_reasoning: StreamedReasoning | None = None
             finished = CompletionFinished()
 
             async for event in provider.stream_completion(
@@ -120,39 +142,16 @@ async def run_turn(
                 service_tier=service_tier,
             ):
                 if isinstance(event, ReasoningDelta):
-                    if reasoning_id is None:
-                        reasoning_id = uuid4()
-                        emit(ReasoningStartedPayload(turn_id=turn_id, reasoning_id=reasoning_id))
-                    reasoning_parts.append(event.text)
-                    emit(
-                        ReasoningDeltaPayload(
-                            turn_id=turn_id, reasoning_id=reasoning_id, text=event.text
-                        )
-                    )
+                    if streamed_reasoning is None:
+                        streamed_reasoning = StreamedReasoning(turn_id, uuid4(), patterns)
+                    emit_all(streamed_reasoning.feed(event.text))
                 elif isinstance(event, TextDelta):
-                    if reasoning_id is not None:
-                        emit(
-                            ReasoningCompletedPayload(
-                                turn_id=turn_id,
-                                reasoning_id=reasoning_id,
-                                text="".join(reasoning_parts),
-                            )
-                        )
-                        reasoning_id = None
-                        reasoning_parts.clear()
-                    if message_id is None:
-                        message_id = uuid4()
-                        emit(AssistantMessageStartedPayload(turn_id=turn_id, message_id=message_id))
-                    text_seq += 1
-                    text_parts.append(event.text)
-                    emit(
-                        AssistantMessageDeltaPayload(
-                            turn_id=turn_id,
-                            message_id=message_id,
-                            sequence=text_seq,
-                            text=event.text,
-                        )
-                    )
+                    if streamed_reasoning is not None:
+                        emit_all(streamed_reasoning.complete())
+                        streamed_reasoning = None
+                    if streamed_message is None:
+                        streamed_message = StreamedMessage(turn_id, uuid4(), patterns)
+                    emit_all(streamed_message.feed(event.text))
                 elif isinstance(event, UsageDelta):
                     total_input = _add_opt(total_input, event.input_tokens)
                     total_output = _add_opt(total_output, event.output_tokens)
@@ -170,47 +169,42 @@ async def run_turn(
                 elif isinstance(event, CompletionFinished):
                     finished = event
 
-            if reasoning_id is not None:
-                emit(
-                    ReasoningCompletedPayload(
-                        turn_id=turn_id,
-                        reasoning_id=reasoning_id,
-                        text="".join(reasoning_parts),
-                    )
-                )
+            if streamed_reasoning is not None:
+                emit_all(streamed_reasoning.complete())
 
-            full_text = "".join(text_parts)
             reported_model = f"{provider.id}/{finished.model or raw_model}"
-            if message_id is not None:
+            full_text = ""
+            if streamed_message is not None:
+                streamed_message.model = reported_model
+                emit_all(streamed_message.complete())
                 emitted_assistant_message = True
-                emit(
-                    AssistantMessageCompletedPayload(
-                        turn_id=turn_id,
-                        message_id=message_id,
-                        text=full_text,
-                        model=reported_model,
+                full_text = streamed_message.text
+
+            has_tool_calls = bool(finished.tool_calls) and mode == "code"
+            if full_text or has_tool_calls:
+                messages.append(
+                    ChatMessage(
+                        role="assistant",
+                        content=full_text,
+                        tool_calls=finished.tool_calls if has_tool_calls else (),
                     )
                 )
+                committed_any_step = True
 
-            messages.append(
-                ChatMessage(
-                    role="assistant",
-                    content=full_text,
-                    tool_calls=finished.tool_calls,
-                )
-            )
-            on_save()
-
-            if not finished.tool_calls or mode != "code":
+            if not has_tool_calls:
                 if mode == "code":
                     steered = _drain_steer_queue(steer_queue)
                     if steered:
                         messages.append(ChatMessage(role="user", content=steered))
                         continue
+                if not committed_any_step:
+                    del messages[turn_start:]
                 completed_cleanly = True
                 break
 
-            for tc in finished.tool_calls:
+            pending_tool_calls = list(finished.tool_calls)
+            while pending_tool_calls:
+                tc = pending_tool_calls[0]
                 result_text = await _execute_tool_call(
                     turn_id=turn_id,
                     tool_call=tc,
@@ -218,6 +212,7 @@ async def run_turn(
                     tool_executor=tool_executor,
                     mcp_bridge=mcp_bridge,
                     emit=emit,
+                    redaction_patterns=patterns,
                 )
                 messages.append(
                     ChatMessage(
@@ -227,14 +222,16 @@ async def run_turn(
                         name=tc.name,
                     )
                 )
+                pending_tool_calls.pop(0)
 
+            on_save()
             steered = _drain_steer_queue(steer_queue)
             if steered:
                 messages.append(ChatMessage(role="user", content=steered))
-            on_save()
 
-        on_save()
         if not completed_cleanly:
+            repair_transcript("Turn exceeded maximum tool iterations.")
+            on_save()
             emit(
                 TurnFailedPayload(
                     turn_id=turn_id,
@@ -243,6 +240,7 @@ async def run_turn(
                 )
             )
             return
+        on_save()
         emit(
             TurnCompletedPayload(
                 turn_id=turn_id,
@@ -252,24 +250,27 @@ async def run_turn(
     except asyncio.CancelledError:
         if tool_executor is not None:
             tool_executor.terminate_processes()
+        repair_transcript("Tool execution interrupted.")
         on_save()
         emit(TurnInterruptedPayload(turn_id=turn_id, reason="interrupted"))
     except DomainError as exc:
+        repair_transcript("Tool execution aborted due to error.")
         on_save()
         emit(
             TurnFailedPayload(
                 turn_id=turn_id,
                 error_code=exc.code.value,
-                message=exc.message,
+                message=redact(exc.message, patterns),
             )
         )
     except Exception as exc:
+        repair_transcript("Tool execution aborted due to error.")
         on_save()
         emit(
             TurnFailedPayload(
                 turn_id=turn_id,
                 error_code=ErrorCode.PROTOCOL_ERROR.value,
-                message=str(exc) or type(exc).__name__,
+                message=redact(str(exc) or type(exc).__name__, patterns),
             )
         )
 
@@ -282,6 +283,7 @@ async def _execute_tool_call(
     tool_executor: ToolExecutor | None,
     mcp_bridge: McpBridge | None,
     emit: EmitEvent,
+    redaction_patterns: Sequence[str] = (),
 ) -> str:
     tool_id = uuid4()
     emit(
@@ -300,7 +302,7 @@ async def _execute_tool_call(
                 turn_id=turn_id,
                 tool_id=tool_id,
                 tool_name=tool_call.name,
-                message=tool_call.parse_error,
+                message=redact(tool_call.parse_error, redaction_patterns),
             )
         )
         return f"Error parsing tool arguments: {tool_call.parse_error}"
@@ -314,7 +316,7 @@ async def _execute_tool_call(
                 tool_id=tool_id,
                 tool_name=tool_call.name,
                 outcome=outcome,
-                output_tail=limit_tool_output_tail(output),
+                output_tail=limit_tool_output_tail(redact(output, redaction_patterns)),
             )
         )
         return output
@@ -341,7 +343,7 @@ async def _execute_tool_call(
             tool_name=tool_call.name,
             outcome=result.outcome,
             exit_status=result.exit_status,
-            output_tail=limit_tool_output_tail(result.output),
+            output_tail=limit_tool_output_tail(redact(result.output, redaction_patterns)),
         )
     )
     return result.output

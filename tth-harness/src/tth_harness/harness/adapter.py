@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -108,6 +108,10 @@ class TthHarnessAdapter:
         self._transport = transport
         self._sessions: dict[UUID, _ActiveSession] = {}
         self._cached_default_model: str | None = None
+        self._redaction_patterns: tuple[str, ...] = ()
+
+    def set_redaction_patterns(self, patterns: Sequence[str]) -> None:
+        self._redaction_patterns = tuple(patterns)
 
     def _new_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -255,6 +259,7 @@ class TthHarnessAdapter:
                 yolo=configuration.yolo,
                 emit=emit,
                 request_interaction=request_interaction,
+                redaction_patterns=self._redaction_patterns,
             )
 
         self._sessions[binding_id] = active
@@ -331,6 +336,7 @@ class TthHarnessAdapter:
                 steer_queue=active.steer_queue,
                 emit=emit,
                 on_save=on_save,
+                redaction_patterns=self._redaction_patterns,
             )
         )
 

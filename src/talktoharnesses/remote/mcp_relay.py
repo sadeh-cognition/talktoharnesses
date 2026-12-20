@@ -32,6 +32,7 @@ from talktoharnesses.gateway.routes import GATEWAY_HOST, GATEWAY_PORT, MCP_ROUTE
 from talktoharnesses.remote.docker_ops import HOST_GATEWAY_ALIAS
 from talktoharnesses.remote.host_paths import in_container
 from talktoharnesses.remote.unix_http_relay import (
+    BaseHttpRelayApp,
     Receive,
     Scope,
     Send,
@@ -106,7 +107,7 @@ def register_mcp_servers(
     )
 
 
-class McpRelayApp:
+class McpRelayApp(BaseHttpRelayApp):
     """ASGI app serving one sandbox's registered MCP routes.
 
     ``loopback_alias``, when set, replaces a loopback upstream host; the
@@ -121,10 +122,13 @@ class McpRelayApp:
         transport: httpx.AsyncBaseTransport | None = None,
         loopback_alias: str | None = None,
     ) -> None:
+        super().__init__(
+            # MCP responses may be long-lived event streams.
+            timeout=httpx.Timeout(connect=10, read=None, write=30, pool=10),
+            transport=transport,
+            loopback_alias=loopback_alias,
+        )
         self.state = state
-        self._transport = transport
-        self.loopback_alias = loopback_alias
-        self._client: httpx.AsyncClient | None = None
 
     def _route(self, handle: str) -> McpRoute | None:
         path = self.state / ROUTES_FILE
@@ -132,16 +136,6 @@ class McpRelayApp:
             return None
         raw = json.loads(path.read_text()).get(handle)
         return None if raw is None else McpRoute.model_validate(raw)
-
-    def _http(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = httpx.AsyncClient(
-                transport=self._transport,
-                # MCP responses may be long-lived event streams.
-                timeout=httpx.Timeout(connect=10, read=None, write=30, pool=10),
-                follow_redirects=False,
-            )
-        return self._client
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":

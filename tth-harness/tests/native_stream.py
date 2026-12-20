@@ -15,12 +15,7 @@ from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
 from tth_harness.agent.loop import run_turn
 from tth_harness.providers.openai_compat import OpenAICompatProvider
 
-EXEMPTIONS: dict[str, str] = {
-    "redaction": (
-        "tth-harness receives no credentials inside the sandbox (host provider relay "
-        "injects them externally) and does not apply text redaction to model output."
-    )
-}
+EXEMPTIONS: dict[str, str] = {}
 
 
 def _sse(reasoning: Sequence[str], text: Sequence[str]) -> bytes:
@@ -42,7 +37,6 @@ def _sse(reasoning: Sequence[str], text: Sequence[str]) -> bytes:
 def normalize(
     *, reasoning: Sequence[str], text: Sequence[str], redaction: Sequence[str] = ()
 ) -> list[HarnessEvent]:
-    del redaction
     events: list[HarnessEvent] = []
     provider = OpenAICompatProvider(
         HARNESS_PROVIDER_DEFINITIONS["openai"],
@@ -71,6 +65,7 @@ def normalize(
                 steer_queue=asyncio.Queue(),
                 emit=events.append,
                 on_save=lambda: None,
+                redaction_patterns=redaction,
             )
 
     asyncio.run(_run())

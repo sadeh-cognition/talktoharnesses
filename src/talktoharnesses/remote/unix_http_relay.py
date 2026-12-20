@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     import uvicorn
 
 __all__ = [
+    "BaseHttpRelayApp",
     "DROPPED_REQUEST_HEADERS",
     "DROPPED_RESPONSE_HEADERS",
     "Message",
@@ -183,6 +184,37 @@ def bind_unix_socket(path: Path) -> socket.socket:
     return sock
 
 
+class BaseHttpRelayApp:
+    """Shared lazy ``httpx.AsyncClient`` ownership and teardown for host relay ASGI apps."""
+
+    def __init__(
+        self,
+        *,
+        timeout: httpx.Timeout,
+        transport: httpx.AsyncBaseTransport | None = None,
+        loopback_alias: str | None = None,
+    ) -> None:
+        self.loopback_alias = loopback_alias
+        self._timeout = timeout
+        self._transport = transport
+        self._client: httpx.AsyncClient | None = None
+
+    def _http(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                transport=self._transport,
+                timeout=self._timeout,
+                follow_redirects=False,
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        client = self._client
+        self._client = None
+        if client is not None:
+            await client.aclose()
+
+
 class _Relay(NamedTuple):
     thread: threading.Thread
     server: uvicorn.Server
@@ -206,17 +238,27 @@ class UnixRelayRegistry:
             if running is not None and running.thread.is_alive():
                 return
             sock = bind_unix_socket(resolved / self._socket_filename)
+            app = app_factory()
             server = uvicorn.Server(
                 uvicorn.Config(
-                    app_factory(),
+                    app,
                     lifespan="off",
                     access_log=False,
                     log_level="warning",
                     timeout_keep_alive=30,
                 )
             )
+
+            async def _serve() -> None:
+                try:
+                    await server.serve(sockets=[sock])
+                finally:
+                    aclose = getattr(app, "aclose", None)
+                    if callable(aclose):
+                        await aclose()
+
             thread = threading.Thread(
-                target=lambda: asyncio.run(server.serve(sockets=[sock])),
+                target=lambda: asyncio.run(_serve()),
                 name=f"{self._thread_prefix}-{resolved.name}",
                 daemon=True,
             )

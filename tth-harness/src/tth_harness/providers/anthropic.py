@@ -88,6 +88,8 @@ def _format_anthropic_payload(
                 )
             anth_messages.append({"role": "assistant", "content": blocks})
             continue
+        if msg.role == "assistant" and not msg.content:
+            continue
         anth_messages.append({"role": msg.role, "content": msg.content})
 
     body: dict[str, Any] = {

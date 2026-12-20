@@ -9,7 +9,7 @@ import os
 import re
 import shutil
 import signal
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -37,10 +37,12 @@ from tth_types.harness import (
 from tth_harness.providers.base import ToolDefinition
 from tth_harness.shared.command_check import command_allowed, command_check_url
 from tth_harness.shared.questions import canonical_answer_values, canonical_questions
+from tth_harness.shared.redaction import redact
 
 MAX_READ_BYTES = 256 * 1024
 MAX_OUTPUT_CHARS = 32_000
 DEFAULT_SHELL_TIMEOUT = 120.0
+DEFAULT_GREP_TIMEOUT = 30.0
 
 EmitEvent = Callable[[HarnessEvent], None]
 RequestInteraction = Callable[[InteractionRequestedPayload], Awaitable[InteractionAnswer]]
@@ -160,6 +162,22 @@ class ToolExecutionResult:
     exit_status: int | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _SubprocessResult:
+    stdout: bytes
+    stderr: bytes
+    exit_code: int
+    timed_out: bool = False
+
+
+def _parse_positive_int(raw: Any, name: str) -> tuple[int | None, str | None]:
+    if raw is None:
+        return None, None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return None, f"{name} must be a positive integer."
+    return raw, None
+
+
 class ToolExecutor:
     """Executes built-in coding tools with sandbox path, approval, and guard checks."""
 
@@ -171,12 +189,14 @@ class ToolExecutor:
         yolo: bool,
         emit: EmitEvent,
         request_interaction: RequestInteraction,
+        redaction_patterns: Sequence[str] = (),
     ) -> None:
         self.working_directory = working_directory.resolve()
         self.workspace_grant = workspace_grant
         self.yolo = yolo
         self._emit = emit
         self._request_interaction = request_interaction
+        self._redaction_patterns = tuple(redaction_patterns)
         self._session_allows: set[str] = set()
         self._active_processes: set[asyncio.subprocess.Process] = set()
 
@@ -192,6 +212,41 @@ class ToolExecutor:
     def terminate_processes(self) -> None:
         for proc in list(self._active_processes):
             self._kill_process_tree(proc)
+
+    async def _run_subprocess(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path | None = None,
+        timeout: float,
+    ) -> _SubprocessResult:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(cwd) if cwd is not None else None,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        self._active_processes.add(proc)
+        try:
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            except TimeoutError:
+                self._kill_process_tree(proc)
+                await proc.communicate()
+                return _SubprocessResult(stdout=b"", stderr=b"", exit_code=-1, timed_out=True)
+            except BaseException:
+                self._kill_process_tree(proc)
+                with contextlib.suppress(BaseException):
+                    await proc.wait()
+                raise
+            return _SubprocessResult(
+                stdout=stdout_b,
+                stderr=stderr_b,
+                exit_code=proc.returncode if proc.returncode is not None else -1,
+            )
+        finally:
+            self._active_processes.discard(proc)
 
     def _resolve_path(self, raw_path: str) -> Path:
         candidate = Path(raw_path)
@@ -291,9 +346,14 @@ class ToolExecutor:
         truncated = len(raw) > MAX_READ_BYTES
         text = raw[:MAX_READ_BYTES].decode("utf-8", errors="replace")
         lines = text.splitlines()
-        start = max(1, int(args.get("start_line") or 1))
-        end_raw = args.get("end_line")
-        end = int(end_raw) if isinstance(end_raw, int) and end_raw >= start else len(lines)
+        start_val, start_err = _parse_positive_int(args.get("start_line"), "start_line")
+        if start_err is not None:
+            return ToolExecutionResult(ToolOutcome.FAILURE, start_err)
+        end_val, end_err = _parse_positive_int(args.get("end_line"), "end_line")
+        if end_err is not None:
+            return ToolExecutionResult(ToolOutcome.FAILURE, end_err)
+        start = start_val or 1
+        end = end_val if end_val is not None and end_val >= start else len(lines)
         selected = lines[start - 1 : end]
         numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(selected, start=start))
         if truncated:
@@ -366,20 +426,6 @@ class ToolExecutor:
             return ToolExecutionResult(
                 ToolOutcome.FAILURE, f"Refused edit outside writable workspace: {path}"
             )
-        if not path.is_file():
-            return ToolExecutionResult(ToolOutcome.FAILURE, f"File not found: {path}")
-        try:
-            current = path.read_text(encoding="utf-8")
-        except OSError as exc:
-            return ToolExecutionResult(ToolOutcome.FAILURE, f"Could not read {path}: {exc}")
-        count = current.count(old_text)
-        if count == 0:
-            return ToolExecutionResult(ToolOutcome.FAILURE, "old_text was not found in file.")
-        if count > 1 and not replace_all:
-            return ToolExecutionResult(
-                ToolOutcome.FAILURE,
-                f"old_text matched {count} times; provide more context or set replace_all=true.",
-            )
         approved = await self._require_approval(
             turn_id=turn_id,
             tool_name="edit_file",
@@ -391,6 +437,29 @@ class ToolExecutor:
         )
         if not approved:
             return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to edit file.")
+        if not path.is_file():
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"File not found: {path}")
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_READ_BYTES + 1)
+        except OSError as exc:
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"Could not read {path}: {exc}")
+        if len(raw) > MAX_READ_BYTES:
+            return ToolExecutionResult(
+                ToolOutcome.FAILURE, f"File exceeds {MAX_READ_BYTES} byte edit limit: {path}"
+            )
+        try:
+            current = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"Could not decode {path}: {exc}")
+        count = current.count(old_text)
+        if count == 0:
+            return ToolExecutionResult(ToolOutcome.FAILURE, "old_text was not found in file.")
+        if count > 1 and not replace_all:
+            return ToolExecutionResult(
+                ToolOutcome.FAILURE,
+                f"old_text matched {count} times; provide more context or set replace_all=true.",
+            )
         change_id = uuid4()
         self._emit(
             FileChangeProposedPayload(
@@ -477,25 +546,30 @@ class ToolExecutor:
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Path not found: {target}")
         rg_bin = shutil.which("rg")
         if rg_bin is not None:
-            proc = await asyncio.create_subprocess_exec(
-                rg_bin,
-                "--no-heading",
-                "--line-number",
-                "--max-count",
-                "200",
-                "-e",
-                pattern,
-                "--",
-                str(target),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
+            proc_result = await self._run_subprocess(
+                (
+                    rg_bin,
+                    "--no-heading",
+                    "--line-number",
+                    "--max-count",
+                    "200",
+                    "-e",
+                    pattern,
+                    "--",
+                    str(target),
+                ),
+                timeout=DEFAULT_GREP_TIMEOUT,
             )
-            stdout, stderr = await proc.communicate()
-            output = stdout.decode("utf-8", errors="replace")
-            if proc.returncode == 2:
+            if proc_result.timed_out:
                 return ToolExecutionResult(
-                    ToolOutcome.FAILURE, stderr.decode("utf-8", errors="replace").strip()
+                    ToolOutcome.FAILURE,
+                    f"Search timed out after {DEFAULT_GREP_TIMEOUT:.0f}s.",
+                )
+            output = proc_result.stdout.decode("utf-8", errors="replace")
+            if proc_result.exit_code == 2:
+                return ToolExecutionResult(
+                    ToolOutcome.FAILURE,
+                    proc_result.stderr.decode("utf-8", errors="replace").strip(),
                 )
             return ToolExecutionResult(
                 ToolOutcome.SUCCESS,
@@ -537,7 +611,9 @@ class ToolExecutor:
         timeout_raw = args.get("timeout_seconds")
         timeout = (
             float(timeout_raw)
-            if isinstance(timeout_raw, (int, float)) and timeout_raw > 0
+            if isinstance(timeout_raw, (int, float))
+            and not isinstance(timeout_raw, bool)
+            and timeout_raw > 0
             else DEFAULT_SHELL_TIMEOUT
         )
         # Pre-execution project command guard runs even in yolo mode.
@@ -575,40 +651,28 @@ class ToolExecutor:
                 argv=("/bin/bash", "-lc", command),
             )
         )
-        proc = await asyncio.create_subprocess_exec(
-            "/bin/bash",
-            "-lc",
-            command,
-            cwd=str(cwd),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
+        proc_result = await self._run_subprocess(
+            ("/bin/bash", "-lc", command),
+            cwd=cwd,
+            timeout=timeout,
         )
-        self._active_processes.add(proc)
-        try:
-            try:
-                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            except TimeoutError:
-                self._kill_process_tree(proc)
-                await proc.communicate()
-                self._emit(
-                    CommandExitedPayload(turn_id=turn_id, command_id=command_id, exit_status=-1)
-                )
-                return ToolExecutionResult(
-                    ToolOutcome.FAILURE, f"Command timed out after {timeout:.0f}s.", exit_status=-1
-                )
-        finally:
-            self._active_processes.discard(proc)
+        if proc_result.timed_out:
+            self._emit(
+                CommandExitedPayload(turn_id=turn_id, command_id=command_id, exit_status=-1)
+            )
+            return ToolExecutionResult(
+                ToolOutcome.FAILURE, f"Command timed out after {timeout:.0f}s.", exit_status=-1
+            )
 
-        stdout = stdout_b.decode("utf-8", errors="replace")
-        stderr = stderr_b.decode("utf-8", errors="replace")
+        stdout = proc_result.stdout.decode("utf-8", errors="replace")
+        stderr = proc_result.stderr.decode("utf-8", errors="replace")
         if stdout:
             self._emit(
                 CommandOutputPayload(
                     turn_id=turn_id,
                     command_id=command_id,
                     stream="stdout",
-                    text=stdout[:MAX_OUTPUT_CHARS],
+                    text=redact(stdout[:MAX_OUTPUT_CHARS], self._redaction_patterns),
                 )
             )
         if stderr:
@@ -617,10 +681,10 @@ class ToolExecutor:
                     turn_id=turn_id,
                     command_id=command_id,
                     stream="stderr",
-                    text=stderr[:MAX_OUTPUT_CHARS],
+                    text=redact(stderr[:MAX_OUTPUT_CHARS], self._redaction_patterns),
                 )
             )
-        exit_code = proc.returncode if proc.returncode is not None else -1
+        exit_code = proc_result.exit_code
         self._emit(
             CommandExitedPayload(turn_id=turn_id, command_id=command_id, exit_status=exit_code)
         )
