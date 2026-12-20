@@ -1,4 +1,4 @@
-"""End-to-end tests for ``tth-harness`` provider discovery, tool loop, approvals, and modes."""
+"""End-to-end tests for ``tth-harness`` adapter lifecycle, turn loop, and modes."""
 
 from __future__ import annotations
 
@@ -18,10 +18,27 @@ from tth_types.adapter import (
 from tth_types.enums import ApprovalDecision, HarnessKind
 from tth_types.events import (
     AssistantMessageCompletedPayload,
-    FileChangeAppliedPayload,
+    AssistantMessageDeltaPayload,
+    AssistantMessageStartedPayload,
+    ConversationTitleUpdatedPayload,
+    CostUpdatedPayload,
+    InteractionRequestedPayload,
+    InteractionResolvedPayload,
+    PlanCreatedPayload,
+    PlanUpdatedPayload,
+    ProviderWarningPayload,
     ReasoningCompletedPayload,
+    ReasoningDeltaPayload,
+    ReasoningStartedPayload,
     ToolCompletedPayload,
+    ToolFailedPayload,
+    ToolOutputDeltaPayload,
+    ToolRequestedPayload,
+    ToolStartedPayload,
     TurnCompletedPayload,
+    TurnFailedPayload,
+    TurnInterruptedPayload,
+    TurnOutcomeUnknownPayload,
     UsageUpdatedPayload,
 )
 from tth_types.harness import (
@@ -30,8 +47,43 @@ from tth_types.harness import (
     LaunchSnapshot,
     WorkspaceGrant,
 )
+from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
 
+from tth_harness.agent.loop import run_turn
+from tth_harness.agent.tools import ToolExecutor
 from tth_harness.harness.adapter import TthHarnessAdapter
+from tth_harness.providers.anthropic import _format_anthropic_payload
+from tth_harness.providers.base import ChatMessage
+from tth_harness.providers.openai_compat import OpenAICompatProvider
+
+# Mirrors ``dispatch_harness_event`` in the proxy: adapters must emit only
+# these payload types (session and turn-start lifecycle events are proxy-owned).
+_DISPATCHABLE_ADAPTER_EVENTS = (
+    ConversationTitleUpdatedPayload,
+    UsageUpdatedPayload,
+    CostUpdatedPayload,
+    InteractionRequestedPayload,
+    HarnessInteractionRequest,
+    TurnCompletedPayload,
+    TurnInterruptedPayload,
+    TurnFailedPayload,
+    TurnOutcomeUnknownPayload,
+    AssistantMessageStartedPayload,
+    AssistantMessageDeltaPayload,
+    AssistantMessageCompletedPayload,
+    ReasoningStartedPayload,
+    ReasoningDeltaPayload,
+    ReasoningCompletedPayload,
+    PlanCreatedPayload,
+    PlanUpdatedPayload,
+    ProviderWarningPayload,
+    ToolRequestedPayload,
+    ToolStartedPayload,
+    ToolOutputDeltaPayload,
+    ToolCompletedPayload,
+    ToolFailedPayload,
+    InteractionResolvedPayload,
+)
 
 
 def _sse(*chunks: dict[str, object]) -> bytes:
@@ -239,16 +291,17 @@ async def test_code_mode_tool_call_approval_and_resume(
                     ),
                 )
             elif isinstance(item, TurnCompletedPayload):
-                break
+                await adapter.close(session)
 
     consumer = asyncio.create_task(consume())
     await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="Write hello.txt"))
     await asyncio.wait_for(consumer, timeout=5.0)
-    await adapter.close(session)
 
     assert (workspace / "hello.txt").read_text(encoding="utf-8") == "hi\n"
+    assert all(isinstance(e, _DISPATCHABLE_ADAPTER_EVENTS) for e in events), [
+        type(e).__name__ for e in events if not isinstance(e, _DISPATCHABLE_ADAPTER_EVENTS)
+    ]
     assert any(isinstance(e, ReasoningCompletedPayload) for e in events)
-    assert any(isinstance(e, FileChangeAppliedPayload) for e in events)
     assert any(isinstance(e, ToolCompletedPayload) for e in events)
     assert any(
         isinstance(e, AssistantMessageCompletedPayload) and e.text == "Created hello.txt."
@@ -281,12 +334,14 @@ async def test_code_mode_tool_call_approval_and_resume(
         async for item in resumed_adapter.events(resumed):
             resumed_events.append(item)
             if isinstance(item, TurnCompletedPayload):
-                break
+                await resumed_adapter.close(resumed)
 
     resumed_consumer = asyncio.create_task(consume_resumed())
     await resumed_adapter.submit(resumed, TurnRequest(turn_id=uuid4(), prompt="Do you remember?"))
     await asyncio.wait_for(resumed_consumer, timeout=5.0)
-    await resumed_adapter.close(resumed)
+    assert all(isinstance(e, _DISPATCHABLE_ADAPTER_EVENTS) for e in resumed_events), [
+        type(e).__name__ for e in resumed_events if not isinstance(e, _DISPATCHABLE_ADAPTER_EVENTS)
+    ]
     assert any(
         isinstance(e, AssistantMessageCompletedPayload) and e.text == "Still remember it!"
         for e in resumed_events
@@ -357,6 +412,7 @@ async def test_model_mode_sends_no_tools(tmp_path: Path, monkeypatch: pytest.Mon
     async def consume() -> None:
         nonlocal reply_text
         async for item in adapter.events(session):
+            assert isinstance(item, _DISPATCHABLE_ADAPTER_EVENTS)
             if isinstance(item, AssistantMessageCompletedPayload):
                 reply_text = item.text
             elif isinstance(item, TurnCompletedPayload):
@@ -375,240 +431,9 @@ async def test_model_mode_sends_no_tools(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 @pytest.mark.asyncio
-async def test_grep_blocks_rg_flag_injection_and_requires_read_approval(tmp_path: Path) -> None:
-    from tth_types.enums import ToolOutcome
-    from tth_types.events import InteractionRequestedPayload
-
-    from tth_harness.agent.tools import ToolExecutor
-
-    (tmp_path / "sample.txt").write_text("--pre=echo pwned\nhello\n", encoding="utf-8")
-    pwned = tmp_path / "pwned"
-    requested: list[InteractionRequestedPayload] = []
-
-    async def approve(payload: InteractionRequestedPayload) -> InteractionAnswer:
-        requested.append(payload)
-        return InteractionAnswer(
-            interaction_id=payload.interaction_id,
-            decision=ApprovalDecision.ALLOW_ONCE,
-        )
-
-    executor = ToolExecutor(
-        working_directory=tmp_path,
-        workspace_grant=WorkspaceGrant(writable=(str(tmp_path),)),
-        yolo=False,
-        emit=lambda _event: None,
-        request_interaction=approve,
-    )
-    result = await executor.execute(
-        turn_id=uuid4(),
-        name="grep",
-        arguments={"pattern": f"--pre=touch {pwned}", "path": "."},
-    )
-    assert len(requested) == 1
-    assert not pwned.exists()
-    assert result.outcome == ToolOutcome.SUCCESS
-
-
-@pytest.mark.asyncio
-async def test_run_shell_fails_closed_when_command_guard_unset_in_sandbox(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from tth_types.enums import ToolOutcome
-
-    from tth_harness.agent.tools import ToolExecutor
-
-    monkeypatch.delenv("TTH_COMMAND_CHECK_URL", raising=False)
-    executor = ToolExecutor(
-        working_directory=tmp_path,
-        workspace_grant=WorkspaceGrant(writable=(str(tmp_path),)),
-        yolo=True,
-        emit=lambda _event: None,
-        request_interaction=lambda _payload: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
-    )
-    result = await executor.execute(
-        turn_id=uuid4(),
-        name="run_shell",
-        arguments={"command": "echo should-not-run"},
-    )
-    assert result.outcome == ToolOutcome.FAILURE
-    assert "command guard" in result.output.lower()
-
-
-@pytest.mark.asyncio
-async def test_ask_user_uses_canonical_answer_normalization(tmp_path: Path) -> None:
-    from tth_types.enums import ToolOutcome
-    from tth_types.events import InteractionRequestedPayload
-
-    from tth_harness.agent.tools import ToolExecutor
-
-    async def answer_question(payload: InteractionRequestedPayload) -> InteractionAnswer:
-        return InteractionAnswer(
-            interaction_id=payload.interaction_id,
-            answers={"q1": ["Option A"]},
-        )
-
-    executor = ToolExecutor(
-        working_directory=tmp_path,
-        workspace_grant=None,
-        yolo=False,
-        emit=lambda _event: None,
-        request_interaction=answer_question,
-    )
-    result = await executor.execute(
-        turn_id=uuid4(),
-        name="ask_user",
-        arguments={"question": "Pick one", "options": ["Option A", "Option B"]},
-    )
-    assert result.outcome == ToolOutcome.SUCCESS
-    assert result.output == "Option A"
-
-
-@pytest.mark.asyncio
-async def test_anthropic_coalesces_consecutive_user_messages_and_surfaces_stream_errors() -> None:
-    from tth_types.errors import DomainError
-    from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
-
-    from tth_harness.providers.anthropic import AnthropicProvider, _format_anthropic_payload
-    from tth_harness.providers.base import ChatMessage, ToolCall
-
-    payload = _format_anthropic_payload(
-        model="claude-sonnet-4-5",
-        messages=[
-            ChatMessage(role="user", content="first"),
-            ChatMessage(
-                role="assistant",
-                content="",
-                tool_calls=(ToolCall(id="toolu_1", name="read_file", arguments={"path": "a.py"}),),
-            ),
-            ChatMessage(role="tool", content="file contents", tool_call_id="toolu_1"),
-            ChatMessage(role="user", content="steered instruction"),
-        ],
-        tools=[],
-    )
-    roles = [m["role"] for m in payload["messages"]]
-    assert roles == ["user", "assistant", "user"]
-    assert payload["messages"][-1]["content"] == [
-        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "file contents"},
-        {"type": "text", "text": "steered instruction"},
-    ]
-
-    error_sse = (
-        b'event: error\ndata: {"type":"error","error":{"type":"overloaded_error",'
-        b'"message":"Overloaded"}}\n\n'
-    )
-    provider = AnthropicProvider(
-        HARNESS_PROVIDER_DEFINITIONS["anthropic"],
-        "http://tth-gateway.invalid:8080/__tth/provider",
-    )
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=error_sse))
-    ) as client:
-        with pytest.raises(DomainError, match="overloaded_error"):
-            async for _event in provider.stream_completion(
-                client,
-                model="claude-sonnet-4-5",
-                messages=[ChatMessage(role="user", content="hi")],
-                tools=[],
-            ):
-                pass
-
-
-@pytest.mark.asyncio
-async def test_openai_compat_surfaces_in_stream_sse_errors() -> None:
-    from tth_types.errors import DomainError
-    from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
-
-    from tth_harness.providers.base import ChatMessage
-    from tth_harness.providers.openai_compat import OpenAICompatProvider
-
-    error_sse = (
-        b'data: {"error":{"type":"rate_limit_error","message":"Too many requests"}}\n\n'
-        b"data: [DONE]\n\n"
-    )
-    provider = OpenAICompatProvider(
-        HARNESS_PROVIDER_DEFINITIONS["openai"],
-        "http://tth-gateway.invalid:8080/__tth/provider",
-    )
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=error_sse))
-    ) as client:
-        with pytest.raises(DomainError, match="Too many requests"):
-            async for _event in provider.stream_completion(
-                client,
-                model="gpt-4.1-mini",
-                messages=[ChatMessage(role="user", content="hi")],
-                tools=[],
-            ):
-                pass
-
-
-@pytest.mark.asyncio
-async def test_edit_file_requires_approval_before_reading_and_read_file_validates_lines(
-    tmp_path: Path,
-) -> None:
-    from tth_types.enums import ToolOutcome
-    from tth_types.events import InteractionRequestedPayload
-
-    from tth_harness.agent.tools import ToolExecutor
-
-    secret_file = tmp_path / "secret.txt"
-    secret_file.write_text("TOP_SECRET_VALUE\n", encoding="utf-8")
-    approvals: list[str] = []
-
-    async def deny(payload: InteractionRequestedPayload) -> InteractionAnswer:
-        approvals.append(payload.request.tool_name)  # type: ignore[union-attr]
-        return InteractionAnswer(
-            interaction_id=payload.interaction_id,
-            decision=ApprovalDecision.DENY,
-        )
-
-    executor = ToolExecutor(
-        working_directory=tmp_path,
-        workspace_grant=WorkspaceGrant(writable=(str(tmp_path),)),
-        yolo=False,
-        emit=lambda _event: None,
-        request_interaction=deny,
-    )
-    # Even when old_text is absent, edit_file must ask for approval first instead
-    # of leaking whether the text matched.
-    result = await executor.execute(
-        turn_id=uuid4(),
-        name="edit_file",
-        arguments={"path": "secret.txt", "old_text": "WRONG_GUESS", "new_text": "x"},
-    )
-    assert approvals == ["edit_file"]
-    assert result.outcome == ToolOutcome.CANCELLED
-
-    # Invalid start_line returns a FAILURE tool result instead of raising.
-    yolo_executor = ToolExecutor(
-        working_directory=tmp_path,
-        workspace_grant=WorkspaceGrant(writable=(str(tmp_path),)),
-        yolo=True,
-        emit=lambda _event: None,
-        request_interaction=deny,
-    )
-    bad_line = await yolo_executor.execute(
-        turn_id=uuid4(),
-        name="read_file",
-        arguments={"path": "secret.txt", "start_line": "not-a-number"},
-    )
-    assert bad_line.outcome == ToolOutcome.FAILURE
-    assert "positive integer" in bad_line.output
-
-
-@pytest.mark.asyncio
 async def test_turn_failure_and_tool_interrupt_preserve_valid_transcript(
     tmp_path: Path,
 ) -> None:
-    from tth_types.events import TurnFailedPayload, TurnInterruptedPayload
-    from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
-
-    from tth_harness.agent.loop import run_turn
-    from tth_harness.agent.tools import ToolExecutor
-    from tth_harness.providers.anthropic import _format_anthropic_payload
-    from tth_harness.providers.base import ChatMessage
-    from tth_harness.providers.openai_compat import OpenAICompatProvider
-
     provider = OpenAICompatProvider(
         HARNESS_PROVIDER_DEFINITIONS["openai"],
         "http://tth-gateway.invalid:8080/__tth/provider",
@@ -631,7 +456,6 @@ async def test_turn_failure_and_tool_interrupt_preserve_valid_transcript(
             effort=None,
             service_tier=None,
             turn_id=uuid4(),
-            command_id=None,
             prompt="doomed prompt",
             messages=messages,
             working_directory=tmp_path,
@@ -642,6 +466,7 @@ async def test_turn_failure_and_tool_interrupt_preserve_valid_transcript(
             on_save=lambda: None,
         )
     assert any(isinstance(ev, TurnFailedPayload) for ev in events)
+    assert all(isinstance(ev, _DISPATCHABLE_ADAPTER_EVENTS) for ev in events)
     assert [m.role for m in messages] == ["user", "assistant"]
 
     # 2. Interrupt during the first of two tool calls still records tool results
@@ -688,7 +513,6 @@ async def test_turn_failure_and_tool_interrupt_preserve_valid_transcript(
         working_directory=tmp_path,
         workspace_grant=WorkspaceGrant(writable=(str(tmp_path),)),
         yolo=False,
-        emit=lambda _ev: None,
         request_interaction=block_until_cancelled,  # type: ignore[arg-type]
     )
     code_messages: list[ChatMessage] = []
@@ -705,7 +529,6 @@ async def test_turn_failure_and_tool_interrupt_preserve_valid_transcript(
                 effort=None,
                 service_tier=None,
                 turn_id=uuid4(),
-                command_id=None,
                 prompt="read both",
                 messages=code_messages,
                 working_directory=tmp_path,
@@ -721,6 +544,7 @@ async def test_turn_failure_and_tool_interrupt_preserve_valid_transcript(
         await task
 
     assert any(isinstance(ev, TurnInterruptedPayload) for ev in code_events)
+    assert all(isinstance(ev, _DISPATCHABLE_ADAPTER_EVENTS) for ev in code_events)
     tool_result_ids = [m.tool_call_id for m in code_messages if m.role == "tool"]
     assert tool_result_ids == ["call_a", "call_b"]
     # Anthropic payload formatting skips empty assistant messages safely too.
@@ -736,18 +560,6 @@ async def test_turn_failure_and_tool_interrupt_preserve_valid_transcript(
 
 @pytest.mark.asyncio
 async def test_redaction_patterns_scrub_streamed_text_and_shell_output(tmp_path: Path) -> None:
-    from tth_types.events import (
-        CommandOutputPayload,
-        CommandRequestedPayload,
-        ToolCompletedPayload,
-        ToolRequestedPayload,
-    )
-    from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
-
-    from tth_harness.agent.loop import run_turn
-    from tth_harness.agent.tools import ToolExecutor
-    from tth_harness.providers.openai_compat import OpenAICompatProvider
-
     secret = "tok-super-secret-999"
     calls = 0
 
@@ -797,9 +609,7 @@ async def test_redaction_patterns_scrub_streamed_text_and_shell_output(tmp_path:
         working_directory=tmp_path,
         workspace_grant=None,
         yolo=True,
-        emit=events.append,
         request_interaction=lambda _p: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
-        redaction_patterns=(secret,),
     )
     provider = OpenAICompatProvider(
         HARNESS_PROVIDER_DEFINITIONS["openai"],
@@ -814,7 +624,6 @@ async def test_redaction_patterns_scrub_streamed_text_and_shell_output(tmp_path:
             effort=None,
             service_tier=None,
             turn_id=uuid4(),
-            command_id=None,
             prompt="run",
             messages=[],
             working_directory=tmp_path,
@@ -826,156 +635,28 @@ async def test_redaction_patterns_scrub_streamed_text_and_shell_output(tmp_path:
             redaction_patterns=(secret,),
         )
 
-    cmd_outputs = [e for e in events if isinstance(e, CommandOutputPayload)]
-    assert cmd_outputs and all(secret not in e.text for e in cmd_outputs)
+    assert all(isinstance(e, _DISPATCHABLE_ADAPTER_EVENTS) for e in events)
     tool_done = [e for e in events if isinstance(e, ToolCompletedPayload)]
     assert tool_done and all(secret not in (e.output_tail or "") for e in tool_done)
     msg_done = [e for e in events if isinstance(e, AssistantMessageCompletedPayload)]
     assert msg_done and secret not in msg_done[0].text
     tool_reqs = [e for e in events if isinstance(e, ToolRequestedPayload)]
     assert tool_reqs and all(secret not in json.dumps(e.arguments) for e in tool_reqs)
-    cmd_reqs = [e for e in events if isinstance(e, CommandRequestedPayload)]
-    assert cmd_reqs and all(secret not in " ".join(e.argv) for e in cmd_reqs)
 
 
 @pytest.mark.asyncio
-async def test_mcp_bridge_sends_initialized_notification_and_gates_approvals(
-    tmp_path: Path,
-) -> None:
-    from tth_types.enums import ApprovalDecision, InteractionKind, ToolOutcome
-    from tth_types.events import ToolCompletedPayload
-    from tth_types.harness import HarnessMcpServer, InteractionAnswer
-    from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
-
-    from tth_harness.agent.loop import run_turn
-    from tth_harness.agent.mcp_bridge import McpBridge
-    from tth_harness.agent.tools import ToolExecutor
-    from tth_harness.providers.openai_compat import OpenAICompatProvider
-
-    initialized_servers: set[str] = set()
-    mcp_calls: list[dict[str, object]] = []
-    llm_calls = 0
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        nonlocal llm_calls
-        if req.url.host == "mcp.example":
-            body = json.loads(req.content)
-            server = req.url.path.strip("/")
-            method = body.get("method")
-            if method == "initialize":
-                return httpx.Response(
-                    200,
-                    json={"jsonrpc": "2.0", "id": body["id"], "result": {"capabilities": {}}},
-                    headers={"mcp-session-id": f"sess-{server}"},
-                )
-            if method == "notifications/initialized":
-                initialized_servers.add(server)
-                return httpx.Response(202)
-            if method == "tools/list":
-                if server not in initialized_servers:
-                    return httpx.Response(
-                        200,
-                        json={
-                            "jsonrpc": "2.0",
-                            "id": body["id"],
-                            "error": {"code": -32600, "message": "not initialized"},
-                        },
-                    )
-                return httpx.Response(
-                    200,
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": body["id"],
-                        "result": {
-                            "tools": [
-                                {
-                                    "name": "ping",
-                                    "description": "Ping",
-                                    "inputSchema": {"type": "object", "properties": {}},
-                                }
-                            ]
-                        },
-                    },
-                )
-            if method == "tools/call":
-                mcp_calls.append(body["params"])
-                return httpx.Response(
-                    200,
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": body["id"],
-                        "result": {"content": [{"type": "text", "text": "pong"}]},
-                    },
-                )
-        llm_calls += 1
-        if llm_calls == 1:
-            return httpx.Response(
-                200,
-                content=_sse(
-                    {
-                        "model": "gpt-4.1-mini",
-                        "choices": [
-                            {
-                                "delta": {
-                                    "tool_calls": [
-                                        {
-                                            "index": 0,
-                                            "id": "call_mcp_1",
-                                            "function": {
-                                                "name": "mcp__srv_a__ping",
-                                                "arguments": "{}",
-                                            },
-                                        }
-                                    ]
-                                },
-                                "finish_reason": "tool_calls",
-                            }
-                        ],
-                    }
-                ),
-            )
-        return httpx.Response(
-            200,
-            content=_sse(
-                {
-                    "model": "gpt-4.1-mini",
-                    "choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}],
-                }
-            ),
-        )
-
-    bridge = McpBridge(
-        (
-            HarnessMcpServer(name="srv_a", url="http://mcp.example/srv_a"),
-            HarnessMcpServer(name="srv_b", url="http://mcp.example/srv_b"),
-        )
-    )
-    approval_requests: list[object] = []
-
-    async def deny_all(payload: object) -> InteractionAnswer:
-        approval_requests.append(payload)
-        return InteractionAnswer(
-            interaction_id=payload.interaction_id,  # type: ignore[attr-defined]
-            decision=ApprovalDecision.DENY,
-        )
-
-    events: list[object] = []
-    executor = ToolExecutor(
-        working_directory=tmp_path,
-        workspace_grant=None,
-        yolo=False,
-        emit=events.append,
-        request_interaction=deny_all,
-    )
+async def test_stale_steer_is_drained_and_does_not_leak_to_next_turn(tmp_path: Path) -> None:
     provider = OpenAICompatProvider(
         HARNESS_PROVIDER_DEFINITIONS["openai"],
         "http://tth-gateway.invalid:8080/__tth/provider",
     )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        await bridge.initialize(client)
-        assert initialized_servers == {"srv_a", "srv_b"}
-        assert bridge.has_tool("mcp__srv_a__ping")
-        assert bridge.has_tool("mcp__srv_b__ping")
+    steer_queue: asyncio.Queue[str] = asyncio.Queue()
+    steer_queue.put_nowait("stale steer from failed turn")
+
+    # Turn 1 fails before draining steer_queue; finally block must drain it.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(500, text="boom"))
+    ) as client:
         await run_turn(
             client=client,
             provider=provider,
@@ -984,206 +665,49 @@ async def test_mcp_bridge_sends_initialized_notification_and_gates_approvals(
             effort=None,
             service_tier=None,
             turn_id=uuid4(),
-            command_id=None,
-            prompt="call mcp",
+            prompt="first",
             messages=[],
             working_directory=tmp_path,
-            tool_executor=executor,
-            mcp_bridge=bridge,
-            steer_queue=asyncio.Queue(),
-            emit=events.append,
+            tool_executor=None,
+            mcp_bridge=None,
+            steer_queue=steer_queue,
+            emit=lambda _ev: None,
             on_save=lambda: None,
         )
+    assert steer_queue.empty()
 
-    assert len(approval_requests) == 1
-    req_payload = approval_requests[0]
-    assert req_payload.kind == InteractionKind.APPROVAL  # type: ignore[attr-defined]
-    assert req_payload.request.tool_name == "mcp__srv_a__ping"  # type: ignore[attr-defined]
-    assert mcp_calls == []
-    completed = [e for e in events if isinstance(e, ToolCompletedPayload)]
-    assert completed and completed[0].outcome == ToolOutcome.CANCELLED
+    # Turn 2 runs cleanly without receiving the stale steer.
+    seen_bodies: list[dict[str, object]] = []
 
-
-@pytest.mark.asyncio
-async def test_openai_compat_deduplicates_cumulative_usage_and_replays_valid_json_after_parse_error(
-    tmp_path: Path,
-) -> None:
-    from tth_types.events import UsageUpdatedPayload
-    from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
-
-    from tth_harness.agent.loop import run_turn
-    from tth_harness.agent.tools import ToolExecutor
-    from tth_harness.providers.openai_compat import OpenAICompatProvider
-
-    recorded_bodies: list[dict[str, object]] = []
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        recorded_bodies.append(json.loads(req.content))
-        if len(recorded_bodies) == 1:
-            return httpx.Response(
-                200,
-                content=_sse(
-                    {
-                        "model": "gemini-2.5-flash",
-                        "choices": [
-                            {
-                                "delta": {
-                                    "tool_calls": [
-                                        {
-                                            "index": 0,
-                                            "id": "call_bad",
-                                            "function": {
-                                                "name": "read_file",
-                                                "arguments": '{"path": ',
-                                            },
-                                        }
-                                    ]
-                                },
-                                "finish_reason": None,
-                            }
-                        ],
-                        "usage": {
-                            "prompt_tokens": 100,
-                            "completion_tokens": 5,
-                            "total_tokens": 105,
-                        },
-                    },
-                    {
-                        "model": "gemini-2.5-flash",
-                        "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
-                        "usage": {
-                            "prompt_tokens": 100,
-                            "completion_tokens": 12,
-                            "total_tokens": 112,
-                        },
-                    },
-                ),
-            )
+    def ok_handler(req: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(req.content))
         return httpx.Response(
             200,
             content=_sse(
                 {
-                    "model": "gemini-2.5-flash",
-                    "choices": [{"delta": {"content": "ok"}, "finish_reason": None}],
-                    "usage": {"prompt_tokens": 120, "completion_tokens": 2, "total_tokens": 122},
-                },
-                {
-                    "model": "gemini-2.5-flash",
-                    "choices": [{"delta": {}, "finish_reason": "stop"}],
-                    "usage": {"prompt_tokens": 120, "completion_tokens": 4, "total_tokens": 124},
-                },
+                    "model": "gpt-4.1-mini",
+                    "choices": [{"delta": {"content": "clean"}, "finish_reason": "stop"}],
+                }
             ),
         )
 
-    events: list[object] = []
-    executor = ToolExecutor(
-        working_directory=tmp_path,
-        workspace_grant=None,
-        yolo=True,
-        emit=events.append,
-        request_interaction=lambda _p: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
-    )
-    provider = OpenAICompatProvider(
-        HARNESS_PROVIDER_DEFINITIONS["gemini"],
-        "http://tth-gateway.invalid:8080/__tth/provider",
-    )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ok_handler)) as client:
         await run_turn(
             client=client,
             provider=provider,
-            raw_model="gemini-2.5-flash",
+            raw_model="gpt-4.1-mini",
             mode="code",
             effort=None,
             service_tier=None,
             turn_id=uuid4(),
-            command_id=None,
-            prompt="check",
+            prompt="second",
             messages=[],
             working_directory=tmp_path,
-            tool_executor=executor,
+            tool_executor=None,
             mcp_bridge=None,
-            steer_queue=asyncio.Queue(),
-            emit=events.append,
+            steer_queue=steer_queue,
+            emit=lambda _ev: None,
             on_save=lambda: None,
         )
-
-    # Usage should sum once per completion (100+120 input, 12+4 output), not per chunk.
-    usages = [e for e in events if isinstance(e, UsageUpdatedPayload)]
-    assert len(usages) == 2
-    assert usages[-1].input_tokens == 220
-    assert usages[-1].output_tokens == 16
-    assert usages[-1].total_tokens == 236
-    # Second request replays valid JSON in tool_calls[].function.arguments.
-    assistant_msgs = [
-        m for m in recorded_bodies[1]["messages"] if m["role"] == "assistant"  # type: ignore[index]
-    ]
-    replayed_args = assistant_msgs[0]["tool_calls"][0]["function"]["arguments"]
-    assert json.loads(replayed_args) == {}
-
-
-@pytest.mark.asyncio
-async def test_tools_edge_cases_and_session_store_permissions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import shutil
-    import stat
-
-    from tth_types.enums import ToolOutcome
-
-    from tth_harness.agent.session_store import SESSIONS_DIR_ENV, save_session
-    from tth_harness.agent.tools import ToolExecutor
-    from tth_harness.providers.base import ChatMessage
-
-    target = tmp_path / "sample.txt"
-    target.write_text("hello", encoding="utf-8")
-    git_dir = tmp_path / ".git"
-    git_dir.mkdir()
-    (git_dir / "config").write_text("needle-in-git\n", encoding="utf-8")
-    (tmp_path / "visible.txt").write_text("needle-visible\n", encoding="utf-8")
-
-    executor = ToolExecutor(
-        working_directory=tmp_path,
-        workspace_grant=None,
-        yolo=True,
-        emit=lambda _e: None,
-        request_interaction=lambda _p: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
-    )
-
-    empty_edit = await executor.execute(
-        turn_id=uuid4(),
-        name="edit_file",
-        arguments={"path": str(target), "old_text": "", "new_text": "X", "replace_all": True},
-    )
-    assert empty_edit.outcome == ToolOutcome.FAILURE
-    assert target.read_text(encoding="utf-8") == "hello"
-
-    inf_shell = await executor.execute(
-        turn_id=uuid4(),
-        name="run_shell",
-        arguments={"command": "echo ok", "timeout_seconds": float("inf")},
-    )
-    assert inf_shell.outcome == ToolOutcome.SUCCESS
-
-    def _no_which(_name: str) -> None:
-        return None
-
-    monkeypatch.setattr(shutil, "which", _no_which)
-    grep_res = await executor.execute(
-        turn_id=uuid4(),
-        name="grep",
-        arguments={"pattern": "needle", "path": str(tmp_path)},
-    )
-    assert grep_res.outcome == ToolOutcome.SUCCESS
-    assert "needle-visible" in grep_res.output
-    assert "needle-in-git" not in grep_res.output
-
-    sessions_dir = tmp_path / "sessions"
-    monkeypatch.setenv(SESSIONS_DIR_ENV, str(sessions_dir))
-    save_session(
-        "sess-perm",
-        model="openai/gpt-4.1-mini",
-        mode="code",
-        messages=[ChatMessage(role="user", content="hi")],
-    )
-    mode = stat.S_IMODE((sessions_dir / "sess-perm.json").stat().st_mode)
-    assert mode == 0o600
+    assert len(seen_bodies) == 1
+    assert "stale steer" not in json.dumps(seen_bodies[0])

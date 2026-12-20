@@ -20,10 +20,9 @@ from tth_types.events import (
     TurnCompletedPayload,
     TurnFailedPayload,
     TurnInterruptedPayload,
-    TurnStartedPayload,
-    UsageUpdatedPayload,
 )
 from tth_types.harness import InteractionAnswer, limit_tool_output_tail
+from tth_types.usage import TurnUsage
 
 from tth_harness.agent.mcp_bridge import McpBridge
 from tth_harness.agent.tools import BUILTIN_TOOL_DEFINITIONS, ToolExecutor
@@ -65,7 +64,6 @@ async def run_turn(
     effort: str | None,
     service_tier: str | None,
     turn_id: UUID,
-    command_id: UUID | None,
     prompt: str,
     messages: list[ChatMessage],
     working_directory: Path,
@@ -78,7 +76,6 @@ async def run_turn(
 ) -> None:
     """Execute one turn, streaming canonical TTH events and mutating ``messages`` in place."""
     patterns = tuple(redaction_patterns)
-    emit(TurnStartedPayload(turn_id=turn_id, command_id=command_id))
 
     if mode == "code" and not any(m.role == "system" for m in messages):
         messages.insert(
@@ -93,10 +90,7 @@ async def run_turn(
         if mcp_bridge is not None:
             tools.extend(mcp_bridge.definitions)
 
-    total_input: int | None = None
-    total_output: int | None = None
-    total_tokens: int | None = None
-    total_cached: int | None = None
+    turn_usage = TurnUsage()
     emitted_assistant_message = False
     committed_any_step = False
     pending_tool_calls: list[ToolCall] = []
@@ -153,17 +147,13 @@ async def run_turn(
                         streamed_message = StreamedMessage(turn_id, uuid4(), patterns)
                     emit_all(streamed_message.feed(event.text))
                 elif isinstance(event, UsageDelta):
-                    total_input = _add_opt(total_input, event.input_tokens)
-                    total_output = _add_opt(total_output, event.output_tokens)
-                    total_tokens = _add_opt(total_tokens, event.total_tokens)
-                    total_cached = _add_opt(total_cached, event.cached_input_tokens)
-                    emit(
-                        UsageUpdatedPayload(
-                            turn_id=turn_id,
-                            input_tokens=total_input,
-                            output_tokens=total_output,
-                            total_tokens=total_tokens,
-                            cached_input_tokens=total_cached,
+                    emit_all(
+                        turn_usage.add(
+                            turn_id,
+                            input_tokens=event.input_tokens,
+                            output_tokens=event.output_tokens,
+                            total_tokens=event.total_tokens,
+                            cached_input_tokens=event.cached_input_tokens,
                         )
                     )
                 elif isinstance(event, CompletionFinished):
@@ -273,6 +263,8 @@ async def run_turn(
                 message=redact(str(exc) or type(exc).__name__, patterns),
             )
         )
+    finally:
+        _drain_steer_queue(steer_queue)
 
 
 async def _execute_tool_call(
@@ -378,9 +370,3 @@ def _drain_steer_queue(queue: asyncio.Queue[str]) -> str:
         except asyncio.QueueEmpty:
             break
     return "\n\n".join(items)
-
-
-def _add_opt(current: int | None, delta: int | None) -> int | None:
-    if delta is None:
-        return current
-    return (current or 0) + delta

@@ -95,7 +95,6 @@ class UsageDelta:
     output_tokens: int | None = None
     total_tokens: int | None = None
     cached_input_tokens: int | None = None
-    model: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

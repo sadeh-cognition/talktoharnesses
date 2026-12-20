@@ -23,9 +23,6 @@ from tth_types.errors import DomainError
 from tth_types.events import (
     HarnessEvent,
     InteractionRequestedPayload,
-    SessionClosedPayload,
-    SessionResumedPayload,
-    SessionStartedPayload,
 )
 from tth_types.harness import (
     HarnessCapabilities,
@@ -165,7 +162,6 @@ class TthHarnessAdapter:
             mode=mode,
             session_model=session_model,
             messages=[],
-            resumed=False,
         )
 
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
@@ -187,7 +183,6 @@ class TthHarnessAdapter:
             mode=mode,
             session_model=session_model,
             messages=messages,
-            resumed=True,
         )
 
     async def _open_session(
@@ -201,7 +196,6 @@ class TthHarnessAdapter:
         mode: str,
         session_model: str | None,
         messages: list[ChatMessage],
-        resumed: bool,
     ) -> HarnessSession:
         workdir = Path(configuration.working_directory).resolve()
         session = HarnessSession(
@@ -236,10 +230,6 @@ class TthHarnessAdapter:
             tool_executor=None,
         )
 
-        def emit(event: HarnessEvent) -> None:
-            if not active.closed:
-                active.queue.put_nowait(event)
-
         async def request_interaction(
             payload: InteractionRequestedPayload,
         ) -> InteractionAnswer:
@@ -257,30 +247,10 @@ class TthHarnessAdapter:
                 working_directory=workdir,
                 workspace_grant=workspace_grant,
                 yolo=configuration.yolo,
-                emit=emit,
                 request_interaction=request_interaction,
             )
 
         self._sessions[binding_id] = active
-        if resumed:
-            emit(
-                SessionResumedPayload(
-                    binding_id=binding_id,
-                    native_session_id=native_session_id,
-                    harness_kind=HarnessKind.HARNESS,
-                )
-            )
-        else:
-            emit(
-                SessionStartedPayload(
-                    binding_id=binding_id,
-                    native_session_id=native_session_id,
-                    harness_kind=HarnessKind.HARNESS,
-                    model=session.model,
-                    mode=mode,
-                    effort=configuration.effort,
-                )
-            )
         save_session(native_session_id, model=session_model, mode=mode, messages=messages)
         return session
 
@@ -317,6 +287,7 @@ class TthHarnessAdapter:
                 messages=active.messages,
             )
 
+        active.steer_queue = asyncio.Queue()
         active.turn_task = asyncio.create_task(
             run_turn(
                 client=active.client,
@@ -326,7 +297,6 @@ class TthHarnessAdapter:
                 effort=active.configuration.effort,
                 service_tier=active.configuration.service_tier,
                 turn_id=request.turn_id,
-                command_id=request.command_id,
                 prompt=request.prompt,
                 messages=active.messages,
                 working_directory=active.working_directory,
@@ -395,9 +365,6 @@ class TthHarnessAdapter:
             with contextlib.suppress(asyncio.CancelledError):
                 await active.turn_task
         await active.client.aclose()
-        active.queue.put_nowait(
-            SessionClosedPayload(binding_id=session.binding_id, reason="closed")
-        )
         active.queue.put_nowait(None)
 
     def _require_session(self, binding_id: UUID) -> _ActiveSession:

@@ -17,15 +17,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from tth_types.enums import ApprovalDecision, FileOperation, InteractionKind, ToolOutcome
-from tth_types.events import (
-    CommandExitedPayload,
-    CommandOutputPayload,
-    CommandRequestedPayload,
-    FileChangeAppliedPayload,
-    FileChangeProposedPayload,
-    HarnessEvent,
-    InteractionRequestedPayload,
-)
+from tth_types.events import InteractionRequestedPayload
 from tth_types.harness import (
     ApprovalRequestPayload,
     CommandApprovalAction,
@@ -47,7 +39,6 @@ MAX_SHELL_TIMEOUT = 600.0
 DEFAULT_GREP_TIMEOUT = 30.0
 _IGNORED_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__"})
 
-EmitEvent = Callable[[HarnessEvent], None]
 RequestInteraction = Callable[[InteractionRequestedPayload], Awaitable[InteractionAnswer]]
 
 
@@ -190,16 +181,12 @@ class ToolExecutor:
         working_directory: Path,
         workspace_grant: WorkspaceGrant | None,
         yolo: bool,
-        emit: EmitEvent,
         request_interaction: RequestInteraction,
-        redaction_patterns: Sequence[str] = (),
     ) -> None:
         self.working_directory = working_directory.resolve()
         self.workspace_grant = workspace_grant
         self.yolo = yolo
-        self._emit = emit
         self._request_interaction = request_interaction
-        self._redaction_patterns = tuple(redaction_patterns)
         self._session_allows: set[str] = set()
         self._active_processes: set[asyncio.subprocess.Process] = set()
 
@@ -280,13 +267,19 @@ class ToolExecutor:
     ) -> bool:
         if self.yolo or session_key in self._session_allows:
             return True
-        patterns = redaction_patterns or self._redaction_patterns
+        patterns = tuple(redaction_patterns)
         redacted_action = action
         if isinstance(action, CommandApprovalAction) and patterns:
             redacted_action = CommandApprovalAction(
                 argv=tuple(redact(arg, patterns) for arg in action.argv),
                 command_form=action.command_form,
             )
+        elif isinstance(action, FileApprovalAction) and patterns:
+            redacted_action = FileApprovalAction(
+                path=redact(action.path, patterns),
+                operation=action.operation,
+            )
+        redacted_path = redact(path, patterns) if path is not None and patterns else path
         redacted_command_args = (
             tuple(redact(arg, patterns) for arg in command_args)
             if command_args is not None
@@ -300,7 +293,7 @@ class ToolExecutor:
             request=ApprovalRequestPayload(
                 tool_name=tool_name,
                 command_args=redacted_command_args,
-                path=path,
+                path=redacted_path,
                 operation=operation,
                 summary=redact(summary, patterns),
                 action=redacted_action,
@@ -323,20 +316,15 @@ class ToolExecutor:
         turn_id: UUID,
         tool_name: str,
         summary: str,
-        redaction_patterns: Sequence[str] | None = None,
+        redaction_patterns: Sequence[str] = (),
     ) -> bool:
-        patterns = (
-            tuple(redaction_patterns)
-            if redaction_patterns is not None
-            else self._redaction_patterns
-        )
         return await self._require_approval(
             turn_id=turn_id,
             tool_name=tool_name,
             summary=summary,
             action=None,
             session_key=f"mcp:{tool_name}",
-            redaction_patterns=patterns,
+            redaction_patterns=redaction_patterns,
         )
 
     async def execute(
@@ -345,30 +333,28 @@ class ToolExecutor:
         turn_id: UUID,
         name: str,
         arguments: dict[str, Any],
-        redaction_patterns: Sequence[str] | None = None,
+        redaction_patterns: Sequence[str] = (),
     ) -> ToolExecutionResult:
-        patterns = (
-            tuple(redaction_patterns)
-            if redaction_patterns is not None
-            else self._redaction_patterns
-        )
+        patterns = tuple(redaction_patterns)
         if name == "read_file":
-            return await self._read_file(turn_id, arguments)
+            return await self._read_file(turn_id, arguments, patterns)
         if name == "write_file":
-            return await self._write_file(turn_id, arguments)
+            return await self._write_file(turn_id, arguments, patterns)
         if name == "edit_file":
-            return await self._edit_file(turn_id, arguments)
+            return await self._edit_file(turn_id, arguments, patterns)
         if name == "glob":
-            return await self._glob(turn_id, arguments)
+            return await self._glob(turn_id, arguments, patterns)
         if name == "grep":
-            return await self._grep(turn_id, arguments)
+            return await self._grep(turn_id, arguments, patterns)
         if name == "run_shell":
             return await self._run_shell(turn_id, arguments, patterns)
         if name == "ask_user":
-            return await self._ask_user(turn_id, arguments)
+            return await self._ask_user(turn_id, arguments, patterns)
         return ToolExecutionResult(ToolOutcome.FAILURE, f"Unknown tool: {name}")
 
-    async def _read_file(self, turn_id: UUID, args: dict[str, Any]) -> ToolExecutionResult:
+    async def _read_file(
+        self, turn_id: UUID, args: dict[str, Any], redaction_patterns: Sequence[str] = ()
+    ) -> ToolExecutionResult:
         raw_path = args.get("path")
         if not isinstance(raw_path, str) or not raw_path.strip():
             return ToolExecutionResult(ToolOutcome.FAILURE, "read_file requires a non-empty path.")
@@ -381,6 +367,7 @@ class ToolExecutor:
             session_key=f"read:{path}",
             path=str(path),
             operation=FileOperation.READ,
+            redaction_patterns=redaction_patterns,
         )
         if not approved:
             return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to read file.")
@@ -408,7 +395,9 @@ class ToolExecutor:
             numbered += "\n... (file truncated at 256 KiB)"
         return ToolExecutionResult(ToolOutcome.SUCCESS, numbered)
 
-    async def _write_file(self, turn_id: UUID, args: dict[str, Any]) -> ToolExecutionResult:
+    async def _write_file(
+        self, turn_id: UUID, args: dict[str, Any], redaction_patterns: Sequence[str] = ()
+    ) -> ToolExecutionResult:
         raw_path = args.get("path")
         content = args.get("content")
         if not isinstance(raw_path, str) or not raw_path.strip():
@@ -429,36 +418,22 @@ class ToolExecutor:
             session_key=f"write:{path}",
             path=str(path),
             operation=operation,
+            redaction_patterns=redaction_patterns,
         )
         if not approved:
             return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to write file.")
-        change_id = uuid4()
-        self._emit(
-            FileChangeProposedPayload(
-                turn_id=turn_id,
-                file_change_id=change_id,
-                path=str(path),
-                operation=operation,
-            )
-        )
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
         except OSError as exc:
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Could not write {path}: {exc}")
-        self._emit(
-            FileChangeAppliedPayload(
-                turn_id=turn_id,
-                file_change_id=change_id,
-                path=str(path),
-                operation=operation,
-            )
-        )
         return ToolExecutionResult(
             ToolOutcome.SUCCESS, f"Wrote {len(content)} characters to {path}"
         )
 
-    async def _edit_file(self, turn_id: UUID, args: dict[str, Any]) -> ToolExecutionResult:
+    async def _edit_file(
+        self, turn_id: UUID, args: dict[str, Any], redaction_patterns: Sequence[str] = ()
+    ) -> ToolExecutionResult:
         raw_path = args.get("path")
         old_text = args.get("old_text")
         new_text = args.get("new_text")
@@ -486,6 +461,7 @@ class ToolExecutor:
             session_key=f"write:{path}",
             path=str(path),
             operation=FileOperation.MODIFY,
+            redaction_patterns=redaction_patterns,
         )
         if not approved:
             return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to edit file.")
@@ -512,15 +488,6 @@ class ToolExecutor:
                 ToolOutcome.FAILURE,
                 f"old_text matched {count} times; provide more context or set replace_all=true.",
             )
-        change_id = uuid4()
-        self._emit(
-            FileChangeProposedPayload(
-                turn_id=turn_id,
-                file_change_id=change_id,
-                path=str(path),
-                operation=FileOperation.MODIFY,
-            )
-        )
         updated = (
             current.replace(old_text, new_text)
             if replace_all
@@ -530,20 +497,14 @@ class ToolExecutor:
             path.write_text(updated, encoding="utf-8")
         except OSError as exc:
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Could not write {path}: {exc}")
-        self._emit(
-            FileChangeAppliedPayload(
-                turn_id=turn_id,
-                file_change_id=change_id,
-                path=str(path),
-                operation=FileOperation.MODIFY,
-            )
-        )
         return ToolExecutionResult(
             ToolOutcome.SUCCESS,
             f"Updated {path} ({count if replace_all else 1} replacement(s)).",
         )
 
-    async def _glob(self, turn_id: UUID, args: dict[str, Any]) -> ToolExecutionResult:
+    async def _glob(
+        self, turn_id: UUID, args: dict[str, Any], redaction_patterns: Sequence[str] = ()
+    ) -> ToolExecutionResult:
         pattern = args.get("pattern")
         if not isinstance(pattern, str) or not pattern.strip():
             return ToolExecutionResult(ToolOutcome.FAILURE, "glob requires a pattern.")
@@ -556,6 +517,7 @@ class ToolExecutor:
             session_key=f"read:{base}",
             path=str(base),
             operation=FileOperation.READ,
+            redaction_patterns=redaction_patterns,
         )
         if not approved:
             return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to list files.")
@@ -578,7 +540,9 @@ class ToolExecutor:
             ToolOutcome.SUCCESS, "\n".join(matches) if matches else "(no matches)"
         )
 
-    async def _grep(self, turn_id: UUID, args: dict[str, Any]) -> ToolExecutionResult:
+    async def _grep(
+        self, turn_id: UUID, args: dict[str, Any], redaction_patterns: Sequence[str] = ()
+    ) -> ToolExecutionResult:
         pattern = args.get("pattern")
         if not isinstance(pattern, str) or not pattern:
             return ToolExecutionResult(ToolOutcome.FAILURE, "grep requires a pattern.")
@@ -591,6 +555,7 @@ class ToolExecutor:
             session_key=f"read:{target}",
             path=str(target),
             operation=FileOperation.READ,
+            redaction_patterns=redaction_patterns,
         )
         if not approved:
             return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to search files.")
@@ -706,51 +671,19 @@ class ToolExecutor:
         if not approved:
             return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to run command.")
 
-        command_id = uuid4()
-        self._emit(
-            CommandRequestedPayload(
-                turn_id=turn_id,
-                command_id=command_id,
-                argv=("/bin/bash", "-lc", redact(command, redaction_patterns)),
-            )
-        )
         proc_result = await self._run_subprocess(
             ("/bin/bash", "-lc", command),
             cwd=cwd,
             timeout=timeout,
         )
         if proc_result.timed_out:
-            self._emit(
-                CommandExitedPayload(turn_id=turn_id, command_id=command_id, exit_status=-1)
-            )
             return ToolExecutionResult(
                 ToolOutcome.FAILURE, f"Command timed out after {timeout:.0f}s.", exit_status=-1
             )
 
         stdout = proc_result.stdout.decode("utf-8", errors="replace")
         stderr = proc_result.stderr.decode("utf-8", errors="replace")
-        if stdout:
-            self._emit(
-                CommandOutputPayload(
-                    turn_id=turn_id,
-                    command_id=command_id,
-                    stream="stdout",
-                    text=redact(stdout[:MAX_OUTPUT_CHARS], redaction_patterns),
-                )
-            )
-        if stderr:
-            self._emit(
-                CommandOutputPayload(
-                    turn_id=turn_id,
-                    command_id=command_id,
-                    stream="stderr",
-                    text=redact(stderr[:MAX_OUTPUT_CHARS], redaction_patterns),
-                )
-            )
         exit_code = proc_result.exit_code
-        self._emit(
-            CommandExitedPayload(turn_id=turn_id, command_id=command_id, exit_status=exit_code)
-        )
         combined = stdout
         if stderr:
             combined = f"{stdout}\n[stderr]\n{stderr}" if stdout else stderr
@@ -760,18 +693,28 @@ class ToolExecutor:
             outcome, combined or f"(exited {exit_code})", exit_status=exit_code
         )
 
-    async def _ask_user(self, turn_id: UUID, args: dict[str, Any]) -> ToolExecutionResult:
+    async def _ask_user(
+        self, turn_id: UUID, args: dict[str, Any], redaction_patterns: Sequence[str] = ()
+    ) -> ToolExecutionResult:
         question = args.get("question")
         if not isinstance(question, str) or not question.strip():
             return ToolExecutionResult(ToolOutcome.FAILURE, "ask_user requires a question.")
         raw_options = args.get("options")
+        redacted_options: list[Any] = (
+            [
+                redact(opt, redaction_patterns) if isinstance(opt, str) else opt
+                for opt in raw_options
+            ]
+            if isinstance(raw_options, list)
+            else []
+        )
         q_id = "q1"
         questions = canonical_questions(
             [
                 {
                     "id": q_id,
-                    "question": question,
-                    "options": raw_options if isinstance(raw_options, list) else [],
+                    "question": redact(question, redaction_patterns),
+                    "options": redacted_options,
                     "allow_other": bool(args.get("allow_other", True)),
                 }
             ]

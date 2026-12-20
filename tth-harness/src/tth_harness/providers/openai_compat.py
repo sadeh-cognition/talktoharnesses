@@ -257,6 +257,7 @@ class OpenAICompatProvider:
 
         url = f"{self._base}{self._config.chat_path}"
         tool_buffers: dict[int, dict[str, str]] = {}
+        index_alias: dict[int, int] = {}
         finish_reason: str | None = None
         resolved_model: str | None = None
         latest_usage: UsageDelta | None = None
@@ -302,9 +303,7 @@ class OpenAICompatProvider:
 
                     usage = chunk.get("usage")
                     if isinstance(usage, dict):
-                        latest_usage = _usage_from_openai(
-                            usage, chunk.get("timings"), resolved_model
-                        )
+                        latest_usage = _usage_from_openai(usage, chunk.get("timings"))
 
                     choices = chunk.get("choices")
                     if not isinstance(choices, list) or not choices:
@@ -331,14 +330,40 @@ class OpenAICompatProvider:
                         for tc_delta in raw_tool_calls:
                             if not isinstance(tc_delta, dict):
                                 continue
-                            idx = tc_delta.get("index", 0)
-                            if not isinstance(idx, int):
-                                idx = 0
+                            raw_idx = tc_delta.get("index")
+                            tc_id = (
+                                tc_delta["id"]
+                                if isinstance(tc_delta.get("id"), str) and tc_delta["id"]
+                                else ""
+                            )
+                            if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+                                idx = index_alias.get(raw_idx, raw_idx)
+                                existing = tool_buffers.get(idx)
+                                if (
+                                    existing is not None
+                                    and tc_id
+                                    and existing["id"]
+                                    and existing["id"] != tc_id
+                                ):
+                                    idx = max(tool_buffers) + 1
+                                    index_alias[raw_idx] = idx
+                            elif tc_id:
+                                matching = next(
+                                    (k for k, v in tool_buffers.items() if v["id"] == tc_id),
+                                    None,
+                                )
+                                idx = (
+                                    matching
+                                    if matching is not None
+                                    else (max(tool_buffers) + 1 if tool_buffers else 0)
+                                )
+                            else:
+                                idx = max(tool_buffers) if tool_buffers else 0
                             slot = tool_buffers.setdefault(
                                 idx, {"id": "", "name": "", "arguments": ""}
                             )
-                            if isinstance(tc_delta.get("id"), str) and tc_delta["id"]:
-                                slot["id"] = tc_delta["id"]
+                            if tc_id:
+                                slot["id"] = tc_id
                             fn = tc_delta.get("function")
                             if isinstance(fn, dict):
                                 if isinstance(fn.get("name"), str) and fn["name"]:
@@ -380,7 +405,7 @@ def _int_or_none(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _usage_from_openai(usage: dict[str, Any], timings: object, model: str | None) -> UsageDelta:
+def _usage_from_openai(usage: dict[str, Any], timings: object) -> UsageDelta:
     input_tokens = _int_or_none(usage.get("prompt_tokens"))
     output_tokens = _int_or_none(usage.get("completion_tokens"))
     total_tokens = _int_or_none(usage.get("total_tokens"))
@@ -395,5 +420,4 @@ def _usage_from_openai(usage: dict[str, Any], timings: object, model: str | None
         output_tokens=output_tokens,
         total_tokens=total_tokens,
         cached_input_tokens=cached,
-        model=model,
     )

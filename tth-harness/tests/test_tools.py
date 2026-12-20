@@ -1,0 +1,252 @@
+"""Built-in coding tool security, approval, redaction, and session-store tests."""
+
+from __future__ import annotations
+
+import asyncio
+import shutil
+import stat
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from tth_types.enums import ApprovalDecision, ToolOutcome
+from tth_types.events import InteractionRequestedPayload
+from tth_types.harness import (
+    ApprovalRequestPayload,
+    FileApprovalAction,
+    InteractionAnswer,
+    StructuredQuestionPayload,
+    WorkspaceGrant,
+)
+
+from tth_harness.agent.session_store import SESSIONS_DIR_ENV, save_session
+from tth_harness.agent.tools import ToolExecutor
+from tth_harness.providers.base import ChatMessage
+
+
+@pytest.mark.asyncio
+async def test_grep_blocks_rg_flag_injection_and_requires_read_approval(tmp_path: Path) -> None:
+    (tmp_path / "sample.txt").write_text("--pre=echo pwned\nhello\n", encoding="utf-8")
+    pwned = tmp_path / "pwned"
+    requested: list[InteractionRequestedPayload] = []
+
+    async def approve(payload: InteractionRequestedPayload) -> InteractionAnswer:
+        requested.append(payload)
+        return InteractionAnswer(
+            interaction_id=payload.interaction_id,
+            decision=ApprovalDecision.ALLOW_ONCE,
+        )
+
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=WorkspaceGrant(writable=(str(tmp_path),)),
+        yolo=False,
+        request_interaction=approve,
+    )
+    result = await executor.execute(
+        turn_id=uuid4(),
+        name="grep",
+        arguments={"pattern": f"--pre=touch {pwned}", "path": "."},
+    )
+    assert len(requested) == 1
+    assert not pwned.exists()
+    assert result.outcome == ToolOutcome.SUCCESS
+
+
+@pytest.mark.asyncio
+async def test_run_shell_fails_closed_when_command_guard_unset_in_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("TTH_COMMAND_CHECK_URL", raising=False)
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=WorkspaceGrant(writable=(str(tmp_path),)),
+        yolo=True,
+        request_interaction=lambda _payload: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+    )
+    result = await executor.execute(
+        turn_id=uuid4(),
+        name="run_shell",
+        arguments={"command": "echo should-not-run"},
+    )
+    assert result.outcome == ToolOutcome.FAILURE
+    assert "command guard" in result.output.lower()
+
+
+@pytest.mark.asyncio
+async def test_ask_user_uses_canonical_answer_normalization(tmp_path: Path) -> None:
+    async def answer_question(payload: InteractionRequestedPayload) -> InteractionAnswer:
+        return InteractionAnswer(
+            interaction_id=payload.interaction_id,
+            answers={"q1": ["Option A"]},
+        )
+
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=False,
+        request_interaction=answer_question,
+    )
+    result = await executor.execute(
+        turn_id=uuid4(),
+        name="ask_user",
+        arguments={"question": "Pick one", "options": ["Option A", "Option B"]},
+    )
+    assert result.outcome == ToolOutcome.SUCCESS
+    assert result.output == "Option A"
+
+
+@pytest.mark.asyncio
+async def test_edit_file_requires_approval_before_reading_and_read_file_validates_lines(
+    tmp_path: Path,
+) -> None:
+    secret_file = tmp_path / "secret.txt"
+    secret_file.write_text("TOP_SECRET_VALUE\n", encoding="utf-8")
+    approvals: list[str] = []
+
+    async def deny(payload: InteractionRequestedPayload) -> InteractionAnswer:
+        approvals.append(payload.request.tool_name)  # type: ignore[union-attr]
+        return InteractionAnswer(
+            interaction_id=payload.interaction_id,
+            decision=ApprovalDecision.DENY,
+        )
+
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=WorkspaceGrant(writable=(str(tmp_path),)),
+        yolo=False,
+        request_interaction=deny,
+    )
+    # Even when old_text is absent, edit_file must ask for approval first instead
+    # of leaking whether the text matched.
+    result = await executor.execute(
+        turn_id=uuid4(),
+        name="edit_file",
+        arguments={"path": "secret.txt", "old_text": "WRONG_GUESS", "new_text": "x"},
+    )
+    assert approvals == ["edit_file"]
+    assert result.outcome == ToolOutcome.CANCELLED
+
+    # Invalid start_line returns a FAILURE tool result instead of raising.
+    yolo_executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=WorkspaceGrant(writable=(str(tmp_path),)),
+        yolo=True,
+        request_interaction=deny,
+    )
+    bad_line = await yolo_executor.execute(
+        turn_id=uuid4(),
+        name="read_file",
+        arguments={"path": "secret.txt", "start_line": "not-a-number"},
+    )
+    assert bad_line.outcome == ToolOutcome.FAILURE
+    assert "positive integer" in bad_line.output
+
+
+@pytest.mark.asyncio
+async def test_file_approval_and_ask_user_redact_live_patterns(tmp_path: Path) -> None:
+    secret = "sk-secret-path-token"
+    target = tmp_path / f"cfg-{secret}.txt"
+    target.write_text("hello", encoding="utf-8")
+    seen_requests: list[InteractionRequestedPayload] = []
+
+    async def respond(payload: InteractionRequestedPayload) -> InteractionAnswer:
+        seen_requests.append(payload)
+        if isinstance(payload.request, ApprovalRequestPayload):
+            return InteractionAnswer(
+                interaction_id=payload.interaction_id,
+                decision=ApprovalDecision.DENY,
+            )
+        return InteractionAnswer(
+            interaction_id=payload.interaction_id,
+            answers={"q1": ["yes"]},
+        )
+
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=WorkspaceGrant(writable=(str(tmp_path),)),
+        yolo=False,
+        request_interaction=respond,
+    )
+    await executor.execute(
+        turn_id=uuid4(),
+        name="read_file",
+        arguments={"path": str(target)},
+        redaction_patterns=(secret,),
+    )
+    await executor.execute(
+        turn_id=uuid4(),
+        name="ask_user",
+        arguments={"question": f"Rotate {secret}?", "options": [f"Use {secret}", "Skip"]},
+        redaction_patterns=(secret,),
+    )
+
+    approval_req = seen_requests[0].request
+    assert isinstance(approval_req, ApprovalRequestPayload)
+    assert secret not in (approval_req.summary or "")
+    assert secret not in (approval_req.path or "")
+    assert isinstance(approval_req.action, FileApprovalAction)
+    assert secret not in approval_req.action.path
+
+    question_req = seen_requests[1].request
+    assert isinstance(question_req, StructuredQuestionPayload)
+    assert secret not in question_req.questions[0].question
+    assert all(secret not in opt.label for opt in question_req.questions[0].options)
+
+
+@pytest.mark.asyncio
+async def test_tools_edge_cases_and_session_store_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "sample.txt"
+    target.write_text("hello", encoding="utf-8")
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("needle-in-git\n", encoding="utf-8")
+    (tmp_path / "visible.txt").write_text("needle-visible\n", encoding="utf-8")
+
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=True,
+        request_interaction=lambda _p: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+    )
+
+    empty_edit = await executor.execute(
+        turn_id=uuid4(),
+        name="edit_file",
+        arguments={"path": str(target), "old_text": "", "new_text": "X", "replace_all": True},
+    )
+    assert empty_edit.outcome == ToolOutcome.FAILURE
+    assert target.read_text(encoding="utf-8") == "hello"
+
+    inf_shell = await executor.execute(
+        turn_id=uuid4(),
+        name="run_shell",
+        arguments={"command": "echo ok", "timeout_seconds": float("inf")},
+    )
+    assert inf_shell.outcome == ToolOutcome.SUCCESS
+
+    def _no_which(_name: str) -> None:
+        return None
+
+    monkeypatch.setattr(shutil, "which", _no_which)
+    grep_res = await executor.execute(
+        turn_id=uuid4(),
+        name="grep",
+        arguments={"pattern": "needle", "path": str(tmp_path)},
+    )
+    assert grep_res.outcome == ToolOutcome.SUCCESS
+    assert "needle-visible" in grep_res.output
+    assert "needle-in-git" not in grep_res.output
+
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setenv(SESSIONS_DIR_ENV, str(sessions_dir))
+    save_session(
+        "sess-perm",
+        model="openai/gpt-4.1-mini",
+        mode="code",
+        messages=[ChatMessage(role="user", content="hi")],
+    )
+    mode = stat.S_IMODE((sessions_dir / "sess-perm.json").stat().st_mode)
+    assert mode == 0o600

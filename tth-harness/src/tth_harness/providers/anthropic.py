@@ -276,22 +276,18 @@ class AnthropicProvider:
             ) from exc
 
         if input_tokens is not None or output_tokens is not None:
-            total = (
-                (input_tokens or 0) + (output_tokens or 0)
-                if input_tokens is not None and output_tokens is not None
-                else None
-            )
             yield UsageDelta(
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
-                total_tokens=total,
+                total_tokens=None,
                 cached_input_tokens=cached_input_tokens,
-                model=resolved_model,
             )
 
         tool_calls: list[ToolCall] = []
         for idx in sorted(blocks):
             entry = blocks[idx]
+            if not entry["name"]:
+                continue
             raw_json = entry["input_json"].strip()
             parse_error: str | None = None
             args: dict[str, Any] = {}

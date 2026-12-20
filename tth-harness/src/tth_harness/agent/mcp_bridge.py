@@ -93,14 +93,10 @@ class McpBridge:
             if not isinstance(raw_name, str) or not raw_name:
                 continue
             public_name = f"mcp__{server.name}__{raw_name}"
-            description = str(
-                item.get("description") or f"MCP tool {raw_name} on {server.name}"
-            )
+            description = str(item.get("description") or f"MCP tool {raw_name} on {server.name}")
             schema = item.get("inputSchema")
             parameters: dict[str, Any] = (
-                dict(schema)
-                if isinstance(schema, dict)
-                else {"type": "object", "properties": {}}
+                dict(schema) if isinstance(schema, dict) else {"type": "object", "properties": {}}
             )
             discovered.append(
                 BoundMcpTool(
@@ -148,9 +144,7 @@ class McpBridge:
             text = json.dumps(result)
         return (not is_error), text
 
-    def _request_headers(
-        self, server_name: str, base_headers: dict[str, str]
-    ) -> dict[str, str]:
+    def _request_headers(self, server_name: str, base_headers: dict[str, str]) -> dict[str, str]:
         headers = {
             **base_headers,
             "Content-Type": "application/json",

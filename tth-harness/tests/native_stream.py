@@ -26,9 +26,7 @@ def _sse(reasoning: Sequence[str], text: Sequence[str]) -> bytes:
     chunks.extend(
         {"model": "test-model", "choices": [{"delta": {"content": piece}}]} for piece in text
     )
-    chunks.append(
-        {"model": "test-model", "choices": [{"delta": {}, "finish_reason": "stop"}]}
-    )
+    chunks.append({"model": "test-model", "choices": [{"delta": {}, "finish_reason": "stop"}]})
     lines = [f"data: {json.dumps(chunk)}\n\n" for chunk in chunks]
     lines.append("data: [DONE]\n\n")
     return "".join(lines).encode("utf-8")
@@ -56,7 +54,6 @@ def normalize(
                 effort=None,
                 service_tier=None,
                 turn_id=uuid4(),
-                command_id=None,
                 prompt="hi",
                 messages=[],
                 working_directory=Path("."),
