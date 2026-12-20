@@ -316,3 +316,73 @@ async def test_glob_supports_double_star_and_read_file_validates_before_approval
     assert large_shell.outcome == ToolOutcome.SUCCESS
     assert large_shell.output.endswith("... (output truncated)")
     assert len(large_shell.output) <= 32_100
+
+
+@pytest.mark.asyncio
+async def test_glob_rejects_malformed_character_class_before_approval(tmp_path: Path) -> None:
+    approvals: list[object] = []
+
+    async def record_and_allow(payload: object) -> InteractionAnswer:
+        approvals.append(payload)
+        return InteractionAnswer(
+            interaction_id=payload.interaction_id,  # type: ignore[attr-defined]
+            decision=ApprovalDecision.ALLOW_ONCE,
+        )
+
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=False,
+        request_interaction=record_and_allow,
+    )
+    for bad_pattern in ("[]", "[z-a]"):
+        result = await executor.execute(
+            turn_id=uuid4(),
+            name="glob",
+            arguments={"pattern": bad_pattern},
+        )
+        assert result.outcome == ToolOutcome.FAILURE
+        assert "invalid glob pattern" in result.output.lower()
+    assert approvals == []
+
+
+@pytest.mark.asyncio
+async def test_subprocess_stop_on_limit_and_large_grep_do_not_cancel(tmp_path: Path) -> None:
+    from tth_harness.agent.subprocess_runner import SubprocessRunner
+    from tth_harness.agent.tools import MAX_CAPTURE_BYTES
+
+    runner = SubprocessRunner()
+    # Child writes > MAX_CAPTURE_BYTES to stdout and keeps stderr open until killed.
+    res = await runner.run(
+        (
+            "python3",
+            "-c",
+            "import sys, time; sys.stdout.write('a' * 200000); sys.stdout.flush(); time.sleep(5)",
+        ),
+        timeout=10.0,
+        max_capture_bytes=MAX_CAPTURE_BYTES,
+        stop_on_limit=True,
+    )
+    assert res.timed_out is False
+    assert res.truncated is True
+    assert len(res.stdout) == MAX_CAPTURE_BYTES
+
+    if shutil.which("rg") is not None:
+        (tmp_path / "huge.txt").write_text(
+            ("needle " + ("x" * 1000) + "\n") * 250,
+            encoding="utf-8",
+        )
+        executor = ToolExecutor(
+            working_directory=tmp_path,
+            workspace_grant=None,
+            yolo=True,
+            request_interaction=lambda _p: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+        )
+        grep_res = await executor.execute(
+            turn_id=uuid4(),
+            name="grep",
+            arguments={"pattern": "needle", "path": str(tmp_path)},
+        )
+        assert grep_res.outcome == ToolOutcome.SUCCESS
+        assert grep_res.output.endswith("... (output truncated)")
+        assert len(grep_res.output) <= 32_100

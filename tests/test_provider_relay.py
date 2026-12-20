@@ -99,6 +99,60 @@ def test_provider_configs_managed_and_env_precedence(tmp_path: Path) -> None:
     assert reverted.has_managed_config is False
 
 
+def test_managed_local_provider_does_not_inherit_env_api_key(tmp_path: Path) -> None:
+    config = _sandbox_config(tmp_path)
+    env = {
+        "TTH_LLAMA_CPP_BASE_URL": "http://env-server:8090",
+        "TTH_LLAMA_CPP_API_KEY": "env-secret-for-server-a",
+    }
+
+    # Saving a keyless managed server must not leak TTH_LLAMA_CPP_API_KEY to it.
+    managed_keyless = save_provider_config(
+        config,
+        "llama_cpp",
+        HarnessProviderConfigUpdate(base_url="http://managed-server-b:8090"),
+        env,
+    )
+    assert managed_keyless.configured is True
+    assert managed_keyless.source == "managed"
+    assert managed_keyless.base_url == "http://managed-server-b:8090"
+    assert managed_keyless.api_key_configured is False
+    assert managed_keyless.managed_api_key_configured is False
+    upstream = resolve_provider_upstream(config, "llama_cpp", env)
+    assert upstream is not None
+    assert upstream.base_url == "http://managed-server-b:8090"
+    assert upstream.api_key is None
+
+    # Saving a managed key and clearing it also stays keyless instead of falling back to env.
+    save_provider_config(
+        config,
+        "llama_cpp",
+        HarnessProviderConfigUpdate(api_key="managed-secret"),
+        env,
+    )
+    cleared = save_provider_config(
+        config,
+        "llama_cpp",
+        HarnessProviderConfigUpdate(clear_api_key=True),
+        env,
+    )
+    assert cleared.api_key_configured is False
+    assert cleared.managed_api_key_configured is False
+    upstream_cleared = resolve_provider_upstream(config, "llama_cpp", env)
+    assert upstream_cleared is not None
+    assert upstream_cleared.api_key is None
+
+    # Removing the managed config explicitly reverts to both env URL and env key.
+    reverted = delete_provider_config(config, "llama_cpp", env)
+    assert reverted.source == "env"
+    assert reverted.base_url == "http://env-server:8090"
+    assert reverted.api_key_configured is True
+    assert reverted.managed_api_key_configured is False
+    upstream_env = resolve_provider_upstream(config, "llama_cpp", env)
+    assert upstream_env is not None
+    assert upstream_env.api_key == "env-secret-for-server-a"
+
+
 def test_provider_configs_do_not_collide_with_sandbox_auth_or_managed_logins(
     tmp_path: Path,
 ) -> None:

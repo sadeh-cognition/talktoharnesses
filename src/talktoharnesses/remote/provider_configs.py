@@ -151,8 +151,8 @@ def _resolve_state(
     managed_api_key = stored.api_key if stored is not None else None
 
     if has_managed and stored is not None:
-        base_url = stored.base_url or env_url or spec.default_base_url
-        api_key = managed_api_key if managed_api_key is not None else env_key
+        base_url = stored.base_url or spec.default_base_url
+        api_key = managed_api_key
         source: ProviderConfigSource = "managed"
     elif env_url is not None or env_key is not None:
         base_url = env_url or spec.default_base_url

@@ -3,13 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import functools
 import math
-import os
 import re
 import shutil
-import signal
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,10 +23,25 @@ from tth_types.harness import (
     WorkspaceGrant,
 )
 
-from tth_harness.providers.base import ToolDefinition
+from tth_harness.agent.search import compile_glob_pattern, python_grep, walk_glob
+from tth_harness.agent.subprocess_runner import SubprocessRunner
+from tth_harness.agent.tool_schemas import BUILTIN_TOOL_DEFINITIONS
 from tth_harness.shared.command_check import command_allowed, command_check_url
 from tth_harness.shared.questions import canonical_answer_values, canonical_questions
 from tth_harness.shared.redaction import redact
+
+__all__ = [
+    "BUILTIN_TOOL_DEFINITIONS",
+    "DEFAULT_GREP_TIMEOUT",
+    "DEFAULT_SHELL_TIMEOUT",
+    "MAX_CAPTURE_BYTES",
+    "MAX_OUTPUT_CHARS",
+    "MAX_READ_BYTES",
+    "MAX_SHELL_TIMEOUT",
+    "RequestInteraction",
+    "ToolExecutionResult",
+    "ToolExecutor",
+]
 
 MAX_READ_BYTES = 256 * 1024
 MAX_OUTPUT_CHARS = 32_000
@@ -38,117 +49,8 @@ MAX_CAPTURE_BYTES = MAX_OUTPUT_CHARS * 4
 DEFAULT_SHELL_TIMEOUT = 120.0
 MAX_SHELL_TIMEOUT = 600.0
 DEFAULT_GREP_TIMEOUT = 30.0
-_IGNORED_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__"})
-_STREAM_CHUNK_BYTES = 8192
 
 RequestInteraction = Callable[[InteractionRequestedPayload], Awaitable[InteractionAnswer]]
-
-
-BUILTIN_TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
-    ToolDefinition(
-        name="read_file",
-        description=(
-            "Read text contents of a file, optionally specifying 1-based start_line and end_line."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "File path (relative to working directory or absolute).",
-                },
-                "start_line": {"type": "integer", "minimum": 1},
-                "end_line": {"type": "integer", "minimum": 1},
-            },
-            "required": ["path"],
-        },
-    ),
-    ToolDefinition(
-        name="write_file",
-        description="Create or overwrite a file inside the writable workspace.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "content": {"type": "string"},
-            },
-            "required": ["path", "content"],
-        },
-    ),
-    ToolDefinition(
-        name="edit_file",
-        description="Replace an exact occurrence of old_text with new_text in a writable file.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "old_text": {"type": "string"},
-                "new_text": {"type": "string"},
-                "replace_all": {"type": "boolean"},
-            },
-            "required": ["path", "old_text", "new_text"],
-        },
-    ),
-    ToolDefinition(
-        name="glob",
-        description="Find files matching a glob pattern under a directory.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "pattern": {"type": "string", "description": "Glob pattern such as '**/*.py'."},
-                "path": {
-                    "type": "string",
-                    "description": "Base directory (default: working directory).",
-                },
-            },
-            "required": ["pattern"],
-        },
-    ),
-    ToolDefinition(
-        name="grep",
-        description="Search file contents using a regular expression.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "pattern": {"type": "string"},
-                "path": {
-                    "type": "string",
-                    "description": "File or directory to search (default: working directory).",
-                },
-            },
-            "required": ["pattern"],
-        },
-    ),
-    ToolDefinition(
-        name="run_shell",
-        description="Execute a shell command in the working directory.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "command": {"type": "string"},
-                "cwd": {"type": "string"},
-                "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 600},
-            },
-            "required": ["command"],
-        },
-    ),
-    ToolDefinition(
-        name="ask_user",
-        description="Ask the user a clarifying question when requirements are ambiguous.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "question": {"type": "string"},
-                "options": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                },
-                "allow_other": {"type": "boolean"},
-            },
-            "required": ["question"],
-        },
-    ),
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,153 +60,12 @@ class ToolExecutionResult:
     exit_status: int | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class _SubprocessResult:
-    stdout: bytes
-    stderr: bytes
-    exit_code: int
-    timed_out: bool = False
-    truncated: bool = False
-
-
 def _parse_positive_int(raw: Any, name: str) -> tuple[int | None, str | None]:
     if raw is None:
         return None, None
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
         return None, f"{name} must be a positive integer."
     return raw, None
-
-
-@functools.lru_cache(maxsize=256)
-def _compile_glob_pattern(pattern: str) -> tuple[re.Pattern[str], bool]:
-    """Compile a POSIX glob supporting ``**`` directory wildcards.
-
-    Returns ``(regex, has_slash)``. Patterns without ``/`` match the basename
-    so ``*.py`` finds nested files; patterns containing ``/`` match the whole
-    relative path so ``src/*.py`` stays single-level while ``**/*.py`` matches
-    both top-level and nested files.
-    """
-    normalized = pattern.replace("\\", "/")
-    has_slash = "/" in normalized
-    parts: list[str] = ["^"]
-    i = 0
-    length = len(normalized)
-    while i < length:
-        if normalized.startswith("**/", i):
-            parts.append("(?:.+/)?")
-            i += 3
-        elif normalized.startswith("**", i):
-            parts.append(".*")
-            i += 2
-        elif normalized[i] == "*":
-            parts.append("[^/]*")
-            i += 1
-        elif normalized[i] == "?":
-            parts.append("[^/]")
-            i += 1
-        elif normalized[i] == "[":
-            close = normalized.find("]", i + 1)
-            if close == -1:
-                parts.append(r"\[")
-                i += 1
-            else:
-                body = normalized[i + 1 : close]
-                if body.startswith("!"):
-                    body = "^" + body[1:]
-                parts.append(f"[{body}]")
-                i = close + 1
-        else:
-            parts.append(re.escape(normalized[i]))
-            i += 1
-    parts.append("$")
-    return re.compile("".join(parts)), has_slash
-
-
-def _glob_matches(rel: str, pattern: str) -> bool:
-    regex, has_slash = _compile_glob_pattern(pattern)
-    if has_slash:
-        return regex.match(rel) is not None
-    basename = rel.rsplit("/", 1)[-1]
-    return regex.match(rel) is not None or regex.match(basename) is not None
-
-
-def _walk_glob(base: Path, pattern: str) -> list[str]:
-    matches: list[str] = []
-    for root, dirs, files in os.walk(base):
-        dirs[:] = [d for d in dirs if d not in _IGNORED_DIRS]
-        for filename in files:
-            full = Path(root) / filename
-            rel = full.relative_to(base).as_posix()
-            if _glob_matches(rel, pattern):
-                matches.append(rel)
-                if len(matches) >= 500:
-                    break
-        if len(matches) >= 500:
-            break
-    matches.sort()
-    return matches
-
-
-def _python_grep(target: Path, regex: re.Pattern[str]) -> list[str]:
-    hits: list[str] = []
-    if target.is_file():
-        candidate_files = [target]
-    else:
-        candidate_files = []
-        for root, dirs, files in os.walk(target):
-            dirs[:] = [d for d in dirs if d not in _IGNORED_DIRS]
-            for filename in files:
-                candidate_files.append(Path(root) / filename)
-    for file_path in candidate_files:
-        if not file_path.is_file():
-            continue
-        try:
-            with file_path.open("rb") as stream:
-                raw = stream.read(MAX_READ_BYTES)
-        except OSError:
-            continue
-        content = raw.decode("utf-8", errors="ignore")
-        for idx, line in enumerate(content.splitlines(), start=1):
-            if regex.search(line):
-                hits.append(f"{file_path}:{idx}:{line}")
-                if len(hits) >= 200:
-                    break
-        if len(hits) >= 200:
-            break
-    return hits
-
-
-async def _read_stream_capped(
-    stream: asyncio.StreamReader | None,
-    limit: int,
-    *,
-    stop_event: asyncio.Event | None = None,
-) -> tuple[bytes, bool]:
-    """Read from ``stream`` retaining at most ``limit`` bytes in memory.
-
-    When ``stop_event`` is supplied, exceeding ``limit`` sets it and stops
-    reading immediately so the caller can terminate the producer; otherwise
-    excess bytes are drained and discarded so the child can exit cleanly.
-    """
-    if stream is None:
-        return b"", False
-    captured = bytearray()
-    truncated = False
-    while True:
-        chunk = await stream.read(_STREAM_CHUNK_BYTES)
-        if not chunk:
-            break
-        remaining = limit - len(captured)
-        if remaining > 0:
-            captured.extend(chunk[:remaining])
-            if len(chunk) > remaining:
-                truncated = True
-        else:
-            truncated = True
-        if truncated and stop_event is not None:
-            stop_event.set()
-            break
-    return bytes(captured), truncated
 
 
 class ToolExecutor:
@@ -323,96 +84,10 @@ class ToolExecutor:
         self.yolo = yolo
         self._request_interaction = request_interaction
         self._session_allows: set[str] = set()
-        self._active_processes: set[asyncio.subprocess.Process] = set()
-
-    @staticmethod
-    def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
-        if proc.returncode is not None:
-            return
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
+        self._subprocesses = SubprocessRunner()
 
     def terminate_processes(self) -> None:
-        for proc in list(self._active_processes):
-            self._kill_process_tree(proc)
-
-    async def _run_subprocess(
-        self,
-        argv: Sequence[str],
-        *,
-        cwd: Path | None = None,
-        timeout: float,
-        stop_on_limit: bool = False,
-    ) -> _SubprocessResult:
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=str(cwd) if cwd is not None else None,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-        self._active_processes.add(proc)
-        stop_event = asyncio.Event() if stop_on_limit else None
-
-        async def _collect() -> tuple[bytes, bytes, bool]:
-            stdout_task = asyncio.create_task(
-                _read_stream_capped(proc.stdout, MAX_CAPTURE_BYTES, stop_event=stop_event)
-            )
-            stderr_task = asyncio.create_task(
-                _read_stream_capped(proc.stderr, MAX_CAPTURE_BYTES, stop_event=stop_event)
-            )
-            try:
-                if stop_event is not None:
-                    stopper = asyncio.create_task(stop_event.wait())
-                    both = asyncio.gather(stdout_task, stderr_task)
-                    done, pending = await asyncio.wait(
-                        {both, stopper}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    for task in pending:
-                        task.cancel()
-                    if stopper in done and stop_event.is_set():
-                        self._kill_process_tree(proc)
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await stopper
-                    (stdout_b, out_trunc), (stderr_b, err_trunc) = await asyncio.gather(
-                        stdout_task, stderr_task
-                    )
-                else:
-                    (stdout_b, out_trunc), (stderr_b, err_trunc) = await asyncio.gather(
-                        stdout_task, stderr_task
-                    )
-            except BaseException:
-                stdout_task.cancel()
-                stderr_task.cancel()
-                with contextlib.suppress(BaseException):
-                    await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
-                raise
-            await proc.wait()
-            return stdout_b, stderr_b, out_trunc or err_trunc
-
-        try:
-            try:
-                stdout_b, stderr_b, truncated = await asyncio.wait_for(_collect(), timeout=timeout)
-            except TimeoutError:
-                self._kill_process_tree(proc)
-                with contextlib.suppress(BaseException):
-                    await proc.wait()
-                return _SubprocessResult(stdout=b"", stderr=b"", exit_code=-1, timed_out=True)
-            except BaseException:
-                self._kill_process_tree(proc)
-                with contextlib.suppress(BaseException):
-                    await proc.wait()
-                raise
-            return _SubprocessResult(
-                stdout=stdout_b,
-                stderr=stderr_b,
-                exit_code=proc.returncode if proc.returncode is not None else -1,
-                truncated=truncated,
-            )
-        finally:
-            self._active_processes.discard(proc)
+        self._subprocesses.terminate_all()
 
     def _resolve_path(self, raw_path: str) -> Path:
         candidate = Path(raw_path)
@@ -684,6 +359,10 @@ class ToolExecutor:
         pattern = args.get("pattern")
         if not isinstance(pattern, str) or not pattern.strip():
             return ToolExecutionResult(ToolOutcome.FAILURE, "glob requires a pattern.")
+        try:
+            compile_glob_pattern(pattern)
+        except re.error as exc:
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"Invalid glob pattern: {exc}")
         base = self._resolve_path(str(args.get("path") or "."))
         approved = await self._require_approval(
             turn_id=turn_id,
@@ -699,7 +378,7 @@ class ToolExecutor:
             return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to list files.")
         if not base.is_dir():
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Directory not found: {base}")
-        matches = await asyncio.to_thread(_walk_glob, base, pattern)
+        matches = await asyncio.to_thread(walk_glob, base, pattern)
         return ToolExecutionResult(
             ToolOutcome.SUCCESS, "\n".join(matches) if matches else "(no matches)"
         )
@@ -727,7 +406,7 @@ class ToolExecutor:
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Path not found: {target}")
         rg_bin = shutil.which("rg")
         if rg_bin is not None:
-            proc_result = await self._run_subprocess(
+            proc_result = await self._subprocesses.run(
                 (
                     rg_bin,
                     "--no-heading",
@@ -740,6 +419,7 @@ class ToolExecutor:
                     str(target),
                 ),
                 timeout=DEFAULT_GREP_TIMEOUT,
+                max_capture_bytes=MAX_CAPTURE_BYTES,
                 stop_on_limit=True,
             )
             if proc_result.timed_out:
@@ -763,7 +443,7 @@ class ToolExecutor:
             regex = re.compile(pattern)
         except re.error as exc:
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Invalid regex: {exc}")
-        hits = await asyncio.to_thread(_python_grep, target, regex)
+        hits = await asyncio.to_thread(python_grep, target, regex, max_read_bytes=MAX_READ_BYTES)
         return ToolExecutionResult(
             ToolOutcome.SUCCESS, "\n".join(hits)[:MAX_OUTPUT_CHARS] if hits else "(no matches)"
         )
@@ -814,10 +494,11 @@ class ToolExecutor:
         if not approved:
             return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to run command.")
 
-        proc_result = await self._run_subprocess(
+        proc_result = await self._subprocesses.run(
             ("/bin/bash", "-lc", command),
             cwd=cwd,
             timeout=timeout,
+            max_capture_bytes=MAX_CAPTURE_BYTES,
         )
         if proc_result.timed_out:
             return ToolExecutionResult(
