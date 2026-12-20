@@ -386,3 +386,91 @@ async def test_subprocess_stop_on_limit_and_large_grep_do_not_cancel(tmp_path: P
         assert grep_res.outcome == ToolOutcome.SUCCESS
         assert grep_res.output.endswith("... (output truncated)")
         assert len(grep_res.output) <= 32_100
+
+
+@pytest.mark.asyncio
+async def test_read_file_pagination_cap_line_bounds_and_invalid_path(tmp_path: Path) -> None:
+    from tth_harness.agent.tools import MAX_OUTPUT_CHARS, MAX_READ_BYTES
+
+    approvals: list[object] = []
+
+    async def allow(payload: object) -> InteractionAnswer:
+        approvals.append(payload)
+        return InteractionAnswer(
+            interaction_id=payload.interaction_id,  # type: ignore[attr-defined]
+            decision=ApprovalDecision.ALLOW_ONCE,
+        )
+
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=False,
+        request_interaction=allow,
+    )
+
+    # 1. end_line < start_line and NUL byte paths fail before approval.
+    bad_range = await executor.execute(
+        turn_id=uuid4(),
+        name="read_file",
+        arguments={"path": "any.txt", "start_line": 10, "end_line": 5},
+    )
+    assert bad_range.outcome == ToolOutcome.FAILURE
+    assert "end_line" in bad_range.output
+
+    nul_path = await executor.execute(
+        turn_id=uuid4(),
+        name="read_file",
+        arguments={"path": "bad\x00file.txt"},
+    )
+    assert nul_path.outcome == ToolOutcome.FAILURE
+    assert "invalid path" in nul_path.output.lower()
+    assert approvals == []
+
+    # 2. File without trailing newline has no spurious truncation notice.
+    short_file = tmp_path / "no_newline.txt"
+    short_file.write_text("alpha\nbeta", encoding="utf-8")
+    yolo_executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=True,
+        request_interaction=allow,
+    )
+    short_res = await yolo_executor.execute(
+        turn_id=uuid4(),
+        name="read_file",
+        arguments={"path": "no_newline.txt"},
+    )
+    assert short_res.outcome == ToolOutcome.SUCCESS
+    assert short_res.output == "1: alpha\n2: beta"
+
+    # 3. Large file (> 256 KiB): default read caps at MAX_OUTPUT_CHARS with pagination hint,
+    #    and explicit start_line/end_line reaches lines well past MAX_READ_BYTES.
+    line_payload = "x" * 100
+    total_lines = (MAX_READ_BYTES // 100) + 500
+    big_file = tmp_path / "big.txt"
+    big_file.write_text(
+        "\n".join(f"line-{idx}-{line_payload}" for idx in range(1, total_lines + 1)) + "\n",
+        encoding="utf-8",
+    )
+    assert big_file.stat().st_size > MAX_READ_BYTES
+
+    capped = await yolo_executor.execute(
+        turn_id=uuid4(),
+        name="read_file",
+        arguments={"path": "big.txt"},
+    )
+    assert capped.outcome == ToolOutcome.SUCCESS
+    assert len(capped.output) <= MAX_OUTPUT_CHARS + 120
+    assert "use start_line=" in capped.output
+
+    tail_start = total_lines - 2
+    tail = await yolo_executor.execute(
+        turn_id=uuid4(),
+        name="read_file",
+        arguments={"path": "big.txt", "start_line": tail_start, "end_line": total_lines},
+    )
+    assert tail.outcome == ToolOutcome.SUCCESS
+    tail_lines = tail.output.splitlines()
+    assert len(tail_lines) == 3
+    assert tail_lines[0].startswith(f"{tail_start}: line-{tail_start}-")
+    assert tail_lines[-1].startswith(f"{total_lines}: line-{total_lines}-")

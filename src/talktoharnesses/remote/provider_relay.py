@@ -125,6 +125,7 @@ class ProviderRelayApp(BaseHttpRelayApp):
             default_headers=upstream.spec.extra_headers,
             injected_headers=injected,
             unavailable_error="provider_upstream_unavailable",
+            mask_error_bodies=True,
         )
 
 

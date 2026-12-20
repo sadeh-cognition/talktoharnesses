@@ -106,6 +106,7 @@ async def forward_http_request(
     injected_headers: Iterable[tuple[str, str]] = (),
     default_headers: Iterable[tuple[str, str]] = (),
     unavailable_error: str,
+    mask_error_bodies: bool = False,
 ) -> None:
     """Forward one ASGI HTTP request to ``base_url + path_suffix`` and stream the reply."""
     upstream_base = base_url
@@ -149,6 +150,13 @@ async def forward_http_request(
         await json_response(send, 502, {"error": unavailable_error})
         return
     try:
+        if mask_error_bodies and response.status_code >= 400:
+            await json_response(
+                send,
+                response.status_code,
+                {"error": "provider_request_failed", "status": response.status_code},
+            )
+            return
         await send(
             {
                 "type": "http.response.start",

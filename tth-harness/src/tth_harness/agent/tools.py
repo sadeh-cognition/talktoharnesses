@@ -37,6 +37,7 @@ __all__ = [
     "MAX_CAPTURE_BYTES",
     "MAX_OUTPUT_CHARS",
     "MAX_READ_BYTES",
+    "MAX_SCAN_BYTES",
     "MAX_SHELL_TIMEOUT",
     "RequestInteraction",
     "ToolExecutionResult",
@@ -44,13 +45,19 @@ __all__ = [
 ]
 
 MAX_READ_BYTES = 256 * 1024
+MAX_SCAN_BYTES = 8 * 1024 * 1024
 MAX_OUTPUT_CHARS = 32_000
 MAX_CAPTURE_BYTES = MAX_OUTPUT_CHARS * 4
 DEFAULT_SHELL_TIMEOUT = 120.0
 MAX_SHELL_TIMEOUT = 600.0
 DEFAULT_GREP_TIMEOUT = 30.0
+_READ_CHUNK_BYTES = 64 * 1024
 
 RequestInteraction = Callable[[InteractionRequestedPayload], Awaitable[InteractionAnswer]]
+
+
+class _InvalidPathError(ValueError):
+    """Raised when a tool path argument cannot be resolved safely."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +73,77 @@ def _parse_positive_int(raw: Any, name: str) -> tuple[int | None, str | None]:
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
         return None, f"{name} must be a positive integer."
     return raw, None
+
+
+def _read_file_slice(
+    path: Path,
+    *,
+    start: int,
+    end: int | None,
+    max_output_chars: int = MAX_OUTPUT_CHARS,
+    max_scan_bytes: int = MAX_SCAN_BYTES,
+) -> str:
+    """Stream 1-based lines ``[start, end]`` capped at ``max_output_chars``."""
+    out_lines: list[str] = []
+    emitted_chars = 0
+    bytes_scanned = 0
+    line_no = 0
+    truncated_note: str | None = None
+    in_continuation = False
+
+    with path.open("rb") as stream:
+        while True:
+            remaining_scan = max_scan_bytes - bytes_scanned
+            if remaining_scan <= 0:
+                truncated_note = (
+                    f"... (file scan limit of {max_scan_bytes // (1024 * 1024)} MiB "
+                    f"reached at line {line_no})"
+                )
+                break
+            chunk_limit = min(remaining_scan, _READ_CHUNK_BYTES)
+            raw_piece = stream.readline(chunk_limit)
+            if not raw_piece:
+                break
+            bytes_scanned += len(raw_piece)
+            ends_line = raw_piece.endswith(b"\n")
+
+            if not in_continuation:
+                line_no += 1
+                if end is not None and line_no > end:
+                    break
+                if line_no >= start:
+                    line_text = raw_piece.rstrip(b"\r\n").decode("utf-8", errors="replace")
+                    prefix = f"{line_no}: "
+                    formatted = prefix + line_text
+                    sep_len = 1 if out_lines else 0
+                    if emitted_chars + sep_len + len(formatted) > max_output_chars:
+                        if not out_lines:
+                            budget = max(0, max_output_chars - len(prefix))
+                            out_lines.append(prefix + line_text[:budget])
+                            truncated_note = (
+                                f"... (output truncated at {max_output_chars} chars; "
+                                f"use start_line={line_no + 1} to continue)"
+                            )
+                        else:
+                            truncated_note = (
+                                f"... (output truncated at {max_output_chars} chars; "
+                                f"use start_line={line_no} to continue)"
+                            )
+                        break
+                    out_lines.append(formatted)
+                    emitted_chars += sep_len + len(formatted)
+                    if not ends_line and len(raw_piece) == chunk_limit:
+                        truncated_note = (
+                            f"... (line {line_no} truncated; "
+                            f"use start_line={line_no + 1} to continue)"
+                        )
+                        break
+            in_continuation = not ends_line
+
+    body = "\n".join(out_lines)
+    if truncated_note is not None:
+        return f"{body}\n{truncated_note}" if body else truncated_note
+    return body
 
 
 class ToolExecutor:
@@ -90,10 +168,15 @@ class ToolExecutor:
         self._subprocesses.terminate_all()
 
     def _resolve_path(self, raw_path: str) -> Path:
-        candidate = Path(raw_path)
-        if not candidate.is_absolute():
-            candidate = self.working_directory / candidate
-        return candidate.resolve()
+        if "\x00" in raw_path:
+            raise _InvalidPathError("Path must not contain NUL bytes.")
+        try:
+            candidate = Path(raw_path)
+            if not candidate.is_absolute():
+                candidate = self.working_directory / candidate
+            return candidate.resolve()
+        except (ValueError, OSError) as exc:
+            raise _InvalidPathError(str(exc)) from exc
 
     def _is_writable(self, path: Path) -> bool:
         if self.workspace_grant is None:
@@ -187,20 +270,23 @@ class ToolExecutor:
         redaction_patterns: Sequence[str] = (),
     ) -> ToolExecutionResult:
         patterns = tuple(redaction_patterns)
-        if name == "read_file":
-            return await self._read_file(turn_id, arguments, patterns)
-        if name == "write_file":
-            return await self._write_file(turn_id, arguments, patterns)
-        if name == "edit_file":
-            return await self._edit_file(turn_id, arguments, patterns)
-        if name == "glob":
-            return await self._glob(turn_id, arguments, patterns)
-        if name == "grep":
-            return await self._grep(turn_id, arguments, patterns)
-        if name == "run_shell":
-            return await self._run_shell(turn_id, arguments, patterns)
-        if name == "ask_user":
-            return await self._ask_user(turn_id, arguments, patterns)
+        try:
+            if name == "read_file":
+                return await self._read_file(turn_id, arguments, patterns)
+            if name == "write_file":
+                return await self._write_file(turn_id, arguments, patterns)
+            if name == "edit_file":
+                return await self._edit_file(turn_id, arguments, patterns)
+            if name == "glob":
+                return await self._glob(turn_id, arguments, patterns)
+            if name == "grep":
+                return await self._grep(turn_id, arguments, patterns)
+            if name == "run_shell":
+                return await self._run_shell(turn_id, arguments, patterns)
+            if name == "ask_user":
+                return await self._ask_user(turn_id, arguments, patterns)
+        except _InvalidPathError as exc:
+            return ToolExecutionResult(ToolOutcome.FAILURE, f"Invalid path: {exc}")
         return ToolExecutionResult(ToolOutcome.FAILURE, f"Unknown tool: {name}")
 
     async def _read_file(
@@ -215,6 +301,12 @@ class ToolExecutor:
         end_val, end_err = _parse_positive_int(args.get("end_line"), "end_line")
         if end_err is not None:
             return ToolExecutionResult(ToolOutcome.FAILURE, end_err)
+        start = start_val or 1
+        if end_val is not None and end_val < start:
+            return ToolExecutionResult(
+                ToolOutcome.FAILURE,
+                "end_line must be greater than or equal to start_line.",
+            )
         path = self._resolve_path(raw_path)
         approved = await self._require_approval(
             turn_id=turn_id,
@@ -231,19 +323,9 @@ class ToolExecutor:
         if not path.is_file():
             return ToolExecutionResult(ToolOutcome.FAILURE, f"File not found: {path}")
         try:
-            with path.open("rb") as stream:
-                raw = stream.read(MAX_READ_BYTES + 1)
+            numbered = await asyncio.to_thread(_read_file_slice, path, start=start, end=end_val)
         except OSError as exc:
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Could not read {path}: {exc}")
-        truncated = len(raw) > MAX_READ_BYTES
-        text = raw[:MAX_READ_BYTES].decode("utf-8", errors="replace")
-        lines = text.splitlines()
-        start = start_val or 1
-        end = end_val if end_val is not None and end_val >= start else len(lines)
-        selected = lines[start - 1 : end]
-        numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(selected, start=start))
-        if truncated:
-            numbered += "\n... (file truncated at 256 KiB)"
         return ToolExecutionResult(ToolOutcome.SUCCESS, numbered)
 
     async def _write_file(

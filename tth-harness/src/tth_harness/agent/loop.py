@@ -96,24 +96,34 @@ async def run_turn(
     pending_tool_calls: list[ToolCall] = []
     streamed_message: StreamedMessage | None = None
     streamed_reasoning: StreamedReasoning | None = None
+    iteration_text_parts: list[str] = []
     reported_model = f"{provider.id}/{raw_model}"
 
     def emit_all(events: Sequence[HarnessEvent]) -> None:
         for ev in events:
             emit(ev)
 
-    def close_open_streams() -> str:
-        nonlocal streamed_reasoning, streamed_message, emitted_assistant_message
+    def close_streamed_reasoning() -> None:
+        nonlocal streamed_reasoning
         if streamed_reasoning is not None:
             emit_all(streamed_reasoning.complete())
             streamed_reasoning = None
-        full_text = ""
+
+    def close_streamed_message() -> None:
+        nonlocal streamed_message, emitted_assistant_message
         if streamed_message is not None:
             streamed_message.model = reported_model
             emit_all(streamed_message.complete())
             emitted_assistant_message = True
-            full_text = streamed_message.text
+            if streamed_message.text:
+                iteration_text_parts.append(streamed_message.text)
             streamed_message = None
+
+    def close_open_streams() -> str:
+        close_streamed_reasoning()
+        close_streamed_message()
+        full_text = "\n\n".join(iteration_text_parts)
+        iteration_text_parts.clear()
         return full_text
 
     def repair_transcript(reason: str) -> None:
@@ -135,6 +145,10 @@ async def run_turn(
         # Drop any trailing unanswered user message (e.g. a steer whose provider call failed).
         while len(messages) > turn_start and messages[-1].role == "user":
             messages.pop()
+        # Strict role-alternation providers (llama.cpp Jinja templates, Gemini)
+        # reject a ``tool`` message followed directly by a new ``user`` turn.
+        if len(messages) > turn_start and messages[-1].role == "tool":
+            messages.append(ChatMessage(role="assistant", content=reason))
 
     try:
         max_steps = MAX_TOOL_ITERATIONS if mode == "code" else 1
@@ -142,6 +156,7 @@ async def run_turn(
         for _iteration in range(max_steps):
             streamed_message = None
             streamed_reasoning = None
+            iteration_text_parts = []
             reported_model = f"{provider.id}/{raw_model}"
             finished = CompletionFinished()
 
@@ -154,13 +169,12 @@ async def run_turn(
                 service_tier=service_tier,
             ):
                 if isinstance(event, ReasoningDelta):
+                    close_streamed_message()
                     if streamed_reasoning is None:
                         streamed_reasoning = StreamedReasoning(turn_id, uuid4(), patterns)
                     emit_all(streamed_reasoning.feed(event.text))
                 elif isinstance(event, TextDelta):
-                    if streamed_reasoning is not None:
-                        emit_all(streamed_reasoning.complete())
-                        streamed_reasoning = None
+                    close_streamed_reasoning()
                     if streamed_message is None:
                         streamed_message = StreamedMessage(turn_id, uuid4(), patterns)
                     emit_all(streamed_message.feed(event.text))
@@ -196,7 +210,14 @@ async def run_turn(
                 if mode == "code":
                     steered = _drain_steer_queue(steer_queue)
                     if steered:
-                        messages.append(ChatMessage(role="user", content=steered))
+                        if messages and messages[-1].role == "user":
+                            prior = messages[-1].content
+                            messages[-1] = ChatMessage(
+                                role="user",
+                                content=f"{prior}\n\n{steered}" if prior else steered,
+                            )
+                        else:
+                            messages.append(ChatMessage(role="user", content=steered))
                         continue
                 if not committed_any_step:
                     del messages[turn_start:]

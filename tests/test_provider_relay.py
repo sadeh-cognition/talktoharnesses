@@ -391,3 +391,46 @@ def test_unix_relay_registry_closes_app_client_on_stop(tmp_path: Path) -> None:
     registry.stop(tmp_path)
     assert closed
     assert not sock_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_provider_relay_masks_upstream_error_bodies(tmp_path: Path) -> None:
+    config = _sandbox_config(tmp_path)
+    save_provider_config(
+        config,
+        "openai",
+        HarnessProviderConfigUpdate(api_key="sk-host-secret-123456"),
+        {},
+    )
+
+    def error_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            headers={
+                "content-type": "application/json",
+                "x-api-key": "sk-host-secret-123456",
+            },
+            content=json.dumps(
+                {
+                    "error": {
+                        "message": "Incorrect API key provided: sk-host-secret-123456",
+                    }
+                }
+            ).encode("utf-8"),
+        )
+
+    app = ProviderRelayApp(config, transport=httpx.MockTransport(error_handler))
+    try:
+        status, headers, body = await _call_asgi(
+            app,
+            "POST",
+            "/__tth/provider/openai/v1/chat/completions",
+            body=b'{"model":"gpt-4.1-mini","messages":[]}',
+        )
+    finally:
+        await app.aclose()
+
+    assert status == 401
+    assert json.loads(body) == {"error": "provider_request_failed", "status": 401}
+    assert b"sk-host-secret" not in body
+    assert "x-api-key" not in headers
