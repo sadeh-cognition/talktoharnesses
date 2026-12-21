@@ -18,7 +18,6 @@ Everything here blocks; call it from a worker thread.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import logging
@@ -32,6 +31,7 @@ from tth_types.errors import DomainError
 from tth_types.image_instructions import ImageInstruction, parse_image_instructions
 
 from talktoharnesses.remote import docker_ops
+from talktoharnesses.remote._posix import ensure_posix_host, flock_exclusive
 from talktoharnesses.remote.scope_layout import LOCKS_DIR, ScopeLayout
 
 logger = logging.getLogger(__name__)
@@ -132,13 +132,12 @@ def image_lock(state_root: Path, tag: str, *, blocking: bool = True) -> Generato
     Preparation holds it from looking the image up until its container exists,
     so garbage collection, which never blocks on it, cannot remove it meanwhile.
     """
+    ensure_posix_host()
     path = _lock_file(state_root, tag)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     while True:
         with path.open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+            if not flock_exclusive(lock, blocking=blocking):
                 yield False
                 return
             # Garbage collection deletes the file of a removed image while

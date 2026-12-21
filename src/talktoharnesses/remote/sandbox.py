@@ -51,7 +51,7 @@ from talktoharnesses.remote.host_paths import (
 from talktoharnesses.remote.managed_logins import ManagedLogins, login_dir_from_env
 from talktoharnesses.remote.sandbox_auth import AuthFileSpec as AuthFileSpec
 from talktoharnesses.remote.sandbox_auth import HostCredentials as HostCredentials
-from talktoharnesses.remote.sandbox_mounts import MountedPath, resolve_mount
+from talktoharnesses.remote.sandbox_mounts import MountedPath, resolve_mount, split_mount_roots
 from talktoharnesses.remote.sandbox_sessions import SPLIT_PORT as _CONTAINER_PORT
 from talktoharnesses.remote.sandbox_sessions import health_field, require_no_sessions
 from talktoharnesses.remote.sandbox_specs import HARNESS_SANDBOX_SPECS
@@ -209,7 +209,7 @@ class SandboxConfig(BaseModel):
         home = env.get("HOME")
         raw_mount_roots = env.get("TTH_SANDBOX_MOUNT_ROOTS")
         if raw_mount_roots is not None:
-            mount_roots = tuple(root.strip() for root in raw_mount_roots.split(":") if root.strip())
+            mount_roots = split_mount_roots(raw_mount_roots)
         else:
             mount_roots = (str(Path(home) / "dev"),) if home else ()
         raw_setup_timeout = env.get("TTH_WORKSPACE_SETUP_TIMEOUT")

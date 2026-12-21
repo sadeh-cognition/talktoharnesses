@@ -29,6 +29,7 @@ from talktoharnesses.gateway.credentials import (
 )
 from talktoharnesses.gateway.routes import GATEWAY_HOST, GATEWAY_PORT
 from talktoharnesses.remote import custom_images, docker_ops, sandbox_auth, sandbox_rtk
+from talktoharnesses.remote._posix import host_uid_gid
 from talktoharnesses.remote.container_spec import AttachedNetwork, BindMountSpec, ContainerSpec
 from talktoharnesses.remote.host_paths import HostPaths
 from talktoharnesses.remote.mcp_relay import ROUTES_FILE, ensure_mcp_relay, register_mcp_servers
@@ -371,6 +372,7 @@ class IsolatedSandbox(SandboxManager):
         try:
             client.images.get(self.gateway_image)
         except ImageNotFound:
+            uid, gid = host_uid_gid()
             docker_ops.run_image_build(
                 [
                     docker_ops.ensure_docker_cli_available(kind),
@@ -382,9 +384,9 @@ class IsolatedSandbox(SandboxManager):
                     "--label",
                     f"{custom_images.IMAGE_ROLE_LABEL}=gateway",
                     "--build-arg",
-                    f"UID={os.getuid()}",
+                    f"UID={uid}",
                     "--build-arg",
-                    f"GID={os.getgid()}",
+                    f"GID={gid}",
                     ".",
                 ],
                 kind=kind,

@@ -38,6 +38,7 @@ from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.django.sandbox_store import DjangoSandboxStore
 from talktoharnesses.domain.enums import ErrorCode
 from talktoharnesses.domain.errors import DomainError
+from talktoharnesses.remote._posix import ensure_posix_host
 from talktoharnesses.remote.login_containers import DockerLoginContainers
 from talktoharnesses.remote.login_flows import LoginFlows
 from talktoharnesses.remote.registry import build_remote_adapter_registry, running_sandbox_adapter
@@ -100,6 +101,9 @@ class _Components(NamedTuple):
 
 def _build_components() -> _Components:
     """Construct the default production composition for one ASGI process."""
+    # TalkToHarnesses' host runtime relies on POSIX locks, Unix sockets, and
+    # Linux UID/GID mapping; on Windows it runs inside Docker or WSL2.
+    ensure_posix_host()
     # Fail closed on invalid JWT config before accepting HTTP traffic.
     validate_jwt_settings()
     # Every harness runs in a Docker sandbox; refuse to start without the CLI.

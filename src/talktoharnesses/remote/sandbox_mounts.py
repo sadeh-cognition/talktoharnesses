@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import errno
+import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,6 +12,21 @@ from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 
 from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupFailed
+
+_WINDOWS_MOUNT_ROOT_RE = re.compile(r"\s*(?:[A-Za-z]:(?=[/\\;:]|$)[^;:]*|[^;:]+)")
+
+
+def split_mount_roots(raw: str, *, windows: bool | None = None) -> tuple[str, ...]:
+    """Split ``TTH_SANDBOX_MOUNT_ROOTS`` into non-empty entries.
+
+    On POSIX, entries are colon-separated. On Windows, semicolons and colons
+    both act as separators while preserving drive prefixes such as ``C:\\...``
+    or ``C:/...`` so native Windows callers can pass Windows paths as well as
+    colon-separated POSIX paths.
+    """
+    is_windows = sys.platform == "win32" if windows is None else windows
+    parts = _WINDOWS_MOUNT_ROOT_RE.findall(raw) if is_windows else raw.split(":")
+    return tuple(entry for part in parts if (entry := part.strip()))
 
 
 def _resolved_strictly(path: str) -> Path | None:

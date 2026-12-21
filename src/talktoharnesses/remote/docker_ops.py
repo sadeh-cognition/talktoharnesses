@@ -20,6 +20,7 @@ from urllib.parse import urlsplit, urlunsplit
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 
+from talktoharnesses.remote._posix import host_uid_gid
 from talktoharnesses.remote.sandbox_specs import HARNESS_SANDBOX_SPECS
 
 logger = logging.getLogger(__name__)
@@ -245,7 +246,8 @@ def build_image(kind: HarnessKind, image: str, *, root: Path, timeout: float) ->
         f"{slug}.tags={image}",
         slug,
     ]
-    env = {**os.environ, "HOST_UID": str(os.getuid()), "HOST_GID": str(os.getgid())}
+    uid, gid = host_uid_gid()
+    env = {**os.environ, "HOST_UID": str(uid), "HOST_GID": str(gid)}
     run_image_build(command, kind=kind, image=image, cwd=root, timeout=timeout, env=env)
 
 

@@ -8,7 +8,6 @@ go through :class:`ScopeLayout`, so the naming scheme lives in one place.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import re
 import shutil
 from collections.abc import Generator
@@ -16,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from talktoharnesses.remote._posix import ensure_posix_host, flock_exclusive
 from talktoharnesses.remote.mcp_relay import stop_mcp_relay
 from talktoharnesses.remote.service_relay import stop_service_relay
 
@@ -81,15 +81,11 @@ class ScopeLayout:
 
         Without ``wait``, yields False rather than waiting while another holds it.
         """
+        ensure_posix_host()
         locks = self.state_root / LOCKS_DIR
         locks.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (locks / (self.name + ".lock")).open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-            except BlockingIOError:
-                yield False
-                return
-            yield True
+            yield flock_exclusive(lock, blocking=wait)
 
     def touch(self) -> None:
         """Record a use of the scope; a no-op while it has no state directory."""

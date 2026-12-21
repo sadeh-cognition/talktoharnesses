@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import fcntl
 import hmac
 import ipaddress
 import json
@@ -268,6 +267,10 @@ class PolicyGateway:
             self._deny(flow, "port_denied")
 
     async def _acquire_refresh_lock(self, exchange: TokenExchange) -> TextIO:
+        # Linux-only (runs inside the gateway container); deferred so Windows
+        # can import GatewayConfig without fcntl.
+        import fcntl
+
         stream = self.vault.exchange_file(exchange).with_suffix(".tth-refresh.lock").open("a")
         try:
             async with asyncio.timeout(30):
@@ -588,6 +591,8 @@ SCOPE_ADDRESS_DELAY = 0.1
 
 def interface_networks() -> list[ipaddress.IPv4Interface]:
     """Blocking; each network interface's IPv4 address and prefix (Linux ioctls)."""
+    import fcntl
+
     found: list[ipaddress.IPv4Interface] = []
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         for _index, name in socket.if_nameindex():

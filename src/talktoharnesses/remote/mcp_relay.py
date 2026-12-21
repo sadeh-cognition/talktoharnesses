@@ -16,7 +16,6 @@ the proxy serves splits that were configured by an earlier process.
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hashlib
 import hmac
 import json
@@ -34,6 +33,7 @@ from tth_types.harness import HarnessMcpHeader, HarnessMcpServer
 
 from talktoharnesses.gateway.credentials import atomic_json
 from talktoharnesses.gateway.routes import GATEWAY_HOST, GATEWAY_PORT, MCP_ROUTE_PREFIX
+from talktoharnesses.remote._posix import ensure_posix_host, flock_exclusive
 from talktoharnesses.remote.docker_ops import HOST_GATEWAY_ALIAS, rewrite_loopback_url
 from talktoharnesses.remote.host_paths import in_container
 
@@ -109,8 +109,9 @@ def register_mcp_servers(
         return servers
     routes = {mcp_handle(seed, server): server for server in servers}
     path = state / ROUTES_FILE
+    ensure_posix_host()
     with (state / "mcp-routes.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        flock_exclusive(lock)
         stored: dict[str, Any] = json.loads(path.read_text()) if path.exists() else {}
         updated = {
             **stored,
@@ -237,6 +238,7 @@ async def _respond(send: Send, status: int, body: dict[str, str]) -> None:
 
 def bind_unix_socket(path: Path) -> socket.socket:
     """A listening Unix socket at ``path``, readable by its owner only."""
+    ensure_posix_host()
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     path.unlink(missing_ok=True)
     directory = os.open(path.parent, os.O_RDONLY)
