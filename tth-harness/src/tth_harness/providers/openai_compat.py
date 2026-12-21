@@ -35,14 +35,30 @@ from tth_harness.providers.base import (
 
 logger = logging.getLogger(__name__)
 
-OPENAI_EFFORTS: tuple[HarnessEffortInfo, ...] = (
-    HarnessEffortInfo(id="none", label="None"),
-    HarnessEffortInfo(id="minimal", label="Minimal"),
-    HarnessEffortInfo(id="low", label="Low"),
-    HarnessEffortInfo(id="medium", label="Medium"),
-    HarnessEffortInfo(id="high", label="High"),
-    HarnessEffortInfo(id="xhigh", label="Extra high"),
-    HarnessEffortInfo(id="max", label="Max"),
+_EFFORT_NONE = HarnessEffortInfo(id="none", label="None")
+_EFFORT_MINIMAL = HarnessEffortInfo(id="minimal", label="Minimal")
+_EFFORT_LOW = HarnessEffortInfo(id="low", label="Low")
+_EFFORT_MEDIUM = HarnessEffortInfo(id="medium", label="Medium")
+_EFFORT_HIGH = HarnessEffortInfo(id="high", label="High")
+_EFFORT_XHIGH = HarnessEffortInfo(id="xhigh", label="Extra high")
+
+_OPENAI_O_SERIES_EFFORTS: tuple[HarnessEffortInfo, ...] = (
+    _EFFORT_LOW,
+    _EFFORT_MEDIUM,
+    _EFFORT_HIGH,
+)
+_OPENAI_GPT5_EFFORTS: tuple[HarnessEffortInfo, ...] = (
+    _EFFORT_MINIMAL,
+    _EFFORT_LOW,
+    _EFFORT_MEDIUM,
+    _EFFORT_HIGH,
+)
+_OPENAI_GPT5_PLUS_EFFORTS: tuple[HarnessEffortInfo, ...] = (
+    _EFFORT_NONE,
+    _EFFORT_LOW,
+    _EFFORT_MEDIUM,
+    _EFFORT_HIGH,
+    _EFFORT_XHIGH,
 )
 
 OPENAI_SERVICE_TIERS: tuple[HarnessServiceTierInfo, ...] = (
@@ -69,8 +85,9 @@ _NON_CHAT_OPENAI_TOKENS = (
 )
 
 
-_OPENAI_REASONING_PREFIXES = ("o1", "o3", "o4", "gpt-5")
+_OPENAI_O_REASONING_PREFIXES = ("o1", "o3", "o4")
 _OPENAI_NON_REASONING_EFFORT_PREFIXES = ("o1-mini", "o1-preview")
+_OPENAI_NON_REASONING_TOKENS = ("-chat", "-search")
 
 
 def _is_chat_model(provider_id: str, model_id: str) -> bool:
@@ -80,20 +97,27 @@ def _is_chat_model(provider_id: str, model_id: str) -> bool:
     return not any(token in lower for token in _NON_CHAT_OPENAI_TOKENS)
 
 
-def _supports_reasoning_effort(provider_id: str, model_id: str) -> bool:
-    """Whether ``model_id`` on ``provider_id`` accepts OpenAI's ``reasoning_effort``."""
+def _openai_efforts(provider_id: str, model_id: str) -> tuple[HarnessEffortInfo, ...]:
+    """Effort levels accepted by OpenAI's ``reasoning_effort`` for ``model_id``."""
     if provider_id != "openai":
-        return False
+        return ()
     lower = model_id.lower()
     if any(
         lower == prefix or lower.startswith(prefix + "-")
         for prefix in _OPENAI_NON_REASONING_EFFORT_PREFIXES
     ):
-        return False
-    return any(
-        lower == prefix or lower.startswith((prefix + "-", prefix + "."))
-        for prefix in _OPENAI_REASONING_PREFIXES
-    )
+        return ()
+    if any(token in lower for token in _OPENAI_NON_REASONING_TOKENS):
+        return ()
+    if lower == "gpt-5" or lower.startswith("gpt-5-"):
+        return _OPENAI_GPT5_EFFORTS
+    if lower.startswith("gpt-5."):
+        return _OPENAI_GPT5_PLUS_EFFORTS
+    if any(
+        lower == prefix or lower.startswith(prefix + "-") for prefix in _OPENAI_O_REASONING_PREFIXES
+    ):
+        return _OPENAI_O_SERIES_EFFORTS
+    return ()
 
 
 def _format_openai_messages(messages: Sequence[ChatMessage]) -> list[dict[str, Any]]:
@@ -164,10 +188,7 @@ class OpenAICompatProvider:
                 continue
             seen.add(raw_id)
             efforts = (
-                OPENAI_EFFORTS
-                if self._config.supports_reasoning_effort
-                and _supports_reasoning_effort(self.id, raw_id)
-                else ()
+                _openai_efforts(self.id, raw_id) if self._config.supports_reasoning_effort else ()
             )
             models.append(
                 HarnessModelInfo(
@@ -266,12 +287,10 @@ class OpenAICompatProvider:
         }
         if tools:
             body["tools"] = _format_openai_tools(tools)
-        if (
-            effort
-            and self._config.supports_reasoning_effort
-            and _supports_reasoning_effort(self.id, model)
-        ):
-            body["reasoning_effort"] = effort
+        if effort and self._config.supports_reasoning_effort:
+            supported_efforts = _openai_efforts(self.id, model)
+            if any(item.id == effort for item in supported_efforts):
+                body["reasoning_effort"] = effort
         if service_tier and self._config.supports_service_tier:
             body["service_tier"] = service_tier
 

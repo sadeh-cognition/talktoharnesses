@@ -592,6 +592,9 @@ async def test_openai_only_advertises_and_sends_reasoning_effort_for_reasoning_m
                         {"id": "gpt-4o"},
                         {"id": "o1-mini"},
                         {"id": "o1-preview"},
+                        {"id": "gpt-5-chat-latest"},
+                        {"id": "gpt-5.2-chat-latest"},
+                        {"id": "gpt-5-search-api"},
                         {"id": "o1"},
                         {"id": "o3-mini"},
                         {"id": "o4-mini"},
@@ -612,35 +615,58 @@ async def test_openai_only_advertises_and_sends_reasoning_effort_for_reasoning_m
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         discovered = {m.id: m for m in await provider.discover_models(client)}
-        assert discovered["openai/gpt-4.1-mini"].efforts == ()
-        assert discovered["openai/gpt-4o"].efforts == ()
-        assert discovered["openai/o1-mini"].efforts == ()
-        assert discovered["openai/o1-preview"].efforts == ()
-        for reasoning_id in (
-            "openai/o1",
-            "openai/o3-mini",
-            "openai/o4-mini",
-            "openai/gpt-5",
-            "openai/gpt-5.2-codex",
+        for non_reasoning_id in (
+            "openai/gpt-4.1-mini",
+            "openai/gpt-4o",
+            "openai/o1-mini",
+            "openai/o1-preview",
+            "openai/gpt-5-chat-latest",
+            "openai/gpt-5.2-chat-latest",
+            "openai/gpt-5-search-api",
         ):
-            assert discovered[reasoning_id].efforts
+            assert discovered[non_reasoning_id].efforts == ()
 
-        async for _ in provider.stream_completion(
-            client,
-            model="gpt-4.1-mini",
-            messages=[ChatMessage(role="user", content="hi")],
-            tools=[],
-            effort="medium",
+        for o_series_id in ("openai/o1", "openai/o3-mini", "openai/o4-mini"):
+            assert [e.id for e in (discovered[o_series_id].efforts or ())] == [
+                "low",
+                "medium",
+                "high",
+            ]
+        assert [e.id for e in (discovered["openai/gpt-5"].efforts or ())] == [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+        ]
+        assert [e.id for e in (discovered["openai/gpt-5.2-codex"].efforts or ())] == [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+        ]
+        assert all("max" not in {e.id for e in (m.efforts or ())} for m in discovered.values())
+
+        for model_id, effort in (
+            ("gpt-4.1-mini", "medium"),
+            ("gpt-5-chat-latest", "medium"),
+            ("o4-mini", "max"),
+            ("o4-mini", "xhigh"),
+            ("o4-mini", "medium"),
+            ("gpt-5.2-codex", "xhigh"),
         ):
-            pass
-        async for _ in provider.stream_completion(
-            client,
-            model="o4-mini",
-            messages=[ChatMessage(role="user", content="hi")],
-            tools=[],
-            effort="medium",
-        ):
-            pass
+            async for _ in provider.stream_completion(
+                client,
+                model=model_id,
+                messages=[ChatMessage(role="user", content="hi")],
+                tools=[],
+                effort=effort,
+            ):
+                pass
 
     assert "reasoning_effort" not in seen_bodies[0]
-    assert seen_bodies[1]["reasoning_effort"] == "medium"
+    assert "reasoning_effort" not in seen_bodies[1]
+    assert "reasoning_effort" not in seen_bodies[2]
+    assert "reasoning_effort" not in seen_bodies[3]
+    assert seen_bodies[4]["reasoning_effort"] == "medium"
+    assert seen_bodies[5]["reasoning_effort"] == "xhigh"

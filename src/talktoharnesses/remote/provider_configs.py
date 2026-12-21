@@ -235,7 +235,7 @@ def save_provider_config(
             base_url = (
                 update.base_url
                 if "base_url" in update.model_fields_set
-                else (existing.base_url if existing else None)
+                else (_safe_base_url(existing.base_url) if existing else None)
             )
             if not base_url:
                 raise DomainError(

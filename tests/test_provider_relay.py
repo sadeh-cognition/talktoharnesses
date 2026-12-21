@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 import pytest
+from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 from tth_types.providers import HarnessProviderConfigUpdate
 
@@ -440,8 +441,7 @@ async def test_provider_relay_masks_upstream_error_bodies(tmp_path: Path) -> Non
 async def test_harness_kind_is_rejected_by_managed_logins_and_login_flows(
     tmp_path: Path,
 ) -> None:
-    from tth_types.enums import ErrorCode, HarnessKind
-    from tth_types.errors import DomainError
+    from tth_types.enums import HarnessKind
     from tth_types.logins import StartLogin
 
     from talktoharnesses.remote.login_containers import DockerLoginContainers
@@ -541,3 +541,80 @@ def test_provider_base_url_rejects_embedded_credentials_and_host_header_omits_us
     assert _host_header("http://admin:secret@127.0.0.1:8090") == "127.0.0.1:8090"
     assert _host_header("http://[::1]:8090") == "[::1]:8090"
     assert _host_header("https://localhost") == "localhost"
+
+    # Partial updates to a legacy stored config with an invalid/credential-bearing
+    # base_url must not re-persist the bad URL.
+    store_file = tmp_path / "logins" / "harness" / "providers.json"
+    store_file.parent.mkdir(parents=True, exist_ok=True)
+    store_file.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "llama_cpp": {
+                        "base_url": "http://admin:secret@127.0.0.1:8090",
+                        "api_key": "old-key",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(DomainError) as exc_info:
+        save_provider_config(
+            config,
+            "llama_cpp",
+            HarnessProviderConfigUpdate(api_key="new-key"),
+            {},
+        )
+    assert exc_info.value.code is ErrorCode.INVALID_STATE
+
+
+@pytest.mark.asyncio
+async def test_unix_http_relay_strips_sandbox_headers_colliding_with_injected_headers(
+    tmp_path: Path,
+) -> None:
+    from tth_types.harness import HarnessMcpHeader, HarnessMcpServer
+
+    from talktoharnesses.remote.mcp_relay import McpRelayApp, register_mcp_servers
+
+    seen_headers: list[tuple[str, str]] = []
+
+    class _AsyncBytes(httpx.AsyncByteStream):
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        async def __aiter__(self):
+            yield self._data
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.extend(request.headers.multi_items())
+        return httpx.Response(200, stream=_AsyncBytes(b'{"ok": true}'))
+
+    (virtual,) = register_mcp_servers(
+        tmp_path,
+        "seed",
+        (
+            HarnessMcpServer(
+                name="custom",
+                url="http://upstream.example/mcp",
+                headers=(HarnessMcpHeader(name="X-MCP-Token", value="real-host-token"),),
+            ),
+        ),
+    )
+    app = McpRelayApp(tmp_path, transport=httpx.MockTransport(handler))
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://relay"
+        ) as client:
+            response = await client.post(
+                httpx.URL(virtual.url).path,
+                headers={"X-MCP-Token": "spoofed-sandbox-token", "X-Safe": "keep"},
+                content=b"{}",
+            )
+    finally:
+        await app.aclose()
+
+    assert response.status_code == 200
+    token_values = [value for name, value in seen_headers if name.lower() == "x-mcp-token"]
+    assert token_values == ["real-host-token"]
+    assert any(name.lower() == "x-safe" and value == "keep" for name, value in seen_headers)

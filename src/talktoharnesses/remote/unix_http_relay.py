@@ -131,17 +131,21 @@ async def forward_http_request(
     if query:
         target_url += "?" + query.decode("latin-1")
 
+    injected = tuple(injected_headers)
+    injected_names = {name.lower() for name, _ in injected}
+    blocked_request_headers = DROPPED_REQUEST_HEADERS | injected_names
+
     headers.extend(
         (name.decode("latin-1"), value.decode("latin-1"))
         for name, value in scope["headers"]
-        if name.decode("latin-1").lower() not in DROPPED_REQUEST_HEADERS
+        if name.decode("latin-1").lower() not in blocked_request_headers
     )
-    existing_names = {name.lower() for name, _ in headers}
+    existing_names = {name.lower() for name, _ in headers} | injected_names
     for name, value in default_headers:
         if name.lower() not in existing_names:
             headers.append((name, value))
             existing_names.add(name.lower())
-    headers.extend(injected_headers)
+    headers.extend(injected)
 
     body = bytearray()
     while True:
