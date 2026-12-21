@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, NoReturn, Protocol
+from typing import Any, Literal, NoReturn, Protocol, cast
 
 import httpx
 from tth_types.harness import HarnessModelInfo
 from tth_types.turn_failures import provider_failure_code
 
 MessageRole = Literal["system", "user", "assistant", "tool"]
+_VALID_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "tool"})
 
 
 class ProviderError(Exception):
@@ -117,22 +118,49 @@ class ChatMessage:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ChatMessage:
-        raw_calls = data.get("tool_calls") or []
-        calls = tuple(
-            ToolCall(
-                id=str(item["id"]),
-                name=str(item["name"]),
-                arguments=dict(item.get("arguments") or {}),
-            )
-            for item in raw_calls
-            if isinstance(item, dict)
-        )
+        role = data.get("role")
+        if not isinstance(role, str) or role not in _VALID_ROLES:
+            raise ValueError(f"Invalid message role: {role!r}")
+        raw_calls = data.get("tool_calls")
+        if raw_calls is not None and not isinstance(raw_calls, list):
+            raise ValueError("tool_calls must be a list")
+        calls: list[ToolCall] = []
+        for item in raw_calls or ():
+            if not isinstance(item, dict):
+                raise ValueError("tool_call entry must be an object")
+            tc_id = item.get("id")
+            tc_name = item.get("name")
+            tc_args = item.get("arguments")
+            if not isinstance(tc_id, str) or not tc_id:
+                raise ValueError("tool_call requires a non-empty string id")
+            if not isinstance(tc_name, str) or not tc_name:
+                raise ValueError("tool_call requires a non-empty string name")
+            if tc_args is None:
+                parsed_args: dict[str, Any] = {}
+            elif isinstance(tc_args, dict):
+                parsed_args = dict(tc_args)
+            else:
+                raise ValueError("tool_call arguments must be an object")
+            calls.append(ToolCall(id=tc_id, name=tc_name, arguments=parsed_args))
+        tool_call_id = data.get("tool_call_id")
+        if tool_call_id is not None and not isinstance(tool_call_id, str):
+            raise ValueError("tool_call_id must be a string or null")
+        name = data.get("name")
+        if name is not None and not isinstance(name, str):
+            raise ValueError("name must be a string or null")
+        content = data.get("content")
+        if content is None:
+            content_str = ""
+        elif isinstance(content, str):
+            content_str = content
+        else:
+            raise ValueError("content must be a string or null")
         return cls(
-            role=data["role"],
-            content=str(data.get("content") or ""),
-            tool_calls=calls,
-            tool_call_id=data.get("tool_call_id"),
-            name=data.get("name"),
+            role=cast(MessageRole, role),
+            content=content_str,
+            tool_calls=tuple(calls),
+            tool_call_id=tool_call_id,
+            name=name,
         )
 
 

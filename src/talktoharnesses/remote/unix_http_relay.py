@@ -93,6 +93,15 @@ async def json_response(send: Send, status: int, body: Mapping[str, Any] | dict[
     await send({"type": "http.response.body", "body": json.dumps(body).encode("utf-8")})
 
 
+def _host_header(url: str) -> str:
+    """RFC 9110 ``Host`` header derived from ``url`` without any embedded userinfo."""
+    parts = urlsplit(url)
+    hostname = parts.hostname or ""
+    if ":" in hostname:
+        hostname = f"[{hostname}]"
+    return f"{hostname}:{parts.port}" if parts.port is not None else hostname
+
+
 async def forward_http_request(
     client: httpx.AsyncClient,
     scope: Scope,
@@ -114,7 +123,7 @@ async def forward_http_request(
     if loopback_alias is not None:
         rewritten = rewrite_loopback_url(base_url, loopback_alias)
         if rewritten != base_url:
-            headers.append(("Host", urlsplit(base_url).netloc))
+            headers.append(("Host", _host_header(base_url)))
             upstream_base = rewritten
 
     target_url = upstream_base + path_suffix

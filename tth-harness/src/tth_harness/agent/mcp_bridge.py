@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -17,11 +19,31 @@ from tth_harness.providers.base import ToolDefinition
 logger = logging.getLogger(__name__)
 
 MAX_MCP_OUTPUT_CHARS = 32_000
+MAX_TOOL_NAME_LEN = 64
+_INVALID_TOOL_NAME_CHARS = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _sanitize_tool_name(server_name: str, raw_name: str, used: set[str]) -> str:
+    """Build a provider-safe function name matching ``^[A-Za-z0-9_-]{1,64}$``."""
+    sanitized_tool = _INVALID_TOOL_NAME_CHARS.sub("_", raw_name).strip("_") or "tool"
+    base = f"mcp__{server_name}__{sanitized_tool}"
+    if len(base) <= MAX_TOOL_NAME_LEN and base not in used:
+        return base
+    digest = hashlib.sha256(f"{server_name}\0{raw_name}".encode()).hexdigest()[:8]
+    suffix = f"_{digest}"
+    candidate = f"{base[: MAX_TOOL_NAME_LEN - len(suffix)]}{suffix}"
+    counter = 1
+    while candidate in used:
+        extra = f"_{digest}_{counter}"
+        candidate = f"{base[: MAX_TOOL_NAME_LEN - len(extra)]}{extra}"
+        counter += 1
+    return candidate
 
 
 @dataclass(frozen=True, slots=True)
 class BoundMcpTool:
     public_name: str
+    canonical_name: str
     server_name: str
     tool_name: str
     url: str
@@ -45,6 +67,11 @@ class McpBridge:
     def has_tool(self, name: str) -> bool:
         return name in self._tools
 
+    def approval_tool_name(self, name: str) -> str:
+        """Canonical ``mcp__<server>__<tool>`` name for approval matching."""
+        bound = self._tools.get(name)
+        return bound.canonical_name if bound is not None else name
+
     async def initialize(self, client: httpx.AsyncClient) -> None:
         self._tools.clear()
         if not self._servers:
@@ -52,13 +79,29 @@ class McpBridge:
         per_server = await asyncio.gather(
             *(self._initialize_server(client, server) for server in self._servers)
         )
-        for bound_tools in per_server:
-            for bound in bound_tools:
-                self._tools[bound.public_name] = bound
+        used: set[str] = set()
+        for raw_tools in per_server:
+            for server_name, raw_name, url, headers, description, parameters in raw_tools:
+                public_name = _sanitize_tool_name(server_name, raw_name, used)
+                used.add(public_name)
+                canonical_name = f"mcp__{server_name}__{raw_name}"
+                self._tools[public_name] = BoundMcpTool(
+                    public_name=public_name,
+                    canonical_name=canonical_name,
+                    server_name=server_name,
+                    tool_name=raw_name,
+                    url=url,
+                    headers=headers,
+                    definition=ToolDefinition(
+                        name=public_name,
+                        description=description,
+                        parameters=parameters,
+                    ),
+                )
 
     async def _initialize_server(
         self, client: httpx.AsyncClient, server: HarnessMcpServer
-    ) -> list[BoundMcpTool]:
+    ) -> list[tuple[str, str, str, dict[str, str], str, dict[str, Any]]]:
         headers = {h.name: h.value for h in server.headers}
         try:
             await self._rpc(
@@ -87,33 +130,19 @@ class McpBridge:
         raw_tools = result.get("tools") if isinstance(result, dict) else None
         if not isinstance(raw_tools, list):
             return []
-        discovered: list[BoundMcpTool] = []
+        discovered: list[tuple[str, str, str, dict[str, str], str, dict[str, Any]]] = []
         for item in raw_tools:
             if not isinstance(item, dict):
                 continue
             raw_name = item.get("name")
             if not isinstance(raw_name, str) or not raw_name:
                 continue
-            public_name = f"mcp__{server.name}__{raw_name}"
             description = str(item.get("description") or f"MCP tool {raw_name} on {server.name}")
             schema = item.get("inputSchema")
             parameters: dict[str, Any] = (
                 dict(schema) if isinstance(schema, dict) else {"type": "object", "properties": {}}
             )
-            discovered.append(
-                BoundMcpTool(
-                    public_name=public_name,
-                    server_name=server.name,
-                    tool_name=raw_name,
-                    url=server.url,
-                    headers=headers,
-                    definition=ToolDefinition(
-                        name=public_name,
-                        description=description,
-                        parameters=parameters,
-                    ),
-                )
-            )
+            discovered.append((server.name, raw_name, server.url, headers, description, parameters))
         return discovered
 
     async def call_tool(

@@ -509,3 +509,35 @@ async def test_client_provider_methods_validate_and_encode_provider_segment() ->
         "http://tth.test/v1/credentials/harness/providers/openai%3Fx%3D1%23f",
         "http://tth.test/v1/credentials/harness/providers/openai%3Fx%3D1%23f",
     ]
+
+
+def test_provider_base_url_rejects_embedded_credentials_and_host_header_omits_userinfo(
+    tmp_path: Path,
+) -> None:
+    from pydantic import ValidationError
+
+    from talktoharnesses.remote.unix_http_relay import _host_header
+
+    with pytest.raises(ValidationError, match="embedded credentials"):
+        HarnessProviderConfigUpdate(base_url="http://admin:secret@127.0.0.1:8090")
+
+    # Malformed or credential-bearing env URL is never exposed in status or resolved.
+    config = _sandbox_config(tmp_path)
+    statuses = {
+        item.id: item
+        for item in list_provider_statuses(
+            config, {"TTH_LLAMA_CPP_BASE_URL": "http://admin:secret@127.0.0.1:8090"}
+        )
+    }
+    assert statuses["llama_cpp"].configured is False
+    assert statuses["llama_cpp"].base_url is None
+    assert (
+        resolve_provider_upstream(
+            config, "llama_cpp", {"TTH_LLAMA_CPP_BASE_URL": "http://admin:secret@127.0.0.1:8090"}
+        )
+        is None
+    )
+
+    assert _host_header("http://admin:secret@127.0.0.1:8090") == "127.0.0.1:8090"
+    assert _host_header("http://[::1]:8090") == "[::1]:8090"
+    assert _host_header("https://localhost") == "localhost"

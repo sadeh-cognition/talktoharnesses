@@ -26,6 +26,7 @@ from tth_types.providers import (
     HarnessProviderDefinition,
     HarnessProviderStatus,
     ProviderConfigSource,
+    normalize_provider_base_url,
 )
 
 from talktoharnesses.gateway.credentials import atomic_write_text
@@ -140,18 +141,28 @@ def _env_value(environ: Mapping[str, str], variable: str | None) -> str | None:
     return raw or None
 
 
+def _safe_base_url(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    try:
+        return normalize_provider_base_url(raw)
+    except ValueError:
+        return None
+
+
 def _resolve_state(
     spec: HarnessProviderDefinition,
     stored: _StoredProviderEntry | None,
     environ: Mapping[str, str],
 ) -> _ResolvedProviderState:
-    env_url = _env_value(environ, spec.env_base_url_variable)
+    env_url = _safe_base_url(_env_value(environ, spec.env_base_url_variable))
     env_key = _env_value(environ, spec.env_api_key_variable)
-    has_managed = stored is not None and (stored.base_url is not None or stored.api_key is not None)
+    stored_url = _safe_base_url(stored.base_url) if stored is not None else None
+    has_managed = stored is not None and (stored_url is not None or stored.api_key is not None)
     managed_api_key = stored.api_key if stored is not None else None
 
     if has_managed and stored is not None:
-        base_url = stored.base_url or spec.default_base_url
+        base_url = stored_url or spec.default_base_url
         api_key = managed_api_key
         source: ProviderConfigSource = "managed"
     elif env_url is not None or env_key is not None:

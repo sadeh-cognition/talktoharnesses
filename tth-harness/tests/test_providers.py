@@ -576,3 +576,71 @@ async def test_anthropic_usage_follows_input_with_cache_reads_and_preserves_zero
     assert usage_events[-1].input_tokens == 150
     assert usage_events[-1].cached_input_tokens == 100
     assert usage_events[-1].output_tokens == 22
+
+
+@pytest.mark.asyncio
+async def test_openai_only_advertises_and_sends_reasoning_effort_for_reasoning_models() -> None:
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/v1/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "gpt-4.1-mini"},
+                        {"id": "gpt-4o"},
+                        {"id": "o1-mini"},
+                        {"id": "o1-preview"},
+                        {"id": "o1"},
+                        {"id": "o3-mini"},
+                        {"id": "o4-mini"},
+                        {"id": "gpt-5"},
+                        {"id": "gpt-5.2-codex"},
+                    ]
+                },
+            )
+        seen_bodies.append(json.loads(req.content))
+        return httpx.Response(
+            200,
+            content=_sse({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}),
+        )
+
+    provider = OpenAICompatProvider(
+        HARNESS_PROVIDER_DEFINITIONS["openai"],
+        "http://tth-gateway.invalid:8080/__tth/provider",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        discovered = {m.id: m for m in await provider.discover_models(client)}
+        assert discovered["openai/gpt-4.1-mini"].efforts == ()
+        assert discovered["openai/gpt-4o"].efforts == ()
+        assert discovered["openai/o1-mini"].efforts == ()
+        assert discovered["openai/o1-preview"].efforts == ()
+        for reasoning_id in (
+            "openai/o1",
+            "openai/o3-mini",
+            "openai/o4-mini",
+            "openai/gpt-5",
+            "openai/gpt-5.2-codex",
+        ):
+            assert discovered[reasoning_id].efforts
+
+        async for _ in provider.stream_completion(
+            client,
+            model="gpt-4.1-mini",
+            messages=[ChatMessage(role="user", content="hi")],
+            tools=[],
+            effort="medium",
+        ):
+            pass
+        async for _ in provider.stream_completion(
+            client,
+            model="o4-mini",
+            messages=[ChatMessage(role="user", content="hi")],
+            tools=[],
+            effort="medium",
+        ):
+            pass
+
+    assert "reasoning_effort" not in seen_bodies[0]
+    assert seen_bodies[1]["reasoning_effort"] == "medium"

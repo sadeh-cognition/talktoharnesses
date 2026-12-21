@@ -394,10 +394,11 @@ async def _execute_tool_call(
 
     try:
         if mcp_bridge is not None and mcp_bridge.has_tool(tool_call.name):
+            approval_name = mcp_bridge.approval_tool_name(tool_call.name)
             approved = await tool_executor.require_mcp_approval(
                 turn_id=turn_id,
-                tool_name=tool_call.name,
-                summary=f"Call MCP tool {tool_call.name}",
+                tool_name=approval_name,
+                summary=f"Call MCP tool {approval_name}",
                 redaction_patterns=redaction_patterns,
             )
             if not approved:

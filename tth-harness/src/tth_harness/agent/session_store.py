@@ -9,6 +9,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from tth_types.enums import ErrorCode
+from tth_types.errors import DomainError
+
 from tth_harness.providers.base import ChatMessage
 
 SESSIONS_DIR_ENV = "TTH_HARNESS_SESSIONS_DIR"
@@ -36,7 +39,7 @@ def sessions_directory() -> Path:
 def _session_file(native_session_id: str) -> Path:
     safe = "".join(ch for ch in native_session_id if ch.isalnum() or ch in ("-", "_"))
     if not safe:
-        raise ValueError("Invalid native_session_id.")
+        raise DomainError(ErrorCode.INVALID_STATE, "Invalid native_session_id.")
     return sessions_directory() / f"{safe}.json"
 
 
@@ -73,14 +76,18 @@ def load_session(native_session_id: str) -> StoredSession | None:
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        if not isinstance(data, dict):
+            return None
+        raw_messages = data.get("messages")
+        if not isinstance(raw_messages, list):
+            return None
+        messages = tuple(
+            ChatMessage.from_dict(item) for item in raw_messages if isinstance(item, dict)
+        )
+        if len(messages) != len(raw_messages):
+            return None
+    except (OSError, ValueError, TypeError, KeyError):
         return None
-    if not isinstance(data, dict):
-        return None
-    raw_messages = data.get("messages")
-    if not isinstance(raw_messages, list):
-        return None
-    messages = tuple(ChatMessage.from_dict(item) for item in raw_messages if isinstance(item, dict))
     return StoredSession(
         native_session_id=str(data.get("native_session_id") or native_session_id),
         model=data.get("model") if isinstance(data.get("model"), str) else None,

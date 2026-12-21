@@ -363,7 +363,7 @@ async def test_model_mode_sends_no_tools(tmp_path: Path, monkeypatch: pytest.Mon
                 json={"providers": [{"id": "openai", "label": "OpenAI", "kind": "cloud"}]},
             )
         if request.url.path == "/__tth/provider/openai/v1/models":
-            return httpx.Response(200, json={"data": [{"id": "gpt-4.1-mini"}]})
+            return httpx.Response(200, json={"data": [{"id": "o4-mini"}]})
         if request.url.path == "/__tth/provider/openai/v1/chat/completions":
             body = json.loads(request.content)
             seen_bodies.append(body)
@@ -371,7 +371,7 @@ async def test_model_mode_sends_no_tools(tmp_path: Path, monkeypatch: pytest.Mon
                 200,
                 content=_sse(
                     {
-                        "model": "gpt-4.1-mini",
+                        "model": "o4-mini",
                         "choices": [
                             {"delta": {"content": '{"answer": 42}'}, "finish_reason": "stop"}
                         ],
@@ -386,7 +386,7 @@ async def test_model_mode_sends_no_tools(tmp_path: Path, monkeypatch: pytest.Mon
     )
     config = HarnessConfiguration(
         kind=HarnessKind.HARNESS,
-        model="openai/gpt-4.1-mini",
+        model="openai/o4-mini",
         mode="model",
         effort="low",
         service_tier="flex",

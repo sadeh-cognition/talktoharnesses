@@ -24,6 +24,7 @@ __all__ = [
     "ProviderConfigSource",
     "ProviderKind",
     "ProviderProtocol",
+    "normalize_provider_base_url",
 ]
 
 ProviderKind = Literal["local", "cloud"]
@@ -177,6 +178,26 @@ class HarnessProviderStatus(BaseModel):
     has_managed_config: bool = False
 
 
+def normalize_provider_base_url(value: str | None) -> str | None:
+    """Validate and normalize a provider base URL without credentials, query, or fragment."""
+    if value is None:
+        return None
+    stripped = value.strip().rstrip("/")
+    if not stripped:
+        return None
+    parts = urlsplit(stripped)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        msg = "Base URL must be an absolute http(s) URL."
+        raise ValueError(msg)
+    if parts.username is not None or parts.password is not None:
+        msg = "Base URL must not include embedded credentials."
+        raise ValueError(msg)
+    if parts.query or parts.fragment:
+        msg = "Base URL must not include a query string or fragment."
+        raise ValueError(msg)
+    return stripped
+
+
 class HarnessProviderConfigUpdate(BaseModel):
     """Create or update a managed provider configuration for ``tth-harness``."""
 
@@ -189,19 +210,7 @@ class HarnessProviderConfigUpdate(BaseModel):
     @field_validator("base_url")
     @classmethod
     def validate_base_url(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip().rstrip("/")
-        if not stripped:
-            return None
-        parts = urlsplit(stripped)
-        if parts.scheme not in {"http", "https"} or not parts.hostname:
-            msg = "Base URL must be an absolute http(s) URL."
-            raise ValueError(msg)
-        if parts.query or parts.fragment:
-            msg = "Base URL must not include a query string or fragment."
-            raise ValueError(msg)
-        return stripped
+        return normalize_provider_base_url(value)
 
     @field_validator("api_key")
     @classmethod

@@ -69,11 +69,31 @@ _NON_CHAT_OPENAI_TOKENS = (
 )
 
 
+_OPENAI_REASONING_PREFIXES = ("o1", "o3", "o4", "gpt-5")
+_OPENAI_NON_REASONING_EFFORT_PREFIXES = ("o1-mini", "o1-preview")
+
+
 def _is_chat_model(provider_id: str, model_id: str) -> bool:
     if provider_id != "openai":
         return True
     lower = model_id.lower()
     return not any(token in lower for token in _NON_CHAT_OPENAI_TOKENS)
+
+
+def _supports_reasoning_effort(provider_id: str, model_id: str) -> bool:
+    """Whether ``model_id`` on ``provider_id`` accepts OpenAI's ``reasoning_effort``."""
+    if provider_id != "openai":
+        return False
+    lower = model_id.lower()
+    if any(
+        lower == prefix or lower.startswith(prefix + "-")
+        for prefix in _OPENAI_NON_REASONING_EFFORT_PREFIXES
+    ):
+        return False
+    return any(
+        lower == prefix or lower.startswith((prefix + "-", prefix + "."))
+        for prefix in _OPENAI_REASONING_PREFIXES
+    )
 
 
 def _format_openai_messages(messages: Sequence[ChatMessage]) -> list[dict[str, Any]]:
@@ -127,7 +147,6 @@ class OpenAICompatProvider:
         self.id = config.id
         self.label = config.label
         self.kind = config.kind
-        self._efforts = OPENAI_EFFORTS if config.supports_reasoning_effort else ()
         self._service_tiers = OPENAI_SERVICE_TIERS if config.supports_service_tier else ()
         self._base = f"{gateway_base.rstrip('/')}/{config.id}"
 
@@ -144,12 +163,18 @@ class OpenAICompatProvider:
             if not raw_id or raw_id in seen or not _is_chat_model(self.id, raw_id):
                 continue
             seen.add(raw_id)
+            efforts = (
+                OPENAI_EFFORTS
+                if self._config.supports_reasoning_effort
+                and _supports_reasoning_effort(self.id, raw_id)
+                else ()
+            )
             models.append(
                 HarnessModelInfo(
                     id=f"{self.id}/{raw_id}",
                     label=label,
                     provider=self.id,
-                    efforts=self._efforts,
+                    efforts=efforts,
                     service_tiers=self._service_tiers,
                 )
             )
@@ -241,7 +266,11 @@ class OpenAICompatProvider:
         }
         if tools:
             body["tools"] = _format_openai_tools(tools)
-        if effort and self._config.supports_reasoning_effort:
+        if (
+            effort
+            and self._config.supports_reasoning_effort
+            and _supports_reasoning_effort(self.id, model)
+        ):
             body["reasoning_effort"] = effort
         if service_tier and self._config.supports_service_tier:
             body["service_tier"] = service_tier
