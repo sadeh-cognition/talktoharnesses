@@ -18,7 +18,7 @@ from collections.abc import (
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, TypeAlias, TypeVar
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, TypeAdapter
@@ -203,6 +203,19 @@ def _normalize_base_url(base_url: str) -> str:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("base_url must be an absolute http or https URL")
     return base_url.rstrip("/") + "/"
+
+
+def _provider_segment(provider: str) -> str:
+    """Validate and percent-encode a single ``tth-harness`` provider path segment."""
+    if (
+        not provider
+        or provider in {".", ".."}
+        or "/" in provider
+        or "\\" in provider
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in provider)
+    ):
+        raise ValueError(f"Invalid tth-harness provider identifier {provider!r}.")
+    return quote(provider, safe="")
 
 
 class AsyncTalkToHarnessesClient:
@@ -491,7 +504,7 @@ class AsyncTalkToHarnessesClient:
         """Save a managed ``tth-harness`` provider configuration on the host."""
         response = await self._request(
             "PUT",
-            f"credentials/harness/providers/{provider}",
+            f"credentials/harness/providers/{_provider_segment(provider)}",
             accepted=200,
             json=update.model_dump(mode="json", exclude_unset=True),
             timeout=timeout,
@@ -507,7 +520,7 @@ class AsyncTalkToHarnessesClient:
         """Remove a managed ``tth-harness`` provider configuration on the host."""
         response = await self._request(
             "DELETE",
-            f"credentials/harness/providers/{provider}",
+            f"credentials/harness/providers/{_provider_segment(provider)}",
             accepted=200,
             timeout=timeout,
         )

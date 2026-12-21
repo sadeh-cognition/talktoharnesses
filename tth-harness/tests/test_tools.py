@@ -552,3 +552,39 @@ async def test_run_shell_scopes_session_approval_by_cwd_and_checks_cwd_after_app
     assert allowed_missing.outcome == ToolOutcome.FAILURE
     assert "Working directory not found" in allowed_missing.output
     assert len(approvals) == 4
+
+
+@pytest.mark.asyncio
+async def test_ask_user_returns_tool_failure_on_duplicate_or_redacted_duplicate_options(
+    tmp_path: Path,
+) -> None:
+    requested: list[InteractionRequestedPayload] = []
+
+    async def should_not_ask(payload: InteractionRequestedPayload) -> InteractionAnswer:
+        requested.append(payload)
+        raise AssertionError("invalid ask_user call should not emit an interaction")
+
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=False,
+        request_interaction=should_not_ask,
+    )
+    dup = await executor.execute(
+        turn_id=uuid4(),
+        name="ask_user",
+        arguments={"question": "Pick one", "options": ["Yes", "Yes"]},
+    )
+    assert dup.outcome == ToolOutcome.FAILURE
+    assert "duplicate option" in dup.output.lower()
+    assert not requested
+
+    redacted_dup = await executor.execute(
+        turn_id=uuid4(),
+        name="ask_user",
+        arguments={"question": "Pick key", "options": ["secret-a", "secret-b"]},
+        redaction_patterns=("secret-a", "secret-b"),
+    )
+    assert redacted_dup.outcome == ToolOutcome.FAILURE
+    assert "duplicate option" in redacted_dup.output.lower()
+    assert not requested

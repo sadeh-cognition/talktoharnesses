@@ -15,7 +15,8 @@ from tth_types.adapter import (
     StartSessionRequest,
     TurnRequest,
 )
-from tth_types.enums import ApprovalDecision, HarnessKind, ToolOutcome
+from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind, ToolOutcome
+from tth_types.errors import DomainError
 from tth_types.events import (
     AssistantMessageCompletedPayload,
     AssistantMessageDeltaPayload,
@@ -42,9 +43,11 @@ from tth_types.events import (
     UsageUpdatedPayload,
 )
 from tth_types.harness import (
+    HarnessCapabilities,
     HarnessConfiguration,
     InteractionAnswer,
     LaunchSnapshot,
+    StructuredQuestionPayload,
     WorkspaceGrant,
 )
 from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
@@ -843,3 +846,145 @@ async def test_interrupted_tool_emits_cancelled_completion_before_turn_interrupt
     tool_done = events[tool_done_idx]
     assert isinstance(tool_done, ToolCompletedPayload)
     assert tool_done.outcome == ToolOutcome.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_answer_interaction_validates_before_resolving_and_keeps_waiter_pending(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
+    call_count = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return httpx.Response(
+                200,
+                content=_sse(
+                    {
+                        "model": "gpt-4.1-mini",
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_q",
+                                            "function": {
+                                                "name": "ask_user",
+                                                "arguments": json.dumps(
+                                                    {
+                                                        "question": "Pick one",
+                                                        "options": ["Option A", "Option B"],
+                                                        "allow_other": False,
+                                                    }
+                                                ),
+                                            },
+                                        }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                    }
+                ),
+            )
+        if call_count == 2:
+            return httpx.Response(
+                200,
+                content=_sse(
+                    {
+                        "model": "gpt-4.1-mini",
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_r",
+                                            "function": {
+                                                "name": "read_file",
+                                                "arguments": json.dumps({"path": "a.txt"}),
+                                            },
+                                        }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                    }
+                ),
+            )
+        return httpx.Response(
+            200,
+            content=_sse(
+                {
+                    "model": "gpt-4.1-mini",
+                    "choices": [{"delta": {"content": "all good"}, "finish_reason": "stop"}],
+                }
+            ),
+        )
+
+    adapter = TthHarnessAdapter(transport=httpx.MockTransport(handler))
+    config = HarnessConfiguration(
+        kind=HarnessKind.HARNESS,
+        working_directory=str(tmp_path),
+        model="openai/gpt-4.1-mini",
+        mode="code",
+        yolo=False,
+    )
+    launch = LaunchSnapshot(
+        resolved_executable=None,
+        harness_version="0.1.0",
+        working_directory=str(tmp_path),
+        workspace_roots=(str(tmp_path),),
+        model="openai/gpt-4.1-mini",
+        mode="code",
+        adapter_version="2026.8.5",
+        capabilities=HarnessCapabilities(kind=HarnessKind.HARNESS, version="0.1.0"),
+    )
+    session = await adapter.start(
+        StartSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=config,
+            launch=launch,
+        )
+    )
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="ask then read"))
+
+    events: list[object] = []
+    async for item in adapter.events(session):
+        events.append(item)
+        if isinstance(item, HarnessInteractionRequest):
+            iid = item.payload.interaction_id
+            if isinstance(item.payload.request, StructuredQuestionPayload):
+                # Invalid answers are rejected synchronously and keep the waiter pending.
+                with pytest.raises(DomainError) as bad_opt:
+                    await adapter.answer_interaction(
+                        session,
+                        InteractionAnswer(interaction_id=iid, answers={"q1": ["Not An Option"]}),
+                    )
+                assert bad_opt.value.code is ErrorCode.INVALID_STATE
+                await adapter.answer_interaction(
+                    session,
+                    InteractionAnswer(interaction_id=iid, answers={"q1": ["Option B"]}),
+                )
+            else:
+                with pytest.raises(DomainError) as missing_dec:
+                    await adapter.answer_interaction(
+                        session,
+                        InteractionAnswer(interaction_id=iid, decision=None),
+                    )
+                assert missing_dec.value.code is ErrorCode.INVALID_STATE
+                await adapter.answer_interaction(
+                    session,
+                    InteractionAnswer(interaction_id=iid, decision=ApprovalDecision.ALLOW_ONCE),
+                )
+        elif isinstance(item, (TurnCompletedPayload, TurnFailedPayload)):
+            break
+
+    await adapter.close(session)
+    assert any(isinstance(ev, TurnCompletedPayload) for ev in events)
+    assert not any(isinstance(ev, TurnFailedPayload) for ev in events)

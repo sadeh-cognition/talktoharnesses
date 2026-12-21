@@ -13,6 +13,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from tth_types.enums import ApprovalDecision, FileOperation, InteractionKind, ToolOutcome
+from tth_types.errors import DomainError
 from tth_types.events import InteractionRequestedPayload
 from tth_types.harness import (
     ApprovalRequestPayload,
@@ -616,16 +617,22 @@ class ToolExecutor:
             else []
         )
         q_id = "q1"
-        questions = canonical_questions(
-            [
-                {
-                    "id": q_id,
-                    "question": redact(question, redaction_patterns),
-                    "options": redacted_options,
-                    "allow_other": bool(args.get("allow_other", True)),
-                }
-            ]
-        )
+        try:
+            questions = canonical_questions(
+                [
+                    {
+                        "id": q_id,
+                        "question": redact(question, redaction_patterns),
+                        "options": redacted_options,
+                        "allow_other": bool(args.get("allow_other", True)),
+                    }
+                ]
+            )
+        except DomainError as exc:
+            return ToolExecutionResult(
+                ToolOutcome.FAILURE,
+                f"Invalid ask_user arguments: {exc.message}",
+            )
         interaction_id = uuid4()
         payload = InteractionRequestedPayload(
             turn_id=turn_id,
@@ -634,7 +641,10 @@ class ToolExecutor:
             request=StructuredQuestionPayload(questions=questions),
         )
         answer = await self._request_interaction(payload)
-        if answer.answers is None:
+        if answer.decision is ApprovalDecision.CANCEL or answer.answers is None:
             return ToolExecutionResult(ToolOutcome.CANCELLED, "User did not answer the question.")
-        normalized = canonical_answer_values(answer, questions)
+        try:
+            normalized = canonical_answer_values(answer, questions)
+        except DomainError as exc:
+            return ToolExecutionResult(ToolOutcome.FAILURE, exc.message)
         return ToolExecutionResult(ToolOutcome.SUCCESS, ", ".join(normalized[q_id]))

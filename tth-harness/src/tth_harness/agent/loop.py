@@ -253,14 +253,7 @@ async def run_turn(
                 if mode == "code":
                     steered = _drain_steer_queue(steer_queue)
                     if steered:
-                        if messages and messages[-1].role == "user":
-                            prior = messages[-1].content
-                            messages[-1] = ChatMessage(
-                                role="user",
-                                content=f"{prior}\n\n{steered}" if prior else steered,
-                            )
-                        else:
-                            messages.append(ChatMessage(role="user", content=steered))
+                        _append_steer(messages, steered)
                         continue
                 completed_cleanly = True
                 break
@@ -290,14 +283,7 @@ async def run_turn(
             on_save()
             steered = _drain_steer_queue(steer_queue)
             if steered:
-                if messages and messages[-1].role == "tool":
-                    messages.append(
-                        ChatMessage(
-                            role="assistant",
-                            content="Acknowledging tool results before handling user update.",
-                        )
-                    )
-                messages.append(ChatMessage(role="user", content=steered))
+                _append_steer(messages, steered)
 
         if not completed_cleanly:
             finalize_transcript("Turn exceeded maximum tool iterations.")
@@ -477,6 +463,25 @@ async def _execute_tool_call(
         )
     )
     return result.output
+
+
+def _append_steer(messages: list[ChatMessage], steered: str) -> None:
+    """Append a mid-turn user steer while preserving strict role alternation."""
+    if messages and messages[-1].role == "user":
+        prior = messages[-1].content
+        messages[-1] = ChatMessage(
+            role="user",
+            content=f"{prior}\n\n{steered}" if prior else steered,
+        )
+        return
+    if messages and messages[-1].role == "tool":
+        messages.append(
+            ChatMessage(
+                role="assistant",
+                content="Acknowledging tool results before handling user update.",
+            )
+        )
+    messages.append(ChatMessage(role="user", content=steered))
 
 
 def _drain_steer_queue(queue: asyncio.Queue[str]) -> str:

@@ -465,3 +465,47 @@ async def test_harness_kind_is_rejected_by_managed_logins_and_login_flows(
         containers.open(HarnessKind.HARNESS, columns=80, rows=24)
     assert open_exc.value.code is ErrorCode.INVALID_STATE
     assert containers.logout(HarnessKind.HARNESS, b"{}") is False
+
+
+@pytest.mark.asyncio
+async def test_client_provider_methods_validate_and_encode_provider_segment() -> None:
+    from talktoharnesses.client import AsyncTalkToHarnessesClient
+
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "id": "openai",
+                "label": "OpenAI",
+                "kind": "cloud",
+                "configured": True,
+                "source": "managed",
+            },
+        )
+
+    async with AsyncTalkToHarnessesClient(
+        "http://tth.test/v1",
+        token="secret-token",
+    ) as client:
+        await client._client.aclose()
+        client._client = httpx.AsyncClient(
+            base_url=client._base_url,
+            transport=httpx.MockTransport(handler),
+        )
+        for bad in ("", ".", "..", "../codex", "a/b", "a\\b", "openai\n"):
+            with pytest.raises(ValueError, match="Invalid tth-harness provider"):
+                await client.save_harness_provider(bad, HarnessProviderConfigUpdate(api_key="k"))
+            with pytest.raises(ValueError, match="Invalid tth-harness provider"):
+                await client.delete_harness_provider(bad)
+        assert requested_urls == []
+
+        await client.save_harness_provider("openai?x=1#f", HarnessProviderConfigUpdate(api_key="k"))
+        await client.delete_harness_provider("openai?x=1#f")
+
+    assert requested_urls == [
+        "http://tth.test/v1/credentials/harness/providers/openai%3Fx%3D1%23f",
+        "http://tth.test/v1/credentials/harness/providers/openai%3Fx%3D1%23f",
+    ]

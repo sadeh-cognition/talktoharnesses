@@ -18,19 +18,21 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.events import (
     HarnessEvent,
     InteractionRequestedPayload,
 )
 from tth_types.harness import (
+    ApprovalRequestPayload,
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessModeInfo,
     HarnessModelInfo,
     HarnessProviderInfo,
     InteractionAnswer,
+    StructuredQuestionPayload,
     WorkspaceGrant,
 )
 
@@ -47,6 +49,7 @@ from tth_harness.providers.registry import (
     split_provider_model,
 )
 from tth_harness.shared.effort import validate_effort
+from tth_harness.shared.questions import canonical_answer_values
 
 HARNESS_MODES: tuple[HarnessModeInfo, ...] = (
     HarnessModeInfo(id="code", label="Code (tools)"),
@@ -68,6 +71,32 @@ def normalize_mode(mode: str | None) -> str:
     return cleaned
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingInteraction:
+    payload: InteractionRequestedPayload
+    future: asyncio.Future[InteractionAnswer]
+
+
+def _validate_interaction_answer(
+    payload: InteractionRequestedPayload,
+    answer: InteractionAnswer,
+) -> None:
+    """Validate ``answer`` against ``payload`` before resolving the pending waiter."""
+    request = payload.request
+    if isinstance(request, ApprovalRequestPayload):
+        allowed = set(request.available_decisions) | {ApprovalDecision.CANCEL}
+        if answer.decision is None or answer.decision not in allowed:
+            raise DomainError(
+                ErrorCode.INVALID_STATE,
+                "Approval interaction requires a supported decision.",
+                details={"interaction_id": str(answer.interaction_id)},
+            )
+    elif isinstance(request, StructuredQuestionPayload):
+        if answer.decision is ApprovalDecision.CANCEL and answer.answers is None:
+            return
+        canonical_answer_values(answer, request.questions)
+
+
 @dataclass
 class _ActiveSession:
     session: HarnessSession
@@ -83,9 +112,7 @@ class _ActiveSession:
         default_factory=asyncio.Queue
     )
     steer_queue: asyncio.Queue[str] = field(default_factory=asyncio.Queue)
-    pending_interactions: dict[UUID, asyncio.Future[InteractionAnswer]] = field(
-        default_factory=dict
-    )
+    pending_interactions: dict[UUID, _PendingInteraction] = field(default_factory=dict)
     turn_task: asyncio.Task[None] | None = None
     closed: bool = False
 
@@ -237,7 +264,10 @@ class TthHarnessAdapter:
         ) -> InteractionAnswer:
             loop = asyncio.get_running_loop()
             future: asyncio.Future[InteractionAnswer] = loop.create_future()
-            active.pending_interactions[payload.interaction_id] = future
+            active.pending_interactions[payload.interaction_id] = _PendingInteraction(
+                payload=payload,
+                future=future,
+            )
             active.queue.put_nowait(HarnessInteractionRequest(payload=payload))
             try:
                 return await future
@@ -324,9 +354,9 @@ class TthHarnessAdapter:
             return
         if active.tool_executor is not None:
             active.tool_executor.terminate_processes()
-        for future in list(active.pending_interactions.values()):
-            if not future.done():
-                future.cancel()
+        for pending in list(active.pending_interactions.values()):
+            if not pending.future.done():
+                pending.future.cancel()
         if active.turn_task is not None and not active.turn_task.done():
             active.turn_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -334,13 +364,14 @@ class TthHarnessAdapter:
 
     async def answer_interaction(self, session: HarnessSession, answer: InteractionAnswer) -> None:
         active = self._require_session(session.binding_id)
-        future = active.pending_interactions.get(answer.interaction_id)
-        if future is None or future.done():
+        pending = active.pending_interactions.get(answer.interaction_id)
+        if pending is None or pending.future.done():
             raise DomainError(
                 ErrorCode.INTERACTION_ALREADY_RESOLVED,
                 "The interaction is no longer pending.",
             )
-        future.set_result(answer)
+        _validate_interaction_answer(pending.payload, answer)
+        pending.future.set_result(answer)
 
     async def events(
         self, session: HarnessSession
@@ -359,9 +390,9 @@ class TthHarnessAdapter:
         active.closed = True
         if active.tool_executor is not None:
             active.tool_executor.terminate_processes()
-        for future in list(active.pending_interactions.values()):
-            if not future.done():
-                future.cancel()
+        for pending in list(active.pending_interactions.values()):
+            if not pending.future.done():
+                pending.future.cancel()
         if active.turn_task is not None and not active.turn_task.done():
             active.turn_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

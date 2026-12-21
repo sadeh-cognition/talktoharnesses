@@ -577,3 +577,100 @@ async def test_mid_turn_steer_after_tool_does_not_emit_bare_tool_to_user(
 
     assert len(seen_roles) == 2
     assert seen_roles[1] == ["system", "user", "assistant", "tool", "assistant", "user"]
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_steer_after_empty_post_tool_iteration_closes_tool_block(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
+    provider = OpenAICompatProvider(
+        HARNESS_PROVIDER_DEFINITIONS["openai"],
+        "http://tth-gateway.invalid:8080/__tth/provider",
+    )
+    steer_queue: asyncio.Queue[str] = asyncio.Queue()
+    seen_roles: list[list[str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen_roles.append([m["role"] for m in body["messages"]])
+        if len(seen_roles) == 1:
+            return httpx.Response(
+                200,
+                content=_sse(
+                    {
+                        "model": "gpt-4.1-mini",
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_1",
+                                            "function": {
+                                                "name": "read_file",
+                                                "arguments": json.dumps({"path": "a.txt"}),
+                                            },
+                                        }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                    }
+                ),
+            )
+        if len(seen_roles) == 2:
+            # Empty/reasoning-only post-tool completion while a steer arrives.
+            steer_queue.put_nowait("summarize a.txt")
+            return httpx.Response(
+                200,
+                content=_sse(
+                    {
+                        "model": "gpt-4.1-mini",
+                        "choices": [
+                            {
+                                "delta": {"reasoning_content": "thinking"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    }
+                ),
+            )
+        return httpx.Response(
+            200,
+            content=_sse(
+                {
+                    "model": "gpt-4.1-mini",
+                    "choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}],
+                }
+            ),
+        )
+
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=True,
+        request_interaction=lambda _p: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await run_turn(
+            client=client,
+            provider=provider,
+            raw_model="gpt-4.1-mini",
+            mode="code",
+            effort=None,
+            service_tier=None,
+            turn_id=uuid4(),
+            prompt="read a.txt",
+            messages=[],
+            working_directory=tmp_path,
+            tool_executor=executor,
+            mcp_bridge=None,
+            steer_queue=steer_queue,
+            emit=lambda _ev: None,
+            on_save=lambda: None,
+        )
+
+    assert len(seen_roles) == 3
+    assert seen_roles[2] == ["system", "user", "assistant", "tool", "assistant", "user"]
