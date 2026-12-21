@@ -20,6 +20,7 @@ from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError, public_message
 
 from talktoharnesses.gateway.credentials import CredentialVault, MissingLogin
+from talktoharnesses.remote.provider_configs import list_provider_statuses
 from talktoharnesses.remote.sandbox import SandboxConfig
 from talktoharnesses.remote.sandbox_auth import AUTH_FILE_DEFAULTS, HostCredentials
 
@@ -79,6 +80,8 @@ def _evaluate(kind: HarnessKind, credentials: HostCredentials) -> _CredentialOut
 def _status(
     config: SandboxConfig, kind: HarnessKind, environ: Mapping[str, str]
 ) -> CredentialStatus:
+    if kind is HarnessKind.HARNESS:
+        return _harness_provider_status(config, environ)
     credentials = config.host_credentials(kind, environ)
     spec = AUTH_FILE_DEFAULTS[kind]
     managed = config.managed_logins()
@@ -130,6 +133,48 @@ def _read(kind: HarnessKind, credentials: HostCredentials) -> None:
         auth_file=Path(credentials.auth_file) if credentials.auth_file else None,
         api_keys=credentials.api_keys,
     ).snapshot()
+
+
+def _harness_provider_status(config: SandboxConfig, environ: Mapping[str, str]) -> CredentialStatus:
+    providers = list_provider_statuses(config, environ)
+    configured = [item for item in providers if item.configured]
+    env_vars = tuple(
+        var
+        for item in providers
+        for var in (item.env_base_url_variable, item.env_api_key_variable)
+        if var is not None
+    )
+    if configured:
+        source: CredentialSource = (
+            "managed_login" if any(item.source == "managed" for item in configured) else "api_key"
+        )
+        return CredentialStatus(
+            kind=HarnessKind.HARNESS,
+            state="authenticated",
+            source=source,
+            required=False,
+            reason=None,
+            message=None,
+            login_file="",
+            api_key_variables=env_vars,
+            can_sign_in=False,
+            has_managed_login=False,
+        )
+    return CredentialStatus(
+        kind=HarnessKind.HARNESS,
+        state="unauthenticated",
+        source=None,
+        required=False,
+        reason="credential_missing",
+        message=(
+            "Configure a provider (such as llama.cpp or a cloud API key) "
+            "in Settings to use tth-harness."
+        ),
+        login_file="",
+        api_key_variables=env_vars,
+        can_sign_in=False,
+        has_managed_login=False,
+    )
 
 
 def _reason(problem: DomainError) -> CredentialReason:

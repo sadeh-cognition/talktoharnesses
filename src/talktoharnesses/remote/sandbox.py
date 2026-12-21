@@ -260,25 +260,29 @@ class SandboxConfig(BaseModel):
         names = tuple(
             name for name in self.env_passthrough.get(kind, ()) if name != SPLIT_ADAPTER_FACTORY_ENV
         )
+        spec = sandbox_auth.AUTH_FILE_DEFAULTS.get(kind)
         return HostCredentials(
             kind=kind,
             resolved_auth_file=self.resolved_auth_file(kind, environ),
             api_keys={name: value for name in names if (value := environ.get(name, "").strip())},
             api_key_variables=names,
-            default_auth_file=sandbox_auth.default_auth_file(
-                environ, sandbox_auth.AUTH_FILE_DEFAULTS[kind]
+            default_auth_file=(
+                sandbox_auth.default_auth_file(environ, spec) if spec is not None else None
             ),
             optional=kind in self.credential_optional,
+            uses_native_credentials=HARNESS_SANDBOX_SPECS[kind].uses_native_credentials,
         )
 
     def resolved_auth_file(
         self, kind: HarnessKind, environ: Mapping[str, str]
     ) -> sandbox_auth.ResolvedAuthFile | None:
         """``kind``'s login file together with its provenance."""
+        spec = sandbox_auth.AUTH_FILE_DEFAULTS.get(kind)
+        if spec is None:
+            return None
         configured = self.auth_files.get(kind)
         if configured is not None:
             return sandbox_auth.ResolvedAuthFile(configured, "configured_file")
-        spec = sandbox_auth.AUTH_FILE_DEFAULTS[kind]
         if self.login_file_configured(kind, environ):
             path = sandbox_auth.auth_file_from_env(environ, spec)
             return (
@@ -303,8 +307,10 @@ class SandboxConfig(BaseModel):
         """Whether the operator fixed ``kind``'s login file with its
         ``TTH_SANDBOX_<KIND>_AUTH_FILE``, which a login made through the API
         would never replace."""
-        variable = sandbox_auth.AUTH_FILE_DEFAULTS[kind].environment_variable
-        return kind in self.auth_files or variable in environ
+        spec = sandbox_auth.AUTH_FILE_DEFAULTS.get(kind)
+        if spec is None:
+            return False
+        return kind in self.auth_files or spec.environment_variable in environ
 
     def managed_logins(self) -> ManagedLogins | None:
         """The logins made through the API, when a directory for them is set."""
@@ -314,11 +320,12 @@ class SandboxConfig(BaseModel):
         self, kind: HarnessKind, environ: Mapping[str, str]
     ) -> ManagedLogins | None:
         """The managed logins that a sign-in of ``kind`` would take effect in, or
-        ``None`` when this host keeps none, fixes ``kind``'s login file, or
-        overrides it with an API key."""
+        ``None`` when this host keeps none, ``kind`` has no native login file,
+        fixes ``kind``'s login file, or overrides it with an API key."""
         managed = self.managed_logins()
         if (
             managed is None
+            or kind not in sandbox_auth.AUTH_FILE_DEFAULTS
             or self.login_file_configured(kind, environ)
             or bool(self.host_credentials(kind, environ).api_keys)
         ):

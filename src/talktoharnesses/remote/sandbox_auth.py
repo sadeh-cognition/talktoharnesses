@@ -32,7 +32,9 @@ class ResolvedAuthFile:
 
 
 AUTH_FILE_DEFAULTS: dict[HarnessKind, AuthFileSpec] = {
-    kind: spec.auth_file for kind, spec in HARNESS_SANDBOX_SPECS.items()
+    kind: spec.auth_file
+    for kind, spec in HARNESS_SANDBOX_SPECS.items()
+    if spec.auth_file is not None
 }
 
 
@@ -89,6 +91,9 @@ class HostCredentials:
     default_auth_file: Path | None
     # The operator lets the kind start without any credential.
     optional: bool = False
+    # False for kinds whose provider credentials stay behind a host relay rather
+    # than entering the sandbox via a native login file or passthrough API key.
+    uses_native_credentials: bool = True
 
     @property
     def auth_file(self) -> str | None:
@@ -101,7 +106,9 @@ class HostCredentials:
         when the credential is optional: a path that is gone is reported, never
         quietly replaced by the key or by nothing.
         """
-        spec = AUTH_FILE_DEFAULTS[self.kind]
+        if not self.uses_native_credentials:
+            return None
+        spec = AUTH_FILE_DEFAULTS.get(self.kind)
         if self.auth_file is not None:
             if Path(self.auth_file).is_file():
                 return None
@@ -110,7 +117,7 @@ class HostCredentials:
                     "kind": self.kind.value,
                     "reason": "auth_file_missing",
                     "path": self.auth_file,
-                    "variable": spec.environment_variable,
+                    "variable": spec.environment_variable if spec is not None else None,
                 },
                 self.auth_file,
             )
@@ -122,15 +129,19 @@ class HostCredentials:
         """The kind has no credential here: names the login to create and the
         variables to set. Also the answer for a login file that is there but
         holds no login of the kind, which only reading it finds out."""
-        spec = AUTH_FILE_DEFAULTS[self.kind]
+        spec = AUTH_FILE_DEFAULTS.get(self.kind)
         default = str(self.default_auth_file) if self.default_auth_file is not None else None
         return _credential_error(
             {
                 "kind": self.kind.value,
                 "reason": "credential_missing",
                 "auth_file": default,
-                "login": (spec.default_relative_path.as_posix() if default is not None else None),
-                "auth_file_variable": spec.environment_variable,
+                "login": (
+                    spec.default_relative_path.as_posix()
+                    if spec is not None and default is not None
+                    else None
+                ),
+                "auth_file_variable": spec.environment_variable if spec is not None else None,
                 "api_key_variables": list(self.api_key_variables),
             },
             self.auth_file or default,
@@ -188,7 +199,13 @@ def seed_auth_file(
             f"{kind.value.title()} auth file was not found",
             details={"kind": kind.value, "reason": "auth_file_missing", "path": str(source)},
         )
-    spec = AUTH_FILE_DEFAULTS[kind]
+    spec = AUTH_FILE_DEFAULTS.get(kind)
+    if spec is None:
+        raise DomainError(
+            ErrorCode.SANDBOX_UNAVAILABLE,
+            f"{kind.value} does not use a native sandbox auth file",
+            details={"kind": kind.value},
+        )
     seed_path = f"/seed/{spec.target_filename}"
     docker_ops.run_home_seeder(
         client,

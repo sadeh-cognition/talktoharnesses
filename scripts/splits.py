@@ -116,6 +116,14 @@ SPLIT_SPECS: tuple[SplitSpec, ...] = (
         "judges safe, which bypass TTH's approval-only command guard) without asking TTH; "
         "`plan` hands its plan to an execution model that edits, so no mode is read-only.",
     ),
+    SplitSpec(
+        kind="harness",
+        title="tth-harness",
+        executable=None,
+        floor_style="cli",
+        transport_style="none",
+        modes_doc="`code` (default, coding-agent tools and MCP) and `model` (tool-less inference).",
+    ),
 )
 
 SPLIT_BY_KIND: dict[str, SplitSpec] = {spec.kind: spec for spec in SPLIT_SPECS}

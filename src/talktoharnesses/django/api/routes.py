@@ -15,6 +15,7 @@ from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.logins import LoginAnswer, LoginFlow, LoginOutput, StartLogin
 from tth_types.model_calls import ModelCallSections, TurnModelCalls
+from tth_types.providers import HarnessProviderConfigUpdate, HarnessProviderStatus
 from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
 from talktoharnesses.application.observability import get_observability
@@ -249,6 +250,28 @@ async def sign_out(request: HttpRequest, kind: HarnessKind) -> tuple[int, None]:
     await _require_login_manager(request)
     await get_service().provider_logins.sign_out(kind)
     return 204, None
+
+
+@router.get("/credentials/harness/providers", response=list[HarnessProviderStatus])
+async def list_harness_providers(request: HttpRequest) -> list[HarnessProviderStatus]:
+    """Configuration status of every ``tth-harness`` provider on this host."""
+    return list(await get_service().provider_configs.list())
+
+
+@router.put("/credentials/harness/providers/{provider}", response=HarnessProviderStatus)
+async def save_harness_provider(
+    request: HttpRequest, provider: str, body: HarnessProviderConfigUpdate
+) -> HarnessProviderStatus:
+    """Save a managed ``tth-harness`` provider configuration (base URL and/or API key)."""
+    await _require_login_manager(request)
+    return await get_service().provider_configs.save(provider, body)
+
+
+@router.delete("/credentials/harness/providers/{provider}", response=HarnessProviderStatus)
+async def delete_harness_provider(request: HttpRequest, provider: str) -> HarnessProviderStatus:
+    """Clear the managed ``tth-harness`` provider configuration, reverting to env if set."""
+    await _require_login_manager(request)
+    return await get_service().provider_configs.delete(provider)
 
 
 # ---------------------------------------------------------------------------

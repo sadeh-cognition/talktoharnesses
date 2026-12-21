@@ -8,8 +8,9 @@ from uuid import UUID
 
 from tth_types.enums import HarnessKind
 from tth_types.logins import LoginAnswer, LoginFlow, LoginOutput, StartLogin
+from tth_types.providers import HarnessProviderConfigUpdate, HarnessProviderStatus
 
-__all__ = ["MANAGE_PROVIDER_LOGINS", "ProviderLogins"]
+__all__ = ["MANAGE_PROVIDER_LOGINS", "ProviderConfigs", "ProviderLogins"]
 
 # The Django permission, on the API user, to start, follow, answer and cancel
 # sign-ins and to sign a kind out. Credentials are installation-wide, so it is
@@ -38,3 +39,15 @@ class ProviderLogins(Protocol):
     ) -> AsyncIterator[LoginFlow | LoginOutput | None]: ...
 
     async def sign_out(self, kind: HarnessKind) -> bool: ...
+
+
+class ProviderConfigs(Protocol):
+    """Host-side provider configurations for ``tth-harness``."""
+
+    async def list(self) -> tuple[HarnessProviderStatus, ...]: ...
+
+    async def save(
+        self, provider: str, update: HarnessProviderConfigUpdate
+    ) -> HarnessProviderStatus: ...
+
+    async def delete(self, provider: str) -> HarnessProviderStatus: ...

@@ -1225,3 +1225,76 @@ async def test_x_goog_api_key_is_stripped_on_mcp_and_denied_on_general_egress(
     await proxy.requestheaders(egress)
     assert egress.response is not None and egress.response.status_code == 403
     assert json.loads(egress.response.content or b"")["error"] == "service_credentials_unsupported"
+
+
+async def test_provider_relay_route_is_restricted_to_tth_harness(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from talktoharnesses.gateway.routes import PROVIDER_RELAY_PORT
+
+    harness_proxy = PolicyGateway(
+        GatewayConfig(
+            revision=SandboxPolicyRevision(
+                ref=SandboxPolicyRef(id=uuid4(), revision=1),
+                policy=SandboxPolicy(project_root="/repo"),
+            ),
+            kind=HarnessKind.HARNESS,
+            seed="scope",
+            control_token="host-only",
+            split_token="split-only",
+            split_address="172.20.0.2",
+        )
+    )
+    req = flow(
+        "http://tth-gateway.invalid:8080/__tth/provider/openai/v1/models",
+        "GET",
+        Authorization="Bearer spoofed",
+        **{"X-Api-Key": "spoofed", "X-Goog-Api-Key": "spoofed"},
+    )
+    await harness_proxy.requestheaders(req)
+    assert req.response is None
+    assert req.request.host == "127.0.0.1"
+    assert req.request.port == PROVIDER_RELAY_PORT
+    assert "Authorization" not in req.request.headers
+    assert "X-Api-Key" not in req.request.headers
+    assert "X-Goog-Api-Key" not in req.request.headers
+
+    connect_ok = SimpleNamespace(
+        server=SimpleNamespace(
+            address=("127.0.0.1", PROVIDER_RELAY_PORT),
+            transport_protocol="tcp",
+            error=None,
+            sni=None,
+        )
+    )
+    harness_proxy.server_connect(connect_ok)  # type: ignore[arg-type]
+    assert connect_ok.server.error is None
+
+    other_proxy = PolicyGateway(
+        GatewayConfig(
+            revision=SandboxPolicyRevision(
+                ref=SandboxPolicyRef(id=uuid4(), revision=1),
+                policy=SandboxPolicy(project_root="/repo"),
+            ),
+            kind=HarnessKind.CLAUDE,
+            seed="scope",
+            control_token="host-only",
+            split_token="split-only",
+            split_address="172.20.0.2",
+            api_keys={"ANTHROPIC_API_KEY": "k"},
+        )
+    )
+    denied = flow("http://tth-gateway.invalid:8080/__tth/provider/openai/v1/models", "GET")
+    await other_proxy.requestheaders(denied)
+    assert denied.response is not None and denied.response.status_code == 403
+
+    connect_denied = SimpleNamespace(
+        server=SimpleNamespace(
+            address=("127.0.0.1", PROVIDER_RELAY_PORT),
+            transport_protocol="tcp",
+            error=None,
+            sni=None,
+        )
+    )
+    other_proxy.server_connect(connect_denied)  # type: ignore[arg-type]
+    assert connect_denied.server.error is not None

@@ -902,6 +902,7 @@ def test_credentialed_kinds_follow_the_proxy_environment(tmp_path: Path) -> None
         # Optional by default.
         HarnessKind.OPENCODE,
         HarnessKind.MUSE,
+        HarnessKind.HARNESS,
     ]
     with pytest.raises(ValueError):
         credentialed_kinds({**environ, "TTH_SPLIT_PORT_CLAUDE": "not-a-port"})
@@ -1063,7 +1064,9 @@ def test_optional_credential_kinds_start_without_one(tmp_path: Path) -> None:
     assert config.host_credentials(HarnessKind.OPENCODE, environ).problem() is None
     assert config.host_credentials(HarnessKind.CLAUDE, environ).problem() is not None
     assert credentialed_kinds(environ) == [
-        kind for kind in HarnessKind if kind in {HarnessKind.OPENCODE, HarnessKind.MUSE}
+        kind
+        for kind in HarnessKind
+        if kind in {HarnessKind.OPENCODE, HarnessKind.MUSE, HarnessKind.HARNESS}
     ]
     # A configured login that is gone still fails rather than starting without it.
     gone = {**environ, "TTH_SANDBOX_OPENCODE_AUTH_FILE": str(tmp_path / "gone.json")}
@@ -1087,9 +1090,10 @@ def test_opencode_starts_without_a_credential_unless_the_operator_says_otherwise
     environ = {"HOME": str(tmp_path)}
 
     assert SandboxConfig.from_env(environ).credential_optional == {HarnessKind.OPENCODE}
-    assert credentialed_kinds(environ) == [HarnessKind.OPENCODE]
+    assert credentialed_kinds(environ) == [HarnessKind.OPENCODE, HarnessKind.HARNESS]
     blank = {**environ, "TTH_SANDBOX_CREDENTIAL_OPTIONAL": ""}
     assert SandboxConfig.from_env(blank).credential_optional == frozenset()
+    assert credentialed_kinds(blank) == [HarnessKind.HARNESS]
 
 
 @pytest.mark.parametrize("network", [None, "tth"])

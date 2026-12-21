@@ -1,0 +1,17 @@
+{
+  "adapter_version": "2026.8.5",
+  "floor": {
+    "version": "0.1.0",
+    "platforms": ["linux"],
+    "capabilities": {
+      "supports_resume": true,
+      "supports_interrupt": true,
+      "supports_steer": true,
+      "supports_multi_interaction": true,
+      "supports_nested_activity": false,
+      "supports_mcp_servers": true
+    },
+    "notes": "Built-in multi-provider coding-agent and model harness. Routes local providers (llama.cpp) and cloud providers (OpenAI, Anthropic, Google Gemini, Groq, OpenRouter) through the host provider relay so neither credentials nor host URLs enter the sandbox. Supports code mode (file/search/shell/MCP tools with pre-execution command guard and approvals) and model mode (tool-less inference)."
+  },
+  "latest_verified": null
+}
