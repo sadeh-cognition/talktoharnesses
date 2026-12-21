@@ -24,7 +24,8 @@ import tarfile
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, cast
 
-from tth_types.enums import HarnessKind
+from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.errors import DomainError
 
 from talktoharnesses.remote import docker_ops
 from talktoharnesses.remote.managed_logins import MAX_LOGIN_BYTES
@@ -201,6 +202,12 @@ class DockerLoginContainers:
         """
         from docker.errors import DockerException
 
+        if kind not in AUTH_FILE_DEFAULTS:
+            raise DomainError(
+                ErrorCode.INVALID_STATE,
+                f"{kind.value} does not support native CLI sign-ins",
+                details={"kind": kind.value},
+            )
         client = self._client(kind)
         image = self._image(client, kind)
         command = [
@@ -243,6 +250,8 @@ class DockerLoginContainers:
         building when ``kind``'s split image is not present locally."""
         from docker.errors import DockerException
 
+        if kind not in AUTH_FILE_DEFAULTS:
+            return False
         client = self._client(kind)
         image = self._existing_image(client, kind)
         if image is None:

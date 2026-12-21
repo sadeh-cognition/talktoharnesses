@@ -401,3 +401,179 @@ async def test_clean_exit_with_empty_post_steer_iteration_drops_unanswered_steer
 
     assert [m.role for m in messages] == ["system", "user", "assistant"]
     assert messages[-1].content == "first answer"
+
+
+@pytest.mark.asyncio
+async def test_resume_repairs_crashed_mid_turn_transcript_ending_on_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tth_types.adapter import ResumeSessionRequest, TurnRequest
+    from tth_types.enums import HarnessKind
+    from tth_types.harness import HarnessCapabilities, HarnessConfiguration, LaunchSnapshot
+
+    from tth_harness.agent.session_store import SESSIONS_DIR_ENV, save_session
+    from tth_harness.harness.adapter import TthHarnessAdapter
+    from tth_harness.providers.base import ToolCall
+
+    monkeypatch.setenv(SESSIONS_DIR_ENV, str(tmp_path / "sessions"))
+    native_id = "crashed-mid-turn"
+    # Simulate a crash right after on_save() persisted a tool call + partial results.
+    save_session(
+        native_id,
+        model="openai/gpt-4.1-mini",
+        mode="code",
+        messages=[
+            ChatMessage(role="system", content="sys"),
+            ChatMessage(role="user", content="first"),
+            ChatMessage(
+                role="assistant",
+                content="",
+                tool_calls=(
+                    ToolCall(id="call_1", name="read_file", arguments={"path": "a.txt"}),
+                    ToolCall(id="call_2", name="read_file", arguments={"path": "b.txt"}),
+                ),
+            ),
+            ChatMessage(
+                role="tool",
+                content="contents of a",
+                tool_call_id="call_1",
+                name="read_file",
+            ),
+        ],
+    )
+
+    seen_roles: list[list[str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen_roles.append([m["role"] for m in body["messages"]])
+        return httpx.Response(
+            200,
+            content=_sse(
+                {
+                    "model": "gpt-4.1-mini",
+                    "choices": [{"delta": {"content": "recovered"}, "finish_reason": "stop"}],
+                }
+            ),
+        )
+
+    adapter = TthHarnessAdapter(
+        gateway_base="http://tth-gateway.invalid:8080/__tth/provider",
+        transport=httpx.MockTransport(handler),
+    )
+    config = HarnessConfiguration(
+        kind=HarnessKind.HARNESS,
+        working_directory=str(tmp_path),
+        model="openai/gpt-4.1-mini",
+        mode="code",
+        yolo=True,
+    )
+    launch = LaunchSnapshot(
+        resolved_executable=None,
+        harness_version="0.1.0",
+        working_directory=str(tmp_path),
+        workspace_roots=(str(tmp_path),),
+        model="openai/gpt-4.1-mini",
+        mode="code",
+        adapter_version="2026.8.5",
+        capabilities=HarnessCapabilities(kind=HarnessKind.HARNESS, version="0.1.0"),
+    )
+    session = await adapter.resume(
+        ResumeSessionRequest(
+            conversation_id=uuid4(),
+            binding_id=uuid4(),
+            configuration=config,
+            native_session_id=native_id,
+            launch=launch,
+        )
+    )
+    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="continue"))
+    active = adapter._sessions[session.binding_id]
+    assert active.turn_task is not None
+    await active.turn_task
+    await adapter.close(session)
+
+    # Resumed turn fills in missing call_2 tool result and closes the tool sequence
+    # with an assistant message before appending the new user prompt.
+    assert seen_roles == [["system", "user", "assistant", "tool", "tool", "assistant", "user"]]
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_steer_after_tool_does_not_emit_bare_tool_to_user(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
+    provider = OpenAICompatProvider(
+        HARNESS_PROVIDER_DEFINITIONS["openai"],
+        "http://tth-gateway.invalid:8080/__tth/provider",
+    )
+    steer_queue: asyncio.Queue[str] = asyncio.Queue()
+    seen_roles: list[list[str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen_roles.append([m["role"] for m in body["messages"]])
+        if len(seen_roles) == 1:
+            steer_queue.put_nowait("focus on b.txt instead")
+            return httpx.Response(
+                200,
+                content=_sse(
+                    {
+                        "model": "gpt-4.1-mini",
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_1",
+                                            "function": {
+                                                "name": "read_file",
+                                                "arguments": json.dumps({"path": "a.txt"}),
+                                            },
+                                        }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                    }
+                ),
+            )
+        return httpx.Response(
+            200,
+            content=_sse(
+                {
+                    "model": "gpt-4.1-mini",
+                    "choices": [{"delta": {"content": "handled steer"}, "finish_reason": "stop"}],
+                }
+            ),
+        )
+
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=True,
+        request_interaction=lambda _p: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await run_turn(
+            client=client,
+            provider=provider,
+            raw_model="gpt-4.1-mini",
+            mode="code",
+            effort=None,
+            service_tier=None,
+            turn_id=uuid4(),
+            prompt="read a.txt",
+            messages=[],
+            working_directory=tmp_path,
+            tool_executor=executor,
+            mcp_bridge=None,
+            steer_queue=steer_queue,
+            emit=lambda _ev: None,
+            on_save=lambda: None,
+        )
+
+    assert len(seen_roles) == 2
+    assert seen_roles[1] == ["system", "user", "assistant", "tool", "assistant", "user"]

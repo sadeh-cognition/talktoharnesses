@@ -13,6 +13,7 @@ from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 from tth_types.harness import HarnessModelInfo
 from tth_types.providers import HarnessProviderDefinition
+from tth_types.usage import input_with_cache_reads
 
 from tth_harness.providers.base import (
     ChatMessage,
@@ -23,6 +24,8 @@ from tth_harness.providers.base import (
     ToolCall,
     ToolDefinition,
     UsageDelta,
+    int_or_none,
+    parse_tool_arguments,
     raise_for_provider_http_error,
     raise_for_provider_stream_error,
 )
@@ -213,14 +216,16 @@ class AnthropicProvider:
                                 resolved_model = message["model"]
                             usage = message.get("usage")
                             if isinstance(usage, dict):
-                                uncached = _int(usage.get("input_tokens")) or 0
-                                cache_read = _int(usage.get("cache_read_input_tokens")) or 0
-                                cache_create = _int(usage.get("cache_creation_input_tokens")) or 0
-                                input_tokens = uncached + cache_read + cache_create
-                                cached_input_tokens = cache_read if cache_read > 0 else None
-                                output_tokens = _int(usage.get("output_tokens"))
+                                cached_input_tokens = int_or_none(
+                                    usage.get("cache_read_input_tokens")
+                                )
+                                input_tokens = input_with_cache_reads(
+                                    usage.get("input_tokens"),
+                                    cached_input_tokens,
+                                )
+                                output_tokens = int_or_none(usage.get("output_tokens"))
                     elif event_type == "content_block_start":
-                        index = _int(event.get("index"))
+                        index = int_or_none(event.get("index"))
                         block = event.get("content_block")
                         if (
                             index is not None
@@ -233,7 +238,7 @@ class AnthropicProvider:
                                 "input_json": "",
                             }
                     elif event_type == "content_block_delta":
-                        index = _int(event.get("index"))
+                        index = int_or_none(event.get("index"))
                         delta = event.get("delta")
                         if not isinstance(delta, dict):
                             continue
@@ -256,7 +261,7 @@ class AnthropicProvider:
                             finish_reason = delta["stop_reason"]
                         usage = event.get("usage")
                         if isinstance(usage, dict):
-                            out = _int(usage.get("output_tokens"))
+                            out = int_or_none(usage.get("output_tokens"))
                             if out is not None:
                                 output_tokens = out
         except httpx.HTTPError as exc:
@@ -266,7 +271,11 @@ class AnthropicProvider:
                 details={"provider": self.id},
             ) from exc
 
-        if input_tokens is not None or output_tokens is not None:
+        if (
+            input_tokens is not None
+            or output_tokens is not None
+            or cached_input_tokens is not None
+        ):
             yield UsageDelta(
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
@@ -279,18 +288,7 @@ class AnthropicProvider:
             entry = blocks[idx]
             if not entry["name"]:
                 continue
-            raw_json = entry["input_json"].strip()
-            parse_error: str | None = None
-            args: dict[str, Any] = {}
-            if raw_json:
-                try:
-                    parsed = json.loads(raw_json)
-                    if isinstance(parsed, dict):
-                        args = parsed
-                    else:
-                        parse_error = "Tool arguments must be a JSON object."
-                except json.JSONDecodeError as exc:
-                    parse_error = f"Invalid JSON tool arguments: {exc.msg}"
+            args, parse_error = parse_tool_arguments(entry["input_json"])
             tool_calls.append(
                 ToolCall(
                     id=entry["id"],
@@ -304,7 +302,3 @@ class AnthropicProvider:
             finish_reason=finish_reason,
             model=resolved_model,
         )
-
-
-def _int(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None

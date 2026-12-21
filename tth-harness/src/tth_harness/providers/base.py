@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, Protocol
@@ -47,6 +48,25 @@ def raise_for_provider_stream_error(
         err_msg = str(error or f"{label} stream error")
     code = provider_failure_code(err_msg, detail=error)
     raise ProviderError(code, f"{label} stream error ({err_type}): {err_msg}")
+
+
+def int_or_none(value: object) -> int | None:
+    """Return ``value`` as an ``int`` if it is a non-boolean integer, else ``None``."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def parse_tool_arguments(raw: str) -> tuple[dict[str, Any], str | None]:
+    """Decode a streamed JSON object of tool arguments, returning ``(args, error)``."""
+    stripped = raw.strip()
+    if not stripped:
+        return {}, None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        return {}, f"Invalid JSON tool arguments: {exc.msg}"
+    if not isinstance(parsed, dict):
+        return {}, "Tool arguments must be a JSON object."
+    return parsed, None
 
 
 @dataclass(frozen=True, slots=True)

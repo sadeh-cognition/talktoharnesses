@@ -56,6 +56,61 @@ def code_mode_system_prompt(working_directory: Path) -> str:
     )
 
 
+def repair_transcript(
+    messages: list[ChatMessage],
+    *,
+    closing_note: str,
+    pending_tool_calls: Sequence[ToolCall] = (),
+    turn_start: int = 0,
+    committed_any_step: bool = True,
+) -> None:
+    """Keep ``messages`` protocol-valid on turn exit and after reloading persisted state."""
+    for tc in pending_tool_calls:
+        messages.append(
+            ChatMessage(
+                role="tool",
+                content=closing_note,
+                tool_call_id=tc.id,
+                name=tc.name,
+            )
+        )
+    if not committed_any_step:
+        del messages[turn_start:]
+        return
+    # Drop any trailing unanswered user message (e.g. a steer whose provider
+    # call failed or returned an empty completion, or a crash before any reply).
+    while len(messages) > turn_start and messages[-1].role == "user":
+        messages.pop()
+    # Close any trailing assistant(tool_calls=...) whose tool results were only
+    # partially persisted (e.g. after a mid-turn crash before session resume).
+    tail = len(messages)
+    fulfilled_ids: set[str] = set()
+    while tail > turn_start and messages[tail - 1].role == "tool":
+        tool_call_id = messages[tail - 1].tool_call_id
+        if tool_call_id:
+            fulfilled_ids.add(tool_call_id)
+        tail -= 1
+    if (
+        tail > turn_start
+        and messages[tail - 1].role == "assistant"
+        and messages[tail - 1].tool_calls
+    ):
+        for tc in messages[tail - 1].tool_calls:
+            if tc.id not in fulfilled_ids:
+                messages.append(
+                    ChatMessage(
+                        role="tool",
+                        content=closing_note,
+                        tool_call_id=tc.id,
+                        name=tc.name,
+                    )
+                )
+    # Strict role-alternation providers (llama.cpp Jinja templates, Gemini)
+    # reject a ``tool`` message followed directly by a new ``user`` turn.
+    if len(messages) > turn_start and messages[-1].role == "tool":
+        messages.append(ChatMessage(role="assistant", content=closing_note))
+
+
 async def run_turn(
     *,
     client: httpx.AsyncClient,
@@ -129,28 +184,14 @@ async def run_turn(
 
     def finalize_transcript(closing_note: str) -> None:
         """Keep ``messages`` protocol-valid at every turn exit."""
-        if pending_tool_calls:
-            for tc in pending_tool_calls:
-                messages.append(
-                    ChatMessage(
-                        role="tool",
-                        content=closing_note,
-                        tool_call_id=tc.id,
-                        name=tc.name,
-                    )
-                )
-            pending_tool_calls.clear()
-        if not committed_any_step:
-            del messages[turn_start:]
-            return
-        # Drop any trailing unanswered user message (e.g. a steer whose provider
-        # call failed or returned an empty completion).
-        while len(messages) > turn_start and messages[-1].role == "user":
-            messages.pop()
-        # Strict role-alternation providers (llama.cpp Jinja templates, Gemini)
-        # reject a ``tool`` message followed directly by a new ``user`` turn.
-        if len(messages) > turn_start and messages[-1].role == "tool":
-            messages.append(ChatMessage(role="assistant", content=closing_note))
+        repair_transcript(
+            messages,
+            closing_note=closing_note,
+            pending_tool_calls=pending_tool_calls,
+            turn_start=turn_start,
+            committed_any_step=committed_any_step,
+        )
+        pending_tool_calls.clear()
 
     try:
         max_steps = MAX_TOOL_ITERATIONS if mode == "code" else 1
@@ -249,6 +290,13 @@ async def run_turn(
             on_save()
             steered = _drain_steer_queue(steer_queue)
             if steered:
+                if messages and messages[-1].role == "tool":
+                    messages.append(
+                        ChatMessage(
+                            role="assistant",
+                            content="Acknowledging tool results before handling user update.",
+                        )
+                    )
                 messages.append(ChatMessage(role="user", content=steered))
 
         if not completed_cleanly:

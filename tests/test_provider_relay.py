@@ -434,3 +434,34 @@ async def test_provider_relay_masks_upstream_error_bodies(tmp_path: Path) -> Non
     assert json.loads(body) == {"error": "provider_request_failed", "status": 401}
     assert b"sk-host-secret" not in body
     assert "x-api-key" not in headers
+
+
+@pytest.mark.asyncio
+async def test_harness_kind_is_rejected_by_managed_logins_and_login_flows(
+    tmp_path: Path,
+) -> None:
+    from tth_types.enums import ErrorCode, HarnessKind
+    from tth_types.errors import DomainError
+    from tth_types.logins import StartLogin
+
+    from talktoharnesses.remote.login_containers import DockerLoginContainers
+    from talktoharnesses.remote.login_flows import LoginFlows
+
+    config = _sandbox_config(tmp_path)
+    assert config.managed_logins_for(HarnessKind.HARNESS, {}) is None
+
+    containers = DockerLoginContainers(
+        config,
+        client_factory=lambda _kind: (_ for _ in ()).throw(
+            AssertionError("docker should not be called")
+        ),
+    )
+    flows = LoginFlows(config, containers, environ={})
+    with pytest.raises(DomainError) as exc_info:
+        await flows.begin(HarnessKind.HARNESS, StartLogin())
+    assert exc_info.value.code is ErrorCode.INVALID_STATE
+
+    with pytest.raises(DomainError) as open_exc:
+        containers.open(HarnessKind.HARNESS, columns=80, rows=24)
+    assert open_exc.value.code is ErrorCode.INVALID_STATE
+    assert containers.logout(HarnessKind.HARNESS, b"{}") is False

@@ -34,7 +34,7 @@ from tth_types.harness import (
     WorkspaceGrant,
 )
 
-from tth_harness.agent.loop import run_turn
+from tth_harness.agent.loop import repair_transcript, run_turn
 from tth_harness.agent.mcp_bridge import McpBridge
 from tth_harness.agent.session_store import load_session, save_session
 from tth_harness.agent.tools import ToolExecutor
@@ -167,7 +167,9 @@ class TthHarnessAdapter:
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
         mode = normalize_mode(request.configuration.mode)
         stored = load_session(request.native_session_id)
-        messages = list(stored.messages) if stored is not None else []
+        messages: list[ChatMessage] = list(stored.messages) if stored is not None else []
+        if messages:
+            repair_transcript(messages, closing_note="Previous turn ended unexpectedly.")
         session_model = (
             request.session_model
             or (stored.model if stored is not None else None)

@@ -27,6 +27,8 @@ from tth_harness.providers.base import (
     ToolCall,
     ToolDefinition,
     UsageDelta,
+    int_or_none,
+    parse_tool_arguments,
     raise_for_provider_http_error,
     raise_for_provider_stream_error,
 )
@@ -115,19 +117,6 @@ def _format_openai_tools(tools: Sequence[ToolDefinition]) -> list[dict[str, Any]
         }
         for tool in tools
     ]
-
-
-def _parse_tool_arguments(raw: str) -> tuple[dict[str, Any], str | None]:
-    stripped = raw.strip()
-    if not stripped:
-        return {}, None
-    try:
-        parsed = json.loads(stripped)
-    except json.JSONDecodeError as exc:
-        return {}, f"Invalid JSON tool arguments: {exc.msg}"
-    if not isinstance(parsed, dict):
-        return {}, "Tool arguments must be a JSON object."
-    return parsed, None
 
 
 class OpenAICompatProvider:
@@ -377,7 +366,7 @@ class OpenAICompatProvider:
             slot = tool_buffers[idx]
             if not slot["name"]:
                 continue
-            args, parse_error = _parse_tool_arguments(slot["arguments"])
+            args, parse_error = parse_tool_arguments(slot["arguments"])
             assembled.append(
                 ToolCall(
                     id=slot["id"] or f"call_{uuid4().hex[:12]}",
@@ -393,20 +382,16 @@ class OpenAICompatProvider:
         )
 
 
-def _int_or_none(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
 def _usage_from_openai(usage: dict[str, Any], timings: object) -> UsageDelta:
-    input_tokens = _int_or_none(usage.get("prompt_tokens"))
-    output_tokens = _int_or_none(usage.get("completion_tokens"))
-    total_tokens = _int_or_none(usage.get("total_tokens"))
+    input_tokens = int_or_none(usage.get("prompt_tokens"))
+    output_tokens = int_or_none(usage.get("completion_tokens"))
+    total_tokens = int_or_none(usage.get("total_tokens"))
     cached: int | None = None
     details = usage.get("prompt_tokens_details")
     if isinstance(details, dict):
-        cached = _int_or_none(details.get("cached_tokens"))
+        cached = int_or_none(details.get("cached_tokens"))
     if cached is None and isinstance(timings, dict):
-        cached = _int_or_none(timings.get("cache_n"))
+        cached = int_or_none(timings.get("cache_n"))
     return UsageDelta(
         input_tokens=input_tokens,
         output_tokens=output_tokens,

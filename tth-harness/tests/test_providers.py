@@ -448,3 +448,131 @@ async def test_run_turn_classifies_provider_failures_with_canonical_codes(
     failed = [ev for ev in events if isinstance(ev, TurnFailedPayload)]
     assert len(failed) == 1
     assert failed[0].error_code == expected_code
+
+
+@pytest.mark.asyncio
+async def test_anthropic_usage_follows_input_with_cache_reads_and_preserves_zero_cache_reads(
+    tmp_path: Path,
+) -> None:
+    from tth_types.events import UsageUpdatedPayload
+
+    from tth_harness.agent.tools import ToolExecutor
+
+    provider = AnthropicProvider(
+        HARNESS_PROVIDER_DEFINITIONS["anthropic"],
+        "http://tth-gateway.invalid:8080/__tth/provider",
+    )
+
+    # 1. cache_creation_input_tokens is not added to input_tokens, and omitted
+    #    input_tokens stays None instead of being fabricated from cache reads.
+    sse_with_creation = (
+        b'data: {"type":"message_start","message":{"model":"claude-sonnet-4-5",'
+        b'"usage":{"input_tokens":40,"cache_read_input_tokens":10,'
+        b'"cache_creation_input_tokens":99,"output_tokens":0}}}\n\n'
+        b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+        b'"usage":{"output_tokens":5}}\n\n'
+    )
+    sse_omitted_input = (
+        b'data: {"type":"message_start","message":{"model":"claude-sonnet-4-5",'
+        b'"usage":{"cache_read_input_tokens":10,"output_tokens":0}}}\n\n'
+        b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+        b'"usage":{"output_tokens":7}}\n\n'
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=sse_with_creation))
+    ) as client:
+        events_1 = [
+            ev
+            async for ev in provider.stream_completion(
+                client,
+                model="claude-sonnet-4-5",
+                messages=[ChatMessage(role="user", content="hi")],
+                tools=[],
+            )
+        ]
+    usage_1 = next(ev for ev in events_1 if isinstance(ev, UsageDelta))
+    assert usage_1.input_tokens == 50
+    assert usage_1.cached_input_tokens == 10
+    assert usage_1.output_tokens == 5
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=sse_omitted_input))
+    ) as client:
+        events_2 = [
+            ev
+            async for ev in provider.stream_completion(
+                client,
+                model="claude-sonnet-4-5",
+                messages=[ChatMessage(role="user", content="hi")],
+                tools=[],
+            )
+        ]
+    usage_2 = next(ev for ev in events_2 if isinstance(ev, UsageDelta))
+    assert usage_2.input_tokens is None
+    assert usage_2.cached_input_tokens == 10
+    assert usage_2.output_tokens == 7
+
+    # 2. Multi-step turn where step 1 has cache_read_input_tokens=0 and step 2 has 100:
+    #    TurnUsage must retain cached_input_tokens=100 across the whole turn.
+    (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
+    step_calls = 0
+
+    def multi_step_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal step_calls
+        step_calls += 1
+        if step_calls == 1:
+            return httpx.Response(
+                200,
+                content=(
+                    b'data: {"type":"message_start","message":{"model":"claude-sonnet-4-5",'
+                    b'"usage":{"input_tokens":20,"cache_read_input_tokens":0,"output_tokens":0}}}\n\n'
+                    b'data: {"type":"content_block_start","index":0,'
+                    b'"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file"}}\n\n'
+                    b'data: {"type":"content_block_delta","index":0,'
+                    b'"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":\\"a.txt\\"}"}}\n\n'
+                    b'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},'
+                    b'"usage":{"output_tokens":10}}\n\n'
+                ),
+            )
+        return httpx.Response(
+            200,
+            content=(
+                b'data: {"type":"message_start","message":{"model":"claude-sonnet-4-5",'
+                b'"usage":{"input_tokens":30,"cache_read_input_tokens":100,"output_tokens":0}}}\n\n'
+                b'data: {"type":"content_block_delta","index":0,'
+                b'"delta":{"type":"text_delta","text":"done"}}\n\n'
+                b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+                b'"usage":{"output_tokens":12}}\n\n'
+            ),
+        )
+
+    turn_events: list[object] = []
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=None,
+        yolo=True,
+        request_interaction=lambda _p: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(multi_step_handler)) as client:
+        await run_turn(
+            client=client,
+            provider=provider,
+            raw_model="claude-sonnet-4-5",
+            mode="code",
+            effort=None,
+            service_tier=None,
+            turn_id=uuid4(),
+            prompt="read a.txt",
+            messages=[],
+            working_directory=tmp_path,
+            tool_executor=executor,
+            mcp_bridge=None,
+            steer_queue=asyncio.Queue(),
+            emit=turn_events.append,
+            on_save=lambda: None,
+        )
+    usage_events = [ev for ev in turn_events if isinstance(ev, UsageUpdatedPayload)]
+    assert usage_events[-1].input_tokens == 150
+    assert usage_events[-1].cached_input_tokens == 100
+    assert usage_events[-1].output_tokens == 22

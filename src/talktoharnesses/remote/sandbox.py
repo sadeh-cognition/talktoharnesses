@@ -320,11 +320,12 @@ class SandboxConfig(BaseModel):
         self, kind: HarnessKind, environ: Mapping[str, str]
     ) -> ManagedLogins | None:
         """The managed logins that a sign-in of ``kind`` would take effect in, or
-        ``None`` when this host keeps none, fixes ``kind``'s login file, or
-        overrides it with an API key."""
+        ``None`` when this host keeps none, ``kind`` has no native login file,
+        fixes ``kind``'s login file, or overrides it with an API key."""
         managed = self.managed_logins()
         if (
             managed is None
+            or kind not in sandbox_auth.AUTH_FILE_DEFAULTS
             or self.login_file_configured(kind, environ)
             or bool(self.host_credentials(kind, environ).api_keys)
         ):
