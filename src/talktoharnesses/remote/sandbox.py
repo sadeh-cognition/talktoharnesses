@@ -11,6 +11,7 @@ running when the proxy shuts down.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import os
 import re
@@ -583,7 +584,10 @@ class SandboxManager:
                 self._endpoints.pop(kind, None)
             task = self._prepare_tasks.get(kind)
             if task is None or task.done():
-                task = asyncio.create_task(self._prepare(kind))
+                # A fresh context: the request that starts it is answered long
+                # before it ends, and asgiref would run its store calls on
+                # that request's thread, which is gone by then.
+                task = asyncio.create_task(self._prepare(kind), context=contextvars.Context())
                 # Nobody may await it (a caller that started it and left):
                 # retrieving the outcome keeps a failure from being reported
                 # as never retrieved; status() reads it from the task.

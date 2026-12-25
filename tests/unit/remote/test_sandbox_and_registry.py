@@ -18,6 +18,7 @@ from typing import Any
 
 import httpx
 import pytest
+from asgiref.sync import async_to_sync, sync_to_async
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.sandbox import SandboxStatus
@@ -290,6 +291,38 @@ async def test_start_preparing_returns_at_once_and_status_follows_it(
     # Both starts and the endpoint shared one preparation.
     assert prepares == 1
     assert await manager.status(HarnessKind.GROK) == SandboxStatus(state="ready")
+
+
+async def test_a_preparation_outlives_the_request_that_started_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Behind a synchronous middleware (OpenTelemetry's), a request's database
+    calls run on a thread that is gone once it is answered; the preparation it
+    started still records the sandbox."""
+
+    class DatabaseStore(FakeStore):
+        async def upsert(self, record: SandboxRecordData) -> None:
+            await sync_to_async(lambda: None, thread_sensitive=True)()
+            await super().upsert(record)
+
+    store = DatabaseStore()
+    manager, _ = _spawnable_manager(monkeypatch, store=store)
+    release = asyncio.Event()
+
+    async def slow_wait(kind: HarnessKind, base_url: str) -> None:
+        await release.wait()
+
+    monkeypatch.setattr(manager, "_wait_healthy", slow_wait)
+
+    def request() -> None:
+        async_to_sync(manager.start_preparing)(HarnessKind.GROK)
+
+    await sync_to_async(request, thread_sensitive=True)()
+    release.set()
+    await asyncio.wait({manager._prepare_tasks[HarnessKind.GROK]})
+
+    assert await manager.status(HarnessKind.GROK) == SandboxStatus(state="ready")
+    assert store.records[HarnessKind.GROK].status == "ready"
 
 
 async def test_status_reports_the_latest_preparations_failure_until_one_succeeds(
