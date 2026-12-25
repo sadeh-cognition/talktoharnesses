@@ -51,7 +51,7 @@ are accepted; `latest_verified` is advisory only.
 ## Codex
 
 - Adapter version: `2026.8.5`
-- Floor: SDK `0.169.0` + `openai-codex-cli-bin` `0.169.0` (exact) on linux
+- Floor: SDK `0.169.0` + `openai-codex-cli-bin` `0.169.0` (exact) on linux, win32
 - Latest verified: `codex-openai-codex-0.169.0` on linux
 - Models and efforts are discovered at probe from the installed CLI.
 - Modes: `read_only`, `workspace_write` and `full_access`, applied as the sandbox level.
@@ -69,7 +69,7 @@ are accepted; `latest_verified` is advisory only.
 ## Claude Code
 
 - Adapter version: `2026.8.5`
-- Floor: SDK `0.2.176` + CLI `>= 2.1.316` on linux
+- Floor: SDK `0.2.176` + CLI `>= 2.1.316` on linux, win32
 - Latest verified: `claude-agent-sdk-0.2.176-bundled-2.1.316` on linux
 - Models and efforts are discovered at probe from the installed CLI.
 - Modes: `default`, `acceptEdits` and `plan`, applied as the CLI's permission mode (`bypassPermissions` is `yolo`).
@@ -87,7 +87,7 @@ are accepted; `latest_verified` is advisory only.
 ## OpenCode
 
 - Adapter version: `2026.8.5`
-- Floor: CLI `>= 1.2.27` on linux
+- Floor: CLI `>= 1.2.27` on linux, win32
 - Latest verified: `opencode-1.19.5` on linux
 - Models and efforts are discovered at probe from the installed CLI.
 - Modes: the selectable primary agents `opencode agent list` reports, read at probe.
@@ -161,7 +161,7 @@ are accepted; `latest_verified` is advisory only.
 ## tth-harness
 
 - Adapter version: `2026.8.5`
-- Floor: CLI `>= 0.1.0` on linux
+- Floor: CLI `>= 0.1.0` on linux, win32
 - Latest verified: _none_
 - Models and efforts are discovered at probe from the installed CLI.
 - Modes: `code` (default, coding-agent tools and MCP) and `model` (tool-less inference).

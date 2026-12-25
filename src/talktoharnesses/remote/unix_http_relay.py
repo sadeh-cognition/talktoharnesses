@@ -34,12 +34,14 @@ __all__ = [
     "DROPPED_RESPONSE_HEADERS",
     "Message",
     "Receive",
+    "RelayServer",
     "Scope",
     "Send",
     "UnixRelayRegistry",
     "bind_unix_socket",
     "forward_http_request",
     "json_response",
+    "serve_in_thread",
 ]
 
 Scope = MutableMapping[str, Any]
@@ -238,9 +240,46 @@ class BaseHttpRelayApp:
             await client.aclose()
 
 
-class _Relay(NamedTuple):
+class RelayServer(NamedTuple):
+    """One relay app served from a daemon thread of this process."""
+
     thread: threading.Thread
     server: uvicorn.Server
+
+    @property
+    def running(self) -> bool:
+        return self.thread.is_alive()
+
+    def stop(self) -> None:
+        self.server.should_exit = True
+        self.thread.join(timeout=5)
+
+
+def serve_in_thread(sock: socket.socket, app: Any, *, name: str) -> RelayServer:
+    """Serve ``app`` on the listening ``sock``, closing the app's client at the end."""
+    import uvicorn
+
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            lifespan="off",
+            access_log=False,
+            log_level="warning",
+            timeout_keep_alive=30,
+        )
+    )
+
+    async def _serve() -> None:
+        try:
+            await server.serve(sockets=[sock])
+        finally:
+            aclose = getattr(app, "aclose", None)
+            if callable(aclose):
+                await aclose()
+
+    thread = threading.Thread(target=lambda: asyncio.run(_serve()), name=name, daemon=True)
+    thread.start()
+    return RelayServer(thread, server)
 
 
 class UnixRelayRegistry:
@@ -249,50 +288,24 @@ class UnixRelayRegistry:
     def __init__(self, *, socket_filename: str, thread_prefix: str) -> None:
         self._socket_filename = socket_filename
         self._thread_prefix = thread_prefix
-        self._relays: dict[Path, _Relay] = {}
+        self._relays: dict[Path, RelayServer] = {}
         self._lock = threading.Lock()
 
     def ensure(self, state: Path, app_factory: Callable[[], Any]) -> None:
-        import uvicorn
-
         resolved = state.resolve()
         with self._lock:
             running = self._relays.get(resolved)
-            if running is not None and running.thread.is_alive():
+            if running is not None and running.running:
                 return
             sock = bind_unix_socket(resolved / self._socket_filename)
-            app = app_factory()
-            server = uvicorn.Server(
-                uvicorn.Config(
-                    app,
-                    lifespan="off",
-                    access_log=False,
-                    log_level="warning",
-                    timeout_keep_alive=30,
-                )
+            self._relays[resolved] = serve_in_thread(
+                sock, app_factory(), name=f"{self._thread_prefix}-{resolved.name}"
             )
-
-            async def _serve() -> None:
-                try:
-                    await server.serve(sockets=[sock])
-                finally:
-                    aclose = getattr(app, "aclose", None)
-                    if callable(aclose):
-                        await aclose()
-
-            thread = threading.Thread(
-                target=lambda: asyncio.run(_serve()),
-                name=f"{self._thread_prefix}-{resolved.name}",
-                daemon=True,
-            )
-            thread.start()
-            self._relays[resolved] = _Relay(thread, server)
 
     def stop(self, state: Path) -> None:
         resolved = state.resolve()
         with self._lock:
             relay = self._relays.pop(resolved, None)
         if relay is not None:
-            relay.server.should_exit = True
-            relay.thread.join(timeout=5)
+            relay.stop()
         (resolved / self._socket_filename).unlink(missing_ok=True)

@@ -16,7 +16,7 @@ sources:
 
 # Runtime Isolation Decision
 
-Create one supervised SDK or process runtime per active conversation. Request handlers never own its lifetime. Disconnecting the last client does not interrupt work. The split service owns the native runtime; the proxy mirrors its lifecycle remotely. Managed Docker splits do not run as child harness processes of the Django proxy.
+Create one supervised SDK or process runtime per active conversation. Request handlers never own its lifetime. Disconnecting the last client does not interrupt work. The split service owns the native runtime; the proxy mirrors its lifecycle remotely. Managed Docker splits do not run as child harness processes of the Django proxy; on a host whose operator turned sandboxes off, splits do run as its child processes ([Hosts without sandboxes decision](hosts-without-sandboxes.md)).
 
 SQLite uses a single-supervisor profile. PostgreSQL may coordinate multiple workers through claims and leases without transferring a live stdio connection. No external broker is added.
 

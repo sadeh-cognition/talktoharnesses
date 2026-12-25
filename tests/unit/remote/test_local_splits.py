@@ -1,0 +1,521 @@
+"""Splits as plain local processes: started, reused, replaced and stopped for real.
+
+A stand-in ``tth_claude`` package serves instead of the real split, so these
+tests need no installation and run on every platform the mode supports.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import time
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import pytest
+import pytest_asyncio
+from tth_types.adapter import HarnessSession
+from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.errors import DomainError
+from tth_types.harness import HarnessConfiguration
+from tth_types.providers import HarnessProviderConfigUpdate
+
+from talktoharnesses.domain.models import SplitStreamCursor
+from talktoharnesses.remote import local_environment as environment_mod
+from talktoharnesses.remote import local_splits as local_mod
+from talktoharnesses.remote.adapter import RemoteHarnessAdapter
+from talktoharnesses.remote.local_environment import find_bash, local_environment
+from talktoharnesses.remote.local_splits import LocalSplits, sandbox_backend
+from talktoharnesses.remote.provider_configs import save_provider_config
+from talktoharnesses.remote.registry import build_remote_adapter_registry, running_local_adapter
+from talktoharnesses.remote.sandbox import SandboxConfig
+from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupFailed
+
+CLAUDE = HarnessKind.CLAUDE
+
+# Answers health with what the environment and the test's files tell it, and
+# keeps a child process, as a harness CLI would be.
+_APP = """
+import json, os, subprocess, sys
+from pathlib import Path
+
+STATE = Path(os.environ["FAKE_STATE"])
+if (STATE / "crash").exists():
+    print("the fake split cannot start")
+    sys.exit(3)
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+(STATE / "child").write_text(str(child.pid))
+(STATE / "environment").write_text(json.dumps(dict(os.environ)))
+
+
+async def application(scope, receive, send):
+    if scope["type"] == "lifespan":
+        while True:
+            message = await receive()
+            await send({"type": message["type"] + ".complete"})
+            if message["type"] == "lifespan.shutdown":
+                (STATE / "stopped").write_text("gracefully")
+                return
+    sessions = STATE / "sessions"
+    body = json.dumps({
+        "kind": "claude",
+        "sessions": int(sessions.read_text()) if sessions.exists() else 0,
+    }).encode()
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({"type": "http.response.body", "body": body})
+"""
+
+
+def _configuration(directory: Path) -> HarnessConfiguration:
+    return HarnessConfiguration(kind=CLAUDE, working_directory=str(directory))
+
+
+def _alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        listed = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, check=False
+        )
+        return str(pid) in listed.stdout
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # An orphan nobody has reaped yet is dead all the same.
+    stat = Path(f"/proc/{pid}/stat")
+    return not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+
+
+def _gone(pid: int) -> bool:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if not _alive(pid):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+@pytest.fixture
+def state(tmp_path: Path) -> Path:
+    path = tmp_path / "fake-state"
+    path.mkdir()
+    return path
+
+
+@pytest.fixture
+def environ(tmp_path: Path, state: Path) -> dict[str, str]:
+    package = tmp_path / "packages" / "tth_claude"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "asgi.py").write_text(_APP)
+    return {
+        **os.environ,
+        "PYTHONPATH": str(package.parent),
+        "FAKE_STATE": str(state),
+        "TTH_LOGIN_DIR": str(tmp_path / "logins"),
+        "TTH_LOCAL_ENV": "PYTHONPATH, FAKE_STATE",
+        "TTH_JWT_SIGNING_KEY": "proxy-secret",
+        "SOME_DATABASE_URL": "postgres://user:secret@db/app",
+        "ANTHROPIC_API_KEY": "sk-claude",
+        "OPENAI_API_KEY": "sk-codex",
+    }
+
+
+@pytest_asyncio.fixture
+async def splits(
+    tmp_path: Path, environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[LocalSplits]:
+    def installed(_self: LocalSplits, _kind: HarnessKind) -> None:
+        return None
+
+    def python(_self: LocalSplits, _kind: HarnessKind) -> Path:
+        return Path(sys.executable)
+
+    monkeypatch.setattr(LocalSplits, "_install", installed)
+    monkeypatch.setattr(LocalSplits, "_python", python)
+    local = LocalSplits(
+        SandboxConfig.from_env(environ), environ=environ, state_dir=tmp_path / "local"
+    )
+    yield local
+    await local.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_uses_share_one_process(splits: LocalSplits) -> None:
+    first, second = await asyncio.gather(splits.endpoint(CLAUDE), splits.endpoint(CLAUDE))
+
+    assert first == second == await splits.endpoint(CLAUDE)
+    assert first.base_url.startswith("http://127.0.0.1:")
+    assert first.token
+    assert first.loopback_alias is None
+    async with httpx.AsyncClient(trust_env=False) as client:
+        assert (await client.get(f"{first.base_url}/v1/health")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_split_inherits_the_session_but_no_secret_of_the_proxy(
+    splits: LocalSplits, state: Path
+) -> None:
+    endpoint = await splits.endpoint(CLAUDE)
+
+    seen: dict[str, str] = json.loads((state / "environment").read_text())
+    assert seen["TTH_SPLIT_TOKEN"] == endpoint.token
+    # Its own provider key, not another kind's.
+    assert seen["ANTHROPIC_API_KEY"] == "sk-claude"
+    assert "PATH" in {name.upper() for name in seen}
+    for secret in ("TTH_JWT_SIGNING_KEY", "SOME_DATABASE_URL", "OPENAI_API_KEY"):
+        assert secret not in seen
+
+
+@pytest.mark.asyncio
+async def test_a_killed_split_starts_again_at_the_same_endpoint(
+    splits: LocalSplits, state: Path
+) -> None:
+    before = await splits.endpoint(CLAUDE)
+    child = int((state / "child").read_text())
+    process = splits._splits[CLAUDE].process
+    assert process is not None
+    process.kill()
+    process.wait()
+    if sys.platform == "win32":
+        assert await asyncio.to_thread(_gone, child)
+    assert await splits.running_endpoint(CLAUDE) is None
+
+    # Adapters keep the endpoint they resolved, so it must not move.
+    assert await splits.endpoint(CLAUDE) == before
+
+
+@pytest.mark.asyncio
+async def test_shutdown_is_graceful_and_leaves_no_process(splits: LocalSplits, state: Path) -> None:
+    await splits.endpoint(CLAUDE)
+    process = splits._splits[CLAUDE].process
+    assert process is not None
+
+    await splits.shutdown()
+
+    assert (state / "stopped").read_text() == "gracefully"
+    assert process.poll() is not None
+    if sys.platform == "win32":
+        assert await asyncio.to_thread(_gone, int((state / "child").read_text()))
+    with pytest.raises(DomainError) as refused:
+        await splits.endpoint(CLAUDE)
+    assert refused.value.details["reason"] == "shutting_down"
+
+
+def test_a_split_ends_with_a_proxy_that_was_killed(
+    environ: dict[str, str], tmp_path: Path, state: Path
+) -> None:
+    script = f"""
+import asyncio, os, sys
+from pathlib import Path
+from talktoharnesses.remote.local_splits import LocalSplits
+from talktoharnesses.remote.sandbox import SandboxConfig
+from tth_types.enums import HarnessKind
+
+LocalSplits._install = lambda self, kind: None
+LocalSplits._python = lambda self, kind: Path(sys.executable)
+splits = LocalSplits(SandboxConfig.from_env(), state_dir=Path({str(tmp_path / "local")!r}))
+
+async def main():
+    await splits.endpoint(HarnessKind.CLAUDE)
+    print(splits._splits[HarnessKind.CLAUDE].process.pid, flush=True)
+    os._exit(9)
+
+asyncio.run(main())
+"""
+    proxy = subprocess.run(
+        [sys.executable, "-c", script],
+        env=environ,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proxy.returncode == 9, proxy.stderr
+
+    assert _gone(int(proxy.stdout))
+    assert (state / "stopped").read_text() == "gracefully"
+
+
+@pytest.mark.asyncio
+async def test_a_split_that_cannot_start_reports_its_output(
+    splits: LocalSplits, state: Path
+) -> None:
+    (state / "crash").touch()
+
+    with pytest.raises(DomainError) as failed:
+        await splits.endpoint(CLAUDE)
+
+    assert failed.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+    assert failed.value.details["reason"] == "exited"
+    assert "the fake split cannot start" in str(failed.value.details["output"])
+    # The next use tries again.
+    (state / "crash").unlink()
+    assert (await splits.endpoint(CLAUDE)).token
+
+
+@pytest.mark.asyncio
+async def test_stop_spares_a_split_with_sessions(
+    splits: LocalSplits, state: Path, tmp_path: Path
+) -> None:
+    configuration = _configuration(tmp_path)
+    assert not await splits.stop(configuration)
+    await splits.endpoint(CLAUDE)
+    (state / "sessions").write_text("1")
+    assert not await splits.stop(configuration)
+
+    (state / "sessions").write_text("0")
+    assert await splits.stop(configuration)
+    assert await splits.running_endpoint(CLAUDE) is None
+
+
+@pytest.mark.asyncio
+async def test_status_is_unsandboxed_and_reading_it_starts_nothing(
+    splits: LocalSplits, tmp_path: Path
+) -> None:
+    configuration = _configuration(tmp_path)
+    assert (await splits.status(configuration)).state == "unsandboxed"
+    assert await running_local_adapter(splits, configuration) is None
+    assert splits._splits == {}
+
+    assert (await splits.prepare(configuration)).state == "unsandboxed"
+    await splits.endpoint(CLAUDE)
+    assert await running_local_adapter(splits, configuration) is not None
+
+
+@pytest.mark.asyncio
+async def test_missing_sources_and_uv_name_the_fix(
+    tmp_path: Path, environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sources = tmp_path / "sources"
+    local = LocalSplits(
+        SandboxConfig.from_env(environ),
+        environ=environ,
+        state_dir=tmp_path / "local",
+        sources_dir=sources,
+    )
+    with pytest.raises(DomainError) as no_sources:
+        await local.endpoint(CLAUDE)
+    assert no_sources.value.details["reason"] == "sources_missing"
+    assert "TTH_LOCAL_SPLITS_DIR" in no_sources.value.message
+
+    (sources / "tth-claude").mkdir(parents=True)
+    (sources / "tth-claude" / "pyproject.toml").touch()
+
+    def nothing(_name: str) -> None:
+        return None
+
+    monkeypatch.setattr(local_mod.shutil, "which", nothing)
+    with pytest.raises(DomainError) as no_uv:
+        await local.endpoint(CLAUDE)
+    assert no_uv.value.details["reason"] == "uv_missing"
+
+
+@pytest.mark.asyncio
+async def test_credentials_are_the_clis_own_logins(
+    splits: LocalSplits, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(local_mod.Path, "home", lambda: tmp_path)
+    splits._environ = {"HOME": str(tmp_path), "TTH_SANDBOX_CLAUDE_AUTH_FILE": "/elsewhere"}
+    login = tmp_path / ".claude" / ".credentials.json"
+    login.parent.mkdir()
+    login.write_text(
+        json.dumps({"claudeAiOauth": {"accessToken": "a", "refreshToken": "r", "expiresAt": 1}})
+    )
+
+    statuses = {status.kind: status for status in await splits.credentials()}
+
+    assert statuses[CLAUDE].source == "host_login"
+    assert not statuses[CLAUDE].can_sign_in
+    assert statuses[HarnessKind.CODEX].state == "unauthenticated"
+
+
+@pytest.mark.asyncio
+async def test_only_the_built_in_harness_gets_the_provider_relay(
+    splits: LocalSplits, environ: dict[str, str], tmp_path: Path
+) -> None:
+    environ["TTH_LOCAL_BASH"] = sys.executable  # any file that exists
+    save_provider_config(
+        splits.provider_config,
+        "openai",
+        HarnessProviderConfigUpdate(api_key="sk-provider"),
+        {},
+    )
+    split = local_mod._Split()
+    harness = await asyncio.to_thread(splits._environment, HarnessKind.HARNESS, split)
+    claude = await asyncio.to_thread(splits._environment, CLAUDE, split)
+
+    assert "TTH_PROVIDER_GATEWAY_URL" not in claude
+    assert "sk-provider" not in harness.values()
+    assert harness["TTH_LOCAL_BASH"] == sys.executable
+    async with httpx.AsyncClient(trust_env=False) as client:
+        listed = await client.get(harness["TTH_PROVIDER_GATEWAY_URL"] + "/_providers")
+    assert "openai" in {provider["id"] for provider in listed.json()["providers"]}
+    status = {item.kind: item for item in await splits.credentials()}[HarnessKind.HARNESS]
+    assert (status.state, status.source) == ("authenticated", "managed_login")
+
+
+def test_windows_keeps_providers_in_one_place_whatever_home_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(local_mod.sys, "platform", "win32")
+    state = tmp_path / "local"
+    assert local_mod._provider_dir({"HOME": "/c/Users/someone"}, state) == str(state / "logins")
+    assert local_mod._provider_dir({}, state) == str(state / "logins")
+    assert local_mod._provider_dir({"TTH_LOGIN_DIR": "D:/logins"}, state) == "D:/logins"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [("", "docker"), ("docker", "docker"), (" None ", "none")]
+)
+def test_backend_defaults_to_docker(value: str, expected: str) -> None:
+    assert sandbox_backend({"TTH_SANDBOX_BACKEND": value}) == expected
+    assert sandbox_backend({}) == "docker"
+
+
+def test_an_unknown_backend_is_refused() -> None:
+    with pytest.raises(ValueError, match="TTH_SANDBOX_BACKEND"):
+        sandbox_backend({"TTH_SANDBOX_BACKEND": "off"})
+
+
+def test_the_proxys_virtual_environment_leaves_the_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    own = tmp_path / "venv" / ("Scripts" if sys.platform == "win32" else "bin")
+    monkeypatch.setattr(environment_mod.sys, "prefix", str(tmp_path / "venv"))
+    path = os.pathsep.join((str(own), str(tmp_path)))
+
+    assert local_environment({"PATH": path, "EMPTY": ""}, ("EMPTY",)) == {"PATH": str(tmp_path)}
+
+
+# ----------------------------------------------------------------------
+# Workspace setup
+# ----------------------------------------------------------------------
+
+needs_bash = pytest.mark.skipif(find_bash(os.environ) is None, reason="needs bash")
+
+
+def _project(tmp_path: Path, script: str) -> Path:
+    project = tmp_path / "project"
+    (project / ".tth").mkdir(parents=True)
+    (project / ".tth" / "setup.sh").write_text(script, newline="\n")
+    return project
+
+
+@needs_bash
+@pytest.mark.asyncio
+async def test_setup_runs_once_for_every_kind(splits: LocalSplits, tmp_path: Path) -> None:
+    project = _project(
+        tmp_path, 'echo "kind $TTH_HARNESS_KIND key ${TTH_JWT_SIGNING_KEY:-none}"\ntouch made\n'
+    )
+    started: list[str] = []
+
+    outcome = await splits.prepare_workspace(
+        CLAUDE, str(project), on_started=lambda event: started.append(event.setup_file)
+    )
+
+    assert outcome is not None and outcome.status == "succeeded"
+    assert "kind claude key none" in outcome.output_tail
+    assert started == [".tth/setup.sh"]
+    assert (project / "made").exists()
+    # Without sandboxes the kinds share one environment, so one setup does.
+    again = await splits.prepare_workspace(HarnessKind.CODEX, str(project))
+    assert again is not None and again.status == "skipped"
+
+
+@needs_bash
+@pytest.mark.asyncio
+async def test_failed_and_endless_setups_are_reported(splits: LocalSplits, tmp_path: Path) -> None:
+    project = _project(tmp_path, "echo broken\nexit 7\n")
+    with pytest.raises(WorkspaceSetupFailed) as failed:
+        await splits.prepare_workspace(CLAUDE, str(project))
+    assert (failed.value.exit_code, failed.value.output_tail.strip()) == (7, "broken")
+
+    (project / ".tth" / "setup.sh").write_text("sleep 60\n", newline="\n")
+    splits._workspace_preparation.timeout = 1.5
+    with pytest.raises(WorkspaceSetupFailed) as endless:
+        await splits.prepare_workspace(CLAUDE, str(project))
+    assert endless.value.reason == "timeout"
+
+
+@pytest.mark.asyncio
+async def test_setup_without_bash_names_the_fix(splits: LocalSplits, tmp_path: Path) -> None:
+    project = _project(tmp_path, "true\n")
+    splits._environ = {**splits._environ, "TTH_LOCAL_BASH": str(tmp_path / "no-bash")}
+    with pytest.raises(WorkspaceSetupFailed, match="TTH_LOCAL_BASH"):
+        await splits.prepare_workspace(CLAUDE, str(project))
+
+
+@pytest.mark.asyncio
+async def test_setup_can_be_switched_off(splits: LocalSplits, tmp_path: Path) -> None:
+    splits.config = splits.config.model_copy(update={"workspace_setup_enabled": False})
+    assert await splits.prepare_workspace(CLAUDE, str(_project(tmp_path, "exit 1\n"))) is None
+
+
+def test_windows_never_picks_the_bash_on_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``bash.exe`` on a Windows ``PATH`` is WSL's; Git's sits beside git."""
+    git = tmp_path / "Git" / "cmd" / "git.exe"
+    bash = tmp_path / "Git" / "bin" / "bash.exe"
+    for path in (git, bash):
+        path.parent.mkdir(parents=True)
+        path.touch()
+
+    found: Callable[[str], str] = {
+        "git": str(git),
+        "bash": "C:/Windows/System32/bash.exe",
+    }.__getitem__
+    monkeypatch.setattr(environment_mod.sys, "platform", "win32")
+    monkeypatch.setattr(environment_mod.shutil, "which", found)
+
+    assert find_bash({}) == str(bash)
+
+
+def test_an_agents_bash_on_windows_is_gits(
+    splits: LocalSplits, environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bash = Path(sys.executable)  # any file that exists
+    environ["TTH_LOCAL_BASH"] = str(bash)
+    split = local_mod._Split()
+    environ["PATH"] = "C:/Windows/System32"
+    monkeypatch.setattr(local_mod.sys, "platform", "win32")
+
+    path = splits._environment(CLAUDE, split)["PATH"]
+
+    assert path == os.pathsep.join([str(bash.parent), "C:/Windows/System32"])
+
+
+@pytest.mark.asyncio
+async def test_a_session_of_an_ended_split_is_gone_without_starting_another(
+    splits: LocalSplits, tmp_path: Path
+) -> None:
+    adapter = RemoteHarnessAdapter(CLAUDE, splits)
+    ids = {"conversation_id": uuid4(), "binding_id": uuid4()}
+    with pytest.raises(DomainError) as gone:
+        await adapter.reattach(
+            HarnessSession(kind=CLAUDE, native_session_id="n", **ids),
+            configuration=_configuration(tmp_path),
+            cursor=SplitStreamCursor(session_id=uuid4(), binding_id=ids["binding_id"], frame_id=1),
+        )
+    assert gone.value.code is ErrorCode.NOT_FOUND
+    assert splits._splits == {}
+
+
+@pytest.mark.asyncio
+async def test_the_registry_drives_every_kind_through_the_local_splits(
+    splits: LocalSplits,
+) -> None:
+    registry = build_remote_adapter_registry(splits)
+    assert registry.kinds() == frozenset(HarnessKind)
+    adapter = registry.create(CLAUDE)
+    assert isinstance(adapter, RemoteHarnessAdapter)
+    client = await adapter.client_for_split()
+    try:
+        assert client.headers["X-TTH-Split-Token"] == (await splits.endpoint(CLAUDE)).token
+    finally:
+        await client.aclose()

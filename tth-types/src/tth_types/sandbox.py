@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from pathlib import PurePosixPath
+from pathlib import PurePath, PurePosixPath, PureWindowsPath
 from typing import Literal, Self
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -193,8 +193,11 @@ class SandboxPolicy(PolicyModel):
     @field_validator("project_root")
     @classmethod
     def workspace_path(cls, value: str) -> str:
-        path = PurePosixPath(value)
-        if not path.is_absolute() or str(path) == "/" or ".." in path.parts:
+        # A Windows host's path too: a client there describes its projects with
+        # this type even where nothing enforces a policy. Sandboxes, which are
+        # Linux containers, only ever mount directories below their mount roots.
+        path: PurePath = PurePosixPath(value) if value.startswith("/") else PureWindowsPath(value)
+        if not path.is_absolute() or str(path) == path.anchor or ".." in path.parts:
             raise ValueError("Project root must be an absolute directory below root.")
         return str(path)
 

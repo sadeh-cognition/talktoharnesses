@@ -3,7 +3,8 @@
 The proxy ships this module's source into the kind's running split container
 as ``python3 -c <source> ...`` through ``docker exec`` (see
 ``sandbox_workspace``), so it must stay standard-library only and runnable on
-the sandbox base interpreter. It is also importable on the host for tests.
+the sandbox base interpreter. Without a sandbox (``TTH_SANDBOX_BACKEND=none``)
+the proxy runs the file itself, on Windows too, as its own user.
 
 Protocol with the proxy:
 
@@ -166,6 +167,17 @@ def setup_environment(environ: dict[str, str], *, kind: str) -> dict[str, str]:
     return result
 
 
+def host_environment(environ: dict[str, str], *, kind: str) -> dict[str, str]:
+    """The environment the setup script runs with outside a sandbox: all of
+    ``environ``, which the proxy has already reduced to the user's session."""
+    return {
+        **_ENV_DEFAULTS,
+        **environ,
+        "TTH_WORKSPACE_SETUP": "1",
+        "TTH_HARNESS_KIND": kind,
+    }
+
+
 def _emit(phase: str, **fields: object) -> None:
     sys.stderr.write(json.dumps({"phase": phase, **fields}) + "\n")
     sys.stderr.flush()
@@ -202,15 +214,31 @@ class _LockTimeout(Exception):
     pass
 
 
-def _flock_until(fd: int, deadline: float) -> None:
-    """Take an exclusive ``flock`` on ``fd``, polling until ``deadline``."""
-    # Unix-only; imported here so the proxy can import this module (to ship
-    # its source) on any host, including Windows.
+def _lock_now(fd: int) -> None:
+    """Take an exclusive lock on ``fd`` or raise ``BlockingIOError``."""
+    # Imported here, since each platform lacks the other's module and the
+    # proxy imports this one everywhere.
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EDEADLK):
+                raise BlockingIOError from exc
+            raise
+        return
     import fcntl
 
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _flock_until(fd: int, deadline: float) -> None:
+    """Take an exclusive lock on ``fd``, polling until ``deadline``."""
     while True:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock_now(fd)
             return
         except BlockingIOError:
             remaining = deadline - time.monotonic()
@@ -225,6 +253,10 @@ def _acquire_locks(
     """Hold the locks until exit; return whether the directory lock was taken."""
     handle = stack.enter_context((state_dir / LOCK_FILENAME).open("a+"))
     _flock_until(handle.fileno(), deadline)
+    if sys.platform == "win32":
+        # Windows cannot lock a directory. It needs no second lock either:
+        # without sandboxes every kind shares the directory's state above.
+        return True
     fd = os.open(working_directory, os.O_RDONLY)
     stack.callback(os.close, fd)
     try:
@@ -241,7 +273,8 @@ def run_script(
     *,
     state_dir: Path,
     timeout: float,
-    kind: str,
+    environment: dict[str, str],
+    bash: str = "/bin/bash",
 ) -> tuple[int | None, int]:
     """Run the setup script; returns ``(exit_code, duration_ms)``.
 
@@ -251,9 +284,9 @@ def run_script(
     started = time.monotonic()
     tee = _Tee(state_dir / LOG_FILENAME)
     process = subprocess.Popen(
-        ["/bin/bash", "-e", SETUP_FILE],
+        [bash, "-e", SETUP_FILE],
         cwd=working_directory,
-        env=setup_environment(dict(os.environ), kind=kind),
+        env=environment,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -334,8 +367,15 @@ def _terminate_group(process: subprocess.Popen[bytes]) -> None:
     The shell (``start_new_session`` made it the group leader) usually dies
     on SIGTERM at once while a child that ignores the signal keeps running,
     so the grace period and the kill are tracked on the whole group, never
-    on the shell alone.
+    on the shell alone. Windows has no such signal: the tree is killed.
     """
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False
+        )
+        process.kill()
+        process.wait()
+        return
     pgid = process.pid
     with contextlib.suppress(ProcessLookupError):
         os.killpg(pgid, signal.SIGTERM)
@@ -375,10 +415,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=float, required=True)
     parser.add_argument("--image-id", required=True)
     parser.add_argument("--kind", required=True)
+    parser.add_argument("--bash", default="/bin/bash")
+    parser.add_argument(
+        "--host-environment",
+        action="store_true",
+        help="pass the script this process's whole environment (no sandbox)",
+    )
     args = parser.parse_args(argv)
     working_directory = Path(args.working_directory)
     state_dir = Path(args.state_dir)
     deadline = time.monotonic() + args.timeout
+    environment = host_environment if args.host_environment else setup_environment
 
     setup_path = working_directory / SETUP_FILE
     if not setup_path.is_file():
@@ -402,7 +449,8 @@ def main(argv: list[str] | None = None) -> int:
             working_directory,
             state_dir=state_dir,
             timeout=max(0.0, deadline - time.monotonic()),
-            kind=args.kind,
+            environment=environment(dict(os.environ), kind=args.kind),
+            bash=args.bash,
         )
         if exit_code == 0:
             # The script may have written manifests itself (npm install

@@ -9,11 +9,18 @@ per-provider path/method allowlists, injects credentials on the host side, and
 streams responses back to the sandbox.
 
 No API keys, host URLs, or private network routes ever enter the sandbox.
+
+A host without sandboxes has no gateway: there :class:`LoopbackProviderRelay`
+serves the same routes on loopback, to whoever knows its secret.
 """
 
 from __future__ import annotations
 
+import base64
 import os
+import secrets
+import socket
+import threading
 from pathlib import Path
 
 import httpx
@@ -29,15 +36,18 @@ from talktoharnesses.remote.sandbox import SandboxConfig
 from talktoharnesses.remote.unix_http_relay import (
     BaseHttpRelayApp,
     Receive,
+    RelayServer,
     Scope,
     Send,
     UnixRelayRegistry,
     forward_http_request,
     json_response,
+    serve_in_thread,
 )
 
 __all__ = [
     "PROVIDER_SOCKET_FILE",
+    "LoopbackProviderRelay",
     "ProviderRelayApp",
     "ensure_provider_relay",
     "stop_provider_relay",
@@ -142,3 +152,66 @@ def ensure_provider_relay(state: Path, config: SandboxConfig) -> None:
 def stop_provider_relay(state: Path) -> None:
     """Stop ``state``'s provider relay, if this process runs one, and remove its socket."""
     _registry.stop(state)
+
+
+_RELAY_USER = "tth"
+
+
+class _SecretRequired:
+    """Lets only requests through that carry the relay's own credentials: any
+    process of this machine, or a page in its browser, can reach loopback."""
+
+    def __init__(self, app: ProviderRelayApp, secret: str) -> None:
+        self._app = app
+        credentials = base64.b64encode(f"{_RELAY_USER}:{secret}".encode())
+        self._expected = b"Basic " + credentials
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            return
+        # The relay app never forwards this header.
+        given = dict(scope["headers"]).get(b"authorization", b"")
+        if not secrets.compare_digest(given, self._expected):
+            await json_response(send, 401, {"error": "relay_credentials_required"})
+            return
+        await self._app(scope, receive, send)
+
+    async def aclose(self) -> None:
+        await self._app.aclose()
+
+
+class LoopbackProviderRelay:
+    """The provider routes of a host without sandboxes, for its one ``tth-harness`` split."""
+
+    def __init__(self, config: SandboxConfig) -> None:
+        self._config = config
+        self._secret = secrets.token_urlsafe(32)
+        self._lock = threading.Lock()
+        self._server: RelayServer | None = None
+        self._port = 0
+
+    def ensure(self) -> str:
+        """Blocking; the relay's address with its credentials, starting it when needed."""
+        with self._lock:
+            if self._server is None or not self._server.running:
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    listener.bind(("127.0.0.1", 0))
+                    listener.listen(128)
+                except OSError:
+                    listener.close()
+                    raise
+                self._port = listener.getsockname()[1]
+                self._server = serve_in_thread(
+                    listener,
+                    _SecretRequired(ProviderRelayApp(self._config), self._secret),
+                    name="tth-provider-relay-loopback",
+                )
+            origin = f"http://{_RELAY_USER}:{self._secret}@127.0.0.1:{self._port}"
+            return origin + PROVIDER_ROUTE_PREFIX.rstrip("/")
+
+    def stop(self) -> None:
+        with self._lock:
+            server, self._server = self._server, None
+        if server is not None:
+            server.stop()

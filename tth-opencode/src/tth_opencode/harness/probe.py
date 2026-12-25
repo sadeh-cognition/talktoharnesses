@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
 
+from pydantic import TypeAdapter
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 from tth_types.harness import (
@@ -28,6 +29,7 @@ from tth_opencode.harness.compatibility import (
     OpenCodeReleaseRecord,
     match_release,
 )
+from tth_opencode.harness.permissions import AgentRules, PermissionRule
 from tth_opencode.shared.effort import validate_effort
 from tth_opencode.shared.model_discovery import run_model_command
 from tth_opencode.shared.paths import resolve_directory, resolve_kind_executable
@@ -37,9 +39,11 @@ logger = logging.getLogger(__name__)
 # ``opencode agent list`` prints ``name (mode)`` at column 0, then that agent's
 # permission ruleset as indented JSON.
 _AGENT_HEADER = re.compile(r"(?P<name>\S+) \((?P<mode>primary|subagent|all)\)")
+_AGENT_LINE = re.compile(rf"^{_AGENT_HEADER.pattern}\s*$", re.MULTILINE)
+_RULESET = TypeAdapter(tuple[PermissionRule, ...])
 
 
-_ProjectMetadata = tuple[tuple[HarnessModeInfo, ...], Mapping[str, str]]
+_ProjectMetadata = tuple[tuple[HarnessModeInfo, ...], AgentRules, Mapping[str, str]]
 
 # Provider names parsed from OpenCode's model catalog (~6 MB of JSON), per path
 # with the (mtime_ns, size) they were parsed at, so it is parsed only when it changes.
@@ -74,7 +78,7 @@ def require_advertised_mode(mode: str | None, modes: tuple[HarnessModeInfo, ...]
 
 async def probe_opencode(
     config: HarnessConfiguration,
-) -> tuple[HarnessCapabilities, OpenCodeReleaseRecord]:
+) -> tuple[HarnessCapabilities, OpenCodeReleaseRecord, AgentRules]:
     executable = resolve_kind_executable(config.kind)
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -117,7 +121,7 @@ async def probe_opencode(
         working_directory=config.working_directory,
     )
     models = _parse_models(output)
-    modes, configured_names = await _project_metadata(
+    modes, agent_rules, configured_names = await _project_metadata(
         executable, working_directory=config.working_directory
     )
     require_advertised_mode(config.mode, modes)
@@ -127,11 +131,12 @@ async def probe_opencode(
         models=models, modes=modes, providers=_model_providers(models, names)
     )
     validate_effort(config, capabilities)
-    return capabilities, release
+    return capabilities, release, agent_rules
 
 
 async def _project_metadata(executable: Path, *, working_directory: str) -> _ProjectMetadata:
-    """The selectable agents and the provider names the project's config sets."""
+    """The selectable agents, every agent's permission rules, and the provider
+    names the project's config sets."""
     # The model list has created OpenCode's database, so these two can run together.
     agents, configured_names = await asyncio.gather(
         run_model_command(
@@ -143,7 +148,7 @@ async def _project_metadata(executable: Path, *, working_directory: str) -> _Pro
         ),
         _configured_provider_names(executable, working_directory=working_directory),
     )
-    return _parse_agent_modes(agents), configured_names
+    return _parse_agent_modes(agents), _parse_agent_rules(agents), configured_names
 
 
 async def _configured_provider_names(executable: Path, *, working_directory: str) -> dict[str, str]:
@@ -195,6 +200,26 @@ def _parse_agent_modes(output: str) -> tuple[HarnessModeInfo, ...]:
         ):
             modes.append(HarnessModeInfo(id=match["name"]))
     return tuple(modes)
+
+
+def _parse_agent_rules(output: str) -> AgentRules:
+    """Each agent's permission ruleset, hidden agents and subagents included."""
+    decoder = json.JSONDecoder()
+    agents: dict[str, tuple[PermissionRule, ...]] = {}
+    for match in _AGENT_LINE.finditer(output):
+        start = output.find("[", match.end())
+        try:
+            if output[match.end() : start].strip():
+                raise ValueError("an agent has no ruleset")
+            rules, _ = decoder.raw_decode(output, start)
+            agents[match["name"]] = _RULESET.validate_python(rules)
+        except ValueError as exc:
+            raise DomainError(
+                ErrorCode.PROVIDER_INCOMPATIBLE,
+                "malformed OpenCode agent list",
+                details={"agent": match["name"]},
+            ) from exc
+    return agents
 
 
 def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:

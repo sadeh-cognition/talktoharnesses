@@ -29,7 +29,7 @@ from tth_types.providers import (
 )
 
 from talktoharnesses.gateway.credentials import atomic_write_text
-from talktoharnesses.remote._posix import ensure_posix_host, flock_exclusive
+from talktoharnesses.remote.file_lock import lock_exclusive
 from talktoharnesses.remote.sandbox import SandboxConfig
 
 __all__ = [
@@ -125,10 +125,9 @@ def _locked_store(
             ErrorCode.INVALID_STATE,
             "This TalkToHarnesses host has no managed credential directory configured.",
         )
-    ensure_posix_host()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (path.parent / "providers.lock").open("a") as lock:
-        flock_exclusive(lock)
+        lock_exclusive(lock)
         yield path, _read_store(path)
 
 

@@ -52,11 +52,6 @@ def proxy_environment() -> ProxyEnvironment:
 
 
 async def test_live_opencode_through_tth_docker_sandbox(live_http: LiveHttp) -> None:
-    # Force shell tool approvals through the broker for this disposable workspace.
-    (live_http.workspace / "opencode.json").write_text(
-        '{\n  "permission": {\n    "bash": "ask"\n  }\n}\n',
-        encoding="utf-8",
-    )
     await run_live_gate(
         live_http,
         configuration=HarnessConfiguration(

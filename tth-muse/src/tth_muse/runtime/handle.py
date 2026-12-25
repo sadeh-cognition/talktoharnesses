@@ -265,7 +265,7 @@ class ProcessHandle:
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._process.wait(), timeout=1.0)
         if self._job is not None:
-            from tth_muse.runtime.windows_job import close_job
+            from tth_muse.shared.windows_job import close_job
 
             close_job(self._job)
             self._job = None
@@ -374,7 +374,7 @@ class ProcessHandle:
         pid = self._process.pid
         if sys.platform == "win32":
             if self._job is not None:
-                from tth_muse.runtime.windows_job import terminate_job
+                from tth_muse.shared.windows_job import terminate_job
 
                 terminate_job(self._job, 1)
             if self._process.returncode is None:

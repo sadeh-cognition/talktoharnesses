@@ -124,9 +124,11 @@ def _launch() -> LaunchSnapshot:
 async def _probe_opencode(config: HarnessConfiguration):
     del config
     from tth_opencode.harness.compatibility import match_release
+    from tth_opencode.harness.permissions import AgentRules
 
     release = match_release("1.2.27", platform="linux")
-    return release.to_harness_capabilities(), release
+    rules: AgentRules = {}
+    return release.to_harness_capabilities(), release, rules
 
 
 @pytest.mark.asyncio
@@ -1086,6 +1088,7 @@ async def test_permission_request_carries_structured_command_action(
     assert isinstance(request, ApprovalRequestPayload)
     assert request.action == CommandApprovalAction.from_shell_line("git status --short")
     assert request.command_args == ("git status --short",)
+    assert (request.tool_name, request.summary) == ("bash", "bash")
     assert event.provider_correlation == {"permission_id": "per_1"}
     await adapter.close(session)
 
@@ -1185,9 +1188,9 @@ async def test_configured_mode_must_be_an_advertised_primary_agent(
     from tth_types.harness import HarnessModeInfo
 
     async def probe_with_modes(config: HarnessConfiguration):
-        caps, release = await _probe_opencode(config)
+        caps, release, rules = await _probe_opencode(config)
         modes = (HarnessModeInfo(id="build"), HarnessModeInfo(id="plan"))
-        return caps.model_copy(update={"modes": modes}), release
+        return caps.model_copy(update={"modes": modes}), release, rules
 
     monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", probe_with_modes)
 
@@ -1238,9 +1241,9 @@ async def test_default_mode_uses_opencodes_default_primary_agent(
     from tth_types.harness import HarnessModeInfo
 
     async def probe_with_modes(config: HarnessConfiguration):
-        caps, release = await _probe_opencode(config)
+        caps, release, rules = await _probe_opencode(config)
         modes = (HarnessModeInfo(id="build"), HarnessModeInfo(id="plan"))
-        return caps.model_copy(update={"modes": modes}), release
+        return caps.model_copy(update={"modes": modes}), release, rules
 
     monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", probe_with_modes)
     client = FakeHttpClient("http://127.0.0.1")

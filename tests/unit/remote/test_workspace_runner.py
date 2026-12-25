@@ -524,7 +524,7 @@ def test_timeout_kills_children_that_outlive_the_shell(
     _write_setup(repo, f"(trap '' TERM; sleep 0.4; touch {marker}) &\nwait\n")
 
     started = time.monotonic()
-    exit_code, _ = workspace_runner.run_script(repo, state_dir=state, timeout=0.15, kind="codex")
+    exit_code, _ = workspace_runner.run_script(repo, state_dir=state, timeout=0.15, environment={})
 
     assert exit_code is None
     assert time.monotonic() - started < 5

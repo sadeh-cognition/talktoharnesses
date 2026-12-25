@@ -221,7 +221,7 @@ async def test_stalled_discovery_expires_closes_process_and_can_retry(
                 return  # Leave the real ACP response future unresolved.
             await super().write_stdin(data)
 
-    monkeypatch.setattr(probe_mod, "_DISCOVERY_TIMEOUT", 0.02)
+    monkeypatch.setattr(probe_mod, "_DISCOVERY_TIMEOUT", 0.2)
     spawned = _install(monkeypatch, make_process=StalledProcess)
     with pytest.raises(TimeoutError):
         await probe_mod.probe_antigravity(_config())

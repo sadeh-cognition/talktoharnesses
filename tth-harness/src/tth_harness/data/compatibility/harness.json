@@ -2,7 +2,7 @@
   "adapter_version": "2026.8.5",
   "floor": {
     "version": "0.1.0",
-    "platforms": ["linux"],
+    "platforms": ["linux", "win32"],
     "capabilities": {
       "supports_resume": true,
       "supports_interrupt": true,

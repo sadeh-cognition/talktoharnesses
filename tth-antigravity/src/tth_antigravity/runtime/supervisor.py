@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import os
 import sys
 from collections.abc import Callable, Sequence
@@ -216,7 +215,11 @@ class ProcessSupervisor:
         env = {**os.environ, **spec.environment} if spec.environment else None
 
         if sys.platform == "win32":
-            return await self._create_process_windows(program, args, cwd, env)
+            from tth_antigravity.shared.windows_job import create_process_in_job
+
+            return await create_process_in_job(
+                program, args, stdin=asyncio.subprocess.PIPE, cwd=cwd, env=env
+            )
         process = await asyncio.create_subprocess_exec(
             program,
             *args,
@@ -228,62 +231,3 @@ class ProcessSupervisor:
             start_new_session=True,
         )
         return process, None
-
-    async def _create_process_windows(
-        self,
-        program: str,
-        args: list[str],
-        cwd: str,
-        env: dict[str, str] | None = None,
-    ) -> tuple[asyncio.subprocess.Process, object]:
-        """Create suspended process, attach kill-on-close Job Object, resume.
-
-        Pass CREATE_SUSPENDED through asyncio's creation flags, attach the Job
-        Object, and resume only after assignment succeeds.
-        """
-        import subprocess
-
-        from tth_antigravity.runtime.windows_job import (
-            assign_process_to_job,
-            close_job,
-            create_kill_on_close_job,
-            resume_process,
-        )
-
-        creationflags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) | int(
-            getattr(subprocess, "CREATE_SUSPENDED", 0x00000004)
-        )
-        process = await asyncio.create_subprocess_exec(
-            program,
-            *args,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=cwd,
-            env=env,
-            creationflags=creationflags,
-        )
-        job: object | None = None
-        try:
-            import win32api  # type: ignore[import-untyped]
-            import win32con  # type: ignore[import-untyped]
-
-            job = create_kill_on_close_job()
-            access = win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE | 0x0800
-            handle = win32api.OpenProcess(access, False, process.pid)
-            try:
-                assign_process_to_job(job, handle)
-                resume_process(handle)
-            finally:
-                win32api.CloseHandle(handle)
-        except Exception:
-            # A suspended child must never escape supervision.
-            if job is not None:
-                close_job(job)
-            with contextlib.suppress(ProcessLookupError, OSError):
-                process.kill()
-            with contextlib.suppress(Exception):
-                await process.wait()
-            raise
-        assert job is not None
-        return process, job

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, cast
@@ -70,6 +71,22 @@ def _read_settings(path: Path) -> dict[str, Any]:
     return cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
 
 
+def _link(link: Path, target: Path) -> None:
+    """Show ``target``'s current content at ``link``."""
+    try:
+        link.symlink_to(target)
+        return
+    except OSError:
+        if sys.platform != "win32":
+            raise
+    # Windows lets only administrators and developer mode make symbolic links.
+    try:
+        os.link(target, link)
+    except OSError:
+        # On another drive; the copy misses later refreshes of a login.
+        shutil.copyfile(target, link)
+
+
 def render_config_dir(
     config: HarnessConfiguration,
     *,
@@ -94,7 +111,7 @@ def render_config_dir(
         if target.is_file():
             # A link keeps in-place credential refreshes visible to the host's
             # own configuration; the settings file is the only private copy.
-            (muse_dir / name).symlink_to(target)
+            _link(muse_dir / name, target)
     return xdg_root
 
 

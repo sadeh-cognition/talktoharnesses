@@ -13,7 +13,8 @@ Run with Uvicorn (host-owned process)::
 
 Authentication authorizes the client-facing API; it does not configure the
 proxy-to-split security boundary. Harness programs run in proxy-managed Docker
-sandboxes spawned on demand and tracked in the database.
+sandboxes spawned on demand and tracked in the database, or, where the operator
+sets ``TTH_SANDBOX_BACKEND=none``, as unsandboxed local processes.
 
 The host owns Django settings, migrations, URL inclusion, and Uvicorn
 invocation. This package does not auto-run migrations, provide a CLI, or
@@ -22,6 +23,7 @@ modify host middleware/settings.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import socket
@@ -39,10 +41,15 @@ from talktoharnesses.django.sandbox_store import DjangoSandboxStore
 from talktoharnesses.domain.enums import ErrorCode
 from talktoharnesses.domain.errors import DomainError
 from talktoharnesses.remote._posix import ensure_posix_host
+from talktoharnesses.remote.local_splits import LocalSplits, sandbox_backend
 from talktoharnesses.remote.login_containers import DockerLoginContainers
 from talktoharnesses.remote.login_flows import LoginFlows
 from talktoharnesses.remote.provider_configs import HostProviderConfigs
-from talktoharnesses.remote.registry import build_remote_adapter_registry, running_sandbox_adapter
+from talktoharnesses.remote.registry import (
+    build_remote_adapter_registry,
+    running_local_adapter,
+    running_sandbox_adapter,
+)
 from talktoharnesses.remote.sandbox import (
     SandboxConfig,
     ensure_docker_cli_available,
@@ -64,6 +71,10 @@ ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 _service: TalkToHarnessesService | None = None
 _scope_reaper: ScopeReaper | None = None
 _login_flows: LoginFlows | None = None
+_local_splits: LocalSplits | None = None
+
+# How often a starting proxy asks again for a lease a killed one left behind.
+_LEASE_POLL_SECONDS = 1.0
 
 
 def get_service() -> TalkToHarnessesService:
@@ -84,10 +95,11 @@ def get_service() -> TalkToHarnessesService:
 
 def reset_service_for_tests() -> None:
     """Clear the process-local service handle (tests only)."""
-    global _service, _scope_reaper, _login_flows
+    global _service, _scope_reaper, _login_flows, _local_splits
     _service = None
     _scope_reaper = None
     _login_flows = None
+    _local_splits = None
 
 
 def _utc_clock() -> datetime:
@@ -96,12 +108,17 @@ def _utc_clock() -> datetime:
 
 class _Components(NamedTuple):
     service: TalkToHarnessesService
-    reaper: ScopeReaper
-    logins: LoginFlows
+    # What only a host with Docker sandboxes has.
+    reaper: ScopeReaper | None = None
+    logins: LoginFlows | None = None
+    # What only a host without them has.
+    local: LocalSplits | None = None
 
 
 def _build_components() -> _Components:
     """Construct the default production composition for one ASGI process."""
+    if sandbox_backend(os.environ) == "none":
+        return _build_unsandboxed_components()
     # TalkToHarnesses' host runtime relies on POSIX locks, Unix sockets, and
     # Linux UID/GID mapping; on Windows it runs inside Docker or WSL2.
     ensure_posix_host()
@@ -141,32 +158,91 @@ def _build_components() -> _Components:
     return _Components(service, ScopeReaper(sandboxes, ScopeReaperPolicy.from_env()), logins)
 
 
+def _build_unsandboxed_components() -> _Components:
+    """The composition of a host whose operator turned sandboxes off: every
+    harness runs as this process's user, on any platform and without Docker.
+
+    No policy store, so a harness that names a sandbox policy is refused, and
+    no sign-ins, which need a login container.
+    """
+    validate_jwt_settings()
+    logger.warning(
+        "harnesses run WITHOUT a sandbox (TTH_SANDBOX_BACKEND=none): agents can read and "
+        "change everything this user can"
+    )
+    persistence = DjangoPersistence()
+    splits = LocalSplits(SandboxConfig.from_env())
+    registry = build_remote_adapter_registry(splits)
+    runtime = RuntimeManager(
+        persistence, registry, policy=RuntimePolicy.from_env(), clock=_utc_clock
+    )
+    service = TalkToHarnessesService(
+        persistence,
+        registry,
+        DjangoCommittedEventBroker(),
+        _utc_clock,
+        runtime,
+        readiness_adapter_factory=partial(running_local_adapter, splits),
+        stop_sandbox=splits.stop,
+        sandbox_status=splits.status,
+        prepare_sandbox=splits.prepare,
+        credentials=splits.credentials,
+        provider_configs=HostProviderConfigs(splits.provider_config),
+    )
+    return _Components(service, local=splits)
+
+
+async def _start_service(service: TalkToHarnessesService, *, wait_for_lease: float) -> None:
+    """Start the worker, waiting up to ``wait_for_lease`` seconds for the lease
+    of a proxy that was killed: Windows has no other way to end one from
+    outside, and no container runtime starts this one again."""
+    deadline = asyncio.get_running_loop().time() + wait_for_lease
+    while True:
+        try:
+            await service.start(_worker_id())
+            return
+        except DomainError as exc:
+            if (
+                exc.code is not ErrorCode.WORKER_LEASE_UNAVAILABLE
+                or asyncio.get_running_loop().time() >= deadline
+            ):
+                raise
+        logger.info("another worker still holds the lease; waiting for it to end or expire")
+        await asyncio.sleep(_LEASE_POLL_SECONDS)
+
+
 def _worker_id() -> str:
     host = socket.gethostname()
     return f"asgi-{host}-{os.getpid()}"
 
 
 async def _startup() -> TalkToHarnessesService:
-    global _service, _scope_reaper, _login_flows
-    service, reaper, logins = _build_components()
-    await service.start(_worker_id())
+    global _service, _scope_reaper, _login_flows, _local_splits
+    service, reaper, logins, local = _build_components()
+    lease = RuntimePolicy.from_env().lease_duration
+    await _start_service(service, wait_for_lease=0 if local is None else lease + 5)
     _service = service
-    reaper.start()
+    _local_splits = local
+    if reaper is not None:
+        reaper.start()
     _scope_reaper = reaper
-    await logins.start()
+    if logins is not None:
+        await logins.start()
     _login_flows = logins
     logger.info("talktoharnesses service started worker_id=%s", _worker_id())
     return service
 
 
 async def _shutdown() -> None:
-    global _service, _scope_reaper, _login_flows
+    global _service, _scope_reaper, _login_flows, _local_splits
     service = _service
     reaper = _scope_reaper
     logins = _login_flows
+    local = _local_splits
     _service = None
     _scope_reaper = None
     _login_flows = None
+    _local_splits = None
     if logins is not None:
         # A login container holds a real secret; none outlives the proxy.
         await logins.shutdown()
@@ -177,6 +253,8 @@ async def _shutdown() -> None:
     try:
         await service.stop()
     finally:
+        if local is not None:
+            await local.shutdown()
         logger.info("talktoharnesses service stopped")
 
 

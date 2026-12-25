@@ -1,5 +1,6 @@
 """Prime Agent executable probing."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,7 @@ def test_prime_agent_model_list_rejects_malformed_output(output: str) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in CLI is a shell script")
 async def test_probe_accepts_version_on_stderr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -51,6 +51,7 @@ from talktoharnesses.domain.models import SplitStreamCursor
 from talktoharnesses.providers.effort import validate_service_tier
 from talktoharnesses.remote.handle import RemoteProcessHandle
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
+from talktoharnesses.remote.local_splits import LocalSplits
 from talktoharnesses.remote.sandbox import SplitEndpoint, rewrite_loopback_url
 from talktoharnesses.remote.sandbox_specs import HARNESS_SANDBOX_SPECS
 from talktoharnesses.remote.sandbox_workspace import (
@@ -709,6 +710,17 @@ class RemoteHarnessAdapter:
                     details={"kind": self.kind.value},
                 )
             await self._bind_policy(configuration, resolved_endpoint=endpoint)
+        provider = self._endpoint_provider()
+        if isinstance(provider, LocalSplits) and (
+            await provider.running_endpoint(self.kind) is None
+        ):
+            # Local splits end with their proxy, and so did this session:
+            # starting a new one would only have it say so.
+            raise DomainError(
+                ErrorCode.NOT_FOUND,
+                "the local split that held the session has ended",
+                details={"kind": self.kind.value},
+            )
         # Addressable before the stream opens, so a failed reattach's rollback
         # still closes the split session.
         active = AdapterSession(

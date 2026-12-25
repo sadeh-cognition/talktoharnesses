@@ -23,6 +23,17 @@ When a harness requests an approval or structured question, the owner can list t
 
 Pending interactions are listed per conversation. Approval resolution accepts `allow_once`, `allow_session`, `deny`, or `cancel`. Structured questions accept a canonical `answers` object. Resolution is a durable command. The first accepted answer wins. Yolo harnesses do not publish approval interactions.
 
+OpenCode allows every command and file change unless its configuration says
+otherwise, so until 2026-12-25 it never asked. Without `yolo`, its split now
+reads each agent's own rules and starts the server with the same rules for
+`bash` and `edit`, asking where they allowed
+(`tth-opencode/src/tth_opencode/harness/permissions.py`). A project's `allow` in
+`opencode.json` is asked too: "always allow" rules are what skip an approval.
+What an agent is denied stays denied, such as Plan's edits. Other permissions
+keep OpenCode's behavior. The configuration goes in `OPENCODE_CONFIG_CONTENT`,
+the only layer over the project's; a value the host sets there is kept. Agents
+are read when the session starts, and its server keeps their rules.
+
 `allow_session` allows the approved call for the rest of that native session
 and is never written to provider settings. Codex answers `acceptForSession` and
 Muse `approvedForSession`. Claude Code's PreToolUse hook forces every call

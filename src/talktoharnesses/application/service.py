@@ -376,13 +376,20 @@ class TalkToHarnessesService:
     async def _sandbox_configuration(
         self, owner_id: str, configuration: HarnessConfiguration, *, latest: bool = False
     ) -> HarnessConfiguration:
-        # Library embeddings without managed Docker sandboxes retain their own
-        # adapter contract. The production composition always supplies a store.
+        # A host without sandboxes (TTH_SANDBOX_BACKEND=none), or a library
+        # embedding with its own adapter contract, supplies no store.
         if self._sandbox_policies is None:
             if configuration.isolation_key is not None:
                 # Without policy sandboxes every harness of a kind shares one
                 # endpoint, so the key would isolate nothing.
                 raise DomainError(ErrorCode.INVALID_STATE, "Sandbox isolation is not configured.")
+            if configuration.sandbox_policy is not None:
+                # Running it anyway would drop the protection it names.
+                raise DomainError(
+                    ErrorCode.INVALID_STATE,
+                    "This host runs harnesses without a sandbox, so it cannot apply a "
+                    "sandbox policy. Create the harness without one.",
+                )
             return configuration
         ref = configuration.sandbox_policy
         if ref is None:

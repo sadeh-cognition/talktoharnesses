@@ -37,6 +37,7 @@ def test_resolve_directory_file_not_dir(tmp_path: Path) -> None:
     assert ei.value.code is ErrorCode.WORKSPACE_ROOT_NOT_FOUND
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need a privilege")
 def test_resolve_directory_symlink(tmp_path: Path) -> None:
     real = tmp_path / "real"
     real.mkdir()
@@ -67,6 +68,7 @@ def test_invalid_executable_not_file(tmp_path: Path) -> None:
     assert ei.value.code is ErrorCode.INVALID_EXECUTABLE
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes and owners")
 def test_invalid_executable_not_executable(tmp_path: Path) -> None:
     f = tmp_path / "script"
     f.write_text("#!/bin/sh\n")
@@ -76,6 +78,7 @@ def test_invalid_executable_not_executable(tmp_path: Path) -> None:
     assert ei.value.code is ErrorCode.INVALID_EXECUTABLE
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes and owners")
 def test_executable_owner_mismatch(owned_python: Path) -> None:
     # Force euid mismatch without needing another OS user.
     with (
@@ -86,6 +89,7 @@ def test_executable_owner_mismatch(owned_python: Path) -> None:
     assert ei.value.code is ErrorCode.EXECUTABLE_OWNER_MISMATCH
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes and owners")
 def test_effective_access_fallback_and_stat_failure(tmp_path: Path, owned_python: Path) -> None:
     def _access_raises(*_a: object, **_k: object) -> bool:
         raise TypeError("no effective_ids")
@@ -150,6 +154,7 @@ def test_effective_access_on_windows_skips_effective_ids(
     assert paths_mod._effective_access(exe) is True
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes and owners")
 def test_effective_access_group_and_other_bits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

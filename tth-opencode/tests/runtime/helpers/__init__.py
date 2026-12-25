@@ -15,6 +15,9 @@ def copy_owned_executable(dest_dir: Path, name: str = "test-python") -> Path:
     paths break). A small owned shell wrapper keeps ownership/execute checks
     real while still running the live interpreter.
     """
+    if sys.platform == "win32":
+        # A script cannot be started directly; the interpreter can, by its own path.
+        return Path(sys.executable).resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / name
     # Quote the interpreter path for spaces; pass remaining argv through.

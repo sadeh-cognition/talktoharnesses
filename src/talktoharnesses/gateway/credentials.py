@@ -8,6 +8,7 @@ import hmac
 import json
 import os
 import secrets
+import sys
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -621,6 +622,19 @@ def atomic_json(path: Path, value: Any) -> None:
     atomic_write_text(path, json.dumps(value))
 
 
+def _replace(source: Path, target: Path) -> None:
+    """``os.replace``, waiting while Windows refuses it because someone reads ``target``."""
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.02)
+
+
 def atomic_write_text(path: Path, text: str, *, unchanged_since: FileStamp | None = None) -> bool:
     """Replace ``path`` with ``text`` atomically; a new file is its owner's only (0600).
 
@@ -642,7 +656,7 @@ def atomic_write_text(path: Path, text: str, *, unchanged_since: FileStamp | Non
                 return False
             if current != unchanged_since:
                 return False
-        os.replace(temporary, path)
+        _replace(temporary, path)
         return True
     finally:
         temporary.unlink(missing_ok=True)

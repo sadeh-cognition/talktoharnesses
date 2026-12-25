@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, cast
@@ -1216,12 +1217,14 @@ def test_render_config_dir_links_credentials_and_writes_private_settings(
     settings = json.loads((muse_dir / "settings.json").read_text(encoding="utf-8"))
     assert settings["tui"] == {"theme": "dark"}
     assert "agentbahn_memory" in settings["mcp_servers"]
-    assert (muse_dir / "auth.json").is_symlink()
-    assert (muse_dir / "auth.json").resolve() == (base / "auth.json").resolve()
+    # A refresh the CLI writes in place reaches the host's own login.
+    (muse_dir / "auth.json").write_text('{"token": "refreshed"}', encoding="utf-8")
+    assert (base / "auth.json").read_text(encoding="utf-8") == '{"token": "refreshed"}'
     # The personal rules carry RTK's rules into hosts with MCP servers.
     assert (muse_dir / "AGENTS.md").read_text(encoding="utf-8") == "Use rtk.\n"
     assert not (muse_dir / "trust.json").exists()
-    assert oct((muse_dir / "settings.json").stat().st_mode & 0o777) == "0o600"
+    if sys.platform != "win32":
+        assert oct((muse_dir / "settings.json").stat().st_mode & 0o777) == "0o600"
     # Base settings are never touched.
     assert "mcp_servers" not in json.loads((base / "settings.json").read_text(encoding="utf-8"))
 

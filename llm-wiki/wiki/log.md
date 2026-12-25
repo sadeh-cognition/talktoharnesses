@@ -3226,3 +3226,52 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `scripts/check_split_drift.py` and `wiki_lint`; the rebuilt Codex image's
   note was read on Agentbahn's page in the trial stack.
 - Page: [Sign in to providers](requirements/sign-in-to-providers.md).
+
+## [2026-12-25] implement | Hosts without sandboxes
+
+- Accepted [ADR 0011](../raw/engineering/adr-0011-hosts-without-sandboxes.md)
+  (product owner, 2026-12-25): `TTH_SANDBOX_BACKEND=none` runs harnesses as
+  local processes, without Docker and on native Windows. It supersedes the
+  2026-10-26 rejection of an unsandboxed host harness for such hosts.
+- Added `LocalSplits`, its runner and the environment allow-list; the workspace
+  runner works on Windows; Claude Code and Codex list `win32`.
+- Fixed on the way: a Claude approval for the `PowerShell` tool, its shell on
+  Windows, did not show the command. It does now, and stays manual-only.
+- Verified with the root and split suites on Linux, the new tests on Windows,
+  and one real turn each of Claude Code and Codex on native Windows. The Claude
+  turn ran before the `PowerShell` fix, which a unit test covers.
+- Pages: [Hosts without sandboxes decision](decisions/hosts-without-sandboxes.md),
+  [Deployment](operations/deployment.md).
+
+## [2026-12-25] implement | More harnesses on Windows without sandboxes
+
+- `tth-harness` runs without a sandbox and on native Windows: a loopback
+  provider relay, Git's bash for its commands, Job Objects for their process
+  trees, and edits that keep a file's line endings. Its manifest lists `win32`
+  after a real turn and an interrupt there against a stand-in provider.
+- The seven other kinds' splits hold their processes the same way
+  (`shared/windows_job.py`) and pass their suites on Windows. Their manifests
+  stay Linux only until each has a real turn there.
+- Muse's per-process settings no longer need the privilege to make symbolic
+  links on Windows.
+- Pages: [Hosts without sandboxes decision](decisions/hosts-without-sandboxes.md).
+
+## [2026-12-25] implement | OpenCode on Windows without sandboxes
+
+- OpenCode lists `win32` after real turns of 1.19.5 on native Windows: a
+  command, a follow-up, an interrupt, an allowed and a denied approval, and a
+  turn after a proxy restart.
+- Cursor Agent, Grok and Antigravity start on Windows but stay Linux only;
+  Prime Agent publishes no Windows build.
+- Pages: [Hosts without sandboxes decision](decisions/hosts-without-sandboxes.md).
+
+## [2026-12-25] implement | OpenCode asks before commands and edits
+
+- Without `yolo`, OpenCode asks before each command and file change, sandboxed
+  or not, also when the project's `opencode.json` allows them; it used to ask
+  only when that file said so. Its approvals are named after what is asked for
+  (`bash`, `edit`) instead of `tool`.
+- Real turns of 1.19.5 on Windows: a command, an edit, a denied edit, a
+  sub-agent's command, a project that allows and denies, Plan mode and `yolo`.
+- Pages: [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md),
+  [Hosts without sandboxes decision](decisions/hosts-without-sandboxes.md).

@@ -6,8 +6,11 @@ import asyncio
 import shutil
 from collections.abc import Iterator
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 import pytest
+from tth_types.harness import HarnessConfiguration
+from tth_types.sandbox import SandboxPolicyRef
 
 from talktoharnesses.django import asgi as asgi_mod
 from talktoharnesses.django.asgi import (
@@ -191,6 +194,56 @@ def test_build_service_fails_closed_without_docker_cli(
     assert excinfo.value.details["reason"] == "docker_unavailable"
 
 
+def test_an_unsandboxed_host_needs_neither_docker_nor_posix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse() -> str:
+        raise AssertionError("checked for a sandbox the host does not use")
+
+    monkeypatch.setenv("TTH_SANDBOX_BACKEND", "none")
+    monkeypatch.setattr(asgi_mod, "ensure_docker_cli_available", refuse)
+    monkeypatch.setattr(asgi_mod, "ensure_posix_host", refuse)
+
+    components = asgi_mod._build_components()
+
+    assert components.local is not None
+    assert components.reaper is None and components.logins is None
+    assert components.service._registry.kinds() == frozenset(HarnessKind)
+
+
+@pytest.mark.asyncio
+async def test_an_unsandboxed_host_refuses_a_sandbox_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client that names a protection must not run without it unawares."""
+    monkeypatch.setenv("TTH_SANDBOX_BACKEND", "none")
+    service = asgi_mod._build_components().service
+    configuration = HarnessConfiguration(
+        kind=HarnessKind.CLAUDE,
+        working_directory="/work",
+        sandbox_policy=SandboxPolicyRef(id=uuid4(), revision=1),
+    )
+
+    with pytest.raises(DomainError, match="without a sandbox"):
+        await service.create_harness("owner", name="h", configuration=configuration)
+
+
+@pytest.mark.asyncio
+async def test_startup_outwaits_the_lease_of_a_killed_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(asgi_mod, "_LEASE_POLL_SECONDS", 0.01)
+    held = DomainError(ErrorCode.WORKER_LEASE_UNAVAILABLE, "worker lease unavailable")
+    service = AsyncMock()
+    service.start.side_effect = [held, held, None]
+    await asgi_mod._start_service(service, wait_for_lease=5)
+    assert service.start.await_count == 3
+
+    service.start.side_effect = held
+    with pytest.raises(DomainError):
+        await asgi_mod._start_service(service, wait_for_lease=0)
+
+
 def test_appconfig_ready_starts_nothing() -> None:
     from django.apps import apps
 
@@ -223,11 +276,12 @@ def test_build_service_fails_closed_on_invalid_runtime_env(
 def test_scope_reaper_policy_comes_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TTH_SANDBOX_REAPER", "0")
     reaper = asgi_mod._build_components().reaper
-    assert not reaper.policy.enabled
+    assert reaper is not None and not reaper.policy.enabled
 
     monkeypatch.setenv("TTH_SANDBOX_REAPER", "1")
     monkeypatch.setenv("TTH_SANDBOX_CONTAINER_IDLE_SECONDS", "900")
     reaper = asgi_mod._build_components().reaper
+    assert reaper is not None
     assert reaper.policy.enabled and reaper.policy.container_idle == 900
 
 

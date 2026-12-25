@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import socket
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -38,6 +39,11 @@ from tth_opencode.harness.compatibility import (
 )
 from tth_opencode.harness.model_calls import await_turn_model_calls
 from tth_opencode.harness.normalizer import OpenCodeNormalizer
+from tth_opencode.harness.permissions import (
+    CONFIG_CONTENT_ENV,
+    AgentRules,
+    asking_config_content,
+)
 from tth_opencode.harness.probe import opencode_agent, probe_opencode, require_advertised_mode
 from tth_opencode.harness.schemas import OpenCodeHealth, OpenCodeSession
 from tth_opencode.runtime.handle import ProcessHandle
@@ -114,6 +120,7 @@ class OpenCodeAdapter:
         self._normalizer = OpenCodeNormalizer()
         self._release: OpenCodeReleaseRecord | None = None
         self._capabilities: HarnessCapabilities | None = None
+        self._agent_rules: AgentRules = {}
         self._session: HarnessSession | None = None
         self._event_q: asyncio.Queue[HarnessEvent | HarnessInteractionRequest | None] = (
             asyncio.Queue()
@@ -149,13 +156,20 @@ class OpenCodeAdapter:
             self._port = _allocate_loopback_port()
         return build_opencode_argv(port=self._port)
 
+    def build_environment(self, config: HarnessConfiguration) -> dict[str, str]:
+        """Have the server ask before commands and edits, unless ``yolo`` allows them all."""
+        if config.yolo:
+            return {}
+        inherited = os.environ.get(CONFIG_CONTENT_ENV)
+        return {CONFIG_CONTENT_ENV: asking_config_content(self._agent_rules, inherited)}
+
     def prepare_port(self, port: int | None = None) -> int:
         """Test hook: set/allocate the serve port before build_argv/spawn."""
         self._port = port if port is not None else _allocate_loopback_port()
         return self._port
 
     async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
-        caps, release = await probe_opencode(config)
+        caps, release, self._agent_rules = await probe_opencode(config)
         self._capabilities = caps
         self._release = release
         return caps
@@ -674,11 +688,11 @@ class OpenCodeAdapter:
             return
         interaction_id = uuid4()
         self._pending_interactions[interaction_id] = _PendingPermission(permission_id)
-        tool = props.get("tool")
-        tool_name = tool if isinstance(tool, str) else None
-        if tool_name is None and isinstance(tool, dict):
-            tool_name = "tool"
         permission = props.get("permission")
+        # Current releases put the tool call's ids under ``tool`` and name what is
+        # asked for (``bash``, ``edit``, an MCP tool) in ``permission``.
+        tool = props.get("tool")
+        tool_name = next((name for name in (tool, permission) if isinstance(name, str)), None)
         events = self._normalizer.on_permission(
             permission_id=permission_id,
             tool=tool_name,

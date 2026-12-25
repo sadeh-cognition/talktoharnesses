@@ -24,7 +24,7 @@ from talktoharnesses.remote.provider_configs import list_provider_statuses
 from talktoharnesses.remote.sandbox import SandboxConfig
 from talktoharnesses.remote.sandbox_auth import AUTH_FILE_DEFAULTS, HostCredentials
 
-__all__ = ["credential_statuses"]
+__all__ = ["credential_statuses", "harness_provider_status"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +81,7 @@ def _status(
     config: SandboxConfig, kind: HarnessKind, environ: Mapping[str, str]
 ) -> CredentialStatus:
     if kind is HarnessKind.HARNESS:
-        return _harness_provider_status(config, environ)
+        return harness_provider_status(config, environ)
     credentials = config.host_credentials(kind, environ)
     spec = AUTH_FILE_DEFAULTS[kind]
     managed = config.managed_logins()
@@ -135,7 +135,8 @@ def _read(kind: HarnessKind, credentials: HostCredentials) -> None:
     ).snapshot()
 
 
-def _harness_provider_status(config: SandboxConfig, environ: Mapping[str, str]) -> CredentialStatus:
+def harness_provider_status(config: SandboxConfig, environ: Mapping[str, str]) -> CredentialStatus:
+    """Blocking; ``tth-harness`` counts as signed in once any provider is configured."""
     providers = list_provider_statuses(config, environ)
     configured = [item for item in providers if item.configured]
     env_vars = tuple(

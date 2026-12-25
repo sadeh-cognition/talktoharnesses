@@ -213,9 +213,10 @@ async def test_force_terminate_ignore_interrupt(owned_python: Path, workdir: Pat
     await handle.force_terminate(reason="test")
     code = await handle.wait()
     assert code is not None
-    # Process should be dead.
-    with pytest.raises(ProcessLookupError):
-        os.kill(handle.pid, 0)  # type: ignore[arg-type]
+    # Process should be dead. On Windows the call would send it Ctrl+C instead of asking.
+    if sys.platform != "win32":
+        with pytest.raises(ProcessLookupError):
+            os.kill(handle.pid, 0)  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
@@ -337,6 +338,7 @@ async def test_windows_assignment_failure_kills_suspended_child(
 
     process = FakeProcess()
     create = AsyncMock(return_value=process)
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
 
     def open_process(access: int, inherit: bool, pid: int) -> int:
@@ -355,7 +357,7 @@ async def test_windows_assignment_failure_kills_suspended_child(
         "win32con",
         SimpleNamespace(PROCESS_SET_QUOTA=0x100, PROCESS_TERMINATE=0x1),
     )
-    from tth_opencode.runtime import windows_job
+    from tth_opencode.shared import windows_job
 
     job = object()
     closed: list[object] = []
@@ -372,9 +374,7 @@ async def test_windows_assignment_failure_kills_suspended_child(
     monkeypatch.setattr(windows_job, "resume_process", resume)
 
     with pytest.raises(OSError, match="assignment failed"):
-        await ProcessSupervisor()._create_process_windows(  # type: ignore[reportPrivateUsage]
-            "program", [], str(workdir)
-        )
+        await windows_job.create_process_in_job("program", [], cwd=str(workdir))
     assert process.killed
     assert closed == [job]
     assert create.call_args.kwargs["creationflags"] & 0x00000004

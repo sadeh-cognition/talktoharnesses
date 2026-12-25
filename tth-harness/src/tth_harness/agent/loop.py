@@ -48,7 +48,7 @@ RequestInteraction = Callable[[InteractionRequestedPayload], Awaitable[Interacti
 
 def code_mode_system_prompt(working_directory: Path) -> str:
     return (
-        "You are a capable coding agent operating inside a sandboxed workspace.\n"
+        "You are a capable coding agent working in a project.\n"
         f"Working directory: {working_directory}\n"
         "Use the provided tools to inspect files, make targeted edits, search the codebase, "
         "and run verification commands when needed. Be accurate, concise, and avoid fabricating "

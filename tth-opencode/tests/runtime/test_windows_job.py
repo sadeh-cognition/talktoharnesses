@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 
 import pytest
+from tth_types.enums import ErrorCode
+from tth_types.errors import DomainError
 
-from tth_opencode.runtime import windows_job
+from tth_opencode.shared import windows_job
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="checks the guards of other platforms")
 def test_non_windows_guards() -> None:
     with pytest.raises(RuntimeError):
         windows_job.create_kill_on_close_job()
@@ -94,3 +98,12 @@ def test_resume_process_success_and_failure(monkeypatch: pytest.MonkeyPatch) -> 
     windows_job.resume_process(1)
     with pytest.raises(OSError):
         windows_job.resume_process(2)
+
+
+@pytest.mark.parametrize("argument", ["%PATH%", "a&calc", 'say "hi"', "a|b", "a^b", "!x!", "a\nb"])
+def test_a_batch_launcher_gets_no_argument_cmd_would_act_on(argument: str) -> None:
+    with pytest.raises(DomainError) as refused:
+        windows_job.check_batch_arguments(r"C:\npm\opencode.CMD", ["serve", argument])
+    assert refused.value.code is ErrorCode.INVALID_EXECUTABLE
+    windows_job.check_batch_arguments(r"C:\bin\opencode.exe", ["serve", argument])
+    windows_job.check_batch_arguments(r"C:\npm\opencode.cmd", ["--model", "a/b-1.5:x (y)"])

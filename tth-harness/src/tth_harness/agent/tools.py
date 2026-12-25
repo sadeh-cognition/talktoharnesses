@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import re
 import shutil
+import sys
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -145,6 +147,15 @@ def _read_file_slice(
     if truncated_note is not None:
         return f"{body}\n{truncated_note}" if body else truncated_note
     return body
+
+
+def _bash() -> str | None:
+    """The bash that runs commands: the one the proxy found on a host without
+    sandboxes, else the image's. Windows has none of its own."""
+    configured = os.environ.get("TTH_LOCAL_BASH", "").strip()
+    if configured:
+        return configured
+    return None if sys.platform == "win32" else "/bin/bash"
 
 
 class ToolExecutor:
@@ -358,7 +369,8 @@ class ToolExecutor:
             return ToolExecutionResult(ToolOutcome.CANCELLED, "Permission denied to write file.")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            # As given: text mode would write "\r\n" for each "\n" on Windows.
+            path.write_bytes(content.encode("utf-8"))
         except OSError as exc:
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Could not write {path}: {exc}")
         return ToolExecutionResult(
@@ -414,6 +426,11 @@ class ToolExecutor:
             current = raw.decode("utf-8")
         except UnicodeDecodeError as exc:
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Could not decode {path}: {exc}")
+        if "\r\n" in current and "\n" not in current.replace("\r\n", ""):
+            # ``read_file`` shows no line endings, so the model writes "\n" for them.
+            old_text, new_text = (
+                text.replace("\r\n", "\n").replace("\n", "\r\n") for text in (old_text, new_text)
+            )
         count = current.count(old_text)
         if count == 0:
             return ToolExecutionResult(ToolOutcome.FAILURE, "old_text was not found in file.")
@@ -428,7 +445,7 @@ class ToolExecutor:
             else current.replace(old_text, new_text, 1)
         )
         try:
-            path.write_text(updated, encoding="utf-8")
+            path.write_bytes(updated.encode("utf-8"))
         except OSError as exc:
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Could not write {path}: {exc}")
         return ToolExecutionResult(
@@ -537,6 +554,13 @@ class ToolExecutor:
         command = args.get("command")
         if not isinstance(command, str) or not command.strip():
             return ToolExecutionResult(ToolOutcome.FAILURE, "run_shell requires a command.")
+        bash = _bash()
+        if bash is None:
+            return ToolExecutionResult(
+                ToolOutcome.FAILURE,
+                "Commands need bash, which this machine lacks. On Windows, Git for Windows "
+                "brings it.",
+            )
         cwd = self._resolve_path(str(args.get("cwd") or "."))
         timeout_raw = args.get("timeout_seconds")
         timeout = (
@@ -569,7 +593,7 @@ class ToolExecutor:
             summary=command,
             action=CommandApprovalAction.from_shell_line(command),
             session_key=f"shell:{cwd}:{command}",
-            command_args=("/bin/bash", "-lc", command),
+            command_args=(bash, "-lc", command),
             redaction_patterns=redaction_patterns,
         )
         if not approved:
@@ -578,7 +602,7 @@ class ToolExecutor:
             return ToolExecutionResult(ToolOutcome.FAILURE, f"Working directory not found: {cwd}")
 
         proc_result = await self._subprocesses.run(
-            ("/bin/bash", "-lc", command),
+            (bash, "-lc", command),
             cwd=cwd,
             timeout=timeout,
             max_capture_bytes=MAX_CAPTURE_BYTES,

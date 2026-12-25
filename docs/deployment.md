@@ -159,6 +159,11 @@ ranges, or health timeout). Other unexpected startup failures surface as
 readiness probing never spawns or builds — it only reattaches to sandboxes
 that are already running.
 
+A host can also run harnesses without Docker or any sandbox, natively on
+Windows too, with `TTH_SANDBOX_BACKEND=none`: see
+[ADR 0011](adr/0011-hosts-without-sandboxes.md) for what that gives up and
+`deploy/README.md` (Running without sandboxes) for how.
+
 The per-sandbox split token is stored in the clear in the proxy database; it
 guards loopback-only traffic between the proxy and its containers, which share
 the same trust domain.

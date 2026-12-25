@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import stat
+import sys
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -46,7 +49,7 @@ async def test_grep_blocks_rg_flag_injection_and_requires_read_approval(tmp_path
     result = await executor.execute(
         turn_id=uuid4(),
         name="grep",
-        arguments={"pattern": f"--pre=touch {pwned}", "path": "."},
+        arguments={"pattern": f"--pre=touch {pwned.as_posix()}", "path": "."},
     )
     assert len(requested) == 1
     assert not pwned.exists()
@@ -248,8 +251,9 @@ async def test_tools_edge_cases_and_session_store_permissions(
         mode="code",
         messages=[ChatMessage(role="user", content="hi")],
     )
-    mode = stat.S_IMODE((sessions_dir / "sess-perm.json").stat().st_mode)
-    assert mode == 0o600
+    if sys.platform != "win32":
+        mode = stat.S_IMODE((sessions_dir / "sess-perm.json").stat().st_mode)
+        assert mode == 0o600
 
 
 @pytest.mark.asyncio
@@ -311,11 +315,47 @@ async def test_glob_supports_double_star_and_read_file_validates_before_approval
     large_shell = await yolo_executor.execute(
         turn_id=uuid4(),
         name="run_shell",
-        arguments={"command": "python3 -c \"print('x' * 200000)\""},
+        arguments={"command": "head -c 200000 /dev/zero | tr '\\0' x"},
     )
     assert large_shell.outcome == ToolOutcome.SUCCESS
     assert large_shell.output.endswith("... (output truncated)")
     assert len(large_shell.output) <= 32_100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (b"one\ntwo\nthree\n", b"one\n2\n2b\nthree\n"),
+        (b"one\r\ntwo\r\nthree\r\n", b"one\r\n2\r\n2b\r\nthree\r\n"),
+    ],
+)
+async def test_edits_keep_the_line_endings_of_a_file(
+    tmp_path: Path, before: bytes, after: bytes
+) -> None:
+    async def unasked(payload: InteractionRequestedPayload) -> InteractionAnswer:
+        raise AssertionError(payload)
+
+    executor = ToolExecutor(
+        working_directory=tmp_path,
+        workspace_grant=WorkspaceGrant(writable=(str(tmp_path),)),
+        yolo=True,
+        request_interaction=unasked,
+    )
+    written = await executor.execute(
+        turn_id=uuid4(), name="write_file", arguments={"path": "new.txt", "content": "a\nb\n"}
+    )
+    assert written.outcome == ToolOutcome.SUCCESS
+    assert (tmp_path / "new.txt").read_bytes() == b"a\nb\n"
+
+    (tmp_path / "old.txt").write_bytes(before)
+    edited = await executor.execute(
+        turn_id=uuid4(),
+        name="edit_file",
+        arguments={"path": "old.txt", "old_text": "one\ntwo", "new_text": "one\n2\n2b"},
+    )
+    assert edited.outcome == ToolOutcome.SUCCESS
+    assert (tmp_path / "old.txt").read_bytes() == after
 
 
 @pytest.mark.asyncio
@@ -355,7 +395,7 @@ async def test_subprocess_stop_on_limit_and_large_grep_do_not_cancel(tmp_path: P
     # Child writes > MAX_CAPTURE_BYTES to stdout and keeps stderr open until killed.
     res = await runner.run(
         (
-            "python3",
+            sys.executable,
             "-c",
             "import sys, time; sys.stdout.write('a' * 200000); sys.stdout.flush(); time.sleep(5)",
         ),
@@ -588,3 +628,102 @@ async def test_ask_user_returns_tool_failure_on_duplicate_or_redacted_duplicate_
     assert redacted_dup.outcome == ToolOutcome.FAILURE
     assert "duplicate option" in redacted_dup.output.lower()
     assert not requested
+
+
+def _yolo(directory: Path) -> ToolExecutor:
+    return ToolExecutor(
+        working_directory=directory,
+        workspace_grant=None,
+        yolo=True,
+        request_interaction=lambda _p: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_shell_uses_the_hosts_bash_and_empty_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bash = os.environ.get("TTH_LOCAL_BASH") or "/bin/bash"
+    monkeypatch.setenv("TTH_LOCAL_BASH", bash)
+    result = await _yolo(tmp_path).execute(
+        turn_id=uuid4(),
+        name="run_shell",
+        # Reading input must end at once, not wait for someone to type.
+        arguments={"command": 'cat; printf \'%s|%s\' "$BASH_VERSION" "$(basename "$PWD")"'},
+    )
+    assert result.outcome == ToolOutcome.SUCCESS
+    version, _, directory = result.output.partition("|")
+    assert version and directory == tmp_path.name
+
+
+@pytest.mark.asyncio
+async def test_run_shell_names_the_fix_when_windows_has_no_bash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("TTH_LOCAL_BASH", raising=False)
+    monkeypatch.setattr("tth_harness.agent.tools.sys.platform", "win32")
+    result = await _yolo(tmp_path).execute(
+        turn_id=uuid4(), name="run_shell", arguments={"command": "echo hello"}
+    )
+    assert result.outcome == ToolOutcome.FAILURE
+    assert "Git for Windows" in result.output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended_by", ["timeout", "interrupt"])
+async def test_a_stopped_command_takes_its_children_along(tmp_path: Path, ended_by: str) -> None:
+    from tth_harness.agent.subprocess_runner import SubprocessRunner
+
+    beat = tmp_path / "beat"
+    child = (
+        "import sys, time, pathlib\n"
+        "while True:\n"
+        "    pathlib.Path(sys.argv[1]).write_text(str(time.time()))\n"
+        "    time.sleep(0.05)\n"
+    )
+    parent = (
+        "import subprocess, sys, time\n"
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]])\n"
+        "time.sleep(60)\n"
+    )
+    runner = SubprocessRunner()
+    running = asyncio.create_task(
+        runner.run(
+            (sys.executable, "-c", parent, child, str(beat)),
+            timeout=3.0 if ended_by == "timeout" else 60.0,
+            max_capture_bytes=1000,
+        )
+    )
+    deadline = time.monotonic() + 20
+    while not beat.exists() and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    assert beat.exists()
+    if ended_by == "interrupt":
+        runner.terminate_all()
+    result = await asyncio.wait_for(running, 20)
+    assert result.timed_out is (ended_by == "timeout")
+    await asyncio.sleep(0.3)
+    last = beat.stat().st_mtime_ns
+    await asyncio.sleep(0.5)
+    assert beat.stat().st_mtime_ns == last
+
+
+@pytest.mark.asyncio
+async def test_a_finished_command_leaves_its_background_process_running(tmp_path: Path) -> None:
+    from tth_harness.agent.subprocess_runner import SubprocessRunner
+
+    done = tmp_path / "done"
+    child = "import sys, time, pathlib; time.sleep(1); pathlib.Path(sys.argv[1]).touch()"
+    parent = (
+        "import subprocess, sys\n"
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]],"
+        " stdin=-3, stdout=-3, stderr=-3)\n"
+    )
+    result = await SubprocessRunner().run(
+        (sys.executable, "-c", parent, child, str(done)), timeout=20.0, max_capture_bytes=1000
+    )
+    assert result.exit_code == 0
+    deadline = time.monotonic() + 10
+    while not done.exists() and time.monotonic() < deadline:
+        await asyncio.sleep(0.1)
+    assert done.exists()
