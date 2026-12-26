@@ -72,7 +72,7 @@ def test_validate_service_tier_rejects_an_unadvertised_tier(
     with pytest.raises(DomainError) as exc:
         validate_service_tier(_configuration(model, service_tier), CAPABILITIES)
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {
-        "service_tier": service_tier,
-        "advertised_service_tiers": advertised,
-    }
+    assert (exc.value.details["value"], exc.value.details["supported"]) == (
+        service_tier,
+        advertised,
+    )

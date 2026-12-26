@@ -13,6 +13,8 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from tth_types.credentials import CredentialStatus
+from tth_types.enums import HarnessSetting
+from tth_types.errors import unsupported_setting
 from tth_types.model_calls import ModelCallSections, TurnModelCalls
 from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
@@ -1443,10 +1445,11 @@ class TalkToHarnessesService:
                 for m in capabilities.models
             )
         ):
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "target harness does not support the requested model",
-                details={"model": configuration.model},
+            raise unsupported_setting(
+                harness.kind,
+                HarnessSetting.MODEL,
+                configuration.model,
+                supported=(m.id for m in capabilities.models),
             )
         # "default" is every kind's own mode, accepted though never advertised.
         if (
@@ -1454,10 +1457,11 @@ class TalkToHarnessesService:
             and capabilities.modes
             and all(m.id != configuration.mode for m in capabilities.modes)
         ):
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "target harness does not support the requested mode",
-                details={"mode": configuration.mode},
+            raise unsupported_setting(
+                harness.kind,
+                HarnessSetting.MODE,
+                configuration.mode,
+                supported=(m.id for m in capabilities.modes),
             )
         validate_effort(configuration, capabilities)
         validate_service_tier(configuration, capabilities)

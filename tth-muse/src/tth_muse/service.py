@@ -45,7 +45,8 @@ from tth_muse.service_config import (
     extra_shutdown,
 )
 from tth_muse.sessions import SessionEntry, get_session_store
-from tth_muse.shared.paths import resolve_directory, resolve_kind_executable
+from tth_muse.shared.directories import resolve_directory
+from tth_muse.shared.paths import resolve_kind_executable
 from tth_muse.shared.policy import RuntimePolicy
 from tth_muse.shared.probe_handoff import ProbeHandoff
 

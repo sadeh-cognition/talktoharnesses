@@ -13,11 +13,12 @@ import pytest
 from pydantic import ValidationError
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
+from tth_types.public_messages import public_message
 
 from tth_opencode.shared import paths as paths_mod
+from tth_opencode.shared.directories import effective_access, resolve_directory
 from tth_opencode.shared.paths import (
     naming_executable,
-    resolve_directory,
     resolve_executable,
     resolve_kind_executable,
     resolve_launch_paths,
@@ -97,7 +98,7 @@ def test_effective_access_fallback_and_stat_failure(tmp_path: Path, owned_python
         raise TypeError("no effective_ids")
 
     with patch.object(paths_mod.os, "access", side_effect=_access_raises):
-        assert paths_mod._effective_access(owned_python) is True
+        assert effective_access(owned_python) is True
 
     with (
         patch.object(Path, "stat", side_effect=OSError("gone")),
@@ -153,7 +154,7 @@ def test_effective_access_on_windows_skips_effective_ids(
         return True
 
     monkeypatch.setattr(paths_mod.os, "access", access_ok)
-    assert paths_mod._effective_access(exe) is True
+    assert effective_access(exe) is True
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes and owners")
@@ -186,10 +187,10 @@ def test_effective_access_group_and_other_bits(
     monkeypatch.setattr(paths_mod.os, "getegid", lambda: 20)
     monkeypatch.setattr(paths_mod.os, "getgroups", lambda: [20])
     monkeypatch.setattr(Path, "stat", stat_group)
-    assert paths_mod._effective_access(exe) is True
+    assert effective_access(exe) is True
     monkeypatch.setattr(Path, "stat", stat_other)
     monkeypatch.setattr(paths_mod.os, "getgroups", empty_groups)
-    assert paths_mod._effective_access(exe) is True
+    assert effective_access(exe) is True
 
 
 def test_windows_ownership_reads_sids_through_pywin32(
@@ -311,12 +312,13 @@ def test_resolve_kind_executable_missing_path(monkeypatch: pytest.MonkeyPatch) -
         "kind": "opencode",
         "executable": "opencode",
         "variable": "TALKTOHARNESSES_OPENCODE_EXECUTABLE",
+        "variable_set": False,
     }
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes and owners")
 @pytest.mark.parametrize("configured", [True, False])
-def test_an_owner_mismatch_names_the_cli_and_the_variable_in_use(
+def test_an_owner_mismatch_names_the_cli_and_the_variable_to_set(
     owned_python: Path, monkeypatch: pytest.MonkeyPatch, configured: bool
 ) -> None:
     variable = "TALKTOHARNESSES_OPENCODE_EXECUTABLE"
@@ -336,7 +338,9 @@ def test_an_owner_mismatch_names_the_cli_and_the_variable_in_use(
     assert exc.value.code is ErrorCode.EXECUTABLE_OWNER_MISMATCH
     assert exc.value.details["reason"] == "owner_mismatch"
     assert exc.value.details["executable"] == "opencode"
-    assert exc.value.details.get("variable") == (variable if configured else None)
+    message = public_message(exc.value.code, details=exc.value.details)
+    assert (f"named by {variable}" in message) is configured
+    assert f"set {variable} to a copy that user owns" in message
 
 
 def test_resolve_kind_executable_does_not_fallback_from_invalid_env(

@@ -246,3 +246,44 @@ class ErrorCode(StrEnum):
     NOT_FOUND = "not_found"
     PERMISSION_DENIED = "permission_denied"
     LOGIN_IN_PROGRESS = "login_in_progress"
+
+
+class ExecutableReason(StrEnum):
+    """Why a harness's CLI cannot be used: ``details["reason"]`` of an
+    ``invalid_executable`` or ``executable_owner_mismatch``."""
+
+    NOT_FOUND_ON_PATH = "not_found_on_path"
+    NOT_FOUND = "not_found"
+    NOT_A_FILE = "not_a_file"
+    NOT_EXECUTABLE = "not_executable"
+    OWNER_MISMATCH = "owner_mismatch"
+    OWNERSHIP_UNREADABLE = "ownership_unreadable"
+    PYWIN32_MISSING = "pywin32_missing"
+    BATCH_FILE_UNSAFE_ARGS = "batch_file_unsafe_args"
+    SPAWN_FAILED = "spawn_failed"
+
+
+class IncompatibleReason(StrEnum):
+    """What a ``provider_incompatible`` found: its ``details["reason"]``."""
+
+    AUTHENTICATION_REQUIRED = "authentication_required"
+    AUTHENTICATION_FAILED = "authentication_failed"
+    UNSUPPORTED_PLATFORM = "unsupported_platform"
+    BELOW_FLOOR = "below_floor"
+    VERSION_COMMAND_FAILED = "version_command_failed"
+    VERSION_UNREADABLE = "version_unreadable"
+    MODEL_DISCOVERY_FAILED = "model_discovery_failed"
+    AGENT_DISCOVERY_FAILED = "agent_discovery_failed"
+    CONFIG_UNREADABLE = "config_unreadable"
+    SDK_MISSING = "sdk_missing"
+    SDK_VERSION_MISMATCH = "sdk_version_mismatch"
+    UNSUPPORTED_SETTING = "unsupported_setting"
+
+
+class HarnessSetting(StrEnum):
+    """A harness configuration value the harness itself must offer, as messages name it."""
+
+    EFFORT = "effort"
+    MODE = "mode"
+    MODEL = "model"
+    SERVICE_TIER = "service tier"

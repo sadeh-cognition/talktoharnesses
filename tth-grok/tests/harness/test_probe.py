@@ -9,12 +9,13 @@ from typing import Any
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
     LaunchSnapshot,
 )
+from tth_types.public_messages import public_message
 
 from tests.fakes import _FakeAcpProcess
 from tth_grok.harness import probe as probe_mod

@@ -20,7 +20,7 @@ from tth_types.adapter import (
     TurnRequest,
 )
 from tth_types.enums import ApprovalDecision, ErrorCode, FileOperation, HarnessKind
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
 from tth_types.events import (
     AssistantMessageCompletedPayload,
     HarnessEvent,
@@ -38,6 +38,7 @@ from tth_types.harness import (
     InteractionAnswer,
     LaunchSnapshot,
 )
+from tth_types.public_messages import public_message
 
 from tth_muse.harness import adapter as adapter_module
 from tth_muse.harness import config_dir as config_dir_module
@@ -928,7 +929,7 @@ async def test_probe_rejects_a_mode_muse_cannot_apply() -> None:
             HarnessConfiguration(kind=HarnessKind.MUSE, working_directory="/tmp", mode="plan")
         )
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"mode": "plan"}
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "plan")
 
 
 @pytest.mark.parametrize("resume", [False, True])
@@ -965,7 +966,7 @@ async def test_start_and_resume_reject_a_mode_muse_cannot_apply(
         else:
             await adapter.start(request)
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"mode": "plan"}
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "plan")
     assert host.commands == []
 
 

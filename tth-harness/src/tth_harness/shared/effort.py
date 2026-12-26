@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import HarnessKind, HarnessSetting
+from tth_types.errors import unsupported_setting
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -33,11 +33,9 @@ def validate_effort(
         return
     advertised = effective_efforts(capabilities, configuration.model)
     if all(item.id != configuration.effort for item in advertised):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "harness does not support the requested effort",
-            details={
-                "effort": configuration.effort,
-                "advertised_efforts": [item.id for item in advertised],
-            },
+        raise unsupported_setting(
+            capabilities.kind,
+            HarnessSetting.EFFORT,
+            configuration.effort,
+            supported=(item.id for item in advertised),
         )

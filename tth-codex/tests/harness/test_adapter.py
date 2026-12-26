@@ -1253,7 +1253,8 @@ def test_codex_settings_reject_an_unknown_mode() -> None:
     with pytest.raises(DomainError) as exc:
         _codex_settings("danger-zone")
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"mode": "danger-zone"}
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "danger-zone")
+    assert exc.value.details["supported"] == ["read_only", "workspace_write", "full_access"]
 
 
 def test_codex_settings_import_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1320,7 +1321,7 @@ async def test_probe_rejects_unsupported_codex_mode(
         await adapter.probe(harness_config().model_copy(update={"mode": "plan"}))
 
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"mode": "plan"}
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "plan")
 
 
 @pytest.mark.asyncio

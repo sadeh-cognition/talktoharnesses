@@ -5,17 +5,18 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
 from tth_types.errors import DomainError
 
-from tth_prime_agent.shared.paths import naming_executable, resolve_directory
+from tth_prime_agent.shared.directories import resolve_directory
+from tth_prime_agent.shared.paths import naming_executable
 
 
 async def run_cli(
     executable: Path,
     *args: str,
     kind: HarnessKind,
-    reason: str,
+    reason: IncompatibleReason,
     working_directory: str | None = None,
 ) -> str:
     """The output of ``executable *args``.
@@ -61,4 +62,6 @@ async def run_cli(
 
 async def cli_version(executable: Path, kind: HarnessKind) -> str:
     """What the CLI prints for ``--version``."""
-    return await run_cli(executable, "--version", kind=kind, reason="version_command_failed")
+    return await run_cli(
+        executable, "--version", kind=kind, reason=IncompatibleReason.VERSION_COMMAND_FAILED
+    )

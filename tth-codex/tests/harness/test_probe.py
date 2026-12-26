@@ -8,8 +8,9 @@ from typing import cast
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration, HarnessServiceTierInfo
+from tth_types.public_messages import public_message
 
 from tests.releases import compatible_release
 from tth_codex.harness import probe as probe_mod

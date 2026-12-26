@@ -8,8 +8,7 @@ from functools import lru_cache
 from importlib import resources
 
 from pydantic import BaseModel, ConfigDict, Field
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import HarnessKind
 from tth_types.harness import HarnessCapabilities
 
 from tth_antigravity.shared.compatibility import (
@@ -21,6 +20,7 @@ from tth_antigravity.shared.compatibility import (
     enforce_operation,
     reject_below_floor,
     validate_floor_document,
+    version_unreadable,
 )
 
 _COMPAT = ConfigDict(extra="forbid", frozen=True)
@@ -81,15 +81,7 @@ def parse_version_stdout(version_stdout: str) -> str:
     complete = version_stdout.strip()
     match = _VERSION.search(complete) if complete and "\n" not in complete else None
     if match is None:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "malformed agy version output",
-            details={
-                "reason": "version_unreadable",
-                "harness": "antigravity",
-                "version_stdout": complete[:200],
-            },
-        )
+        raise version_unreadable("antigravity", complete)
     return match.group(1)
 
 

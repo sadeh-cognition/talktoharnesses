@@ -1,4 +1,4 @@
-"""Strict path resolution for executables and workspace roots (no creation)."""
+"""Strict path resolution for the harness CLI and what it is launched in (no creation)."""
 
 from __future__ import annotations
 
@@ -10,49 +10,28 @@ from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError, process_limit_reached
+from tth_types.enums import ErrorCode, ExecutableReason, HarnessKind
+from tth_types.errors import DomainError, process_limit_error, process_limit_reached
+
+from tth_cursor.shared.directories import effective_access, resolve_directory
 
 _KIND_EXECUTABLES: dict[HarnessKind, tuple[str, str]] = {
     HarnessKind.CURSOR: ("cursor-agent", "TALKTOHARNESSES_CURSOR_EXECUTABLE"),
 }
 
 
-def resolve_directory(path: str, *, error_code: ErrorCode) -> Path:
-    """Resolve symlinks strictly; require an existing directory. Never create."""
-    try:
-        resolved = Path(path).resolve(strict=True)
-    except (FileNotFoundError, OSError) as exc:
-        raise DomainError(
-            error_code,
-            f"directory not found: {path}",
-            details={"path": path},
-        ) from exc
-    if not resolved.is_dir():
-        raise DomainError(
-            error_code,
-            f"path is not a directory: {path}",
-            details={"path": path, "resolved": str(resolved)},
-        )
-    if not _effective_access(resolved):
-        raise DomainError(
-            error_code,
-            f"directory cannot be entered: {path}",
-            details={"path": path, "resolved": str(resolved)},
-        )
-    return resolved
-
-
-def _program_details(kind: HarnessKind) -> dict[str, str]:
+def _program_details(kind: HarnessKind) -> dict[str, object]:
     """What a public message may say about ``kind``'s CLI: its names, never its path.
 
-    ``variable`` is there only when it names the executable in use.
+    ``variable_set`` says whether the variable names the CLI in use, rather than PATH.
     """
     name, variable = _KIND_EXECUTABLES[kind]
-    details = {"kind": kind.value, "executable": name}
-    if variable in os.environ:
-        details["variable"] = variable
-    return details
+    return {
+        "kind": kind.value,
+        "executable": name,
+        "variable": variable,
+        "variable_set": variable in os.environ,
+    }
 
 
 @contextlib.contextmanager
@@ -69,15 +48,13 @@ def naming_executable(kind: HarnessKind) -> Generator[None]:
         raise
     except OSError as exc:
         if process_limit_reached(exc):
-            raise DomainError(
-                ErrorCode.SANDBOX_UNAVAILABLE,
-                f"no process left to start the {kind.value} CLI: {exc}",
-                details={"kind": kind.value, "reason": "process_limit_reached"},
+            raise process_limit_error(
+                kind, f"no process left to start the {kind.value} CLI: {exc}"
             ) from exc
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"failed to start the {kind.value} CLI: {exc}",
-            details={**_program_details(kind), "reason": "spawn_failed"},
+            details={**_program_details(kind), "reason": ExecutableReason.SPAWN_FAILED},
         ) from exc
 
 
@@ -99,7 +76,7 @@ def resolve_kind_executable(kind: HarnessKind) -> Path:
             raise DomainError(
                 ErrorCode.INVALID_EXECUTABLE,
                 f"{name} not found on PATH",
-                details={"reason": "not_found_on_path", "variable": environment_variable},
+                details={"reason": ExecutableReason.NOT_FOUND_ON_PATH},
             )
         return resolve_executable(path)
 
@@ -112,41 +89,33 @@ def resolve_executable(path: str) -> Path:
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"executable not found: {path}",
-            details={"reason": "not_found", "path": path},
+            details={"reason": ExecutableReason.NOT_FOUND, "path": path},
         ) from exc
 
     if not resolved.is_file():
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"executable is not a regular file: {path}",
-            details={"reason": "not_a_file", "path": path, "resolved": str(resolved)},
+            details={
+                "reason": ExecutableReason.NOT_A_FILE,
+                "path": path,
+                "resolved": str(resolved),
+            },
         )
 
-    if not _effective_access(resolved):
+    if not effective_access(resolved):
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"executable is not executable: {path}",
-            details={"reason": "not_executable", "path": path, "resolved": str(resolved)},
+            details={
+                "reason": ExecutableReason.NOT_EXECUTABLE,
+                "path": path,
+                "resolved": str(resolved),
+            },
         )
 
     _check_ownership(resolved)
     return resolved
-
-
-def _effective_access(path: Path) -> bool:
-    """Check execute (for a directory, enter) permission with the credentials used for ownership."""
-    if sys.platform == "win32":
-        return os.access(path, os.X_OK)
-    try:
-        return os.access(path, os.X_OK, effective_ids=True)
-    except (NotImplementedError, TypeError):
-        st = path.stat()
-        mode = st.st_mode
-        if st.st_uid == os.geteuid():
-            return bool(mode & 0o100)
-        if st.st_gid == os.getegid() or st.st_gid in os.getgroups():
-            return bool(mode & 0o010)
-        return bool(mode & 0o001)
 
 
 def _check_ownership(path: Path) -> None:
@@ -159,14 +128,14 @@ def _check_ownership(path: Path) -> None:
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"cannot stat executable: {path}",
-            details={"reason": "ownership_unreadable", "path": str(path)},
+            details={"reason": ExecutableReason.OWNERSHIP_UNREADABLE, "path": str(path)},
         ) from exc
     if st.st_uid != os.geteuid():
         raise DomainError(
             ErrorCode.EXECUTABLE_OWNER_MISMATCH,
             f"executable owner does not match effective UID: {path}",
             details={
-                "reason": "owner_mismatch",
+                "reason": ExecutableReason.OWNER_MISMATCH,
                 "path": str(path),
                 "owner_uid": st.st_uid,
                 "euid": os.geteuid(),
@@ -201,20 +170,20 @@ def _check_ownership_windows(path: Path) -> None:
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             "pywin32 is required for Windows executable ownership checks",
-            details={"reason": "pywin32_missing", "path": str(path)},
+            details={"reason": ExecutableReason.PYWIN32_MISSING, "path": str(path)},
         ) from exc
     except Exception as exc:  # noqa: BLE001
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"cannot read Windows file ownership: {path}",
-            details={"reason": "ownership_unreadable", "path": str(path)},
+            details={"reason": ExecutableReason.OWNERSHIP_UNREADABLE, "path": str(path)},
         ) from exc
 
     if owner_sid != user_sid:
         raise DomainError(
             ErrorCode.EXECUTABLE_OWNER_MISMATCH,
             f"executable owner SID does not match current token: {path}",
-            details={"reason": "owner_mismatch", "path": str(path)},
+            details={"reason": ExecutableReason.OWNER_MISMATCH, "path": str(path)},
         )
 
 

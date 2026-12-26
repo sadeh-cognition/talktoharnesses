@@ -228,6 +228,6 @@ async def test_every_probe_inspects_the_host(
     await probe_module.probe_muse(config)
     assert calls == 2
     # The model is still checked against the catalog the probe inspected.
-    with pytest.raises(Exception, match="not in its catalog"):
+    with pytest.raises(Exception, match="does not support the requested model"):
         await probe_module.probe_muse(config.model_copy(update={"model": "missing"}))
     assert calls == 3

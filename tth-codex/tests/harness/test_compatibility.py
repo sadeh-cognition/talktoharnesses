@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import pytest
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
+from tth_types.public_messages import public_message
 
 from tth_codex.harness.compatibility import (
     load_codex_compatibility,

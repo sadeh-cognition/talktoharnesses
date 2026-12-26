@@ -14,8 +14,9 @@ from typing import Any
 import pytest
 from docker.errors import APIError, ImageNotFound
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
 from tth_types.image_instructions import parse_image_instructions
+from tth_types.public_messages import public_message
 
 from talktoharnesses.remote import docker_ops
 from talktoharnesses.remote.custom_images import (

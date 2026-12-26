@@ -21,8 +21,8 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind, HarnessSetting
+from tth_types.errors import DomainError, unsupported_setting
 from tth_types.events import HarnessEvent, InteractionRequestedPayload
 from tth_types.harness import (
     HarnessCapabilities,
@@ -111,17 +111,20 @@ def _permission_mode(config: HarnessConfiguration) -> PermissionMode:
     mode = config.mode or "default"
     if config.yolo:
         if mode != "default":
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "Claude yolo already bypasses permissions; it takes no other mode",
-                details={"mode": config.mode},
+            # Yolo already bypasses permissions.
+            raise unsupported_setting(
+                config.kind,
+                HarnessSetting.MODE,
+                config.mode,
+                supported=(),
             )
         return "bypassPermissions"
     if mode not in _MODE_IDS:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "unsupported Claude mode",
-            details={"mode": config.mode},
+        raise unsupported_setting(
+            config.kind,
+            HarnessSetting.MODE,
+            config.mode,
+            supported=(info.id for info in CLAUDE_MODES),
         )
     return cast(PermissionMode, mode)
 

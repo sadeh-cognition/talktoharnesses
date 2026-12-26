@@ -35,7 +35,7 @@ from tth_codex.harness.codex_home import CodexHomeGate
 from tth_codex.harness.compatibility import load_codex_compatibility
 from tth_codex.sessions import SessionEntry, get_session_store
 from tth_codex.shared.compatibility import compare_dotted, version_advisory
-from tth_codex.shared.paths import resolve_directory
+from tth_codex.shared.directories import resolve_directory
 from tth_codex.shared.policy import RuntimePolicy
 from tth_codex.shared.probe_handoff import ProbeHandoff
 

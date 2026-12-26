@@ -6,7 +6,7 @@ import asyncio
 import os
 from typing import Any, cast
 
-from tth_types.enums import ErrorCode
+from tth_types.enums import ErrorCode, IncompatibleReason
 from tth_types.errors import DomainError
 
 from tth_antigravity import __version__
@@ -140,7 +140,10 @@ def select_auth_method(methods: frozenset[str]) -> str:
         ErrorCode.PROVIDER_INCOMPATIBLE,
         "Antigravity credentials are unavailable; seed the sandbox from an agy login "
         "or pass GEMINI_API_KEY into the sandbox",
-        details={"reason": "authentication_required", "auth_methods": sorted(methods)},
+        details={
+            "reason": IncompatibleReason.AUTHENTICATION_REQUIRED,
+            "auth_methods": sorted(methods),
+        },
     )
 
 
@@ -155,7 +158,7 @@ async def authenticate_antigravity(connection: AcpConnection[Any], methods: froz
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "Antigravity authentication failed; refresh the sandbox agy login or GEMINI_API_KEY",
             details={
-                "reason": "authentication_failed",
+                "reason": IncompatibleReason.AUTHENTICATION_FAILED,
                 "method_id": method_id,
                 "remote_code": exc.code,
             },
@@ -188,7 +191,7 @@ async def request_with_authentication(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "Antigravity still requires authentication after a headless login",
             details={
-                "reason": "authentication_failed",
+                "reason": IncompatibleReason.AUTHENTICATION_FAILED,
                 "method_id": method_id,
                 "remote_code": exc.code,
             },

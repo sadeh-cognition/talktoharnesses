@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessSetting, IncompatibleReason
+from tth_types.errors import DomainError, unsupported_setting
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -99,7 +99,7 @@ async def probe_cursor(
         executable,
         "--list-models",
         kind=config.kind,
-        reason="model_discovery_failed",
+        reason=IncompatibleReason.MODEL_DISCOVERY_FAILED,
         working_directory=config.working_directory,
     )
     models = _parse_models(output)
@@ -125,10 +125,11 @@ async def probe_cursor(
     validate_effort(config, capabilities)
     requested_mode = requested_cursor_mode(config.mode)
     if requested_mode is not None and all(mode.id != requested_mode for mode in modes):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Cursor mode is not advertised",
-            details={"mode": config.mode},
+        raise unsupported_setting(
+            config.kind,
+            HarnessSetting.MODE,
+            config.mode,
+            supported=(mode.id for mode in modes),
         )
     return capabilities, release
 
@@ -440,5 +441,6 @@ def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "Cursor advertised no models",
+            details={"reason": IncompatibleReason.MODEL_DISCOVERY_FAILED, "harness": "cursor"},
         )
     return tuple(models)

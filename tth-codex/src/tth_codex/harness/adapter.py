@@ -18,8 +18,8 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind, HarnessSetting
+from tth_types.errors import DomainError, unsupported_setting
 from tth_types.events import HarnessEvent
 from tth_types.harness import (
     HarnessCapabilities,
@@ -46,7 +46,7 @@ from tth_codex.harness.schemas import (
     parse_codex_notification,
     parse_codex_server_request_params,
 )
-from tth_codex.shared.compatibility import sdk_missing
+from tth_codex.shared.sdk import sdk_missing
 
 logger = logging.getLogger(__name__)
 
@@ -129,10 +129,11 @@ def _codex_settings(mode: str | None) -> tuple[Any, Any]:
     }
     canonical = canonical_codex_mode(mode)
     if canonical is None:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "unsupported codex mode",
-            details={"mode": mode},
+        raise unsupported_setting(
+            HarnessKind.CODEX,
+            HarnessSetting.MODE,
+            mode,
+            supported=sandboxes,
         )
     sandbox = sandboxes[canonical]
     # ApprovalMode.auto_review pairs on-request with ApprovalsReviewer.auto_review,

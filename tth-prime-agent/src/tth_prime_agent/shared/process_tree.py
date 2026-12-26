@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from tth_types.enums import ErrorCode
+from tth_types.enums import ErrorCode, ExecutableReason
 from tth_types.errors import DomainError
 
 from tth_prime_agent.shared.windows_job import (
@@ -36,7 +36,7 @@ def check_batch_arguments(program: str, args: Sequence[str]) -> None:
                 ErrorCode.INVALID_EXECUTABLE,
                 f"cannot pass {arg!r} through the batch file {program}; "
                 "name the program it starts instead",
-                details={"reason": "batch_file_unsafe_args", "path": program},
+                details={"reason": ExecutableReason.BATCH_FILE_UNSAFE_ARGS, "path": program},
             )
 
 

@@ -11,8 +11,8 @@ from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessSetting
+from tth_types.errors import DomainError, unsupported_setting
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -111,16 +111,18 @@ async def probe_antigravity(
     validate_effort(config, capabilities)
     requested_mode = requested_antigravity_mode(config.mode)
     if requested_mode is not None and all(mode.id != requested_mode for mode in discovery.modes):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Antigravity mode is not advertised",
-            details={"mode": config.mode, "advertised_modes": [m.id for m in discovery.modes]},
+        raise unsupported_setting(
+            config.kind,
+            HarnessSetting.MODE,
+            config.mode,
+            supported=(mode.id for mode in discovery.modes),
         )
     if config.model is not None and all(model.id != config.model for model in discovery.models):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Antigravity model is not advertised",
-            details={"model": config.model, "advertised_models": [m.id for m in discovery.models]},
+        raise unsupported_setting(
+            config.kind,
+            HarnessSetting.MODEL,
+            config.model,
+            supported=(model.id for model in discovery.models),
         )
     return capabilities, release
 

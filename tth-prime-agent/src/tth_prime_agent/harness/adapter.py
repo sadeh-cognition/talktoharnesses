@@ -17,8 +17,8 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting
+from tth_types.errors import DomainError, unsupported_setting
 from tth_types.events import HarnessEvent
 from tth_types.harness import (
     HarnessCapabilities,
@@ -117,10 +117,12 @@ class PrimeAgentAdapter:
 
     def build_argv(self, config: HarnessConfiguration) -> tuple[str, ...]:
         if config.mode is not None:
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "Prime Agent mode no longer represents thinking; recreate the harness with effort",
-                details={"mode": config.mode},
+            # Thinking is the effort now.
+            raise unsupported_setting(
+                config.kind,
+                HarnessSetting.MODE,
+                config.mode,
+                supported=(),
             )
         return build_prime_agent_argv(model=config.model, effort=config.effort)
 

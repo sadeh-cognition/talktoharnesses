@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -17,6 +17,7 @@ from tth_types.harness import (
     HarnessModelInfo,
     LaunchSnapshot,
 )
+from tth_types.public_messages import public_message
 
 from tests.fakes import _FakeAcpProcess
 from tth_cursor.harness import probe as probe_mod
@@ -169,7 +170,10 @@ async def test_probe_cursor_success_and_error_paths(monkeypatch: pytest.MonkeyPa
             )
         )
     assert mode_exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert mode_exc.value.details == {"mode": "telepathy"}
+    assert (mode_exc.value.details["setting"], mode_exc.value.details["value"]) == (
+        "mode",
+        "telepathy",
+    )
 
     async def boom(*_a: object, **_k: object) -> _Proc:
         raise OSError("cannot exec")

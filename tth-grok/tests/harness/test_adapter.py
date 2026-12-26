@@ -463,7 +463,7 @@ async def test_probe_rejects_a_mode_grok_cannot_apply(monkeypatch: pytest.Monkey
         )
 
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"mode": "plan"}
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "plan")
 
 
 @pytest.mark.asyncio
@@ -504,7 +504,7 @@ async def test_start_and_resume_reject_a_mode_grok_cannot_apply() -> None:
 
     for exc in (start_exc, resume_exc):
         assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-        assert exc.value.details == {"mode": "plan"}
+        assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "plan")
     assert proc.requests == []
 
 

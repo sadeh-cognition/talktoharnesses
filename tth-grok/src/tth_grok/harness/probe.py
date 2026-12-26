@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
-from tth_types.enums import ErrorCode
+from tth_types.enums import ErrorCode, IncompatibleReason
 from tth_types.errors import DomainError
 from tth_types.harness import (
     HarnessCapabilities,
@@ -56,7 +56,7 @@ async def probe_grok(config: HarnessConfiguration) -> tuple[HarnessCapabilities,
             executable,
             "models",
             kind=config.kind,
-            reason="model_discovery_failed",
+            reason=IncompatibleReason.MODEL_DISCOVERY_FAILED,
             working_directory=config.working_directory,
         )
     )
@@ -212,5 +212,6 @@ def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "Grok advertised no models",
+            details={"reason": IncompatibleReason.MODEL_DISCOVERY_FAILED, "harness": "grok"},
         )
     return tuple(models)

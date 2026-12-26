@@ -7,8 +7,8 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import HarnessKind, HarnessSetting
+from tth_types.errors import unsupported_setting
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration, HarnessModelInfo
 
 from tth_muse.harness.compatibility import compare_versions, load_muse_compatibility
@@ -16,7 +16,11 @@ from tth_muse.harness.connection import MuseConnection
 from tth_muse.runtime.spec import ProcessSpec
 from tth_muse.runtime.supervisor import ProcessSupervisor
 from tth_muse.shared.cli_command import cli_version
-from tth_muse.shared.compatibility import assert_supported_platform, reject_below_floor
+from tth_muse.shared.compatibility import (
+    assert_supported_platform,
+    reject_below_floor,
+    version_unreadable,
+)
 from tth_muse.shared.paths import resolve_kind_executable
 
 
@@ -27,18 +31,23 @@ def build_argv(config: HarnessConfiguration) -> tuple[str, ...]:
 def require_default_mode(mode: str | None) -> None:
     """Muse's approval policy comes from ``yolo``, so only the default mode is honest."""
     if mode not in {None, "", "default"}:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Muse does not apply a mode; recreate the harness without one",
-            details={"mode": mode},
+        raise unsupported_setting(
+            HarnessKind.MUSE,
+            HarnessSetting.MODE,
+            mode,
+            supported=(),
         )
 
 
 async def probe_muse(config: HarnessConfiguration) -> HarnessCapabilities:
     require_default_mode(config.mode)
     if config.effort is not None:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE, "Muse MSP does not advertise effort discovery"
+        # MSP does not advertise efforts.
+        raise unsupported_setting(
+            HarnessKind.MUSE,
+            HarnessSetting.EFFORT,
+            config.effort,
+            supported=(),
         )
     doc = load_muse_compatibility()
     # Before looking for the CLI: installing it would not help on this platform.
@@ -46,7 +55,12 @@ async def probe_muse(config: HarnessConfiguration) -> HarnessCapabilities:
     executable = resolve_kind_executable(HarnessKind.MUSE)
     version, models = await _inspect_host(executable, config)
     if config.model is not None and config.model not in {model.id for model in models}:
-        raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "Muse model is not in its catalog")
+        raise unsupported_setting(
+            HarnessKind.MUSE,
+            HarnessSetting.MODEL,
+            config.model,
+            supported=(model.id for model in models),
+        )
     return HarnessCapabilities(
         kind=HarnessKind.MUSE,
         version=version,
@@ -62,15 +76,7 @@ async def _inspect_host(
     version_stdout = await cli_version(executable, HarnessKind.MUSE)
     match = re.fullmatch(r"Muse Code (\d+\.\d+\.\d+) \(([^)]+)\)\s*", version_stdout)
     if match is None:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "malformed Muse version output",
-            details={
-                "reason": "version_unreadable",
-                "harness": "muse",
-                "version_stdout": version_stdout[:200],
-            },
-        )
+        raise version_unreadable("muse", version_stdout)
     version = match[2]
     doc = load_muse_compatibility()
     # Reject unsupported builds before spawning a host for the catalog.

@@ -18,8 +18,8 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind, HarnessSetting
+from tth_types.errors import DomainError, unsupported_setting
 from tth_types.events import HarnessEvent, InteractionRequestedPayload
 from tth_types.harness import (
     HarnessCapabilities,
@@ -84,10 +84,11 @@ def _map_dict(value: object) -> dict[str, Any]:
 def _require_default_mode(mode: str | None) -> None:
     """Grok's argv has no mode, so only the default one is honest."""
     if mode not in {None, "", "default"}:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Grok does not apply a mode; recreate the harness without one",
-            details={"mode": mode},
+        raise unsupported_setting(
+            HarnessKind.GROK,
+            HarnessSetting.MODE,
+            mode,
+            supported=(),
         )
 
 

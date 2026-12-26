@@ -7,8 +7,7 @@ from functools import lru_cache
 from importlib import resources
 
 from pydantic import BaseModel, ConfigDict, Field
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import HarnessKind
 from tth_types.harness import HarnessCapabilities, HarnessEffortInfo
 
 from tth_prime_agent.harness.argv import THINKING_LEVELS
@@ -21,6 +20,7 @@ from tth_prime_agent.shared.compatibility import (
     enforce_operation,
     reject_below_floor,
     validate_floor_document,
+    version_unreadable,
 )
 
 _COMPAT = ConfigDict(extra="forbid", frozen=True)
@@ -70,15 +70,7 @@ def load_prime_agent_compatibility() -> PrimeAgentCompatibilityDoc:
 def parse_version_stdout(version_stdout: str) -> str:
     version = version_stdout.strip()
     if not version or "\n" in version:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "malformed prime-agent version output",
-            details={
-                "reason": "version_unreadable",
-                "harness": "prime_agent",
-                "version_stdout": version,
-            },
-        )
+        raise version_unreadable("prime_agent", version)
     if version.startswith("prime-agent "):
         version = version.removeprefix("prime-agent ").strip()
     return version.removeprefix("v")

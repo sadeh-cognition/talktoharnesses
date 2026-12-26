@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import cast
 
 from pydantic import TypeAdapter
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting, IncompatibleReason
+from tth_types.errors import DomainError, unsupported_setting
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -73,10 +73,11 @@ def require_advertised_mode(mode: str | None, modes: tuple[HarnessModeInfo, ...]
     """Reject a mode the probe did not list as a primary agent."""
     agent = opencode_agent(mode)
     if agent is not None and modes and all(info.id != agent for info in modes):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "opencode has no primary agent for the configured mode",
-            details={"mode": mode},
+        raise unsupported_setting(
+            HarnessKind.OPENCODE,
+            HarnessSetting.MODE,
+            mode,
+            supported=(info.id for info in modes),
         )
 
 
@@ -102,7 +103,7 @@ async def probe_opencode(
         "--verbose",
         "--refresh",
         kind=config.kind,
-        reason="model_discovery_failed",
+        reason=IncompatibleReason.MODEL_DISCOVERY_FAILED,
         working_directory=config.working_directory,
     )
     models = _parse_models(output)
@@ -129,7 +130,7 @@ async def _project_metadata(executable: Path, *, working_directory: str) -> _Pro
             "agent",
             "list",
             kind=HarnessKind.OPENCODE,
-            reason="agent_discovery_failed",
+            reason=IncompatibleReason.AGENT_DISCOVERY_FAILED,
             working_directory=working_directory,
         ),
         _configured_provider_names(executable, working_directory=working_directory),
@@ -152,7 +153,7 @@ async def _configured_provider_names(executable: Path, *, working_directory: str
             "debug",
             "config",
             kind=HarnessKind.OPENCODE,
-            reason="config_unreadable",
+            reason=IncompatibleReason.CONFIG_UNREADABLE,
             working_directory=working_directory,
         )
         config: object = json.loads(output)
@@ -300,6 +301,7 @@ def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "OpenCode advertised no models",
+            details={"reason": IncompatibleReason.MODEL_DISCOVERY_FAILED, "harness": "opencode"},
         )
     return tuple(models)
 

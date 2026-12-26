@@ -144,6 +144,7 @@ def test_an_unusable_executable_is_an_actionable_409_without_its_path(
                 "kind": "antigravity",
                 "executable": "agy",
                 "variable": "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE",
+                "variable_set": True,
                 "path": path,
             },
         )

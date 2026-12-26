@@ -132,17 +132,19 @@ it looks for the CLI, since installing one would not help. After that, a CLI
 that is missing, is not an executable file, or cannot be started fails with
 `invalid_executable`, and one that belongs to another user with
 `executable_owner_mismatch`. The split names the cause in `details.reason`, with
-the CLI's command and, when it named the CLI in use, the
-`TALKTOHARNESSES_<KIND>_EXECUTABLE` variable; `public_message` words the reason
+the CLI's command, the `TALKTOHARNESSES_<KIND>_EXECUTABLE` variable and whether
+that variable named the CLI in use; `public_message` words the reason
 from a fixed vocabulary and never shows a path. The wording says "where the
 harness runs", because that is a sandbox or the host depending on the backend.
 Launching a session checks the CLI again and names it in the same way. A CLI that
 runs but fails when asked for its version, prints one the split cannot read, or
 fails to list its models or agents is `provider_incompatible` with a reason of its
 own; its output stays in the log. So is a Codex or Claude SDK that is missing or has
-another version than the split is pinned to, and the message names both versions. A
-model or agent list the split cannot parse still reads "provider incompatible". A
-sandbox with no process left to start the CLI is `sandbox_unavailable` with
+another version than the split is pinned to, and the message names both versions. An
+effort, model, mode or service tier the harness does not offer is
+`provider_incompatible` too, and the message names the value and, when they are
+few, the ones to choose from. A model or agent list the split cannot parse still reads "provider incompatible". A
+sandbox with no process left to start the CLI, or to list Claude's models, is `sandbox_unavailable` with
 `process_limit_reached`, and a working directory the harness cannot enter is
 `working_directory_not_found`: neither is a fault of the CLI.
 
@@ -182,7 +184,7 @@ No gap remains against the documented floor-and-probe contract.
 - `tth-types/src/tth_types/harness.py` (`HarnessProviderInfo`, `HarnessModelInfo.provider`, `HarnessCapabilities.providers` and its provider check)
 - `tth-opencode/src/tth_opencode/harness/probe.py` (`_configured_provider_names`, `_catalog_path`, `_read_catalog_names`)
 - `tth-*/src/tth_*/harness/compatibility.py`
-- `tth-*/src/tth_*/shared/paths.py` (`resolve_kind_executable`, `naming_executable`), `tth-*/src/tth_*/shared/compatibility.py` (`assert_supported_platform`, `reject_below_floor`, `require_version`, `sdk_missing`), `tth-*/src/tth_*/shared/cli_command.py` (`run_cli`, `cli_version`), `tth-types/src/tth_types/errors.py` (`public_message`, `_EXECUTABLE_REASONS`, `_INCOMPATIBLE_REASONS`)
+- `tth-*/src/tth_*/shared/paths.py` (`resolve_kind_executable`, `naming_executable`; the splits that start a CLI), `tth-*/src/tth_*/shared/directories.py` (`resolve_directory`), `tth-*/src/tth_*/shared/compatibility.py` (`assert_supported_platform`, `reject_below_floor`, `version_unreadable`), `shared/sdk.py` of `tth-codex` and `tth-claude` (`require_version`, `sdk_missing`), `tth-*/src/tth_*/shared/cli_command.py` (`run_cli`, `cli_version`), `tth-types/src/tth_types/enums.py` (`ExecutableReason`, `IncompatibleReason`, `HarnessSetting`), `tth-types/src/tth_types/errors.py` (`unsupported_setting`, `process_limit_error`), `tth-types/src/tth_types/public_messages.py` (`public_message`)
 - `tth-*/src/tth_*/data/compatibility/*.json`
 - `src/talktoharnesses/django/api/routes.py`
 - `tth-types/src/tth_types/harness.py` (`HarnessServiceTierInfo`, `HarnessModelInfo.service_tiers`, `HarnessModelInfo.default_service_tier`, `HarnessCapabilities.service_tiers`, `HarnessConfiguration.service_tier`), `src/talktoharnesses/providers/effort.py` (`effective_service_tiers`, `validate_service_tier`), `src/talktoharnesses/remote/adapter.py` (`RemoteHarnessAdapter.probe`), `src/talktoharnesses/application/service.py` (`create_harness`, `_validate_switch_target`), `tth-codex/src/tth_codex/harness/probe.py` (`_service_tiers`, `_catalog_default_tier`), `tth-codex/src/tth_codex/harness/adapter.py` (`BrokerAsyncCodex.thread_start`, `thread_resume`, `CodexAdapter._offers_tier`)
@@ -202,7 +204,7 @@ No gap remains against the documented floor-and-probe contract.
 - `tth-types/tests/test_wire_contract.py` (`test_capabilities_list_every_provider_their_models_name`)
 - `tth-*/tests/harness/test_compatibility.py`
 - `tth-*/tests/runtime/test_paths.py`
-- `tth-types/tests/test_public_messages.py`, `tests/unit/django/test_api_errors.py` (`test_an_unusable_executable_is_an_actionable_409_without_its_path`), `tth-*/tests/harness/test_probe.py` (`test_an_unsupported_platform_is_named_before_a_missing_cli`), `tth-muse/tests/test_muse.py` (`test_a_cli_that_cannot_be_started_is_named`), `tth-*/tests/harness/test_probe.py` (`test_a_cli_without_a_usable_version_is_explained`), `tth-*/tests/test_process_bound.py` (`test_spawn_names_the_cli_it_cannot_launch`), `tth-opencode/tests/test_cli_command.py`, `tth-opencode/tests/runtime/test_paths.py` (`test_a_refused_fork_is_the_process_limit_not_the_cli`, `test_resolve_directory_refuses_one_it_cannot_enter`), `tth-codex/tests/harness/test_compatibility.py` (`test_another_version_names_the_package_and_the_required_one`), `tth-codex/tests/harness/test_probe.py` and `tth-claude/tests/harness/test_probe.py` (`test_a_missing_sdk_is_explained`)
+- `tth-types/tests/test_public_messages.py`, `tests/unit/django/test_api_errors.py` (`test_an_unusable_executable_is_an_actionable_409_without_its_path`), `tth-*/tests/harness/test_probe.py` (`test_an_unsupported_platform_is_named_before_a_missing_cli`), `tth-muse/tests/test_muse.py` (`test_a_cli_that_cannot_be_started_is_named`), `tth-*/tests/harness/test_probe.py` (`test_a_cli_without_a_usable_version_is_explained`), `tth-*/tests/test_process_bound.py` (`test_spawn_names_the_cli_it_cannot_launch`), `tth-opencode/tests/test_cli_command.py`, `tth-opencode/tests/runtime/test_paths.py` (`test_a_refused_fork_is_the_process_limit_not_the_cli`, `test_resolve_directory_refuses_one_it_cannot_enter`), `tth-codex/tests/harness/test_compatibility.py` (`test_another_version_names_the_package_and_the_required_one`), `tth-codex/tests/harness/test_probe.py` and `tth-claude/tests/harness/test_probe.py` (`test_a_missing_sdk_is_explained`), `tth-claude/tests/harness/test_probe.py` (`test_a_failed_discovery_is_explained`)
 - `tests/unit/django/test_api.py` (`test_create_harness_rejects_an_invalid_configuration`, case `executable-path`)
 - `tests/unit/django/test_sandbox_store.py`
 - `tests/live/test_*_sandbox_live.py` (`tests/live/test_opencode_sandbox_live.py` requires a labelled `opencode` provider)

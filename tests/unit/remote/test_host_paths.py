@@ -9,7 +9,8 @@ from unittest.mock import Mock
 
 import pytest
 from docker.errors import APIError, NotFound
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
+from tth_types.public_messages import public_message
 
 from talktoharnesses.remote import host_paths
 from talktoharnesses.remote.host_paths import (

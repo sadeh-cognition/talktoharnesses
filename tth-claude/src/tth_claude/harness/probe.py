@@ -10,8 +10,8 @@ import sys
 import urllib.request
 from typing import Any, Literal, cast
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
+from tth_types.errors import DomainError, process_limit_error, process_limit_reached
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -24,8 +24,8 @@ from tth_claude.harness.compatibility import (
     ClaudeReleaseRecord,
     match_release,
 )
-from tth_claude.shared.compatibility import sdk_missing
 from tth_claude.shared.effort import validate_effort
+from tth_claude.shared.sdk import sdk_missing
 
 # The CLI names an account's newer models (claude-fable-5-2) only from the
 # catalog its organization is served, and in a home it has not run in before
@@ -156,6 +156,17 @@ def _names_catalog_model(models: tuple[HarnessModelInfo, ...]) -> bool:
     return any(model.id.startswith("claude-") for model in models)
 
 
+def _discovery_failed(message: str) -> DomainError:
+    return DomainError(
+        ErrorCode.PROVIDER_INCOMPATIBLE,
+        message,
+        details={
+            "reason": IncompatibleReason.MODEL_DISCOVERY_FAILED,
+            "harness": HarnessKind.CLAUDE.value,
+        },
+    )
+
+
 async def _discover_models(
     sdk: Any, working_directory: str, cli_path: str | None, *, keep_running: float = 0.0
 ) -> tuple[tuple[HarnessModelInfo, ...], frozenset[str]]:
@@ -171,21 +182,15 @@ async def _discover_models(
             if keep_running > 0:
                 await asyncio.sleep(keep_running)
     except Exception as exc:  # noqa: BLE001
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Claude model discovery failed",
-        ) from exc
+        message = f"Claude model discovery failed: {type(exc).__name__}: {exc}"
+        if process_limit_reached(exc):
+            raise process_limit_error(HarnessKind.CLAUDE, message) from exc
+        raise _discovery_failed(message) from exc
     if not isinstance(server_info, dict):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Claude advertised no models",
-        )
+        raise _discovery_failed("Claude advertised no models")
     raw_models = cast(dict[object, object], server_info).get("models")
     if not isinstance(raw_models, list) or not raw_models:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Claude advertised no models",
-        )
+        raise _discovery_failed("Claude advertised no models")
     models: list[HarnessModelInfo] = []
     # The listed model each entry resolves to, by position in ``models``.
     resolved: list[str | None] = []

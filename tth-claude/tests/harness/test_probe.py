@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import io
 import json
 import sys
@@ -11,11 +12,12 @@ from typing import Any
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration
+from tth_types.public_messages import public_message
 
 from tth_claude.harness.compatibility import load_claude_compatibility
-from tth_claude.harness.probe import _import_claude_sdk, probe_claude
+from tth_claude.harness.probe import _discover_models, _import_claude_sdk, probe_claude
 
 _FLOOR = load_claude_compatibility().floor
 
@@ -395,3 +397,36 @@ def test_a_missing_sdk_is_explained(monkeypatch: pytest.MonkeyPatch) -> None:
         "the SDK of the claude harness is not installed where the harness runs; "
         "rebuild the harness's image or install the SDK there"
     )
+
+
+@pytest.mark.parametrize(
+    ("failure", "code", "expected"),
+    [
+        (
+            RuntimeError("Control request timeout: initialize"),
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            "the claude CLI failed to list its models",
+        ),
+        (
+            BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
+            ErrorCode.SANDBOX_UNAVAILABLE,
+            "pids limit",
+        ),
+    ],
+)
+async def test_a_failed_discovery_is_explained(
+    failure: Exception, code: ErrorCode, expected: str
+) -> None:
+    class Client:
+        def __init__(self, _options: object) -> None: ...
+
+        async def __aenter__(self) -> None:
+            raise failure
+
+        async def __aexit__(self, *_exc: object) -> None: ...
+
+    sdk = SimpleNamespace(ClaudeAgentOptions=SimpleNamespace, ClaudeSDKClient=Client)
+    with pytest.raises(DomainError) as exc:
+        await _discover_models(sdk, "/tmp", None)
+    assert exc.value.code is code
+    assert expected in public_message(exc.value.code, details=exc.value.details)

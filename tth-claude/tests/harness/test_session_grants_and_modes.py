@@ -353,7 +353,8 @@ async def test_unsupported_mode_is_rejected_at_start_and_resume(
     with pytest.raises(DomainError) as exc:
         await _open(monkeypatch, config, resume=resume)
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"mode": mode}
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", mode)
+    assert exc.value.details["supported"] == ([] if yolo else ["default", "acceptEdits", "plan"])
 
 
 @pytest.mark.asyncio

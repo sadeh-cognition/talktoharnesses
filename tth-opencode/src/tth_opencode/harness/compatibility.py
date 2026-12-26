@@ -7,8 +7,7 @@ from functools import lru_cache
 from importlib import resources
 
 from pydantic import BaseModel, ConfigDict, Field
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import HarnessKind
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessModeInfo,
@@ -25,6 +24,7 @@ from tth_opencode.shared.compatibility import (
     enforce_operation,
     reject_below_floor,
     validate_floor_document,
+    version_unreadable,
 )
 
 _COMPAT = ConfigDict(extra="forbid", frozen=True)
@@ -81,15 +81,7 @@ def load_opencode_compatibility() -> OpenCodeCompatibilityDoc:
 def parse_version_stdout(version_stdout: str) -> str:
     complete = version_stdout.strip()
     if not complete or "\n" in complete:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "malformed opencode version output",
-            details={
-                "reason": "version_unreadable",
-                "harness": "opencode",
-                "version_stdout": complete,
-            },
-        )
+        raise version_unreadable("opencode", complete)
     if complete.startswith("opencode "):
         complete = complete.removeprefix("opencode ").strip()
     return complete

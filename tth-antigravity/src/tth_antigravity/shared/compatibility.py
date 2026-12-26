@@ -7,7 +7,7 @@ from collections.abc import Callable, Sequence
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
-from tth_types.enums import ErrorCode
+from tth_types.enums import ErrorCode, IncompatibleReason
 from tth_types.errors import DomainError
 from tth_types.harness import VersionAdvisory
 
@@ -165,7 +165,7 @@ def assert_supported_platform(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             f"{harness_label} release not supported on this platform",
             details={
-                "reason": "unsupported_platform",
+                "reason": IncompatibleReason.UNSUPPORTED_PLATFORM,
                 "harness": harness_label,
                 "platform": platform,
                 "supported_platforms": list(platforms),
@@ -173,29 +173,17 @@ def assert_supported_platform(
         )
 
 
-def sdk_missing(harness_label: str) -> DomainError:
-    """The error of a harness whose SDK cannot be imported."""
+def version_unreadable(harness_label: str, output: str) -> DomainError:
+    """The error of a version the CLI prints in a form the split cannot read."""
     return DomainError(
         ErrorCode.PROVIDER_INCOMPATIBLE,
-        f"{harness_label} SDK is not installed",
-        details={"reason": "sdk_missing", "harness": harness_label},
+        f"malformed {harness_label} version output",
+        details={
+            "reason": IncompatibleReason.VERSION_UNREADABLE,
+            "harness": harness_label,
+            "version_stdout": output[:200],
+        },
     )
-
-
-def require_version(*, package: str, installed: str, required: str, harness_label: str) -> None:
-    """Fail unless an SDK package pinned to one version has it."""
-    if installed != required:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            f"{harness_label} needs {package} {required}, not {installed}",
-            details={
-                "reason": "sdk_version_mismatch",
-                "harness": harness_label,
-                "package": package,
-                "installed_version": installed,
-                "required_version": required,
-            },
-        )
 
 
 def reject_below_floor(
@@ -209,18 +197,14 @@ def reject_below_floor(
     """Fail when the probed identity is older than the packaged floor."""
     versus = compare(probed, floor)
     if versus is None:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            f"malformed {harness_label} version for floor comparison",
-            details={**details, "reason": "version_unreadable", "harness": harness_label},
-        )
+        raise version_unreadable(harness_label, probed)
     if versus < 0:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             f"{harness_label} release is below the compatibility floor",
             details={
                 **details,
-                "reason": "below_floor",
+                "reason": IncompatibleReason.BELOW_FLOOR,
                 "harness": harness_label,
                 "floor_version": floor,
                 "probed_version": probed,

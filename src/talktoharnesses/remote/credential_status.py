@@ -17,7 +17,8 @@ from tth_types.credentials import (
     CredentialStatus,
 )
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
+from tth_types.public_messages import public_message
 
 from talktoharnesses.gateway.credentials import CredentialVault, MissingLogin
 from talktoharnesses.remote.provider_configs import list_provider_statuses

@@ -45,7 +45,8 @@ from tth_cursor.service_config import (
     extra_shutdown,
 )
 from tth_cursor.sessions import SessionEntry, get_session_store
-from tth_cursor.shared.paths import resolve_directory, resolve_kind_executable
+from tth_cursor.shared.directories import resolve_directory
+from tth_cursor.shared.paths import resolve_kind_executable
 from tth_cursor.shared.policy import RuntimePolicy
 from tth_cursor.shared.probe_handoff import ProbeHandoff
 

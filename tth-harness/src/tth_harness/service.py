@@ -29,7 +29,7 @@ from tth_harness.harness.adapter import TthHarnessAdapter
 from tth_harness.harness.compatibility import load_harness_compatibility
 from tth_harness.sessions import SessionEntry, get_session_store
 from tth_harness.shared.compatibility import compare_dotted, version_advisory
-from tth_harness.shared.paths import resolve_directory
+from tth_harness.shared.directories import resolve_directory
 from tth_harness.shared.policy import RuntimePolicy
 from tth_harness.shared.probe_handoff import ProbeHandoff
 

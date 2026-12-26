@@ -34,7 +34,7 @@ from tth_claude.harness.adapter import ClaudeAdapter
 from tth_claude.harness.compatibility import comparable_probe_version, load_claude_compatibility
 from tth_claude.sessions import SessionEntry, get_session_store
 from tth_claude.shared.compatibility import compare_dotted, version_advisory
-from tth_claude.shared.paths import resolve_directory
+from tth_claude.shared.directories import resolve_directory
 from tth_claude.shared.policy import RuntimePolicy
 from tth_claude.shared.probe_handoff import ProbeHandoff
 

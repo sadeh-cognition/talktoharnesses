@@ -12,7 +12,8 @@ from uuid import uuid4
 import pytest
 from docker.errors import APIError, ImageNotFound, NotFound
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
+from tth_types.public_messages import public_message
 from tth_types.sandbox import LocalService, SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
 from tth_types.split_api import SplitHealth
 

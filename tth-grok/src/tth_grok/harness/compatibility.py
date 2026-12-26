@@ -8,8 +8,7 @@ from functools import lru_cache
 from importlib import resources
 
 from pydantic import BaseModel, ConfigDict, Field
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import HarnessKind
 from tth_types.harness import HarnessCapabilities, HarnessEffortInfo
 
 from tth_grok.shared.compatibility import (
@@ -21,6 +20,7 @@ from tth_grok.shared.compatibility import (
     enforce_operation,
     reject_below_floor,
     validate_floor_document,
+    version_unreadable,
 )
 
 _COMPAT = ConfigDict(extra="forbid", frozen=True)
@@ -93,15 +93,7 @@ def parse_version_stdout(version_stdout: str) -> tuple[str, str, str]:
     complete = version_stdout.strip()
     match = _VERSION_RE.fullmatch(complete)
     if match is None:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "malformed grok version output",
-            details={
-                "reason": "version_unreadable",
-                "harness": "grok",
-                "version_stdout": complete,
-            },
-        )
+        raise version_unreadable("grok", complete)
     channel = match.group("channel") or "stable"
     return match.group("version"), match.group("build"), channel
 

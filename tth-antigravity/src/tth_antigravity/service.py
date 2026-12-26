@@ -45,7 +45,8 @@ from tth_antigravity.service_config import (
     extra_shutdown,
 )
 from tth_antigravity.sessions import SessionEntry, get_session_store
-from tth_antigravity.shared.paths import resolve_directory, resolve_kind_executable
+from tth_antigravity.shared.directories import resolve_directory
+from tth_antigravity.shared.paths import resolve_kind_executable
 from tth_antigravity.shared.policy import RuntimePolicy
 from tth_antigravity.shared.probe_handoff import ProbeHandoff
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 from typing import Any, cast
 
-from tth_types.enums import ErrorCode
+from tth_types.enums import ErrorCode, IncompatibleReason
 from tth_types.errors import DomainError
 
 from tth_grok import __version__
@@ -98,7 +98,10 @@ def _select_auth_method(auth_methods: frozenset[str]) -> str:
         ErrorCode.PROVIDER_INCOMPATIBLE,
         "Grok credentials are unavailable; seed the sandbox from a Grok login "
         "or pass XAI_API_KEY into the sandbox",
-        details={"reason": "authentication_required", "auth_methods": sorted(auth_methods)},
+        details={
+            "reason": IncompatibleReason.AUTHENTICATION_REQUIRED,
+            "auth_methods": sorted(auth_methods),
+        },
     )
 
 
@@ -115,7 +118,7 @@ async def authenticate_grok(connection: AcpConnection[Any], auth_methods: frozen
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "Grok authentication failed; refresh the sandbox Grok login or XAI_API_KEY",
             details={
-                "reason": "authentication_failed",
+                "reason": IncompatibleReason.AUTHENTICATION_FAILED,
                 "method_id": method_id,
                 "remote_code": exc.code,
             },
@@ -148,7 +151,7 @@ async def request_with_authentication(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "Grok still requires authentication after a headless login",
             details={
-                "reason": "authentication_failed",
+                "reason": IncompatibleReason.AUTHENTICATION_FAILED,
                 "method_id": method_id,
                 "remote_code": exc.code,
             },

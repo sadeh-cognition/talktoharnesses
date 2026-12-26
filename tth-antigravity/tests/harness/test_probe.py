@@ -10,8 +10,9 @@ from typing import Any
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration, LaunchSnapshot
+from tth_types.public_messages import public_message
 
 from tests.fakes import AGY_VERSION, MODES, FakeAgyProcess
 from tth_antigravity.harness import probe as probe_mod
@@ -142,9 +143,9 @@ async def test_probe_reports_supports_resume_from_session_capabilities(
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        ({"model": "gemini-0"}, "model is not advertised"),
+        ({"model": "gemini-0"}, "does not support the requested model"),
         ({"effort": "max"}, "does not support the requested effort"),
-        ({"mode": "plan"}, "mode is not advertised"),
+        ({"mode": "plan"}, "does not support the requested mode"),
     ],
 )
 async def test_probe_rejects_what_agy_does_not_advertise(
@@ -176,7 +177,7 @@ async def test_probe_discovers_and_validates_advertised_modes(
     with pytest.raises(DomainError) as exc:
         await probe_mod.probe_antigravity(_config(mode="read-only"))
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert "mode is not advertised" in str(exc.value)
+    assert "does not support the requested mode" in str(exc.value)
 
 
 async def test_probe_version_failures(monkeypatch: pytest.MonkeyPatch) -> None:

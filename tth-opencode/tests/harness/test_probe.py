@@ -10,8 +10,9 @@ from typing import Any
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration
+from tth_types.public_messages import public_message
 
 from tth_opencode.harness import probe as probe_mod
 
@@ -469,7 +470,7 @@ async def test_probe_rejects_a_mode_that_is_not_a_selectable_agent(
             HarnessConfiguration(kind=HarnessKind.OPENCODE, working_directory="/tmp", mode=mode)
         )
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"mode": mode}
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", mode)
 
 
 @pytest.mark.parametrize(

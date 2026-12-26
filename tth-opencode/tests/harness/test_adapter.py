@@ -1224,7 +1224,7 @@ async def test_configured_mode_must_be_an_advertised_primary_agent(
     with pytest.raises(DomainError) as exc:
         await open_session("explore", 19523)
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"mode": "explore"}
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "explore")
 
     adapter, client = await open_session("plan", 19524)
     assert adapter._session is not None

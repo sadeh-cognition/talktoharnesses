@@ -4,11 +4,23 @@ from __future__ import annotations
 
 import pytest
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import _EXECUTABLE_REASONS, _INCOMPATIBLE_REASONS, public_message
+from tth_types.enums import (
+    ErrorCode,
+    ExecutableReason,
+    HarnessKind,
+    HarnessSetting,
+    IncompatibleReason,
+)
+from tth_types.errors import unsupported_setting
+from tth_types.public_messages import (
+    _EXECUTABLE_REASONS,
+    _INCOMPATIBLE_REASONS,
+    public_message,
+)
 
 _VARIABLE = "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE"
 _AGY = {"kind": "antigravity", "executable": "agy"}
+_AGY_BY_VARIABLE = {**_AGY, "variable": _VARIABLE, "variable_set": True}
 _CLI = "the agy CLI"
 
 
@@ -24,28 +36,40 @@ def test_a_cli_missing_from_path_is_named_with_both_remedies() -> None:
 
 
 def test_a_variable_is_named_only_when_it_names_the_cli_in_use() -> None:
-    assert _executable("not_executable", **_AGY) == (
+    assert _executable("not_executable", **_AGY, variable=_VARIABLE, variable_set=False) == (
         f"{_CLI} is not executable by the user the harness runs as"
     )
-    assert _executable("not_executable", **_AGY, variable=_VARIABLE) == (
+    assert _executable("not_executable", **_AGY_BY_VARIABLE) == (
         f"{_CLI}, named by {_VARIABLE}, is not executable by the user the harness runs as"
     )
 
 
-def test_an_executable_of_another_user_says_how_to_fix_it() -> None:
+@pytest.mark.parametrize("configured", [True, False])
+def test_an_executable_of_another_user_says_how_to_fix_it(configured: bool) -> None:
     message = public_message(
         ErrorCode.EXECUTABLE_OWNER_MISMATCH,
-        details={"reason": "owner_mismatch", **_AGY, "variable": _VARIABLE, "owner_uid": 0},
+        details={
+            "reason": "owner_mismatch",
+            **_AGY,
+            "variable": _VARIABLE,
+            "variable_set": configured,
+        },
     )
+    named = f"{_CLI}, named by {_VARIABLE}," if configured else _CLI
     assert message == (
-        f"{_CLI}, named by {_VARIABLE}, belongs to another user than the one the harness "
-        f"runs as; install it as that user, or set {_VARIABLE} to a copy that user owns"
+        f"{named} belongs to another user than the one the harness runs as; "
+        f"install it as that user, or set {_VARIABLE} to a copy that user owns"
     )
+
+
+def test_every_reason_has_its_wording() -> None:
+    assert set(_EXECUTABLE_REASONS) == set(ExecutableReason)
+    assert set(_INCOMPATIBLE_REASONS) == set(IncompatibleReason)
 
 
 @pytest.mark.parametrize("reason", sorted(_EXECUTABLE_REASONS))
-@pytest.mark.parametrize("names", [{}, _AGY, {**_AGY, "variable": _VARIABLE}])
-def test_no_executable_message_shows_a_host_path(reason: str, names: dict[str, str]) -> None:
+@pytest.mark.parametrize("names", [{}, _AGY, _AGY_BY_VARIABLE])
+def test_no_executable_message_shows_a_host_path(reason: str, names: dict[str, object]) -> None:
     path = r"C:\Users\alice\agy.exe"
     message = _executable(reason, **names, path=path, resolved=path)
     assert message != "invalid executable"
@@ -111,7 +135,20 @@ def test_a_faulty_compatibility_document_is_not_reported_as_the_hosts_platform()
 
 @pytest.mark.parametrize("reason", sorted(_INCOMPATIBLE_REASONS))
 def test_an_incompatible_cli_is_explained_without_its_output(reason: str) -> None:
-    details = {"reason": reason, "stderr": "sk-live", "version_stdout": "sk-live"}
+    details = {
+        "reason": reason,
+        "stderr": "sk-live",
+        "version_stdout": "sk-live",
+        "platform": "win32",
+        "supported_platforms": ["linux"],
+        "probed_version": "1.0",
+        "floor_version": "2.0",
+        "package": "sdk",
+        "installed_version": "1.0",
+        "required_version": "2.0",
+        "setting": "effort",
+        "value": "sk-live; rm -rf",
+    }
     for harness in ("cursor", "sk-live; rm -rf"):
         message = public_message(
             ErrorCode.PROVIDER_INCOMPATIBLE, details={**details, "harness": harness}
@@ -148,3 +185,40 @@ def test_another_sdk_version_names_both_versions() -> None:
             ErrorCode.PROVIDER_INCOMPATIBLE, details={**details, name: "sk-live; rm -rf"}
         )
         assert message == "provider incompatible"
+
+
+@pytest.mark.parametrize(
+    ("setting", "value", "supported", "expected"),
+    [
+        (
+            HarnessSetting.EFFORT,
+            "max",
+            ["low", "high"],
+            'codex does not offer the effort "max"; choose one of: low, high',
+        ),
+        (
+            HarnessSetting.SERVICE_TIER,
+            "priority",
+            [],
+            'codex does not offer the service tier "priority"; leave the service tier unset',
+        ),
+        (
+            HarnessSetting.MODEL,
+            "org/model-9[fast=true]",
+            [f"model-{number}" for number in range(9)],
+            'codex does not offer the model "org/model-9[fast=true]"; choose one it lists',
+        ),
+        (
+            HarnessSetting.MODE,
+            "/home/alice; rm -rf",
+            ["read_only", "/home/alice"],
+            "codex does not offer the requested mode",
+        ),
+    ],
+)
+def test_a_refused_setting_names_it_and_what_to_choose(
+    setting: HarnessSetting, value: str, supported: list[str], expected: str
+) -> None:
+    error = unsupported_setting(HarnessKind.CODEX, setting, value, supported=supported)
+    assert error.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert public_message(error.code, details=error.details) == expected

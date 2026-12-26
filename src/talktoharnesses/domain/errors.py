@@ -6,7 +6,7 @@ from typing import TypeGuard
 
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError as DomainError
-from tth_types.errors import public_message as public_message
+from tth_types.public_messages import public_message as public_message
 
 # What starting a session, or a write beside it, fails with when the harness
 # was not asked and nothing was decided: its sandbox is not ready, the lease

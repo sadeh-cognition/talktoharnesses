@@ -19,9 +19,9 @@ from tth_codex.shared.compatibility import (
     assert_supported_platform,
     compare_dotted,
     enforce_operation,
-    require_version,
     validate_floor_document,
 )
+from tth_codex.shared.sdk import require_version
 
 _COMPAT = ConfigDict(extra="forbid", frozen=True)
 

@@ -45,7 +45,8 @@ from tth_prime_agent.service_config import (
     extra_shutdown,
 )
 from tth_prime_agent.sessions import SessionEntry, get_session_store
-from tth_prime_agent.shared.paths import resolve_directory, resolve_kind_executable
+from tth_prime_agent.shared.directories import resolve_directory
+from tth_prime_agent.shared.paths import resolve_kind_executable
 from tth_prime_agent.shared.policy import RuntimePolicy
 from tth_prime_agent.shared.probe_handoff import ProbeHandoff
 

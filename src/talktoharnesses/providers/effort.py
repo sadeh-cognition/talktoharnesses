@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from talktoharnesses.domain.enums import ErrorCode, HarnessKind
-from talktoharnesses.domain.errors import DomainError
+from tth_types.enums import HarnessSetting
+from tth_types.errors import unsupported_setting
+
+from talktoharnesses.domain.enums import HarnessKind
 from talktoharnesses.domain.models import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -65,13 +67,11 @@ def validate_effort(
         return
     advertised = effective_efforts(capabilities, configuration.model)
     if all(item.id != configuration.effort for item in advertised):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "harness does not support the requested effort",
-            details={
-                "effort": configuration.effort,
-                "advertised_efforts": [item.id for item in advertised],
-            },
+        raise unsupported_setting(
+            capabilities.kind,
+            HarnessSetting.EFFORT,
+            configuration.effort,
+            supported=(item.id for item in advertised),
         )
 
 
@@ -83,11 +83,9 @@ def validate_service_tier(
         return
     advertised = effective_service_tiers(capabilities, configuration.model)
     if all(item.id != configuration.service_tier for item in advertised):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "harness does not support the requested service tier",
-            details={
-                "service_tier": configuration.service_tier,
-                "advertised_service_tiers": [item.id for item in advertised],
-            },
+        raise unsupported_setting(
+            capabilities.kind,
+            HarnessSetting.SERVICE_TIER,
+            configuration.service_tier,
+            supported=(item.id for item in advertised),
         )

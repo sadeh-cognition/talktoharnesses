@@ -21,9 +21,9 @@ from tth_claude.shared.compatibility import (
     compare_dotted,
     enforce_operation,
     reject_below_floor,
-    require_version,
     validate_floor_document,
 )
+from tth_claude.shared.sdk import require_version
 
 _COMPAT = ConfigDict(extra="forbid", frozen=True)
 

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import sys
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessSetting, IncompatibleReason
+from tth_types.errors import DomainError, unsupported_setting
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -27,10 +27,12 @@ async def probe_prime_agent(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, PrimeAgentReleaseRecord]:
     if config.mode is not None:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Prime Agent mode no longer represents thinking; recreate the harness with effort",
-            details={"mode": config.mode},
+        # Thinking is the effort now.
+        raise unsupported_setting(
+            config.kind,
+            HarnessSetting.MODE,
+            config.mode,
+            supported=(),
         )
     # Before looking for the CLI: installing it would not help on this platform.
     assert_supported_platform(
@@ -43,7 +45,7 @@ async def probe_prime_agent(
         "model",
         "list",
         kind=config.kind,
-        reason="model_discovery_failed",
+        reason=IncompatibleReason.MODEL_DISCOVERY_FAILED,
         working_directory=config.working_directory,
     )
     models = _parse_models(output)
@@ -73,5 +75,6 @@ def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "Prime Agent advertised no models",
+            details={"reason": IncompatibleReason.MODEL_DISCOVERY_FAILED, "harness": "prime_agent"},
         )
     return tuple(models)

@@ -15,7 +15,8 @@ from tth_types.process import ProcessEvent
 
 from tth_muse.runtime.handle import ProcessHandle
 from tth_muse.runtime.spec import ProcessSpec
-from tth_muse.shared.paths import naming_executable, resolve_launch_paths
+from tth_muse.shared.directories import resolve_directory
+from tth_muse.shared.paths import naming_executable, resolve_executable, resolve_launch_paths
 from tth_muse.shared.policy import RuntimePolicy
 from tth_muse.shared.process_tree import spawn_in_process_tree
 from tth_muse.shared.redaction import StreamingTextRedactor
@@ -87,8 +88,6 @@ class ProcessSupervisor:
             )
         executable = Path(launch.resolved_executable)
         # Re-validate security on the resolved path at spawn time.
-        from tth_muse.shared.paths import resolve_directory, resolve_executable
-
         with naming_executable(launch.capabilities.kind):
             resolve_executable(str(executable))
         resolve_directory(

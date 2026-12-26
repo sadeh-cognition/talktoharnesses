@@ -1123,7 +1123,7 @@ async def test_switch_validation_accepts_the_default_mode_but_not_an_unadvertise
         else:
             with pytest.raises(DomainError) as exc:
                 await service._validate_switch_target("owner", harness)
-            assert exc.value.details == {"mode": "plan"}
+            assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "plan")
 
 
 @pytest.mark.asyncio
@@ -1149,7 +1149,7 @@ async def test_switch_validation_matches_a_cursor_selector_by_its_model_id() -> 
         else:
             with pytest.raises(DomainError) as exc:
                 await service._validate_switch_target("owner", harness)
-            assert exc.value.details == {"model": model}
+            assert (exc.value.details["setting"], exc.value.details["value"]) == ("model", model)
 
 
 @pytest.mark.asyncio

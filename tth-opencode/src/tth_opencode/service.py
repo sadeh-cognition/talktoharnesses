@@ -45,7 +45,8 @@ from tth_opencode.service_config import (
     extra_shutdown,
 )
 from tth_opencode.sessions import SessionEntry, get_session_store
-from tth_opencode.shared.paths import resolve_directory, resolve_kind_executable
+from tth_opencode.shared.directories import resolve_directory
+from tth_opencode.shared.paths import resolve_kind_executable
 from tth_opencode.shared.policy import RuntimePolicy
 from tth_opencode.shared.probe_handoff import ProbeHandoff
 

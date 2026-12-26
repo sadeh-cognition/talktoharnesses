@@ -17,7 +17,8 @@ Modules:
 
 - `tth_types.base` — shared pydantic config (`FROZEN`), UTC datetime handling, ID aliases
 - `tth_types.enums` — wire-stable enumerations (`HarnessKind`, `ErrorCode`, statuses)
-- `tth_types.errors` — `DomainError` with stable codes and public messages
+- `tth_types.errors` — `DomainError` with stable codes, and the errors several splits raise
+- `tth_types.public_messages` — the message a client is shown for a code and its details
 - `tth_types.harness` — harness configuration, capabilities, launch snapshot, interaction payloads
 - `tth_types.events` — canonical conversation event envelope and payload union
 - `tth_types.adapter` — the `HarnessAdapter` protocol and its request/session models

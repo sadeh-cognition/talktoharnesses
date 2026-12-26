@@ -15,7 +15,8 @@ from tth_types.process import ProcessEvent
 
 from tth_grok.runtime.handle import ProcessHandle
 from tth_grok.runtime.spec import ProcessSpec
-from tth_grok.shared.paths import naming_executable, resolve_launch_paths
+from tth_grok.shared.directories import resolve_directory
+from tth_grok.shared.paths import naming_executable, resolve_executable, resolve_launch_paths
 from tth_grok.shared.policy import RuntimePolicy
 from tth_grok.shared.process_tree import spawn_in_process_tree
 from tth_grok.shared.redaction import StreamingTextRedactor
@@ -87,8 +88,6 @@ class ProcessSupervisor:
             )
         executable = Path(launch.resolved_executable)
         # Re-validate security on the resolved path at spawn time.
-        from tth_grok.shared.paths import resolve_directory, resolve_executable
-
         with naming_executable(launch.capabilities.kind):
             resolve_executable(str(executable))
         resolve_directory(

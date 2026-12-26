@@ -7,8 +7,8 @@ import logging
 import sys
 from typing import Any, cast
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError, process_limit_reached
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
+from tth_types.errors import DomainError, process_limit_error, process_limit_reached
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -22,8 +22,8 @@ from tth_codex.harness.compatibility import (
     CodexReleaseRecord,
     match_release,
 )
-from tth_codex.shared.compatibility import sdk_missing
 from tth_codex.shared.effort import validate_effort
+from tth_codex.shared.sdk import sdk_missing
 
 logger = logging.getLogger(__name__)
 
@@ -126,11 +126,7 @@ def _discovery_failure(exc: Exception) -> DomainError:
     """
     message = f"Codex model discovery failed: {type(exc).__name__}: {exc}"
     if process_limit_reached(exc):
-        return DomainError(
-            ErrorCode.SANDBOX_UNAVAILABLE,
-            message,
-            details={"kind": "codex", "reason": "process_limit_reached"},
-        )
+        return process_limit_error(HarnessKind.CODEX, message)
     return DomainError(ErrorCode.RUNTIME_START_FAILED, message)
 
 
@@ -150,6 +146,7 @@ async def _discover_models(
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "Codex advertised no models",
+            details={"reason": IncompatibleReason.MODEL_DISCOVERY_FAILED, "harness": "codex"},
         )
     models: list[HarnessModelInfo] = []
     default_model: HarnessModelInfo | None = None
