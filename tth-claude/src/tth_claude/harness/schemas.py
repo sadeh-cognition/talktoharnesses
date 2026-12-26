@@ -142,12 +142,7 @@ class ClaudeCommandLifecycle(BaseModel):
     @property
     def ended(self) -> bool:
         """Whether the CLI is done with the message."""
-        return self.never_ran or self.state in {"completed", "cancelled"}
-
-    @property
-    def never_ran(self) -> bool:
-        """Whether the CLI dropped the message unrun, so no result follows for it."""
-        return self.state in {"discarded", "refused"}
+        return self.state in {"completed", "cancelled", "discarded", "refused"}
 
 
 # The steps of the assistant message the model is writing (``stream_event``).

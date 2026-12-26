@@ -127,12 +127,28 @@ async def test_a_held_result_ends_the_turn_when_its_last_message_ends(state: str
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["discarded", "refused"])
-async def test_a_turn_whose_prompt_never_runs_fails(state: str) -> None:
+@pytest.mark.parametrize(
+    "ends",
+    [
+        [("prompt", "discarded")],
+        [("prompt", "refused")],
+        # CLI 2.1.358 reports a prompt withdrawn before it starts so.
+        [("prompt", "cancelled")],
+        [("prompt", "refused"), ("steer", "cancelled")],
+        [("steer", "cancelled"), ("prompt", "refused")],
+    ],
+)
+async def test_a_turn_whose_messages_all_end_without_a_result_fails(
+    ends: list[tuple[str, str]],
+) -> None:
     lifecycle, recorder = _lifecycle()
     turn_id = uuid4()
     assert lifecycle.begin(turn_id, "prompt")
-    await lifecycle.on_native(_report("prompt", state))
+    for command, _ in ends:
+        lifecycle.add(command)
+    for command, state in ends:
+        assert recorder.terminals() == []
+        await lifecycle.on_native(_report(command, state))
     assert recorder.terminals() == [("turn_failed", turn_id)]
     assert not lifecycle.active and recorder.stops == 0
     await asyncio.wait_for(lifecycle.await_drain(), timeout=0.1)
