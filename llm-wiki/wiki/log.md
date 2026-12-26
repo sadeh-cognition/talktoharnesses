@@ -3311,12 +3311,18 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `fable`, no longer as `claude-fable-5-2`.
 - The adapter now ends a message on all four terminal states of the CLI's
   schema, adding `discarded` and `refused` to `completed` and `cancelled`; CLI
-  2.1.316 already named them. The CLI sends a native turn's result before it
-  reports that turn's messages ended, so a turn whose messages have all ended
-  with no result held now fails instead of staying active, whatever the last
-  state. Checked on the bundled CLI against a local dummy API: normal,
-  interrupted, steered, slash-command and API-error turns all report in that
-  order, and a prompt withdrawn before it starts ends `cancelled` alone.
+  2.1.316 already named them.
+- The adapter now reads which messages a result answers (`user_message_uuids`,
+  in the SDK's types since this bump) instead of inferring it from the order of
+  the reports. A message handed over mid-turn is reported `completed` just
+  before its result, also in a native turn a notification started, whose
+  result then ends the turn. A turn whose messages the CLI all dropped fails
+  instead of staying active. Checked on the bundled CLI against a local dummy
+  API: normal, steered, batched, interrupted, slash-command, compacted and
+  injected native turns each name every message they took in, and a prompt
+  withdrawn before it starts ends `cancelled` alone.
+- With the pair exact, the mode for a CLI that reports no lifecycle is gone: a
+  quiet CLI is bounded by the 30 s held result and the 60 s wait for leftovers.
 - The probe accepts only the exact pair of SDK and CLI, as Codex's does;
   `SUPPORTED_HARNESSES.md` and the compatibility pages now state that exception
   to accepting newer identities. Tests check that the floor is the pinned SDK

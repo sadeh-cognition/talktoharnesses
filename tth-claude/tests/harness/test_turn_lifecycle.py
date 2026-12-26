@@ -61,11 +61,16 @@ def _report(command: str, state: str) -> ClaudeCommandLifecycle:
     return ClaudeCommandLifecycle(command_uuid=command, state=state)
 
 
-def _result(*, is_error: bool = False) -> ClaudeResultMessage:
+def _result(
+    *answered: str, is_error: bool = False, origin: dict[str, str] | None = None
+) -> ClaudeResultMessage:
+    """The result of a native turn that took in the messages ``answered``."""
     return ClaudeResultMessage(
         subtype="error_during_execution" if is_error else "success",
         session_id=_SESSION,
         is_error=is_error,
+        origin=origin,
+        user_message_uuids=list(answered) or None,
     )
 
 
@@ -82,7 +87,7 @@ async def _steered_turn_with_held_result(lifecycle: TurnLifecycle, recorder: Rec
     await lifecycle.on_native(_report("prompt", "started"))
     lifecycle.add("steer")
     await lifecycle.on_native(_say("m1", "story"))
-    await lifecycle.on_native(_result())
+    await lifecycle.on_native(_result("prompt"))
     await lifecycle.on_native(_report("prompt", "completed"))
     # The result is held: the steer may still run as the turn's next native turn.
     assert recorder.terminals() == []
@@ -99,8 +104,10 @@ async def test_a_held_result_continues_when_the_turn_runs_another_native_turn() 
     assert len(recorder.events) == published
     await lifecycle.on_native(_report("steer", "started"))
     await lifecycle.on_native(_say("m2", "and more"))
-    await lifecycle.on_native(_result())
     assert recorder.terminals() == []
+    # Its result answers the turn's last message: no report of its end is awaited.
+    await lifecycle.on_native(_result("steer"))
+    assert recorder.terminals() == [("turn_completed", turn_id)]
     await lifecycle.on_native(_report("steer", "completed"))
     assert recorder.terminals() == [("turn_completed", turn_id)]
     texts = [
@@ -117,8 +124,7 @@ async def test_a_held_result_continues_when_the_turn_runs_another_native_turn() 
 async def test_a_held_result_ends_the_turn_when_its_last_message_ends(state: str) -> None:
     lifecycle, recorder = _lifecycle()
     turn_id = await _steered_turn_with_held_result(lifecycle, recorder)
-    # The steer ends without a native turn of its own, as when the CLI handed it
-    # over mid-turn (completed) or never runs it.
+    # The steer ends without a native turn of its own.
     await lifecycle.on_native(_report("steer", state))
     assert recorder.terminals() == [("turn_completed", turn_id)]
     # Nothing is left to drain.
@@ -138,7 +144,7 @@ async def test_a_held_result_ends_the_turn_when_its_last_message_ends(state: str
         [("steer", "cancelled"), ("prompt", "refused")],
     ],
 )
-async def test_a_turn_whose_messages_all_end_without_a_result_fails(
+async def test_a_turn_whose_messages_are_all_dropped_fails(
     ends: list[tuple[str, str]],
 ) -> None:
     lifecycle, recorder = _lifecycle()
@@ -163,9 +169,57 @@ async def test_a_steer_that_never_runs_leaves_the_running_turn_to_its_result() -
     lifecycle.add("steer")
     await lifecycle.on_native(_report("steer", "refused"))
     assert recorder.terminals() == []
-    # The CLI reports a native turn's own message completed after its result.
-    await lifecycle.on_native(_result())
+    await lifecycle.on_native(_result("prompt"))
+    assert recorder.terminals() == [("turn_completed", turn_id)]
+
+
+_NOTIFICATION = {"kind": "task-notification"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", [None, _NOTIFICATION])
+async def test_a_message_completed_mid_turn_waits_for_the_result_that_names_it(
+    origin: dict[str, str] | None,
+) -> None:
+    """The CLI reports a message it handed over mid-turn completed just before
+    that native turn's result, whoever started the native turn."""
+    lifecycle, recorder = _lifecycle()
+    turn_id = uuid4()
+    assert lifecycle.begin(turn_id, "prompt")
+    await lifecycle.on_native(_report("prompt", "started"))
+    await lifecycle.on_native(_say("m1", "answer"))
     await lifecycle.on_native(_report("prompt", "completed"))
+    assert recorder.terminals() == []
+    await lifecycle.on_native(_result("prompt", origin=origin))
+    assert recorder.terminals() == [("turn_completed", turn_id)]
+    await asyncio.wait_for(lifecycle.await_drain(), timeout=0.1)
+
+
+@pytest.mark.asyncio
+async def test_an_injected_result_that_answers_the_prompt_is_held_for_the_steer() -> None:
+    lifecycle, recorder = _lifecycle()
+    turn_id = uuid4()
+    assert lifecycle.begin(turn_id, "prompt")
+    lifecycle.add("steer")
+    # One that answers none of the turn's messages ends nothing and is not held.
+    await lifecycle.on_native(_result(origin=_NOTIFICATION))
+    await lifecycle.on_native(_report("prompt", "started"))
+    await lifecycle.on_native(_report("prompt", "completed"))
+    await lifecycle.on_native(_result("prompt", origin=_NOTIFICATION))
+    assert recorder.terminals() == []
+    await lifecycle.on_native(_report("steer", "refused"))
+    assert recorder.terminals() == [("turn_completed", turn_id)]
+
+
+@pytest.mark.asyncio
+async def test_a_result_settles_a_completed_message_its_list_leaves_out() -> None:
+    """A result lists at most 64 of the messages its native turn took in."""
+    lifecycle, recorder = _lifecycle()
+    turn_id = uuid4()
+    assert lifecycle.begin(turn_id, "prompt")
+    lifecycle.add("steer")
+    await lifecycle.on_native(_report("steer", "completed"))
+    await lifecycle.on_native(_result("prompt"))
     assert recorder.terminals() == [("turn_completed", turn_id)]
 
 
@@ -186,7 +240,7 @@ async def test_leftover_messages_of_one_native_turn_share_one_stop() -> None:
     lifecycle.add("s1")
     lifecycle.add("s2")
     lifecycle.interrupt()
-    await lifecycle.on_native(_result(is_error=True))
+    await lifecycle.on_native(_result("prompt", is_error=True))
     assert recorder.terminals() == [("turn_interrupted", turn_id)]
     await lifecycle.on_native(_report("prompt", "cancelled"))
     # Ending after a result, the turn stopped nothing: no native turn runs.
@@ -221,22 +275,6 @@ async def test_a_drain_deadline_raises_a_protocol_error(monkeypatch: pytest.Monk
     with pytest.raises(DomainError) as failure:
         await lifecycle.await_drain()
     assert failure.value.code is ErrorCode.PROTOCOL_ERROR
-
-
-@pytest.mark.asyncio
-async def test_a_cli_without_lifecycle_reports_holds_the_next_turn_only_briefly(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Nothing would ever end its leftovers, so the drain gives up on them."""
-    monkeypatch.setattr("tth_claude.harness.lifecycle._UNREPORTED_LEFTOVER_GRACE", 0.01)
-    lifecycle, recorder = _lifecycle()
-    turn_id = uuid4()
-    assert lifecycle.begin(turn_id, "prompt")
-    lifecycle.add("steer")
-    lifecycle.fail("provider_error", "stream failed", stop=True)
-    assert recorder.terminals() == [("turn_failed", turn_id)]
-    await asyncio.wait_for(lifecycle.await_drain(), timeout=1)
-    await asyncio.wait_for(lifecycle.await_drain(), timeout=0.1)
 
 
 @pytest.mark.asyncio
@@ -279,7 +317,7 @@ async def test_a_cancelled_approval_of_an_ended_turn_leaves_the_next_one_unmarke
     assert lifecycle.begin(following, "next")
     # The ended turn's approval is answered only now.
     lifecycle.mark_interrupted(ended)
-    await lifecycle.on_native(_result())
+    await lifecycle.on_native(_result("next"))
     assert recorder.terminals() == [("turn_failed", ended), ("turn_completed", following)]
 
 

@@ -115,10 +115,16 @@ class ClaudeResultMessage(BaseModel):
     # ``{"kind": "human"}``, for a message the adapter sent; another kind
     # (``task-notification``, ...) for one the CLI injected itself.
     origin: dict[str, Any] | None = None
+    # The uuids of the user messages this native turn took in: those that
+    # started it, then any handed over while it ran, 64 at most.
+    user_message_uuids: list[str] | None = None
 
     @property
     def injected(self) -> bool:
-        """Whether the CLI ran this native turn for a message it injected itself."""
+        """Whether a message the CLI injected itself started this native turn.
+
+        It may still have taken in, and answered, one the adapter sent.
+        """
         return self.origin is not None and self.origin.get("kind") != "human"
 
 
@@ -127,10 +133,12 @@ class ClaudeCommandLifecycle(BaseModel):
 
     ``command_uuid`` is the uuid the message was sent with. The CLI reports
     ``queued``, ``started`` (handed to the model, mid-turn or as a native turn
-    of its own) and the states that end the message (see ``ended``). No step is
-    certain: a message may end without having been queued or started, and one
-    whose native turn crashes may never be reported ended. Fields the CLI adds
-    later are ignored: only these two decide anything.
+    of its own) and the states that end the message (see ``ended``). A message
+    that started a native turn ends after that turn's result; one handed over
+    mid-turn ends just before it. No step is certain: a message may end
+    without having been queued or started, and one whose native turn crashes
+    may never be reported ended. Fields the CLI adds later are ignored: only
+    these two decide anything.
     """
 
     model_config = ConfigDict(extra="ignore", frozen=True)

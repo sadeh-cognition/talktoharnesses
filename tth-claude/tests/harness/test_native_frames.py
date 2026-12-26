@@ -338,10 +338,13 @@ def test_a_result_names_whether_the_cli_injected_its_message(
     frame: dict[str, object] = {"type": "result", "subtype": "success", "session_id": "s1"}
     if origin is not None:
         frame["origin"] = origin
+    # The message it took in may be the adapter's all the same.
+    frame |= {"user_message_uuid": "u1", "user_message_uuids": ["u1"]}
     result = parse_native_frame(frame)
 
     assert isinstance(result, ClaudeResultMessage)
     assert result.injected is injected
+    assert result.user_message_uuids == ["u1"]
 
 
 @pytest.mark.parametrize("status", ["404", 404.0, True, None, {"code": 404}])
