@@ -143,3 +143,64 @@ def test_internal_worker_lease_error_is_not_a_retryable_503() -> None:
     )
     assert response.status_code == 409
     assert "Retry-After" not in response
+
+
+def test_invalid_executable_maps_to_actionable_409_without_leaking_paths() -> None:
+    response = domain_error_response(
+        DomainError(
+            ErrorCode.INVALID_EXECUTABLE,
+            "agy not found on PATH",
+            details={
+                "reason": "not_found_on_path",
+                "kind": "antigravity",
+                "executable": "agy",
+                "variable": "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE",
+            },
+        )
+    )
+    assert response.status_code == 409
+    assert json.loads(response.content) == {
+        "code": "invalid_executable",
+        "message": (
+            "the agy CLI for antigravity was not found on PATH on the TalkToHarnesses host; "
+            "install agy on PATH or set TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE"
+        ),
+    }
+
+    override_response = domain_error_response(
+        DomainError(
+            ErrorCode.INVALID_EXECUTABLE,
+            r"executable not found: C:\Users\alice\missing\agy.exe",
+            details={
+                "reason": "not_found",
+                "kind": "antigravity",
+                "executable": "agy",
+                "variable": "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE",
+                "path": r"C:\Users\alice\missing\agy.exe",
+            },
+        )
+    )
+    override_body = json.loads(override_response.content)
+    assert override_response.status_code == 409
+    assert override_body["code"] == "invalid_executable"
+    assert "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE" in override_body["message"]
+    assert "alice" not in override_body["message"]
+
+
+def test_provider_incompatible_platform_mismatch_names_supported_platforms() -> None:
+    response = domain_error_response(
+        DomainError(
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            "antigravity release not supported on this platform",
+            details={
+                "harness": "antigravity",
+                "platform": "win32",
+                "supported_platforms": ["linux"],
+            },
+        )
+    )
+    assert response.status_code == 409
+    assert json.loads(response.content) == {
+        "code": "provider_incompatible",
+        "message": "antigravity is not supported on win32; supported platforms: linux",
+    }

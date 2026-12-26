@@ -43,7 +43,11 @@ async def probe_prime_agent(
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"failed to execute prime-agent: {exc}",
-            details={"executable": str(executable)},
+            details={
+                "reason": "spawn_failed",
+                "kind": config.kind.value,
+                "executable": str(executable),
+            },
         ) from exc
     stdout, stderr = await process.communicate()
     if process.returncode not in (0, None):

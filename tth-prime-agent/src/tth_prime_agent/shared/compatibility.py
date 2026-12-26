@@ -171,6 +171,7 @@ def assert_supported_platform(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             f"{harness_label} release not supported on this platform",
             details={
+                "harness": harness_label,
                 "platform": platform,
                 "supported_platforms": list(platforms),
             },
@@ -197,7 +198,12 @@ def reject_below_floor(
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             f"{harness_label} release is below the compatibility floor",
-            details={**details, "floor_version": floor, "probed_version": probed},
+            details={
+                **details,
+                "harness": harness_label,
+                "floor_version": floor,
+                "probed_version": probed,
+            },
         )
 
 

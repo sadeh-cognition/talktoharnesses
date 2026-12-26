@@ -42,48 +42,90 @@ def resolve_kind_executable(kind: HarnessKind) -> Path:
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"kind {kind.value} does not use an external executable",
-            details={"kind": kind.value},
+            details={"kind": kind.value, "reason": "no_external_executable"},
         )
     name, environment_variable = executable
     override = os.environ.get(environment_variable)
     if override is not None:
-        return resolve_executable(override)
+        return resolve_executable(
+            override,
+            kind=kind.value,
+            executable=name,
+            variable=environment_variable,
+        )
     found = shutil.which(name)
     if not found:
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"{name} not found on PATH",
-            details={"kind": kind.value, "executable": name},
+            details={
+                "reason": "not_found_on_path",
+                "kind": kind.value,
+                "executable": name,
+                "variable": environment_variable,
+            },
         )
-    return resolve_executable(found)
+    return resolve_executable(found, kind=kind.value, executable=name)
 
 
-def resolve_executable(path: str) -> Path:
+def resolve_executable(
+    path: str,
+    *,
+    kind: str | None = None,
+    executable: str | None = None,
+    variable: str | None = None,
+) -> Path:
     """Resolve executable symlinks; require a regular owned executable file."""
+    context: dict[str, Any] = {}
+    if kind is not None:
+        context["kind"] = kind
+    if executable is not None:
+        context["executable"] = executable
+    if variable is not None:
+        context["variable"] = variable
     try:
         resolved = Path(path).resolve(strict=True)
     except (FileNotFoundError, OSError) as exc:
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"executable not found: {path}",
-            details={"path": path},
+            details={"reason": "not_found", "path": path, **context},
         ) from exc
 
     if not resolved.is_file():
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"executable is not a regular file: {path}",
-            details={"path": path, "resolved": str(resolved)},
+            details={
+                "reason": "not_a_file",
+                "path": path,
+                "resolved": str(resolved),
+                **context,
+            },
         )
 
     if not _effective_access(resolved):
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"executable is not executable: {path}",
-            details={"path": path, "resolved": str(resolved)},
+            details={
+                "reason": "not_executable",
+                "path": path,
+                "resolved": str(resolved),
+                **context,
+            },
         )
 
-    _check_ownership(resolved)
+    try:
+        _check_ownership(resolved)
+    except DomainError as exc:
+        if context:
+            raise DomainError(
+                exc.code,
+                exc.message,
+                details={**exc.details, **context},
+            ) from exc
+        raise
     return resolved
 
 
@@ -113,7 +155,7 @@ def _check_ownership(path: Path) -> None:
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"cannot stat executable: {path}",
-            details={"path": str(path)},
+            details={"reason": "ownership_unreadable", "path": str(path)},
         ) from exc
     if st.st_uid != os.geteuid():
         raise DomainError(
@@ -154,13 +196,13 @@ def _check_ownership_windows(path: Path) -> None:
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             "pywin32 is required for Windows executable ownership checks",
-            details={"path": str(path)},
+            details={"reason": "pywin32_missing", "path": str(path)},
         ) from exc
     except Exception as exc:  # noqa: BLE001
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"cannot read Windows file ownership: {path}",
-            details={"path": str(path)},
+            details={"reason": "ownership_unreadable", "path": str(path)},
         ) from exc
 
     if owner_sid != user_sid:

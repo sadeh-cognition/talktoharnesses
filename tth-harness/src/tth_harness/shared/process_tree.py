@@ -36,7 +36,7 @@ def check_batch_arguments(program: str, args: Sequence[str]) -> None:
                 ErrorCode.INVALID_EXECUTABLE,
                 f"cannot pass {arg!r} through the batch file {program}; "
                 "name the program it starts instead",
-                details={"path": program},
+                details={"reason": "batch_file_unsafe_args", "path": program},
             )
 
 

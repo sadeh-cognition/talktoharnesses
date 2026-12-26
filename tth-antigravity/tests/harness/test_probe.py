@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.errors import DomainError, public_message
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration, LaunchSnapshot
 
 from tests.fakes import AGY_VERSION, MODES, FakeAgyProcess
@@ -375,3 +375,19 @@ async def test_shutdown_owns_blocked_real_creation_and_reaps_late_children(
     assert not supervisor._late_cleanup_tasks
     assert not probe_mod._IN_FLIGHT
     assert not probe_mod._SUPERVISORS
+
+
+async def test_probe_missing_agy_on_path_produces_actionable_public_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE", raising=False)
+    monkeypatch.setenv("PATH", "")
+
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_antigravity(_config())
+
+    assert exc.value.code is ErrorCode.INVALID_EXECUTABLE
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "the agy CLI for antigravity was not found on PATH on the TalkToHarnesses host; "
+        "install agy on PATH or set TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE"
+    )

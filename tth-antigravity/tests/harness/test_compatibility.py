@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.errors import DomainError, public_message
 
 from tth_antigravity.harness.compatibility import (
     load_antigravity_compatibility,
@@ -32,6 +32,10 @@ def test_below_floor_fails() -> None:
     with pytest.raises(DomainError) as exc:
         match_release("1.4.11", platform="linux")
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert (
+        public_message(exc.value.code, details=exc.value.details)
+        == "antigravity version 1.4.11 is below the minimum supported version 1.4.12"
+    )
 
 
 @pytest.mark.parametrize("stdout", ["", "agy\n1.4.12", "unknown"])
@@ -45,5 +49,10 @@ def test_version_may_carry_a_name() -> None:
 
 
 def test_unsupported_platform_fails() -> None:
-    with pytest.raises(DomainError):
+    with pytest.raises(DomainError) as exc:
         match_release("1.4.12", platform="win32")
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert (
+        public_message(exc.value.code, details=exc.value.details)
+        == "antigravity is not supported on win32; supported platforms: linux"
+    )

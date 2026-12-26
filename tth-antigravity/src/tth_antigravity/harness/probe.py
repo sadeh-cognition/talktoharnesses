@@ -95,7 +95,11 @@ async def probe_antigravity(
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"failed to execute agy: {exc}",
-            details={"executable": str(executable)},
+            details={
+                "reason": "spawn_failed",
+                "kind": config.kind.value,
+                "executable": str(executable),
+            },
         ) from exc
     stdout_b, stderr_b = await proc.communicate()
     if proc.returncode not in (0, None):
