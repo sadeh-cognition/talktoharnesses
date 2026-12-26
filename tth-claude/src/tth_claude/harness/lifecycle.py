@@ -39,24 +39,45 @@ class _ActiveTurn:
 
     ``answered`` are those it reported completed ahead of their result, which
     is the next one read. A message is in one of the two sets at most, so
-    ``commands`` is what an ended turn leaves to drain.
+    ``commands`` is what an ended turn leaves to drain. ``messages`` are all the
+    turn was ever given, which tell its results from an earlier turn's.
     """
 
     prompt_command: str
-    commands: set[str]
+    commands: set[str] = field(init=False)
+    messages: set[str] = field(init=False)
     answered: set[str] = field(default_factory=set[str])
     held: _HeldResult | None = None
 
-    def settle(self, result: ClaudeResultMessage) -> bool:
-        """Drop the messages ``result`` answers; whether it answers any.
+    def __post_init__(self) -> None:
+        self.commands = {self.prompt_command}
+        self.messages = {self.prompt_command}
+
+    def add(self, command: str) -> None:
+        self.commands.add(command)
+        self.messages.add(command)
+
+    def owns(self, result: ClaudeResultMessage) -> bool:
+        """Whether ``result`` closes a native turn that ran for this turn.
+
+        The messages it names decide. One that names none, as an interrupted
+        or error result may, is the turn's if a message awaits its result, or
+        unless the CLI injected what started its native turn.
+        """
+        if self.answered:
+            return True
+        if result.took_in:
+            return not self.messages.isdisjoint(result.took_in)
+        return not result.injected
+
+    def settle(self, result: ClaudeResultMessage) -> None:
+        """Drop the messages ``result``, one the turn owns, answers.
 
         It answers the ``answered`` ones whether it names them or not: it lists
         64 messages at most, and an interrupted or error result may list none.
         """
-        settled = self.answered | self.commands.intersection(result.user_message_uuids or ())
-        self.commands -= settled
-        self.answered = set()
-        return bool(settled)
+        self.commands -= result.took_in
+        self.answered.clear()
 
     def cancel_held_timer(self) -> None:
         if self.held is not None:
@@ -159,12 +180,12 @@ class TurnLifecycle:
             return False
         if self._turn is not None:
             self._turn.cancel_held_timer()
-        self._turn = _ActiveTurn(prompt_command=command, commands={command})
+        self._turn = _ActiveTurn(prompt_command=command)
         return True
 
     def add(self, command: str) -> None:
         if self._turn is not None:
-            self._turn.commands.add(command)
+            self._turn.add(command)
 
     def reject_prompt(self, command: str) -> None:
         """The caller receives the send error; any uncertain send stays owned."""
@@ -173,13 +194,16 @@ class TurnLifecycle:
         self.fail("provider_error", "send failed", stop=True, publish=False)
 
     def unsent(self, command: str) -> None:
+        """The message never reached the CLI, so nothing will report on it."""
         self._leftovers.discard(command)
         turn = self._turn
-        if turn is None:
+        if turn is None or command not in turn.commands:
             return
-        turn.commands.discard(command)
-        if turn.held is not None and not turn.commands:
-            self._finish_turn(turn.held.result)
+        if command == turn.prompt_command:
+            # ``reject_prompt`` ends its turn: the caller gets the error itself.
+            turn.commands.discard(command)
+            return
+        self._drop(turn, command, "unsent")
 
     def interrupt(self) -> None:
         """Record the user's interrupt for the active turn, or the next one."""
@@ -254,20 +278,23 @@ class TurnLifecycle:
     def _on_result(self, turn: _ActiveTurn, result: ClaudeResultMessage) -> None:
         """End the turn on a native turn's result, or hold it while messages remain.
 
-        The result of a native turn the CLI ran for a message it injected
-        itself ends no turn, unless that native turn took in one of the turn's
-        messages while it ran and so answered it. Resumed after its process
-        died, for one, CLI 2.1.316 reports the background tasks it left
-        unfinished in a notification and runs a native turn for it without the
-        model: a result with no tokens, at times before it reports the turn's
-        prompt queued, which ended the turn before its prompt ran (Agentbahn
-        runs 36 and 269). During a turn the native turn's messages stream into
-        it, so its usage counts there too.
+        A result that names only messages of an earlier turn, whose stream
+        failed just before it, is nothing of this one's. The result of a native
+        turn the CLI ran for a message it injected itself ends no turn, unless
+        that native turn took in one of the turn's messages while it ran and so
+        answered it. Resumed after its process died, for one, CLI 2.1.316
+        reports the background tasks it left unfinished in a notification and
+        runs a native turn for it without the model: a result with no tokens,
+        at times before it reports the turn's prompt queued, which ended the
+        turn before its prompt ran (Agentbahn runs 36 and 269). During a turn
+        the native turn's messages stream into it, so its usage counts there
+        too.
         """
-        if not turn.settle(result) and result.injected:
-            if turn.held is None:
+        if not turn.owns(result):
+            if not result.took_in and turn.held is None:
                 self._emit(self._normalizer.continue_after(result))
             return
+        turn.settle(result)
         self._continue_held(turn)
         if self._interrupted or self._normalizer.is_error_result(result) or not turn.commands:
             self._finish_turn(result)
@@ -296,18 +323,22 @@ class TurnLifecycle:
             return
         if turn is None or command not in turn.commands:
             return
-        turn.commands.discard(command)
         if turn.held is None and report.state == "completed":
             # Answered in a native turn it did not start: that one's result follows.
+            turn.commands.discard(command)
             turn.answered.add(command)
             return
+        self._drop(turn, command, report.state)
+
+    def _drop(self, turn: _ActiveTurn, command: str, how: str) -> None:
+        """Take out a message no further result answers; the turn ends with its last one."""
+        turn.commands.discard(command)
         if turn.commands or turn.answered:
             return
         if turn.held is not None:
             self._finish_turn(turn.held.result)
         else:
-            # The CLI dropped every message, and no result names a dropped one.
-            self.fail("provider_error", f"claude ended the turn with no result ({report.state})")
+            self.fail("provider_error", f"claude ended the turn with no result ({how})")
 
     def _continue_held(self, turn: _ActiveTurn) -> None:
         """The held result closes one native turn of a turn that goes on."""

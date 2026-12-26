@@ -263,6 +263,70 @@ async def test_an_injected_error_result_that_names_nothing_ends_an_answered_turn
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("origin", [None, _NOTIFICATION])
+async def test_an_error_result_that_names_its_message_alone_ends_the_turn(
+    origin: dict[str, str] | None,
+) -> None:
+    """Some error results carry ``user_message_uuid`` and no list."""
+    lifecycle, recorder = _lifecycle()
+    turn_id = uuid4()
+    assert lifecycle.begin(turn_id, "prompt")
+    await lifecycle.on_native(_report("prompt", "started"))
+    result = _result(is_error=True, origin=origin)
+    await lifecycle.on_native(result.model_copy(update={"user_message_uuid": "prompt"}))
+    assert recorder.terminals() == [("turn_failed", turn_id)]
+    # The result answered the prompt: no report of its end is awaited.
+    await asyncio.wait_for(lifecycle.await_drain(), timeout=0.1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_error", [False, True])
+@pytest.mark.parametrize("origin", [None, _NOTIFICATION])
+async def test_an_earlier_turns_late_result_leaves_the_next_turn_alone(
+    is_error: bool, origin: dict[str, str] | None
+) -> None:
+    lifecycle, recorder = _lifecycle()
+    failed, following = uuid4(), uuid4()
+    assert lifecycle.begin(failed, "old")
+    await lifecycle.on_native(_report("old", "started"))
+    await lifecycle.on_native(_report("old", "completed"))
+    lifecycle.fail("provider_error", "stream failed", stop=True)
+    await asyncio.wait_for(lifecycle.await_drain(), timeout=0.1)
+    assert lifecycle.begin(following, "new")
+    published = len(recorder.events)
+    await lifecycle.on_native(_result("old", is_error=is_error, origin=origin))
+    assert len(recorder.events) == published
+    await lifecycle.on_native(_report("new", "started"))
+    await lifecycle.on_native(_result("new"))
+    assert recorder.terminals() == [("turn_failed", failed), ("turn_completed", following)]
+
+
+@pytest.mark.asyncio
+async def test_a_steer_that_was_never_sent_ends_a_turn_with_no_other_message() -> None:
+    lifecycle, recorder = _lifecycle()
+    turn_id = uuid4()
+    assert lifecycle.begin(turn_id, "prompt")
+    lifecycle.add("steer")
+    await lifecycle.on_native(_report("prompt", "refused"))
+    assert recorder.terminals() == []
+    lifecycle.unsent("steer")
+    assert recorder.terminals() == [("turn_failed", turn_id)]
+
+
+@pytest.mark.asyncio
+async def test_a_steer_that_was_never_sent_leaves_an_answered_turn_to_its_result() -> None:
+    lifecycle, recorder = _lifecycle()
+    turn_id = uuid4()
+    assert lifecycle.begin(turn_id, "prompt")
+    lifecycle.add("steer")
+    await lifecycle.on_native(_report("prompt", "completed"))
+    lifecycle.unsent("steer")
+    assert recorder.terminals() == []
+    await lifecycle.on_native(_result("prompt"))
+    assert recorder.terminals() == [("turn_completed", turn_id)]
+
+
+@pytest.mark.asyncio
 async def test_an_interrupt_ends_the_turn_on_its_held_result() -> None:
     lifecycle, recorder = _lifecycle()
     turn_id = await _steered_turn_with_held_result(lifecycle, recorder)

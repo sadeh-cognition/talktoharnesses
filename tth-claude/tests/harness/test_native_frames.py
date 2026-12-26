@@ -344,7 +344,25 @@ def test_a_result_names_whether_the_cli_injected_its_message(
 
     assert isinstance(result, ClaudeResultMessage)
     assert result.injected is injected
-    assert result.user_message_uuids == ["u1"]
+    assert result.took_in == {"u1"}
+
+
+@pytest.mark.parametrize(
+    ("named", "took_in"),
+    [
+        ({}, set[str]()),
+        ({"user_message_uuids": []}, set[str]()),
+        ({"user_message_uuid": "u2", "user_message_uuids": ["u1", "u2"]}, {"u1", "u2"}),
+        # Some error results name the last message alone.
+        ({"user_message_uuid": "u2"}, {"u2"}),
+    ],
+)
+def test_a_result_names_the_messages_it_took_in(
+    named: dict[str, object], took_in: set[str]
+) -> None:
+    result = parse_native_frame({"type": "result", "subtype": "error", "session_id": "s1", **named})
+    assert isinstance(result, ClaudeResultMessage)
+    assert result.took_in == took_in
 
 
 @pytest.mark.parametrize("status", ["404", 404.0, True, None, {"code": 404}])

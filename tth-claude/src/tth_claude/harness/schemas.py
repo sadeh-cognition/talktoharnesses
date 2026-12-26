@@ -116,8 +116,17 @@ class ClaudeResultMessage(BaseModel):
     # (``task-notification``, ...) for one the CLI injected itself.
     origin: dict[str, Any] | None = None
     # The uuids of the user messages this native turn took in: those that
-    # started it, then any handed over while it ran, 64 at most.
+    # started it, then any handed over while it ran, 64 at most. Some error
+    # results name only the last of them, in the singular field.
     user_message_uuids: list[str] | None = None
+    user_message_uuid: str | None = None
+
+    @property
+    def took_in(self) -> frozenset[str]:
+        """The user messages the result names as taken in by its native turn, if any."""
+        if self.user_message_uuids:
+            return frozenset(self.user_message_uuids)
+        return frozenset({self.user_message_uuid} if self.user_message_uuid else ())
 
     @property
     def injected(self) -> bool:
