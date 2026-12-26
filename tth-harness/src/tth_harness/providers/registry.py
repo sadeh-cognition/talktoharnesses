@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-
 import httpx
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
@@ -12,15 +10,14 @@ from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
 from tth_harness.providers.anthropic import AnthropicProvider
 from tth_harness.providers.base import ModelProvider
 from tth_harness.providers.openai_compat import OpenAICompatProvider
+from tth_harness.shared import private_env
 
-PROVIDER_GATEWAY_URL_ENV = "TTH_PROVIDER_GATEWAY_URL"
 DEFAULT_PROVIDER_GATEWAY_URL = "http://tth-gateway.invalid:8080/__tth/provider"
 
 
 def provider_gateway_url() -> str:
-    return (
-        os.environ.get(PROVIDER_GATEWAY_URL_ENV, "").strip() or DEFAULT_PROVIDER_GATEWAY_URL
-    ).rstrip("/")
+    configured = (private_env.provider_gateway_url() or "").strip()
+    return (configured or DEFAULT_PROVIDER_GATEWAY_URL).rstrip("/")
 
 
 def build_provider(provider_id: str, gateway_base: str) -> ModelProvider | None:

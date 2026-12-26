@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
+import sys
 from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -35,6 +38,11 @@ from tth_types.harness import (
 from tth_harness import service, sessions
 
 os.environ.setdefault("OTEL_EXPORTER_OTLP_ENDPOINT", "0")
+if sys.platform == "win32" and (_git := shutil.which("git")) is not None:
+    # The proxy names Git's bash to the split; the one on PATH can be WSL's.
+    for _parent in Path(_git).parents[1:3]:
+        if (_parent / "bin" / "bash.exe").is_file():
+            os.environ.setdefault("TTH_LOCAL_BASH", str(_parent / "bin" / "bash.exe"))
 
 
 class FakeAdapter:

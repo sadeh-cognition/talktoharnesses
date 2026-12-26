@@ -21,7 +21,8 @@ def executable() -> str:
     """The CLI bundled with the Claude Agent SDK, which is not on ``PATH``."""
     import claude_agent_sdk
 
-    return str(Path(claude_agent_sdk.__file__).resolve().parent / "_bundled" / "claude")
+    name = "claude.exe" if sys.platform == "win32" else "claude"
+    return str(Path(claude_agent_sdk.__file__).resolve().parent / "_bundled" / name)
 
 
 def read(text: str) -> Reading:

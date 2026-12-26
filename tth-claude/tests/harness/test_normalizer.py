@@ -401,6 +401,18 @@ def test_permission_request_mapping() -> None:
     assert ApprovalDecision.ALLOW_ONCE in events[0].request.available_decisions  # type: ignore[attr-defined]
     assert events[0].request.command_args == ("ls",)  # type: ignore[attr-defined]
     assert events[0].request.summary == "Claude tool permission: Bash: ls"  # type: ignore[attr-defined]
+    # Claude Code's shell on Windows: shown like Bash, matched by no rule.
+    shown = n.on_permission_request(
+        tool_name="PowerShell",
+        tool_input={"command": "Set-Content a.txt 'x'", "description": "Write a.txt"},
+        interaction_id=uuid4(),
+    )[0]
+    assert isinstance(shown, InteractionRequestedPayload)
+    powershell = shown.request
+    assert isinstance(powershell, ApprovalRequestPayload)
+    assert powershell.command_args == ("Set-Content a.txt 'x'",)
+    assert powershell.summary == "Claude tool permission: PowerShell: Set-Content a.txt 'x'"
+    assert powershell.action is None
     read = n.on_permission_request(
         tool_name="Read", tool_input={"file_path": "/repo/a"}, interaction_id=uuid4()
     )

@@ -306,9 +306,12 @@ class ClaudeNormalizer:
             operation = action.operation
         # The command is the line after PreToolUse rewrites such as rtk.
         summary = f"Claude tool permission: {tool_name}"
-        command = tool_input.get("command") if tool_name == "Bash" else None
+        command = tool_input.get("command") if tool_name in _SHELL_TOOLS else None
         if isinstance(command, str) and command.strip():
             summary = f"{summary}: {command.strip()}"
+            # A PowerShell line has no action for rules to match, but whoever
+            # decides must see it.
+            command_args = command_args or (command,)
         return [
             InteractionRequestedPayload(
                 turn_id=self._active_turn_id,
@@ -690,13 +693,18 @@ def _unworded_failure(msg: ClaudeResultMessage) -> str:
     return "claude turn failed"
 
 
+# The tools that run a shell line; Claude Code has PowerShell on Windows.
+_SHELL_TOOLS = frozenset({"Bash", "PowerShell"})
+
+
 def _approval_action(
     tool_name: str, tool_input: dict[str, Any]
 ) -> CommandApprovalAction | FileApprovalAction | None:
     """The action approval rules match, taken from structured input fields only.
 
     Claude hands Bash a shell line, not an argv; it is kept whole as the one
-    argv element rather than split. Other tools stay manual-only.
+    argv element rather than split. Other tools stay manual-only, PowerShell
+    included: a rule saved for a Bash line says nothing about the same text there.
     """
     if tool_name == "Bash":
         command = tool_input.get("command")

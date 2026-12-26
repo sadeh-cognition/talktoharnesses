@@ -32,6 +32,7 @@ def test_split_logger_propagates_to_root_handlers() -> None:
     assert not logging.getLogger("tth_cursor").handlers
 
 
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="the process time zone is fixed here")
 def test_utc_formatter_ignores_process_time_zone(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TZ", "America/Chicago")
     time.tzset()

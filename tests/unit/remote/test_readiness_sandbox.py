@@ -18,7 +18,7 @@ from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.django.sandbox_store import DjangoSandboxStore
 from talktoharnesses.domain.models import HarnessInstance
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
-from talktoharnesses.remote.registry import build_remote_adapter_registry, running_sandbox_adapter
+from talktoharnesses.remote.registry import build_remote_adapter_registry, running_adapter
 from talktoharnesses.remote.sandbox import SandboxConfig, SandboxRecordData
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
 
@@ -120,7 +120,7 @@ async def test_restart_readiness_never_enters_preparation(
         persistence,
         build_remote_adapter_registry(manager),
         lambda: now,
-        adapter_factory=partial(running_sandbox_adapter, manager),
+        adapter_factory=partial(running_adapter, manager),
     )
     assert await monitor._probe_one(harness) == (availability == "ready")
     prepare.assert_not_called()

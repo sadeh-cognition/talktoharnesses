@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import threading
 from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any
@@ -21,7 +23,7 @@ from talktoharnesses.remote.provider_configs import (
     resolve_provider_upstream,
     save_provider_config,
 )
-from talktoharnesses.remote.provider_relay import ProviderRelayApp
+from talktoharnesses.remote.provider_relay import LoopbackProviderRelay, ProviderRelayApp
 from talktoharnesses.remote.sandbox import SandboxConfig
 
 
@@ -68,7 +70,8 @@ def test_provider_configs_managed_and_env_precedence(tmp_path: Path) -> None:
     # Verify stored file permissions are 0600.
     stored_file = tmp_path / "logins" / "harness" / "providers.json"
     assert stored_file.is_file()
-    assert (stored_file.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (stored_file.stat().st_mode & 0o777) == 0o600
 
     upstream = resolve_provider_upstream(config, "llama_cpp", env)
     assert upstream is not None
@@ -353,6 +356,7 @@ async def test_provider_relay_allowlist_and_auth_injection(
     assert app._client is None
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="needs Unix sockets")
 def test_unix_relay_registry_closes_app_client_on_stop(tmp_path: Path) -> None:
     import time
 
@@ -569,6 +573,7 @@ def test_provider_base_url_rejects_embedded_credentials_and_host_header_omits_us
     assert exc_info.value.code is ErrorCode.INVALID_STATE
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="needs Unix sockets")
 @pytest.mark.asyncio
 async def test_unix_http_relay_strips_sandbox_headers_colliding_with_injected_headers(
     tmp_path: Path,
@@ -618,3 +623,64 @@ async def test_unix_http_relay_strips_sandbox_headers_colliding_with_injected_he
     token_values = [value for name, value in seen_headers if name.lower() == "x-mcp-token"]
     assert token_values == ["real-host-token"]
     assert any(name.lower() == "x-safe" and value == "keep" for name, value in seen_headers)
+
+
+def test_the_loopback_relay_answers_only_with_its_secret(tmp_path: Path) -> None:
+    config = _sandbox_config(tmp_path)
+    save_provider_config(
+        config,
+        "llama_cpp",
+        HarnessProviderConfigUpdate(base_url="http://127.0.0.1:1"),
+        {},
+    )
+    relay = LoopbackProviderRelay(config)
+    address = relay.ensure()
+    try:
+        assert relay.ensure() == address
+        url = httpx.URL(address + "/_providers")
+        with httpx.Client(trust_env=False, timeout=10.0) as client:
+            allowed = client.get(url)
+            anonymous = client.get(url.copy_with(userinfo=b""))
+            guessed = client.get(url.copy_with(username="tth", password="wrong"))
+        assert "llama_cpp" in {item["id"] for item in allowed.json()["providers"]}
+        assert (anonymous.status_code, guessed.status_code) == (401, 401)
+    finally:
+        relay.stop()
+    with pytest.raises(httpx.ConnectError), httpx.Client(trust_env=False, timeout=10.0) as client:
+        client.get(url)
+
+
+def test_loopback_relay_refuses_ensure_after_stop(tmp_path: Path) -> None:
+    from talktoharnesses.remote.provider_relay import ProviderRelayClosedError
+
+    config = _sandbox_config(tmp_path)
+    relay = LoopbackProviderRelay(config)
+    relay.stop()
+    before_threads = {
+        t.ident for t in threading.enumerate() if t.name == "tth-provider-relay-loopback"
+    }
+    with pytest.raises(ProviderRelayClosedError):
+        relay.ensure()
+    after_threads = {
+        t.ident for t in threading.enumerate() if t.name == "tth-provider-relay-loopback"
+    }
+    assert relay._server is None
+    assert after_threads == before_threads
+
+
+def test_provider_saves_do_not_overwrite_each_other(tmp_path: Path) -> None:
+    config = _sandbox_config(tmp_path)
+    providers = ("openai", "anthropic", "groq", "openrouter")
+
+    def save(provider: str) -> None:
+        for number in range(5):
+            save_provider_config(
+                config, provider, HarnessProviderConfigUpdate(api_key=f"sk-{number}"), {}
+            )
+
+    threads = [threading.Thread(target=save, args=(provider,)) for provider in providers]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert {item["id"] for item in configured_provider_descriptors(config, {})} >= set(providers)

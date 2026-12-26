@@ -3,7 +3,7 @@
   "floor": {
     "version": "2.1.316",
     "sdk_version": "0.2.176",
-    "platforms": ["linux"],
+    "platforms": ["linux", "win32"],
     "capabilities": {
       "supports_resume": true,
       "supports_interrupt": true,

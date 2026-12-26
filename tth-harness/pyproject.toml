@@ -12,6 +12,7 @@ dependencies = [
     "django-ninja",
     "httpx>=0.28.1",
     "uvicorn",
+    "pywin32==312; sys_platform == 'win32'",
     "opentelemetry-sdk>=1,<2",
     "opentelemetry-exporter-otlp-proto-http>=1,<2",
     "opentelemetry-instrumentation-django",

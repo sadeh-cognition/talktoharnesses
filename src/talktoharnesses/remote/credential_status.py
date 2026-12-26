@@ -22,7 +22,11 @@ from tth_types.errors import DomainError, public_message
 from talktoharnesses.gateway.credentials import CredentialVault, MissingLogin
 from talktoharnesses.remote.provider_configs import list_provider_statuses
 from talktoharnesses.remote.sandbox import SandboxConfig
-from talktoharnesses.remote.sandbox_auth import AUTH_FILE_DEFAULTS, HostCredentials
+from talktoharnesses.remote.sandbox_auth import (
+    AUTH_FILE_DEFAULTS,
+    HostCredentials,
+    unsandboxed_credential_environ,
+)
 
 __all__ = ["credential_statuses"]
 
@@ -46,11 +50,24 @@ _CredentialOutcome = _Authenticated | _Unauthenticated | _Unsupported
 
 
 def credential_statuses(
-    config: SandboxConfig, environ: Mapping[str, str]
+    config: SandboxConfig,
+    environ: Mapping[str, str],
+    *,
+    ignore_sandbox_auth_overrides: bool = False,
 ) -> tuple[CredentialStatus, ...]:
     """Blocking; every kind's credential under ``environ``, in
     :class:`HarnessKind` order (``HOME`` there locates the default logins)."""
-    return tuple(_status(config, kind, environ) for kind in HarnessKind)
+    if ignore_sandbox_auth_overrides:
+        native_environ: Mapping[str, str] = unsandboxed_credential_environ(environ)
+        native_config = config.model_copy(update={"auth_files": {}, "login_dir": None})
+    else:
+        native_config, native_environ = config, environ
+    return tuple(
+        _harness_provider_status(config, environ)
+        if kind is HarnessKind.HARNESS
+        else _status(native_config, kind, native_environ)
+        for kind in HarnessKind
+    )
 
 
 def _evaluate(kind: HarnessKind, credentials: HostCredentials) -> _CredentialOutcome:
@@ -80,8 +97,6 @@ def _evaluate(kind: HarnessKind, credentials: HostCredentials) -> _CredentialOut
 def _status(
     config: SandboxConfig, kind: HarnessKind, environ: Mapping[str, str]
 ) -> CredentialStatus:
-    if kind is HarnessKind.HARNESS:
-        return _harness_provider_status(config, environ)
     credentials = config.host_credentials(kind, environ)
     spec = AUTH_FILE_DEFAULTS[kind]
     managed = config.managed_logins()
@@ -136,6 +151,7 @@ def _read(kind: HarnessKind, credentials: HostCredentials) -> None:
 
 
 def _harness_provider_status(config: SandboxConfig, environ: Mapping[str, str]) -> CredentialStatus:
+    """Blocking; ``tth-harness`` counts as signed in once any provider is configured."""
     providers = list_provider_statuses(config, environ)
     configured = [item for item in providers if item.configured]
     env_vars = tuple(

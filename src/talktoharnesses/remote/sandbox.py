@@ -219,7 +219,7 @@ class SandboxConfig(BaseModel):
             DEFAULT_CREDENTIAL_OPTIONAL
             if raw_optional is None
             else frozenset(
-                _harness_kind(name.strip(), CREDENTIAL_OPTIONAL_ENV)
+                harness_kind(name.strip(), CREDENTIAL_OPTIONAL_ENV)
                 for name in raw_optional.split(",")
                 if name.strip()
             )
@@ -395,7 +395,7 @@ def _memory_limit(raw: str) -> int:
     return limit
 
 
-def _harness_kind(name: str, variable: str) -> HarnessKind:
+def harness_kind(name: str, variable: str) -> HarnessKind:
     """``name`` as a kind value (``prime_agent``) or image slug (``prime-agent``),
     the form :mod:`talktoharnesses.remote.credential_table` prints."""
     for kind in HarnessKind:
@@ -405,16 +405,31 @@ def _harness_kind(name: str, variable: str) -> HarnessKind:
     raise ValueError(f"{variable} names an unknown harness {name!r} (known: {known})")
 
 
-def credentialed_kinds(environ: Mapping[str, str]) -> list[HarnessKind]:
+def credentialed_kinds(
+    environ: Mapping[str, str], *, ignore_sandbox_auth_overrides: bool = False
+) -> list[HarnessKind]:
     """The kinds whose sandboxes can start under ``environ``, in :class:`HarnessKind`
     order: they find a usable provider credential (``HOME`` there locates the
     default logins), or ``TTH_SANDBOX_CREDENTIAL_OPTIONAL`` lets them start without.
 
+    With ``ignore_sandbox_auth_overrides=True``, evaluates unsandboxed host
+    credentials (ignoring Docker ``ManagedLogins`` and
+    ``TTH_SANDBOX_<KIND>_AUTH_FILE`` overrides).
+
     Raises :class:`ValueError` for an invalid TalkToHarnesses environment.
     """
-    config = SandboxConfig.from_env(dict(environ))
+    if ignore_sandbox_auth_overrides:
+        effective_environ: Mapping[str, str] = sandbox_auth.unsandboxed_credential_environ(environ)
+        config = SandboxConfig.from_env(dict(effective_environ)).model_copy(
+            update={"auth_files": {}, "login_dir": None}
+        )
+    else:
+        effective_environ = environ
+        config = SandboxConfig.from_env(dict(environ))
     return [
-        kind for kind in HarnessKind if config.host_credentials(kind, environ).problem() is None
+        kind
+        for kind in HarnessKind
+        if config.host_credentials(kind, effective_environ).problem() is None
     ]
 
 

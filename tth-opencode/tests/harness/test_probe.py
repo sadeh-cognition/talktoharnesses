@@ -65,15 +65,19 @@ async def test_probe_opencode_success_and_error_paths(monkeypatch: pytest.Monkey
     async def ok_exec(*_a: object, **_k: object) -> _Proc:
         return _Proc(b"1.2.27")
 
-    async def models(*_a: object, **_k: object) -> str:
+    async def run_cmd(_exe: object, *args: str, **_k: object) -> str:
+        if args == ("agent", "list"):
+            return _AGENT_LIST
+        if args == ("debug", "config"):
+            return "{}"
         return (
             'opencode/big-pickle\n{"name":"Big Pickle","variants":{"low":{},"high":{}}}\n'
             'lmstudio/openai/gpt-oss-20b\n{"name":"GPT OSS 20B"}\n'
         )
 
     monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", ok_exec)
-    monkeypatch.setattr(probe_mod, "run_model_command", models)
-    caps, release = await probe_mod.probe_opencode(
+    monkeypatch.setattr(probe_mod, "run_model_command", run_cmd)
+    caps, release, _rules = await probe_mod.probe_opencode(
         HarnessConfiguration(
             kind=HarnessKind.OPENCODE,
             model="configured/typo",
@@ -147,9 +151,51 @@ title (primary)
 
 
 def test_agent_list_advertises_selectable_primary_agents_only() -> None:
-    modes = probe_mod._parse_agent_modes(_AGENT_LIST)
+    modes, _rules = probe_mod._parse_agents(_AGENT_LIST)
     assert [mode.id for mode in modes] == ["build", "plan", "reviewer"]
-    assert probe_mod._parse_agent_modes("") == ()
+
+
+def test_agent_list_handles_trailing_whitespace_consistently() -> None:
+    modes, rules = probe_mod._parse_agents("build (primary)   \t\r\n  []\n")
+    assert [mode.id for mode in modes] == ["build"]
+    assert list(rules) == ["build"]
+
+
+def test_agent_list_carries_every_agents_rules() -> None:
+    _modes, rules = probe_mod._parse_agents(_AGENT_LIST)
+
+    assert list(rules) == [
+        "build",
+        "explore",
+        "plan",
+        "reviewer",
+        "compaction",
+        "summary",
+        "title",
+    ]
+    assert [(rule.permission, rule.pattern, rule.action) for rule in rules["explore"]] == [
+        ("*", "*", "deny")
+    ]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "",
+        "   \n\t\n",
+        "unexpected output\n",
+        "build (primary)",
+        "build (primary)\n",
+        "build (primary)\nplan (primary)\n  []\n",
+        'build (primary)\n  [{"a": 1}]\n',
+        "build (primary)\n  []\nextra trailing text\n",
+        "preamble\nbuild (primary)\n  []\n",
+    ],
+)
+def test_an_agent_without_readable_rules_is_refused(output: str) -> None:
+    with pytest.raises(DomainError) as exc:
+        probe_mod._parse_agents(output)
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
 
 
 def _fake_cli(
@@ -182,7 +228,7 @@ def _fake_cli(
 @pytest.mark.asyncio
 async def test_probe_opencode_advertises_agent_modes(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _fake_cli(monkeypatch, Path("/tmp/opencode"))
-    caps, _release = await probe_mod.probe_opencode(
+    caps, _release, _rules = await probe_mod.probe_opencode(
         HarnessConfiguration(kind=HarnessKind.OPENCODE, working_directory="/tmp")
     )
     assert [mode.id for mode in caps.modes] == ["build", "plan", "reviewer"]
@@ -227,7 +273,7 @@ async def test_probe_names_each_model_provider_from_config_then_the_catalog(
         '{"opencode": {"name": "OpenCode", "models": {}},'
         ' "opencode-go": {"name": "OpenCode Go", "models": {}}}'
     )
-    caps, _release = await _probe()
+    caps, _release, _rules = await _probe()
     assert [(model.id, model.provider) for model in caps.models] == [
         ("opencode-go/glm-5.3", "opencode-go"),
         ("opencode/glm-5.3", "opencode"),
@@ -251,7 +297,7 @@ async def test_a_config_opencode_cannot_print_leaves_the_names_to_the_catalog(
 ) -> None:
     _fake_cli(monkeypatch, Path("/tmp/opencode"), config="not json")
     catalog.write_text('{"opencode": {"name": "OpenCode"}}')
-    caps, _release = await _probe()
+    caps, _release, _rules = await _probe()
     assert _labels(caps) == [("opencode", "OpenCode")]
 
 
@@ -266,11 +312,11 @@ async def test_opencode_models_path_replaces_the_cached_catalog(
     # OpenCode runs in the working directory, so a relative path resolves there.
     (workspace / "pinned.json").write_text('{"opencode": {"name": "Pinned OpenCode"}}')
     monkeypatch.setenv("OPENCODE_MODELS_PATH", "pinned.json")
-    caps, _release = await _probe(str(workspace))
+    caps, _release, _rules = await _probe(str(workspace))
     assert _labels(caps) == [("opencode", "Pinned OpenCode")]
     # An empty path is still set: OpenCode lists its bundled catalog, not the cache.
     monkeypatch.setenv("OPENCODE_MODELS_PATH", "")
-    caps, _release = await _probe(str(workspace))
+    caps, _release, _rules = await _probe(str(workspace))
     assert _labels(caps) == [("opencode", None)]
 
 
@@ -285,7 +331,7 @@ async def test_a_relative_cache_home_resolves_in_the_working_directory(
         '{"opencode": {"name": "OpenCode"}}'
     )
     monkeypatch.setenv("XDG_CACHE_HOME", "cache")
-    caps, _release = await _probe(str(workspace))
+    caps, _release, _rules = await _probe(str(workspace))
     assert _labels(caps) == [("opencode", "OpenCode")]
 
 
@@ -300,12 +346,12 @@ async def test_a_probe_without_a_home_names_providers_from_a_pinned_catalog(
         return path
 
     monkeypatch.setattr(probe_mod.os.path, "expanduser", no_home)
-    caps, _release = await _probe()
+    caps, _release, _rules = await _probe()
     assert _labels(caps) == [("opencode", None)]
     pinned = tmp_path / "pinned.json"
     pinned.write_text('{"opencode": {"name": "OpenCode"}}')
     monkeypatch.setenv("OPENCODE_MODELS_PATH", str(pinned))
-    caps, _release = await _probe()
+    caps, _release, _rules = await _probe()
     assert _labels(caps) == [("opencode", "OpenCode")]
 
 
@@ -315,16 +361,16 @@ async def test_the_catalog_is_parsed_again_only_when_it_changes(
 ) -> None:
     _fake_cli(monkeypatch, Path("/tmp/opencode"))
     catalog.write_text('{"opencode": {"name": "OpenCode"}}')
-    caps, _release = await _probe()
+    caps, _release, _rules = await _probe()
     assert _labels(caps) == [("opencode", "OpenCode")]
     stat = catalog.stat()
     # Same size and mtime: the names parsed before stand.
     catalog.write_text('{"opencode": {"name": "OpenCodf"}}')
     os.utime(catalog, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    caps, _release = await _probe()
+    caps, _release, _rules = await _probe()
     assert _labels(caps) == [("opencode", "OpenCode")]
-    os.utime(catalog, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1))
-    caps, _release = await _probe()
+    os.utime(catalog, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    caps, _release, _rules = await _probe()
     assert _labels(caps) == [("opencode", "OpenCodf")]
 
 
@@ -335,14 +381,14 @@ async def test_an_unreadable_catalog_keeps_the_names_last_parsed(
     _fake_cli(monkeypatch, Path("/tmp/opencode"))
     monkeypatch.setattr(probe_mod, "_CATALOG_RETRY_SECONDS", 0.0)
     catalog.write_text("{not json")
-    caps, _release = await _probe()
+    caps, _release, _rules = await _probe()
     assert _labels(caps) == [("opencode", None)]
     catalog.write_text('{"opencode": {"name": "OpenCode"}}')
-    caps, _release = await _probe()
+    caps, _release, _rules = await _probe()
     assert _labels(caps) == [("opencode", "OpenCode")]
     # As a running server rewriting it in place would leave it.
     catalog.write_text('{"opencode": {"na')
-    caps, _release = await _probe()
+    caps, _release, _rules = await _probe()
     assert _labels(caps) == [("opencode", "OpenCode")]
 
 
@@ -357,7 +403,7 @@ async def test_a_catalog_read_mid_rewrite_is_read_again(
         catalog.write_text('{"opencode": {"name": "OpenCode"}}')
 
     monkeypatch.setattr(probe_mod.time, "sleep", finish_the_write)
-    caps, _release = await _probe()
+    caps, _release, _rules = await _probe()
     assert _labels(caps) == [("opencode", "OpenCode")]
 
 

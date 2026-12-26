@@ -111,6 +111,9 @@ and other hosts, see
 Split images are built on first use; `deploy/build-splits.sh latest <kind>`
 builds them ahead of time.
 
+To run without Docker, on native Windows for example, and without any sandbox,
+see [Running without sandboxes](deploy/README.md#running-without-sandboxes).
+
 ### The Django application
 
 The image serves the `host/` project, which installs the Django app like this.

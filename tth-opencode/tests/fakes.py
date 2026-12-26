@@ -117,9 +117,11 @@ def _patch_probe(monkeypatch: Any, kind: HarnessKind) -> None:
 
     async def probe_opencode(config: HarnessConfiguration):
         from tth_opencode.harness.compatibility import match_release
+        from tth_opencode.harness.permissions import AgentRules
 
         release = match_release("1.2.27", platform="linux")
-        return release.to_harness_capabilities(), release
+        rules: AgentRules = {}
+        return release.to_harness_capabilities(), release, rules
 
     monkeypatch.setattr("tth_opencode.harness.adapter.probe_opencode", probe_opencode)
 

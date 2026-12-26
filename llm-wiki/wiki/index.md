@@ -84,6 +84,7 @@ Use this catalog to route into the maintained knowledge graph. Obsidian users sh
 - [Persistence decision](decisions/persistence.md)
 - [Event sequencing decision](decisions/event-sequencing.md)
 - [Runtime isolation decision](decisions/runtime-isolation.md)
+- [Hosts without sandboxes decision](decisions/hosts-without-sandboxes.md): an operator may run harnesses as local processes, without Docker and on native Windows.
 - [Split services decision](decisions/split-services.md): proxy and per-kind runtime ownership.
 - [Split session reattach decision](decisions/split-session-reattach.md): a restarted proxy continues the turn on a split session that outlived it.
 - [Strict compatibility decision](decisions/strict-compatibility.md)

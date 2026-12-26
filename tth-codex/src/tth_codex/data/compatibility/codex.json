@@ -5,7 +5,7 @@
     "sdk_version": "0.169.0",
     "runtime_package": "openai-codex-cli-bin",
     "runtime_version": "0.169.0",
-    "platforms": ["linux"],
+    "platforms": ["linux", "win32"],
     "capabilities": {
       "supports_resume": true,
       "supports_interrupt": true,

@@ -81,7 +81,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
     ),
     ToolDefinition(
         name="run_shell",
-        description="Execute a shell command in the working directory.",
+        description="Execute a bash command in the working directory.",
         parameters={
             "type": "object",
             "properties": {

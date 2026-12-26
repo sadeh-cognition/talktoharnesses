@@ -17,14 +17,15 @@ import argparse
 import difflib
 import re
 import sys
+from collections.abc import Mapping
 
 from splits import SPLIT_SPECS as SPLITS
 from splits import SplitSpec as Split
 
 # Files that must be identical (after normalization) across every split that has
-# them. ``grouped`` files are allowed to differ between the supervised and the
-# SDK-managed splits, but must match within each group.
-VENDORED_SOURCE: dict[str, bool] = {
+# them. ``True`` compares within each group (supervised vs SDK-managed); a group
+# name string (e.g. ``"supervised"``) checks only splits in that group.
+VENDORED_SOURCE: dict[str, bool | str] = {
     "acp/base_normalizer.py": False,
     "acp/connection.py": False,
     "acp/framing.py": False,
@@ -43,7 +44,7 @@ VENDORED_SOURCE: dict[str, bool] = {
     "runtime/process_bound.py": False,
     "runtime/spec.py": False,
     "runtime/supervisor.py": False,
-    "runtime/windows_job.py": False,
+    "service.py": "supervised",
     "sessions.py": True,
     "settings.py": False,
     "shared/__init__.py": False,
@@ -58,11 +59,13 @@ VENDORED_SOURCE: dict[str, bool] = {
     "shared/policy.py": False,
     "shared/private_env.py": False,
     "shared/probe_handoff.py": False,
+    "shared/process_tree.py": False,
     "shared/protobuf.py": False,
     "shared/questions.py": False,
     "shared/redaction.py": False,
     "shared/sse_decoder.py": False,
     "shared/streamed_text.py": False,
+    "shared/windows_job.py": False,
     "sse.py": False,
     "telemetry.py": False,
     "testing.py": True,
@@ -119,11 +122,13 @@ def normalize(text: str, split: Split, relpath: str) -> str:
     return text
 
 
-def check(files: dict[str, bool], subdir: str, *, verbose: bool) -> list[str]:
+def check(files: Mapping[str, bool | str], subdir: str, *, verbose: bool) -> list[str]:
     problems: list[str] = []
     for relpath, grouped in sorted(files.items()):
         copies: dict[str, list[tuple[Split, str]]] = {}
         for split in SPLITS:
+            if isinstance(grouped, str) and split.group != grouped:
+                continue
             base = split.root / subdir
             if subdir == "src":
                 base = base / split.package

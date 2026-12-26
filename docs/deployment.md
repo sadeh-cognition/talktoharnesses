@@ -159,6 +159,11 @@ ranges, or health timeout). Other unexpected startup failures surface as
 readiness probing never spawns or builds — it only reattaches to sandboxes
 that are already running.
 
+A host can also run harnesses without Docker or any sandbox, natively on
+Windows too, with `TTH_SANDBOX_BACKEND=none`: see
+[ADR 0011](adr/0011-hosts-without-sandboxes.md) for what that gives up and
+`deploy/README.md` (Running without sandboxes) for how.
+
 The per-sandbox split token is stored in the clear in the proxy database; it
 guards loopback-only traffic between the proxy and its containers, which share
 the same trust domain.
@@ -174,6 +179,8 @@ The proxy does not store provider credentials.
   talktoharnesses_issue_token [--username agentbahn] [--output-file PATH]`
   (the image's `serve` runs it when `TTH_TOKEN_OUTPUT_FILE` is set), which creates the service user if needed and reuses its
   current token while it stays valid for `--min-valid-days` (see the README).
+  With `TTH_TOKEN_OUTPUT_FILE` set, any running host, in a container or not,
+  keeps that file's token valid itself.
 - Hosts with the standard Django admin installed can issue a token from
   `/admin/talktoharnesses/apitoken/add/`. The form selects an active Django user
   and shows the raw token only on the immediate success page.

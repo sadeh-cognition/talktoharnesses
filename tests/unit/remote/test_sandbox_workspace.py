@@ -342,3 +342,69 @@ def test_runner_module_imports_without_fcntl(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setitem(sys.modules, "fcntl", None)
     importlib.reload(workspace_runner)
     assert workspace_runner.SETUP_FILE == ".tth/setup.sh"
+
+
+def _pid_gone(pid: int) -> bool:
+    import os
+    import time
+    from pathlib import Path
+
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        stat = Path(f"/proc/{pid}/stat")
+        if stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_post_registration_exception_in_run_local_setup_terminates_tree(
+    tmp_path: Any,
+) -> None:
+    import os
+    import subprocess
+    import sys
+    import time
+
+    if sys.platform == "win32":
+        pytest.skip("uses POSIX process-group grandchild check")
+
+    repo = tmp_path / "repo"
+    (repo / ".tth").mkdir(parents=True)
+    pid_file = tmp_path / "on-started-child.pid"
+    (repo / ".tth" / "setup.sh").write_text(
+        f"{sys.executable} -c 'import time; time.sleep(60)' &\necho $! > {str(pid_file)!r}\nwait\n",
+        encoding="utf-8",
+    )
+    spawned: list[subprocess.Popen[bytes]] = []
+    exited: list[subprocess.Popen[bytes]] = []
+
+    def boom(_started: WorkspaceSetupStarted) -> None:
+        deadline = time.monotonic() + 5.0
+        while not pid_file.exists() or not pid_file.read_text().strip():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        raise RuntimeError("on_started failed")
+
+    with pytest.raises(RuntimeError, match="on_started failed"):
+        sandbox_workspace.run_local_setup(
+            state_dir=tmp_path / "local",
+            environ={**os.environ, "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            kind=HarnessKind.CLAUDE,
+            working_directory=str(repo),
+            timeout=30.0,
+            on_started=boom,
+            on_spawn=spawned.append,
+            on_exit=exited.append,
+        )
+
+    assert len(spawned) == 1
+    assert exited == spawned
+    assert spawned[0].poll() is not None
+    assert spawned[0].stderr is not None and spawned[0].stderr.closed
+    grandchild_pid = int(pid_file.read_text().strip())
+    assert _pid_gone(grandchild_pid)

@@ -98,6 +98,15 @@ class SplitEndpointProvider(Protocol):
 
 
 @runtime_checkable
+class RunningEndpointProvider(Protocol):
+    """Resolves a split's already-running endpoint without starting a new one."""
+
+    async def running_endpoint(
+        self, configuration: HarnessConfiguration, *, require_ready: bool = True
+    ) -> SplitEndpoint | None: ...
+
+
+@runtime_checkable
 class SandboxPathProvider(Protocol):
     def sandbox_path(self, kind: HarnessKind, directory: str) -> str: ...
 
@@ -289,6 +298,16 @@ class RemoteHarnessAdapter:
             # One shared endpoint serves every harness of the kind, so the key
             # would isolate nothing.
             raise DomainError(ErrorCode.INVALID_STATE, "Sandbox isolation is not configured.")
+        if configuration.sandbox_policy is not None and isinstance(
+            self._target, _KindSandboxTarget
+        ):
+            # Unscoped kind providers (such as LocalSplits or SandboxManager)
+            # cannot enforce a sandbox policy; refuse rather than ignore it.
+            raise DomainError(
+                ErrorCode.INVALID_STATE,
+                "This host runs harnesses without a sandbox, so it cannot apply a "
+                "sandbox policy. Create the harness without one.",
+            )
         if isinstance(self._target, _UnboundScopedTarget):
             scope = await self._target.manager.for_configuration(configuration)
             # No await between resolving and acquiring: the reaper must never
@@ -709,6 +728,21 @@ class RemoteHarnessAdapter:
                     details={"kind": self.kind.value},
                 )
             await self._bind_policy(configuration, resolved_endpoint=endpoint)
+        elif isinstance(self._target, _KindSandboxTarget):
+            await self._bind_policy(configuration)
+            if isinstance(self._target.provider, RunningEndpointProvider):
+                endpoint = await self._target.provider.running_endpoint(
+                    configuration, require_ready=False
+                )
+                if endpoint is None:
+                    # Local splits end with their proxy, and so did this session:
+                    # starting a new one would only have it say so.
+                    raise DomainError(
+                        ErrorCode.NOT_FOUND,
+                        "the local split that held the session has ended",
+                        details={"kind": self.kind.value},
+                    )
+                self._target.endpoint = endpoint
         # Addressable before the stream opens, so a failed reattach's rollback
         # still closes the split session.
         active = AdapterSession(

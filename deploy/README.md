@@ -65,7 +65,8 @@ kind's container on its next preparation once a new image carries `latest`.
 
 ## Running the proxy
 
-The proxy always runs in its image, `tth-proxy` (`deploy/proxy.Dockerfile`), and
+Unless [sandboxes are off](#running-without-sandboxes), the proxy runs in its
+image, `tth-proxy` (`deploy/proxy.Dockerfile`), and
 creates the sandboxes beside itself on the host's Docker daemon. On one machine,
 `deploy/run-proxy.sh` (`make backend`) builds the image from this tree and starts
 it with the mounts and variables of
@@ -336,7 +337,9 @@ Environment:
 - `TTH_TOKEN_OUTPUT_FILE`: when set, `serve` runs
   `talktoharnesses_issue_token --username "$TTH_TOKEN_USERNAME" --output-file
   "$TTH_TOKEN_OUTPUT_FILE"` (user `agentbahn` by default) before it starts,
-  so the client finds a valid token there. The file is mode 0600 and owned by
+  so the client finds a valid token there. The running service checks the file
+  again every six hours, so a token does not expire under a service that runs
+  for longer than its 30 days. The file is mode 0600 and owned by
   `HOST_UID`; a client in another container must run as that user to read it.
   When the client rotated the file's token through the API (or the admin
   issued another), the command keeps that replacement while it is valid
@@ -460,6 +463,52 @@ within `TTH_SPLIT_DETACH_GRACE_SECONDS` (120 seconds) of the old one's stop.
 A sandbox whose image, configuration or gateway a restart outdated is
 replaced only once its split holds no session; until then new sessions in
 it wait (`sandbox_preparing`).
+
+## Running without sandboxes
+
+`TTH_SANDBOX_BACKEND=none` runs every harness as an ordinary process of the
+proxy's user: no Docker, on Linux, macOS and native Windows
+([ADR 0011](../docs/adr/0011-hosts-without-sandboxes.md)). **Agents can then read
+and change everything that user can.** Nothing in this document about policies,
+gateways, images, mounts or limits applies, and a harness that names a sandbox
+policy is refused.
+
+It needs a checkout of this repository, [uv](https://docs.astral.sh/uv/), Git
+(on Windows, Git for Windows, whose bash runs `.tth/setup.sh`) and a login of
+each harness you use, made with its own CLI. From the checkout:
+
+```sh
+uv sync --extra host
+uv run host/manage.py migrate
+uv run uvicorn host.asgi:application --host 127.0.0.1 --port 8010
+```
+
+with `TTH_SANDBOX_BACKEND=none` and the host settings (`TTH_DB_PATH`, keys) in
+the environment or the env file. Claude Code and Codex come with their split;
+the other kinds need their CLI on `PATH` or in
+`TALKTOHARNESSES_<KIND>_EXECUTABLE`. On Windows, only Claude Code, Codex,
+OpenCode and `tth-harness` are supported so far.
+
+- The first use of a kind installs its split, which can take a minute; a
+  request meanwhile may answer `sandbox_preparing`. State lives in
+  `TTH_LOCAL_STATE_DIR` (default `~/.local/state/talktoharnesses/local`, on
+  Windows `%LOCALAPPDATA%\talktoharnesses\local`), each split's log in its
+  `logs/<kind>.log`.
+- `TTH_LOCAL_SPLITS_DIR` names the checkout when the package does not run from it.
+- `TTH_LOCAL_ENV` lists further variables (comma-separated) harnesses inherit.
+  Without it they get the usual session variables and their own kind's API
+  keys, none of the proxy's.
+- `TTH_LOCAL_BASH` names the bash for `.tth/setup.sh` and for the commands of
+  `tth-harness`; on Windows it is by default Git's, which also comes first on
+  every harness's `PATH`. The script sees the user's session variables; one
+  successful run serves every kind.
+- Splits end with the proxy, so a restart ends the turns in flight. Such a turn
+  can show as running for up to 30 seconds after the restart, until the old
+  process's lease on its conversation expires; it then ends as
+  `outcome_unknown`. After a forced stop the next start waits up to 35 seconds
+  for the old worker lease.
+- Sign-in through the API is not available. `tth-harness` providers are saved
+  through it as with Docker.
 
 ## Toolchains and caches
 

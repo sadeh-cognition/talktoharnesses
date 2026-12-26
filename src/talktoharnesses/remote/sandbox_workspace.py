@@ -18,16 +18,26 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Callable
+import os
+import subprocess
+import sys
+import threading
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import IO, Any, Literal, cast
 
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 
 from talktoharnesses.application.redaction import StreamingTextRedactor
 from talktoharnesses.remote import workspace_runner
+from talktoharnesses.remote.local_environment import find_bash, local_environment
+from talktoharnesses.remote.local_venv import (
+    detached_popen_options,
+    managed_child_process,
+    private_directory,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +152,28 @@ def output_tail(text: str, limit: int = OUTPUT_TAIL_BYTES) -> str:
     return ""
 
 
+def _runner_arguments(
+    *,
+    working_directory: str,
+    state_dir: str,
+    timeout: float,
+    image_id: str,
+    kind: HarnessKind,
+) -> list[str]:
+    return [
+        "--working-directory",
+        working_directory,
+        "--state-dir",
+        state_dir,
+        "--timeout",
+        str(timeout),
+        "--image-id",
+        image_id,
+        "--kind",
+        kind.value,
+    ]
+
+
 def runner_command(
     *,
     working_directory: str,
@@ -153,16 +185,39 @@ def runner_command(
         _RUNNER_PYTHON,
         "-c",
         _RUNNER_SOURCE,
-        "--working-directory",
-        working_directory,
-        "--state-dir",
-        state_directory(working_directory),
-        "--timeout",
-        str(timeout),
-        "--image-id",
-        image_id,
-        "--kind",
-        kind.value,
+        *_runner_arguments(
+            working_directory=working_directory,
+            state_dir=state_directory(working_directory),
+            timeout=timeout,
+            image_id=image_id,
+            kind=kind,
+        ),
+    ]
+
+
+def local_runner_command(
+    *,
+    working_directory: str,
+    state_dir: Path,
+    timeout: float,
+    kind: HarnessKind,
+    bash: str,
+) -> list[str]:
+    return [
+        sys.executable,
+        "-P",
+        workspace_runner.__file__,
+        *_runner_arguments(
+            working_directory=working_directory,
+            state_dir=str(state_dir),
+            timeout=timeout,
+            image_id=f"local-{sys.platform}",
+            kind=kind,
+        ),
+        "--bash",
+        bash,
+        "--host-environment",
+        "--lifeline-stdin",
     ]
 
 
@@ -260,6 +315,136 @@ class _RollingTail:
         return output_tail(self._text)
 
 
+class SetupReport:
+    """What one run of the workspace runner printed, as an outcome.
+
+    Feed it the runner's two output streams as they arrive, which may happen
+    on two threads, then ask for the :meth:`outcome`.
+    """
+
+    def __init__(
+        self,
+        *,
+        place: str,
+        kind: HarnessKind,
+        working_directory: str,
+        timeout: float,
+        redaction_patterns: tuple[str, ...] = (),
+        on_started: Callable[[WorkspaceSetupStarted], None] | None = None,
+    ) -> None:
+        # Where the script runs, for the log.
+        self._place = place
+        self._kind: HarnessKind = kind
+        self._working_directory = working_directory
+        self._timeout = timeout
+        self._on_started = on_started
+        self._redactor = StreamingTextRedactor(redaction_patterns)
+        self._phases = _PhaseReader()
+        self._tail = _RollingTail(working_directory)
+        self._final: dict[str, Any] | None = None
+
+    def feed_output(self, chunk: bytes) -> None:
+        """The setup script's own output."""
+        self._tail.feed(self._redactor.feed(chunk.decode("utf-8", errors="replace")))
+
+    def feed_phases(self, chunk: bytes) -> None:
+        """The runner's progress, one JSON object per line."""
+        for phase in self._phases.feed(chunk):
+            self._final = phase
+            if phase.get("directory_lock") is False:
+                logger.warning(
+                    "workspace setup in %s for %s ran without the shared directory lock",
+                    self._place,
+                    self._working_directory,
+                )
+            if phase["phase"] == "start" and self._on_started is not None:
+                self._on_started(
+                    WorkspaceSetupStarted(
+                        working_directory=self._working_directory,
+                        setup_file=str(phase.get("setup_file") or SETUP_FILE),
+                        stamp=str(phase.get("stamp") or ""),
+                    )
+                )
+
+    def _failure(
+        self,
+        reason: WorkspaceSetupFailureReason,
+        message: str,
+        *,
+        exit_code: int | None = None,
+        tail: str = "",
+    ) -> WorkspaceSetupFailed:
+        return _failure(
+            reason,
+            kind=self._kind,
+            working_directory=self._working_directory,
+            message=message,
+            exit_code=exit_code,
+            tail=tail,
+        )
+
+    def outcome(self, exit_status: int | None) -> WorkspaceSetupOutcome:
+        """Once both streams have ended; raises :class:`WorkspaceSetupFailed`."""
+        self._tail.feed(self._redactor.flush())
+        self._tail.close()
+        tail = self._tail.text()
+        working_directory = self._working_directory
+        final = self._final
+        final_phase = final["phase"] if final is not None else None
+        logger.info(
+            "workspace setup in %s for %s: phase=%s exit=%s",
+            self._place,
+            working_directory,
+            final_phase,
+            exit_status,
+        )
+
+        if final_phase == "absent":
+            return WorkspaceSetupOutcome(status="absent", working_directory=working_directory)
+        if final_phase == "skip":
+            return WorkspaceSetupOutcome(
+                status="skipped",
+                working_directory=working_directory,
+                stamp=_optional_str(final, "stamp"),
+            )
+        if final_phase == "end":
+            exit_code = _optional_int(final, "exit_code")
+            duration_ms = _optional_int(final, "duration_ms")
+            if exit_code == 0 and exit_status == 0:
+                return WorkspaceSetupOutcome(
+                    status="succeeded",
+                    working_directory=working_directory,
+                    stamp=_optional_str(final, "stamp"),
+                    exit_code=0,
+                    duration_ms=duration_ms,
+                    output_tail=tail,
+                )
+            raise self._failure(
+                "exit_status",
+                f"{SETUP_FILE} exited with status {exit_code} in {working_directory}",
+                exit_code=exit_code,
+                tail=tail,
+            )
+        if final_phase == "timeout":
+            raise self._failure(
+                "timeout",
+                f"{SETUP_FILE} exceeded {self._timeout:g}s in {working_directory}",
+                tail=tail,
+            )
+        if final_phase == "lock_timeout":
+            raise self._failure(
+                "lock_timeout",
+                f"workspace setup lock for {working_directory} was not released in time",
+            )
+        detail = _optional_str(final, "message") if final_phase == "error" else None
+        raise self._failure(
+            "runner_error",
+            f"workspace setup runner failed in {working_directory}: "
+            f"{detail or f'exit status {exit_status}, last phase {final_phase!r}'}",
+            tail=tail,
+        )
+
+
 def run_setup(
     client: Any,
     *,
@@ -278,6 +463,14 @@ def run_setup(
     """
     from docker.errors import DockerException
 
+    report = SetupReport(
+        place=container_name,
+        kind=kind,
+        working_directory=working_directory,
+        timeout=timeout,
+        redaction_patterns=redaction_patterns,
+        on_started=on_started,
+    )
     try:
         container = client.containers.get(container_name)
         # The recorded id, not ``container.image``: that resolves it through the
@@ -293,32 +486,11 @@ def run_setup(
             container.id, command, user="agent", workdir=working_directory
         )["Id"]
         stream = client.api.exec_start(exec_id, stream=True, demux=True)
-        redactor = StreamingTextRedactor(redaction_patterns)
-        phases = _PhaseReader()
-        tail = _RollingTail(working_directory)
-        seen: list[dict[str, Any]] = []
         for stdout_chunk, stderr_chunk in stream:
             if stdout_chunk:
-                tail.feed(redactor.feed(stdout_chunk.decode("utf-8", errors="replace")))
+                report.feed_output(stdout_chunk)
             if stderr_chunk:
-                for phase in phases.feed(stderr_chunk):
-                    seen.append(phase)
-                    if phase.get("directory_lock") is False:
-                        logger.warning(
-                            "workspace setup in %s for %s ran without the shared directory lock",
-                            container_name,
-                            working_directory,
-                        )
-                    if phase["phase"] == "start" and on_started is not None:
-                        on_started(
-                            WorkspaceSetupStarted(
-                                working_directory=working_directory,
-                                setup_file=str(phase.get("setup_file") or SETUP_FILE),
-                                stamp=str(phase.get("stamp") or ""),
-                            )
-                        )
-        tail.feed(redactor.flush())
-        tail.close()
+                report.feed_phases(stderr_chunk)
         exit_status = client.api.exec_inspect(exec_id).get("ExitCode")
     except DockerException as exc:
         logger.warning(
@@ -330,72 +502,92 @@ def run_setup(
             working_directory=working_directory,
             message=f"workspace setup could not run in {container_name}: {exc}",
         ) from exc
+    return report.outcome(exit_status)
 
-    tail = tail.text()
-    final = seen[-1] if seen else None
-    final_phase = final["phase"] if final is not None else None
-    logger.info(
-        "workspace setup in %s for %s: phase=%s exit=%s",
-        container_name,
-        working_directory,
-        final_phase,
-        exit_status,
-    )
 
-    if final_phase == "absent":
-        return WorkspaceSetupOutcome(status="absent", working_directory=working_directory)
-    if final_phase == "skip":
-        return WorkspaceSetupOutcome(
-            status="skipped",
-            working_directory=working_directory,
-            stamp=_optional_str(final, "stamp"),
-        )
-    if final_phase == "end":
-        exit_code = _optional_int(final, "exit_code")
-        duration_ms = _optional_int(final, "duration_ms")
-        if exit_code == 0 and exit_status == 0:
-            return WorkspaceSetupOutcome(
-                status="succeeded",
-                working_directory=working_directory,
-                stamp=_optional_str(final, "stamp"),
-                exit_code=0,
-                duration_ms=duration_ms,
-                output_tail=tail,
-            )
-        raise _failure(
-            "exit_status",
-            kind=kind,
-            working_directory=working_directory,
-            message=f"{SETUP_FILE} exited with status {exit_code} in {working_directory}",
-            exit_code=exit_code,
-            tail=tail,
-        )
-    if final_phase == "timeout":
-        raise _failure(
-            "timeout",
-            kind=kind,
-            working_directory=working_directory,
-            message=f"{SETUP_FILE} exceeded {timeout:g}s in {working_directory}",
-            tail=tail,
-        )
-    if final_phase == "lock_timeout":
-        raise _failure(
-            "lock_timeout",
-            kind=kind,
-            working_directory=working_directory,
-            message=f"workspace setup lock for {working_directory} was not released in time",
-        )
-    detail = _optional_str(final, "message") if final_phase == "error" else None
-    raise _failure(
-        "runner_error",
+def run_local_setup(
+    *,
+    state_dir: Path,
+    environ: Mapping[str, str],
+    kind: HarnessKind,
+    working_directory: str,
+    timeout: float,
+    redaction_patterns: tuple[str, ...] = (),
+    on_started: Callable[[WorkspaceSetupStarted], None] | None = None,
+    before_spawn: Callable[[], None] | None = None,
+    on_spawn: Callable[[subprocess.Popen[bytes]], None] | None = None,
+    on_exit: Callable[[subprocess.Popen[bytes]], None] | None = None,
+) -> WorkspaceSetupOutcome:
+    """Blocking; run the directory's setup script as the proxy's user.
+
+    Every kind shares one environment here, so they share one stamp per
+    directory too: whichever starts there first sets it up for all.
+    """
+    report = SetupReport(
+        place="this host",
         kind=kind,
         working_directory=working_directory,
-        message=(
-            f"workspace setup runner failed in {working_directory}: "
-            f"{detail or f'exit status {exit_status}, last phase {final_phase!r}'}"
-        ),
-        tail=tail,
+        timeout=timeout,
+        redaction_patterns=redaction_patterns,
+        on_started=on_started,
     )
+
+    def refused(message: str) -> WorkspaceSetupFailed:
+        return WorkspaceSetupFailed(
+            "runner_error", kind=kind, working_directory=working_directory, message=message
+        )
+
+    bash = find_bash(environ)
+    if bash is None:
+        raise refused(
+            f"{SETUP_FILE} needs bash"
+            + (": install Git for Windows, " if sys.platform == "win32" else ": install it, ")
+            + "or set TTH_LOCAL_BASH to it"
+        )
+    if before_spawn is not None:
+        before_spawn()
+    workspace_state = private_directory(state_dir, "workspaces") / workspace_key(
+        os.path.normcase(working_directory)
+    )
+    command = local_runner_command(
+        working_directory=working_directory,
+        state_dir=workspace_state,
+        timeout=timeout,
+        kind=kind,
+        bash=bash,
+    )
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=state_dir,
+            env=local_environment(environ),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **detached_popen_options(),
+        )
+    except OSError as exc:
+        raise refused(f"workspace setup could not run: {exc}") from exc
+    with managed_child_process(process, on_spawn=on_spawn, on_exit=on_exit, graceful_timeout=3.0):
+        assert process.stdout is not None and process.stderr is not None
+        output = threading.Thread(
+            target=_pump, args=(process.stdout, report.feed_output), daemon=True
+        )
+        output.start()
+        _pump(process.stderr, report.feed_phases)
+        exit_status = process.wait()
+        output.join(timeout=workspace_runner.TERMINATE_GRACE_SECONDS)
+    return report.outcome(exit_status)
+
+
+def _pump(stream: IO[bytes], feed: Callable[[bytes], None]) -> None:
+    """Blocking; hand ``stream`` over in chunks as they arrive."""
+    try:
+        descriptor = stream.fileno()
+        while chunk := os.read(descriptor, 4096):
+            feed(chunk)
+    finally:
+        stream.close()
 
 
 def _optional_str(phase: dict[str, Any] | None, key: str) -> str | None:
