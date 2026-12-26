@@ -28,6 +28,7 @@ from tth_types.events import (
     TurnCompletedPayload,
 )
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration, LaunchSnapshot
+from tth_types.public_messages import public_message
 
 from tth_opencode.harness import adapter as adapter_module
 from tth_opencode.harness.adapter import OpenCodeAdapter
@@ -691,13 +692,13 @@ def test_opencode_model_ref_parsing() -> None:
         "providerID": "anthropic",
         "modelID": "claude-sonnet-4/extra",
     }
-    with pytest.raises(DomainError) as missing:
-        _opencode_model_ref("gpt-5")
-    assert missing.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    with pytest.raises(DomainError):
-        _opencode_model_ref("/only-model")
-    with pytest.raises(DomainError):
-        _opencode_model_ref("provider/")
+    for malformed in ("gpt-5", "/only-model", "provider/"):
+        with pytest.raises(DomainError) as refused:
+            _opencode_model_ref(malformed)
+        assert refused.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+        assert public_message(refused.value.code, details=refused.value.details) == (
+            "OpenCode needs a model named <provider>/<model>; choose one it lists"
+        )
 
 
 @pytest.mark.asyncio

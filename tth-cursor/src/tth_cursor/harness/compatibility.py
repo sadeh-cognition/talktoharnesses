@@ -68,14 +68,14 @@ def load_cursor_compatibility() -> CursorCompatibilityDoc:
     root = resources.files("tth_cursor.data.compatibility")
     data = (root / "cursor.json").read_text(encoding="utf-8")
     doc = CursorCompatibilityDoc.model_validate(json.loads(data))
-    validate_floor_document(doc, harness_label="cursor", compare=compare_cursor_date)
+    validate_floor_document(doc, kind=HarnessKind.CURSOR, compare=compare_cursor_date)
     return doc
 
 
 def parse_version_stdout(version_stdout: str) -> str:
     complete = version_stdout.strip()
     if not complete or "\n" in complete:
-        raise version_unreadable("cursor", complete)
+        raise version_unreadable(HarnessKind.CURSOR, complete)
     return complete
 
 
@@ -92,7 +92,7 @@ def match_release(version_stdout: str) -> CursorReleaseRecord:
         probed=version,
         floor=floor.version,
         compare=compare_cursor_date,
-        harness_label="cursor",
+        kind=HarnessKind.CURSOR,
         details={"cli_version": version},
     )
     return CursorReleaseRecord(
@@ -120,7 +120,7 @@ def enforce_published_operation(
         release.capabilities,
         mode=mode,
         platforms=release.platforms,
-        harness_label="cursor",
+        kind=HarnessKind.CURSOR,
         platform=platform,
         enforce=enforce_published,
     )

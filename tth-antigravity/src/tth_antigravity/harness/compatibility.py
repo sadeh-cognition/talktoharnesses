@@ -69,7 +69,7 @@ def load_antigravity_compatibility() -> AntigravityCompatibilityDoc:
     root = resources.files("tth_antigravity.data.compatibility")
     data = (root / "antigravity.json").read_text(encoding="utf-8")
     doc = AntigravityCompatibilityDoc.model_validate(json.loads(data))
-    validate_floor_document(doc, harness_label="antigravity", compare=compare_dotted)
+    validate_floor_document(doc, kind=HarnessKind.ANTIGRAVITY, compare=compare_dotted)
     return doc
 
 
@@ -81,7 +81,7 @@ def parse_version_stdout(version_stdout: str) -> str:
     complete = version_stdout.strip()
     match = _VERSION.search(complete) if complete and "\n" not in complete else None
     if match is None:
-        raise version_unreadable("antigravity", complete)
+        raise version_unreadable(HarnessKind.ANTIGRAVITY, complete)
     return match.group(1)
 
 
@@ -93,7 +93,7 @@ def match_release(version_stdout: str) -> AntigravityReleaseRecord:
         probed=version,
         floor=floor.version,
         compare=compare_dotted,
-        harness_label="antigravity",
+        kind=HarnessKind.ANTIGRAVITY,
         details={"cli_version": version},
     )
     return AntigravityReleaseRecord(
@@ -121,7 +121,7 @@ def enforce_published_operation(
         release.capabilities,
         mode=mode,
         platforms=release.platforms,
-        harness_label="antigravity",
+        kind=HarnessKind.ANTIGRAVITY,
         platform=platform,
         enforce=enforce_published,
     )

@@ -63,7 +63,7 @@ def load_claude_compatibility() -> ClaudeCompatibilityDoc:
     root = resources.files("tth_claude.data.compatibility")
     data = (root / "claude.json").read_text(encoding="utf-8")
     doc = ClaudeCompatibilityDoc.model_validate(json.loads(data))
-    validate_floor_document(doc, harness_label="claude", compare=compare_dotted)
+    validate_floor_document(doc, kind=HarnessKind.CLAUDE, compare=compare_dotted)
     return doc
 
 
@@ -79,13 +79,13 @@ def match_release(
         package="claude-agent-sdk",
         installed=sdk_version,
         required=floor.sdk_version,
-        harness_label="claude",
+        kind=HarnessKind.CLAUDE,
     )
     reject_below_floor(
         probed=cli_version,
         floor=floor.version,
         compare=compare_dotted,
-        harness_label="claude",
+        kind=HarnessKind.CLAUDE,
         details={
             "sdk_version": sdk_version,
             "cli_version": cli_version,
@@ -114,7 +114,7 @@ def enforce_published_operation(
         release.capabilities,
         mode=mode,
         platforms=release.platforms,
-        harness_label="claude",
+        kind=HarnessKind.CLAUDE,
         platform=platform,
         enforce=enforce_published,
     )

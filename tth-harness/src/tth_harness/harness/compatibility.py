@@ -52,7 +52,7 @@ class HarnessCompatibility(BaseModel):
         assert_supported_platform(
             sys.platform,
             self.floor.platforms,
-            harness_label="tth-harness",
+            kind=HarnessKind.HARNESS,
         )
         caps = self.floor.capabilities
         return HarnessCapabilities(
@@ -79,5 +79,5 @@ def load_harness_compatibility() -> HarnessCompatibility:
         files("tth_harness.data.compatibility").joinpath("harness.json").read_text(encoding="utf-8")
     )
     doc = HarnessCompatibility.model_validate(raw)
-    validate_floor_document(doc, harness_label="tth-harness", compare=compare_dotted)
+    validate_floor_document(doc, kind=HarnessKind.HARNESS, compare=compare_dotted)
     return doc

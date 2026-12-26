@@ -84,7 +84,7 @@ def load_grok_compatibility() -> GrokCompatibilityDoc:
     root = resources.files("tth_grok.data.compatibility")
     data = (root / "grok.json").read_text(encoding="utf-8")
     doc = GrokCompatibilityDoc.model_validate(json.loads(data))
-    validate_floor_document(doc, harness_label="grok", compare=compare_dotted)
+    validate_floor_document(doc, kind=HarnessKind.GROK, compare=compare_dotted)
     return doc
 
 
@@ -93,7 +93,7 @@ def parse_version_stdout(version_stdout: str) -> tuple[str, str, str]:
     complete = version_stdout.strip()
     match = _VERSION_RE.fullmatch(complete)
     if match is None:
-        raise version_unreadable("grok", complete)
+        raise version_unreadable(HarnessKind.GROK, complete)
     channel = match.group("channel") or "stable"
     return match.group("version"), match.group("build"), channel
 
@@ -113,7 +113,7 @@ def match_release(version_stdout: str) -> GrokReleaseRecord:
         probed=version,
         floor=floor.version,
         compare=compare_dotted,
-        harness_label="grok",
+        kind=HarnessKind.GROK,
         details={
             "cli_version": version,
             "cli_build": build,
@@ -149,7 +149,7 @@ def enforce_published_operation(
         release.capabilities,
         mode=mode,
         platforms=release.platforms,
-        harness_label="grok",
+        kind=HarnessKind.GROK,
         platform=platform,
         enforce=enforce_published,
     )

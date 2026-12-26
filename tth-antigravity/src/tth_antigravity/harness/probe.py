@@ -19,6 +19,7 @@ from tth_types.harness import (
     HarnessModeInfo,
     HarnessModelInfo,
 )
+from tth_types.offered_settings import validate_effort
 
 from tth_antigravity.acp.connection import AcpConnection
 from tth_antigravity.acp.protocol import antigravity_acp_protocol
@@ -48,7 +49,6 @@ from tth_antigravity.runtime.handle import ProcessHandle
 from tth_antigravity.runtime.spec import ProcessSpec
 from tth_antigravity.runtime.supervisor import ProcessSupervisor
 from tth_antigravity.shared.cli_command import cli_version, locate_cli
-from tth_antigravity.shared.effort import validate_effort
 
 # The proxy treats these as "the kind's own mode": leave agy's session alone.
 _DEFAULT_MODES = frozenset({"", "default"})

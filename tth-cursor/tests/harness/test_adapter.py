@@ -416,7 +416,7 @@ async def test_unknown_model_fails_before_session_return() -> None:
             )
         )
     assert public_message(exc.value.code, details=exc.value.details).startswith(
-        'cursor does not offer the model "not-a-model"; choose one'
+        'Cursor does not offer the model "not-a-model"; choose one'
     )
     assert adapter._session is None
     assert not any(msg.get("method") == "session/prompt" for msg in proc.requests)
@@ -435,7 +435,7 @@ async def test_unknown_mode_fails_before_session_return() -> None:
             )
         )
     assert public_message(exc.value.code, details=exc.value.details).startswith(
-        'cursor does not offer the mode "telepathy"; choose one of: '
+        'Cursor does not offer the mode "telepathy"; choose one of: '
     )
     assert adapter._session is None
 
@@ -453,7 +453,7 @@ async def test_unknown_parameter_id_fails_after_model_before_prompt() -> None:
             )
         )
     assert public_message(exc.value.code, details=exc.value.details) == (
-        'cursor does not offer the model parameter "max=true" for the model "composer-2.5"; '
+        'Cursor does not offer the model parameter "max=true" for the model "composer-2.5"; '
         "leave the model parameter unset, or choose another model"
     )
     assert ("model", "composer-2.5") in _setter_pairs(proc)
@@ -475,7 +475,7 @@ async def test_unsupported_parameter_value_fails() -> None:
         )
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
     assert public_message(exc.value.code, details=exc.value.details) == (
-        'cursor does not offer the model parameter "fast=maybe" for the model "composer-2.5"; '
+        'Cursor does not offer the model parameter "fast=maybe" for the model "composer-2.5"; '
         "choose one of: fast=false, fast=true, or choose another model"
     )
 

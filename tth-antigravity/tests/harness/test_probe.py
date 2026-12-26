@@ -408,7 +408,7 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
         )
 
     assert public_message(exc.value.code, details=exc.value.details) == (
-        "antigravity is not supported on darwin; supported platforms: linux"
+        "Antigravity is not supported on darwin; supported platforms: linux"
     )
 
 
@@ -418,12 +418,12 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
     [
         (
             "echo secret-output >&2; exit 3",
-            "the antigravity CLI failed when asked for its version; "
+            "the Antigravity CLI failed when asked for its version; "
             "check that it runs where the harness runs",
         ),
         (
             "echo secret-output; echo more",
-            "the installed antigravity version could not be read; "
+            "the installed Antigravity version could not be read; "
             "install a release that TalkToHarnesses supports",
         ),
     ],

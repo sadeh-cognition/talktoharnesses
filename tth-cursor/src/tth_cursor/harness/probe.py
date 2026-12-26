@@ -20,6 +20,7 @@ from tth_types.harness import (
     HarnessModelInfo,
     LaunchSnapshot,
 )
+from tth_types.offered_settings import advertised_model_id, validate_effort
 
 from tth_cursor.acp.connection import AcpConnection
 from tth_cursor.acp.protocol import cursor_acp_protocol
@@ -42,7 +43,6 @@ from tth_cursor.runtime.handle import ProcessHandle
 from tth_cursor.runtime.spec import ProcessSpec
 from tth_cursor.runtime.supervisor import ProcessSupervisor
 from tth_cursor.shared.cli_command import cli_version, locate_cli, run_cli
-from tth_cursor.shared.effort import advertised_model_id, validate_effort
 
 _EFFORT_WORKER_COUNT = 4
 # The proxy treats these as "the kind's own mode": leave Cursor's session mode alone.

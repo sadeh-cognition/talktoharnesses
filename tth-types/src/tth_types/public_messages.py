@@ -72,8 +72,19 @@ _PUBLIC_MESSAGES: Final[dict[ErrorCode, str]] = {
 
 _DEFAULT_PUBLIC_MESSAGE: Final = "conflict"
 _SAFE_VERSION_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .()_\[\]\-]{0,127}$")
+# What people call each harness.
+_HARNESS_NAMES: Final[dict[str, str]] = {
+    HarnessKind.ANTIGRAVITY: "Antigravity",
+    HarnessKind.CLAUDE: "Claude",
+    HarnessKind.CODEX: "Codex",
+    HarnessKind.CURSOR: "Cursor",
+    HarnessKind.GROK: "Grok",
+    HarnessKind.HARNESS: "tth-harness",
+    HarnessKind.MUSE: "Muse",
+    HarnessKind.OPENCODE: "OpenCode",
+    HarnessKind.PRIME_AGENT: "Prime Agent",
+}
 # Operator-set values a credential or executable message may name.
-_SAFE_KIND = re.compile(r"[a-z][a-z_]{0,31}")
 _SAFE_VARIABLE = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")
 # A CLI's command or a package's name.
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -83,8 +94,6 @@ _SETTINGS: Final = frozenset(HarnessSetting)
 # A message lists the values to choose from only when they are few.
 _MAX_LISTED_VALUES: Final = 8
 _SAFE_PLATFORM = re.compile(r"[a-z0-9_.-]{1,32}")
-# The splits' harness labels: a kind, or a package name such as tth-harness.
-_SAFE_KIND_LABEL = re.compile(r"[a-z][a-z_-]{0,31}")
 # A login file relative to $HOME; clients never see the host's absolute paths.
 _SAFE_LOGIN = re.compile(
     r"[A-Za-z0-9._][A-Za-z0-9._-]{0,63}(/[A-Za-z0-9._][A-Za-z0-9._-]{0,63}){0,7}"
@@ -207,6 +216,15 @@ def _safe_list(pattern: re.Pattern[str], values: object) -> list[str] | None:
     return cast(list[str], checked) if len(checked) == len(raw_values) else None
 
 
+def _known_harness(details: Mapping[str, Any]) -> str | None:
+    kind = details.get("kind")
+    return _HARNESS_NAMES.get(kind) if isinstance(kind, str) else None
+
+
+def _harness_name(details: Mapping[str, Any]) -> str:
+    return _known_harness(details) or "this harness"
+
+
 def _credential_message(details: Mapping[str, Any]) -> str | None:
     """Name the host-side fix for a missing credential, from operator-set values only.
 
@@ -217,15 +235,15 @@ def _credential_message(details: Mapping[str, Any]) -> str | None:
     the host log.
     """
     reason = details.get("reason")
-    kind = _safe(_SAFE_KIND, details.get("kind"))
-    if kind is None:
+    harness = _known_harness(details)
+    if harness is None:
         return None
     if reason == "auth_file_missing":
         variable = _safe(_SAFE_VARIABLE, details.get("variable"))
         if variable is None:
             return None
         return (
-            f"the {kind} credential file that {variable} names was not found on the "
+            f"the {harness} credential file that {variable} names was not found on the "
             f"TalkToHarnesses host; log in there or set {variable} to an existing credential file"
         )
     if reason != "credential_missing":
@@ -244,7 +262,7 @@ def _credential_message(details: Mapping[str, Any]) -> str | None:
     fixes.append(f"set {variable} to a credential file")
     fixes.extend(f"set {key}" for key in api_keys)
     alternatives = fixes[0] if len(fixes) == 1 else ", ".join(fixes[:-1]) + ", or " + fixes[-1]
-    return f"no {kind} credentials on the TalkToHarnesses host: {alternatives}"
+    return f"no {harness} credentials on the TalkToHarnesses host: {alternatives}"
 
 
 def _reason_message(table: Mapping[str, str], details: Mapping[str, Any]) -> str | None:
@@ -282,18 +300,12 @@ def _directory_message(directory: str, details: Mapping[str, Any]) -> str | None
     return template.format(directory=directory) if template is not None else None
 
 
-def _harness_label(details: Mapping[str, Any]) -> str:
-    label = _safe(_SAFE_KIND_LABEL, details.get("harness")) or "this harness"
-    # The one kind whose value is no name of its own.
-    return "tth-harness" if label == HarnessKind.HARNESS else label
-
-
 def _platform_message(details: Mapping[str, Any]) -> str | None:
     platform = _safe(_SAFE_PLATFORM, details.get("platform"))
     supported = _safe_list(_SAFE_PLATFORM, details.get("supported_platforms"))
     if platform is None or not supported:
         return None
-    harness = _harness_label(details)
+    harness = _harness_name(details)
     return f"{harness} is not supported on {platform}; supported platforms: {', '.join(supported)}"
 
 
@@ -302,7 +314,7 @@ def _below_floor_message(details: Mapping[str, Any]) -> str | None:
     floor = _safe(_SAFE_VERSION_VALUE, details.get("floor_version"))
     if probed is None or floor is None:
         return None
-    harness = _harness_label(details)
+    harness = _harness_name(details)
     return f"{harness} version {probed} is below the minimum supported version {floor}"
 
 
@@ -335,7 +347,7 @@ def _conflict_message(details: Mapping[str, Any]) -> str | None:
     if name is None or other is None:
         return None
     return (
-        f"{_harness_label(details)} cannot combine {_refused_value(name, details)} with the "
+        f"{_harness_name(details)} cannot combine {_refused_value(name, details)} with the "
         f"{other} setting; leave the {name} unset"
     )
 
@@ -347,7 +359,7 @@ def _setting_message(details: Mapping[str, Any]) -> str | None:
     if name is None:
         return None
     refused = _refused_value(name, details)
-    message = f"{_harness_label(details)} does not offer {refused}"
+    message = f"{_harness_name(details)} does not offer {refused}"
     other_model = ""
     if details.get("model") is not None:
         model = _safe(_SAFE_SETTING_VALUE, details.get("model"))
@@ -364,7 +376,7 @@ def _setting_message(details: Mapping[str, Any]) -> str | None:
 
 
 def _about_harness(template: str) -> _Formatter:
-    return lambda details: template.format(harness=_harness_label(details))
+    return lambda details: template.format(harness=_harness_name(details))
 
 
 _authentication_message = _about_harness(

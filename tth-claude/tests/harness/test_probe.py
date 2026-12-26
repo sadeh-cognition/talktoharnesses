@@ -157,7 +157,7 @@ async def test_bundled_cli_probe_success_and_import_edges(
         await probe_claude(HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp"))
     for unreadable in (no_cli_version, no_ver):
         assert public_message(unreadable.value.code, details=unreadable.value.details) == (
-            "the installed claude version could not be read; "
+            "the installed Claude version could not be read; "
             "install a release that TalkToHarnesses supports"
         )
 
@@ -388,7 +388,7 @@ def test_a_missing_sdk_is_explained(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(DomainError) as exc:
         _import_claude_sdk()
     assert public_message(exc.value.code, details=exc.value.details) == (
-        "the SDK of the claude harness is not installed where the harness runs; "
+        "the SDK of the Claude harness is not installed where the harness runs; "
         "rebuild the harness's image or install the SDK there"
     )
 
@@ -399,7 +399,7 @@ def test_a_missing_sdk_is_explained(monkeypatch: pytest.MonkeyPatch) -> None:
         (
             RuntimeError("Control request timeout: initialize"),
             ErrorCode.PROVIDER_INCOMPATIBLE,
-            "the claude CLI failed to list its models",
+            "the Claude CLI failed to list its models",
         ),
         (
             BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
@@ -435,5 +435,5 @@ async def test_an_unsupported_platform_is_named_before_a_missing_sdk(
     with pytest.raises(DomainError) as exc:
         await probe_claude(HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp"))
     assert public_message(exc.value.code, details=exc.value.details) == (
-        "claude is not supported on darwin; supported platforms: linux, win32"
+        "Claude is not supported on darwin; supported platforms: linux, win32"
     )

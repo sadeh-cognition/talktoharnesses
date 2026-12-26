@@ -63,14 +63,14 @@ def load_prime_agent_compatibility() -> PrimeAgentCompatibilityDoc:
     root = resources.files("tth_prime_agent.data.compatibility")
     data = (root / "prime_agent.json").read_text(encoding="utf-8")
     doc = PrimeAgentCompatibilityDoc.model_validate(json.loads(data))
-    validate_floor_document(doc, harness_label="prime_agent", compare=compare_dotted)
+    validate_floor_document(doc, kind=HarnessKind.PRIME_AGENT, compare=compare_dotted)
     return doc
 
 
 def parse_version_stdout(version_stdout: str) -> str:
     version = version_stdout.strip()
     if not version or "\n" in version:
-        raise version_unreadable("prime_agent", version)
+        raise version_unreadable(HarnessKind.PRIME_AGENT, version)
     if version.startswith("prime-agent "):
         version = version.removeprefix("prime-agent ").strip()
     return version.removeprefix("v")
@@ -84,7 +84,7 @@ def match_release(version_stdout: str) -> PrimeAgentReleaseRecord:
         probed=version,
         floor=floor.version,
         compare=compare_dotted,
-        harness_label="prime_agent",
+        kind=HarnessKind.PRIME_AGENT,
         details={"cli_version": version},
     )
     return PrimeAgentReleaseRecord(
@@ -107,7 +107,7 @@ def enforce_published_operation(
         release.capabilities,
         mode=mode,
         platforms=release.platforms,
-        harness_label="prime_agent",
+        kind=HarnessKind.PRIME_AGENT,
         platform=platform,
         enforce=enforce_published,
     )

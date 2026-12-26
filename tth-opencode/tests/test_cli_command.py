@@ -53,7 +53,7 @@ async def test_a_cli_command_maps_launch_and_command_failures(
         )
     assert command.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
     assert command.value.details["reason"] == "model_discovery_failed"
-    assert command.value.details["harness"] == "opencode"
+    assert command.value.details["kind"] == "opencode"
     assert command.value.details["stderr"] == "catalog unavailable"
 
 

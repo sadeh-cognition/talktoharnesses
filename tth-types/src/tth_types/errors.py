@@ -69,7 +69,7 @@ def process_limit_error(kind: HarnessKind, message: str) -> DomainError:
 
 
 def incompatible(
-    harness: str,
+    kind: HarnessKind,
     reason: IncompatibleReason | None,
     message: str,
     /,
@@ -77,14 +77,13 @@ def incompatible(
 ) -> DomainError:
     """The error of a harness that cannot be used for ``reason``.
 
-    ``harness`` is its kind, or the package's name for one without a kind.
     ``public_message`` words the reason from ``details``; ``None`` is for a
     failure the split handles itself, so no client is shown it.
     """
     return DomainError(
         ErrorCode.PROVIDER_INCOMPATIBLE,
         message,
-        details={**details, "reason": reason, "harness": str(harness)},
+        details={**details, "reason": reason, "kind": kind.value},
     )
 
 

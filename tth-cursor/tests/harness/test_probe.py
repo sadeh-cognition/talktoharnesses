@@ -494,7 +494,7 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
         )
 
     assert public_message(exc.value.code, details=exc.value.details) == (
-        "cursor is not supported on darwin; supported platforms: linux"
+        "Cursor is not supported on darwin; supported platforms: linux"
     )
 
 
@@ -504,12 +504,12 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
     [
         (
             "echo secret-output >&2; exit 3",
-            "the cursor CLI failed when asked for its version; "
+            "the Cursor CLI failed when asked for its version; "
             "check that it runs where the harness runs",
         ),
         (
             "echo secret-output; echo more",
-            "the installed cursor version could not be read; "
+            "the installed Cursor version could not be read; "
             "install a release that TalkToHarnesses supports",
         ),
     ],

@@ -41,6 +41,7 @@ from tth_types.harness import (
     StructuredQuestionPayload,
     WorkspaceGrant,
 )
+from tth_types.offered_settings import validate_effort
 from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
 
 from tth_harness.agent.loop import repair_transcript, run_turn
@@ -55,7 +56,6 @@ from tth_harness.providers.registry import (
     provider_gateway_url,
     split_provider_model,
 )
-from tth_harness.shared.effort import validate_effort
 from tth_harness.shared.questions import canonical_answer_values
 
 HARNESS_MODES: tuple[HarnessModeInfo, ...] = (

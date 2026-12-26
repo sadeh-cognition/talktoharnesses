@@ -63,7 +63,7 @@ def load_codex_compatibility() -> CodexCompatibilityDoc:
     root = resources.files("tth_codex.data.compatibility")
     data = (root / "codex.json").read_text(encoding="utf-8")
     doc = CodexCompatibilityDoc.model_validate(json.loads(data))
-    validate_floor_document(doc, harness_label="codex", compare=compare_dotted)
+    validate_floor_document(doc, kind=HarnessKind.CODEX, compare=compare_dotted)
     return doc
 
 
@@ -79,7 +79,7 @@ def match_release(
         (floor.runtime_package, runtime_version, floor.runtime_version),
     ):
         require_version(
-            package=package, installed=installed, required=required, harness_label="codex"
+            package=package, installed=installed, required=required, kind=HarnessKind.CODEX
         )
     return CodexReleaseRecord(
         id=f"codex-openai-codex-{sdk_version}",
@@ -103,7 +103,7 @@ def enforce_published_operation(
         release.capabilities,
         mode=mode,
         platforms=release.platforms,
-        harness_label="codex",
+        kind=HarnessKind.CODEX,
         platform=platform,
         enforce=enforce_published,
     )

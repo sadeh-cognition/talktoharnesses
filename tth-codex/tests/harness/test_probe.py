@@ -313,7 +313,7 @@ def test_a_missing_sdk_is_explained(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(DomainError) as exc:
         probe_mod._import_openai_codex()
     assert public_message(exc.value.code, details=exc.value.details) == (
-        "the SDK of the codex harness is not installed where the harness runs; "
+        "the SDK of the Codex harness is not installed where the harness runs; "
         "rebuild the harness's image or install the SDK there"
     )
 
@@ -329,5 +329,5 @@ async def test_an_unsupported_platform_is_named_before_a_missing_sdk(
             HarnessConfiguration(kind=HarnessKind.CODEX, working_directory="/tmp")
         )
     assert public_message(exc.value.code, details=exc.value.details) == (
-        "codex is not supported on darwin; supported platforms: linux, win32"
+        "Codex is not supported on darwin; supported platforms: linux, win32"
     )

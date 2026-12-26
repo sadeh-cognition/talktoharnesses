@@ -8,7 +8,7 @@ from functools import lru_cache
 from importlib.resources import files
 
 from pydantic import BaseModel
-from tth_types.enums import ErrorCode
+from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 
 from tth_muse.shared.compatibility import (
@@ -48,5 +48,5 @@ def load_muse_compatibility() -> MuseCompatibilityDoc:
         json.loads((files("tth_muse") / "data/compatibility/muse.json").read_text())
     )
 
-    validate_floor_document(doc, harness_label="muse", compare=compare_versions)
+    validate_floor_document(doc, kind=HarnessKind.MUSE, compare=compare_versions)
     return doc

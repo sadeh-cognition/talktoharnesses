@@ -19,7 +19,7 @@ from tth_types.adapter import (
     TurnRequest,
 )
 from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind, HarnessSetting
-from tth_types.errors import DomainError, unsupported_setting
+from tth_types.errors import DomainError, require_offered, unsupported_setting
 from tth_types.events import HarnessEvent
 from tth_types.harness import (
     HarnessCapabilities,
@@ -29,6 +29,7 @@ from tth_types.harness import (
 )
 from tth_types.mcp import codex_mcp_overrides
 from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
+from tth_types.offered_settings import effective_service_tiers
 from tth_types.turn_failures import PROVIDER_ERROR, PROVIDER_OVERLOADED, provider_failure_code
 from tth_types.turn_model import TurnModels
 
@@ -121,7 +122,7 @@ def _codex_settings(mode: str | None) -> tuple[Any, Any]:
     try:
         from openai_codex import ApprovalMode, Sandbox
     except ImportError as exc:
-        raise sdk_missing("codex") from exc
+        raise sdk_missing(HarnessKind.CODEX) from exc
     sandboxes = {
         "read_only": Sandbox.read_only,
         "workspace_write": Sandbox.workspace_write,
@@ -387,7 +388,8 @@ class CodexAdapter:
 
         recorded = request.session_model
         self._service_tier = request.configuration.service_tier
-        if recorded and self._offers_tier(recorded) is False:
+        tiers = self._listed_tiers(recorded)
+        if self._service_tier is not None and tiers is not None and self._service_tier not in tiers:
             # The proxy checked the tier against the configured model only.
             logger.warning(
                 "codex session model %s does not offer service tier %s; resuming on the "
@@ -453,14 +455,15 @@ class CodexAdapter:
             raise DomainError(ErrorCode.INVALID_STATE, "codex thread not started")
         if self._stream_task is not None and not self._stream_task.done():
             raise DomainError(ErrorCode.INVALID_STATE, "codex turn already active")
-        if request.model and self._offers_tier(request.model) is False:
+        tiers = self._listed_tiers(request.model)
+        if tiers is not None:
             # The thread's tier applies to every turn; Codex would refuse the
             # turn mid-flight.
-            raise unsupported_setting(
+            require_offered(
                 HarnessKind.CODEX,
                 HarnessSetting.SERVICE_TIER,
                 self._service_tier,
-                supported=self._model_tiers(request.model) or (),
+                tiers,
                 model=request.model,
             )
         turn_options: dict[str, Any] = {}
@@ -509,22 +512,12 @@ class CodexAdapter:
         client = self._client
         return client if isinstance(client, ThreadRecords) else None
 
-    def _offers_tier(self, model: str) -> bool | None:
-        """Whether ``model`` offers the thread's tier; None when no tier is set
-        or the probe did not list the model."""
-        tiers = self._model_tiers(model)
-        if self._service_tier is None or tiers is None:
-            return None
-        return self._service_tier in tiers
-
-    def _model_tiers(self, model: str) -> tuple[str, ...] | None:
-        """The tiers ``model`` offers; None when the probe did not list it."""
+    def _listed_tiers(self, model: str | None) -> tuple[str, ...] | None:
+        """The tiers ``model`` offers; None for no model or one the probe did not list."""
         caps = self._capabilities
-        info = next((item for item in caps.models if item.id == model), None) if caps else None
-        if caps is None or info is None:
+        if caps is None or all(item.id != model for item in caps.models):
             return None
-        tiers = info.service_tiers if info.service_tiers is not None else caps.service_tiers
-        return tuple(tier.id for tier in tiers)
+        return tuple(tier.id for tier in effective_service_tiers(caps, model))
 
     def _reported_model(self, thread_id: str) -> str | None:
         # What the thread reports is what it runs; switching back names that id.
@@ -665,7 +658,7 @@ class CodexAdapter:
                     config_overrides=config_overrides,
                 )
             except ImportError as exc:
-                raise sdk_missing("codex") from exc
+                raise sdk_missing(HarnessKind.CODEX) from exc
         aenter = getattr(client, "__aenter__", None)
         if callable(aenter):
             entered = aenter()

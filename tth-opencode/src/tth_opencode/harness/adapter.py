@@ -21,8 +21,8 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind, IncompatibleReason
+from tth_types.errors import DomainError, incompatible
 from tth_types.events import HarnessEvent, InteractionRequestedPayload
 from tth_types.harness import (
     CanonicalQuestion,
@@ -89,18 +89,13 @@ def _allocate_loopback_port() -> int:
 
 def _opencode_model_ref(model: str) -> dict[str, str]:
     """Map `provider/model` strings to OpenCode's prompt_async model object."""
-    if "/" not in model:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "opencode model must be providerID/modelID",
-            details={"model": model},
-        )
-    provider_id, model_id = model.split("/", 1)
+    provider_id, _slash, model_id = model.partition("/")
     if not provider_id or not model_id:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.OPENCODE,
+            IncompatibleReason.MODEL_WITHOUT_PROVIDER,
             "opencode model must be providerID/modelID",
-            details={"model": model},
+            model=model,
         )
     return {"providerID": provider_id, "modelID": model_id}
 

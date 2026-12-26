@@ -59,8 +59,8 @@ class _SseBody(httpx.AsyncByteStream):
         (
             409,
             "provider_incompatible",
-            {"reason": "authentication_required", "harness": "grok"},
-            "authentication of grok failed; refresh the provider credentials on the "
+            {"reason": "authentication_required", "kind": "grok"},
+            "authentication of Grok failed; refresh the provider credentials on the "
             "TalkToHarnesses host",
         ),
     ],

@@ -9,6 +9,7 @@ from tth_types.harness import (
     HarnessConfiguration,
     HarnessModelInfo,
 )
+from tth_types.offered_settings import validate_effort
 
 from tth_prime_agent.harness.compatibility import (
     PrimeAgentReleaseRecord,
@@ -16,7 +17,6 @@ from tth_prime_agent.harness.compatibility import (
     match_release,
 )
 from tth_prime_agent.shared.cli_command import cli_version, locate_cli, run_cli
-from tth_prime_agent.shared.effort import validate_effort
 
 
 async def probe_prime_agent(

@@ -23,6 +23,7 @@ from tth_types.harness import (
     HarnessModelInfo,
     HarnessProviderInfo,
 )
+from tth_types.offered_settings import validate_effort
 
 from tth_opencode.harness.compatibility import (
     OpenCodeReleaseRecord,
@@ -32,7 +33,6 @@ from tth_opencode.harness.compatibility import (
 from tth_opencode.harness.permissions import AgentRules, PermissionRule
 from tth_opencode.shared.cli_command import cli_version, locate_cli, run_cli
 from tth_opencode.shared.directories import resolve_directory
-from tth_opencode.shared.effort import validate_effort
 
 logger = logging.getLogger(__name__)
 
@@ -216,8 +216,9 @@ def _parse_agents(output: str) -> tuple[tuple[HarnessModeInfo, ...], AgentRules]
         if mode != "subagent" and name not in _HIDDEN_AGENTS:
             modes.append(HarnessModeInfo(id=name))
     if not agents:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.OPENCODE,
+            IncompatibleReason.AGENT_DISCOVERY_FAILED,
             "OpenCode advertised no agents",
         )
     return tuple(modes), agents

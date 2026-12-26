@@ -16,6 +16,11 @@ from tth_types.credentials import CredentialStatus
 from tth_types.enums import HarnessSetting
 from tth_types.errors import require_offered
 from tth_types.model_calls import ModelCallSections, TurnModelCalls
+from tth_types.offered_settings import (
+    advertised_model_id,
+    validate_effort,
+    validate_service_tier,
+)
 from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
 from talktoharnesses.application.command_processor import CommandProcessor
@@ -99,11 +104,6 @@ from talktoharnesses.domain.turn_summaries import (
     ConversationUsage,
     TurnSummaries,
     TurnSummaryQuery,
-)
-from talktoharnesses.providers.effort import (
-    advertised_model_id,
-    validate_effort,
-    validate_service_tier,
 )
 from talktoharnesses.providers.registry import AdapterRegistry, release_probe_adapter
 from talktoharnesses.runtime.manager import RuntimeManager

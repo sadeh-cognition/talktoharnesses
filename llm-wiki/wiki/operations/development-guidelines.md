@@ -46,11 +46,13 @@ path checks, the split HTTP surface) must stay identical across splits. The
 static gate runs `python scripts/check_split_drift.py`; when you change one
 copy, re-sync the others in the same change. The check also requires every
 split to carry `tests/test_streaming_contract.py` and `tests/test_probe_handoff.py`.
-Runtime logic the splits share is vendored this way, never put in `tth-types`,
-which keeps wire schemas and the test-time streaming contract
-(`tth_types.stream_contract`). The one exception is the `DomainError` contract in
-`tth_types.errors`: the constructors of its errors and `require_offered`, the check
-that raises one of them (see [Split services](../decisions/split-services.md)).
+Runtime logic the splits share is vendored this way. `tth-types` keeps wire schemas,
+the test-time streaming contract (`tth_types.stream_contract`), and only such logic
+as reads or fills those schemas and must give the same answer everywhere: the
+`DomainError` constructors and `require_offered` (`errors`), what a model offers
+(`offered_settings`), and the turn models, failure codes and usage of a session
+(`turn_model`, `turn_failures`, `usage`). See
+[Split services](../decisions/split-services.md).
 
 ## Related
 

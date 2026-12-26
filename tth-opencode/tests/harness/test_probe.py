@@ -502,7 +502,7 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
         )
 
     assert public_message(exc.value.code, details=exc.value.details) == (
-        "opencode is not supported on darwin; supported platforms: linux, win32"
+        "OpenCode is not supported on darwin; supported platforms: linux, win32"
     )
 
 
@@ -513,12 +513,12 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
     [
         (
             "echo secret-output >&2; exit 3",
-            "the opencode CLI failed when asked for its version; "
+            "the OpenCode CLI failed when asked for its version; "
             "check that it runs where the harness runs",
         ),
         (
             "echo secret-output; echo more",
-            "the installed opencode version could not be read; "
+            "the installed OpenCode version could not be read; "
             "install a release that TalkToHarnesses supports",
         ),
     ],
@@ -542,8 +542,9 @@ async def test_a_cli_without_a_usable_version_is_explained(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="the stand-in CLI is a shell script")
-async def test_a_failed_agent_list_is_not_called_a_model_list(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("exit_status", [1, 0])
+async def test_a_failed_or_empty_agent_list_is_not_called_a_model_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_status: int
 ) -> None:
     cli = tmp_path / "cli"
     cli.write_text(
@@ -552,7 +553,7 @@ async def test_a_failed_agent_list_is_not_called_a_model_list(
         "  --version) echo 1.2.27 ;;\n"
         '  models) echo opencode/big-pickle; echo \'{"name":"Big Pickle"}\' ;;\n'
         "  debug) echo '{}' ;;\n"
-        "  *) exit 1 ;;\n"
+        f"  *) exit {exit_status} ;;\n"
         "esac\n"
     )
     cli.chmod(0o755)
@@ -562,6 +563,6 @@ async def test_a_failed_agent_list_is_not_called_a_model_list(
         await _probe(str(tmp_path))
 
     assert public_message(exc.value.code, details=exc.value.details) == (
-        "the opencode CLI failed to list its agents; check its configuration and that "
+        "the OpenCode CLI failed to list its agents; check its configuration and that "
         "it runs where the harness runs"
     )

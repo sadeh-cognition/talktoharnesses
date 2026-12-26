@@ -17,6 +17,7 @@ from tth_types.harness import (
     HarnessModelInfo,
     HarnessServiceTierInfo,
 )
+from tth_types.offered_settings import validate_effort
 
 from tth_codex.harness.compatibility import (
     CodexReleaseRecord,
@@ -24,7 +25,6 @@ from tth_codex.harness.compatibility import (
     match_release,
 )
 from tth_codex.shared.compatibility import assert_supported_platform, version_unreadable
-from tth_codex.shared.effort import validate_effort
 from tth_codex.shared.sdk import sdk_missing
 
 logger = logging.getLogger(__name__)
@@ -75,7 +75,7 @@ def _import_openai_codex() -> Any:
     try:
         import openai_codex
     except ImportError as exc:
-        raise sdk_missing("codex") from exc
+        raise sdk_missing(HarnessKind.CODEX) from exc
     return openai_codex
 
 
@@ -93,12 +93,12 @@ async def probe_codex(
     """Match installed SDK + runtime versions to a compatibility release."""
     # Before importing the SDK: installing it would not help on this platform.
     assert_supported_platform(
-        sys.platform, load_codex_compatibility().floor.platforms, harness_label="codex"
+        sys.platform, load_codex_compatibility().floor.platforms, kind=HarnessKind.CODEX
     )
     openai_codex = _import_openai_codex()
     sdk_version = str(getattr(openai_codex, "__version__", "") or "")
     if not sdk_version:
-        raise version_unreadable("codex", sdk_version)
+        raise version_unreadable(HarnessKind.CODEX, sdk_version)
     runtime_version = _runtime_version()
     release = match_release(
         sdk_version=sdk_version,

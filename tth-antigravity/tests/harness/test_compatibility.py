@@ -35,7 +35,7 @@ def test_below_floor_fails() -> None:
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
     assert (
         public_message(exc.value.code, details=exc.value.details)
-        == "antigravity version 1.4.11 is below the minimum supported version 1.4.12"
+        == "Antigravity version 1.4.11 is below the minimum supported version 1.4.12"
     )
 
 

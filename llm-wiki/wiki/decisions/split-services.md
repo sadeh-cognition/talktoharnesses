@@ -43,15 +43,18 @@ The monolith was split at the `HarnessAdapter` seam in commit `4764402`.
   `tests/test_probe_handoff.py`, so a new split cannot leave them out;
   `tests/test_streamed_text.py` is vendored like the other shared tests, and
   `shared/streamed_text.py`, `shared/probe_handoff.py` and (in the ACP splits)
-  `acp/text_streams.py` are shared modules. The one module in tth-types that
-  is no wire schema is `stream_contract`, a test-time definition of the
-  streaming contract the splits' tests check: no service imports it.
-  Since 2026-12-26 the `DomainError` contract includes the constructors of its
-  errors (`incompatible`, `unsupported_setting`, `conflicting_settings`,
-  `process_limit_error`) and `require_offered`, the check that raises
-  `unsupported_setting`, because the proxy and the splits must refuse a value in
-  the same words. This is the only exception: what decides which values a
-  harness offers stays in the splits and the proxy.
+  `acp/text_streams.py` are shared modules. tth-types also holds
+  `stream_contract`, a test-time definition of the streaming contract the
+  splits' tests check, which no service imports, and the logic that reads or
+  fills its schemas and must give one answer everywhere: `turn_model`,
+  `turn_failures` and `usage`. Since 2026-12-26 that includes the constructors of
+  the `DomainError`s several splits raise (`incompatible`, `unsupported_setting`,
+  `conflicting_settings`, `process_limit_error`) and `require_offered`, the check that
+  raises `unsupported_setting`, and since 2026-12-27 `offered_settings`, which reads what a model
+  offers from probed capabilities. The proxy and the splits each had a copy of
+  the last one, which the drift check did not compare, and the copies had come to
+  disagree on Cursor's default model. How a harness is asked what it offers stays
+  in its split.
   `tth-prime-agent` speaks JSONL rather than ACP JSON-RPC and vendors only the
   frame decoder from the ACP package.
 

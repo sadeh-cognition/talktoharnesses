@@ -18,7 +18,7 @@ from tth_cursor.shared.paths import naming_executable, resolve_kind_executable
 def locate_cli(kind: HarnessKind, platforms: Sequence[str]) -> Path:
     """``kind``'s CLI, looked for only on a platform it supports: installing it
     would not help on another."""
-    assert_supported_platform(sys.platform, platforms, harness_label=kind.value)
+    assert_supported_platform(sys.platform, platforms, kind=kind)
     return resolve_kind_executable(kind)
 
 

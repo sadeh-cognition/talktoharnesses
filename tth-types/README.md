@@ -20,6 +20,8 @@ Modules:
 - `tth_types.errors` — `DomainError` with stable codes, and the errors several splits raise
 - `tth_types.public_messages` — the message a client is shown for a code and its details
 - `tth_types.harness` — harness configuration, capabilities, launch snapshot, interaction payloads
+- `tth_types.offered_settings` — the efforts, service tiers and model ids a selected model
+  offers, read from the capabilities, and the refusal of others
 - `tth_types.events` — canonical conversation event envelope and payload union
 - `tth_types.adapter` — the `HarnessAdapter` protocol and its request/session models
 - `tth_types.process` — process-local lifecycle events

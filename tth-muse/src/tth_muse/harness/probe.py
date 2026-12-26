@@ -61,7 +61,7 @@ async def _inspect_host(
     version_stdout = await cli_version(executable, HarnessKind.MUSE)
     match = re.fullmatch(r"Muse Code (\d+\.\d+\.\d+) \(([^)]+)\)\s*", version_stdout)
     if match is None:
-        raise version_unreadable("muse", version_stdout)
+        raise version_unreadable(HarnessKind.MUSE, version_stdout)
     version = match[2]
     doc = load_muse_compatibility()
     # Reject unsupported builds before spawning a host for the catalog.
@@ -69,7 +69,7 @@ async def _inspect_host(
         probed=version,
         floor=doc.floor.version,
         compare=compare_versions,
-        harness_label="muse",
+        kind=HarnessKind.MUSE,
         details={"cli_version": version},
     )
     caps = HarnessCapabilities(

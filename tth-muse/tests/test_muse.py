@@ -1274,7 +1274,7 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
         await probe_muse(HarnessConfiguration(kind=HarnessKind.MUSE, working_directory="/tmp"))
 
     assert public_message(exc.value.code, details=exc.value.details) == (
-        "muse is not supported on darwin; supported platforms: linux"
+        "Muse is not supported on darwin; supported platforms: linux"
     )
 
 
@@ -1305,12 +1305,12 @@ async def test_a_cli_that_cannot_be_started_is_named(monkeypatch: pytest.MonkeyP
     [
         (
             "echo secret-output >&2; exit 3",
-            "the muse CLI failed when asked for its version; "
+            "the Muse CLI failed when asked for its version; "
             "check that it runs where the harness runs",
         ),
         (
             "echo secret-output; echo more",
-            "the installed muse version could not be read; "
+            "the installed Muse version could not be read; "
             "install a release that TalkToHarnesses supports",
         ),
     ],

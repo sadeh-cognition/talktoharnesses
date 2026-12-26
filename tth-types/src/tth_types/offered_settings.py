@@ -1,12 +1,16 @@
-"""Provider-neutral effort and service tier capability resolution and validation."""
+"""Which of a harness's settings a selected model offers, and refusing the others.
+
+The proxy checks a configuration against the capabilities a probe stored, and a
+split against those it has just probed. Both must read a model's own list, the
+harness-wide one it inherits and a model selector in the same way, so the rule
+lives here, beside the capabilities it reads.
+"""
 
 from __future__ import annotations
 
-from tth_types.enums import HarnessSetting
+from tth_types.enums import HarnessKind, HarnessSetting
 from tth_types.errors import require_offered
-
-from talktoharnesses.domain.enums import HarnessKind
-from talktoharnesses.domain.models import (
+from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessEffortInfo,

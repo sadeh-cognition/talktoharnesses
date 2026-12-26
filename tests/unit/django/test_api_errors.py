@@ -58,7 +58,7 @@ def test_a_version_below_the_floor_does_not_echo_untrusted_values() -> None:
             "grok release is below the compatibility floor",
             details={
                 "reason": "below_floor",
-                "harness": "grok",
+                "kind": "grok",
                 "probed_version": "1.0.3; SECRET_TOKEN=sk-live",
                 "floor_version": "1.0.0",
             },
@@ -165,7 +165,7 @@ def test_an_unsupported_platform_is_a_409_naming_the_supported_ones() -> None:
             "antigravity release not supported on this platform",
             details={
                 "reason": "unsupported_platform",
-                "harness": "antigravity",
+                "kind": "antigravity",
                 "platform": "win32",
                 "supported_platforms": ["linux"],
             },
@@ -174,5 +174,5 @@ def test_an_unsupported_platform_is_a_409_naming_the_supported_ones() -> None:
     assert response.status_code == 409
     assert json.loads(response.content) == {
         "code": "provider_incompatible",
-        "message": "antigravity is not supported on win32; supported platforms: linux",
+        "message": "Antigravity is not supported on win32; supported platforms: linux",
     }

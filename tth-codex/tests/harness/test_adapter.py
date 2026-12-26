@@ -309,7 +309,7 @@ async def test_a_turn_model_without_the_threads_tier_is_refused_up_front(
         await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi", model="gpt-plain"))
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
     assert public_message(exc.value.code, details=exc.value.details) == (
-        'codex does not offer the service tier "priority" for the model "gpt-plain"; '
+        'Codex does not offer the service tier "priority" for the model "gpt-plain"; '
         "leave the service tier unset, or choose another model"
     )
     assert not FakeCodex.instances[0].threads[0].handles

@@ -74,14 +74,14 @@ def load_opencode_compatibility() -> OpenCodeCompatibilityDoc:
     root = resources.files("tth_opencode.data.compatibility")
     data = (root / "opencode.json").read_text(encoding="utf-8")
     doc = OpenCodeCompatibilityDoc.model_validate(json.loads(data))
-    validate_floor_document(doc, harness_label="opencode", compare=compare_dotted)
+    validate_floor_document(doc, kind=HarnessKind.OPENCODE, compare=compare_dotted)
     return doc
 
 
 def parse_version_stdout(version_stdout: str) -> str:
     complete = version_stdout.strip()
     if not complete or "\n" in complete:
-        raise version_unreadable("opencode", complete)
+        raise version_unreadable(HarnessKind.OPENCODE, complete)
     if complete.startswith("opencode "):
         complete = complete.removeprefix("opencode ").strip()
     return complete
@@ -95,7 +95,7 @@ def match_release(version_stdout: str) -> OpenCodeReleaseRecord:
         probed=version,
         floor=floor.version,
         compare=compare_dotted,
-        harness_label="opencode",
+        kind=HarnessKind.OPENCODE,
         details={"cli_version": version},
     )
     return OpenCodeReleaseRecord(
@@ -119,7 +119,7 @@ def enforce_published_operation(
         release.capabilities,
         mode=mode,
         platforms=release.platforms,
-        harness_label="opencode",
+        kind=HarnessKind.OPENCODE,
         platform=platform,
         enforce=enforce_published,
     )

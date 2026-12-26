@@ -3341,3 +3341,20 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
   [Split services](decisions/split-services.md) and
   [Development guidelines](operations/development-guidelines.md).
+
+## [2026-12-27] refactor | One rule for what a model offers, and one name per harness
+
+- `tth_types.offered_settings` replaces the proxy's `providers/effort.py` and the
+  `shared/effort.py` of eight splits, which nothing compared with each other.
+- Errors name their harness by its `HarnessKind`, under `details.kind`, and messages
+  use the name people know: "authentication of Grok failed", "the Prime Agent CLI
+  failed when asked for its version", "no Codex credentials on the TalkToHarnesses
+  host".
+- An OpenCode turn whose model names no provider, and an OpenCode that lists no
+  agents, are explained instead of reading "provider incompatible".
+- Strict review round 08 of `fix/actionable-runtime-probe-errors` replaces the
+  exception to "no runtime logic in `tth-types`" recorded in round 07: the rule now
+  names all the logic that is there.
+- Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Split services](decisions/split-services.md) and
+  [Development guidelines](operations/development-guidelines.md).

@@ -34,6 +34,7 @@ from tth_types.harness import (
     VersionAdvisory,
 )
 from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
+from tth_types.offered_settings import validate_service_tier
 from tth_types.sandbox import command_guard_coverage
 from tth_types.split_api import (
     CreateSessionRequest,
@@ -48,7 +49,6 @@ from tth_types.usage import SessionUsageTotals
 
 from talktoharnesses.domain.events import HarnessEvent
 from talktoharnesses.domain.models import SplitStreamCursor
-from talktoharnesses.providers.effort import validate_service_tier
 from talktoharnesses.remote.handle import RemoteProcessHandle
 from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
 from talktoharnesses.remote.sandbox import SplitEndpoint, rewrite_loopback_url

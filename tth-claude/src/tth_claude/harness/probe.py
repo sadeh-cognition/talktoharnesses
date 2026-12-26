@@ -19,6 +19,7 @@ from tth_types.harness import (
     HarnessModeInfo,
     HarnessModelInfo,
 )
+from tth_types.offered_settings import validate_effort
 
 from tth_claude.harness.compatibility import (
     ClaudeReleaseRecord,
@@ -26,7 +27,6 @@ from tth_claude.harness.compatibility import (
     match_release,
 )
 from tth_claude.shared.compatibility import assert_supported_platform, version_unreadable
-from tth_claude.shared.effort import validate_effort
 from tth_claude.shared.sdk import sdk_missing
 
 # The CLI names an account's newer models (claude-fable-5-2) only from the
@@ -76,7 +76,7 @@ def _import_claude_sdk() -> Any:
     try:
         import claude_agent_sdk
     except ImportError as exc:
-        raise sdk_missing("claude") from exc
+        raise sdk_missing(HarnessKind.CLAUDE) from exc
     return claude_agent_sdk
 
 
@@ -86,7 +86,7 @@ def _bundled_cli_version() -> str:
 
         return str(__cli_version__)
     except Exception as exc:  # noqa: BLE001
-        raise version_unreadable("claude", f"no bundled CLI version: {exc}") from exc
+        raise version_unreadable(HarnessKind.CLAUDE, f"no bundled CLI version: {exc}") from exc
 
 
 async def probe_claude(
@@ -95,12 +95,12 @@ async def probe_claude(
     """Match installed SDK + CLI identity to a compatibility release."""
     # Before importing the SDK: installing it would not help on this platform.
     assert_supported_platform(
-        sys.platform, load_claude_compatibility().floor.platforms, harness_label="claude"
+        sys.platform, load_claude_compatibility().floor.platforms, kind=HarnessKind.CLAUDE
     )
     sdk = _import_claude_sdk()
     sdk_version = str(getattr(sdk, "__version__", "") or "")
     if not sdk_version:
-        raise version_unreadable("claude", sdk_version)
+        raise version_unreadable(HarnessKind.CLAUDE, sdk_version)
     cli_source: Literal["bundled", "explicit"] = "bundled"
     cli_version = _bundled_cli_version()
     release = match_release(

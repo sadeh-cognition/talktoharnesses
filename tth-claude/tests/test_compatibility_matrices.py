@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from pydantic import ValidationError
-from tth_types.enums import ErrorCode
+from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 
 from tth_claude.harness.compatibility import load_claude_compatibility
@@ -39,7 +39,7 @@ def test_packaged_document_loads_with_floor() -> None:
     assert "linux" in doc.floor.platforms
     assert doc.latest_verified is not None
     assert doc.floor.capabilities.supports_resume is True
-    validate_floor_document(doc, harness_label="claude", compare=compare_dotted)
+    validate_floor_document(doc, kind=HarnessKind.CLAUDE, compare=compare_dotted)
 
 
 def test_compare_dotted() -> None:
@@ -85,7 +85,7 @@ def test_enforce_operation_create_rejects_unpublished_platform() -> None:
             ReleaseCapabilities(supports_resume=True),
             mode="create",
             platforms=["linux"],
-            harness_label="test",
+            kind=HarnessKind.CLAUDE,
             platform="darwin",
         )
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
@@ -98,7 +98,7 @@ def test_enforce_operation_resume_requires_flag() -> None:
             caps,
             mode="resume",
             platforms=["linux"],
-            harness_label="test",
+            kind=HarnessKind.CLAUDE,
             platform="linux",
         )
     assert "resume" in str(exc.value).lower()
@@ -106,7 +106,7 @@ def test_enforce_operation_resume_requires_flag() -> None:
         ReleaseCapabilities(supports_resume=True),
         mode="resume",
         platforms=["linux"],
-        harness_label="test",
+        kind=HarnessKind.CLAUDE,
         platform="linux",
     )
 
@@ -122,7 +122,7 @@ def test_validate_floor_rejects_empty_platforms() -> None:
     with pytest.raises(DomainError) as exc:
         validate_floor_document(
             _Doc(floor=CompatibilityFloor(version="1.0.0", platforms=[])),
-            harness_label="test",
+            kind=HarnessKind.CLAUDE,
             compare=compare_dotted,
         )
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
@@ -135,7 +135,7 @@ def test_validate_floor_rejects_latest_below_floor() -> None:
                 floor=CompatibilityFloor(version="1.0.5", platforms=["linux"]),
                 latest_verified=LatestVerified(version="1.0.0", platform="linux"),
             ),
-            harness_label="test",
+            kind=HarnessKind.CLAUDE,
             compare=compare_dotted,
         )
     assert "latest_verified" in str(exc.value)

@@ -740,7 +740,7 @@ async def test_harness_methods(handler: RecordingHandler) -> None:
             kind=HarnessKind.CODEX,
             state="unauthenticated",
             reason="credential_missing",
-            message="no codex credentials on the TalkToHarnesses host",
+            message="no Codex credentials on the TalkToHarnesses host",
             login_file=".codex/auth.json",
             api_key_variables=("OPENAI_API_KEY",),
         )

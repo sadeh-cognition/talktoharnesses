@@ -22,6 +22,7 @@ from tth_types.errors import (
 from tth_types.public_messages import (
     _DIRECTORY_REASONS,
     _EXECUTABLE_REASONS,
+    _HARNESS_NAMES,
     _INCOMPATIBLE_REASONS,
     public_message,
 )
@@ -70,6 +71,10 @@ def test_an_executable_of_another_user_says_how_to_fix_it(configured: bool) -> N
     )
 
 
+def test_every_harness_has_its_name() -> None:
+    assert set(_HARNESS_NAMES) == set(HarnessKind)
+
+
 def test_every_reason_has_its_wording() -> None:
     assert set(_DIRECTORY_REASONS) == set(DirectoryReason)
     assert set(_EXECUTABLE_REASONS) == set(ExecutableReason)
@@ -106,12 +111,12 @@ def test_an_unexplained_executable_error_stays_generic(details: dict[str, object
 def test_an_unsupported_platform_names_the_supported_ones() -> None:
     details = {
         "reason": "unsupported_platform",
-        "harness": "antigravity",
+        "kind": "antigravity",
         "platform": "win32",
         "supported_platforms": ["linux"],
     }
     assert public_message(ErrorCode.PROVIDER_INCOMPATIBLE, details=details) == (
-        "antigravity is not supported on win32; supported platforms: linux"
+        "Antigravity is not supported on win32; supported platforms: linux"
     )
     for unsafe in ({"platform": "win32; rm -rf"}, {"supported_platforms": ["linux", "a b"]}):
         message = public_message(ErrorCode.PROVIDER_INCOMPATIBLE, details={**details, **unsafe})
@@ -121,12 +126,12 @@ def test_an_unsupported_platform_names_the_supported_ones() -> None:
 def test_a_version_below_the_floor_names_the_minimum() -> None:
     details = {
         "reason": "below_floor",
-        "harness": "antigravity",
+        "kind": "antigravity",
         "probed_version": "1.2.0",
         "floor_version": "1.4.12",
     }
     assert public_message(ErrorCode.PROVIDER_INCOMPATIBLE, details=details) == (
-        "antigravity version 1.2.0 is below the minimum supported version 1.4.12"
+        "Antigravity version 1.2.0 is below the minimum supported version 1.4.12"
     )
 
 
@@ -134,7 +139,7 @@ def test_a_faulty_compatibility_document_is_not_reported_as_the_hosts_platform()
     message = public_message(
         ErrorCode.PROVIDER_INCOMPATIBLE,
         details={
-            "harness": "antigravity",
+            "kind": "antigravity",
             "platform": "darwin",
             "supported_platforms": ["linux"],
         },
@@ -160,10 +165,8 @@ def test_an_incompatible_cli_is_explained_without_its_output(reason: str) -> Non
         "model": "sk-live; rm -rf",
         "other": "yolo",
     }
-    for harness in ("cursor", "sk-live; rm -rf"):
-        message = public_message(
-            ErrorCode.PROVIDER_INCOMPATIBLE, details={**details, "harness": harness}
-        )
+    for kind in ("cursor", "sk-live; rm -rf"):
+        message = public_message(ErrorCode.PROVIDER_INCOMPATIBLE, details={**details, "kind": kind})
         assert message != "provider incompatible"
         assert "sk-live" not in message
         assert "{" not in message
@@ -173,17 +176,17 @@ def test_an_incompatible_cli_is_explained_without_its_output(reason: str) -> Non
 def test_a_failed_sign_in_names_the_harness(reason: str) -> None:
     error = incompatible(HarnessKind.GROK, IncompatibleReason(reason), "sk-live")
     assert public_message(error.code, details=error.details) == (
-        "authentication of grok failed; refresh the provider credentials on the "
+        "authentication of Grok failed; refresh the provider credentials on the "
         "TalkToHarnesses host"
     )
 
 
 def test_an_incompatible_error_always_carries_its_harness_and_reason() -> None:
     error = incompatible(
-        HarnessKind.GROK, IncompatibleReason.BELOW_FLOOR, "old", **{"harness": "x", "message": "y"}
+        HarnessKind.GROK, IncompatibleReason.BELOW_FLOOR, "old", **{"kind": "x", "message": "y"}
     )
     assert error.details == {
-        "harness": "grok",
+        "kind": "grok",
         "reason": IncompatibleReason.BELOW_FLOOR,
         "message": "y",
     }
@@ -194,9 +197,9 @@ def test_an_incompatible_error_always_carries_its_harness_and_reason() -> None:
 def test_failed_model_discovery_names_the_cli_and_the_fix() -> None:
     assert public_message(
         ErrorCode.PROVIDER_INCOMPATIBLE,
-        details={"reason": "model_discovery_failed", "harness": "cursor", "returncode": 1},
+        details={"reason": "model_discovery_failed", "kind": "cursor", "returncode": 1},
     ) == (
-        "the cursor CLI failed to list its models; check that it is signed in and "
+        "the Cursor CLI failed to list its models; check that it is signed in and "
         "runs where the harness runs"
     )
 
@@ -204,7 +207,7 @@ def test_failed_model_discovery_names_the_cli_and_the_fix() -> None:
 def test_another_sdk_version_names_both_versions() -> None:
     details = {
         "reason": "sdk_version_mismatch",
-        "harness": "codex",
+        "kind": "codex",
         "package": "openai-codex",
         "installed_version": "0.168.0",
         "required_version": "0.169.0",
@@ -227,25 +230,25 @@ def test_another_sdk_version_names_both_versions() -> None:
             HarnessSetting.EFFORT,
             "max",
             ["low", "high"],
-            'codex does not offer the effort "max"; choose one of: low, high',
+            'Codex does not offer the effort "max"; choose one of: low, high',
         ),
         (
             HarnessSetting.SERVICE_TIER,
             "priority",
             [],
-            'codex does not offer the service tier "priority"; leave the service tier unset',
+            'Codex does not offer the service tier "priority"; leave the service tier unset',
         ),
         (
             HarnessSetting.MODEL,
             "org/model-9[fast=true]",
             [f"model-{number}" for number in range(9)],
-            'codex does not offer the model "org/model-9[fast=true]"; choose one it lists',
+            'Codex does not offer the model "org/model-9[fast=true]"; choose one it lists',
         ),
         (
             HarnessSetting.MODE,
             "/home/alice; rm -rf",
             ["read_only", "/home/alice"],
-            "codex does not offer the requested mode",
+            "Codex does not offer the requested mode",
         ),
     ],
 )
@@ -265,7 +268,7 @@ def test_a_refused_setting_names_it_and_what_to_choose(
             "xhigh",
             ["low"],
             "gpt-mini",
-            'codex does not offer the effort "xhigh" for the model "gpt-mini"; '
+            'Codex does not offer the effort "xhigh" for the model "gpt-mini"; '
             "choose one of: low, or choose another model",
         ),
         (
@@ -273,7 +276,7 @@ def test_a_refused_setting_names_it_and_what_to_choose(
             "priority",
             [],
             "gpt-mini",
-            'codex does not offer the service tier "priority" for the model "gpt-mini"; '
+            'Codex does not offer the service tier "priority" for the model "gpt-mini"; '
             "leave the service tier unset, or choose another model",
         ),
         (
@@ -281,7 +284,7 @@ def test_a_refused_setting_names_it_and_what_to_choose(
             "xhigh",
             ["low"],
             "/home/alice; rm -rf",
-            'codex does not offer the effort "xhigh" for the selected model; '
+            'Codex does not offer the effort "xhigh" for the selected model; '
             "choose one of: low, or choose another model",
         ),
     ],
@@ -301,7 +304,7 @@ def test_a_value_is_refused_only_when_it_is_set_and_not_offered() -> None:
             HarnessKind.CODEX, HarnessSetting.EFFORT, "max", iter(["low", "high"]), model="gpt-mini"
         )
     assert public_message(exc.value.code, details=exc.value.details) == (
-        'codex does not offer the effort "max" for the model "gpt-mini"; '
+        'Codex does not offer the effort "max" for the model "gpt-mini"; '
         "choose one of: low, high, or choose another model"
     )
 
@@ -311,7 +314,7 @@ def test_settings_that_exclude_each_other_are_both_named() -> None:
         HarnessKind.CLAUDE, HarnessSetting.MODE, "plan", other=HarnessSetting.YOLO
     )
     assert public_message(error.code, details=error.details) == (
-        'claude cannot combine the mode "plan" with the yolo setting; leave the mode unset'
+        'Claude cannot combine the mode "plan" with the yolo setting; leave the mode unset'
     )
     for unknown in ({"setting": "rm -rf"}, {"other": "rm -rf"}):
         message = public_message(error.code, details={**error.details, **unknown})

@@ -17,6 +17,7 @@ from tth_types.harness import (
     HarnessEffortInfo,
     HarnessModelInfo,
 )
+from tth_types.offered_settings import validate_effort
 
 from tth_grok.acp.connection import AcpConnection
 from tth_grok.acp.protocol import grok_acp_protocol
@@ -30,7 +31,6 @@ from tth_grok.harness.control import initialize_grok
 from tth_grok.runtime.spec import ProcessSpec
 from tth_grok.runtime.supervisor import ProcessSupervisor
 from tth_grok.shared.cli_command import cli_version, locate_cli, run_cli
-from tth_grok.shared.effort import validate_effort
 
 
 @dataclass(frozen=True, slots=True)
