@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
 
 import pytest
 
@@ -60,3 +61,19 @@ def test_a_code_counts_once_its_line_has_ended() -> None:
     assert code_line("Enter this code (expires soon)\n   ABCD-12345", "this code") is None
     assert code_line("Enter this code (expires soon)\n   ABCD-12345\n", "this code") == "ABCD-12345"
     assert code_line("ABCD-12345\nEnter this code\n", "this code") is None
+
+
+def test_on_windows_the_command_waits_for_the_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("tth_prime_agent.shared.login_cli.sys.platform", "win32")
+    script = "import os, sys; sys.exit(int(os.environ['CODE']))"
+
+    status = main(
+        ["login"],
+        executable=lambda: sys.executable,
+        login=("-c", script),
+        logout=None,
+        environment={"CODE": "7"},
+        read=lambda text: Reading(),
+    )
+
+    assert status == 7

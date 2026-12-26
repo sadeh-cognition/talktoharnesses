@@ -219,7 +219,7 @@ class SandboxConfig(BaseModel):
             DEFAULT_CREDENTIAL_OPTIONAL
             if raw_optional is None
             else frozenset(
-                _harness_kind(name.strip(), CREDENTIAL_OPTIONAL_ENV)
+                harness_kind(name.strip(), CREDENTIAL_OPTIONAL_ENV)
                 for name in raw_optional.split(",")
                 if name.strip()
             )
@@ -395,7 +395,7 @@ def _memory_limit(raw: str) -> int:
     return limit
 
 
-def _harness_kind(name: str, variable: str) -> HarnessKind:
+def harness_kind(name: str, variable: str) -> HarnessKind:
     """``name`` as a kind value (``prime_agent``) or image slug (``prime-agent``),
     the form :mod:`talktoharnesses.remote.credential_table` prints."""
     for kind in HarnessKind:

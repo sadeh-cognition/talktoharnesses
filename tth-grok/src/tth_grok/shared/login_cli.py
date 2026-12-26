@@ -1,7 +1,9 @@
 """Command line of a split's ``login`` module (ADR 0010).
 
 TalkToHarnesses runs it in a login container made from the split's image,
-never in the split service. ``login`` is the split's ``login`` module:
+never in the split service; without sandboxes, the ``talktoharnesses_login``
+command runs it in the user's terminal. ``login`` is the split's ``login``
+module:
 
 ``python -m <login>``
     Replace this process with the CLI's login command, on the container's
@@ -20,6 +22,7 @@ import binascii
 import json
 import os
 import re
+import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -107,6 +110,12 @@ def main(
         if arguments is None:
             return NO_LOGOUT_STATUS
         path = executable()
-        os.execve(path, [path, *arguments], {**os.environ, **environment})
+        command = [path, *arguments]
+        merged = {**os.environ, **environment}
+        if sys.platform == "win32":
+            # Windows would start the CLI beside this process, whose parent
+            # then sees it end at once.
+            return subprocess.run(command, env=merged, check=False).returncode
+        os.execve(path, command, merged)
     print("usage: [login | logout | parse <base64 text>]", file=sys.stderr)
     return _USAGE_STATUS

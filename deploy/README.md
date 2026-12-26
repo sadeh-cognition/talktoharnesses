@@ -337,7 +337,9 @@ Environment:
 - `TTH_TOKEN_OUTPUT_FILE`: when set, `serve` runs
   `talktoharnesses_issue_token --username "$TTH_TOKEN_USERNAME" --output-file
   "$TTH_TOKEN_OUTPUT_FILE"` (user `agentbahn` by default) before it starts,
-  so the client finds a valid token there. The file is mode 0600 and owned by
+  so the client finds a valid token there. The running service checks the file
+  again every six hours, so a token does not expire under a service that runs
+  for longer than its 30 days. The file is mode 0600 and owned by
   `HOST_UID`; a client in another container must run as that user to read it.
   When the client rotated the file's token through the API (or the admin
   issued another), the command keeps that replacement while it is valid

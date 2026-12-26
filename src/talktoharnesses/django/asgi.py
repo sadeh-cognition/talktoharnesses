@@ -24,6 +24,7 @@ modify host middleware/settings.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import socket
@@ -38,6 +39,7 @@ from talktoharnesses.django.broker import DjangoCommittedEventBroker
 from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.django.sandbox_store import DjangoSandboxStore
+from talktoharnesses.django.token_renewal import start_token_renewal
 from talktoharnesses.domain.enums import ErrorCode
 from talktoharnesses.domain.errors import DomainError
 from talktoharnesses.remote._posix import ensure_posix_host
@@ -72,6 +74,7 @@ _service: TalkToHarnessesService | None = None
 _scope_reaper: ScopeReaper | None = None
 _login_flows: LoginFlows | None = None
 _local_splits: LocalSplits | None = None
+_token_renewal: asyncio.Task[None] | None = None
 
 # How often a starting proxy asks again for a lease a killed one left behind.
 _LEASE_POLL_SECONDS = 1.0
@@ -95,11 +98,12 @@ def get_service() -> TalkToHarnessesService:
 
 def reset_service_for_tests() -> None:
     """Clear the process-local service handle (tests only)."""
-    global _service, _scope_reaper, _login_flows, _local_splits
+    global _service, _scope_reaper, _login_flows, _local_splits, _token_renewal
     _service = None
     _scope_reaper = None
     _login_flows = None
     _local_splits = None
+    _token_renewal = None
 
 
 def _utc_clock() -> datetime:
@@ -217,7 +221,7 @@ def _worker_id() -> str:
 
 
 async def _startup() -> TalkToHarnessesService:
-    global _service, _scope_reaper, _login_flows, _local_splits
+    global _service, _scope_reaper, _login_flows, _local_splits, _token_renewal
     service, reaper, logins, local = _build_components()
     lease = RuntimePolicy.from_env().lease_duration
     await _start_service(service, wait_for_lease=0 if local is None else lease + 5)
@@ -229,20 +233,27 @@ async def _startup() -> TalkToHarnessesService:
     if logins is not None:
         await logins.start()
     _login_flows = logins
+    _token_renewal = start_token_renewal()
     logger.info("talktoharnesses service started worker_id=%s", _worker_id())
     return service
 
 
 async def _shutdown() -> None:
-    global _service, _scope_reaper, _login_flows, _local_splits
+    global _service, _scope_reaper, _login_flows, _local_splits, _token_renewal
     service = _service
     reaper = _scope_reaper
     logins = _login_flows
     local = _local_splits
+    renewal = _token_renewal
     _service = None
     _scope_reaper = None
     _login_flows = None
     _local_splits = None
+    _token_renewal = None
+    if renewal is not None:
+        renewal.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await renewal
     if logins is not None:
         # A login container holds a real secret; none outlives the proxy.
         await logins.shutdown()

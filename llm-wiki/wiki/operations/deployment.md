@@ -102,7 +102,8 @@ drops privileges with `setpriv`. `serve` and `manage` then generate
 missing keys as that user; a container started as another user skips the root
 setup and generates them the same way, or fails saying it cannot. Subcommands are `serve` (refuses to start while a
 `TTH_SANDBOX_MOUNT_ROOTS` entry is missing, migrates, writes the API token to
-`TTH_TOKEN_OUTPUT_FILE` when set, serves on port 8010), `images [KIND ...]`
+`TTH_TOKEN_OUTPUT_FILE` when set, which the service then keeps valid while it
+runs, serves on port 8010), `images [KIND ...]`
 and `manage ARGS...`. A token the client rotated through the API since is not
 reissued on restart while it is valid, so the client keeps working; a missing
 token file, or one whose token is merely close to expiry, always gets a new

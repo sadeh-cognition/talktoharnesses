@@ -6,6 +6,7 @@ tests need no installation and run on every platform the mode supports.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import os
@@ -30,7 +31,12 @@ from talktoharnesses.remote import local_environment as environment_mod
 from talktoharnesses.remote import local_splits as local_mod
 from talktoharnesses.remote.adapter import RemoteHarnessAdapter
 from talktoharnesses.remote.local_environment import find_bash, local_environment
-from talktoharnesses.remote.local_splits import LocalSplits, sandbox_backend
+from talktoharnesses.remote.local_splits import (
+    LOCAL_PROGRAMS,
+    LocalSplits,
+    missing_program,
+    sandbox_backend,
+)
 from talktoharnesses.remote.provider_configs import save_provider_config
 from talktoharnesses.remote.registry import build_remote_adapter_registry, running_local_adapter
 from talktoharnesses.remote.sandbox import SandboxConfig
@@ -519,3 +525,46 @@ async def test_the_registry_drives_every_kind_through_the_local_splits(
         assert client.headers["X-TTH-Split-Token"] == (await splits.endpoint(CLAUDE)).token
     finally:
         await client.aclose()
+
+
+def test_the_programs_are_the_ones_each_split_resolves() -> None:
+    """A split's own table is the one it runs by; the host only reports it."""
+    root = Path(__file__).resolve().parents[3]
+    found: dict[str, tuple[str, str]] = {}
+    for kind in HarnessKind:
+        package = f"tth_{kind.value}"
+        source = root / package.replace("_", "-") / "src" / package / "shared" / "paths.py"
+        for node in ast.parse(source.read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.value, ast.Dict):
+                for key, value in zip(node.value.keys, node.value.values, strict=True):
+                    assert isinstance(key, ast.Attribute)
+                    found[key.attr] = ast.literal_eval(value)
+    assert found == {kind.name: program for kind, program in LOCAL_PROGRAMS.items()}
+
+
+def test_a_missing_program_is_named(tmp_path: Path) -> None:
+    environ = {"PATH": str(tmp_path)}
+    assert missing_program(CLAUDE, environ) is None, "it brings its own"
+    assert missing_program(HarnessKind.OPENCODE, environ) == "opencode"
+    program = tmp_path / ("opencode.exe" if sys.platform == "win32" else "opencode")
+    program.write_text("")
+    program.chmod(0o755)
+    assert missing_program(HarnessKind.OPENCODE, environ) is None
+    elsewhere = {"TALKTOHARNESSES_OPENCODE_EXECUTABLE": str(tmp_path / "none")}
+    assert missing_program(HarnessKind.OPENCODE, environ | elsewhere) == str(tmp_path / "none")
+
+
+def test_a_login_runs_the_splits_own_module(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    installed: list[HarnessKind] = []
+    splits = LocalSplits(SandboxConfig(), environ=environ | {"SECRET": "x"}, state_dir=tmp_path)
+    monkeypatch.setattr(splits, "_install", installed.append)
+
+    command, environment = splits.login_command(CLAUDE)
+
+    assert installed == [CLAUDE]
+    assert command[1:] == ["-m", "tth_claude.login"]
+    assert "SECRET" not in environment
+    with pytest.raises(DomainError, match="model providers"):
+        splits.login_command(HarnessKind.HARNESS)

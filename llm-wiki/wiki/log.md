@@ -3275,3 +3275,14 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   sub-agent's command, a project that allows and denies, Plan mode and `yolo`.
 - Pages: [Resolve approvals and structured questions](requirements/resolve-approvals-and-structured-questions.md),
   [Hosts without sandboxes decision](decisions/hosts-without-sandboxes.md).
+
+## [2026-12-26] implement | Renew the client's token while serving; sign in without sandboxes
+
+- With `TTH_TOKEN_OUTPUT_FILE` set, the running host keeps that file's token
+  valid: it checks at start and every six hours. Before, only starting the
+  container renewed it.
+- `python host/manage.py talktoharnesses_login <kind>` signs a harness in with
+  its own CLI in the terminal, on a host without sandboxes; the splits' login
+  commands work on Windows.
+- Pages: [Deployment](operations/deployment.md),
+  [Hosts without sandboxes decision](decisions/hosts-without-sandboxes.md).

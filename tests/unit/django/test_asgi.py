@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import shutil
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -13,6 +17,7 @@ from tth_types.harness import HarnessConfiguration
 from tth_types.sandbox import SandboxPolicyRef
 
 from talktoharnesses.django import asgi as asgi_mod
+from talktoharnesses.django import token_renewal
 from talktoharnesses.django.asgi import (
     Message,
     Receive,
@@ -313,3 +318,41 @@ async def test_scope_reaper_runs_with_the_lifespan(monkeypatch: pytest.MonkeyPat
     assert passes == [None]
     assert asgi_mod._scope_reaper is None
     assert reaper._task is None
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.asyncio
+async def test_a_running_service_renews_its_clients_token_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from talktoharnesses.django.models import ApiToken
+
+    monkeypatch.delenv("TALKTOHARNESSES_API_TOKEN", raising=False)
+    monkeypatch.setattr(token_renewal, "CHECK_SECONDS", 0.05)
+    path = tmp_path / "token"
+    renewal = token_renewal.start_token_renewal(
+        {**os.environ, "TTH_TOKEN_OUTPUT_FILE": str(path), "TTH_TOKEN_USERNAME": "client"}
+    )
+    assert renewal is not None
+    try:
+        async with asyncio.timeout(10):
+            # Also a service that was restarted without whatever wrote the file.
+            while not path.exists() or not path.read_text():
+                await asyncio.sleep(0.05)
+        first = path.read_text()
+        await asyncio.sleep(0.3)
+        assert path.read_text() == first, "a token that stays valid is kept"
+        # The stored expiry decides, so an old one makes the token end soon.
+        soon = datetime.now(UTC) + timedelta(days=1)
+        await ApiToken.objects.filter(user__username="client").aupdate(expires_at=soon)
+        async with asyncio.timeout(10):
+            while path.read_text() == first:
+                await asyncio.sleep(0.05)
+    finally:
+        renewal.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await renewal
+
+
+def test_without_a_token_file_nothing_is_renewed() -> None:
+    assert token_renewal.start_token_renewal({"TTH_TOKEN_OUTPUT_FILE": " "}) is None

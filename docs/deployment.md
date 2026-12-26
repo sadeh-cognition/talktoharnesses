@@ -179,6 +179,8 @@ The proxy does not store provider credentials.
   talktoharnesses_issue_token [--username agentbahn] [--output-file PATH]`
   (the image's `serve` runs it when `TTH_TOKEN_OUTPUT_FILE` is set), which creates the service user if needed and reuses its
   current token while it stays valid for `--min-valid-days` (see the README).
+  With `TTH_TOKEN_OUTPUT_FILE` set, any running host, in a container or not,
+  keeps that file's token valid itself.
 - Hosts with the standard Django admin installed can issue a token from
   `/admin/talktoharnesses/apitoken/add/`. The form selects an active Django user
   and shows the raw token only on the immediate success page.

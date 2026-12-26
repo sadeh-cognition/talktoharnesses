@@ -64,6 +64,16 @@ STATE_DIR_ENV = "TTH_LOCAL_STATE_DIR"
 SOURCES_DIR_ENV = "TTH_LOCAL_SPLITS_DIR"
 # The interpreter the split images use too.
 SPLIT_PYTHON = "3.12"
+# The CLI a kind needs on this machine and the variable that names another one,
+# as each split's ``shared/paths.py`` resolves it; the other kinds bring theirs.
+LOCAL_PROGRAMS: Mapping[HarnessKind, tuple[str, str]] = {
+    HarnessKind.ANTIGRAVITY: ("agy", "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE"),
+    HarnessKind.CURSOR: ("cursor-agent", "TALKTOHARNESSES_CURSOR_EXECUTABLE"),
+    HarnessKind.GROK: ("grok", "TALKTOHARNESSES_GROK_EXECUTABLE"),
+    HarnessKind.MUSE: ("muse", "TALKTOHARNESSES_MUSE_EXECUTABLE"),
+    HarnessKind.OPENCODE: ("opencode", "TALKTOHARNESSES_OPENCODE_EXECUTABLE"),
+    HarnessKind.PRIME_AGENT: ("prime-agent", "TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE"),
+}
 _LOG_ROTATE_BYTES = 10 * 1024 * 1024
 _ERROR_TAIL_CHARS = 2000
 # Headroom over the runner's own shutdown grace before its tree is killed.
@@ -80,6 +90,18 @@ def sandbox_backend(environ: Mapping[str, str]) -> SandboxBackend:
     if value == "none":
         return "none"
     raise ValueError(f"{BACKEND_ENV} must be 'docker' or 'none', not {value!r}")
+
+
+def missing_program(kind: HarnessKind, environ: Mapping[str, str]) -> str | None:
+    """The CLI ``kind`` needs that this machine lacks, or ``None``."""
+    program = LOCAL_PROGRAMS.get(kind)
+    if program is None:
+        return None
+    name, variable = program
+    override = environ.get(variable)
+    if override is not None:
+        return None if Path(override).is_file() else override
+    return None if shutil.which(name, path=environ.get("PATH")) else name
 
 
 def default_state_dir(environ: Mapping[str, str]) -> Path:
@@ -288,6 +310,17 @@ class LocalSplits:
             )
 
         return await asyncio.to_thread(read)
+
+    def login_command(self, kind: HarnessKind) -> tuple[list[str], dict[str, str]]:
+        """Blocking; the command that signs the user in to ``kind`` with its own
+        CLI, on the terminal it is run in, and the environment it needs."""
+        if kind is HarnessKind.HARNESS:
+            raise _unavailable(
+                kind, "no_login", "the built-in harness has model providers, not a login"
+            )
+        self._install(kind)
+        environment = local_environment(self._environ)
+        return [str(self._python(kind)), "-m", f"tth_{kind.value}.login"], environment
 
     async def shutdown(self) -> None:
         """Stop every split; call once their sessions have been closed."""

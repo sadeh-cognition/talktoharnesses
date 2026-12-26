@@ -36,6 +36,8 @@ Code, Codex, OpenCode and `tth-harness` so far, each after one real turn on
 2026-12-25.
 There a Job Object holds each CLI's process tree
 (`shared/windows_job.py`, the same file in every split that starts processes).
+`python host/manage.py talktoharnesses_login <kind>` signs a harness in with its
+own CLI in the operator's terminal (`LocalSplits.login_command`).
 Tests: `tests/unit/remote/test_local_splits.py`, `tests/test_provider_relay.py`,
 `tth-opencode/tests/runtime` (the supervisor all CLI kinds share) and
 `tth-harness/tests`, which the Runtime OS gate runs on Linux, macOS and
