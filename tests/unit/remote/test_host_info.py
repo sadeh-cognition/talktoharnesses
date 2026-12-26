@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from tth_types.enums import HarnessKind
 
+from talktoharnesses.remote import sandbox_auth
 from talktoharnesses.remote.credential_status import credential_statuses
 from talktoharnesses.remote.host_info import harness_host_infos, kinds_on_platform
 from talktoharnesses.remote.local_splits import LocalSplits
@@ -131,3 +132,72 @@ def test_unsandboxed_credentialed_kinds_emits_no_warning_on_missing_auth_overrid
     assert HarnessKind.CLAUDE in ready
     assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
     assert "provider_config" not in inspect.signature(credential_statuses).parameters
+
+
+def test_unsandboxed_credential_environ_windows_home_precedence_and_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host_home = tmp_path / "real-host-home"
+    host_home.mkdir()
+    monkeypatch.setattr(sandbox_auth.sys, "platform", "win32")
+    monkeypatch.setattr(sandbox_auth.Path, "home", staticmethod(lambda: host_home))
+
+    # (a) USERPROFILE takes precedence over MSYS HOME and strips case-variant home keys.
+    msys_env = {
+        "USERPROFILE": r"C:\Users\ada",
+        "home": "/c/msys/ada",
+        "tth_sandbox_claude_auth_file": str(tmp_path / "ignored.json"),
+    }
+    resolved_userprofile = sandbox_auth.unsandboxed_credential_environ(msys_env)
+    assert resolved_userprofile["HOME"] == r"C:\Users\ada"
+    assert "home" not in resolved_userprofile
+    assert [k for k in resolved_userprofile if k.upper() == "HOME"] == ["HOME"]
+    assert "tth_sandbox_claude_auth_file" not in resolved_userprofile
+
+    # (b) HOMEDRIVE + HOMEPATH is used when USERPROFILE is absent or blank.
+    resolved_drive_path = sandbox_auth.unsandboxed_credential_environ(
+        {
+            "USERPROFILE": "   ",
+            "HOMEDRIVE": "D:",
+            "HOMEPATH": r"\Users\grace",
+            "HOME": "/c/msys/grace",
+        }
+    )
+    assert resolved_drive_path["HOME"] == r"D:\Users\grace"
+
+    resolved_homepath_only = sandbox_auth.unsandboxed_credential_environ(
+        {"homepath": r"\Users\onlypath", "HOME": "/c/msys/other"}
+    )
+    assert resolved_homepath_only["HOME"] == r"\Users\onlypath"
+
+    # (c) Isolated {"HOME": ...} and lowercase {"home": ...} honor environ without Path.home().
+    isolated_home = tmp_path / "isolated-home"
+    resolved_home = sandbox_auth.unsandboxed_credential_environ({"HOME": str(isolated_home)})
+    assert resolved_home == {"HOME": str(isolated_home)}
+
+    resolved_lower_home = sandbox_auth.unsandboxed_credential_environ({"home": str(isolated_home)})
+    assert resolved_lower_home == {"HOME": str(isolated_home)}
+    assert "home" not in resolved_lower_home
+
+    # (d) Empty or blank environ falls back to Path.home().
+    assert sandbox_auth.unsandboxed_credential_environ({}) == {"HOME": str(host_home)}
+    assert sandbox_auth.unsandboxed_credential_environ(
+        {"USERPROFILE": " ", "HOMEPATH": "", "HOME": "  "}
+    )["HOME"] == str(host_home)
+
+
+@pytest.mark.asyncio
+async def test_host_info_and_credentialed_kinds_isolated_on_simulated_win32(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    unrelated_host_home = tmp_path / "empty-host-home"
+    unrelated_host_home.mkdir()
+    monkeypatch.setattr(sandbox_auth.sys, "platform", "win32")
+    monkeypatch.setattr(sandbox_auth.Path, "home", staticmethod(lambda: unrelated_host_home))
+
+    await test_host_info_unsandboxed_ignores_managed_logins_and_sandbox_auth_overrides(
+        tmp_path, monkeypatch
+    )
+    test_unsandboxed_credentialed_kinds_emits_no_warning_on_missing_auth_override(
+        tmp_path / "second", caplog
+    )

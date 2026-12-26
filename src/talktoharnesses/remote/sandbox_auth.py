@@ -45,11 +45,30 @@ _SANDBOX_AUTH_FILE_VARS = frozenset(
 _SANDBOX_AUTH_FILE_VARS_UPPER = frozenset(name.upper() for name in _SANDBOX_AUTH_FILE_VARS)
 
 
+def _windows_home(environ: Mapping[str, str]) -> str:
+    """Resolve the Windows home directory from ``environ`` using CPython
+    ``ntpath.expanduser("~")`` precedence before falling back to ``Path.home()``.
+    """
+    userprofile = env_get(environ, "USERPROFILE")
+    if userprofile and userprofile.strip():
+        return userprofile
+    homepath = env_get(environ, "HOMEPATH")
+    if homepath and homepath.strip():
+        homedrive = env_get(environ, "HOMEDRIVE") or ""
+        return f"{homedrive}{homepath}"
+    home = env_get(environ, "HOME")
+    if home and home.strip():
+        return home
+    return str(Path.home())
+
+
 def unsandboxed_credential_environ(environ: Mapping[str, str]) -> dict[str, str]:
     """Normalize ``environ`` for unsandboxed host credentials.
 
     Strips Docker-only ``TTH_SANDBOX_<KIND>_AUTH_FILE`` overrides and
-    normalizes ``HOME`` on Windows or when blank so local CLIs match.
+    normalizes ``HOME`` on Windows (following ``USERPROFILE``,
+    ``HOMEDRIVE``+``HOMEPATH``, ``HOME``, then ``Path.home()``) or when blank
+    so local CLIs match.
     """
     if sys.platform == "win32":
         normalized = {
@@ -57,13 +76,17 @@ def unsandboxed_credential_environ(environ: Mapping[str, str]) -> dict[str, str]
             for name, value in environ.items()
             if name.upper() not in _SANDBOX_AUTH_FILE_VARS_UPPER
         }
-    else:
-        normalized = {
-            name: value for name, value in environ.items() if name not in _SANDBOX_AUTH_FILE_VARS
-        }
+        resolved_home = _windows_home(normalized)
+        for key in [name for name in normalized if name.upper() == "HOME"]:
+            del normalized[key]
+        normalized["HOME"] = resolved_home
+        return normalized
+
+    normalized = {
+        name: value for name, value in environ.items() if name not in _SANDBOX_AUTH_FILE_VARS
+    }
     home = env_get(normalized, "HOME")
-    if sys.platform == "win32" or not (home and home.strip()):
-        # Windows CLIs look under the profile directory, whatever HOME says.
+    if not (home and home.strip()):
         normalized["HOME"] = str(Path.home())
     return normalized
 
