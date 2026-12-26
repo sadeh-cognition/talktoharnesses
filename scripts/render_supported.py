@@ -79,7 +79,7 @@ def _floor_label(spec: SplitSpec, floor: dict[str, Any]) -> str:
             f"`{floor['runtime_version']}` (exact)"
         )
     if spec.floor_style == "claude_sdk":
-        return f"SDK `{floor['sdk_version']}` + CLI `>= {floor['version']}`"
+        return f"SDK `{floor['sdk_version']}` + CLI `{floor['version']}` (exact)"
     return f"CLI `>= {floor['version']}`"
 
 

@@ -329,8 +329,13 @@ class TurnLifecycle:
             return
         if turn is not None and command in turn.commands:
             turn.commands.discard(command)
-            if turn.held is not None and not turn.commands:
+            if turn.commands:
+                return
+            if turn.held is not None:
                 self._finish_turn(turn.held.result)
+            elif report.never_ran:
+                # Any other end comes with a result, which ends the turn.
+                self.fail("provider_error", f"claude never ran the message ({report.state})")
 
     def _continue_held(self, turn: _ActiveTurn) -> None:
         """The held result closes one native turn of a turn that goes on."""

@@ -3311,11 +3311,16 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `fable`, no longer as `claude-fable-5-2`.
 - The adapter now ends a message on all four terminal states of the CLI's
   schema, adding `discarded` and `refused` to `completed` and `cancelled`; CLI
-  2.1.316 already named them.
-- A test now checks that the floor is the pinned SDK and the CLI it bundles.
+  2.1.316 already named them. The CLI never runs a message in one of those two,
+  so a turn left with no other message and no held result now fails instead of
+  staying active.
+- The probe accepts only the exact pair of SDK and CLI, as Codex's does. Tests
+  check that the floor is the pinned SDK and the CLI it bundles, and that the
+  SDK still has the private stream the adapter reads.
 - The Claude Code gate passed; three newly called routes stay denied and are
   expected denials.
 - Pages: [Testing guidelines](operations/testing-guidelines.md),
   [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
-  [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md)
+  [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md),
+  [Submit turns and stream events](requirements/submit-turns-and-stream-events.md)
   and [Model call capture](interfaces/model-call-capture.md).

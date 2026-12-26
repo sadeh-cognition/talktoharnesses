@@ -69,7 +69,7 @@ are accepted; `latest_verified` is advisory only.
 ## Claude Code
 
 - Adapter version: `2026.8.5`
-- Floor: SDK `0.2.205` + CLI `>= 2.1.358` on linux, win32
+- Floor: SDK `0.2.205` + CLI `2.1.358` (exact) on linux, win32
 - Latest verified: `claude-agent-sdk-0.2.205-bundled-2.1.358` on linux
 - Models and efforts are discovered at probe from the installed CLI.
 - Modes: `default`, `acceptEdits` and `plan`, applied as the CLI's permission mode (`bypassPermissions` is `yolo`).

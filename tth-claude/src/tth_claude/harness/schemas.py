@@ -127,9 +127,10 @@ class ClaudeCommandLifecycle(BaseModel):
 
     ``command_uuid`` is the uuid the message was sent with. The CLI reports
     ``queued``, ``started`` (handed to the model, mid-turn or as a native turn
-    of its own), then exactly one of the states that end the message (see
-    ``ended``). Fields the CLI adds later are ignored: only these two decide
-    anything.
+    of its own) and the states that end the message (see ``ended``). No step is
+    certain: a message may end without having been queued or started, and one
+    whose native turn crashes may never be reported ended. Fields the CLI adds
+    later are ignored: only these two decide anything.
     """
 
     model_config = ConfigDict(extra="ignore", frozen=True)
@@ -140,9 +141,13 @@ class ClaudeCommandLifecycle(BaseModel):
 
     @property
     def ended(self) -> bool:
-        """Whether the CLI is done with the message, in any of the terminal
-        states its schema names (the same in CLI 2.1.316 and 2.1.358)."""
-        return self.state in {"completed", "cancelled", "discarded", "refused"}
+        """Whether the CLI is done with the message."""
+        return self.never_ran or self.state in {"completed", "cancelled"}
+
+    @property
+    def never_ran(self) -> bool:
+        """Whether the CLI dropped the message unrun, so no result follows for it."""
+        return self.state in {"discarded", "refused"}
 
 
 # The steps of the assistant message the model is writing (``stream_event``).

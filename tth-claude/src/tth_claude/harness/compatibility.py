@@ -20,7 +20,6 @@ from tth_claude.shared.compatibility import (
     assert_supported_platform,
     compare_dotted,
     enforce_operation,
-    reject_below_floor,
     validate_floor_document,
 )
 
@@ -77,7 +76,8 @@ def match_release(
     doc = load_claude_compatibility()
     floor = doc.floor
     assert_supported_platform(plat, floor.platforms, harness_label="claude")
-    if sdk_version != floor.sdk_version:
+    # The SDK is pinned and runs only the CLI it bundles: the floor is that exact pair.
+    if sdk_version != floor.sdk_version or cli_version != floor.version:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "unknown claude release",
@@ -85,18 +85,9 @@ def match_release(
                 "sdk_version": sdk_version,
                 "cli_version": cli_version,
                 "floor_sdk_version": floor.sdk_version,
+                "floor_cli_version": floor.version,
             },
         )
-    reject_below_floor(
-        probed=cli_version,
-        floor=floor.version,
-        compare=compare_dotted,
-        harness_label="claude",
-        details={
-            "sdk_version": sdk_version,
-            "cli_version": cli_version,
-        },
-    )
     return ClaudeReleaseRecord(
         id=f"claude-agent-sdk-{sdk_version}-bundled-{cli_version}",
         sdk_version=sdk_version,

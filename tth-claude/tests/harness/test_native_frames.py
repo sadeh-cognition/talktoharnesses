@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 from claude_agent_sdk import ClaudeSDKClient
+from claude_agent_sdk._internal.query import Query
 from tth_types.enums import ErrorCode, ToolOutcome
 from tth_types.errors import DomainError
 from tth_types.events import ToolCompletedPayload, ToolStartedPayload
@@ -373,6 +374,12 @@ def test_a_conversation_reset_fails_the_session_plainly() -> None:
         )
     assert failure.value.code is ErrorCode.PROTOCOL_ERROR
     assert "reset" in failure.value.message
+
+
+def test_the_pinned_sdk_has_the_private_stream() -> None:
+    """The other tests set ``_query`` themselves, so only this one sees the SDK move it."""
+    assert "_query" in vars(ClaudeSDKClient())
+    assert callable(getattr(Query, "receive_messages", None))
 
 
 def test_an_sdk_without_its_private_stream_is_incompatible() -> None:

@@ -39,23 +39,15 @@ def test_load_and_match_release() -> None:
     assert release.capabilities.supports_steer is True
 
 
-def test_newer_cli_above_floor_is_accepted() -> None:
-    release = match_release(
-        sdk_version=_FLOOR.sdk_version,
-        cli_version="2.1.9999",
-        platform="linux",
-    )
-    assert release.cli_version == "2.1.9999"
-
-
-def test_unknown_sdk_fails() -> None:
+@pytest.mark.parametrize(
+    ("sdk_version", "cli_version"),
+    [
+        ("0.0.1", _FLOOR.version),
+        (_FLOOR.sdk_version, "2.1.316"),
+        (_FLOOR.sdk_version, "2.1.9999"),
+    ],
+)
+def test_any_other_pair_fails(sdk_version: str, cli_version: str) -> None:
     with pytest.raises(DomainError) as exc:
-        match_release(sdk_version="0.0.1", cli_version=_FLOOR.version)
-    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-
-
-@pytest.mark.parametrize("cli_version", ["2.1.0", "2.1.88", "2.1.316"])
-def test_cli_below_floor_fails(cli_version: str) -> None:
-    with pytest.raises(DomainError) as exc:
-        match_release(sdk_version=_FLOOR.sdk_version, cli_version=cli_version)
+        match_release(sdk_version=sdk_version, cli_version=cli_version, platform="linux")
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
