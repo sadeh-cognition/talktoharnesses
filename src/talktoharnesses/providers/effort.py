@@ -16,14 +16,15 @@ from talktoharnesses.domain.models import (
 
 
 def advertised_model_id(capabilities: HarnessCapabilities, model: str) -> str:
-    """The advertised model id a configured model names.
+    """The id the harness's model list gives a configured model.
 
-    A Cursor model may carry parameters (``composer-2.5[fast=false]``) that
-    Cursor's model list does not repeat.
+    Cursor's list leaves out a selector's parameters (``composer-2.5[fast=false]``)
+    and names the default model ``auto``.
     """
-    if capabilities.kind is HarnessKind.CURSOR:
-        return model.partition("[")[0].strip()
-    return model
+    if capabilities.kind is not HarnessKind.CURSOR:
+        return model
+    model_id = model.partition("[")[0].strip()
+    return "auto" if model_id == "default" else model_id
 
 
 def _advertised_model(

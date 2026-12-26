@@ -46,6 +46,12 @@ The monolith was split at the `HarnessAdapter` seam in commit `4764402`.
   `acp/text_streams.py` are shared modules. The one module in tth-types that
   is no wire schema is `stream_contract`, a test-time definition of the
   streaming contract the splits' tests check: no service imports it.
+  Since 2026-12-26 the `DomainError` contract includes the constructors of its
+  errors (`incompatible`, `unsupported_setting`, `conflicting_settings`,
+  `process_limit_error`) and `require_offered`, the check that raises
+  `unsupported_setting`, because the proxy and the splits must refuse a value in
+  the same words. This is the only exception: what decides which values a
+  harness offers stays in the splits and the proxy.
   `tth-prime-agent` speaks JSONL rather than ACP JSON-RPC and vendors only the
   frame decoder from the ACP package.
 

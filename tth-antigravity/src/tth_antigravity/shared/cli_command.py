@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
 from tth_types.errors import incompatible
 
+from tth_antigravity.shared.compatibility import assert_supported_platform
 from tth_antigravity.shared.directories import resolve_directory
-from tth_antigravity.shared.paths import naming_executable
+from tth_antigravity.shared.paths import naming_executable, resolve_kind_executable
+
+
+def locate_cli(kind: HarnessKind, platforms: Sequence[str]) -> Path:
+    """``kind``'s CLI, looked for only on a platform it supports: installing it
+    would not help on another."""
+    assert_supported_platform(sys.platform, platforms, harness_label=kind.value)
+    return resolve_kind_executable(kind)
 
 
 async def run_cli(

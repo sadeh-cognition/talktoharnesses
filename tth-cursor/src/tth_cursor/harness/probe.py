@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import sys
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -42,10 +41,8 @@ from tth_cursor.harness.control import (
 from tth_cursor.runtime.handle import ProcessHandle
 from tth_cursor.runtime.spec import ProcessSpec
 from tth_cursor.runtime.supervisor import ProcessSupervisor
-from tth_cursor.shared.cli_command import cli_version, run_cli
-from tth_cursor.shared.compatibility import assert_supported_platform
-from tth_cursor.shared.effort import validate_effort
-from tth_cursor.shared.paths import resolve_kind_executable
+from tth_cursor.shared.cli_command import cli_version, locate_cli, run_cli
+from tth_cursor.shared.effort import advertised_model_id, validate_effort
 
 _EFFORT_WORKER_COUNT = 4
 # The proxy treats these as "the kind's own mode": leave Cursor's session mode alone.
@@ -57,17 +54,6 @@ def requested_cursor_mode(mode: str | None) -> str | None:
     if mode is None or mode in _DEFAULT_MODES:
         return None
     return mode
-
-
-def _advertised_model_id(model: str | None) -> str | None:
-    """The id Cursor's model list gives a configured model, or None when none is configured.
-
-    The list leaves out a selector's parameters and names the default model ``auto``.
-    """
-    if not model:
-        return None
-    model_id = model.partition("[")[0].strip()
-    return "auto" if model_id == "default" else model_id
 
 
 _EffortDiscovery = tuple[
@@ -100,11 +86,7 @@ async def probe_cursor(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, CursorReleaseRecord]:
     """Run ``agent --version``, match compatibility, return capabilities + release."""
-    # Before looking for the CLI: installing it would not help on this platform.
-    assert_supported_platform(
-        sys.platform, load_cursor_compatibility().floor.platforms, harness_label="cursor"
-    )
-    executable = resolve_kind_executable(config.kind)
+    executable = locate_cli(config.kind, load_cursor_compatibility().floor.platforms)
     release = match_release(await cli_version(executable, config.kind))
     output = await run_cli(
         executable,
@@ -136,7 +118,7 @@ async def probe_cursor(
     require_offered(
         config.kind,
         HarnessSetting.MODEL,
-        _advertised_model_id(config.model),
+        advertised_model_id(capabilities, config.model) if config.model else None,
         (model.id for model in models),
     )
     validate_effort(config, capabilities)

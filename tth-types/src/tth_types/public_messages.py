@@ -163,6 +163,10 @@ _EXECUTABLE_REASONS: Final[dict[str, str]] = {
         "install it there or set {variable} to its path"
     ),
     ExecutableReason.NOT_FOUND: "{program} was not found where the harness runs",
+    ExecutableReason.CANNOT_REACH: (
+        "{program} cannot be reached by the user the harness runs as; "
+        "check the permissions of the directories above it"
+    ),
     ExecutableReason.NOT_A_FILE: "{program} is not a regular file",
     ExecutableReason.NOT_EXECUTABLE: "{program} is not executable by the user the harness runs as",
     ExecutableReason.OWNER_MISMATCH: (
@@ -184,7 +188,8 @@ _EXECUTABLE_REASONS: Final[dict[str, str]] = {
 _DIRECTORY_REASONS: Final[dict[str, str]] = {
     DirectoryReason.NOT_A_DIRECTORY: "{directory} is not a directory",
     DirectoryReason.CANNOT_ENTER: (
-        "{directory} cannot be entered by the user the harness runs as; check its permissions"
+        "{directory} cannot be entered by the user the harness runs as; "
+        "check its permissions and those of the directories above it"
     ),
 }
 

@@ -48,7 +48,9 @@ copy, re-sync the others in the same change. The check also requires every
 split to carry `tests/test_streaming_contract.py` and `tests/test_probe_handoff.py`.
 Runtime logic the splits share is vendored this way, never put in `tth-types`,
 which keeps wire schemas and the test-time streaming contract
-(`tth_types.stream_contract`).
+(`tth_types.stream_contract`). The one exception is the `DomainError` contract in
+`tth_types.errors`: the constructors of its errors and `require_offered`, the check
+that raises one of them (see [Split services](../decisions/split-services.md)).
 
 ## Related
 

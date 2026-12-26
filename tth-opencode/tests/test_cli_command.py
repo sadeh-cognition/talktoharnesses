@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
 from tth_types.errors import DomainError
 
 from tth_opencode.shared import cli_command
@@ -32,7 +32,7 @@ async def test_a_cli_command_maps_launch_and_command_failures(
             Path("/missing"),
             "models",
             kind=HarnessKind.OPENCODE,
-            reason="model_discovery_failed",
+            reason=IncompatibleReason.MODEL_DISCOVERY_FAILED,
             working_directory="/tmp",
         )
     assert launch.value.code is ErrorCode.INVALID_EXECUTABLE
@@ -48,7 +48,7 @@ async def test_a_cli_command_maps_launch_and_command_failures(
             Path("/example"),
             "models",
             kind=HarnessKind.OPENCODE,
-            reason="model_discovery_failed",
+            reason=IncompatibleReason.MODEL_DISCOVERY_FAILED,
             working_directory="/tmp",
         )
     assert command.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
@@ -66,7 +66,7 @@ async def test_a_cli_command_preserves_missing_working_directory(
             Path("/example"),
             "models",
             kind=HarnessKind.OPENCODE,
-            reason="model_discovery_failed",
+            reason=IncompatibleReason.MODEL_DISCOVERY_FAILED,
             working_directory=str(tmp_path / "missing"),
         )
     assert exc.value.code is ErrorCode.WORKING_DIRECTORY_NOT_FOUND

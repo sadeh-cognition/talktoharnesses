@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import re
-import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -31,13 +30,9 @@ from tth_opencode.harness.compatibility import (
     match_release,
 )
 from tth_opencode.harness.permissions import AgentRules, PermissionRule
-from tth_opencode.shared.cli_command import cli_version, run_cli
-from tth_opencode.shared.compatibility import assert_supported_platform
+from tth_opencode.shared.cli_command import cli_version, locate_cli, run_cli
+from tth_opencode.shared.directories import resolve_directory
 from tth_opencode.shared.effort import validate_effort
-from tth_opencode.shared.paths import (
-    resolve_directory,
-    resolve_kind_executable,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -83,11 +78,7 @@ def require_advertised_mode(mode: str | None, modes: tuple[HarnessModeInfo, ...]
 async def probe_opencode(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, OpenCodeReleaseRecord, AgentRules]:
-    # Before looking for the CLI: installing it would not help on this platform.
-    assert_supported_platform(
-        sys.platform, load_opencode_compatibility().floor.platforms, harness_label="opencode"
-    )
-    executable = resolve_kind_executable(config.kind)
+    executable = locate_cli(config.kind, load_opencode_compatibility().floor.platforms)
     release = match_release(await cli_version(executable, config.kind))
     # The probe runs before ``opencode serve`` is spawned, so the agent list
     # comes from the CLI. Not concurrently with the model list: on a fresh

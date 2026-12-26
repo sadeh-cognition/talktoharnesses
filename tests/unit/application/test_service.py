@@ -1134,12 +1134,17 @@ async def test_switch_validation_matches_a_cursor_selector_by_its_model_id() -> 
     service, p, _pub = grok_service(_now)
     for kind, model, accepted in (
         (HarnessKind.CURSOR, "composer-2.5[fast=false]", True),
+        # Cursor lists its default model as "auto".
+        (HarnessKind.CURSOR, "default", True),
+        (HarnessKind.CURSOR, "default[]", True),
         (HarnessKind.CURSOR, "composer-3[fast=false]", False),
         # Only Cursor's model ids take parameters.
         (HarnessKind.CODEX, "composer-2.5[fast=false]", False),
     ):
         capabilities = HarnessCapabilities(
-            kind=kind, version="1", models=(HarnessModelInfo(id="composer-2.5"),)
+            kind=kind,
+            version="1",
+            models=(HarnessModelInfo(id="auto"), HarnessModelInfo(id="composer-2.5")),
         )
         config = HarnessConfiguration(kind=kind, working_directory="/ws", model=model)
         harness = await service.create_harness("owner", name=model, configuration=config)

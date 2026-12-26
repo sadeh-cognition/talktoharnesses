@@ -65,7 +65,7 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
 ) -> None:
     monkeypatch.delenv("TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE", raising=False)
     monkeypatch.setenv("PATH", "")
-    monkeypatch.setattr("tth_prime_agent.harness.probe.sys.platform", "darwin")
+    monkeypatch.setattr("tth_prime_agent.shared.cli_command.sys.platform", "darwin")
 
     with pytest.raises(DomainError) as exc:
         await probe_prime_agent(

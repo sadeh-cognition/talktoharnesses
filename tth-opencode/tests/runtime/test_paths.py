@@ -407,6 +407,37 @@ def test_resolve_directory_refuses_one_it_cannot_enter(tmp_path: Path) -> None:
     assert exc.value.details["reason"] == "cannot_enter"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permissions that bind"
+)
+def test_what_a_locked_parent_hides_is_not_called_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    project = home / "project"
+    project.mkdir(parents=True)
+    executable = home / "opencode"
+    executable.write_text("#!/bin/sh\n")
+    executable.chmod(0o755)
+    monkeypatch.setenv("TALKTOHARNESSES_OPENCODE_EXECUTABLE", str(executable))
+    home.chmod(0)
+    try:
+        with pytest.raises(DomainError) as directory:
+            resolve_directory(str(project), error_code=ErrorCode.WORKING_DIRECTORY_NOT_FOUND)
+        with pytest.raises(DomainError) as cli:
+            resolve_kind_executable(HarnessKind.OPENCODE)
+    finally:
+        home.chmod(0o755)
+    assert public_message(directory.value.code, details=directory.value.details) == (
+        "the working directory cannot be entered by the user the harness runs as; "
+        "check its permissions and those of the directories above it"
+    )
+    assert public_message(cli.value.code, details=cli.value.details) == (
+        "the opencode CLI, named by TALKTOHARNESSES_OPENCODE_EXECUTABLE, cannot be reached by "
+        "the user the harness runs as; check the permissions of the directories above it"
+    )
+
+
 def test_a_refused_fork_is_the_process_limit_not_the_cli() -> None:
     with pytest.raises(DomainError) as exc, naming_executable(HarnessKind.OPENCODE):
         raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")

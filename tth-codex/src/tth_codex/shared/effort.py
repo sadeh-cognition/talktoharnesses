@@ -11,6 +11,18 @@ from tth_types.harness import (
 )
 
 
+def advertised_model_id(capabilities: HarnessCapabilities, model: str) -> str:
+    """The id the harness's model list gives a configured model.
+
+    Cursor's list leaves out a selector's parameters (``composer-2.5[fast=false]``)
+    and names the default model ``auto``.
+    """
+    if capabilities.kind is not HarnessKind.CURSOR:
+        return model
+    model_id = model.partition("[")[0].strip()
+    return "auto" if model_id == "default" else model_id
+
+
 def effective_efforts(
     capabilities: HarnessCapabilities,
     model: str | None,
@@ -40,6 +52,5 @@ def _own_efforts(
     """The efforts ``model`` lists itself; None when the harness-wide ones apply to it."""
     if model is None:
         return None
-    if capabilities.kind is HarnessKind.CURSOR:
-        model = model.partition("[")[0].strip()
-    return next((item.efforts for item in capabilities.models if item.id == model), None)
+    model_id = advertised_model_id(capabilities, model)
+    return next((item.efforts for item in capabilities.models if item.id == model_id), None)

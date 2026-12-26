@@ -424,3 +424,16 @@ async def test_a_failed_discovery_is_explained(
         await _discover_models(sdk, "/tmp", None)
     assert exc.value.code is code
     assert expected in public_message(exc.value.code, details=exc.value.details)
+
+
+@pytest.mark.asyncio
+async def test_an_unsupported_platform_is_named_before_a_missing_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)
+    monkeypatch.setattr("tth_claude.harness.probe.sys.platform", "darwin")
+    with pytest.raises(DomainError) as exc:
+        await probe_claude(HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp"))
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "claude is not supported on darwin; supported platforms: linux, win32"
+    )

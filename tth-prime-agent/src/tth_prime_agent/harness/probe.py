@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import sys
-
 from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting, IncompatibleReason
 from tth_types.errors import DomainError, incompatible, require_offered
 from tth_types.harness import (
@@ -17,10 +15,8 @@ from tth_prime_agent.harness.compatibility import (
     load_prime_agent_compatibility,
     match_release,
 )
-from tth_prime_agent.shared.cli_command import cli_version, run_cli
-from tth_prime_agent.shared.compatibility import assert_supported_platform
+from tth_prime_agent.shared.cli_command import cli_version, locate_cli, run_cli
 from tth_prime_agent.shared.effort import validate_effort
-from tth_prime_agent.shared.paths import resolve_kind_executable
 
 
 async def probe_prime_agent(
@@ -28,11 +24,7 @@ async def probe_prime_agent(
 ) -> tuple[HarnessCapabilities, PrimeAgentReleaseRecord]:
     # Thinking is the effort now.
     require_offered(config.kind, HarnessSetting.MODE, config.mode, ())
-    # Before looking for the CLI: installing it would not help on this platform.
-    assert_supported_platform(
-        sys.platform, load_prime_agent_compatibility().floor.platforms, harness_label="prime_agent"
-    )
-    executable = resolve_kind_executable(config.kind)
+    executable = locate_cli(config.kind, load_prime_agent_compatibility().floor.platforms)
     release = match_release(await cli_version(executable, config.kind))
     output = await run_cli(
         executable,

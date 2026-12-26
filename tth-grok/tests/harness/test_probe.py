@@ -80,7 +80,7 @@ async def test_probe_grok_success_and_error_paths(monkeypatch: pytest.MonkeyPatc
     def _resolve_kind(_kind: object) -> Path:
         return executable
 
-    monkeypatch.setattr(probe_mod, "resolve_kind_executable", _resolve_kind)
+    monkeypatch.setattr("tth_grok.shared.cli_command.resolve_kind_executable", _resolve_kind)
 
     async def ok_exec(*_a: object, **_k: object) -> _Proc:
         return _Proc(b"grok 1.0.1 (3cd0d0cbce)")
@@ -176,7 +176,7 @@ async def test_probe_grok_reads_per_model_efforts_and_labels_from_initialize(
     def _resolve_kind(_kind: object) -> Path:
         return executable
 
-    monkeypatch.setattr(probe_mod, "resolve_kind_executable", _resolve_kind)
+    monkeypatch.setattr("tth_grok.shared.cli_command.resolve_kind_executable", _resolve_kind)
 
     async def ok_exec(*_a: object, **_k: object) -> _Proc:
         return _Proc(b"grok 1.0.98 (11c359439e88) [stable]")
@@ -346,7 +346,7 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
 ) -> None:
     monkeypatch.delenv("TALKTOHARNESSES_GROK_EXECUTABLE", raising=False)
     monkeypatch.setenv("PATH", "")
-    monkeypatch.setattr("tth_grok.harness.probe.sys.platform", "darwin")
+    monkeypatch.setattr("tth_grok.shared.cli_command.sys.platform", "darwin")
 
     with pytest.raises(DomainError) as exc:
         await probe_mod.probe_grok(

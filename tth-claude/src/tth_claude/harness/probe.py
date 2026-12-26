@@ -22,9 +22,10 @@ from tth_types.harness import (
 
 from tth_claude.harness.compatibility import (
     ClaudeReleaseRecord,
+    load_claude_compatibility,
     match_release,
 )
-from tth_claude.shared.compatibility import version_unreadable
+from tth_claude.shared.compatibility import assert_supported_platform, version_unreadable
 from tth_claude.shared.effort import validate_effort
 from tth_claude.shared.sdk import sdk_missing
 
@@ -92,6 +93,10 @@ async def probe_claude(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, ClaudeReleaseRecord]:
     """Match installed SDK + CLI identity to a compatibility release."""
+    # Before importing the SDK: installing it would not help on this platform.
+    assert_supported_platform(
+        sys.platform, load_claude_compatibility().floor.platforms, harness_label="claude"
+    )
     sdk = _import_claude_sdk()
     sdk_version = str(getattr(sdk, "__version__", "") or "")
     if not sdk_version:
@@ -102,7 +107,6 @@ async def probe_claude(
         sdk_version=sdk_version,
         cli_version=cli_version,
         cli_source=cli_source,
-        platform=sys.platform,
     )
     models = await _account_models(sdk, config.working_directory)
     capabilities = release.to_harness_capabilities().model_copy(

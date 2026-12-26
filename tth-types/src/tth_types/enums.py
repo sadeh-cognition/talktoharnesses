@@ -254,6 +254,7 @@ class ExecutableReason(StrEnum):
 
     NOT_FOUND_ON_PATH = "not_found_on_path"
     NOT_FOUND = "not_found"
+    CANNOT_REACH = "cannot_reach"
     NOT_A_FILE = "not_a_file"
     NOT_EXECUTABLE = "not_executable"
     OWNER_MISMATCH = "owner_mismatch"

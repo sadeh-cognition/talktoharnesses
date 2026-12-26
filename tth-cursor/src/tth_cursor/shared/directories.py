@@ -14,7 +14,14 @@ def resolve_directory(path: str, *, error_code: ErrorCode) -> Path:
     """Resolve symlinks strictly; require an existing directory. Never create."""
     try:
         resolved = Path(path).resolve(strict=True)
-    except (FileNotFoundError, OSError) as exc:
+    except PermissionError as exc:
+        # A directory above it that cannot be entered.
+        raise DomainError(
+            error_code,
+            f"directory cannot be reached: {path}",
+            details={"reason": DirectoryReason.CANNOT_ENTER, "path": path},
+        ) from exc
+    except OSError as exc:
         raise DomainError(
             error_code,
             f"directory not found: {path}",

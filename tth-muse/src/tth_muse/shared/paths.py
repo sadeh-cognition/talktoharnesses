@@ -85,7 +85,13 @@ def resolve_executable(path: str) -> Path:
     """Resolve executable symlinks; require a regular owned executable file."""
     try:
         resolved = Path(path).resolve(strict=True)
-    except (FileNotFoundError, OSError) as exc:
+    except PermissionError as exc:
+        raise DomainError(
+            ErrorCode.INVALID_EXECUTABLE,
+            f"executable cannot be reached: {path}",
+            details={"reason": ExecutableReason.CANNOT_REACH, "path": path},
+        ) from exc
+    except OSError as exc:
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"executable not found: {path}",

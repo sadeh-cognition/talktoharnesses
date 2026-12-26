@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
-import sys
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -48,10 +47,8 @@ from tth_antigravity.harness.control import (
 from tth_antigravity.runtime.handle import ProcessHandle
 from tth_antigravity.runtime.spec import ProcessSpec
 from tth_antigravity.runtime.supervisor import ProcessSupervisor
-from tth_antigravity.shared.cli_command import cli_version
-from tth_antigravity.shared.compatibility import assert_supported_platform
+from tth_antigravity.shared.cli_command import cli_version, locate_cli
 from tth_antigravity.shared.effort import validate_effort
-from tth_antigravity.shared.paths import resolve_kind_executable
 
 # The proxy treats these as "the kind's own mode": leave agy's session alone.
 _DEFAULT_MODES = frozenset({"", "default"})
@@ -86,11 +83,7 @@ async def probe_antigravity(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, AntigravityReleaseRecord]:
     """Run ``agy --version``, match compatibility, discover models over ACP."""
-    # Before looking for the CLI: installing it would not help on this platform.
-    assert_supported_platform(
-        sys.platform, load_antigravity_compatibility().floor.platforms, harness_label="antigravity"
-    )
-    executable = resolve_kind_executable(config.kind)
+    executable = locate_cli(config.kind, load_antigravity_compatibility().floor.platforms)
     release = match_release(await cli_version(executable, config.kind))
     capabilities = release.to_harness_capabilities()
     discovery = await _cached_discovery(

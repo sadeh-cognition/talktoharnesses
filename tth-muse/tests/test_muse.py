@@ -1268,7 +1268,7 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
 ) -> None:
     monkeypatch.delenv("TALKTOHARNESSES_MUSE_EXECUTABLE", raising=False)
     monkeypatch.setenv("PATH", "")
-    monkeypatch.setattr("tth_muse.harness.probe.sys.platform", "darwin")
+    monkeypatch.setattr("tth_muse.shared.cli_command.sys.platform", "darwin")
 
     with pytest.raises(DomainError) as exc:
         await probe_muse(HarnessConfiguration(kind=HarnessKind.MUSE, working_directory="/tmp"))
@@ -1287,7 +1287,7 @@ async def test_a_cli_that_cannot_be_started_is_named(monkeypatch: pytest.MonkeyP
         raise OSError("Exec format error")
 
     monkeypatch.delenv("TALKTOHARNESSES_MUSE_EXECUTABLE", raising=False)
-    monkeypatch.setattr("tth_muse.harness.probe.resolve_kind_executable", installed)
+    monkeypatch.setattr("tth_muse.shared.cli_command.resolve_kind_executable", installed)
     monkeypatch.setattr("tth_muse.shared.cli_command.asyncio.create_subprocess_exec", cannot_launch)
 
     with pytest.raises(DomainError) as exc:

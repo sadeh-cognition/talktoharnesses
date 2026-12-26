@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import sys
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,13 +14,11 @@ from tth_muse.harness.compatibility import compare_versions, load_muse_compatibi
 from tth_muse.harness.connection import MuseConnection
 from tth_muse.runtime.spec import ProcessSpec
 from tth_muse.runtime.supervisor import ProcessSupervisor
-from tth_muse.shared.cli_command import cli_version
+from tth_muse.shared.cli_command import cli_version, locate_cli
 from tth_muse.shared.compatibility import (
-    assert_supported_platform,
     reject_below_floor,
     version_unreadable,
 )
-from tth_muse.shared.paths import resolve_kind_executable
 
 
 def build_argv(config: HarnessConfiguration) -> tuple[str, ...]:
@@ -44,9 +41,7 @@ async def probe_muse(config: HarnessConfiguration) -> HarnessCapabilities:
     # MSP does not advertise efforts.
     require_offered(HarnessKind.MUSE, HarnessSetting.EFFORT, config.effort, ())
     doc = load_muse_compatibility()
-    # Before looking for the CLI: installing it would not help on this platform.
-    assert_supported_platform(sys.platform, doc.floor.platforms, harness_label="muse")
-    executable = resolve_kind_executable(HarnessKind.MUSE)
+    executable = locate_cli(HarnessKind.MUSE, doc.floor.platforms)
     version, models = await _inspect_host(executable, config)
     require_offered(
         HarnessKind.MUSE, HarnessSetting.MODEL, config.model, (model.id for model in models)

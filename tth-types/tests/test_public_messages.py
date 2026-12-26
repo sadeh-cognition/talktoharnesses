@@ -341,7 +341,8 @@ def test_an_unusable_directory_is_not_called_missing(
 ) -> None:
     details = {"path": "/home/alice/project"}
     assert public_message(code, details={**details, "reason": "cannot_enter"}) == (
-        f"{directory} cannot be entered by the user the harness runs as; check its permissions"
+        f"{directory} cannot be entered by the user the harness runs as; "
+        "check its permissions and those of the directories above it"
     )
     assert public_message(code, details={**details, "reason": "not_a_directory"}) == (
         f"{directory} is not a directory"

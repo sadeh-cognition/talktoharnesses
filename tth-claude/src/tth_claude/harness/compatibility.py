@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from functools import lru_cache
 from importlib import resources
 from typing import Literal
@@ -17,7 +16,6 @@ from tth_claude.shared.compatibility import (
     LatestVerified,
     MatrixMode,
     ReleaseCapabilities,
-    assert_supported_platform,
     compare_dotted,
     enforce_operation,
     reject_below_floor,
@@ -74,12 +72,9 @@ def match_release(
     sdk_version: str,
     cli_version: str,
     cli_source: Literal["bundled", "explicit"] = "bundled",
-    platform: str | None = None,
 ) -> ClaudeReleaseRecord:
-    plat = platform or sys.platform
     doc = load_claude_compatibility()
     floor = doc.floor
-    assert_supported_platform(plat, floor.platforms, harness_label="claude")
     require_version(
         package="claude-agent-sdk",
         installed=sdk_version,

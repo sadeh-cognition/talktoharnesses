@@ -15,7 +15,6 @@ def compatible_release() -> ClaudeReleaseRecord:
         sdk_version=floor.sdk_version,
         cli_version=floor.version,
         cli_source="bundled",
-        platform="linux",
     )
 
 

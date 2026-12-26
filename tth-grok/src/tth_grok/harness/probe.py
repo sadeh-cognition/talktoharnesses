@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,10 +29,8 @@ from tth_grok.harness.compatibility import (
 from tth_grok.harness.control import initialize_grok
 from tth_grok.runtime.spec import ProcessSpec
 from tth_grok.runtime.supervisor import ProcessSupervisor
-from tth_grok.shared.cli_command import cli_version, run_cli
-from tth_grok.shared.compatibility import assert_supported_platform
+from tth_grok.shared.cli_command import cli_version, locate_cli, run_cli
 from tth_grok.shared.effort import validate_effort
-from tth_grok.shared.paths import resolve_kind_executable
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,11 +42,7 @@ class _InitializeProbe:
 
 async def probe_grok(config: HarnessConfiguration) -> tuple[HarnessCapabilities, GrokReleaseRecord]:
     """Run ``grok --version``, match compatibility, return capabilities + release."""
-    # Before looking for the CLI: installing it would not help on this platform.
-    assert_supported_platform(
-        sys.platform, load_grok_compatibility().floor.platforms, harness_label="grok"
-    )
-    executable = resolve_kind_executable(config.kind)
+    executable = locate_cli(config.kind, load_grok_compatibility().floor.platforms)
     release = match_release(await cli_version(executable, config.kind))
     models = _parse_models(
         await run_cli(

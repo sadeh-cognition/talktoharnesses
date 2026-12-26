@@ -156,8 +156,12 @@ def _refuse_connection(request: httpx.Request) -> httpx.Response:
     raise httpx.ConnectError("refused", request=request)
 
 
+def _answer_unavailable(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(503)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("handler", [_refuse_connection, lambda _request: httpx.Response(503)])
+@pytest.mark.parametrize("handler", [_refuse_connection, _answer_unavailable])
 async def test_a_probe_names_a_relay_that_does_not_answer(
     tmp_path: Path, handler: Callable[[httpx.Request], httpx.Response]
 ) -> None:

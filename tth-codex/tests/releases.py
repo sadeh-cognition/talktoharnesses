@@ -11,9 +11,7 @@ from tth_codex.harness.compatibility import (
 
 def compatible_release() -> CodexReleaseRecord:
     floor = load_codex_compatibility().floor
-    return match_release(
-        sdk_version=floor.sdk_version, runtime_version=floor.runtime_version, platform="linux"
-    )
+    return match_release(sdk_version=floor.sdk_version, runtime_version=floor.runtime_version)
 
 
 async def compatible_probe(

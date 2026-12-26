@@ -69,7 +69,7 @@ def _install(
     def resolve(_kind: HarnessKind) -> Path:
         return Path("/usr/local/bin/agy")
 
-    monkeypatch.setattr(probe_mod, "resolve_kind_executable", resolve)
+    monkeypatch.setattr("tth_antigravity.shared.cli_command.resolve_kind_executable", resolve)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
     monkeypatch.setattr(probe_mod, "ProcessSupervisor", _Supervisor)
     return spawned
@@ -400,7 +400,7 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
 ) -> None:
     monkeypatch.delenv("TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE", raising=False)
     monkeypatch.setenv("PATH", "")
-    monkeypatch.setattr("tth_antigravity.harness.probe.sys.platform", "darwin")
+    monkeypatch.setattr("tth_antigravity.shared.cli_command.sys.platform", "darwin")
 
     with pytest.raises(DomainError) as exc:
         await probe_mod.probe_antigravity(

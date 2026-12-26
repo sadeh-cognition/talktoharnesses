@@ -72,10 +72,15 @@ def test_cursor_model_selector_uses_base_model_efforts() -> None:
     capabilities = HarnessCapabilities(
         kind=HarnessKind.CURSOR,
         version="1",
-        models=(HarnessModelInfo(id="gpt-5.6-sol", efforts=efforts),),
+        models=(
+            HarnessModelInfo(id="gpt-5.6-sol", efforts=efforts),
+            HarnessModelInfo(id="auto", efforts=efforts),
+        ),
     )
 
     assert effective_efforts(capabilities, "gpt-5.6-sol[context=1m]") == efforts
+    # Cursor lists its default model as "auto".
+    assert effective_efforts(capabilities, "default") == efforts
     validate_effort(
         HarnessConfiguration(
             kind=HarnessKind.CURSOR,

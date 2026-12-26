@@ -20,9 +20,10 @@ from tth_types.harness import (
 
 from tth_codex.harness.compatibility import (
     CodexReleaseRecord,
+    load_codex_compatibility,
     match_release,
 )
-from tth_codex.shared.compatibility import version_unreadable
+from tth_codex.shared.compatibility import assert_supported_platform, version_unreadable
 from tth_codex.shared.effort import validate_effort
 from tth_codex.shared.sdk import sdk_missing
 
@@ -90,6 +91,10 @@ async def probe_codex(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, CodexReleaseRecord]:
     """Match installed SDK + runtime versions to a compatibility release."""
+    # Before importing the SDK: installing it would not help on this platform.
+    assert_supported_platform(
+        sys.platform, load_codex_compatibility().floor.platforms, harness_label="codex"
+    )
     openai_codex = _import_openai_codex()
     sdk_version = str(getattr(openai_codex, "__version__", "") or "")
     if not sdk_version:
@@ -98,7 +103,6 @@ async def probe_codex(
     release = match_release(
         sdk_version=sdk_version,
         runtime_version=runtime_version,
-        platform=sys.platform,
     )
     models, default_model = await _discover_models(openai_codex, config.working_directory)
     capabilities = release.to_harness_capabilities().model_copy(

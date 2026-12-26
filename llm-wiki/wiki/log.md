@@ -3326,3 +3326,18 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - The proxy and the split images are upgraded together: an older split sends no
   reason, so its errors stay generic.
 - Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).
+
+## [2026-12-26] fix | What a locked parent hides is not called missing, and Cursor's default model has one id
+
+- A CLI or a working directory below a directory the harness's user cannot enter
+  is reported as such instead of "not found".
+- The proxy's harness switch accepts Cursor's `default` model, as the probe does:
+  `advertised_model_id` maps it to `auto` on both sides.
+- Codex and Claude check the platform before they import their SDK, and the six
+  splits with a CLI find it through one `locate_cli`.
+- The user approved (strict review round 07 of
+  `fix/actionable-runtime-probe-errors`, finding 3) one exception to "no runtime
+  logic in `tth-types`": the `DomainError` constructors and `require_offered`.
+- Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Split services](decisions/split-services.md) and
+  [Development guidelines](operations/development-guidelines.md).

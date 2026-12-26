@@ -185,7 +185,7 @@ async def test_start_and_resume_run_on_the_configured_service_tier(
     async def fake_probe(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
 
-        release = match_release(sdk_version="0.169.0", runtime_version="0.169.0", platform="linux")
+        release = match_release(sdk_version="0.169.0", runtime_version="0.169.0")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
@@ -229,7 +229,7 @@ async def test_start_and_every_resume_attempt_carry_the_workspace_grant(
     async def fake_probe(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
 
-        release = match_release(sdk_version="0.169.0", runtime_version="0.169.0", platform="linux")
+        release = match_release(sdk_version="0.169.0", runtime_version="0.169.0")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
@@ -274,7 +274,7 @@ def _tiered_probe(release_caps_models: tuple[HarnessModelInfo, ...]):
     async def fake_probe(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
 
-        release = match_release(sdk_version="0.169.0", runtime_version="0.169.0", platform="linux")
+        release = match_release(sdk_version="0.169.0", runtime_version="0.169.0")
         caps = release.to_harness_capabilities().model_copy(update={"models": release_caps_models})
         return caps, release
 

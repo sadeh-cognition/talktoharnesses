@@ -107,7 +107,7 @@ async def test_probe_cursor_success_and_error_paths(monkeypatch: pytest.MonkeyPa
     def _resolve_kind(_kind: object) -> Path:
         return executable
 
-    monkeypatch.setattr(probe_mod, "resolve_kind_executable", _resolve_kind)
+    monkeypatch.setattr("tth_cursor.shared.cli_command.resolve_kind_executable", _resolve_kind)
 
     async def ok_exec(*_a: object, **_k: object) -> _Proc:
         return _Proc(b"2026.08.04-aaa8809")
@@ -369,7 +369,9 @@ async def test_cursor_effort_discovery_is_single_flight_and_survives_waiter_canc
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executable = Path("/tmp/cursor-agent")
-    monkeypatch.setattr(probe_mod, "resolve_kind_executable", _resolve_to(executable))
+    monkeypatch.setattr(
+        "tth_cursor.shared.cli_command.resolve_kind_executable", _resolve_to(executable)
+    )
 
     async def ok_exec(*_args: object, **_kwargs: object) -> _Proc:
         return _Proc(b"2026.08.04-aaa8809")
@@ -440,7 +442,9 @@ async def test_failed_cursor_effort_discovery_is_not_cached(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executable = Path("/tmp/cursor-agent")
-    monkeypatch.setattr(probe_mod, "resolve_kind_executable", _resolve_to(executable))
+    monkeypatch.setattr(
+        "tth_cursor.shared.cli_command.resolve_kind_executable", _resolve_to(executable)
+    )
 
     async def ok_exec(*_args: object, **_kwargs: object) -> _Proc:
         return _Proc(b"2026.08.04-aaa8809")
@@ -482,7 +486,7 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
 ) -> None:
     monkeypatch.delenv("TALKTOHARNESSES_CURSOR_EXECUTABLE", raising=False)
     monkeypatch.setenv("PATH", "")
-    monkeypatch.setattr("tth_cursor.harness.probe.sys.platform", "darwin")
+    monkeypatch.setattr("tth_cursor.shared.cli_command.sys.platform", "darwin")
 
     with pytest.raises(DomainError) as exc:
         await probe_mod.probe_cursor(

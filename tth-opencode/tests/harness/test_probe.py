@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
 from tth_types.errors import DomainError
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration
 from tth_types.public_messages import public_message
@@ -62,7 +62,7 @@ async def test_probe_opencode_success_and_error_paths(monkeypatch: pytest.Monkey
     def _resolve_kind(_kind: object) -> Path:
         return executable
 
-    monkeypatch.setattr(probe_mod, "resolve_kind_executable", _resolve_kind)
+    monkeypatch.setattr("tth_opencode.shared.cli_command.resolve_kind_executable", _resolve_kind)
 
     async def ok_exec(*_a: object, **_k: object) -> _Proc:
         return _Proc(b"1.2.27")
@@ -213,7 +213,11 @@ def _fake_cli(
         return _Proc(b"1.2.27")
 
     async def run(
-        exe: Path, *args: str, kind: HarnessKind, reason: str, working_directory: str
+        exe: Path,
+        *args: str,
+        kind: HarnessKind,
+        reason: IncompatibleReason | None,
+        working_directory: str,
     ) -> str:
         assert kind is HarnessKind.OPENCODE
         calls.append((exe, args, working_directory))
@@ -223,7 +227,7 @@ def _fake_cli(
             return config
         return 'opencode/big-pickle\n{"name":"Big Pickle"}\n'
 
-    monkeypatch.setattr(probe_mod, "resolve_kind_executable", _resolve_kind)
+    monkeypatch.setattr("tth_opencode.shared.cli_command.resolve_kind_executable", _resolve_kind)
     monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", version_exec)
     monkeypatch.setattr(probe_mod, "run_cli", run)
     return calls
@@ -261,7 +265,11 @@ async def test_probe_names_each_model_provider_from_config_then_the_catalog(
     )
 
     async def run(
-        exe: Path, *args: str, kind: HarnessKind, reason: str, working_directory: str
+        exe: Path,
+        *args: str,
+        kind: HarnessKind,
+        reason: IncompatibleReason | None,
+        working_directory: str,
     ) -> str:
         if args[0] == "models":
             return (
@@ -486,7 +494,7 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
 ) -> None:
     monkeypatch.delenv("TALKTOHARNESSES_OPENCODE_EXECUTABLE", raising=False)
     monkeypatch.setenv("PATH", "")
-    monkeypatch.setattr("tth_opencode.harness.probe.sys.platform", "darwin")
+    monkeypatch.setattr("tth_opencode.shared.cli_command.sys.platform", "darwin")
 
     with pytest.raises(DomainError) as exc:
         await probe_mod.probe_opencode(

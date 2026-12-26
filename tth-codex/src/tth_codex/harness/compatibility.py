@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from functools import lru_cache
 from importlib import resources
 
@@ -16,7 +15,6 @@ from tth_codex.shared.compatibility import (
     LatestVerified,
     MatrixMode,
     ReleaseCapabilities,
-    assert_supported_platform,
     compare_dotted,
     enforce_operation,
     validate_floor_document,
@@ -73,12 +71,9 @@ def match_release(
     *,
     sdk_version: str,
     runtime_version: str,
-    platform: str | None = None,
 ) -> CodexReleaseRecord:
-    plat = platform or sys.platform
     doc = load_codex_compatibility()
     floor = doc.floor
-    assert_supported_platform(plat, floor.platforms, harness_label="codex")
     for package, installed, required in (
         ("openai-codex", sdk_version, floor.sdk_version),
         (floor.runtime_package, runtime_version, floor.runtime_version),
