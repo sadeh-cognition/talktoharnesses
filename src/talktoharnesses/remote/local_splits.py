@@ -299,10 +299,6 @@ class LocalSplits:
             ignore_sandbox_auth_overrides=True,
         )
 
-    def _terminate_active_children(self, children: tuple[subprocess.Popen[bytes], ...]) -> None:
-        for child in children:
-            terminate_process_tree(child, graceful_timeout=3.0)
-
     def _wait_for_inflight_launches(self) -> None:
         with self._state_lock:
             while self._active_launches > 0:
@@ -317,7 +313,12 @@ class LocalSplits:
         # threads cannot bind a new socket or spawn a daemon server thread.
         await asyncio.to_thread(self._provider_relay.stop)
         if active_children:
-            await asyncio.to_thread(self._terminate_active_children, active_children)
+            await asyncio.gather(
+                *(
+                    asyncio.to_thread(terminate_process_tree, child, graceful_timeout=3.0)
+                    for child in active_children
+                )
+            )
         kinds = tuple(set(self._splits) | set(self._locks))
         for kind in kinds:
             split = self._splits.get(kind)
@@ -337,7 +338,6 @@ class LocalSplits:
                     await asyncio.to_thread(self._end, split)
 
         await asyncio.gather(*(_stop_kind(kind) for kind in kinds))
-        await asyncio.to_thread(self._provider_relay.stop)
 
     # ------------------------------------------------------------------
     # Starting

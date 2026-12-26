@@ -7,6 +7,7 @@ reads and refreshes the original host file outside that sandbox.
 from __future__ import annotations
 
 import logging
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,7 @@ from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError, public_message
 
 from talktoharnesses.remote import docker_ops
+from talktoharnesses.remote.local_environment import env_get
 from talktoharnesses.remote.sandbox_specs import HARNESS_SANDBOX_SPECS, AuthFileSpec
 
 logger = logging.getLogger(__name__)
@@ -36,6 +38,34 @@ AUTH_FILE_DEFAULTS: dict[HarnessKind, AuthFileSpec] = {
     for kind, spec in HARNESS_SANDBOX_SPECS.items()
     if spec.auth_file is not None
 }
+
+_SANDBOX_AUTH_FILE_VARS = frozenset(
+    spec.environment_variable for spec in AUTH_FILE_DEFAULTS.values()
+)
+_SANDBOX_AUTH_FILE_VARS_UPPER = frozenset(name.upper() for name in _SANDBOX_AUTH_FILE_VARS)
+
+
+def unsandboxed_credential_environ(environ: Mapping[str, str]) -> dict[str, str]:
+    """Normalize ``environ`` for unsandboxed host credentials.
+
+    Strips Docker-only ``TTH_SANDBOX_<KIND>_AUTH_FILE`` overrides and
+    normalizes ``HOME`` on Windows or when blank so local CLIs match.
+    """
+    if sys.platform == "win32":
+        normalized = {
+            name: value
+            for name, value in environ.items()
+            if name.upper() not in _SANDBOX_AUTH_FILE_VARS_UPPER
+        }
+    else:
+        normalized = {
+            name: value for name, value in environ.items() if name not in _SANDBOX_AUTH_FILE_VARS
+        }
+    home = env_get(normalized, "HOME")
+    if sys.platform == "win32" or not (home and home.strip()):
+        # Windows CLIs look under the profile directory, whatever HOME says.
+        normalized["HOME"] = str(Path.home())
+    return normalized
 
 
 def auth_file_from_env(env: Mapping[str, str], spec: AuthFileSpec) -> str | None:

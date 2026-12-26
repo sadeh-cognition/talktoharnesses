@@ -21,8 +21,12 @@ from tth_types.errors import DomainError, public_message
 
 from talktoharnesses.gateway.credentials import CredentialVault, MissingLogin
 from talktoharnesses.remote.provider_configs import list_provider_statuses
-from talktoharnesses.remote.sandbox import SandboxConfig, unsandboxed_credential_context
-from talktoharnesses.remote.sandbox_auth import AUTH_FILE_DEFAULTS, HostCredentials
+from talktoharnesses.remote.sandbox import SandboxConfig
+from talktoharnesses.remote.sandbox_auth import (
+    AUTH_FILE_DEFAULTS,
+    HostCredentials,
+    unsandboxed_credential_environ,
+)
 
 __all__ = ["credential_statuses"]
 
@@ -49,18 +53,17 @@ def credential_statuses(
     config: SandboxConfig,
     environ: Mapping[str, str],
     *,
-    provider_config: SandboxConfig | None = None,
     ignore_sandbox_auth_overrides: bool = False,
 ) -> tuple[CredentialStatus, ...]:
     """Blocking; every kind's credential under ``environ``, in
     :class:`HarnessKind` order (``HOME`` there locates the default logins)."""
     if ignore_sandbox_auth_overrides:
-        native_config, native_environ = unsandboxed_credential_context(config, environ)
+        native_environ: Mapping[str, str] = unsandboxed_credential_environ(environ)
+        native_config = config.model_copy(update={"auth_files": {}, "login_dir": None})
     else:
         native_config, native_environ = config, environ
-    effective_provider_config = provider_config if provider_config is not None else config
     return tuple(
-        _harness_provider_status(effective_provider_config, environ)
+        _harness_provider_status(config, environ)
         if kind is HarnessKind.HARNESS
         else _status(native_config, kind, native_environ)
         for kind in HarnessKind

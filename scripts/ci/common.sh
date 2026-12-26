@@ -85,7 +85,13 @@ ci_postgres() {
 }
 
 ci_runtime_os() {
-  uv run pytest tests/runtime tests/unit/remote/test_local_splits.py tests/test_provider_relay.py \
+  uv run pytest \
+    tests/runtime \
+    tests/unit/remote/test_local_splits.py \
+    tests/unit/remote/test_local_venv.py \
+    tests/unit/remote/test_host_info.py \
+    tests/unit/remote/test_sandbox_workspace.py \
+    tests/test_provider_relay.py \
     -q --tb=short
   # The process supervisor every CLI harness shares, and the harness that runs commands itself.
   (cd tth-opencode && uv run pytest tests/runtime -q --tb=short)

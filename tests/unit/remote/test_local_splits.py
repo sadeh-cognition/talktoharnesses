@@ -6,12 +6,12 @@ tests need no installation and run on every platform the mode supports.
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -28,18 +28,11 @@ from tth_types.providers import HarnessProviderConfigUpdate
 from tth_types.sandbox import SandboxPolicyRef
 
 from talktoharnesses.domain.models import SplitStreamCursor
-from talktoharnesses.remote import local_environment as environment_mod
 from talktoharnesses.remote import local_splits as local_mod
 from talktoharnesses.remote import local_venv as venv_mod
 from talktoharnesses.remote.adapter import RemoteHarnessAdapter
-from talktoharnesses.remote.host_info import harness_host_infos, kinds_on_platform
-from talktoharnesses.remote.local_environment import find_bash, local_environment
-from talktoharnesses.remote.local_splits import (
-    LOCAL_PROGRAMS,
-    LocalSplits,
-    missing_program,
-    sandbox_backend,
-)
+from talktoharnesses.remote.local_environment import find_bash
+from talktoharnesses.remote.local_splits import LocalSplits
 from talktoharnesses.remote.provider_configs import save_provider_config
 from talktoharnesses.remote.registry import build_remote_adapter_registry, running_adapter
 from talktoharnesses.remote.sandbox import SandboxConfig
@@ -379,29 +372,6 @@ def test_windows_keeps_providers_in_one_place_whatever_home_says(
     assert local_mod._provider_dir({"TTH_LOGIN_DIR": "D:/logins"}, state) == "D:/logins"
 
 
-@pytest.mark.parametrize(
-    ("value", "expected"), [("", "docker"), ("docker", "docker"), (" None ", "none")]
-)
-def test_backend_defaults_to_docker(value: str, expected: str) -> None:
-    assert sandbox_backend({"TTH_SANDBOX_BACKEND": value}) == expected
-    assert sandbox_backend({}) == "docker"
-
-
-def test_an_unknown_backend_is_refused() -> None:
-    with pytest.raises(ValueError, match="TTH_SANDBOX_BACKEND"):
-        sandbox_backend({"TTH_SANDBOX_BACKEND": "off"})
-
-
-def test_the_proxys_virtual_environment_leaves_the_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    own = tmp_path / "venv" / ("Scripts" if sys.platform == "win32" else "bin")
-    monkeypatch.setattr(environment_mod.sys, "prefix", str(tmp_path / "venv"))
-    path = os.pathsep.join((str(own), str(tmp_path)))
-
-    assert local_environment({"PATH": path, "EMPTY": ""}, ("EMPTY",)) == {"PATH": str(tmp_path)}
-
-
 # ----------------------------------------------------------------------
 # Workspace setup
 # ----------------------------------------------------------------------
@@ -466,31 +436,6 @@ async def test_setup_can_be_switched_off(splits: LocalSplits, tmp_path: Path) ->
     assert await splits.prepare_workspace(CLAUDE, str(_project(tmp_path, "exit 1\n"))) is None
 
 
-def test_windows_never_picks_the_bash_on_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """``bash.exe`` on a Windows ``PATH`` is WSL's; Git's sits beside git."""
-    git = tmp_path / "Git" / "cmd" / "git.exe"
-    bash = tmp_path / "Git" / "bin" / "bash.exe"
-    for path in (git, bash):
-        path.parent.mkdir(parents=True)
-        path.touch()
-
-    found: dict[str, str] = {
-        "git": str(git),
-        "bash": "C:/Windows/System32/bash.exe",
-    }
-
-    def which(name: str, path: str | None = None) -> str | None:
-        del path
-        return found.get(name)
-
-    monkeypatch.setattr(environment_mod.sys, "platform", "win32")
-    monkeypatch.setattr(environment_mod.shutil, "which", which)
-
-    assert find_bash({}) == str(bash)
-
-
 def test_an_agents_bash_on_windows_is_gits(
     splits: LocalSplits, environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -536,57 +481,8 @@ async def test_the_registry_drives_every_kind_through_the_local_splits(
         await client.aclose()
 
 
-def test_the_programs_are_the_ones_each_split_resolves() -> None:
-    """A split's own table is the one it runs by; the host only reports it."""
-    root = Path(__file__).resolve().parents[3]
-    found: dict[str, tuple[str, str]] = {}
-    for kind in HarnessKind:
-        package = f"tth_{kind.value}"
-        source = root / package.replace("_", "-") / "src" / package / "shared" / "paths.py"
-        for node in ast.parse(source.read_text(encoding="utf-8")).body:
-            if isinstance(node, ast.AnnAssign) and isinstance(node.value, ast.Dict):
-                for key, value in zip(node.value.keys, node.value.values, strict=True):
-                    assert isinstance(key, ast.Attribute)
-                    found[key.attr] = ast.literal_eval(value)
-    assert found == {kind.name: program for kind, program in LOCAL_PROGRAMS.items()}
-
-
-def test_a_missing_program_is_named(tmp_path: Path) -> None:
-    environ = {"PATH": str(tmp_path)}
-    assert missing_program(CLAUDE, environ) is None, "it brings its own"
-    assert missing_program(HarnessKind.OPENCODE, environ) == "opencode"
-    program = tmp_path / ("opencode.exe" if sys.platform == "win32" else "opencode")
-    program.write_text("")
-    program.chmod(0o755)
-    assert missing_program(HarnessKind.OPENCODE, environ) is None
-    elsewhere = {"TALKTOHARNESSES_OPENCODE_EXECUTABLE": str(tmp_path / "none")}
-    assert missing_program(HarnessKind.OPENCODE, environ | elsewhere) == str(tmp_path / "none")
-
-
-def test_a_login_runs_the_splits_own_module(
-    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    installed: list[HarnessKind] = []
-
-    def fake_install(kind: HarnessKind, **_: object) -> None:
-        installed.append(kind)
-
-    monkeypatch.setattr(venv_mod, "install_split", fake_install)
-
-    command, environment = venv_mod.login_command(
-        CLAUDE, environ=environ | {"SECRET": "x"}, state_dir=tmp_path
-    )
-
-    assert installed == [CLAUDE]
-    assert command[1:] == ["-m", "tth_claude.login"]
-    assert "SECRET" not in environment
-    assert not hasattr(LocalSplits, "login_command")
-    with pytest.raises(DomainError, match="model providers"):
-        venv_mod.login_command(HarnessKind.HARNESS, environ=environ, state_dir=tmp_path)
-
-
 # ----------------------------------------------------------------------
-# Regression tests for policy refusal, concurrency, env isolation, and host_info
+# Regression tests for policy refusal, concurrency, and env isolation
 # ----------------------------------------------------------------------
 
 
@@ -792,55 +688,6 @@ async def test_loopback_provider_relay_uses_injected_environ(
         await local.shutdown()
 
 
-def test_windows_case_insensitive_env_helpers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Stub shutil.which because patching sys.platform="win32" on POSIX causes
-    # stdlib shutil.which to import Windows-only _winapi.
-    seen_paths: list[str | None] = []
-
-    def fake_which(cmd: str, path: str | None = None) -> str | None:
-        seen_paths.append(path)
-        if not path:
-            return None
-        for entry in path.split(os.pathsep):
-            candidate = Path(entry) / cmd
-            if candidate.is_file():
-                return str(candidate)
-        return None
-
-    monkeypatch.setattr(environment_mod.shutil, "which", fake_which)
-    monkeypatch.setattr(venv_mod.shutil, "which", fake_which)
-    monkeypatch.setattr(environment_mod.sys, "platform", "win32")
-    monkeypatch.setattr(venv_mod.sys, "platform", "win32")
-
-    git_bash = tmp_path / "ProgramFiles" / "Git" / "bin" / "bash.exe"
-    git_bash.parent.mkdir(parents=True)
-    git_bash.touch()
-    assert find_bash({"ProgramFiles": str(tmp_path / "ProgramFiles")}) == str(git_bash)
-
-    cli_dir = tmp_path / "cli"
-    cli_dir.mkdir()
-    opencode = cli_dir / "opencode"
-    opencode.touch()
-    opencode.chmod(0o755)
-    assert missing_program(HarnessKind.OPENCODE, {"Path": str(cli_dir)}) is None
-    assert str(cli_dir) in seen_paths
-    assert (
-        missing_program(
-            HarnessKind.OPENCODE,
-            {"talktoharnesses_opencode_executable": str(opencode)},
-        )
-        is None
-    )
-
-    env = local_environment(
-        {"tth_local_env": "my_var", "My_Var": "val", "Path": str(cli_dir)},
-        ("OTHER_KEY",),
-    )
-    assert env["My_Var"] == "val"
-
-
 def test_retrieve_outcome_logs_background_failure(caplog: pytest.LogCaptureFixture) -> None:
     async def boom() -> None:
         raise RuntimeError("prepare failed")
@@ -854,32 +701,6 @@ def test_retrieve_outcome_logs_background_failure(caplog: pytest.LogCaptureFixtu
     caplog.set_level("INFO", logger=local_mod.logger.name)
     asyncio.run(run())
     assert any("local split startup failed" in record.message for record in caplog.records)
-
-
-def test_host_info_introspection(tmp_path: Path) -> None:
-    manifest = tmp_path / "tth-grok" / "src" / "tth_grok" / "data" / "compatibility" / "grok.json"
-    manifest.parent.mkdir(parents=True)
-    manifest.write_text(json.dumps({"floor": {"platforms": ["linux"]}}))
-
-    assert HarnessKind.GROK in kinds_on_platform(
-        [HarnessKind.GROK], sources_dir=tmp_path, platform="linux"
-    )
-    assert HarnessKind.GROK not in kinds_on_platform(
-        [HarnessKind.GROK], sources_dir=tmp_path, platform="win32"
-    )
-
-    infos = harness_host_infos(
-        {"HOME": str(tmp_path), "ANTHROPIC_API_KEY": "sk-test", "PATH": ""},
-        sandboxes=False,
-        sources_dir=tmp_path,
-        platform="linux",
-    )
-    by_kind = {info.kind: info for info in infos}
-    assert by_kind[HarnessKind.CLAUDE].ready is True
-    assert by_kind[HarnessKind.CLAUDE].signs_in is True
-    assert by_kind[HarnessKind.CLAUDE].api_key_variable == "ANTHROPIC_API_KEY"
-    assert by_kind[HarnessKind.HARNESS].signs_in is False
-    assert by_kind[HarnessKind.OPENCODE].missing_program == "opencode"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX process-group grandchild check")
@@ -912,54 +733,48 @@ async def test_shutdown_terminates_workspace_setup_descendants(
     assert _gone(grandchild_pid)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX process-group grandchild check")
-def test_post_registration_exception_in_run_local_setup_terminates_tree(
-    tmp_path: Path, environ: dict[str, str]
+@pytest.mark.asyncio
+async def test_shutdown_terminates_active_children_concurrently_and_stops_relay_once(
+    tmp_path: Path, environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupStarted, run_local_setup
-
-    repo = tmp_path / "repo"
-    (repo / ".tth").mkdir(parents=True)
-    pid_file = tmp_path / "on-started-child.pid"
-    (repo / ".tth" / "setup.sh").write_text(
-        f"{sys.executable} -c 'import time; time.sleep(60)' &\necho $! > {str(pid_file)!r}\nwait\n",
-        encoding="utf-8",
+    local = LocalSplits(
+        SandboxConfig.from_env(environ),
+        environ=environ,
+        state_dir=tmp_path / "local",
     )
-    spawned: list[subprocess.Popen[bytes]] = []
-    exited: list[subprocess.Popen[bytes]] = []
+    child_a = object()
+    child_b = object()
+    local._active_children.update({child_a, child_b})  # type: ignore[arg-type]
 
-    def boom(_started: WorkspaceSetupStarted) -> None:
-        deadline = time.monotonic() + 5.0
-        while not pid_file.exists() or not pid_file.read_text().strip():
-            assert time.monotonic() < deadline
-            time.sleep(0.02)
-        raise RuntimeError("on_started failed")
+    barrier = threading.Barrier(2, timeout=5.0)
+    terminated: list[object] = []
 
-    with pytest.raises(RuntimeError, match="on_started failed"):
-        run_local_setup(
-            state_dir=tmp_path / "local",
-            environ={**environ, "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
-            kind=CLAUDE,
-            working_directory=str(repo),
-            timeout=30.0,
-            on_started=boom,
-            on_spawn=spawned.append,
-            on_exit=exited.append,
-        )
+    def concurrent_terminate(child: object, *, graceful_timeout: float = 0.0) -> None:
+        assert graceful_timeout == 3.0
+        barrier.wait()
+        terminated.append(child)
 
-    assert len(spawned) == 1
-    assert exited == spawned
-    assert spawned[0].poll() is not None
-    grandchild_pid = int(pid_file.read_text().strip())
-    assert _gone(grandchild_pid)
+    relay_stops = 0
+    real_relay_stop = local._provider_relay.stop
+
+    def counting_relay_stop() -> None:
+        nonlocal relay_stops
+        relay_stops += 1
+        real_relay_stop()
+
+    monkeypatch.setattr(local_mod, "terminate_process_tree", concurrent_terminate)
+    monkeypatch.setattr(local._provider_relay, "stop", counting_relay_stop)
+
+    await local.shutdown()
+
+    assert set(terminated) == {child_a, child_b}
+    assert relay_stops == 1
 
 
 @pytest.mark.asyncio
 async def test_shutdown_racing_with_harness_launch_leaves_no_relay_or_process(
     tmp_path: Path, environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import threading
-
     local = LocalSplits(
         SandboxConfig.from_env(environ),
         environ=environ,
@@ -995,8 +810,6 @@ async def test_shutdown_racing_with_harness_launch_leaves_no_relay_or_process(
 
 
 def test_split_running_handles_concurrent_end_without_attribute_error() -> None:
-    import threading
-
     class _DummyProcess:
         def poll(self) -> None:
             return None
@@ -1023,70 +836,3 @@ def test_split_running_handles_concurrent_end_without_attribute_error() -> None:
         thread.join(timeout=5.0)
 
     assert errors == []
-
-
-@pytest.mark.asyncio
-async def test_host_info_unsandboxed_ignores_managed_logins_and_sandbox_auth_overrides(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from talktoharnesses.remote.managed_logins import ManagedLogins
-
-    home = tmp_path / "home"
-    managed = ManagedLogins(home / ".local" / "state" / "talktoharnesses" / "logins").file(
-        HarnessKind.CLAUDE
-    )
-    managed.parent.mkdir(parents=True)
-    managed.write_text(
-        json.dumps({"claudeAiOauth": {"accessToken": "managed-token", "expiresAt": 9999999999999}}),
-        encoding="utf-8",
-    )
-
-    env_managed_only = {"HOME": str(home), "PATH": ""}
-    unsandboxed = {
-        info.kind: info
-        for info in harness_host_infos(
-            env_managed_only, sandboxes=False, sources_dir=tmp_path, platform="linux"
-        )
-    }
-    sandboxed = {
-        info.kind: info
-        for info in harness_host_infos(
-            env_managed_only, sandboxes=True, sources_dir=tmp_path, platform="linux"
-        )
-    }
-    local = LocalSplits(SandboxConfig(), environ=env_managed_only, state_dir=tmp_path / "local")
-    creds = {item.kind: item for item in await local.credentials()}
-
-    assert unsandboxed[HarnessKind.CLAUDE].ready is False
-    assert creds[HarnessKind.CLAUDE].state == "unauthenticated"
-    assert sandboxed[HarnessKind.CLAUDE].ready is True
-
-    # Now add a real local CLI login alongside a nonexistent Docker-only override.
-    local_login = home / ".claude" / ".credentials.json"
-    local_login.parent.mkdir(parents=True)
-    local_login.write_text(
-        json.dumps({"claudeAiOauth": {"accessToken": "local-token", "expiresAt": 9999999999999}}),
-        encoding="utf-8",
-    )
-    env_with_stale_override = {
-        "HOME": str(home),
-        "PATH": "",
-        "TTH_SANDBOX_CLAUDE_AUTH_FILE": str(tmp_path / "nonexistent.json"),
-    }
-    unsandboxed_with_override = {
-        info.kind: info
-        for info in harness_host_infos(
-            env_with_stale_override, sandboxes=False, sources_dir=tmp_path, platform="linux"
-        )
-    }
-    assert unsandboxed_with_override[HarnessKind.CLAUDE].ready is True
-
-    # kinds_on_platform(environ=None) honors TTH_LOCAL_SPLITS_DIR in os.environ.
-    custom_sources = tmp_path / "custom-sources"
-    manifest = (
-        custom_sources / "tth-grok" / "src" / "tth_grok" / "data" / "compatibility" / "grok.json"
-    )
-    manifest.parent.mkdir(parents=True)
-    manifest.write_text(json.dumps({"floor": {"platforms": ["linux"]}}), encoding="utf-8")
-    monkeypatch.setenv("TTH_LOCAL_SPLITS_DIR", str(custom_sources))
-    assert HarnessKind.GROK not in kinds_on_platform([HarnessKind.GROK], platform="win32")

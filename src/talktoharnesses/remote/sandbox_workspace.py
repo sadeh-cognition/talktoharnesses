@@ -582,10 +582,12 @@ def run_local_setup(
 
 def _pump(stream: IO[bytes], feed: Callable[[bytes], None]) -> None:
     """Blocking; hand ``stream`` over in chunks as they arrive."""
-    descriptor = stream.fileno()
-    while chunk := os.read(descriptor, 4096):
-        feed(chunk)
-    stream.close()
+    try:
+        descriptor = stream.fileno()
+        while chunk := os.read(descriptor, 4096):
+            feed(chunk)
+    finally:
+        stream.close()
 
 
 def _optional_str(phase: dict[str, Any] | None, key: str) -> str | None:
