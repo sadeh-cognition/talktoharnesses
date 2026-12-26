@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
 
 from tth_types.enums import ErrorCode
@@ -18,10 +17,10 @@ from tth_prime_agent.harness.compatibility import (
     load_prime_agent_compatibility,
     match_release,
 )
+from tth_prime_agent.shared.cli_command import cli_version, run_cli
 from tth_prime_agent.shared.compatibility import assert_supported_platform
 from tth_prime_agent.shared.effort import validate_effort
-from tth_prime_agent.shared.model_discovery import run_model_command
-from tth_prime_agent.shared.paths import naming_executable, resolve_kind_executable
+from tth_prime_agent.shared.paths import resolve_kind_executable
 
 
 async def probe_prime_agent(
@@ -38,32 +37,13 @@ async def probe_prime_agent(
         sys.platform, load_prime_agent_compatibility().floor.platforms, harness_label="prime_agent"
     )
     executable = resolve_kind_executable(config.kind)
-    with naming_executable(config.kind):
-        process = await asyncio.create_subprocess_exec(
-            str(executable),
-            "--version",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    stdout, stderr = await process.communicate()
-    if process.returncode not in (0, None):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "prime-agent --version failed",
-            details={
-                "reason": "version_command_failed",
-                "harness": config.kind.value,
-                "returncode": process.returncode,
-                "stderr": stderr.decode("utf-8", errors="replace")[:500],
-            },
-        )
-    version_output = stdout if stdout.strip() else stderr
-    release = match_release(version_output.decode("utf-8", errors="replace"))
-    output = await run_model_command(
+    release = match_release(await cli_version(executable, config.kind))
+    output = await run_cli(
         executable,
         "model",
         "list",
         kind=config.kind,
+        reason="model_discovery_failed",
         working_directory=config.working_directory,
     )
     models = _parse_models(output)

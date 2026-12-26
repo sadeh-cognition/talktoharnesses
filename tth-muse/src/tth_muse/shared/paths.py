@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.errors import DomainError, process_limit_reached
 
 _KIND_EXECUTABLES: dict[HarnessKind, tuple[str, str]] = {
     HarnessKind.MUSE: ("muse", "TALKTOHARNESSES_MUSE_EXECUTABLE"),
@@ -34,6 +34,12 @@ def resolve_directory(path: str, *, error_code: ErrorCode) -> Path:
             f"path is not a directory: {path}",
             details={"path": path, "resolved": str(resolved)},
         )
+    if not _effective_access(resolved):
+        raise DomainError(
+            error_code,
+            f"directory cannot be entered: {path}",
+            details={"path": path, "resolved": str(resolved)},
+        )
     return resolved
 
 
@@ -51,7 +57,10 @@ def _program_details(kind: HarnessKind) -> dict[str, str]:
 
 @contextlib.contextmanager
 def naming_executable(kind: HarnessKind) -> Generator[None]:
-    """Name ``kind``'s CLI in what fails inside, whether checking it or starting it."""
+    """Name ``kind``'s CLI in what fails inside, whether checking it or starting it.
+
+    A refused fork is the sandbox's process limit, not a fault of the CLI.
+    """
     try:
         yield
     except DomainError as exc:
@@ -59,6 +68,12 @@ def naming_executable(kind: HarnessKind) -> Generator[None]:
             exc.details.update(_program_details(kind))
         raise
     except OSError as exc:
+        if process_limit_reached(exc):
+            raise DomainError(
+                ErrorCode.SANDBOX_UNAVAILABLE,
+                f"no process left to start the {kind.value} CLI: {exc}",
+                details={"kind": kind.value, "reason": "process_limit_reached"},
+            ) from exc
         raise DomainError(
             ErrorCode.INVALID_EXECUTABLE,
             f"failed to start the {kind.value} CLI: {exc}",
@@ -119,7 +134,7 @@ def resolve_executable(path: str) -> Path:
 
 
 def _effective_access(path: Path) -> bool:
-    """Check execute permission using the credentials used for ownership."""
+    """Check execute (for a directory, enter) permission with the credentials used for ownership."""
     if sys.platform == "win32":
         return os.access(path, os.X_OK)
     try:

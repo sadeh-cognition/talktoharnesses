@@ -24,6 +24,7 @@ from tth_claude.harness.compatibility import (
     ClaudeReleaseRecord,
     match_release,
 )
+from tth_claude.shared.compatibility import sdk_missing
 from tth_claude.shared.effort import validate_effort
 
 # The CLI names an account's newer models (claude-fable-5-2) only from the
@@ -73,11 +74,7 @@ def _import_claude_sdk() -> Any:
     try:
         import claude_agent_sdk
     except ImportError as exc:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "claude-agent-sdk extra is not installed",
-            details={"extra": "claude"},
-        ) from exc
+        raise sdk_missing("claude") from exc
     return claude_agent_sdk
 
 

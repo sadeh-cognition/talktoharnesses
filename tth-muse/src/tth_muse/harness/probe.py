@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 import sys
 from pathlib import Path
@@ -16,8 +15,9 @@ from tth_muse.harness.compatibility import compare_versions, load_muse_compatibi
 from tth_muse.harness.connection import MuseConnection
 from tth_muse.runtime.spec import ProcessSpec
 from tth_muse.runtime.supervisor import ProcessSupervisor
+from tth_muse.shared.cli_command import cli_version
 from tth_muse.shared.compatibility import assert_supported_platform, reject_below_floor
-from tth_muse.shared.paths import naming_executable, resolve_kind_executable
+from tth_muse.shared.paths import resolve_kind_executable
 
 
 def build_argv(config: HarnessConfiguration) -> tuple[str, ...]:
@@ -59,31 +59,7 @@ async def _inspect_host(
     executable: Path, config: HarnessConfiguration
 ) -> tuple[str, tuple[HarnessModelInfo, ...]]:
     """Run ``muse --version`` and read the live ``model/list`` from a host."""
-    with naming_executable(HarnessKind.MUSE):
-        process = await asyncio.create_subprocess_exec(
-            str(executable),
-            "--version",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    try:
-        stdout, stderr = await process.communicate()
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
-    if process.returncode != 0:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "muse --version failed",
-            details={
-                "reason": "version_command_failed",
-                "harness": "muse",
-                "returncode": process.returncode,
-                "stderr": stderr.decode("utf-8", errors="replace")[:500],
-            },
-        )
-    version_stdout = stdout.decode("utf-8", errors="replace")
+    version_stdout = await cli_version(executable, HarnessKind.MUSE)
     match = re.fullmatch(r"Muse Code (\d+\.\d+\.\d+) \(([^)]+)\)\s*", version_stdout)
     if match is None:
         raise DomainError(

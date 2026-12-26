@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.errors import DomainError, public_message
 
 from tth_codex.harness.compatibility import (
     load_codex_compatibility,
@@ -21,7 +20,16 @@ def test_load_and_match_release() -> None:
     assert release.capabilities.supports_steer is True
 
 
-def test_unknown_version_fails() -> None:
+@pytest.mark.parametrize(
+    ("sdk_version", "runtime_version", "package"),
+    [("9.9.9", "9.9.9", "openai-codex"), ("0.169.0", "9.9.9", "openai-codex-cli-bin")],
+)
+def test_another_version_names_the_package_and_the_required_one(
+    sdk_version: str, runtime_version: str, package: str
+) -> None:
     with pytest.raises(DomainError) as exc:
-        match_release(sdk_version="9.9.9", runtime_version="9.9.9")
-    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+        match_release(sdk_version=sdk_version, runtime_version=runtime_version, platform="linux")
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        f"{package} 9.9.9 is installed where the harness runs, but 0.169.0 is required; "
+        "rebuild the harness's image or install that version there"
+    )

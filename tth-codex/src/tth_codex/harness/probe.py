@@ -22,6 +22,7 @@ from tth_codex.harness.compatibility import (
     CodexReleaseRecord,
     match_release,
 )
+from tth_codex.shared.compatibility import sdk_missing
 from tth_codex.shared.effort import validate_effort
 
 logger = logging.getLogger(__name__)
@@ -72,11 +73,7 @@ def _import_openai_codex() -> Any:
     try:
         import openai_codex
     except ImportError as exc:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "openai-codex extra is not installed",
-            details={"extra": "codex"},
-        ) from exc
+        raise sdk_missing("codex") from exc
     return openai_codex
 
 

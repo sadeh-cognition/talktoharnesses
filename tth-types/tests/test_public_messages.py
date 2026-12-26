@@ -129,3 +129,22 @@ def test_failed_model_discovery_names_the_cli_and_the_fix() -> None:
         "the cursor CLI failed to list its models; check that it is signed in and "
         "runs where the harness runs"
     )
+
+
+def test_another_sdk_version_names_both_versions() -> None:
+    details = {
+        "reason": "sdk_version_mismatch",
+        "harness": "codex",
+        "package": "openai-codex",
+        "installed_version": "0.168.0",
+        "required_version": "0.169.0",
+    }
+    assert public_message(ErrorCode.PROVIDER_INCOMPATIBLE, details=details) == (
+        "openai-codex 0.168.0 is installed where the harness runs, but 0.169.0 is required; "
+        "rebuild the harness's image or install that version there"
+    )
+    for name in ("package", "installed_version", "required_version"):
+        message = public_message(
+            ErrorCode.PROVIDER_INCOMPATIBLE, details={**details, name: "sk-live; rm -rf"}
+        )
+        assert message == "provider incompatible"

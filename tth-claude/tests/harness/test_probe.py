@@ -5,16 +5,17 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import sys
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.errors import DomainError, public_message
 from tth_types.harness import HarnessConfiguration
 
 from tth_claude.harness.compatibility import load_claude_compatibility
-from tth_claude.harness.probe import probe_claude
+from tth_claude.harness.probe import _import_claude_sdk, probe_claude
 
 _FLOOR = load_claude_compatibility().floor
 
@@ -384,3 +385,13 @@ def _not_json(*_args: object, **_kwargs: object) -> io.BytesIO:
 
 def _not_a_model_list(*_args: object, **_kwargs: object) -> io.BytesIO:
     return io.BytesIO(b'{"data": "none"}')
+
+
+def test_a_missing_sdk_is_explained(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)
+    with pytest.raises(DomainError) as exc:
+        _import_claude_sdk()
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "the SDK of the claude harness is not installed where the harness runs; "
+        "rebuild the harness's image or install the SDK there"
+    )

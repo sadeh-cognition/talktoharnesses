@@ -46,6 +46,7 @@ from tth_codex.harness.schemas import (
     parse_codex_notification,
     parse_codex_server_request_params,
 )
+from tth_codex.shared.compatibility import sdk_missing
 
 logger = logging.getLogger(__name__)
 
@@ -120,11 +121,7 @@ def _codex_settings(mode: str | None) -> tuple[Any, Any]:
     try:
         from openai_codex import ApprovalMode, Sandbox
     except ImportError as exc:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "openai-codex extra is not installed",
-            details={"extra": "codex"},
-        ) from exc
+        raise sdk_missing("codex") from exc
     sandboxes = {
         "read_only": Sandbox.read_only,
         "workspace_write": Sandbox.workspace_write,
@@ -660,11 +657,7 @@ class CodexAdapter:
                     config_overrides=config_overrides,
                 )
             except ImportError as exc:
-                raise DomainError(
-                    ErrorCode.PROVIDER_INCOMPATIBLE,
-                    "openai-codex extra is not installed",
-                    details={"extra": "codex"},
-                ) from exc
+                raise sdk_missing("codex") from exc
         aenter = getattr(client, "__aenter__", None)
         if callable(aenter):
             entered = aenter()

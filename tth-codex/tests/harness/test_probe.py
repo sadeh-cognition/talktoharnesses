@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 from typing import cast
 
@@ -303,3 +304,13 @@ async def test_discovery_refused_a_process_names_the_sandbox_pids_limit(
     assert exc.value.code is ErrorCode.SANDBOX_UNAVAILABLE
     assert exc.value.details == {"kind": "codex", "reason": "process_limit_reached"}
     assert "pids limit" in public_message(exc.value.code, details=exc.value.details)
+
+
+def test_a_missing_sdk_is_explained(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "openai_codex", None)
+    with pytest.raises(DomainError) as exc:
+        probe_mod._import_openai_codex()
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "the SDK of the codex harness is not installed where the harness runs; "
+        "rebuild the harness's image or install the SDK there"
+    )

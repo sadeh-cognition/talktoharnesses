@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -86,8 +87,8 @@ async def test_probe_grok_success_and_error_paths(monkeypatch: pytest.MonkeyPatc
     async def models(*_a: object, **_k: object) -> str:
         return "Default model: grok-4.5\n\nAvailable models:\n  * grok-4.5 (default)\n"
 
-    monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", ok_exec)
-    monkeypatch.setattr(probe_mod, "run_model_command", models)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", ok_exec)
+    monkeypatch.setattr(probe_mod, "run_cli", models)
 
     async def no_resume(*_args: object) -> probe_mod._InitializeProbe:
         return probe_mod._InitializeProbe(load_session=False)
@@ -107,7 +108,7 @@ async def test_probe_grok_success_and_error_paths(monkeypatch: pytest.MonkeyPatc
     async def boom(*_a: object, **_k: object) -> _Proc:
         raise OSError("cannot exec")
 
-    monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", boom)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", boom)
     with pytest.raises(DomainError) as os_exc:
         await probe_mod.probe_grok(
             HarnessConfiguration(
@@ -120,7 +121,7 @@ async def test_probe_grok_success_and_error_paths(monkeypatch: pytest.MonkeyPatc
     async def bad_rc(*_a: object, **_k: object) -> _Proc:
         return _Proc(b"", returncode=3)
 
-    monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", bad_rc)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", bad_rc)
     with pytest.raises(DomainError) as rc_exc:
         await probe_mod.probe_grok(
             HarnessConfiguration(
@@ -243,8 +244,8 @@ async def test_probe_grok_reads_per_model_efforts_and_labels_from_initialize(
         spawned.append(proc)
         return proc
 
-    monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", ok_exec)
-    monkeypatch.setattr(probe_mod, "run_model_command", models)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", ok_exec)
+    monkeypatch.setattr(probe_mod, "run_cli", models)
     monkeypatch.setattr(
         probe_mod,
         "ProcessSupervisor",

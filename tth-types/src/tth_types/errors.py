@@ -65,7 +65,8 @@ _SAFE_VERSION_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .()_\[\]\-]{0,127}$")
 # Operator-set values a credential or executable message may name.
 _SAFE_KIND = re.compile(r"[a-z][a-z_]{0,31}")
 _SAFE_VARIABLE = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")
-_SAFE_EXECUTABLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# A CLI's command or a package's name.
+_SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _SAFE_PLATFORM = re.compile(r"[a-z0-9_.-]{1,32}")
 # The splits' harness labels: a kind, or a package name such as tth-harness.
 _SAFE_KIND_LABEL = re.compile(r"[a-z][a-z_-]{0,31}")
@@ -165,7 +166,7 @@ _EXECUTABLE_REASONS: Final[dict[str, str]] = {
 }
 
 
-# Fixed vocabulary for a harness CLI that runs but cannot be used. The CLI's own
+# Fixed vocabulary for a harness CLI or SDK that cannot be used. The CLI's own
 # output, which ``details`` may carry, never reaches these messages.
 _INCOMPATIBLE_REASONS: Final[dict[str, str]] = {
     "authentication_required": (
@@ -185,6 +186,14 @@ _INCOMPATIBLE_REASONS: Final[dict[str, str]] = {
     "model_discovery_failed": (
         "the {harness} CLI failed to list its models; check that it is signed in and "
         "runs where the harness runs"
+    ),
+    "agent_discovery_failed": (
+        "the {harness} CLI failed to list its agents; check its configuration and that "
+        "it runs where the harness runs"
+    ),
+    "sdk_missing": (
+        "the SDK of the {harness} harness is not installed where the harness runs; "
+        "rebuild the harness's image or install the SDK there"
     ),
 }
 
@@ -284,7 +293,7 @@ def _executable_message(details: Mapping[str, Any] | None) -> str | None:
     template = _reason_message(_EXECUTABLE_REASONS, details)
     if details is None or template is None:
         return None
-    executable = _safe(_SAFE_EXECUTABLE, details.get("executable"))
+    executable = _safe(_SAFE_NAME, details.get("executable"))
     variable = _safe(_SAFE_VARIABLE, details.get("variable"))
     cli = f"the {executable} CLI" if executable else "the harness executable"
     return template.format(
@@ -320,6 +329,18 @@ def _below_floor_message(details: Mapping[str, Any]) -> str | None:
     return f"{harness} version {probed} is below the minimum supported version {floor}"
 
 
+def _sdk_version_message(details: Mapping[str, Any]) -> str | None:
+    package = _safe(_SAFE_NAME, details.get("package"))
+    installed = _safe(_SAFE_VERSION_VALUE, details.get("installed_version"))
+    required = _safe(_SAFE_VERSION_VALUE, details.get("required_version"))
+    if package is None or installed is None or required is None:
+        return None
+    return (
+        f"{package} {installed} is installed where the harness runs, but {required} is "
+        "required; rebuild the harness's image or install that version there"
+    )
+
+
 def _incompatible_message(details: Mapping[str, Any] | None) -> str | None:
     if details is None:
         return None
@@ -328,6 +349,8 @@ def _incompatible_message(details: Mapping[str, Any] | None) -> str | None:
             return _platform_message(details)
         case "below_floor":
             return _below_floor_message(details)
+        case "sdk_version_mismatch":
+            return _sdk_version_message(details)
         case _:
             template = _reason_message(_INCOMPATIBLE_REASONS, details)
             if template is None:

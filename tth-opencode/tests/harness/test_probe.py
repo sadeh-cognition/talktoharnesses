@@ -77,7 +77,7 @@ async def test_probe_opencode_success_and_error_paths(monkeypatch: pytest.Monkey
         )
 
     monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", ok_exec)
-    monkeypatch.setattr(probe_mod, "run_model_command", run_cmd)
+    monkeypatch.setattr(probe_mod, "run_cli", run_cmd)
     caps, release, _rules = await probe_mod.probe_opencode(
         HarnessConfiguration(
             kind=HarnessKind.OPENCODE,
@@ -202,7 +202,7 @@ def test_an_agent_without_readable_rules_is_refused(output: str) -> None:
 def _fake_cli(
     monkeypatch: pytest.MonkeyPatch, executable: Path, *, config: str = "{}"
 ) -> list[tuple[Path, tuple[str, ...], str]]:
-    """Stub ``--version`` and route ``run_model_command`` by subcommand."""
+    """Stub ``--version`` and route ``run_cli`` by subcommand."""
     calls: list[tuple[Path, tuple[str, ...], str]] = []
 
     def _resolve_kind(_kind: object) -> Path:
@@ -211,7 +211,9 @@ def _fake_cli(
     async def version_exec(*_a: object, **_k: object) -> _Proc:
         return _Proc(b"1.2.27")
 
-    async def run(exe: Path, *args: str, kind: HarnessKind, working_directory: str) -> str:
+    async def run(
+        exe: Path, *args: str, kind: HarnessKind, reason: str, working_directory: str
+    ) -> str:
         assert kind is HarnessKind.OPENCODE
         calls.append((exe, args, working_directory))
         if args == ("agent", "list"):
@@ -222,7 +224,7 @@ def _fake_cli(
 
     monkeypatch.setattr(probe_mod, "resolve_kind_executable", _resolve_kind)
     monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", version_exec)
-    monkeypatch.setattr(probe_mod, "run_model_command", run)
+    monkeypatch.setattr(probe_mod, "run_cli", run)
     return calls
 
 
@@ -257,7 +259,9 @@ async def test_probe_names_each_model_provider_from_config_then_the_catalog(
         config='{"provider": {"lmstudio": {"name": "LM Studio"}, "opencode": {"name": "Zen"}}}',
     )
 
-    async def run(exe: Path, *args: str, kind: HarnessKind, working_directory: str) -> str:
+    async def run(
+        exe: Path, *args: str, kind: HarnessKind, reason: str, working_directory: str
+    ) -> str:
         if args[0] == "models":
             return (
                 'opencode-go/glm-5.3\n{"providerID":"opencode-go","name":"GLM-5.3"}\n'
@@ -266,10 +270,10 @@ async def test_probe_names_each_model_provider_from_config_then_the_catalog(
                 'lmstudio/openai/gpt-oss-20b\n{"name":"GPT OSS 20B"}\n'
                 'ollama/qwen3\n{"providerID":"ollama"}\n'
             )
-        return await cli(exe, *args, kind=kind, working_directory=working_directory)
+        return await cli(exe, *args, kind=kind, reason=reason, working_directory=working_directory)
 
-    cli = probe_mod.run_model_command
-    monkeypatch.setattr(probe_mod, "run_model_command", run)
+    cli = probe_mod.run_cli
+    monkeypatch.setattr(probe_mod, "run_cli", run)
     catalog.write_text(
         '{"opencode": {"name": "OpenCode", "models": {}},'
         ' "opencode-go": {"name": "OpenCode Go", "models": {}}}'
@@ -525,3 +529,30 @@ async def test_a_cli_without_a_usable_version_is_explained(
 
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
     assert public_message(exc.value.code, details=exc.value.details) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in CLI is a shell script")
+async def test_a_failed_agent_list_is_not_called_a_model_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = tmp_path / "cli"
+    cli.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  --version) echo 1.2.27 ;;\n"
+        '  models) echo opencode/big-pickle; echo \'{"name":"Big Pickle"}\' ;;\n'
+        "  debug) echo '{}' ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    cli.chmod(0o755)
+    monkeypatch.setenv("TALKTOHARNESSES_OPENCODE_EXECUTABLE", str(cli))
+
+    with pytest.raises(DomainError) as exc:
+        await _probe(str(tmp_path))
+
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "the opencode CLI failed to list its agents; check its configuration and that "
+        "it runs where the harness runs"
+    )

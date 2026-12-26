@@ -3308,8 +3308,12 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - Splits check the platform before they look for the CLI, and Muse Code reports
   a CLI it cannot start instead of an internal error.
 - A CLI that fails when asked for its version, prints one that cannot be read,
-  or fails to list its models has a reason of its own, and launching a session
-  names the CLI as a probe does.
+  or fails to list its models or agents has a reason of its own, and launching a
+  session names the CLI as a probe does.
+- A Codex or Claude SDK that is missing or has another version than required is
+  named with both versions.
+- A sandbox out of processes and a working directory that cannot be entered are
+  reported as such, not as a CLI that could not be started.
 - The proxy and the split images are upgraded together: an older split sends no
   reason, so its errors stay generic.
 - Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).

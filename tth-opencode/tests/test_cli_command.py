@@ -1,12 +1,15 @@
 """Shared model discovery subprocess behavior."""
 
+import asyncio
+import os
+import sys
 from pathlib import Path
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 
-from tth_opencode.shared import model_discovery as discovery
+from tth_opencode.shared import cli_command
 
 
 class _FailedProcess:
@@ -17,18 +20,19 @@ class _FailedProcess:
 
 
 @pytest.mark.asyncio
-async def test_model_command_maps_launch_and_command_failures(
+async def test_a_cli_command_maps_launch_and_command_failures(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def cannot_launch(*_args: object, **_kwargs: object) -> _FailedProcess:
         raise OSError("cannot exec")
 
-    monkeypatch.setattr(discovery.asyncio, "create_subprocess_exec", cannot_launch)
+    monkeypatch.setattr(cli_command.asyncio, "create_subprocess_exec", cannot_launch)
     with pytest.raises(DomainError) as launch:
-        await discovery.run_model_command(
+        await cli_command.run_cli(
             Path("/missing"),
             "models",
             kind=HarnessKind.OPENCODE,
+            reason="model_discovery_failed",
             working_directory="/tmp",
         )
     assert launch.value.code is ErrorCode.INVALID_EXECUTABLE
@@ -38,12 +42,13 @@ async def test_model_command_maps_launch_and_command_failures(
     async def failed(*_args: object, **_kwargs: object) -> _FailedProcess:
         return _FailedProcess()
 
-    monkeypatch.setattr(discovery.asyncio, "create_subprocess_exec", failed)
+    monkeypatch.setattr(cli_command.asyncio, "create_subprocess_exec", failed)
     with pytest.raises(DomainError) as command:
-        await discovery.run_model_command(
+        await cli_command.run_cli(
             Path("/example"),
             "models",
             kind=HarnessKind.OPENCODE,
+            reason="model_discovery_failed",
             working_directory="/tmp",
         )
     assert command.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
@@ -53,14 +58,36 @@ async def test_model_command_maps_launch_and_command_failures(
 
 
 @pytest.mark.asyncio
-async def test_model_command_preserves_missing_working_directory(
+async def test_a_cli_command_preserves_missing_working_directory(
     tmp_path: Path,
 ) -> None:
     with pytest.raises(DomainError) as exc:
-        await discovery.run_model_command(
+        await cli_command.run_cli(
             Path("/example"),
             "models",
             kind=HarnessKind.OPENCODE,
+            reason="model_discovery_failed",
             working_directory=str(tmp_path / "missing"),
         )
     assert exc.value.code is ErrorCode.WORKING_DIRECTORY_NOT_FOUND
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in CLI is a shell script")
+async def test_a_cancelled_command_leaves_no_process(tmp_path: Path) -> None:
+    pid_file = tmp_path / "pid"
+    cli = tmp_path / "cli"
+    cli.write_text(
+        f"#!/bin/sh\necho $$ > {pid_file}.new; mv {pid_file}.new {pid_file}\nexec sleep 60\n"
+    )
+    cli.chmod(0o755)
+    command = asyncio.create_task(cli_command.cli_version(cli, HarnessKind.OPENCODE))
+    async with asyncio.timeout(10):
+        while not pid_file.exists():
+            await asyncio.sleep(0.01)
+        command.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await command
+
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)

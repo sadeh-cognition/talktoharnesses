@@ -31,11 +31,10 @@ from tth_opencode.harness.compatibility import (
     match_release,
 )
 from tth_opencode.harness.permissions import AgentRules, PermissionRule
+from tth_opencode.shared.cli_command import cli_version, run_cli
 from tth_opencode.shared.compatibility import assert_supported_platform
 from tth_opencode.shared.effort import validate_effort
-from tth_opencode.shared.model_discovery import run_model_command
 from tth_opencode.shared.paths import (
-    naming_executable,
     resolve_directory,
     resolve_kind_executable,
 )
@@ -89,27 +88,7 @@ async def probe_opencode(
         sys.platform, load_opencode_compatibility().floor.platforms, harness_label="opencode"
     )
     executable = resolve_kind_executable(config.kind)
-    with naming_executable(config.kind):
-        proc = await asyncio.create_subprocess_exec(
-            str(executable),
-            "--version",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    stdout_b, stderr_b = await proc.communicate()
-    if proc.returncode not in (0, None):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "opencode --version failed",
-            details={
-                "reason": "version_command_failed",
-                "harness": config.kind.value,
-                "returncode": proc.returncode,
-                "stderr": stderr_b.decode("utf-8", errors="replace")[:500],
-            },
-        )
-    version_stdout = stdout_b.decode("utf-8", errors="replace")
-    release = match_release(version_stdout)
+    release = match_release(await cli_version(executable, config.kind))
     # The probe runs before ``opencode serve`` is spawned, so the agent list
     # comes from the CLI. Not concurrently with the model list: on a fresh
     # home both would create OpenCode's database and one fails mid-migration.
@@ -117,12 +96,13 @@ async def probe_opencode(
     # bundled in the CLI and fetches the live one only for later calls, so the
     # probe advertised models (1.18.19: deepseek-v4-flash) its turns no longer
     # know. A refresh that fails still lists the bundled catalog.
-    output = await run_model_command(
+    output = await run_cli(
         executable,
         "models",
         "--verbose",
         "--refresh",
         kind=config.kind,
+        reason="model_discovery_failed",
         working_directory=config.working_directory,
     )
     models = _parse_models(output)
@@ -144,11 +124,12 @@ async def _project_metadata(executable: Path, *, working_directory: str) -> _Pro
     names the project's config sets."""
     # The model list has created OpenCode's database, so these two can run together.
     agents, configured_names = await asyncio.gather(
-        run_model_command(
+        run_cli(
             executable,
             "agent",
             "list",
             kind=HarnessKind.OPENCODE,
+            reason="agent_discovery_failed",
             working_directory=working_directory,
         ),
         _configured_provider_names(executable, working_directory=working_directory),
@@ -166,11 +147,12 @@ async def _configured_provider_names(executable: Path, *, working_directory: str
     leaves them to the catalog.
     """
     try:
-        output = await run_model_command(
+        output = await run_cli(
             executable,
             "debug",
             "config",
             kind=HarnessKind.OPENCODE,
+            reason="config_unreadable",
             working_directory=working_directory,
         )
         config: object = json.loads(output)

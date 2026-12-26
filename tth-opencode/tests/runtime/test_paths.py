@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ from tth_types.errors import DomainError
 
 from tth_opencode.shared import paths as paths_mod
 from tth_opencode.shared.paths import (
+    naming_executable,
     resolve_directory,
     resolve_executable,
     resolve_kind_executable,
@@ -387,3 +389,21 @@ def test_harness_configuration_rejects_legacy_executable_path() -> None:
         HarnessConfiguration.model_validate_json(
             '{"kind":"grok","working_directory":"/tmp","executable_path":"/old/grok"}'
         )
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permissions that bind"
+)
+def test_resolve_directory_refuses_one_it_cannot_enter(tmp_path: Path) -> None:
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o600)
+    with pytest.raises(DomainError) as exc:
+        resolve_directory(str(locked), error_code=ErrorCode.WORKING_DIRECTORY_NOT_FOUND)
+    assert exc.value.code is ErrorCode.WORKING_DIRECTORY_NOT_FOUND
+
+
+def test_a_refused_fork_is_the_process_limit_not_the_cli() -> None:
+    with pytest.raises(DomainError) as exc, naming_executable(HarnessKind.OPENCODE):
+        raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+    assert exc.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+    assert exc.value.details == {"kind": "opencode", "reason": "process_limit_reached"}

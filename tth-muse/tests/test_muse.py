@@ -1287,7 +1287,7 @@ async def test_a_cli_that_cannot_be_started_is_named(monkeypatch: pytest.MonkeyP
 
     monkeypatch.delenv("TALKTOHARNESSES_MUSE_EXECUTABLE", raising=False)
     monkeypatch.setattr("tth_muse.harness.probe.resolve_kind_executable", installed)
-    monkeypatch.setattr("tth_muse.harness.probe.asyncio.create_subprocess_exec", cannot_launch)
+    monkeypatch.setattr("tth_muse.shared.cli_command.asyncio.create_subprocess_exec", cannot_launch)
 
     with pytest.raises(DomainError) as exc:
         await probe_muse(HarnessConfiguration(kind=HarnessKind.MUSE, working_directory="/tmp"))

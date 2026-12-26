@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import sys
 from collections.abc import Mapping
@@ -31,10 +30,10 @@ from tth_grok.harness.compatibility import (
 from tth_grok.harness.control import initialize_grok
 from tth_grok.runtime.spec import ProcessSpec
 from tth_grok.runtime.supervisor import ProcessSupervisor
+from tth_grok.shared.cli_command import cli_version, run_cli
 from tth_grok.shared.compatibility import assert_supported_platform
 from tth_grok.shared.effort import validate_effort
-from tth_grok.shared.model_discovery import run_model_command
-from tth_grok.shared.paths import naming_executable, resolve_kind_executable
+from tth_grok.shared.paths import resolve_kind_executable
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,32 +50,13 @@ async def probe_grok(config: HarnessConfiguration) -> tuple[HarnessCapabilities,
         sys.platform, load_grok_compatibility().floor.platforms, harness_label="grok"
     )
     executable = resolve_kind_executable(config.kind)
-    with naming_executable(config.kind):
-        proc = await asyncio.create_subprocess_exec(
-            str(executable),
-            "--version",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    stdout_b, stderr_b = await proc.communicate()
-    if proc.returncode not in (0, None):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "grok --version failed",
-            details={
-                "reason": "version_command_failed",
-                "harness": config.kind.value,
-                "returncode": proc.returncode,
-                "stderr": stderr_b.decode("utf-8", errors="replace")[:500],
-            },
-        )
-    version_stdout = stdout_b.decode("utf-8", errors="replace")
-    release = match_release(version_stdout)
+    release = match_release(await cli_version(executable, config.kind))
     models = _parse_models(
-        await run_model_command(
+        await run_cli(
             executable,
             "models",
             kind=config.kind,
+            reason="model_discovery_failed",
             working_directory=config.working_directory,
         )
     )

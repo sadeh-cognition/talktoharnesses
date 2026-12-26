@@ -8,8 +8,7 @@ from functools import lru_cache
 from importlib import resources
 
 from pydantic import BaseModel, ConfigDict, Field
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import HarnessKind
 from tth_types.harness import HarnessCapabilities
 
 from tth_codex.shared.compatibility import (
@@ -20,6 +19,7 @@ from tth_codex.shared.compatibility import (
     assert_supported_platform,
     compare_dotted,
     enforce_operation,
+    require_version,
     validate_floor_document,
 )
 
@@ -79,16 +79,12 @@ def match_release(
     doc = load_codex_compatibility()
     floor = doc.floor
     assert_supported_platform(plat, floor.platforms, harness_label="codex")
-    if sdk_version != floor.sdk_version or runtime_version != floor.runtime_version:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "unknown codex release",
-            details={
-                "sdk_version": sdk_version,
-                "runtime_version": runtime_version,
-                "floor_sdk_version": floor.sdk_version,
-                "floor_runtime_version": floor.runtime_version,
-            },
+    for package, installed, required in (
+        ("openai-codex", sdk_version, floor.sdk_version),
+        (floor.runtime_package, runtime_version, floor.runtime_version),
+    ):
+        require_version(
+            package=package, installed=installed, required=required, harness_label="codex"
         )
     return CodexReleaseRecord(
         id=f"codex-openai-codex-{sdk_version}",

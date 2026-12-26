@@ -173,6 +173,31 @@ def assert_supported_platform(
         )
 
 
+def sdk_missing(harness_label: str) -> DomainError:
+    """The error of a harness whose SDK cannot be imported."""
+    return DomainError(
+        ErrorCode.PROVIDER_INCOMPATIBLE,
+        f"{harness_label} SDK is not installed",
+        details={"reason": "sdk_missing", "harness": harness_label},
+    )
+
+
+def require_version(*, package: str, installed: str, required: str, harness_label: str) -> None:
+    """Fail unless an SDK package pinned to one version has it."""
+    if installed != required:
+        raise DomainError(
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            f"{harness_label} needs {package} {required}, not {installed}",
+            details={
+                "reason": "sdk_version_mismatch",
+                "harness": harness_label,
+                "package": package,
+                "installed_version": installed,
+                "required_version": required,
+            },
+        )
+
+
 def reject_below_floor(
     *,
     probed: str,

@@ -9,8 +9,7 @@ from importlib import resources
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import HarnessKind
 from tth_types.harness import HarnessCapabilities
 
 from tth_claude.shared.compatibility import (
@@ -22,6 +21,7 @@ from tth_claude.shared.compatibility import (
     compare_dotted,
     enforce_operation,
     reject_below_floor,
+    require_version,
     validate_floor_document,
 )
 
@@ -80,17 +80,12 @@ def match_release(
     doc = load_claude_compatibility()
     floor = doc.floor
     assert_supported_platform(plat, floor.platforms, harness_label="claude")
-    if sdk_version != floor.sdk_version:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "unknown claude release",
-            details={
-                "sdk_version": sdk_version,
-                "cli_version": cli_version,
-                "cli_source": cli_source,
-                "floor_sdk_version": floor.sdk_version,
-            },
-        )
+    require_version(
+        package="claude-agent-sdk",
+        installed=sdk_version,
+        required=floor.sdk_version,
+        harness_label="claude",
+    )
     reject_below_floor(
         probed=cli_version,
         floor=floor.version,

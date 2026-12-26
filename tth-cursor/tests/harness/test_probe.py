@@ -118,7 +118,7 @@ async def test_probe_cursor_success_and_error_paths(monkeypatch: pytest.MonkeyPa
         )
 
     monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", ok_exec)
-    monkeypatch.setattr(probe_mod, "run_model_command", models)
+    monkeypatch.setattr(probe_mod, "run_cli", models)
 
     async def efforts(
         _executable: Path,
@@ -361,7 +361,7 @@ async def test_cursor_effort_discovery_is_single_flight_and_survives_waiter_canc
         return output
 
     monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", ok_exec)
-    monkeypatch.setattr(probe_mod, "run_model_command", list_models)
+    monkeypatch.setattr(probe_mod, "run_cli", list_models)
 
     started = asyncio.Event()
     release_discovery = asyncio.Event()
@@ -430,7 +430,7 @@ async def test_failed_cursor_effort_discovery_is_not_cached(
         return "Available models\n\nauto - Auto (default)\n"
 
     monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", ok_exec)
-    monkeypatch.setattr(probe_mod, "run_model_command", list_models)
+    monkeypatch.setattr(probe_mod, "run_cli", list_models)
     attempts = 0
 
     async def discover(

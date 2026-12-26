@@ -48,9 +48,10 @@ from tth_antigravity.harness.control import (
 from tth_antigravity.runtime.handle import ProcessHandle
 from tth_antigravity.runtime.spec import ProcessSpec
 from tth_antigravity.runtime.supervisor import ProcessSupervisor
+from tth_antigravity.shared.cli_command import cli_version
 from tth_antigravity.shared.compatibility import assert_supported_platform
 from tth_antigravity.shared.effort import validate_effort
-from tth_antigravity.shared.paths import naming_executable, resolve_kind_executable
+from tth_antigravity.shared.paths import resolve_kind_executable
 
 # The proxy treats these as "the kind's own mode": leave agy's session alone.
 _DEFAULT_MODES = frozenset({"", "default"})
@@ -90,26 +91,7 @@ async def probe_antigravity(
         sys.platform, load_antigravity_compatibility().floor.platforms, harness_label="antigravity"
     )
     executable = resolve_kind_executable(config.kind)
-    with naming_executable(config.kind):
-        proc = await asyncio.create_subprocess_exec(
-            str(executable),
-            "--version",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    stdout_b, stderr_b = await proc.communicate()
-    if proc.returncode not in (0, None):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "agy --version failed",
-            details={
-                "reason": "version_command_failed",
-                "harness": config.kind.value,
-                "returncode": proc.returncode,
-                "stderr": stderr_b.decode("utf-8", errors="replace")[:500],
-            },
-        )
-    release = match_release(stdout_b.decode("utf-8", errors="replace"))
+    release = match_release(await cli_version(executable, config.kind))
     capabilities = release.to_harness_capabilities()
     discovery = await _cached_discovery(
         (str(executable), release.id, config.working_directory),

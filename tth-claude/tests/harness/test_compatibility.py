@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.errors import DomainError, public_message
 
 from tth_claude.harness.compatibility import (
     load_claude_compatibility,
@@ -37,8 +37,12 @@ def test_newer_cli_above_floor_is_accepted() -> None:
 
 def test_unknown_sdk_fails() -> None:
     with pytest.raises(DomainError) as exc:
-        match_release(sdk_version="0.0.1", cli_version="2.1.316")
+        match_release(sdk_version="0.0.1", cli_version="2.1.316", platform="linux")
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "claude-agent-sdk 0.0.1 is installed where the harness runs, but 0.2.176 is required; "
+        "rebuild the harness's image or install that version there"
+    )
 
 
 @pytest.mark.parametrize("cli_version", ["2.1.0", "2.1.88", "2.1.315"])
