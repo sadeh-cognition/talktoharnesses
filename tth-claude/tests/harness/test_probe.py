@@ -143,20 +143,10 @@ async def test_bundled_cli_probe_success_and_import_edges(
         await probe_claude(HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp"))
     assert missing.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
 
-    def _bundled_fail() -> str:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "unable to determine bundled Claude Code CLI version",
-        )
-
-    monkeypatch.setattr(
-        probe_mod,
-        "_import_claude_sdk",
-        lambda: SimpleNamespace(__version__=_FLOOR.sdk_version),
-    )
-    monkeypatch.setattr(probe_mod, "_bundled_cli_version", _bundled_fail)
-    with pytest.raises(DomainError):
-        await probe_claude(HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp"))
+    monkeypatch.undo()
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk._cli_version", None)
+    with pytest.raises(DomainError) as no_cli_version:
+        probe_mod._bundled_cli_version()
 
     monkeypatch.setattr(
         probe_mod,
@@ -165,7 +155,11 @@ async def test_bundled_cli_probe_success_and_import_edges(
     )
     with pytest.raises(DomainError) as no_ver:
         await probe_claude(HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp"))
-    assert no_ver.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    for unreadable in (no_cli_version, no_ver):
+        assert public_message(unreadable.value.code, details=unreadable.value.details) == (
+            "the installed claude version could not be read; "
+            "install a release that TalkToHarnesses supports"
+        )
 
 
 class _FreshHomeSdk:

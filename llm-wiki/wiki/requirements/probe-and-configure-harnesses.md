@@ -140,10 +140,14 @@ Launching a session checks the CLI again and names it in the same way. A CLI tha
 runs but fails when asked for its version, prints one the split cannot read, or
 fails to list its models or agents is `provider_incompatible` with a reason of its
 own; its output stays in the log. So is a Codex or Claude SDK that is missing or has
-another version than the split is pinned to, and the message names both versions. An
+another version than the split is pinned to, and the message names both versions; one
+whose version is missing reads as a CLI whose version cannot be read. An
 effort, model, mode or service tier the harness does not offer is
 `provider_incompatible` too, and the message names the value and, when they are
-few, the ones to choose from. A model or agent list the split cannot parse still reads "provider incompatible". A
+few, the ones to choose from. Efforts and service tiers depend on the selected
+model, so the message names that model and says that another one may be chosen;
+a Codex turn on a model without the harness's service tier is refused in the same
+way. A failed sign-in names the harness. A model or agent list the split cannot parse still reads "provider incompatible". A
 sandbox with no process left to start the CLI, or to list Claude's models, is `sandbox_unavailable` with
 `process_limit_reached`, and a working directory the harness cannot enter is
 `working_directory_not_found`: neither is a fault of the CLI.
@@ -184,7 +188,7 @@ No gap remains against the documented floor-and-probe contract.
 - `tth-types/src/tth_types/harness.py` (`HarnessProviderInfo`, `HarnessModelInfo.provider`, `HarnessCapabilities.providers` and its provider check)
 - `tth-opencode/src/tth_opencode/harness/probe.py` (`_configured_provider_names`, `_catalog_path`, `_read_catalog_names`)
 - `tth-*/src/tth_*/harness/compatibility.py`
-- `tth-*/src/tth_*/shared/paths.py` (`resolve_kind_executable`, `naming_executable`; the splits that start a CLI), `tth-*/src/tth_*/shared/directories.py` (`resolve_directory`), `tth-*/src/tth_*/shared/compatibility.py` (`assert_supported_platform`, `reject_below_floor`, `version_unreadable`), `shared/sdk.py` of `tth-codex` and `tth-claude` (`require_version`, `sdk_missing`), `tth-*/src/tth_*/shared/cli_command.py` (`run_cli`, `cli_version`), `tth-types/src/tth_types/enums.py` (`ExecutableReason`, `IncompatibleReason`, `HarnessSetting`), `tth-types/src/tth_types/errors.py` (`unsupported_setting`, `process_limit_error`), `tth-types/src/tth_types/public_messages.py` (`public_message`)
+- `tth-*/src/tth_*/shared/paths.py` (`resolve_kind_executable`, `naming_executable`; the splits that start a CLI), `tth-*/src/tth_*/shared/directories.py` (`resolve_directory`), `tth-*/src/tth_*/shared/compatibility.py` (`assert_supported_platform`, `reject_below_floor`, `version_unreadable`), `shared/sdk.py` of `tth-codex` and `tth-claude` (`require_version`, `sdk_missing`), `tth-*/src/tth_*/shared/cli_command.py` (`run_cli`, `cli_version`), `tth-types/src/tth_types/enums.py` (`ExecutableReason`, `IncompatibleReason`, `HarnessSetting`), `tth-types/src/tth_types/errors.py` (`incompatible`, which every explained `provider_incompatible` is made with, `unsupported_setting`, `process_limit_error`), `tth-types/src/tth_types/public_messages.py` (`public_message`)
 - `tth-*/src/tth_*/data/compatibility/*.json`
 - `src/talktoharnesses/django/api/routes.py`
 - `tth-types/src/tth_types/harness.py` (`HarnessServiceTierInfo`, `HarnessModelInfo.service_tiers`, `HarnessModelInfo.default_service_tier`, `HarnessCapabilities.service_tiers`, `HarnessConfiguration.service_tier`), `src/talktoharnesses/providers/effort.py` (`effective_service_tiers`, `validate_service_tier`), `src/talktoharnesses/remote/adapter.py` (`RemoteHarnessAdapter.probe`), `src/talktoharnesses/application/service.py` (`create_harness`, `_validate_switch_target`), `tth-codex/src/tth_codex/harness/probe.py` (`_service_tiers`, `_catalog_default_tier`), `tth-codex/src/tth_codex/harness/adapter.py` (`BrokerAsyncCodex.thread_start`, `thread_resume`, `CodexAdapter._offers_tier`)

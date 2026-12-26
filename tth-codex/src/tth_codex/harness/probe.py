@@ -8,7 +8,7 @@ import sys
 from typing import Any, cast
 
 from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
-from tth_types.errors import DomainError, process_limit_error, process_limit_reached
+from tth_types.errors import DomainError, incompatible, process_limit_error, process_limit_reached
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -22,6 +22,7 @@ from tth_codex.harness.compatibility import (
     CodexReleaseRecord,
     match_release,
 )
+from tth_codex.shared.compatibility import version_unreadable
 from tth_codex.shared.effort import validate_effort
 from tth_codex.shared.sdk import sdk_missing
 
@@ -92,10 +93,7 @@ async def probe_codex(
     openai_codex = _import_openai_codex()
     sdk_version = str(getattr(openai_codex, "__version__", "") or "")
     if not sdk_version:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "openai_codex.__version__ missing",
-        )
+        raise version_unreadable("codex", sdk_version)
     runtime_version = _runtime_version()
     release = match_release(
         sdk_version=sdk_version,
@@ -143,10 +141,10 @@ async def _discover_models(
         raise _discovery_failure(exc) from exc
     data = getattr(response, "data", None)
     if not isinstance(data, list) or not data:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.CODEX,
+            IncompatibleReason.MODEL_DISCOVERY_FAILED,
             "Codex advertised no models",
-            details={"reason": IncompatibleReason.MODEL_DISCOVERY_FAILED, "harness": "codex"},
         )
     models: list[HarnessModelInfo] = []
     default_model: HarnessModelInfo | None = None

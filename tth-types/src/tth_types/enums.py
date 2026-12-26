@@ -274,16 +274,15 @@ class IncompatibleReason(StrEnum):
     VERSION_UNREADABLE = "version_unreadable"
     MODEL_DISCOVERY_FAILED = "model_discovery_failed"
     AGENT_DISCOVERY_FAILED = "agent_discovery_failed"
-    CONFIG_UNREADABLE = "config_unreadable"
     SDK_MISSING = "sdk_missing"
     SDK_VERSION_MISMATCH = "sdk_version_mismatch"
     UNSUPPORTED_SETTING = "unsupported_setting"
 
 
 class HarnessSetting(StrEnum):
-    """A harness configuration value the harness itself must offer, as messages name it."""
+    """A ``HarnessConfiguration`` field whose value the harness itself must offer."""
 
     EFFORT = "effort"
     MODE = "mode"
     MODEL = "model"
-    SERVICE_TIER = "service tier"
+    SERVICE_TIER = "service_tier"

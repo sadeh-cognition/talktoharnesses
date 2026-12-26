@@ -11,7 +11,7 @@ import urllib.request
 from typing import Any, Literal, cast
 
 from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
-from tth_types.errors import DomainError, process_limit_error, process_limit_reached
+from tth_types.errors import DomainError, incompatible, process_limit_error, process_limit_reached
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -24,6 +24,7 @@ from tth_claude.harness.compatibility import (
     ClaudeReleaseRecord,
     match_release,
 )
+from tth_claude.shared.compatibility import version_unreadable
 from tth_claude.shared.effort import validate_effort
 from tth_claude.shared.sdk import sdk_missing
 
@@ -84,10 +85,7 @@ def _bundled_cli_version() -> str:
 
         return str(__cli_version__)
     except Exception as exc:  # noqa: BLE001
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "unable to determine bundled Claude Code CLI version",
-        ) from exc
+        raise version_unreadable("claude", f"no bundled CLI version: {exc}") from exc
 
 
 async def probe_claude(
@@ -97,10 +95,7 @@ async def probe_claude(
     sdk = _import_claude_sdk()
     sdk_version = str(getattr(sdk, "__version__", "") or "")
     if not sdk_version:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "claude_agent_sdk.__version__ missing",
-        )
+        raise version_unreadable("claude", sdk_version)
     cli_source: Literal["bundled", "explicit"] = "bundled"
     cli_version = _bundled_cli_version()
     release = match_release(
@@ -156,17 +151,6 @@ def _names_catalog_model(models: tuple[HarnessModelInfo, ...]) -> bool:
     return any(model.id.startswith("claude-") for model in models)
 
 
-def _discovery_failed(message: str) -> DomainError:
-    return DomainError(
-        ErrorCode.PROVIDER_INCOMPATIBLE,
-        message,
-        details={
-            "reason": IncompatibleReason.MODEL_DISCOVERY_FAILED,
-            "harness": HarnessKind.CLAUDE.value,
-        },
-    )
-
-
 async def _discover_models(
     sdk: Any, working_directory: str, cli_path: str | None, *, keep_running: float = 0.0
 ) -> tuple[tuple[HarnessModelInfo, ...], frozenset[str]]:
@@ -185,12 +169,20 @@ async def _discover_models(
         message = f"Claude model discovery failed: {type(exc).__name__}: {exc}"
         if process_limit_reached(exc):
             raise process_limit_error(HarnessKind.CLAUDE, message) from exc
-        raise _discovery_failed(message) from exc
-    if not isinstance(server_info, dict):
-        raise _discovery_failed("Claude advertised no models")
-    raw_models = cast(dict[object, object], server_info).get("models")
+        raise incompatible(
+            HarnessKind.CLAUDE, IncompatibleReason.MODEL_DISCOVERY_FAILED, message
+        ) from exc
+    raw_models = (
+        cast(dict[object, object], server_info).get("models")
+        if isinstance(server_info, dict)
+        else None
+    )
     if not isinstance(raw_models, list) or not raw_models:
-        raise _discovery_failed("Claude advertised no models")
+        raise incompatible(
+            HarnessKind.CLAUDE,
+            IncompatibleReason.MODEL_DISCOVERY_FAILED,
+            "Claude advertised no models",
+        )
     models: list[HarnessModelInfo] = []
     # The listed model each entry resolves to, by position in ``models``.
     resolved: list[str | None] = []

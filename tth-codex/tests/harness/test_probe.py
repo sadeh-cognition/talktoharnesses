@@ -235,6 +235,7 @@ async def test_probe_missing_version_fails(monkeypatch: pytest.MonkeyPatch) -> N
             HarnessConfiguration(kind=HarnessKind.CODEX, working_directory="/tmp")
         )
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert exc.value.details["reason"] == "version_unreadable"
 
 
 def test_runtime_version_falls_back_to_the_openai_codex_package(

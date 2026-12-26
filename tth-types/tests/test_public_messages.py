@@ -11,7 +11,7 @@ from tth_types.enums import (
     HarnessSetting,
     IncompatibleReason,
 )
-from tth_types.errors import unsupported_setting
+from tth_types.errors import incompatible, unsupported_setting
 from tth_types.public_messages import (
     _EXECUTABLE_REASONS,
     _INCOMPATIBLE_REASONS,
@@ -138,7 +138,7 @@ def test_an_incompatible_cli_is_explained_without_its_output(reason: str) -> Non
     details = {
         "reason": reason,
         "stderr": "sk-live",
-        "version_stdout": "sk-live",
+        "version_output": "sk-live",
         "platform": "win32",
         "supported_platforms": ["linux"],
         "probed_version": "1.0",
@@ -148,6 +148,7 @@ def test_an_incompatible_cli_is_explained_without_its_output(reason: str) -> Non
         "required_version": "2.0",
         "setting": "effort",
         "value": "sk-live; rm -rf",
+        "model": "sk-live; rm -rf",
     }
     for harness in ("cursor", "sk-live; rm -rf"):
         message = public_message(
@@ -156,6 +157,28 @@ def test_an_incompatible_cli_is_explained_without_its_output(reason: str) -> Non
         assert message != "provider incompatible"
         assert "sk-live" not in message
         assert "{" not in message
+
+
+@pytest.mark.parametrize("reason", ["authentication_required", "authentication_failed"])
+def test_a_failed_sign_in_names_the_harness(reason: str) -> None:
+    error = incompatible(HarnessKind.GROK, IncompatibleReason(reason), "sk-live")
+    assert public_message(error.code, details=error.details) == (
+        "authentication of grok failed; refresh the provider credentials on the "
+        "TalkToHarnesses host"
+    )
+
+
+def test_an_incompatible_error_always_carries_its_harness_and_reason() -> None:
+    error = incompatible(
+        HarnessKind.GROK, IncompatibleReason.BELOW_FLOOR, "old", **{"harness": "x", "message": "y"}
+    )
+    assert error.details == {
+        "harness": "grok",
+        "reason": IncompatibleReason.BELOW_FLOOR,
+        "message": "y",
+    }
+    unexplained = incompatible(HarnessKind.GROK, None, "handled by the split")
+    assert public_message(unexplained.code, details=unexplained.details) == "provider incompatible"
 
 
 def test_failed_model_discovery_names_the_cli_and_the_fix() -> None:
@@ -221,4 +244,40 @@ def test_a_refused_setting_names_it_and_what_to_choose(
 ) -> None:
     error = unsupported_setting(HarnessKind.CODEX, setting, value, supported=supported)
     assert error.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert public_message(error.code, details=error.details) == expected
+
+
+@pytest.mark.parametrize(
+    ("setting", "value", "supported", "model", "expected"),
+    [
+        (
+            HarnessSetting.EFFORT,
+            "xhigh",
+            ["low"],
+            "gpt-mini",
+            'codex does not offer the effort "xhigh" for the model "gpt-mini"; '
+            "choose one of: low, or choose another model",
+        ),
+        (
+            HarnessSetting.SERVICE_TIER,
+            "priority",
+            [],
+            "gpt-mini",
+            'codex does not offer the service tier "priority" for the model "gpt-mini"; '
+            "leave the service tier unset, or choose another model",
+        ),
+        (
+            HarnessSetting.EFFORT,
+            "xhigh",
+            ["low"],
+            "/home/alice; rm -rf",
+            'codex does not offer the effort "xhigh" for the selected model; '
+            "choose one of: low, or choose another model",
+        ),
+    ],
+)
+def test_a_setting_the_model_does_not_offer_names_the_model(
+    setting: HarnessSetting, value: str, supported: list[str], model: str, expected: str
+) -> None:
+    error = unsupported_setting(HarnessKind.CODEX, setting, value, supported=supported, model=model)
     assert public_message(error.code, details=error.details) == expected

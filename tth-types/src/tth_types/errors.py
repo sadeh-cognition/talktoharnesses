@@ -68,25 +68,45 @@ def process_limit_error(kind: HarnessKind, message: str) -> DomainError:
     )
 
 
+def incompatible(
+    harness: str,
+    reason: IncompatibleReason | None,
+    message: str,
+    /,
+    **details: object,
+) -> DomainError:
+    """The error of a harness that cannot be used for ``reason``.
+
+    ``harness`` is its kind, or the package's name for one without a kind.
+    ``public_message`` words the reason from ``details``; ``None`` is for a
+    failure the split handles itself, so no client is shown it.
+    """
+    return DomainError(
+        ErrorCode.PROVIDER_INCOMPATIBLE,
+        message,
+        details={**details, "reason": reason, "harness": str(harness)},
+    )
+
+
 def unsupported_setting(
     kind: HarnessKind,
     setting: HarnessSetting,
     value: str | None,
     *,
     supported: Iterable[str],
+    model: str | None = None,
 ) -> DomainError:
     """The error of a configured value the harness does not offer.
 
-    ``supported`` is what it does offer; nothing means the setting must stay unset.
+    ``supported`` is what it does offer; nothing means the setting must stay
+    unset. ``model`` is the selected model when the offer depends on it.
     """
-    return DomainError(
-        ErrorCode.PROVIDER_INCOMPATIBLE,
+    return incompatible(
+        kind,
+        IncompatibleReason.UNSUPPORTED_SETTING,
         f"{kind.value} does not support the requested {setting}",
-        details={
-            "reason": IncompatibleReason.UNSUPPORTED_SETTING,
-            "harness": kind.value,
-            "setting": setting,
-            "value": value,
-            "supported": list(supported),
-        },
+        setting=setting,
+        value=value,
+        supported=list(supported),
+        model=model,
     )

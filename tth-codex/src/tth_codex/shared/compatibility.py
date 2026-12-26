@@ -8,7 +8,7 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 from tth_types.enums import ErrorCode, IncompatibleReason
-from tth_types.errors import DomainError
+from tth_types.errors import DomainError, incompatible
 from tth_types.harness import VersionAdvisory
 
 _COMPAT = ConfigDict(extra="forbid", frozen=True)
@@ -161,28 +161,22 @@ def assert_supported_platform(
 ) -> None:
     """Reject unknown or unpublished platforms."""
     if platform not in platforms:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            harness_label,
+            IncompatibleReason.UNSUPPORTED_PLATFORM,
             f"{harness_label} release not supported on this platform",
-            details={
-                "reason": IncompatibleReason.UNSUPPORTED_PLATFORM,
-                "harness": harness_label,
-                "platform": platform,
-                "supported_platforms": list(platforms),
-            },
+            platform=platform,
+            supported_platforms=list(platforms),
         )
 
 
 def version_unreadable(harness_label: str, output: str) -> DomainError:
-    """The error of a version the CLI prints in a form the split cannot read."""
-    return DomainError(
-        ErrorCode.PROVIDER_INCOMPATIBLE,
-        f"malformed {harness_label} version output",
-        details={
-            "reason": IncompatibleReason.VERSION_UNREADABLE,
-            "harness": harness_label,
-            "version_stdout": output[:200],
-        },
+    """The error of a CLI or SDK whose version is missing or in a form the split cannot read."""
+    return incompatible(
+        harness_label,
+        IncompatibleReason.VERSION_UNREADABLE,
+        f"missing or malformed {harness_label} version",
+        version_output=output[:200],
     )
 
 
@@ -199,16 +193,11 @@ def reject_below_floor(
     if versus is None:
         raise version_unreadable(harness_label, probed)
     if versus < 0:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            harness_label,
+            IncompatibleReason.BELOW_FLOOR,
             f"{harness_label} release is below the compatibility floor",
-            details={
-                **details,
-                "reason": IncompatibleReason.BELOW_FLOOR,
-                "harness": harness_label,
-                "floor_version": floor,
-                "probed_version": probed,
-            },
+            **{**details, "floor_version": floor, "probed_version": probed},
         )
 
 

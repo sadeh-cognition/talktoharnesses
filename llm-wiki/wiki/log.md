@@ -3315,7 +3315,9 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - A sandbox out of processes and a working directory that cannot be entered are
   reported as such, not as a CLI that could not be started.
 - An effort, model, mode or service tier the harness does not offer is named with
-  the ones to choose from, and a failed Claude model listing says so.
+  the ones to choose from, and with the selected model when the offer depends on
+  it; a failed Claude model listing says so.
+- A failed sign-in names the harness: "authentication of grok failed; …".
 - The proxy and the split images are upgraded together: an older split sends no
   reason, so its errors stay generic.
 - Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).

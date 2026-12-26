@@ -6,7 +6,7 @@ import asyncio
 from pathlib import Path
 
 from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
-from tth_types.errors import DomainError
+from tth_types.errors import incompatible
 
 from tth_grok.shared.directories import resolve_directory
 from tth_grok.shared.paths import naming_executable
@@ -16,14 +16,14 @@ async def run_cli(
     executable: Path,
     *args: str,
     kind: HarnessKind,
-    reason: IncompatibleReason,
+    reason: IncompatibleReason | None,
     working_directory: str | None = None,
 ) -> str:
     """The output of ``executable *args``.
 
     A command that exits with an error is ``provider_incompatible`` for
-    ``reason``, which ``public_message`` words. A cancelled call leaves no
-    process behind.
+    ``reason``, which ``public_message`` words; ``None`` when the caller does
+    without the output. A cancelled call leaves no process behind.
     """
     cwd = (
         None
@@ -45,15 +45,12 @@ async def run_cli(
             process.kill()
             await process.wait()
     if process.returncode != 0:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            kind,
+            reason,
             f"{kind.value} CLI failed: {' '.join(args)}",
-            details={
-                "reason": reason,
-                "harness": kind.value,
-                "returncode": process.returncode,
-                "stderr": stderr.decode("utf-8", errors="replace")[:500],
-            },
+            returncode=process.returncode,
+            stderr=stderr.decode("utf-8", errors="replace")[:500],
         )
     # Some CLIs (prime-agent) print to stderr when not attached to a TTY.
     output = stdout if stdout.strip() else stderr

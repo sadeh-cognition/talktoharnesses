@@ -45,6 +45,7 @@ from tth_types.harness import (
     LaunchSnapshot,
     WorkspaceGrant,
 )
+from tth_types.public_messages import public_message
 
 from tests.harness.fakes import FakeCodex, harness_config
 from tests.releases import launch_snapshot
@@ -307,7 +308,10 @@ async def test_a_turn_model_without_the_threads_tier_is_refused_up_front(
     with pytest.raises(DomainError) as exc:
         await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi", model="gpt-plain"))
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"model": "gpt-plain", "service_tier": "priority"}
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        'codex does not offer the service tier "priority" for the model "gpt-plain"; '
+        "leave the service tier unset, or choose another model"
+    )
     assert not FakeCodex.instances[0].threads[0].handles
     # A model the probe did not list is left to Codex.
     await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi", model="gpt-unlisted"))

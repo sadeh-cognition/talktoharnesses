@@ -15,7 +15,7 @@ from typing import cast
 
 from pydantic import TypeAdapter
 from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting, IncompatibleReason
-from tth_types.errors import DomainError, unsupported_setting
+from tth_types.errors import DomainError, incompatible, unsupported_setting
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -153,7 +153,7 @@ async def _configured_provider_names(executable: Path, *, working_directory: str
             "debug",
             "config",
             kind=HarnessKind.OPENCODE,
-            reason=IncompatibleReason.CONFIG_UNREADABLE,
+            reason=None,
             working_directory=working_directory,
         )
         config: object = json.loads(output)
@@ -298,10 +298,10 @@ def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:
             )
         )
     if not models:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.OPENCODE,
+            IncompatibleReason.MODEL_DISCOVERY_FAILED,
             "OpenCode advertised no models",
-            details={"reason": IncompatibleReason.MODEL_DISCOVERY_FAILED, "harness": "opencode"},
         )
     return tuple(models)
 

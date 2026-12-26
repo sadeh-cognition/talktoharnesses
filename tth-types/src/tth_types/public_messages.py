@@ -292,36 +292,45 @@ def _sdk_version_message(details: Mapping[str, Any]) -> str | None:
 
 
 def _setting_message(details: Mapping[str, Any]) -> str | None:
-    """Name a configured value the harness does not offer, and what it offers instead."""
+    """Name a configured value the harness, or the selected model, does not offer,
+    and what to choose instead."""
     setting = details.get("setting")
     if not isinstance(setting, str) or setting not in _SETTINGS:
         return None
+    name = setting.replace("_", " ")
     value = _safe(_SAFE_SETTING_VALUE, details.get("value"))
-    refused = f'the {setting} "{value}"' if value else f"the requested {setting}"
+    refused = f'the {name} "{value}"' if value else f"the requested {name}"
     message = f"{_harness_label(details)} does not offer {refused}"
+    other_model = ""
+    if details.get("model") is not None:
+        model = _safe(_SAFE_SETTING_VALUE, details.get("model"))
+        message += f' for the model "{model}"' if model else " for the selected model"
+        other_model = ", or choose another model"
     supported = _safe_list(_SAFE_SETTING_VALUE, details.get("supported"))
     if supported is None:
         return message
     if not supported:
-        return f"{message}; leave the {setting} unset"
+        return f"{message}; leave the {name} unset{other_model}"
     if len(supported) > _MAX_LISTED_VALUES:
-        return f"{message}; choose one it lists"
-    return f"{message}; choose one of: {', '.join(supported)}"
+        return f"{message}; choose one it lists{other_model}"
+    return f"{message}; choose one of: {', '.join(supported)}{other_model}"
 
 
 def _about_harness(template: str) -> _Formatter:
     return lambda details: template.format(harness=_harness_label(details))
 
 
+_authentication_message = _about_harness(
+    "authentication of {harness} failed; refresh the provider credentials on the "
+    "TalkToHarnesses host"
+)
+
+
 # How each reason a harness cannot be used reads. A CLI's own output, which
 # ``details`` may carry, never reaches these messages.
 _INCOMPATIBLE_REASONS: Final[dict[str, _Formatter]] = {
-    IncompatibleReason.AUTHENTICATION_REQUIRED: _about_harness(
-        "harness authentication failed; refresh the provider credentials on the TTH host"
-    ),
-    IncompatibleReason.AUTHENTICATION_FAILED: _about_harness(
-        "harness authentication failed; refresh the provider credentials on the TTH host"
-    ),
+    IncompatibleReason.AUTHENTICATION_REQUIRED: _authentication_message,
+    IncompatibleReason.AUTHENTICATION_FAILED: _authentication_message,
     IncompatibleReason.UNSUPPORTED_PLATFORM: _platform_message,
     IncompatibleReason.BELOW_FLOOR: _below_floor_message,
     IncompatibleReason.VERSION_COMMAND_FAILED: _about_harness(
@@ -329,8 +338,8 @@ _INCOMPATIBLE_REASONS: Final[dict[str, _Formatter]] = {
         "where the harness runs"
     ),
     IncompatibleReason.VERSION_UNREADABLE: _about_harness(
-        "the version the {harness} CLI reports could not be read; install a release "
-        "that TalkToHarnesses supports"
+        "the installed {harness} version could not be read; install a release that "
+        "TalkToHarnesses supports"
     ),
     IncompatibleReason.MODEL_DISCOVERY_FAILED: _about_harness(
         "the {harness} CLI failed to list its models; check that it is signed in and "
@@ -339,9 +348,6 @@ _INCOMPATIBLE_REASONS: Final[dict[str, _Formatter]] = {
     IncompatibleReason.AGENT_DISCOVERY_FAILED: _about_harness(
         "the {harness} CLI failed to list its agents; check its configuration and that "
         "it runs where the harness runs"
-    ),
-    IncompatibleReason.CONFIG_UNREADABLE: _about_harness(
-        "the {harness} CLI failed to print its configuration; check that configuration"
     ),
     IncompatibleReason.SDK_MISSING: _about_harness(
         "the SDK of the {harness} harness is not installed where the harness runs; "

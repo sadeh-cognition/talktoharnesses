@@ -76,3 +76,4 @@ def test_validate_service_tier_rejects_an_unadvertised_tier(
         service_tier,
         advertised,
     )
+    assert exc.value.details["model"] == model

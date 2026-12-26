@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
-from tth_types.enums import ErrorCode, IncompatibleReason
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
+from tth_types.errors import DomainError, incompatible
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -209,9 +209,9 @@ def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:
             )
         models.append(HarnessModelInfo(id=model_id))
     if not models:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.GROK,
+            IncompatibleReason.MODEL_DISCOVERY_FAILED,
             "Grok advertised no models",
-            details={"reason": IncompatibleReason.MODEL_DISCOVERY_FAILED, "harness": "grok"},
         )
     return tuple(models)

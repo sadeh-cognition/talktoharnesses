@@ -369,7 +369,7 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
         ),
         (
             "echo secret-output; echo more",
-            "the version the grok CLI reports could not be read; "
+            "the installed grok version could not be read; "
             "install a release that TalkToHarnesses supports",
         ),
     ],

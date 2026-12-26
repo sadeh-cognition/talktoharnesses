@@ -256,6 +256,7 @@ async def test_unusable_or_rejected_authentication_fails_start(
         await _started_adapter(proc)
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
     assert exc.value.details["reason"] == reason
+    assert exc.value.details["harness"] == "grok"
     methods = [request["method"] for request in proc.requests]
     assert methods == ["initialize", "session/new", *(["authenticate"] if reject_auth else [])]
 

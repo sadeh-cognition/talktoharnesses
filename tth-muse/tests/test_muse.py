@@ -1310,7 +1310,7 @@ async def test_a_cli_that_cannot_be_started_is_named(monkeypatch: pytest.MonkeyP
         ),
         (
             "echo secret-output; echo more",
-            "the version the muse CLI reports could not be read; "
+            "the installed muse version could not be read; "
             "install a release that TalkToHarnesses supports",
         ),
     ],

@@ -456,10 +456,12 @@ class CodexAdapter:
         if request.model and self._offers_tier(request.model) is False:
             # The thread's tier applies to every turn; Codex would refuse the
             # turn mid-flight.
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "the turn's model does not offer the harness's service tier",
-                details={"model": request.model, "service_tier": self._service_tier},
+            raise unsupported_setting(
+                HarnessKind.CODEX,
+                HarnessSetting.SERVICE_TIER,
+                self._service_tier,
+                supported=self._model_tiers(request.model) or (),
+                model=request.model,
             )
         turn_options: dict[str, Any] = {}
         model = self._models.target(request.model)
@@ -510,14 +512,19 @@ class CodexAdapter:
     def _offers_tier(self, model: str) -> bool | None:
         """Whether ``model`` offers the thread's tier; None when no tier is set
         or the probe did not list the model."""
-        if self._service_tier is None or self._capabilities is None:
+        tiers = self._model_tiers(model)
+        if self._service_tier is None or tiers is None:
             return None
+        return self._service_tier in tiers
+
+    def _model_tiers(self, model: str) -> tuple[str, ...] | None:
+        """The tiers ``model`` offers; None when the probe did not list it."""
         caps = self._capabilities
-        info = next((item for item in caps.models if item.id == model), None)
-        if info is None:
+        info = next((item for item in caps.models if item.id == model), None) if caps else None
+        if caps is None or info is None:
             return None
         tiers = info.service_tiers if info.service_tiers is not None else caps.service_tiers
-        return any(tier.id == self._service_tier for tier in tiers)
+        return tuple(tier.id for tier in tiers)
 
     def _reported_model(self, thread_id: str) -> str | None:
         # What the thread reports is what it runs; switching back names that id.

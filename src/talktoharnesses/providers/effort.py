@@ -72,6 +72,7 @@ def validate_effort(
             HarnessSetting.EFFORT,
             configuration.effort,
             supported=(item.id for item in advertised),
+            model=configuration.model,
         )
 
 
@@ -88,4 +89,5 @@ def validate_service_tier(
             HarnessSetting.SERVICE_TIER,
             configuration.service_tier,
             supported=(item.id for item in advertised),
+            model=configuration.model,
         )

@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
-from tth_types.enums import ErrorCode, HarnessSetting, IncompatibleReason
-from tth_types.errors import DomainError, unsupported_setting
+from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting, IncompatibleReason
+from tth_types.errors import DomainError, incompatible, unsupported_setting
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -438,9 +438,9 @@ def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:
             )
         )
     if not models:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.CURSOR,
+            IncompatibleReason.MODEL_DISCOVERY_FAILED,
             "Cursor advertised no models",
-            details={"reason": IncompatibleReason.MODEL_DISCOVERY_FAILED, "harness": "cursor"},
         )
     return tuple(models)

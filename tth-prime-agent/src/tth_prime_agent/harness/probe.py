@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import sys
 
-from tth_types.enums import ErrorCode, HarnessSetting, IncompatibleReason
-from tth_types.errors import DomainError, unsupported_setting
+from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting, IncompatibleReason
+from tth_types.errors import DomainError, incompatible, unsupported_setting
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -72,9 +72,9 @@ def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:
         provider, model_id = columns[:2]
         models.append(HarnessModelInfo(id=f"{provider}/{model_id}", label=model_id))
     if not models:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.PRIME_AGENT,
+            IncompatibleReason.MODEL_DISCOVERY_FAILED,
             "Prime Agent advertised no models",
-            details={"reason": IncompatibleReason.MODEL_DISCOVERY_FAILED, "harness": "prime_agent"},
         )
     return tuple(models)

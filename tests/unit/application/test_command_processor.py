@@ -1005,7 +1005,7 @@ async def test_startup_error_settles_command_instead_of_retrying(
     assert failures[0].error_code == expected_code.value
     assert "private output" not in failures[0].message
     if expected_code is ErrorCode.PROVIDER_INCOMPATIBLE:
-        assert "authentication failed" in failures[0].message
+        assert "refresh the provider credentials" in failures[0].message
     if expected_code is ErrorCode.WORKSPACE_SETUP_FAILED:
         assert failures[0].message == (
             "workspace setup script (.tth/setup.sh) exited with an error"

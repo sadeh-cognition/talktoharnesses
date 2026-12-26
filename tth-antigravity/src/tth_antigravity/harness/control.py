@@ -6,8 +6,8 @@ import asyncio
 import os
 from typing import Any, cast
 
-from tth_types.enums import ErrorCode, IncompatibleReason
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
+from tth_types.errors import DomainError, incompatible
 
 from tth_antigravity import __version__
 from tth_antigravity.acp.connection import AcpConnection
@@ -136,14 +136,12 @@ def select_auth_method(methods: frozenset[str]) -> str:
     """
     if os.environ.get(_GEMINI_API_KEY) and "gemini-api-key" in methods:
         return "gemini-api-key"
-    raise DomainError(
-        ErrorCode.PROVIDER_INCOMPATIBLE,
+    raise incompatible(
+        HarnessKind.ANTIGRAVITY,
+        IncompatibleReason.AUTHENTICATION_REQUIRED,
         "Antigravity credentials are unavailable; seed the sandbox from an agy login "
         "or pass GEMINI_API_KEY into the sandbox",
-        details={
-            "reason": IncompatibleReason.AUTHENTICATION_REQUIRED,
-            "auth_methods": sorted(methods),
-        },
+        auth_methods=sorted(methods),
     )
 
 
@@ -154,14 +152,12 @@ async def authenticate_antigravity(connection: AcpConnection[Any], methods: froz
         future, _ = await connection.request("authenticate", {"methodId": method_id})
         await future
     except JsonRpcRemoteError as exc:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.ANTIGRAVITY,
+            IncompatibleReason.AUTHENTICATION_FAILED,
             "Antigravity authentication failed; refresh the sandbox agy login or GEMINI_API_KEY",
-            details={
-                "reason": IncompatibleReason.AUTHENTICATION_FAILED,
-                "method_id": method_id,
-                "remote_code": exc.code,
-            },
+            method_id=method_id,
+            remote_code=exc.code,
         ) from exc
     return method_id
 
@@ -187,14 +183,12 @@ async def request_with_authentication(
     except JsonRpcRemoteError as exc:
         if exc.code != ACP_AUTH_REQUIRED:
             raise
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.ANTIGRAVITY,
+            IncompatibleReason.AUTHENTICATION_FAILED,
             "Antigravity still requires authentication after a headless login",
-            details={
-                "reason": IncompatibleReason.AUTHENTICATION_FAILED,
-                "method_id": method_id,
-                "remote_code": exc.code,
-            },
+            method_id=method_id,
+            remote_code=exc.code,
         ) from exc
 
 

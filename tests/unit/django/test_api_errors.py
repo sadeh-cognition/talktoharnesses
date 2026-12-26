@@ -45,7 +45,8 @@ def test_provider_authentication_failure_has_safe_actionable_message(reason: str
     assert json.loads(response.content) == {
         "code": "provider_incompatible",
         "message": (
-            "harness authentication failed; refresh the provider credentials on the TTH host"
+            "authentication of this harness failed; refresh the provider credentials on the "
+            "TalkToHarnesses host"
         ),
     }
 
