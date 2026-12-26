@@ -94,10 +94,9 @@ model, mode or effort fails the probe.
 
 Claude Code advertises the models its CLI lists (`get_server_info`), each
 alias labelled with the version it resolves to, and on a login nothing else.
-The CLI names
-the models no alias of its own resolves to, such as `claude-opus-5-5` on CLI
-2.1.358 (whose `opus` is Opus 5.6 and `fable` Fable 5.2), only from the model
-catalog its organization is served
+The CLI names the models none of its aliases resolves to, such as
+`claude-opus-5-5` on CLI 2.1.358 (whose `opus` is Opus 5.6 and `fable` Fable
+5.2), only from the model catalog its organization is served
 (`GET /api/organizations/<id>/model_selector/cc`), and reads that catalog only
 when the account's feature flags (`POST /api/eval/sdk-*`) turn it on. The
 gateway admits both since 2026-11-10, for Claude Code alone (see

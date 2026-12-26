@@ -622,7 +622,6 @@ class ClaudeAdapter:
                 "resume": resume,
                 "session_id": session_id,
                 "permission_mode": _permission_mode(config),
-                "cli_path": None,
                 "env": dict(_CLI_ENVIRONMENT),
                 "disallowed_tools": list(_DISALLOWED_TOOLS),
                 "mcp_servers": claude_mcp_servers(config),
@@ -654,7 +653,6 @@ class ClaudeAdapter:
             session_id=session_id,
             permission_mode=permission_mode,
             can_use_tool=self._can_use_tool_yolo if config.yolo else self._can_use_tool,
-            cli_path=None,
             env=dict(_CLI_ENVIRONMENT),
             disallowed_tools=list(_DISALLOWED_TOOLS),
             # Avoid project/local auto-allow settings; user auth still applies via SDK login.

@@ -40,8 +40,8 @@ def native_transport(client: ClaudeSDKClient) -> NativeTransport:
 
     The SDK's public ``receive_messages`` parses each frame and drops those it
     does not know, ``command_lifecycle`` among them, which the turn lifecycle
-    needs. ``_query`` is checked against claude-agent-sdk 0.2.205, the
-    packaged floor; an SDK bump must re-check it.
+    needs. ``_query`` is checked against the pinned SDK; an SDK bump must
+    re-check it.
     """
     # An SDK that renames it is incompatible, not a stream that fails now and again.
     transport: NativeTransport | None = getattr(client, "_query", None)

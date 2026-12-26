@@ -3,7 +3,7 @@
 With partial messages on, the CLI forwards each raw API stream event of a
 request as a ``stream_event`` frame and still sends every content block,
 complete, in an ``assistant`` message of its own. The shapes follow
-claude-agent-sdk 0.2.176 (``StreamEvent``) and the Anthropic stream events.
+the pinned SDK (``StreamEvent``) and the Anthropic stream events.
 """
 
 from __future__ import annotations

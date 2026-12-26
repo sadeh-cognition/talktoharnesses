@@ -6,7 +6,6 @@ import json
 import sys
 from functools import lru_cache
 from importlib import resources
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from tth_types.enums import ErrorCode, HarnessKind
@@ -39,7 +38,6 @@ class ClaudeReleaseRecord(BaseModel):
     id: str
     sdk_version: str
     cli_version: str
-    cli_source: Literal["bundled", "explicit"] = "bundled"
     platforms: list[str] = Field(default_factory=list)
     capabilities: ReleaseCapabilities = Field(default_factory=ReleaseCapabilities)
     notes: str | None = None
@@ -73,7 +71,6 @@ def match_release(
     *,
     sdk_version: str,
     cli_version: str,
-    cli_source: Literal["bundled", "explicit"] = "bundled",
     platform: str | None = None,
 ) -> ClaudeReleaseRecord:
     plat = platform or sys.platform
@@ -87,7 +84,6 @@ def match_release(
             details={
                 "sdk_version": sdk_version,
                 "cli_version": cli_version,
-                "cli_source": cli_source,
                 "floor_sdk_version": floor.sdk_version,
             },
         )
@@ -99,14 +95,12 @@ def match_release(
         details={
             "sdk_version": sdk_version,
             "cli_version": cli_version,
-            "cli_source": cli_source,
         },
     )
     return ClaudeReleaseRecord(
-        id=f"claude-agent-sdk-{sdk_version}-{cli_source}-{cli_version}",
+        id=f"claude-agent-sdk-{sdk_version}-bundled-{cli_version}",
         sdk_version=sdk_version,
         cli_version=cli_version,
-        cli_source=cli_source,
         platforms=list(floor.platforms),
         capabilities=floor.capabilities,
         notes=floor.notes,

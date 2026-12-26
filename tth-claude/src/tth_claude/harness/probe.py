@@ -8,7 +8,7 @@ import logging
 import os
 import sys
 import urllib.request
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
@@ -26,17 +26,17 @@ from tth_claude.harness.compatibility import (
 )
 from tth_claude.shared.effort import validate_effort
 
-# The CLI names the models no alias of its own resolves to (claude-opus-5-5 on
-# CLI 2.1.358) only from the catalog its organization is served, and in a home
-# it has not run in before it takes three sessions to get there: the first
-# reads the login's account, the next reads that account's feature flags (the
-# first read them too, but before it knew the account, and was told the
-# catalog is off), and only the one after that reads the catalog, within its
-# own start-up. The first two do their reading in the background, so
-# discoveries that close the CLI at once never finish it, and list just the
-# built-in aliases for good. Hence this process's first probe runs that many
-# sessions first, each kept open this long. In a sandbox 0.5 s was too short
-# and 1 s enough (2026-11-10, CLI 2.1.316).
+# The CLI names the models none of its aliases resolves to only from the
+# catalog its organization is served, and in a home it has not run in before
+# it takes three sessions to get there: the first reads the login's account,
+# the next reads that account's feature flags (the first read them too, but
+# before it knew the account, and was told the catalog is off), and only the
+# one after that reads the catalog, within its own start-up. The first two do
+# their reading in the background, so discoveries that close the CLI at once
+# never finish it, and list just the built-in aliases for good. Hence this
+# process's first probe runs that many sessions first, each kept open this
+# long. In a sandbox 0.5 s was too short and 1 s enough (2026-11-10, CLI
+# 2.1.316).
 _ACCOUNT_READ_SESSIONS = 2
 _ACCOUNT_READ_SECONDS = 2.0
 # How many more probes of this process run them. A list that names a catalog
@@ -104,12 +104,9 @@ async def probe_claude(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "claude_agent_sdk.__version__ missing",
         )
-    cli_source: Literal["bundled", "explicit"] = "bundled"
-    cli_version = _bundled_cli_version()
     release = match_release(
         sdk_version=sdk_version,
-        cli_version=cli_version,
-        cli_source=cli_source,
+        cli_version=_bundled_cli_version(),
         platform=sys.platform,
     )
     models = await _account_models(sdk, config.working_directory)
@@ -132,7 +129,7 @@ async def _account_models(sdk: Any, working_directory: str) -> tuple[HarnessMode
     global _account_read_attempts
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if api_key:
-        models, resolved = await _discover_models(sdk, working_directory, None)
+        models, resolved = await _discover_models(sdk, working_directory)
         return _with_api_key_models(
             models, resolved, await asyncio.to_thread(_api_key_models, api_key)
         )
@@ -143,12 +140,12 @@ async def _account_models(sdk: Any, working_directory: str) -> tuple[HarnessMode
             if _account_read_attempts == attempts:
                 for _ in range(_ACCOUNT_READ_SESSIONS):
                     await _discover_models(
-                        sdk, working_directory, None, keep_running=_ACCOUNT_READ_SECONDS
+                        sdk, working_directory, keep_running=_ACCOUNT_READ_SECONDS
                     )
-                models, _ = await _discover_models(sdk, working_directory, None)
+                models, _ = await _discover_models(sdk, working_directory)
                 _account_read_attempts = 0 if _names_catalog_model(models) else attempts - 1
                 return models
-    models, _ = await _discover_models(sdk, working_directory, None)
+    models, _ = await _discover_models(sdk, working_directory)
     return models
 
 
@@ -160,13 +157,12 @@ def _names_catalog_model(models: tuple[HarnessModelInfo, ...]) -> bool:
 
 
 async def _discover_models(
-    sdk: Any, working_directory: str, cli_path: str | None, *, keep_running: float = 0.0
+    sdk: Any, working_directory: str, *, keep_running: float = 0.0
 ) -> tuple[tuple[HarnessModelInfo, ...], frozenset[str]]:
     """The models the CLI offers, and the model ids its aliases resolve to."""
     try:
         options = sdk.ClaudeAgentOptions(
             cwd=working_directory,
-            cli_path=cli_path,
             setting_sources=[],
         )
         async with sdk.ClaudeSDKClient(options) as client:
@@ -253,9 +249,8 @@ def _api_key_models(api_key: str) -> tuple[HarnessModelInfo, ...]:
     """The models an API key may use, from the Models API (a gateway route).
 
     The CLI on an API key lists only its built-in aliases, so the key's
-    other models (claude-opus-5-5, say) are named here; any session model is
-    passed to the CLI as is. Best effort: on any failure the CLI's own list
-    stands."""
+    other models are named here; any session model is passed to the CLI as is.
+    Best effort: on any failure the CLI's own list stands."""
     base = os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
     request = urllib.request.Request(
         f"{base.rstrip('/')}/v1/models?limit=1000",

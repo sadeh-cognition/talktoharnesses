@@ -383,7 +383,7 @@ def test_an_sdk_without_its_private_stream_is_incompatible() -> None:
 
 
 def _stream(event: object, **envelope: object) -> dict[str, object]:
-    """A ``stream_event`` frame as claude-agent-sdk 0.2.176 reads one."""
+    """A ``stream_event`` frame as the pinned SDK reads one."""
     return {
         "type": "stream_event",
         "uuid": "u1",

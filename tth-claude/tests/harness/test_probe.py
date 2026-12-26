@@ -110,7 +110,7 @@ async def test_bundled_cli_probe_success_and_import_edges(
             working_directory="/tmp",
         )
     )
-    assert release.cli_source == "bundled"
+    assert release.cli_version == _FLOOR.version
     assert caps.kind is HarnessKind.CLAUDE
     assert [(model.id, model.label) for model in caps.models] == [
         ("default", "Default (recommended) · Opus 5.5"),

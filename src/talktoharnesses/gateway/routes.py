@@ -83,15 +83,13 @@ PROVIDER_ROUTES = (
         "api.anthropic.com",
         ("/v1/messages", "/v1/models", "/api/oauth/profile", "/api/oauth/usage"),
     ),
-    # Claude Code names the models no alias of its own resolves to
-    # (claude-opus-5-5 on CLI 2.1.358) only from the model catalog its
-    # organization is served, and reads that catalog only
-    # when the account's feature flags say so. Denied either one, a sandboxed
-    # CLI lists nothing but its built-in aliases. The flags also turn on
-    # telemetry the sandbox goes on denying (Datadog, event logging). Both are
-    # Claude Code's alone: the other harnesses that hold an Anthropic
-    # credential (OpenCode, Prime Agent) reach inference and nothing of the
-    # account.
+    # The account's feature flags and the model catalog its organization is
+    # served, which Claude Code reads only when those flags say so. Denied
+    # either one, a sandboxed CLI lists nothing but its built-in aliases. The
+    # flags also turn on telemetry the sandbox goes on denying (Datadog, event
+    # logging). Both are Claude Code's alone: the other harnesses that hold an
+    # Anthropic credential (OpenCode, Prime Agent) reach inference and nothing
+    # of the account.
     ProviderRoute(
         "anthropic",
         EgressRule(host="api.anthropic.com", path="/api/eval", methods=("POST",)),
