@@ -531,3 +531,78 @@ def test_timeout_kills_children_that_outlive_the_shell(
     # Past the moment the escaped child would have touched the marker.
     time.sleep(max(0.0, started + 0.5 - time.monotonic()))
     assert not marker.exists()
+
+
+def test_windows_terminate_group_suppresses_kill_permission_error_and_closes_log(
+    repo: Path, state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state.mkdir()
+    _write_setup(repo, "echo hi\n")
+    taskkill_calls: list[tuple[list[str], float | None]] = []
+    closed_logs: list[bool] = []
+
+    class _FakeTee(workspace_runner._Tee):
+        def close(self) -> None:
+            closed_logs.append(True)
+            super().close()
+
+    class _FakeStdout:
+        def read(self, _n: int = 4096) -> bytes:
+            return b""
+
+    class _FakeProc:
+        pid = 4242
+        returncode: int | None = None
+        stdout = _FakeStdout()
+
+        def wait(self, timeout: float | None = None) -> int:
+            if self.returncode is None and timeout is not None and timeout < 1.0:
+                raise subprocess.TimeoutExpired(["bash"], timeout)
+            self.returncode = 1
+            return 1
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def kill(self) -> None:
+            raise PermissionError(5, "Access is denied")
+
+    def fake_run(
+        argv: list[str],
+        *,
+        capture_output: bool = False,
+        check: bool = False,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        del capture_output, check
+        taskkill_calls.append((argv, timeout))
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    def fake_popen(*_args: object, **_kwargs: object) -> _FakeProc:
+        return _FakeProc()
+
+    def failing_popen(*_args: object, **_kwargs: object) -> _FakeProc:
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(workspace_runner.sys, "platform", "win32")
+    monkeypatch.setattr(workspace_runner, "_Tee", _FakeTee)
+    monkeypatch.setattr(workspace_runner.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(workspace_runner.subprocess, "run", fake_run)
+
+    exit_code, duration_ms = workspace_runner.run_script(
+        repo, state_dir=state, timeout=0.05, environment={}
+    )
+
+    assert exit_code is None
+    assert duration_ms >= 0
+    assert closed_logs == [True]
+    assert len(taskkill_calls) == 1
+    assert taskkill_calls[0][0][:4] == ["taskkill", "/F", "/T", "/PID"]
+    assert taskkill_calls[0][1] is not None and taskkill_calls[0][1] > 0
+
+    # Also verify tee is closed when Popen raises an exception.
+    closed_logs.clear()
+    monkeypatch.setattr(workspace_runner.subprocess, "Popen", failing_popen)
+    with pytest.raises(OSError, match="spawn failed"):
+        workspace_runner.run_script(repo, state_dir=state, timeout=0.05, environment={})
+    assert closed_logs == [True]

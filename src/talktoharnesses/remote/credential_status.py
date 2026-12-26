@@ -7,7 +7,6 @@ one to fail.
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,15 +21,10 @@ from tth_types.errors import DomainError, public_message
 
 from talktoharnesses.gateway.credentials import CredentialVault, MissingLogin
 from talktoharnesses.remote.provider_configs import list_provider_statuses
-from talktoharnesses.remote.sandbox import SandboxConfig
+from talktoharnesses.remote.sandbox import SandboxConfig, unsandboxed_credential_context
 from talktoharnesses.remote.sandbox_auth import AUTH_FILE_DEFAULTS, HostCredentials
 
 __all__ = ["credential_statuses"]
-
-_SANDBOX_AUTH_FILE_VARS = frozenset(
-    spec.environment_variable for spec in AUTH_FILE_DEFAULTS.values()
-)
-_SANDBOX_AUTH_FILE_VARS_UPPER = frozenset(name.upper() for name in _SANDBOX_AUTH_FILE_VARS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,16 +45,6 @@ class _Unsupported:
 _CredentialOutcome = _Authenticated | _Unauthenticated | _Unsupported
 
 
-def _without_sandbox_auth_overrides(environ: Mapping[str, str]) -> dict[str, str]:
-    if sys.platform == "win32":
-        return {
-            name: value
-            for name, value in environ.items()
-            if name.upper() not in _SANDBOX_AUTH_FILE_VARS_UPPER
-        }
-    return {name: value for name, value in environ.items() if name not in _SANDBOX_AUTH_FILE_VARS}
-
-
 def credential_statuses(
     config: SandboxConfig,
     environ: Mapping[str, str],
@@ -70,14 +54,10 @@ def credential_statuses(
 ) -> tuple[CredentialStatus, ...]:
     """Blocking; every kind's credential under ``environ``, in
     :class:`HarnessKind` order (``HOME`` there locates the default logins)."""
-    native_environ = (
-        _without_sandbox_auth_overrides(environ) if ignore_sandbox_auth_overrides else environ
-    )
-    native_config = (
-        config.model_copy(update={"auth_files": {}, "login_dir": None})
-        if ignore_sandbox_auth_overrides
-        else config
-    )
+    if ignore_sandbox_auth_overrides:
+        native_config, native_environ = unsandboxed_credential_context(config, environ)
+    else:
+        native_config, native_environ = config, environ
     effective_provider_config = provider_config if provider_config is not None else config
     return tuple(
         _harness_provider_status(effective_provider_config, environ)

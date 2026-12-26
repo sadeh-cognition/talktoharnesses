@@ -50,9 +50,15 @@ __all__ = [
     "PROVIDER_SOCKET_FILE",
     "LoopbackProviderRelay",
     "ProviderRelayApp",
+    "ProviderRelayClosedError",
     "ensure_provider_relay",
     "stop_provider_relay",
 ]
+
+
+class ProviderRelayClosedError(RuntimeError):
+    """Raised when :meth:`LoopbackProviderRelay.ensure` is called after ``stop()``."""
+
 
 PROVIDER_SOCKET_FILE = "provider.sock"
 
@@ -195,12 +201,15 @@ class LoopbackProviderRelay:
         self._environ = environ
         self._secret = secrets.token_urlsafe(32)
         self._lock = threading.Lock()
+        self._closed = False
         self._server: RelayServer | None = None
         self._port = 0
 
     def ensure(self) -> str:
         """Blocking; the relay's address with its credentials, starting it when needed."""
         with self._lock:
+            if self._closed:
+                raise ProviderRelayClosedError("Loopback provider relay is stopped")
             if self._server is None or not self._server.running:
                 listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 try:
@@ -222,6 +231,7 @@ class LoopbackProviderRelay:
 
     def stop(self) -> None:
         with self._lock:
+            self._closed = True
             server, self._server = self._server, None
         if server is not None:
             server.stop()

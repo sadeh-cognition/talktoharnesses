@@ -214,6 +214,34 @@ class _LockTimeout(Exception):
     pass
 
 
+class _Aborted(Exception):
+    pass
+
+
+def _take_stdin_lifeline() -> int:
+    """Move stdin to a private non-inheritable fd and redirect fd 0 to devnull."""
+    lifeline = os.dup(0)
+    os.set_inheritable(lifeline, False)
+    empty = os.open(os.devnull, os.O_RDONLY)
+    try:
+        os.dup2(empty, 0)
+    finally:
+        os.close(empty)
+    return lifeline
+
+
+def _watch_lifeline(lifeline: int, abort: threading.Event) -> None:
+    """Set ``abort`` once the parent closes its end of ``lifeline``."""
+    try:
+        with contextlib.suppress(OSError):
+            while os.read(lifeline, 1024):
+                pass
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(lifeline)
+        abort.set()
+
+
 def _lock_now(fd: int) -> None:
     """Take an exclusive lock on ``fd`` or raise ``BlockingIOError``."""
     # Imported here, since each platform lacks the other's module and the
@@ -234,9 +262,11 @@ def _lock_now(fd: int) -> None:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def _flock_until(fd: int, deadline: float) -> None:
+def _flock_until(fd: int, deadline: float, *, abort: threading.Event | None = None) -> None:
     """Take an exclusive lock on ``fd``, polling until ``deadline``."""
     while True:
+        if abort is not None and abort.is_set():
+            raise _Aborted
         try:
             _lock_now(fd)
             return
@@ -248,11 +278,16 @@ def _flock_until(fd: int, deadline: float) -> None:
 
 
 def _acquire_locks(
-    stack: contextlib.ExitStack, state_dir: Path, working_directory: Path, deadline: float
+    stack: contextlib.ExitStack,
+    state_dir: Path,
+    working_directory: Path,
+    deadline: float,
+    *,
+    abort: threading.Event | None = None,
 ) -> bool:
     """Hold the locks until exit; return whether the directory lock was taken."""
     handle = stack.enter_context((state_dir / LOCK_FILENAME).open("a+"))
-    _flock_until(handle.fileno(), deadline)
+    _flock_until(handle.fileno(), deadline, abort=abort)
     if sys.platform == "win32":
         # Windows cannot lock a directory. It needs no second lock either:
         # without sandboxes every kind shares the directory's state above.
@@ -260,7 +295,7 @@ def _acquire_locks(
     fd = os.open(working_directory, os.O_RDONLY)
     stack.callback(os.close, fd)
     try:
-        _flock_until(fd, deadline)
+        _flock_until(fd, deadline, abort=abort)
     except OSError as exc:
         if exc.errno not in _UNSUPPORTED_LOCK_ERRNOS:
             raise
@@ -275,36 +310,60 @@ def run_script(
     timeout: float,
     environment: dict[str, str],
     bash: str = "/bin/bash",
+    abort: threading.Event | None = None,
 ) -> tuple[int | None, int]:
     """Run the setup script; returns ``(exit_code, duration_ms)``.
 
     ``exit_code`` is ``None`` when the script was killed for exceeding
-    ``timeout``.
+    ``timeout``. Raises ``_Aborted`` if ``abort`` is set before completion.
     """
     started = time.monotonic()
     tee = _Tee(state_dir / LOG_FILENAME)
-    process = subprocess.Popen(
-        [bash, "-e", SETUP_FILE],
-        cwd=working_directory,
-        env=environment,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    assert process.stdout is not None
-    pump = threading.Thread(target=_pump, args=(process.stdout, tee), daemon=True)
-    pump.start()
+    aborted = False
     timed_out = False
     try:
-        process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _terminate_group(process)
-    # A process that escaped the session (setsid) may keep the pipe open; do
-    # not let it keep the runner alive.
-    pump.join(timeout=TERMINATE_GRACE_SECONDS)
-    tee.close()
+        process = subprocess.Popen(
+            [bash, "-e", SETUP_FILE],
+            cwd=working_directory,
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        assert process.stdout is not None
+        pump = threading.Thread(target=_pump, args=(process.stdout, tee), daemon=True)
+        pump.start()
+        if abort is None:
+            try:
+                process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_group(process)
+        else:
+            deadline = started + timeout
+            while True:
+                if abort.is_set():
+                    aborted = True
+                    _terminate_group(process, grace=min(TERMINATE_GRACE_SECONDS, 2.0))
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    _terminate_group(process)
+                    break
+                try:
+                    process.wait(timeout=min(_GROUP_POLL_SECONDS, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        # A process that escaped the session (setsid) may keep the pipe open; do
+        # not let it keep the runner alive.
+        pump.join(timeout=TERMINATE_GRACE_SECONDS)
+    finally:
+        tee.close()
+    if aborted:
+        raise _Aborted
     duration_ms = int((time.monotonic() - started) * 1000)
     return (None if timed_out else process.returncode, duration_ms)
 
@@ -361,7 +420,7 @@ def _group_alive(pgid: int) -> bool:
     return _has_live_proc_member(pgid)
 
 
-def _terminate_group(process: subprocess.Popen[bytes]) -> None:
+def _terminate_group(process: subprocess.Popen[bytes], *, grace: float | None = None) -> None:
     """SIGTERM the script's process group, then SIGKILL whatever is left.
 
     The shell (``start_new_session`` made it the group leader) usually dies
@@ -370,16 +429,23 @@ def _terminate_group(process: subprocess.Popen[bytes]) -> None:
     on the shell alone. Windows has no such signal: the tree is killed.
     """
     if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False
-        )
-        process.kill()
-        process.wait()
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+                check=False,
+                timeout=10.0,
+            )
+        if process.poll() is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                process.kill()
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            process.wait(timeout=10.0)
         return
     pgid = process.pid
     with contextlib.suppress(ProcessLookupError):
         os.killpg(pgid, signal.SIGTERM)
-    deadline = time.monotonic() + TERMINATE_GRACE_SECONDS
+    deadline = time.monotonic() + (TERMINATE_GRACE_SECONDS if grace is None else grace)
     # poll() reaps the shell so a zombie leader does not keep the group "alive".
     while (process.poll() is None or _group_alive(pgid)) and time.monotonic() < deadline:
         time.sleep(_GROUP_POLL_SECONDS)
@@ -421,21 +487,39 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="pass the script this process's whole environment (no sandbox)",
     )
+    parser.add_argument(
+        "--lifeline-stdin",
+        action="store_true",
+        help="terminate the script's process group when stdin closes",
+    )
     args = parser.parse_args(argv)
     working_directory = Path(args.working_directory)
     state_dir = Path(args.state_dir)
     deadline = time.monotonic() + args.timeout
     environment = host_environment if args.host_environment else setup_environment
+    abort = threading.Event()
+    if args.lifeline_stdin:
+        lifeline = _take_stdin_lifeline()
+        threading.Thread(target=_watch_lifeline, args=(lifeline, abort), daemon=True).start()
+    previous_sigterm: object = None
+    installed_sigterm = False
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.signal(signal.SIGTERM, lambda *_: abort.set())
+        installed_sigterm = True
 
     setup_path = working_directory / SETUP_FILE
     if not setup_path.is_file():
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)  # type: ignore[arg-type]
         _emit("absent", setup_file=SETUP_FILE)
         return 0
     locks = contextlib.ExitStack()
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         try:
-            directory_lock = _acquire_locks(locks, state_dir, working_directory, deadline)
+            directory_lock = _acquire_locks(
+                locks, state_dir, working_directory, deadline, abort=abort
+            )
         except _LockTimeout:
             _emit("lock_timeout")
             return EXIT_LOCK_TIMEOUT
@@ -451,6 +535,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout=max(0.0, deadline - time.monotonic()),
             environment=environment(dict(os.environ), kind=args.kind),
             bash=args.bash,
+            abort=abort,
         )
         if exit_code == 0:
             # The script may have written manifests itself (npm install
@@ -458,11 +543,16 @@ def main(argv: list[str] | None = None) -> int:
             # next session skips.
             stamp = compute_stamp(working_directory, image_id=args.image_id)
             _write_stamp(state_dir, stamp, duration_ms=duration_ms)
+    except _Aborted:
+        _emit("error", message="workspace setup aborted")
+        return EXIT_RUNNER_ERROR
     except Exception as exc:  # noqa: BLE001 - reported to the proxy, never raised
         _emit("error", message=f"{type(exc).__name__}: {exc}")
         return EXIT_RUNNER_ERROR
     finally:
         locks.close()
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)  # type: ignore[arg-type]
     if exit_code is None:
         _emit("timeout", duration_ms=duration_ms)
         return EXIT_TIMEOUT

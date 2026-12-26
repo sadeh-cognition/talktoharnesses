@@ -7,6 +7,7 @@ inspecting TalkToHarnesses' internal source-tree layout or ``HARNESS_SANDBOX_SPE
 from __future__ import annotations
 
 import json
+import os
 import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -67,7 +68,9 @@ def kinds_on_platform(
     split's compatibility manifest; a kind whose manifest cannot be read counts
     as supported."""
     resolved_sources = (
-        sources_dir if sources_dir is not None else default_sources_dir(environ or {})
+        sources_dir
+        if sources_dir is not None
+        else default_sources_dir(os.environ if environ is None else environ)
     )
     candidates = tuple(HarnessKind) if kinds is None else tuple(kinds)
     return tuple(kind for kind in candidates if _runs_on_platform(kind, resolved_sources, platform))
@@ -85,7 +88,9 @@ def harness_host_infos(
     Raises :class:`ValueError` when ``environ`` holds invalid TalkToHarnesses
     settings.
     """
-    ready_kinds = frozenset(credentialed_kinds(environ))
+    ready_kinds = frozenset(
+        credentialed_kinds(environ, ignore_sandbox_auth_overrides=not sandboxes)
+    )
     all_kinds = tuple(HarnessKind)
     kinds = (
         all_kinds

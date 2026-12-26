@@ -39,7 +39,6 @@ from talktoharnesses.remote.credential_status import credential_statuses
 from talktoharnesses.remote.docker_ops import kind_slug
 from talktoharnesses.remote.local_environment import (
     BASH_ENV,
-    env_get,
     find_bash,
     local_environment,
     put_first_on_path,
@@ -61,7 +60,7 @@ from talktoharnesses.remote.local_venv import (
     terminate_process_tree,
 )
 from talktoharnesses.remote.managed_logins import login_dir_from_env
-from talktoharnesses.remote.provider_relay import LoopbackProviderRelay
+from talktoharnesses.remote.provider_relay import LoopbackProviderRelay, ProviderRelayClosedError
 from talktoharnesses.remote.sandbox import SPLIT_ADAPTER_FACTORY_ENV, SandboxConfig, SplitEndpoint
 from talktoharnesses.remote.sandbox_mounts import MountedPath
 from talktoharnesses.remote.sandbox_sessions import health_field
@@ -135,7 +134,8 @@ class _Split:
 
     @property
     def running(self) -> bool:
-        return self.process is not None and self.process.poll() is None
+        process = self.process
+        return process is not None and process.poll() is None
 
 
 class LocalSplits:
@@ -165,6 +165,8 @@ class LocalSplits:
         self._splits: dict[HarnessKind, _Split] = {}
         self._locks: dict[HarnessKind, asyncio.Lock] = {}
         self._state_lock = threading.Lock()
+        self._launch_condition = threading.Condition(self._state_lock)
+        self._active_launches = 0
         self._active_children: set[subprocess.Popen[bytes]] = set()
         self._closing = False
         self._workspace_preparation = WorkspacePreparation(
@@ -290,38 +292,32 @@ class LocalSplits:
     async def credentials(self) -> tuple[CredentialStatus, ...]:
         """Every kind's credential as its CLI finds it: its own login under the
         user's home, or an API key in the proxy's environment."""
-        environ = dict(self._environ)
-        home = env_get(environ, "HOME")
-        if sys.platform == "win32" or not (home and home.strip()):
-            # Windows CLIs look under the profile directory, whatever HOME says.
-            environ["HOME"] = str(Path.home())
-
         return await asyncio.to_thread(
             credential_statuses,
             self.config,
-            environ,
+            self._environ,
             ignore_sandbox_auth_overrides=True,
         )
 
-    def login_command(self, kind: HarnessKind) -> tuple[list[str], dict[str, str]]:
-        """Blocking; the command that signs the user in to ``kind`` with its own
-        CLI, on the terminal it is run in, and the environment it needs."""
-        if kind is HarnessKind.HARNESS:
-            raise split_unavailable(
-                kind, "no_login", "the built-in harness has model providers, not a login"
-            )
-        self._install(kind)
-        return [str(self._python(kind)), "-m", f"tth_{kind.value}.login"], (
-            local_environment(self._environ)
-        )
+    def _terminate_active_children(self, children: tuple[subprocess.Popen[bytes], ...]) -> None:
+        for child in children:
+            terminate_process_tree(child, graceful_timeout=3.0)
+
+    def _wait_for_inflight_launches(self) -> None:
+        with self._state_lock:
+            while self._active_launches > 0:
+                self._launch_condition.wait()
 
     async def shutdown(self) -> None:
         """Stop every split; call once their sessions have been closed."""
         with self._state_lock:
             self._closing = True
             active_children = tuple(self._active_children)
-        for child in active_children:
-            terminate_process_tree(child)
+        # Close the loopback provider relay immediately so in-flight _launch
+        # threads cannot bind a new socket or spawn a daemon server thread.
+        await asyncio.to_thread(self._provider_relay.stop)
+        if active_children:
+            await asyncio.to_thread(self._terminate_active_children, active_children)
         kinds = tuple(set(self._splits) | set(self._locks))
         for kind in kinds:
             split = self._splits.get(kind)
@@ -332,6 +328,7 @@ class LocalSplits:
             if split is not None and split.starting is not None:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await split.starting
+        await asyncio.to_thread(self._wait_for_inflight_launches)
 
         async def _stop_kind(kind: HarnessKind) -> None:
             async with self._lock_for(kind):
@@ -442,7 +439,12 @@ class LocalSplits:
             # puts on PATH and which runs the script in another system.
             put_first_on_path(environment, Path(bash).parent)
         if kind is HarnessKind.HARNESS:
-            environment["TTH_PROVIDER_GATEWAY_URL"] = self._provider_relay.ensure()
+            try:
+                environment["TTH_PROVIDER_GATEWAY_URL"] = self._provider_relay.ensure()
+            except ProviderRelayClosedError:
+                raise split_unavailable(
+                    kind, "shutting_down", "TalkToHarnesses is shutting down"
+                ) from None
             if bash is not None:
                 environment[BASH_ENV] = bash
         return environment
@@ -460,46 +462,58 @@ class LocalSplits:
 
     def _launch(self, kind: HarnessKind, split: _Split, port_file: Path) -> None:
         """Blocking; start the runner, whose stdin pipe is the split's lifeline."""
-        self._ensure_not_closing(kind)
-        port_file.unlink(missing_ok=True)
-        command = [
-            str(self._python(kind)),
-            # Its own directory holds this package's modules, not the split's.
-            "-P",
-            local_split_runner.__file__,
-            "--app",
-            f"tth_{kind.value}.asgi:application",
-            "--port-file",
-            str(port_file),
-            "--port",
-            str(split.port),
-        ]
-        with self._open_log(kind) as log:
-            try:
-                process = subprocess.Popen(
-                    command,
-                    cwd=self.state_dir,
-                    env=self._environment(kind, split),
-                    stdin=subprocess.PIPE,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    **detached_popen_options(),
-                )
-            except OSError as exc:
-                # Installed once, and gone since: install it again next time.
-                split.installed = False
-                raise split_unavailable(
-                    kind, "start_failed", f"could not start the {kind.value} harness service: {exc}"
-                ) from exc
         with self._state_lock:
             if self._closing:
-                aborted = True
-            else:
-                split.process = process
-                aborted = False
-        if aborted:
-            self._terminate_split_process(process)
-            raise split_unavailable(kind, "shutting_down", "TalkToHarnesses is shutting down")
+                raise split_unavailable(kind, "shutting_down", "TalkToHarnesses is shutting down")
+            self._active_launches += 1
+        try:
+            port_file.unlink(missing_ok=True)
+            command = [
+                str(self._python(kind)),
+                # Its own directory holds this package's modules, not the split's.
+                "-P",
+                local_split_runner.__file__,
+                "--app",
+                f"tth_{kind.value}.asgi:application",
+                "--port-file",
+                str(port_file),
+                "--port",
+                str(split.port),
+            ]
+            environment = self._environment(kind, split)
+            with self._open_log(kind) as log:
+                try:
+                    process = subprocess.Popen(
+                        command,
+                        cwd=self.state_dir,
+                        env=environment,
+                        stdin=subprocess.PIPE,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        **detached_popen_options(),
+                    )
+                except OSError as exc:
+                    # Installed once, and gone since: install it again next time.
+                    split.installed = False
+                    raise split_unavailable(
+                        kind,
+                        "start_failed",
+                        f"could not start the {kind.value} harness service: {exc}",
+                    ) from exc
+            with self._state_lock:
+                if self._closing:
+                    aborted = True
+                else:
+                    split.process = process
+                    aborted = False
+            if aborted:
+                self._terminate_split_process(process)
+                raise split_unavailable(kind, "shutting_down", "TalkToHarnesses is shutting down")
+        finally:
+            with self._state_lock:
+                self._active_launches -= 1
+                if self._active_launches == 0:
+                    self._launch_condition.notify_all()
 
     async def _wait_ready(self, kind: HarnessKind, split: _Split, port_file: Path) -> None:
         deadline = asyncio.get_running_loop().time() + self.config.health_timeout

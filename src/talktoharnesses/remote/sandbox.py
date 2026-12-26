@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -49,6 +50,7 @@ from talktoharnesses.remote.host_paths import (
     HostPathsUnavailable,
     UnbindablePath,
 )
+from talktoharnesses.remote.local_environment import env_get
 from talktoharnesses.remote.managed_logins import ManagedLogins, login_dir_from_env
 from talktoharnesses.remote.sandbox_auth import AuthFileSpec as AuthFileSpec
 from talktoharnesses.remote.sandbox_auth import HostCredentials as HostCredentials
@@ -405,16 +407,60 @@ def harness_kind(name: str, variable: str) -> HarnessKind:
     raise ValueError(f"{variable} names an unknown harness {name!r} (known: {known})")
 
 
-def credentialed_kinds(environ: Mapping[str, str]) -> list[HarnessKind]:
+_SANDBOX_AUTH_FILE_VARS = frozenset(
+    spec.environment_variable for spec in sandbox_auth.AUTH_FILE_DEFAULTS.values()
+)
+_SANDBOX_AUTH_FILE_VARS_UPPER = frozenset(name.upper() for name in _SANDBOX_AUTH_FILE_VARS)
+
+
+def unsandboxed_credential_context(
+    config: SandboxConfig, environ: Mapping[str, str]
+) -> tuple[SandboxConfig, dict[str, str]]:
+    """Return ``(config, environ)`` normalized for unsandboxed host credentials.
+
+    Strips Docker-only ``TTH_SANDBOX_<KIND>_AUTH_FILE`` overrides, clears
+    ``auth_files`` and ``login_dir`` (ignoring Docker ``ManagedLogins``), and
+    normalizes ``HOME`` on Windows or when blank so local CLIs match.
+    """
+    if sys.platform == "win32":
+        normalized = {
+            name: value
+            for name, value in environ.items()
+            if name.upper() not in _SANDBOX_AUTH_FILE_VARS_UPPER
+        }
+    else:
+        normalized = {
+            name: value for name, value in environ.items() if name not in _SANDBOX_AUTH_FILE_VARS
+        }
+    home = env_get(normalized, "HOME")
+    if sys.platform == "win32" or not (home and home.strip()):
+        # Windows CLIs look under the profile directory, whatever HOME says.
+        normalized["HOME"] = str(Path.home())
+    return config.model_copy(update={"auth_files": {}, "login_dir": None}), normalized
+
+
+def credentialed_kinds(
+    environ: Mapping[str, str], *, ignore_sandbox_auth_overrides: bool = False
+) -> list[HarnessKind]:
     """The kinds whose sandboxes can start under ``environ``, in :class:`HarnessKind`
     order: they find a usable provider credential (``HOME`` there locates the
     default logins), or ``TTH_SANDBOX_CREDENTIAL_OPTIONAL`` lets them start without.
 
+    With ``ignore_sandbox_auth_overrides=True``, evaluates unsandboxed host
+    credentials (ignoring Docker ``ManagedLogins`` and
+    ``TTH_SANDBOX_<KIND>_AUTH_FILE`` overrides).
+
     Raises :class:`ValueError` for an invalid TalkToHarnesses environment.
     """
     config = SandboxConfig.from_env(dict(environ))
+    if ignore_sandbox_auth_overrides:
+        config, effective_environ = unsandboxed_credential_context(config, environ)
+    else:
+        effective_environ = environ
     return [
-        kind for kind in HarnessKind if config.host_credentials(kind, environ).problem() is None
+        kind
+        for kind in HarnessKind
+        if config.host_credentials(kind, effective_environ).problem() is None
     ]
 
 

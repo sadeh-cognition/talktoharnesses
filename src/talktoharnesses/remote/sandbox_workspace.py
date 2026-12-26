@@ -15,7 +15,6 @@ shipped as source on the exec command line.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import logging
@@ -36,8 +35,8 @@ from talktoharnesses.remote import workspace_runner
 from talktoharnesses.remote.local_environment import find_bash, local_environment
 from talktoharnesses.remote.local_venv import (
     detached_popen_options,
+    managed_child_process,
     private_directory,
-    terminate_process_tree,
 )
 
 logger = logging.getLogger(__name__)
@@ -218,6 +217,7 @@ def local_runner_command(
         "--bash",
         bash,
         "--host-environment",
+        "--lifeline-stdin",
     ]
 
 
@@ -561,18 +561,14 @@ def run_local_setup(
             command,
             cwd=state_dir,
             env=local_environment(environ),
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             **detached_popen_options(),
         )
     except OSError as exc:
         raise refused(f"workspace setup could not run: {exc}") from exc
-    registered = False
-    try:
-        if on_spawn is not None:
-            on_spawn(process)
-            registered = True
+    with managed_child_process(process, on_spawn=on_spawn, on_exit=on_exit, graceful_timeout=3.0):
         assert process.stdout is not None and process.stderr is not None
         output = threading.Thread(
             target=_pump, args=(process.stdout, report.feed_output), daemon=True
@@ -581,15 +577,6 @@ def run_local_setup(
         _pump(process.stderr, report.feed_phases)
         exit_status = process.wait()
         output.join(timeout=workspace_runner.TERMINATE_GRACE_SECONDS)
-    except BaseException:
-        if not registered:
-            terminate_process_tree(process)
-            with contextlib.suppress(OSError):
-                process.wait(timeout=5.0)
-        raise
-    finally:
-        if registered and on_exit is not None:
-            on_exit(process)
     return report.outcome(exit_status)
 
 

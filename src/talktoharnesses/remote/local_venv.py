@@ -14,7 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -58,25 +58,75 @@ def detached_popen_options() -> DetachedPopenOptions:
     return {"start_new_session": True}
 
 
-def terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
-    """Force-terminate ``process`` and its detached process group/tree."""
-    if sys.platform == "win32":
+def terminate_process_tree(
+    process: subprocess.Popen[bytes], *, graceful_timeout: float = 0.0
+) -> None:
+    """Terminate ``process`` and its detached process group/tree.
+
+    Closes ``process.stdin`` (triggering lifeline teardown for children that
+    watch stdin) and, when ``graceful_timeout > 0``, signals ``SIGTERM`` on
+    POSIX and waits briefly before force-killing.
+    """
+    if process.stdin is not None:
         with contextlib.suppress(OSError):
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-                timeout=10.0,
-            )
-        with contextlib.suppress(ProcessLookupError, OSError):
-            process.kill()
+            process.stdin.close()
+    if sys.platform == "win32":
+        if graceful_timeout > 0 and process.poll() is None:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                process.wait(timeout=graceful_timeout)
+        if process.poll() is None:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=10.0,
+                )
+        if process.poll() is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                process.kill()
         return
+    if graceful_timeout > 0 and process.poll() is None:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(process.pid, signal.SIGTERM)
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            process.wait(timeout=graceful_timeout)
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
         os.killpg(process.pid, signal.SIGKILL)
-    with contextlib.suppress(ProcessLookupError, OSError):
-        process.kill()
+    if process.poll() is None:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            process.kill()
+
+
+@contextlib.contextmanager
+def managed_child_process(
+    process: subprocess.Popen[bytes],
+    *,
+    on_spawn: Callable[[subprocess.Popen[bytes]], None] | None = None,
+    on_exit: Callable[[subprocess.Popen[bytes]], None] | None = None,
+    graceful_timeout: float = 0.0,
+) -> Iterator[subprocess.Popen[bytes]]:
+    """Track a detached child process and tear it down on any exception."""
+    registered = False
+    try:
+        if on_spawn is not None:
+            on_spawn(process)
+            registered = True
+        yield process
+    except BaseException:
+        if process.poll() is None:
+            terminate_process_tree(process, graceful_timeout=graceful_timeout)
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                process.wait(timeout=5.0)
+        raise
+    finally:
+        if process.stdin is not None:
+            with contextlib.suppress(OSError):
+                process.stdin.close()
+        if registered and on_exit is not None:
+            on_exit(process)
 
 
 def sandbox_backend(environ: Mapping[str, str]) -> SandboxBackend:
@@ -194,11 +244,7 @@ def install_split(
         stderr=subprocess.STDOUT,
         **detached_popen_options(),
     )
-    registered = False
-    try:
-        if on_spawn is not None:
-            on_spawn(install)
-            registered = True
+    with managed_child_process(install, on_spawn=on_spawn, on_exit=on_exit):
         try:
             written, _ = install.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -207,15 +253,6 @@ def install_split(
             raise split_unavailable(
                 kind, "install_timeout", f"installing the {kind.value} harness service timed out"
             ) from None
-    except BaseException:
-        if not registered:
-            terminate_process_tree(install)
-            with contextlib.suppress(OSError):
-                install.wait(timeout=5.0)
-        raise
-    finally:
-        if registered and on_exit is not None:
-            on_exit(install)
     if install.returncode != 0:
         output = written.decode("utf-8", errors="replace")[-_ERROR_TAIL_CHARS:].strip()
         logger.warning("installing the %s split failed: %s", kind.value, output)

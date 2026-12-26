@@ -650,6 +650,24 @@ def test_the_loopback_relay_answers_only_with_its_secret(tmp_path: Path) -> None
         client.get(url)
 
 
+def test_loopback_relay_refuses_ensure_after_stop(tmp_path: Path) -> None:
+    from talktoharnesses.remote.provider_relay import ProviderRelayClosedError
+
+    config = _sandbox_config(tmp_path)
+    relay = LoopbackProviderRelay(config)
+    relay.stop()
+    before_threads = {
+        t.ident for t in threading.enumerate() if t.name == "tth-provider-relay-loopback"
+    }
+    with pytest.raises(ProviderRelayClosedError):
+        relay.ensure()
+    after_threads = {
+        t.ident for t in threading.enumerate() if t.name == "tth-provider-relay-loopback"
+    }
+    assert relay._server is None
+    assert after_threads == before_threads
+
+
 def test_provider_saves_do_not_overwrite_each_other(tmp_path: Path) -> None:
     config = _sandbox_config(tmp_path)
     providers = ("openai", "anthropic", "groq", "openrouter")

@@ -567,16 +567,22 @@ def test_a_login_runs_the_splits_own_module(
     environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     installed: list[HarnessKind] = []
-    splits = LocalSplits(SandboxConfig(), environ=environ | {"SECRET": "x"}, state_dir=tmp_path)
-    monkeypatch.setattr(splits, "_install", installed.append)
 
-    command, environment = splits.login_command(CLAUDE)
+    def fake_install(kind: HarnessKind, **_: object) -> None:
+        installed.append(kind)
+
+    monkeypatch.setattr(venv_mod, "install_split", fake_install)
+
+    command, environment = venv_mod.login_command(
+        CLAUDE, environ=environ | {"SECRET": "x"}, state_dir=tmp_path
+    )
 
     assert installed == [CLAUDE]
     assert command[1:] == ["-m", "tth_claude.login"]
     assert "SECRET" not in environment
+    assert not hasattr(LocalSplits, "login_command")
     with pytest.raises(DomainError, match="model providers"):
-        splits.login_command(HarnessKind.HARNESS)
+        venv_mod.login_command(HarnessKind.HARNESS, environ=environ, state_dir=tmp_path)
 
 
 # ----------------------------------------------------------------------
@@ -874,3 +880,213 @@ def test_host_info_introspection(tmp_path: Path) -> None:
     assert by_kind[HarnessKind.CLAUDE].api_key_variable == "ANTHROPIC_API_KEY"
     assert by_kind[HarnessKind.HARNESS].signs_in is False
     assert by_kind[HarnessKind.OPENCODE].missing_program == "opencode"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX process-group grandchild check")
+@pytest.mark.asyncio
+async def test_shutdown_terminates_workspace_setup_descendants(
+    tmp_path: Path, environ: dict[str, str]
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".tth").mkdir(parents=True)
+    pid_file = tmp_path / "setup-child.pid"
+    (repo / ".tth" / "setup.sh").write_text(
+        f"{sys.executable} -c 'import time; time.sleep(60)' &\necho $! > {str(pid_file)!r}\nwait\n",
+        encoding="utf-8",
+    )
+    local = LocalSplits(
+        SandboxConfig.from_env(environ),
+        environ={**environ, "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        state_dir=tmp_path / "local",
+    )
+    setup_task = asyncio.create_task(local.prepare_workspace(CLAUDE, str(repo)))
+    deadline = time.monotonic() + 5.0
+    while not pid_file.exists() or not pid_file.read_text().strip():
+        assert time.monotonic() < deadline
+        await asyncio.sleep(0.02)
+    grandchild_pid = int(pid_file.read_text().strip())
+
+    await local.shutdown()
+    with pytest.raises((DomainError, WorkspaceSetupFailed)):
+        await setup_task
+    assert _gone(grandchild_pid)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX process-group grandchild check")
+def test_post_registration_exception_in_run_local_setup_terminates_tree(
+    tmp_path: Path, environ: dict[str, str]
+) -> None:
+    from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupStarted, run_local_setup
+
+    repo = tmp_path / "repo"
+    (repo / ".tth").mkdir(parents=True)
+    pid_file = tmp_path / "on-started-child.pid"
+    (repo / ".tth" / "setup.sh").write_text(
+        f"{sys.executable} -c 'import time; time.sleep(60)' &\necho $! > {str(pid_file)!r}\nwait\n",
+        encoding="utf-8",
+    )
+    spawned: list[subprocess.Popen[bytes]] = []
+    exited: list[subprocess.Popen[bytes]] = []
+
+    def boom(_started: WorkspaceSetupStarted) -> None:
+        deadline = time.monotonic() + 5.0
+        while not pid_file.exists() or not pid_file.read_text().strip():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        raise RuntimeError("on_started failed")
+
+    with pytest.raises(RuntimeError, match="on_started failed"):
+        run_local_setup(
+            state_dir=tmp_path / "local",
+            environ={**environ, "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            kind=CLAUDE,
+            working_directory=str(repo),
+            timeout=30.0,
+            on_started=boom,
+            on_spawn=spawned.append,
+            on_exit=exited.append,
+        )
+
+    assert len(spawned) == 1
+    assert exited == spawned
+    assert spawned[0].poll() is not None
+    grandchild_pid = int(pid_file.read_text().strip())
+    assert _gone(grandchild_pid)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_racing_with_harness_launch_leaves_no_relay_or_process(
+    tmp_path: Path, environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    local = LocalSplits(
+        SandboxConfig.from_env(environ),
+        environ=environ,
+        state_dir=tmp_path / "local",
+    )
+    split = local._splits.setdefault(HarnessKind.HARNESS, local_mod._Split(installed=True))
+    in_launch = threading.Event()
+    release_launch = threading.Event()
+    real_env = local._environment
+
+    def blocking_env(kind: HarnessKind, target: local_mod._Split) -> dict[str, str]:
+        in_launch.set()
+        release_launch.wait(timeout=5.0)
+        return real_env(kind, target)
+
+    monkeypatch.setattr(local, "_environment", blocking_env)
+    port_file = tmp_path / "harness.port"
+    launch_task = asyncio.create_task(
+        asyncio.to_thread(local._launch, HarnessKind.HARNESS, split, port_file)
+    )
+    assert await asyncio.to_thread(in_launch.wait, 5.0)
+
+    shutdown_task = asyncio.create_task(local.shutdown())
+    await asyncio.sleep(0.05)
+    release_launch.set()
+
+    with pytest.raises(DomainError) as exc_info:
+        await launch_task
+    assert exc_info.value.details["reason"] == "shutting_down"
+    await shutdown_task
+    assert local._provider_relay._server is None
+    assert split.process is None
+
+
+def test_split_running_handles_concurrent_end_without_attribute_error() -> None:
+    import threading
+
+    class _DummyProcess:
+        def poll(self) -> None:
+            return None
+
+    split = local_mod._Split()
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def reader() -> None:
+        try:
+            while not stop.is_set():
+                _ = split.running
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    try:
+        for _ in range(5000):
+            split.process = _DummyProcess()  # type: ignore[assignment]
+            split.process = None
+    finally:
+        stop.set()
+        thread.join(timeout=5.0)
+
+    assert errors == []
+
+
+@pytest.mark.asyncio
+async def test_host_info_unsandboxed_ignores_managed_logins_and_sandbox_auth_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from talktoharnesses.remote.managed_logins import ManagedLogins
+
+    home = tmp_path / "home"
+    managed = ManagedLogins(home / ".local" / "state" / "talktoharnesses" / "logins").file(
+        HarnessKind.CLAUDE
+    )
+    managed.parent.mkdir(parents=True)
+    managed.write_text(
+        json.dumps({"claudeAiOauth": {"accessToken": "managed-token", "expiresAt": 9999999999999}}),
+        encoding="utf-8",
+    )
+
+    env_managed_only = {"HOME": str(home), "PATH": ""}
+    unsandboxed = {
+        info.kind: info
+        for info in harness_host_infos(
+            env_managed_only, sandboxes=False, sources_dir=tmp_path, platform="linux"
+        )
+    }
+    sandboxed = {
+        info.kind: info
+        for info in harness_host_infos(
+            env_managed_only, sandboxes=True, sources_dir=tmp_path, platform="linux"
+        )
+    }
+    local = LocalSplits(SandboxConfig(), environ=env_managed_only, state_dir=tmp_path / "local")
+    creds = {item.kind: item for item in await local.credentials()}
+
+    assert unsandboxed[HarnessKind.CLAUDE].ready is False
+    assert creds[HarnessKind.CLAUDE].state == "unauthenticated"
+    assert sandboxed[HarnessKind.CLAUDE].ready is True
+
+    # Now add a real local CLI login alongside a nonexistent Docker-only override.
+    local_login = home / ".claude" / ".credentials.json"
+    local_login.parent.mkdir(parents=True)
+    local_login.write_text(
+        json.dumps({"claudeAiOauth": {"accessToken": "local-token", "expiresAt": 9999999999999}}),
+        encoding="utf-8",
+    )
+    env_with_stale_override = {
+        "HOME": str(home),
+        "PATH": "",
+        "TTH_SANDBOX_CLAUDE_AUTH_FILE": str(tmp_path / "nonexistent.json"),
+    }
+    unsandboxed_with_override = {
+        info.kind: info
+        for info in harness_host_infos(
+            env_with_stale_override, sandboxes=False, sources_dir=tmp_path, platform="linux"
+        )
+    }
+    assert unsandboxed_with_override[HarnessKind.CLAUDE].ready is True
+
+    # kinds_on_platform(environ=None) honors TTH_LOCAL_SPLITS_DIR in os.environ.
+    custom_sources = tmp_path / "custom-sources"
+    manifest = (
+        custom_sources / "tth-grok" / "src" / "tth_grok" / "data" / "compatibility" / "grok.json"
+    )
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"floor": {"platforms": ["linux"]}}), encoding="utf-8")
+    monkeypatch.setenv("TTH_LOCAL_SPLITS_DIR", str(custom_sources))
+    assert HarnessKind.GROK not in kinds_on_platform([HarnessKind.GROK], platform="win32")
