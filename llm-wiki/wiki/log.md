@@ -3298,3 +3298,22 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `tests/unit/test_client.py`.
 - Pages: [Fork conversations](requirements/fork-conversations.md) and the
   [HTTP API map](maps/http-api.md).
+
+## [2026-12-26] update | Claude Code 2.1.358 for Opus 5.6
+
+- Claude Code moved to `claude-agent-sdk` 0.2.205 (bundled CLI 2.1.358), also
+  its floor's SDK version; the CLI floor stays 2.1.316. On the same login, CLI
+  2.1.316 lists no model newer than Opus 5.5, and 2.1.358 lists Opus 5.6 and
+  Sonnet 5.6.
+- The CLI's aliases moved with it: `default` and `opus` now run Opus 5.6,
+  `sonnet` Sonnet 5.6 and `fable` Fable 5.2. Fable 5.2 is listed only as
+  `fable`, no longer as `claude-fable-5-2`.
+- The adapter now ends a message on all four terminal states of the CLI's
+  schema, adding `discarded` and `refused` to `completed` and `cancelled`; CLI
+  2.1.316 already named them.
+- A test now checks that the SDK pin equals the floor's SDK version.
+- The Claude Code gate passed; three newly called routes stay denied and are
+  expected denials.
+- Pages: [Testing guidelines](operations/testing-guidelines.md),
+  [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md)
+  and [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md).

@@ -26,17 +26,17 @@ from tth_claude.harness.compatibility import (
 )
 from tth_claude.shared.effort import validate_effort
 
-# The CLI names an account's newer models (claude-fable-5-2) only from the
-# catalog its organization is served, and in a home it has not run in before
-# it takes three sessions to get there: the first reads the login's account,
-# the next reads that account's feature flags (the first read them too, but
-# before it knew the account, and was told the catalog is off), and only the
-# one after that reads the catalog, within its own start-up. The first two do
-# their reading in the background, so discoveries that close the CLI at once
-# never finish it, and list just the built-in aliases for good. Hence this
-# process's first probe runs that many sessions first, each kept open this
-# long. In a sandbox 0.5 s was too short and 1 s enough (2026-11-10, CLI
-# 2.1.316).
+# The CLI names the models no alias of its own resolves to (claude-opus-5-5 on
+# CLI 2.1.358) only from the catalog its organization is served, and in a home
+# it has not run in before it takes three sessions to get there: the first
+# reads the login's account, the next reads that account's feature flags (the
+# first read them too, but before it knew the account, and was told the
+# catalog is off), and only the one after that reads the catalog, within its
+# own start-up. The first two do their reading in the background, so
+# discoveries that close the CLI at once never finish it, and list just the
+# built-in aliases for good. Hence this process's first probe runs that many
+# sessions first, each kept open this long. In a sandbox 0.5 s was too short
+# and 1 s enough (2026-11-10, CLI 2.1.316).
 _ACCOUNT_READ_SESSIONS = 2
 _ACCOUNT_READ_SECONDS = 2.0
 # How many more probes of this process run them. A list that names a catalog
@@ -252,8 +252,8 @@ def _with_api_key_models(
 def _api_key_models(api_key: str) -> tuple[HarnessModelInfo, ...]:
     """The models an API key may use, from the Models API (a gateway route).
 
-    The CLI on an API key lists only its built-in aliases, so the account's
-    newer models (claude-fable-5-2, say) are named here; any session model is
+    The CLI on an API key lists only its built-in aliases, so the key's
+    other models (claude-opus-5-5, say) are named here; any session model is
     passed to the CLI as is. Best effort: on any failure the CLI's own list
     stands."""
     base = os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"

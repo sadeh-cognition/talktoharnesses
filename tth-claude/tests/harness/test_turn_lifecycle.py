@@ -113,11 +113,13 @@ async def test_a_held_result_continues_when_the_turn_runs_another_native_turn() 
 
 
 @pytest.mark.asyncio
-async def test_a_held_result_ends_the_turn_when_its_last_message_ends() -> None:
+@pytest.mark.parametrize("state", ["completed", "cancelled", "discarded", "refused"])
+async def test_a_held_result_ends_the_turn_when_its_last_message_ends(state: str) -> None:
     lifecycle, recorder = _lifecycle()
     turn_id = await _steered_turn_with_held_result(lifecycle, recorder)
-    # The CLI handed the steer over mid-turn: it ends without a native turn of its own.
-    await lifecycle.on_native(_report("steer", "completed"))
+    # The steer ends without a native turn of its own, as when the CLI handed it
+    # over mid-turn (completed) or never runs it.
+    await lifecycle.on_native(_report("steer", state))
     assert recorder.terminals() == [("turn_completed", turn_id)]
     # Nothing is left to drain.
     await asyncio.wait_for(lifecycle.await_drain(), timeout=0.1)

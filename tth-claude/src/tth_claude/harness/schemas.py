@@ -125,10 +125,11 @@ class ClaudeResultMessage(BaseModel):
 class ClaudeCommandLifecycle(BaseModel):
     """The CLI's report on one user message it was sent (``command_lifecycle``).
 
-    ``command_uuid`` is the uuid the message was sent with. CLI 2.1.316
-    reports ``queued``, ``started`` (handed to the model, mid-turn or as a
-    native turn of its own), ``completed`` and ``cancelled``. Fields the CLI
-    adds later are ignored: only these two decide anything.
+    ``command_uuid`` is the uuid the message was sent with. The CLI reports
+    ``queued``, ``started`` (handed to the model, mid-turn or as a native turn
+    of its own), then exactly one of the states that end the message (see
+    ``ended``). Fields the CLI adds later are ignored: only these two decide
+    anything.
     """
 
     model_config = ConfigDict(extra="ignore", frozen=True)
@@ -136,6 +137,12 @@ class ClaudeCommandLifecycle(BaseModel):
     type: Literal["command_lifecycle"] = "command_lifecycle"
     command_uuid: str
     state: str
+
+    @property
+    def ended(self) -> bool:
+        """Whether the CLI is done with the message, in any of the terminal
+        states its schema names (the same in CLI 2.1.316 and 2.1.358)."""
+        return self.state in {"completed", "cancelled", "discarded", "refused"}
 
 
 # The steps of the assistant message the model is writing (``stream_event``).

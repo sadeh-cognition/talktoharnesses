@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/adapters
   - status/implemented
-last_verified: 2026-12-08
-verified_against_commit: 186f237fa278f96166c6f9e08bba0cadde250818
+last_verified: 2026-12-26
+verified_against_commit: 435f78639c83909295220563285ba1a099688fda
 sources:
   - raw/product/readme.md
   - raw/product/snappy-chat-approved-plan.md
@@ -95,7 +95,8 @@ model, mode or effort fails the probe.
 Claude Code advertises the models its CLI lists (`get_server_info`), each
 alias labelled with the version it resolves to, and on a login nothing else.
 The CLI names
-an account's newer models, such as `claude-fable-5-2`, only from the model
+the models no alias of its own resolves to, such as `claude-opus-5-5` on CLI
+2.1.358 (whose `opus` is Opus 5.6 and `fable` Fable 5.2), only from the model
 catalog its organization is served
 (`GET /api/organizations/<id>/model_selector/cc`), and reads that catalog only
 when the account's feature flags (`POST /api/eval/sdk-*`) turn it on. The

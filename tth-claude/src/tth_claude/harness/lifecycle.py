@@ -27,7 +27,6 @@ _LEFTOVER_TIMEOUT = 60.0
 # lifecycle at all this session. A CLI that reports none never ends a leftover
 # either, so past this the turn starts, each result ending its turn.
 _UNREPORTED_LEFTOVER_GRACE = 5.0
-_FINAL_STATES = frozenset({"completed", "cancelled"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,7 +322,7 @@ class TurnLifecycle:
             elif command in self._leftovers:
                 await self._leftovers.stop_once()
             return
-        if report.state not in _FINAL_STATES:
+        if not report.ended:
             return
         if command in self._leftovers:
             self._leftovers.discard(command, reset_stop=True)
