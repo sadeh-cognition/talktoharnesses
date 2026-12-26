@@ -319,19 +319,6 @@ async def test_a_cli_that_never_reports_the_steer_ended_ends_the_turn_on_its_res
 
 
 @pytest.mark.asyncio
-async def test_a_cli_that_reports_no_lifecycle_ends_each_turn_on_its_result(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    adapter, session, client = await scripted_session(monkeypatch)
-    await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
-    client.say("m1", "pong")
-    client.result()
-    events = await turn_events(adapter, session)
-    assert getattr(events[-1], "type", None) == "turn_completed"
-    await adapter.close(session)
-
-
-@pytest.mark.asyncio
 async def test_an_interrupt_between_native_turns_ends_the_turn_with_its_cost(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -529,6 +516,7 @@ async def test_a_failed_sdk_stream_fails_the_turn_and_is_read_again(
     client.result(interrupted=True)
     client.cancelled("hi")
     await asyncio.wait_for(submit, 2.0)
+    client.started("again")
     client.say("m1", "back")
     client.result()
     events = await turn_events(adapter, session)
@@ -753,6 +741,7 @@ async def test_a_delayed_stop_settles_before_the_next_prompt_is_admitted(
     release.set()
     await asyncio.wait_for(submit, 2.0)
     assert stopped.is_set() and client.prompts == ["hi", "next"]
+    client.started("next")
     client.say("m2", "safe")
     client.result()
     assert texts(await turn_events(adapter, session)) == ["safe"]
@@ -903,9 +892,9 @@ async def test_an_injected_native_turn_during_a_turn_stays_in_it(
     adapter, session, client = await scripted_session(monkeypatch)
     await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi"))
     client.queued("hi")
-    client.started("hi")
     client.say("m1", "noted")
     client.result(usage={"input_tokens": 4, "output_tokens": 1}, origin=_NOTIFICATION)
+    client.started("hi")
     client.say("m2", "pong")
     client.result(usage={"input_tokens": 6, "output_tokens": 2})
     client.completed("hi")
@@ -915,6 +904,31 @@ async def test_an_injected_native_turn_during_a_turn_stays_in_it(
     assert types.count("turn_completed") == 1
     usage = [e for e in events if isinstance(e, UsageUpdatedPayload)][-1]
     assert (usage.input_tokens, usage.output_tokens) == (10, 3)
+    await adapter.close(session)
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_answered_in_an_injected_native_turn_ends_on_its_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The frames CLI 2.1.358 sends when it hands the prompt over after a tool
+    result of a native turn a notification started."""
+    adapter, session, client = await scripted_session(monkeypatch)
+    turn_id = uuid4()
+    await adapter.submit(session, TurnRequest(turn_id=turn_id, prompt="hi"))
+    client.queued("hi")
+    client.started("hi")
+    client.say("m1", "answers both")
+    client.completed("hi")
+    client.result(usage={"input_tokens": 4, "output_tokens": 1}, origin=_NOTIFICATION)
+    events = await turn_events(adapter, session)
+    assert texts(events) == ["answers both"]
+    assert (getattr(events[-1], "type", None), getattr(events[-1], "turn_id", None)) == (
+        "turn_completed",
+        turn_id,
+    )
+    usage = [e for e in events if isinstance(e, UsageUpdatedPayload)][-1]
+    assert (usage.input_tokens, usage.output_tokens) == (4, 1)
     await adapter.close(session)
 
 

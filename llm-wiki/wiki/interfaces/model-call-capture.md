@@ -99,7 +99,7 @@ on-disk session records:
 
 - **Claude Code** (`tth-claude/src/tth_claude/harness/model_calls.py`): reads
   `$CLAUDE_CONFIG_DIR/projects/*/<session_id>.jsonl` (default `~/.claude`).
-  On CLI 2.1.300+ (including the 2.1.316 floor), `api-request-shape` carries
+  On CLI 2.1.300+ (the floor is above it), `api-request-shape` carries
   the full `system` instructions and `tools` definitions, `api-request-blob`
   carries injected context messages, and `api-request` links via `requestRef`
   to `assistant` records with usage (cache reads folded into `input_tokens`)

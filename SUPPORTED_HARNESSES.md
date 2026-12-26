@@ -8,7 +8,9 @@ Each harness publishes a **floor** (minimum identity and platforms) and
 adapter-owned capability flags. Models and efforts are discovered at probe
 from the installed CLI; each kind states which modes it applies, and a
 mode a kind does not apply is rejected. Newer identities above the floor
-are accepted; `latest_verified` is advisory only.
+are accepted, except where the floor is marked exact: a harness whose pinned
+SDK brings its own runtime runs only that pair. `latest_verified` is advisory
+only.
 
 ## Grok
 
@@ -69,8 +71,8 @@ are accepted; `latest_verified` is advisory only.
 ## Claude Code
 
 - Adapter version: `2026.8.5`
-- Floor: SDK `0.2.176` + CLI `>= 2.1.316` on linux, win32
-- Latest verified: `claude-agent-sdk-0.2.176-bundled-2.1.316` on linux
+- Floor: SDK `0.2.205` + CLI `2.1.358` (exact) on linux, win32
+- Latest verified: `claude-agent-sdk-0.2.205-bundled-2.1.358` on linux
 - Models and efforts are discovered at probe from the installed CLI.
 - Modes: `default`, `acceptEdits` and `plan`, applied as the CLI's permission mode (`bypassPermissions` is `yolo`).
 
@@ -82,7 +84,7 @@ are accepted; `latest_verified` is advisory only.
 
 ### Notes
 
-- Live create/resume/interaction proven on linux with SDK-bundled Claude Code CLI. Interrupt, multi-interaction and steer are published for the same linux gate. A steer goes to the CLI as a queued user message, which reaches the model after the next tool result, or as a native turn of its own (kept in the steered turn) when the turn ends first. The turn ends once the CLI reports each of its user messages (sent with their own uuid) completed or cancelled in its command_lifecycle frames, which the adapter reads from the pinned SDK's raw message stream. Nested activity is not published: adapters do not emit activity_started. The SDK remains a pinned split dependency; explicit CLI paths at or above the floor are accepted. The floor is CLI 2.1.316, the CLI the queued steer was verified on; CLI 2.1.88's model ignored a queued message. Modes default, acceptEdits and plan set the SDK permission mode; bypassPermissions is reserved for yolo. Allow-for-session grants are scoped to the CLI session and never written to settings files.
+- Live create/resume/interaction proven on linux with SDK-bundled Claude Code CLI. Interrupt, multi-interaction and steer are published for the same linux gate. A steer goes to the CLI as a queued user message, which reaches the model after the next tool result, or as a native turn of its own (kept in the steered turn) when the turn ends first. The turn ends once each of its user messages (sent with their own uuid) is answered by a native turn's result (user_message_uuids) or reported dropped (cancelled, discarded or refused) in the CLI's command_lifecycle frames, which the adapter reads from the pinned SDK's raw message stream. Nested activity is not published: adapters do not emit activity_started. The SDK remains a pinned split dependency and always runs the CLI it bundles, so the floor is that pair. The queued steer was first verified on CLI 2.1.316; CLI 2.1.88's model ignored a queued message. Modes default, acceptEdits and plan set the SDK permission mode; bypassPermissions is reserved for yolo. Allow-for-session grants are scoped to the CLI session and never written to settings files.
 
 ## OpenCode
 
