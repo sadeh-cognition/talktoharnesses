@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/conversations
   - status/implemented
-last_verified: 2026-12-04
-verified_against_commit: 97ec6fb7aff5937dd1ce4f423733c3623f625cd4
+last_verified: 2026-12-26
+verified_against_commit: 9048be713e570bd769ba9aba9c0a8791696846ed
 sources:
   - raw/product/fork-conversations-requirements.md
 ---
@@ -23,13 +23,13 @@ An owner can fork a conversation: a new conversation that begins with a copy of 
 
 ## Current behavior
 
-`POST /conversations/{conversation_id}/fork` with `{"harness_id", "approval_subject"}` answers `201` with the new conversation's snapshot. The copy is the source's retained messages and tool results of the turns that have ended in any way, in order, under new turn, message and tool ids; a turn still queued, running or waiting is left out, with every row of it. System messages, which no transcript carries either, are left out. The source is read in one transaction and is not changed; it may be archived or busy.
+`POST /conversations/{conversation_id}/fork` with `{"harness_id", "through_turn_id", "approval_subject"}` answers `201` with the new conversation's snapshot. The copy is the source's retained messages and tool results of the turns that have ended in any way, in order, under new turn, message and tool ids; a turn still queued, running or waiting is left out, with every row of it. `through_turn_id`, when given, names the last turn to copy: the turns after it are left out too. A turn the source does not have is not found, and one that has not ended is refused as an invalid state. System messages, which no transcript carries either, are left out. The source is read in one transaction and is not changed; it may be archived or busy.
 
 The fork is created as an [import](export-and-import-transcripts.md) is: a candidate session starts on the named harness, is told the rendered handoff in one seeding turn (nothing, for a source without ended turns), and the conversation, its copied rows as completed turns, its binding and one `transcript_imported` event are committed together. The copied history is not limited to a transcript document's 5,000 entries. A failed seed closes the candidate and creates nothing.
 
 The fork has its own binding, native session, turns and event log, and no link to its source: TalkToHarnesses stores none. It has no manual title; `title_derived` comes from the first prompt it received itself, and from its earliest copied prompt until then, so a new fork is titled as its source's first prompt and takes its own title with its first turn. `approval_subject`, when given, is the fork's.
 
-An `Idempotency-Key` works as for an import, per source (in a namespace disjoint from imports): a retry returns the fork the first attempt made, without reading the source again, and a retry naming another harness or `approval_subject` is an idempotency conflict. The official client's `fork_conversation` sends a key (a generated one when none is given) and waits at least `IMPORT_TIMEOUT_SECONDS`.
+An `Idempotency-Key` works as for an import, per source and `through_turn_id` (in a namespace disjoint from imports): a retry returns the fork the first attempt made, without reading the source again, and a retry naming another harness or `approval_subject` is an idempotency conflict. The official client's `fork_conversation` sends a key (a generated one when none is given) and waits at least `IMPORT_TIMEOUT_SECONDS`.
 
 `transcript_imported` remains a bounded count notification (`turn_count`, `message_count`, `tool_count`) for imports and forks alike. `TurnProjection` carries `copied` (from `TurnRecord.copied`) so snapshot and turn-page readers can identify copied turns without replaying the log. `MessageProjection` and `ToolProjection` carry conversation-wide monotonic `order_index` shared across messages and tools (and snapshots return rows in canonical order directly); live turns written after a fork continue strictly above copied items.
 
@@ -37,12 +37,13 @@ A copied turn is marked (`TurnRecord.copied`, migration 0010) as history the con
 
 ## Gap
 
-A fork copies every ended turn; forking up to an earlier turn is not built. This is not a provider-native thread fork, which stays out of scope: the fork's session knows the history as the handoff tells it, without the source session's hidden state. Seeding is a full model turn, so a fork takes as long as one.
+This is not a provider-native thread fork, which stays out of scope: the fork's session knows the history as the handoff tells it, without the source session's hidden state. Seeding is a full model turn, so a fork takes as long as one.
 
 ## Acceptance criteria
 
 - Forking creates a new owned conversation on the given harness with the source's ended turns copied in order under new ids.
 - A turn that has not ended is not copied.
+- With `through_turn_id`, the turns after it are not copied.
 - The source is unchanged and stays usable; the fork has its own native session.
 - The fork is titled by its first copied prompt until it receives one of its own.
 - A keyed retry returns the first fork; an unknown or foreign source is not found.
@@ -53,7 +54,7 @@ A fork copies every ended turn; forking up to an earlier turn is not built. This
 
 - `src/talktoharnesses/application/seeding.py` (`ConversationSeeder`, delegated from `application/service.py`)
 - `src/talktoharnesses/application/transcripts.py` (`copied_handoff`)
-- `src/talktoharnesses/application/persistence.py`, `src/talktoharnesses/django/persistence.py` (`read_retained_handoff(..., ended_only=True)`, bulk-materialized import/fork rows, canonical snapshot ordering)
+- `src/talktoharnesses/application/persistence.py`, `src/talktoharnesses/django/persistence.py` (`read_retained_handoff(..., ended_only=True, through_turn_id=...)`, bulk-materialized import/fork rows, canonical snapshot ordering)
 - `src/talktoharnesses/django/materialize.py` (`_recompute_derived_title`, `_next_item_order_index`)
 - `src/talktoharnesses/django/models.py`, `migrations/0010_turn_copied.py` (`TurnRecord.copied`), which `_query_turn_summaries` and `_conversation_usage` in `django/persistence.py` leave out
 - `src/talktoharnesses/django/api/routes.py`, `schemas.py` (`fork_conversation`, `ForkConversationBody`), `src/talktoharnesses/client.py` (`fork_conversation`)

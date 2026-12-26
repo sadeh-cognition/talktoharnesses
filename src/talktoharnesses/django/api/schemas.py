@@ -163,6 +163,8 @@ class ForkConversationBody(BaseModel):
 
     # The harness the fork runs on.
     harness_id: UUID
+    # The last turn the fork copies, one that has ended; all of them without it.
+    through_turn_id: UUID | None = None
     # Whose standing approval rules apply in the fork (``SubjectRuleScope``).
     approval_subject: str | None = Field(default=None, min_length=1, max_length=255)
 

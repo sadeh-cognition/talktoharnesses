@@ -484,12 +484,14 @@ async def fork_conversation(
     request: HttpRequest, conversation_id: UUID, body: ForkConversationBody
 ) -> tuple[int, ConversationSnapshot]:
     """Fork the conversation: a new one on ``harness_id`` that begins with a
-    copy of the turns that have ended and a fresh session told them. An
-    ``Idempotency-Key`` makes a retry return the fork the first attempt made."""
+    copy of the turns that have ended, or of those up to ``through_turn_id``,
+    and a fresh session told them. An ``Idempotency-Key`` makes a retry return
+    the fork the first attempt made."""
     snap = await get_service().fork_conversation(
         _owner(request),
         conversation_id,
         body.harness_id,
+        through_turn_id=body.through_turn_id,
         approval_subject=body.approval_subject,
         idempotency_key=request.headers.get("Idempotency-Key"),
     )

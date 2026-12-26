@@ -169,6 +169,47 @@ async def test_fork_copies_the_ended_turns_into_a_conversation_of_its_own(
 
 
 @pytest.mark.asyncio
+async def test_fork_through_a_turn_copies_nothing_after_it(tmp_path: Path) -> None:
+    service, persistence, _publisher, adapters = _service(tmp_path)
+    harness = await service.create_harness(
+        "owner", name="a", configuration=_config(HarnessKind.GROK, tmp_path)
+    )
+    source_id = (await service.create_conversation("owner", harness.id)).detail.conversation.id
+    first = _turn(persistence, source_id, "build the thing", "done")
+    second = _turn(persistence, source_id, "now ship it", "shipped")
+    running = _turn(persistence, source_id, "and again", None, status=TurnStatus.RUNNING)
+    created = len(adapters)
+
+    early = await service.fork_conversation(
+        "owner", source_id, harness.id, through_turn_id=first, idempotency_key="k"
+    )
+    retry = await service.fork_conversation(
+        "owner", source_id, harness.id, through_turn_id=first, idempotency_key="k"
+    )
+    late = await service.fork_conversation(
+        "owner", source_id, harness.id, through_turn_id=second, idempotency_key="k"
+    )
+
+    assert [message.text for message in early.detail.messages] == ["build the thing", "done"]
+    assert "now ship it" not in adapters[created].submissions[0].prompt
+    # A key names one fork of the source up to one turn.
+    assert retry.detail.conversation.id == early.detail.conversation.id
+    assert late.detail.conversation.id != early.detail.conversation.id
+    assert [message.text for message in late.detail.messages] == [
+        "build the thing",
+        "done",
+        "now ship it",
+        "shipped",
+    ]
+
+    for turn_id, code in ((running, ErrorCode.INVALID_STATE), (uuid4(), ErrorCode.NOT_FOUND)):
+        with pytest.raises(DomainError) as refused:
+            await service.fork_conversation("owner", source_id, harness.id, through_turn_id=turn_id)
+        assert refused.value.code is code
+    await service.stop()
+
+
+@pytest.mark.asyncio
 async def test_fork_of_a_conversation_without_ended_turns_starts_empty(tmp_path: Path) -> None:
     service, persistence, publisher, adapters = _service(tmp_path)
     harness = await service.create_harness(

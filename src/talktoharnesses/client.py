@@ -807,12 +807,14 @@ class AsyncTalkToHarnessesClient:
         conversation_id: UUID,
         harness_id: UUID,
         *,
+        through_turn_id: UUID | None = None,
         approval_subject: str | None = None,
         idempotency_key: str | None = None,
         timeout: _Timeout = _UNSET,
     ) -> ConversationSnapshot:
         """Fork a conversation: a new one on ``harness_id`` that begins with a
-        copy of its turns that have ended and a fresh session told them.
+        copy of its turns that have ended, or of those up to
+        ``through_turn_id``, and a fresh session told them.
 
         Neither conversation changes the other afterwards. The server tells
         the new session the history as a full model turn before it answers,
@@ -824,6 +826,8 @@ class AsyncTalkToHarnessesClient:
         if isinstance(timeout, _UnsetType):
             timeout = None if self._timeout is None else max(self._timeout, IMPORT_TIMEOUT_SECONDS)
         body: dict[str, Any] = {"harness_id": str(harness_id)}
+        if through_turn_id is not None:
+            body["through_turn_id"] = str(through_turn_id)
         if approval_subject is not None:
             body["approval_subject"] = approval_subject
         response = await self._request(

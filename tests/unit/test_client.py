@@ -1676,9 +1676,13 @@ async def test_fork_conversation_is_keyed_and_outlasts_the_seed(handler: Recordi
         assert request.extensions["timeout"]["read"] == IMPORT_TIMEOUT_SECONDS
 
         handler.respond(201, _snapshot())
-        await client.fork_conversation(source_id, _HARNESS_ID, timeout=5.0)
+        turn_id = uuid4()
+        await client.fork_conversation(source_id, _HARNESS_ID, through_turn_id=turn_id, timeout=5.0)
         request = handler.requests[-1]
-        assert json.loads(request.content) == {"harness_id": str(_HARNESS_ID)}
+        assert json.loads(request.content) == {
+            "harness_id": str(_HARNESS_ID),
+            "through_turn_id": str(turn_id),
+        }
         assert UUID(request.headers["Idempotency-Key"])
         assert request.extensions["timeout"]["read"] == 5.0
 

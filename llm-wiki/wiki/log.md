@@ -3226,3 +3226,15 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `scripts/check_split_drift.py` and `wiki_lint`; the rebuilt Codex image's
   note was read on Agentbahn's page in the trial stack.
 - Page: [Sign in to providers](requirements/sign-in-to-providers.md).
+
+## [2026-12-26] implement | Fork a conversation through one of its turns
+
+- `POST /conversations/{conversation_id}/fork` and the client's
+  `fork_conversation` accept an optional `through_turn_id`: the fork's copied
+  history ends with that turn. Without it, everything that ended is copied,
+  as before.
+- Verified with `tests/unit/application/test_conversation_fork.py`,
+  `tests/test_fork_persistence.py`, `tests/unit/django/test_api_fork.py` and
+  `tests/unit/test_client.py`.
+- Pages: [Fork conversations](requirements/fork-conversations.md) and the
+  [HTTP API map](maps/http-api.md).

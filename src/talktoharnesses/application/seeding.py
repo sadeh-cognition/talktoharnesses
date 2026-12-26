@@ -110,6 +110,7 @@ class ConversationSeeder:
         conversation_id: UUID,
         harness_id: UUID,
         *,
+        through_turn_id: UUID | None = None,
         approval_subject: str | None = None,
         idempotency_key: str | None = None,
     ) -> ConversationSnapshot:
@@ -118,20 +119,26 @@ class ConversationSeeder:
 
         The copy is the retained messages and tool results of the turns that
         have ended, under new ids; a turn still queued, running or waiting is
-        left out. The source is not changed, and nothing links the two
+        left out. ``through_turn_id`` names the last turn to copy, which must
+        have ended; the turns after it are left out, and without it none is.
+        The source is not changed, and nothing links the two
         afterwards: each has its own session, turns and events. The fork has
         no manual title, so it is titled by its first copied prompt until it
         receives one of its own (``_recompute_derived_title``).
 
         Seeding is a full model turn, as for an import, and ``idempotency_key``
-        works as there, for this source: a retry returns the fork the first
-        attempt made, without reading the source again; a retry naming another
-        harness or approval subject is an idempotency conflict.
+        works as there, for this source and ``through_turn_id``: a retry
+        returns the fork the first attempt made, without reading the source
+        again; a retry naming another harness or approval subject is an
+        idempotency conflict.
         """
 
         async def fork(fork_id: UUID) -> ConversationSnapshot:
             copied = await self._persistence.read_retained_handoff(
-                conversation_id, owner_id=owner_id, ended_only=True
+                conversation_id,
+                owner_id=owner_id,
+                ended_only=True,
+                through_turn_id=through_turn_id,
             )
             return await self._seed_conversation(
                 owner_id,
@@ -147,7 +154,11 @@ class ConversationSeeder:
             idempotency_key,
             fork,
             namespace=_FORK_KEY_NAMESPACE,
-            scope_parts=(str(conversation_id),),
+            scope_parts=(
+                (str(conversation_id),)
+                if through_turn_id is None
+                else (str(conversation_id), str(through_turn_id))
+            ),
             approval_subject=approval_subject,
         )
 

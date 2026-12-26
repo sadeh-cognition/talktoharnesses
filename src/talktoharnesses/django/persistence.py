@@ -1295,6 +1295,7 @@ class DjangoPersistence:
         *,
         owner_id: str | None = None,
         ended_only: bool = False,
+        through_turn_id: UUID | None = None,
     ) -> HandoffDocument: ...
 
     def _lock_owned_aggregate(
@@ -1323,16 +1324,34 @@ class DjangoPersistence:
         conversation_id: UUID,
         owner_id: str | None = None,
         ended_only: bool = False,
+        through_turn_id: UUID | None = None,
     ) -> HandoffDocument:
         if owner_id is not None:
             with transaction.atomic():
                 # Lock so every row read belongs to one committed version.
                 self._lock_owned_aggregate(conversation_id, owner_id)
-                return self._read_retained_handoff(conversation_id, None, ended_only=ended_only)
+                return self._read_retained_handoff(
+                    conversation_id,
+                    None,
+                    ended_only=ended_only,
+                    through_turn_id=through_turn_id,
+                )
         # A fork copies the turns that have ended, and nothing of the others.
         rows: dict[str, Any] = {"conversation_id": conversation_id}
         if ended_only:
             rows["turn__status__in"] = [status.value for status in TERMINAL_TURN_STATUSES]
+        if through_turn_id is not None:
+            last = (
+                TurnRecord.objects.filter(conversation_id=conversation_id, turn_id=through_turn_id)
+                .values_list("order_index", "status")
+                .first()
+            )
+            if last is None:
+                raise not_found("turn")
+            order_index, status = last
+            if TurnStatus(status) not in TERMINAL_TURN_STATUSES:
+                raise DomainError(ErrorCode.INVALID_STATE, "The turn has not ended.")
+            rows["turn__order_index__lte"] = order_index
         entries: list[HandoffMessage | HandoffTool] = []
         for (
             message_id,
