@@ -12,7 +12,7 @@ from typing import Any, cast
 from uuid import uuid4
 
 from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting, IncompatibleReason
-from tth_types.errors import DomainError, incompatible, unsupported_setting
+from tth_types.errors import DomainError, incompatible, require_offered
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -57,6 +57,17 @@ def requested_cursor_mode(mode: str | None) -> str | None:
     if mode is None or mode in _DEFAULT_MODES:
         return None
     return mode
+
+
+def _advertised_model_id(model: str | None) -> str | None:
+    """The id Cursor's model list gives a configured model, or None when none is configured.
+
+    The list leaves out a selector's parameters and names the default model ``auto``.
+    """
+    if not model:
+        return None
+    model_id = model.partition("[")[0].strip()
+    return "auto" if model_id == "default" else model_id
 
 
 _EffortDiscovery = tuple[
@@ -122,15 +133,19 @@ async def probe_cursor(
             "supports_resume": load_session,
         }
     )
+    require_offered(
+        config.kind,
+        HarnessSetting.MODEL,
+        _advertised_model_id(config.model),
+        (model.id for model in models),
+    )
     validate_effort(config, capabilities)
-    requested_mode = requested_cursor_mode(config.mode)
-    if requested_mode is not None and all(mode.id != requested_mode for mode in modes):
-        raise unsupported_setting(
-            config.kind,
-            HarnessSetting.MODE,
-            config.mode,
-            supported=(mode.id for mode in modes),
-        )
+    require_offered(
+        config.kind,
+        HarnessSetting.MODE,
+        requested_cursor_mode(config.mode),
+        (mode.id for mode in modes),
+    )
     return capabilities, release
 
 

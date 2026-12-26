@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from tth_types.enums import ErrorCode, HarnessSetting
-from tth_types.errors import DomainError, unsupported_setting
+from tth_types.errors import DomainError, require_offered
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -108,22 +108,19 @@ async def probe_antigravity(
             "supports_resume": capabilities.supports_resume and discovery.resume_session,
         }
     )
+    require_offered(
+        config.kind,
+        HarnessSetting.MODEL,
+        config.model,
+        (model.id for model in discovery.models),
+    )
     validate_effort(config, capabilities)
-    requested_mode = requested_antigravity_mode(config.mode)
-    if requested_mode is not None and all(mode.id != requested_mode for mode in discovery.modes):
-        raise unsupported_setting(
-            config.kind,
-            HarnessSetting.MODE,
-            config.mode,
-            supported=(mode.id for mode in discovery.modes),
-        )
-    if config.model is not None and all(model.id != config.model for model in discovery.models):
-        raise unsupported_setting(
-            config.kind,
-            HarnessSetting.MODEL,
-            config.model,
-            supported=(model.id for model in discovery.models),
-        )
+    require_offered(
+        config.kind,
+        HarnessSetting.MODE,
+        requested_antigravity_mode(config.mode),
+        (mode.id for mode in discovery.modes),
+    )
     return capabilities, release
 
 

@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from tth_types.enums import HarnessKind, HarnessSetting
-from tth_types.errors import unsupported_setting
+from tth_types.errors import require_offered, unsupported_setting
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration, HarnessModelInfo
 
 from tth_muse.harness.compatibility import compare_versions, load_muse_compatibility
@@ -41,26 +41,16 @@ def require_default_mode(mode: str | None) -> None:
 
 async def probe_muse(config: HarnessConfiguration) -> HarnessCapabilities:
     require_default_mode(config.mode)
-    if config.effort is not None:
-        # MSP does not advertise efforts.
-        raise unsupported_setting(
-            HarnessKind.MUSE,
-            HarnessSetting.EFFORT,
-            config.effort,
-            supported=(),
-        )
+    # MSP does not advertise efforts.
+    require_offered(HarnessKind.MUSE, HarnessSetting.EFFORT, config.effort, ())
     doc = load_muse_compatibility()
     # Before looking for the CLI: installing it would not help on this platform.
     assert_supported_platform(sys.platform, doc.floor.platforms, harness_label="muse")
     executable = resolve_kind_executable(HarnessKind.MUSE)
     version, models = await _inspect_host(executable, config)
-    if config.model is not None and config.model not in {model.id for model in models}:
-        raise unsupported_setting(
-            HarnessKind.MUSE,
-            HarnessSetting.MODEL,
-            config.model,
-            supported=(model.id for model in models),
-        )
+    require_offered(
+        HarnessKind.MUSE, HarnessSetting.MODEL, config.model, (model.id for model in models)
+    )
     return HarnessCapabilities(
         kind=HarnessKind.MUSE,
         version=version,

@@ -263,6 +263,14 @@ class ExecutableReason(StrEnum):
     SPAWN_FAILED = "spawn_failed"
 
 
+class DirectoryReason(StrEnum):
+    """Why a harness cannot work in a directory that exists: ``details["reason"]`` of a
+    ``working_directory_not_found`` or ``workspace_root_not_found``."""
+
+    NOT_A_DIRECTORY = "not_a_directory"
+    CANNOT_ENTER = "cannot_enter"
+
+
 class IncompatibleReason(StrEnum):
     """What a ``provider_incompatible`` found: its ``details["reason"]``."""
 
@@ -277,12 +285,20 @@ class IncompatibleReason(StrEnum):
     SDK_MISSING = "sdk_missing"
     SDK_VERSION_MISMATCH = "sdk_version_mismatch"
     UNSUPPORTED_SETTING = "unsupported_setting"
+    CONFLICTING_SETTINGS = "conflicting_settings"
+    PROVIDER_RELAY_FAILED = "provider_relay_failed"
+    NO_MODEL = "no_model"
+    MODEL_WITHOUT_PROVIDER = "model_without_provider"
 
 
 class HarnessSetting(StrEnum):
-    """A ``HarnessConfiguration`` field whose value the harness itself must offer."""
+    """What a refused configuration names: a ``HarnessConfiguration`` field, or a part
+    of its model, the provider before the slash or a parameter in Cursor's brackets."""
 
     EFFORT = "effort"
     MODE = "mode"
     MODEL = "model"
+    MODEL_PARAMETER = "model_parameter"
+    PROVIDER = "provider"
     SERVICE_TIER = "service_tier"
+    YOLO = "yolo"

@@ -1149,7 +1149,9 @@ async def test_switch_validation_matches_a_cursor_selector_by_its_model_id() -> 
         else:
             with pytest.raises(DomainError) as exc:
                 await service._validate_switch_target("owner", harness)
-            assert (exc.value.details["setting"], exc.value.details["value"]) == ("model", model)
+            # A Cursor selector is refused by its model id, without the parameters.
+            refused = "composer-3" if kind is HarnessKind.CURSOR else model
+            assert (exc.value.details["setting"], exc.value.details["value"]) == ("model", refused)
 
 
 @pytest.mark.asyncio

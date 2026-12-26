@@ -3315,8 +3315,13 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - A sandbox out of processes and a working directory that cannot be entered are
   reported as such, not as a CLI that could not be started.
 - An effort, model, mode or service tier the harness does not offer is named with
-  the ones to choose from, and with the selected model when the offer depends on
-  it; a failed Claude model listing says so.
+  the ones to choose from, and with the selected model when that model's own list
+  is the limit; a failed Claude model listing says so. Cursor and Antigravity
+  sessions refuse them in the same words, and Cursor's probe checks the model.
+- A mode that cannot be combined with yolo names both instead of saying that the
+  harness does not offer the mode.
+- `tth-harness` names a provider relay that does not answer, a missing provider and
+  a model without a known provider.
 - A failed sign-in names the harness: "authentication of grok failed; …".
 - The proxy and the split images are upgraded together: an older split sends no
   reason, so its errors stay generic.

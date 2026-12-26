@@ -18,8 +18,8 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind, HarnessSetting
+from tth_types.errors import DomainError, unsupported_setting
 from tth_types.events import HarnessEvent, InteractionRequestedPayload
 from tth_types.harness import (
     CanonicalQuestion,
@@ -587,10 +587,12 @@ class AntigravityAdapter:
             return
         thought = thought_level_option(self._config_options)
         if thought is None:
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "Antigravity model does not advertise a thinking level",
-                details={"model": self._current_model()},
+            raise unsupported_setting(
+                HarnessKind.ANTIGRAVITY,
+                HarnessSetting.EFFORT,
+                self._effort,
+                supported=(),
+                model=self._current_model(),
             )
         await self._set_option(session_id, thought.id, self._effort, force=force)
 

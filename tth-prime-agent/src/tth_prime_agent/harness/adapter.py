@@ -17,8 +17,8 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting
-from tth_types.errors import DomainError, unsupported_setting
+from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting, IncompatibleReason
+from tth_types.errors import DomainError, incompatible, require_offered
 from tth_types.events import HarnessEvent
 from tth_types.harness import (
     HarnessCapabilities,
@@ -116,14 +116,8 @@ class PrimeAgentAdapter:
         self._redaction_patterns = patterns
 
     def build_argv(self, config: HarnessConfiguration) -> tuple[str, ...]:
-        if config.mode is not None:
-            # Thinking is the effort now.
-            raise unsupported_setting(
-                config.kind,
-                HarnessSetting.MODE,
-                config.mode,
-                supported=(),
-            )
+        # Thinking is the effort now.
+        require_offered(config.kind, HarnessSetting.MODE, config.mode, ())
         return build_prime_agent_argv(model=config.model, effort=config.effort)
 
     async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
@@ -471,17 +465,12 @@ class PrimeAgentAdapter:
 
     @staticmethod
     def _split_model(model: str) -> tuple[str, str]:
-        if "/" not in model:
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "prime agent per-turn model must be provider/model",
-                details={"model": model},
-            )
-        provider, model_id = model.split("/", 1)
+        provider, _slash, model_id = model.partition("/")
         if not provider or not model_id:
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
+            raise incompatible(
+                HarnessKind.PRIME_AGENT,
+                IncompatibleReason.MODEL_WITHOUT_PROVIDER,
                 "prime agent per-turn model must be provider/model",
-                details={"model": model},
+                model=model,
             )
         return provider, model_id

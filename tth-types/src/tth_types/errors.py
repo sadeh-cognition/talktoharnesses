@@ -110,3 +110,35 @@ def unsupported_setting(
         supported=list(supported),
         model=model,
     )
+
+
+def require_offered(
+    kind: HarnessKind,
+    setting: HarnessSetting,
+    value: str | None,
+    offered: Iterable[str],
+    *,
+    model: str | None = None,
+) -> None:
+    """Refuse a configured value that is not among those ``offered``.
+
+    ``None`` leaves the setting unset, which every harness accepts. ``model`` is
+    as in ``unsupported_setting``.
+    """
+    supported = list(offered)
+    if value is not None and value not in supported:
+        raise unsupported_setting(kind, setting, value, supported=supported, model=model)
+
+
+def conflicting_settings(
+    kind: HarnessKind, setting: HarnessSetting, value: str | None, *, other: HarnessSetting
+) -> DomainError:
+    """The error of a value the harness offers, but not together with ``other``."""
+    return incompatible(
+        kind,
+        IncompatibleReason.CONFLICTING_SETTINGS,
+        f"{kind.value} cannot combine the requested {setting} with {other}",
+        setting=setting,
+        value=value,
+        other=other,
+    )

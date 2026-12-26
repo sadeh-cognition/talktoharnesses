@@ -5,14 +5,22 @@ from __future__ import annotations
 import pytest
 
 from tth_types.enums import (
+    DirectoryReason,
     ErrorCode,
     ExecutableReason,
     HarnessKind,
     HarnessSetting,
     IncompatibleReason,
 )
-from tth_types.errors import incompatible, unsupported_setting
+from tth_types.errors import (
+    DomainError,
+    conflicting_settings,
+    incompatible,
+    require_offered,
+    unsupported_setting,
+)
 from tth_types.public_messages import (
+    _DIRECTORY_REASONS,
     _EXECUTABLE_REASONS,
     _INCOMPATIBLE_REASONS,
     public_message,
@@ -63,6 +71,7 @@ def test_an_executable_of_another_user_says_how_to_fix_it(configured: bool) -> N
 
 
 def test_every_reason_has_its_wording() -> None:
+    assert set(_DIRECTORY_REASONS) == set(DirectoryReason)
     assert set(_EXECUTABLE_REASONS) == set(ExecutableReason)
     assert set(_INCOMPATIBLE_REASONS) == set(IncompatibleReason)
 
@@ -149,6 +158,7 @@ def test_an_incompatible_cli_is_explained_without_its_output(reason: str) -> Non
         "setting": "effort",
         "value": "sk-live; rm -rf",
         "model": "sk-live; rm -rf",
+        "other": "yolo",
     }
     for harness in ("cursor", "sk-live; rm -rf"):
         message = public_message(
@@ -281,3 +291,59 @@ def test_a_setting_the_model_does_not_offer_names_the_model(
 ) -> None:
     error = unsupported_setting(HarnessKind.CODEX, setting, value, supported=supported, model=model)
     assert public_message(error.code, details=error.details) == expected
+
+
+def test_a_value_is_refused_only_when_it_is_set_and_not_offered() -> None:
+    require_offered(HarnessKind.CODEX, HarnessSetting.EFFORT, None, ())
+    require_offered(HarnessKind.CODEX, HarnessSetting.EFFORT, "low", iter(["low", "high"]))
+    with pytest.raises(DomainError) as exc:
+        require_offered(
+            HarnessKind.CODEX, HarnessSetting.EFFORT, "max", iter(["low", "high"]), model="gpt-mini"
+        )
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        'codex does not offer the effort "max" for the model "gpt-mini"; '
+        "choose one of: low, high, or choose another model"
+    )
+
+
+def test_settings_that_exclude_each_other_are_both_named() -> None:
+    error = conflicting_settings(
+        HarnessKind.CLAUDE, HarnessSetting.MODE, "plan", other=HarnessSetting.YOLO
+    )
+    assert public_message(error.code, details=error.details) == (
+        'claude cannot combine the mode "plan" with the yolo setting; leave the mode unset'
+    )
+    for unknown in ({"setting": "rm -rf"}, {"other": "rm -rf"}):
+        message = public_message(error.code, details={**error.details, **unknown})
+        assert message == "provider incompatible"
+
+
+def test_the_harness_kind_is_shown_by_its_package_name() -> None:
+    error = incompatible(HarnessKind.HARNESS, IncompatibleReason.NO_MODEL, "no model")
+    assert public_message(error.code, details=error.details) == (
+        "tth-harness has no model to run; configure a model provider for it in TalkToHarnesses"
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "directory", "generic"),
+    [
+        (
+            ErrorCode.WORKING_DIRECTORY_NOT_FOUND,
+            "the working directory",
+            "working directory not found",
+        ),
+        (ErrorCode.WORKSPACE_ROOT_NOT_FOUND, "a workspace root", "workspace root not found"),
+    ],
+)
+def test_an_unusable_directory_is_not_called_missing(
+    code: ErrorCode, directory: str, generic: str
+) -> None:
+    details = {"path": "/home/alice/project"}
+    assert public_message(code, details={**details, "reason": "cannot_enter"}) == (
+        f"{directory} cannot be entered by the user the harness runs as; check its permissions"
+    )
+    assert public_message(code, details={**details, "reason": "not_a_directory"}) == (
+        f"{directory} is not a directory"
+    )
+    assert public_message(code, details=details) == generic

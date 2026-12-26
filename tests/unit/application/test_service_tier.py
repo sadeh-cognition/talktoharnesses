@@ -63,11 +63,16 @@ def test_validate_service_tier_accepts_an_advertised_or_absent_tier(
 
 
 @pytest.mark.parametrize(
-    ("model", "service_tier", "advertised"),
-    (("gpt-plain", "priority", []), ("gpt-fast", "flex", ["priority"])),
+    ("model", "service_tier", "advertised", "named"),
+    (
+        ("gpt-plain", "priority", [], "gpt-plain"),
+        ("gpt-fast", "flex", ["priority"], "gpt-fast"),
+        # The harness-wide tiers are the limit, so another model would not help.
+        ("gpt-inherits", "flex", ["priority"], None),
+    ),
 )
 def test_validate_service_tier_rejects_an_unadvertised_tier(
-    model: str, service_tier: str, advertised: list[str]
+    model: str, service_tier: str, advertised: list[str], named: str | None
 ) -> None:
     with pytest.raises(DomainError) as exc:
         validate_service_tier(_configuration(model, service_tier), CAPABILITIES)
@@ -76,4 +81,4 @@ def test_validate_service_tier_rejects_an_unadvertised_tier(
         service_tier,
         advertised,
     )
-    assert exc.value.details["model"] == model
+    assert exc.value.details["model"] == named

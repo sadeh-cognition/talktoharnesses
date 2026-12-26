@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from tth_types.enums import HarnessKind, HarnessSetting
-from tth_types.errors import unsupported_setting
+from tth_types.errors import require_offered
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -15,28 +15,31 @@ def effective_efforts(
     capabilities: HarnessCapabilities,
     model: str | None,
 ) -> tuple[HarnessEffortInfo, ...]:
-    if model is not None:
-        model_id = model
-        if capabilities.kind is HarnessKind.CURSOR:
-            model_id = model.partition("[")[0].strip()
-        selected = next((item for item in capabilities.models if item.id == model_id), None)
-        if selected is not None and selected.efforts is not None:
-            return selected.efforts
-    return capabilities.efforts
+    own = _own_efforts(capabilities, model)
+    return capabilities.efforts if own is None else own
 
 
 def validate_effort(
     configuration: HarnessConfiguration,
     capabilities: HarnessCapabilities,
 ) -> None:
-    if configuration.effort is None:
-        return
-    advertised = effective_efforts(capabilities, configuration.model)
-    if all(item.id != configuration.effort for item in advertised):
-        raise unsupported_setting(
-            capabilities.kind,
-            HarnessSetting.EFFORT,
-            configuration.effort,
-            supported=(item.id for item in advertised),
-            model=configuration.model,
-        )
+    model = configuration.model
+    require_offered(
+        capabilities.kind,
+        HarnessSetting.EFFORT,
+        configuration.effort,
+        (item.id for item in effective_efforts(capabilities, model)),
+        # Another model helps only when this one's own list is the limit.
+        model=None if _own_efforts(capabilities, model) is None else model,
+    )
+
+
+def _own_efforts(
+    capabilities: HarnessCapabilities, model: str | None
+) -> tuple[HarnessEffortInfo, ...] | None:
+    """The efforts ``model`` lists itself; None when the harness-wide ones apply to it."""
+    if model is None:
+        return None
+    if capabilities.kind is HarnessKind.CURSOR:
+        model = model.partition("[")[0].strip()
+    return next((item.efforts for item in capabilities.models if item.id == model), None)

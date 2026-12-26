@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-from tth_types.enums import ErrorCode
+from tth_types.enums import DirectoryReason, ErrorCode
 from tth_types.errors import DomainError
 
 
@@ -24,13 +24,21 @@ def resolve_directory(path: str, *, error_code: ErrorCode) -> Path:
         raise DomainError(
             error_code,
             f"path is not a directory: {path}",
-            details={"path": path, "resolved": str(resolved)},
+            details={
+                "reason": DirectoryReason.NOT_A_DIRECTORY,
+                "path": path,
+                "resolved": str(resolved),
+            },
         )
     if not effective_access(resolved):
         raise DomainError(
             error_code,
             f"directory cannot be entered: {path}",
-            details={"path": path, "resolved": str(resolved)},
+            details={
+                "reason": DirectoryReason.CANNOT_ENTER,
+                "path": path,
+                "resolved": str(resolved),
+            },
         )
     return resolved
 

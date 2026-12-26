@@ -312,11 +312,15 @@ async def test_unadvertised_model_or_effort_fails_the_start(
     with pytest.raises(DomainError) as exc:
         await _start(adapter, _config(model="gemini-0"))
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("model", "gemini-0")
+    assert "gemini-3.8-flash" in exc.value.details["supported"]
 
     adapter = await _adapter(monkeypatch, FakeAgyProcess())
     with pytest.raises(DomainError) as exc:
         await _start(adapter, _config(effort="extreme"))
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("effort", "extreme")
+    assert exc.value.details["model"] is not None
 
 
 async def test_a_turn_streams_text_and_reports_the_prompt_usage(

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from tth_types.enums import HarnessSetting
-from tth_types.errors import unsupported_setting
+from tth_types.errors import require_offered
 
 from talktoharnesses.domain.enums import HarnessKind
 from talktoharnesses.domain.models import (
@@ -35,14 +35,28 @@ def _advertised_model(
     return next((item for item in capabilities.models if item.id == model_id), None)
 
 
+def _own_efforts(
+    capabilities: HarnessCapabilities, model: str | None
+) -> tuple[HarnessEffortInfo, ...] | None:
+    """The efforts ``model`` lists itself; None when the harness-wide ones apply to it."""
+    selected = _advertised_model(capabilities, model)
+    return selected.efforts if selected is not None else None
+
+
+def _own_service_tiers(
+    capabilities: HarnessCapabilities, model: str | None
+) -> tuple[HarnessServiceTierInfo, ...] | None:
+    """The tiers ``model`` lists itself; None when the harness-wide ones apply to it."""
+    selected = _advertised_model(capabilities, model)
+    return selected.service_tiers if selected is not None else None
+
+
 def effective_efforts(
     capabilities: HarnessCapabilities,
     model: str | None,
 ) -> tuple[HarnessEffortInfo, ...]:
-    selected = _advertised_model(capabilities, model)
-    if selected is not None and selected.efforts is not None:
-        return selected.efforts
-    return capabilities.efforts
+    own = _own_efforts(capabilities, model)
+    return capabilities.efforts if own is None else own
 
 
 def effective_service_tiers(
@@ -53,41 +67,34 @@ def effective_service_tiers(
 
     No model is the harness's default model, so the harness-wide tiers apply.
     """
-    selected = _advertised_model(capabilities, model)
-    if selected is not None and selected.service_tiers is not None:
-        return selected.service_tiers
-    return capabilities.service_tiers
+    own = _own_service_tiers(capabilities, model)
+    return capabilities.service_tiers if own is None else own
 
 
 def validate_effort(
     configuration: HarnessConfiguration,
     capabilities: HarnessCapabilities,
 ) -> None:
-    if configuration.effort is None:
-        return
-    advertised = effective_efforts(capabilities, configuration.model)
-    if all(item.id != configuration.effort for item in advertised):
-        raise unsupported_setting(
-            capabilities.kind,
-            HarnessSetting.EFFORT,
-            configuration.effort,
-            supported=(item.id for item in advertised),
-            model=configuration.model,
-        )
+    model = configuration.model
+    require_offered(
+        capabilities.kind,
+        HarnessSetting.EFFORT,
+        configuration.effort,
+        (item.id for item in effective_efforts(capabilities, model)),
+        # Another model helps only when this one's own list is the limit.
+        model=None if _own_efforts(capabilities, model) is None else model,
+    )
 
 
 def validate_service_tier(
     configuration: HarnessConfiguration,
     capabilities: HarnessCapabilities,
 ) -> None:
-    if configuration.service_tier is None:
-        return
-    advertised = effective_service_tiers(capabilities, configuration.model)
-    if all(item.id != configuration.service_tier for item in advertised):
-        raise unsupported_setting(
-            capabilities.kind,
-            HarnessSetting.SERVICE_TIER,
-            configuration.service_tier,
-            supported=(item.id for item in advertised),
-            model=configuration.model,
-        )
+    model = configuration.model
+    require_offered(
+        capabilities.kind,
+        HarnessSetting.SERVICE_TIER,
+        configuration.service_tier,
+        (item.id for item in effective_service_tiers(capabilities, model)),
+        model=None if _own_service_tiers(capabilities, model) is None else model,
+    )

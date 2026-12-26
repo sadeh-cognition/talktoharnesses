@@ -15,7 +15,7 @@ from typing import cast
 
 from pydantic import TypeAdapter
 from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting, IncompatibleReason
-from tth_types.errors import DomainError, incompatible, unsupported_setting
+from tth_types.errors import DomainError, incompatible, require_offered
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -71,13 +71,12 @@ def opencode_agent(mode: str | None) -> str | None:
 
 def require_advertised_mode(mode: str | None, modes: tuple[HarnessModeInfo, ...]) -> None:
     """Reject a mode the probe did not list as a primary agent."""
-    agent = opencode_agent(mode)
-    if agent is not None and modes and all(info.id != agent for info in modes):
-        raise unsupported_setting(
+    if modes:
+        require_offered(
             HarnessKind.OPENCODE,
             HarnessSetting.MODE,
-            mode,
-            supported=(info.id for info in modes),
+            opencode_agent(mode),
+            (info.id for info in modes),
         )
 
 

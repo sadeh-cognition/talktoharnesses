@@ -175,6 +175,21 @@ async def test_probe_cursor_success_and_error_paths(monkeypatch: pytest.MonkeyPa
         "telepathy",
     )
 
+    # The default model goes by both names, and a selector may carry parameters.
+    for model in ("auto", "default[]", "composer-2.5[fast=false]"):
+        await probe_mod.probe_cursor(
+            HarnessConfiguration(kind=HarnessKind.CURSOR, working_directory="/tmp", model=model)
+        )
+    with pytest.raises(DomainError) as model_exc:
+        await probe_mod.probe_cursor(
+            HarnessConfiguration(
+                kind=HarnessKind.CURSOR, working_directory="/tmp", model="retired-1[fast=false]"
+            )
+        )
+    assert model_exc.value.details["setting"] == "model"
+    assert model_exc.value.details["value"] == "retired-1"
+    assert model_exc.value.details["supported"] == ["auto", "composer-2.5"]
+
     async def boom(*_a: object, **_k: object) -> _Proc:
         raise OSError("cannot exec")
 

@@ -6,8 +6,8 @@ import asyncio
 import os
 from typing import Any, cast
 
-from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
-from tth_types.errors import DomainError, incompatible
+from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting, IncompatibleReason
+from tth_types.errors import DomainError, incompatible, require_offered
 
 from tth_antigravity import __version__
 from tth_antigravity.acp.connection import AcpConnection
@@ -241,17 +241,15 @@ async def set_config_option(
             "Antigravity configuration option is not advertised",
             details={"config_id": config_id},
         )
-    advertised = tuple(item.value for item in option.options)
-    if value not in advertised:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Antigravity configuration value is not advertised",
-            details={
-                "config_id": config_id,
-                "value": value,
-                "advertised_values": list(advertised),
-            },
-        )
+    # The options set are the model, the mode and the selected model's thinking level.
+    is_effort = option.category == "thought_level"
+    require_offered(
+        HarnessKind.ANTIGRAVITY,
+        HarnessSetting.EFFORT if is_effort else HarnessSetting(config_id),
+        value,
+        (item.value for item in option.options),
+        model=require_model_option(options).currentValue if is_effort else None,
+    )
     if skip_if_current and option.currentValue == value:
         return options
     result: object = None

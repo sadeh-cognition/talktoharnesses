@@ -7,7 +7,14 @@ from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any, Final, cast
 
-from tth_types.enums import ErrorCode, ExecutableReason, HarnessSetting, IncompatibleReason
+from tth_types.enums import (
+    DirectoryReason,
+    ErrorCode,
+    ExecutableReason,
+    HarnessKind,
+    HarnessSetting,
+    IncompatibleReason,
+)
 
 # Words an error from its details, or None when they do not say enough.
 _Formatter = Callable[[Mapping[str, Any]], str | None]
@@ -173,6 +180,14 @@ _EXECUTABLE_REASONS: Final[dict[str, str]] = {
     ExecutableReason.SPAWN_FAILED: "{program} was found but could not be started",
 }
 
+# Fixed vocabulary for a directory that exists but cannot be worked in.
+_DIRECTORY_REASONS: Final[dict[str, str]] = {
+    DirectoryReason.NOT_A_DIRECTORY: "{directory} is not a directory",
+    DirectoryReason.CANNOT_ENTER: (
+        "{directory} cannot be entered by the user the harness runs as; check its permissions"
+    ),
+}
+
 
 def _safe(pattern: re.Pattern[str], value: object) -> str | None:
     return value if isinstance(value, str) and pattern.fullmatch(value) else None
@@ -257,8 +272,15 @@ def _executable_message(details: Mapping[str, Any]) -> str | None:
     )
 
 
+def _directory_message(directory: str, details: Mapping[str, Any]) -> str | None:
+    template = _reason_message(_DIRECTORY_REASONS, details)
+    return template.format(directory=directory) if template is not None else None
+
+
 def _harness_label(details: Mapping[str, Any]) -> str:
-    return _safe(_SAFE_KIND_LABEL, details.get("harness")) or "this harness"
+    label = _safe(_SAFE_KIND_LABEL, details.get("harness")) or "this harness"
+    # The one kind whose value is no name of its own.
+    return "tth-harness" if label == HarnessKind.HARNESS else label
 
 
 def _platform_message(details: Mapping[str, Any]) -> str | None:
@@ -291,15 +313,35 @@ def _sdk_version_message(details: Mapping[str, Any]) -> str | None:
     )
 
 
+def _setting_name(setting: object) -> str | None:
+    if not isinstance(setting, str) or setting not in _SETTINGS:
+        return None
+    return setting.replace("_", " ")
+
+
+def _refused_value(name: str, details: Mapping[str, Any]) -> str:
+    value = _safe(_SAFE_SETTING_VALUE, details.get("value"))
+    return f'the {name} "{value}"' if value else f"the requested {name}"
+
+
+def _conflict_message(details: Mapping[str, Any]) -> str | None:
+    name = _setting_name(details.get("setting"))
+    other = _setting_name(details.get("other"))
+    if name is None or other is None:
+        return None
+    return (
+        f"{_harness_label(details)} cannot combine {_refused_value(name, details)} with the "
+        f"{other} setting; leave the {name} unset"
+    )
+
+
 def _setting_message(details: Mapping[str, Any]) -> str | None:
     """Name a configured value the harness, or the selected model, does not offer,
     and what to choose instead."""
-    setting = details.get("setting")
-    if not isinstance(setting, str) or setting not in _SETTINGS:
+    name = _setting_name(details.get("setting"))
+    if name is None:
         return None
-    name = setting.replace("_", " ")
-    value = _safe(_SAFE_SETTING_VALUE, details.get("value"))
-    refused = f'the {name} "{value}"' if value else f"the requested {name}"
+    refused = _refused_value(name, details)
     message = f"{_harness_label(details)} does not offer {refused}"
     other_model = ""
     if details.get("model") is not None:
@@ -355,6 +397,18 @@ _INCOMPATIBLE_REASONS: Final[dict[str, _Formatter]] = {
     ),
     IncompatibleReason.SDK_VERSION_MISMATCH: _sdk_version_message,
     IncompatibleReason.UNSUPPORTED_SETTING: _setting_message,
+    IncompatibleReason.CONFLICTING_SETTINGS: _conflict_message,
+    IncompatibleReason.PROVIDER_RELAY_FAILED: _about_harness(
+        "the TalkToHarnesses provider relay did not list the model providers of {harness}; "
+        "check the TalkToHarnesses server's logs and that it can be reached from where the "
+        "harness runs"
+    ),
+    IncompatibleReason.NO_MODEL: _about_harness(
+        "{harness} has no model to run; configure a model provider for it in TalkToHarnesses"
+    ),
+    IncompatibleReason.MODEL_WITHOUT_PROVIDER: _about_harness(
+        "{harness} needs a model named <provider>/<model>; choose one it lists"
+    ),
 }
 
 
@@ -366,6 +420,8 @@ def _incompatible_message(details: Mapping[str, Any]) -> str | None:
 
 # The codes whose ``details`` can say more than the fixed message.
 _FORMATTERS: Final[dict[ErrorCode, _Formatter]] = {
+    ErrorCode.WORKING_DIRECTORY_NOT_FOUND: partial(_directory_message, "the working directory"),
+    ErrorCode.WORKSPACE_ROOT_NOT_FOUND: partial(_directory_message, "a workspace root"),
     ErrorCode.INVALID_EXECUTABLE: _executable_message,
     ErrorCode.EXECUTABLE_OWNER_MISMATCH: _executable_message,
     ErrorCode.PROVIDER_INCOMPATIBLE: _incompatible_message,

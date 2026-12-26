@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 
 from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting, IncompatibleReason
-from tth_types.errors import DomainError, incompatible, unsupported_setting
+from tth_types.errors import DomainError, incompatible, require_offered
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -26,14 +26,8 @@ from tth_prime_agent.shared.paths import resolve_kind_executable
 async def probe_prime_agent(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, PrimeAgentReleaseRecord]:
-    if config.mode is not None:
-        # Thinking is the effort now.
-        raise unsupported_setting(
-            config.kind,
-            HarnessSetting.MODE,
-            config.mode,
-            supported=(),
-        )
+    # Thinking is the effort now.
+    require_offered(config.kind, HarnessSetting.MODE, config.mode, ())
     # Before looking for the CLI: installing it would not help on this platform.
     assert_supported_platform(
         sys.platform, load_prime_agent_compatibility().floor.platforms, harness_label="prime_agent"

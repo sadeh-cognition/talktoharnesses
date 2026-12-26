@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import httpx
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
+from tth_types.errors import DomainError, incompatible
 from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
 
 from tth_harness.providers.anthropic import AnthropicProvider
@@ -39,14 +39,17 @@ async def fetch_configured_providers(
     try:
         response = await client.get(f"{base}/_providers", timeout=10.0)
     except httpx.HTTPError as exc:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            f"Could not reach the TalkToHarnesses provider relay: {exc}",
+        raise incompatible(
+            HarnessKind.HARNESS,
+            IncompatibleReason.PROVIDER_RELAY_FAILED,
+            f"could not reach the provider relay: {type(exc).__name__}: {exc}",
         ) from exc
     if response.status_code != 200:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            f"The TalkToHarnesses provider relay returned HTTP {response.status_code}.",
+        raise incompatible(
+            HarnessKind.HARNESS,
+            IncompatibleReason.PROVIDER_RELAY_FAILED,
+            f"the provider relay returned HTTP {response.status_code}",
+            status_code=response.status_code,
         )
     try:
         payload = response.json()
@@ -75,9 +78,10 @@ def split_provider_model(model: str) -> tuple[str, str]:
     """Split ``'<provider>/<model_id>'`` into ``(provider_id, raw_model_id)``."""
     provider_id, sep, raw_model = model.partition("/")
     if not sep or not provider_id or not raw_model:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            f"tth-harness model {model!r} must have the form '<provider>/<model>'.",
-            details={"model": model},
+        raise incompatible(
+            HarnessKind.HARNESS,
+            IncompatibleReason.MODEL_WITHOUT_PROVIDER,
+            f"tth-harness model {model!r} must have the form '<provider>/<model>'",
+            model=model,
         )
     return provider_id, raw_model

@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 
 from tth_types.credentials import CredentialStatus
 from tth_types.enums import HarnessSetting
-from tth_types.errors import unsupported_setting
+from tth_types.errors import require_offered
 from tth_types.model_calls import ModelCallSections, TurnModelCalls
 from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
@@ -1437,31 +1437,20 @@ class TalkToHarnessesService:
             )
         configuration = harness.configuration
         capabilities = resolved_probe.capabilities
-        if (
-            configuration.model
-            and capabilities.models
-            and all(
-                m.id != advertised_model_id(capabilities, configuration.model)
-                for m in capabilities.models
-            )
-        ):
-            raise unsupported_setting(
+        if configuration.model and capabilities.models:
+            require_offered(
                 harness.kind,
                 HarnessSetting.MODEL,
-                configuration.model,
-                supported=(m.id for m in capabilities.models),
+                advertised_model_id(capabilities, configuration.model),
+                (m.id for m in capabilities.models),
             )
         # "default" is every kind's own mode, accepted though never advertised.
-        if (
-            configuration.mode not in {None, "", "default"}
-            and capabilities.modes
-            and all(m.id != configuration.mode for m in capabilities.modes)
-        ):
-            raise unsupported_setting(
+        if configuration.mode not in {"", "default"} and capabilities.modes:
+            require_offered(
                 harness.kind,
                 HarnessSetting.MODE,
                 configuration.mode,
-                supported=(m.id for m in capabilities.modes),
+                (m.id for m in capabilities.modes),
             )
         validate_effort(configuration, capabilities)
         validate_service_tier(configuration, capabilities)

@@ -404,6 +404,7 @@ def test_resolve_directory_refuses_one_it_cannot_enter(tmp_path: Path) -> None:
     with pytest.raises(DomainError) as exc:
         resolve_directory(str(locked), error_code=ErrorCode.WORKING_DIRECTORY_NOT_FOUND)
     assert exc.value.code is ErrorCode.WORKING_DIRECTORY_NOT_FOUND
+    assert exc.value.details["reason"] == "cannot_enter"
 
 
 def test_a_refused_fork_is_the_process_limit_not_the_cli() -> None:
