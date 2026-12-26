@@ -187,12 +187,13 @@ async def test_fork_through_a_turn_copies_nothing_after_it(tmp_path: Path) -> No
         "owner", source_id, harness.id, through_turn_id=first, idempotency_key="k"
     )
     late = await service.fork_conversation(
-        "owner", source_id, harness.id, through_turn_id=second, idempotency_key="k"
+        "owner", source_id, harness.id, through_turn_id=second, idempotency_key="k-late"
     )
 
     assert [message.text for message in early.detail.messages] == ["build the thing", "done"]
     assert "now ship it" not in adapters[created].submissions[0].prompt
-    # A key names one fork of the source up to one turn.
+    # A key names one fork of the source: matching through_turn_id replays,
+    # while any differing through_turn_id (another turn or None) conflicts.
     assert retry.detail.conversation.id == early.detail.conversation.id
     assert late.detail.conversation.id != early.detail.conversation.id
     assert [message.text for message in late.detail.messages] == [
@@ -201,6 +202,36 @@ async def test_fork_through_a_turn_copies_nothing_after_it(tmp_path: Path) -> No
         "now ship it",
         "shipped",
     ]
+    for conflicting_turn in (second, None):
+        with pytest.raises(DomainError) as conflict:
+            await service.fork_conversation(
+                "owner",
+                source_id,
+                harness.id,
+                through_turn_id=conflicting_turn,
+                idempotency_key="k",
+            )
+        assert conflict.value.code is ErrorCode.IDEMPOTENCY_CONFLICT
+
+    whole = await service.fork_conversation(
+        "owner", source_id, harness.id, idempotency_key="k-whole"
+    )
+    whole_retry = await service.fork_conversation(
+        "owner", source_id, harness.id, idempotency_key="k-whole"
+    )
+    assert whole_retry.detail.conversation.id == whole.detail.conversation.id
+    with pytest.raises(DomainError) as whole_conflict:
+        await service.fork_conversation(
+            "owner", source_id, harness.id, through_turn_id=first, idempotency_key="k-whole"
+        )
+    assert whole_conflict.value.code is ErrorCode.IDEMPOTENCY_CONFLICT
+
+    # read_retained_handoff with ended_only=False honors through_turn_id without
+    # enforcing fork's terminal-turn restriction.
+    through_running = await persistence.read_retained_handoff(
+        source_id, owner_id="owner", ended_only=False, through_turn_id=running
+    )
+    assert {entry.turn_id for entry in through_running.entries} == {first, second, running}
 
     for turn_id, code in ((running, ErrorCode.INVALID_STATE), (uuid4(), ErrorCode.NOT_FOUND)):
         with pytest.raises(DomainError) as refused:

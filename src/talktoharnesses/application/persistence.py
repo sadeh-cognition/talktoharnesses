@@ -493,7 +493,8 @@ class Persistence(Protocol):
         set (as for a fork), turns still queued, running or waiting are left
         out with every row of theirs. ``through_turn_id`` leaves out the turns
         after that one: a turn the conversation does not have is not found, and
-        one that has not ended an invalid state. Merges rows by ``(turn.order_index,
+        when ``ended_only`` is also set, one that has not ended is an invalid
+        state. Merges rows by ``(turn.order_index,
         item.order_index, id)``. Reasoning, plans, raw events, and full tool
         output are never read here — see ``application.handoff``.
         """

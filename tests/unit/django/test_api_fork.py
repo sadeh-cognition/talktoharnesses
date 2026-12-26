@@ -146,14 +146,40 @@ def test_fork_route_makes_a_conversation_with_the_sources_history(
 
     # Up to one of its turns, named by its id.
     (source_turn,) = source.json()["detail"]["turns"]
+    # Reusing the whole-chat key with an explicit through_turn_id conflicts.
+    through_conflict = _fork(
+        client,
+        source_id,
+        {
+            "harness_id": str(harness_id),
+            "approval_subject": "person:1",
+            "through_turn_id": source_turn["id"],
+        },
+        HTTP_AUTHORIZATION=auth_header,
+        HTTP_IDEMPOTENCY_KEY="fork-1",
+    )
+    assert through_conflict.status_code == 409
+    assert through_conflict.json()["code"] == "idempotency_conflict"
+
     up_to = _fork(
         client,
         source_id,
         {"harness_id": str(harness_id), "through_turn_id": source_turn["id"]},
         HTTP_AUTHORIZATION=auth_header,
+        HTTP_IDEMPOTENCY_KEY="fork-turn",
     )
     assert up_to.status_code == 201, up_to.content
     assert len(up_to.json()["detail"]["messages"]) == 2
+    # Reusing the partial-fork key for a whole-chat fork conflicts.
+    whole_conflict = _fork(
+        client,
+        source_id,
+        {"harness_id": str(harness_id)},
+        HTTP_AUTHORIZATION=auth_header,
+        HTTP_IDEMPOTENCY_KEY="fork-turn",
+    )
+    assert whole_conflict.status_code == 409
+    assert whole_conflict.json()["code"] == "idempotency_conflict"
     other_turn = _fork(
         client,
         source_id,

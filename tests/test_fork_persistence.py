@@ -151,6 +151,11 @@ async def test_a_fork_reads_the_turns_that_ended_and_no_other() -> None:
     with pytest.raises(DomainError) as unfinished:
         await persistence.read_retained_handoff(cid, ended_only=True, through_turn_id=second)
     assert unfinished.value.code is ErrorCode.INVALID_STATE
+    # Without ended_only, through_turn_id does not enforce fork's ended-turn rule.
+    through_running = await persistence.read_retained_handoff(
+        cid, owner_id="owner", ended_only=False, through_turn_id=second
+    )
+    assert {entry.turn_id for entry in through_running.entries} == {first, second}
     # The export still reads every retained row.
     exported, _title = await persistence.read_retained_export(cid, "owner")
     assert {entry.turn_id for entry in exported.entries} == {first, second}

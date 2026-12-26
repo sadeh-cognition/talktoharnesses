@@ -1349,7 +1349,7 @@ class DjangoPersistence:
             if last is None:
                 raise not_found("turn")
             order_index, status = last
-            if TurnStatus(status) not in TERMINAL_TURN_STATUSES:
+            if ended_only and TurnStatus(status) not in TERMINAL_TURN_STATUSES:
                 raise DomainError(ErrorCode.INVALID_STATE, "The turn has not ended.")
             rows["turn__order_index__lte"] = order_index
         entries: list[HandoffMessage | HandoffTool] = []

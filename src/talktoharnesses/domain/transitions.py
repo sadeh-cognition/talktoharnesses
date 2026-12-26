@@ -103,6 +103,9 @@ class ConversationState(BaseModel):
     # Latest usage/cost reported by the active turn; folded into
     # ``binding.session_usage`` when the turn ends.
     active_turn_usage: SessionUsageTotals | None = None
+    # Requested ``through_turn_id`` when this conversation was created by a
+    # fork, so keyed retries can detect a differing fork boundary.
+    fork_through_turn_id: UUID | None = None
 
     @model_validator(mode="before")
     @classmethod

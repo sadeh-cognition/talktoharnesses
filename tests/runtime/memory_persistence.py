@@ -972,7 +972,7 @@ class MemoryPersistence:
             last = self.turns.get(conversation_id, {}).get(through_turn_id)
             if last is None:
                 raise DomainError(ErrorCode.NOT_FOUND, "turn not found")
-            if last.status not in TERMINAL_TURN_STATUSES:
+            if ended_only and last.status not in TERMINAL_TURN_STATUSES:
                 raise DomainError(ErrorCode.INVALID_STATE, "The turn has not ended.")
             ordered = self.turn_order.get(conversation_id, [])
             kept = set(ordered[: ordered.index(through_turn_id) + 1])
