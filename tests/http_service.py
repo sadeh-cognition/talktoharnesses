@@ -17,8 +17,7 @@ from django.test import Client
 
 from talktoharnesses.application.broker import InProcessCommittedEventBroker
 from talktoharnesses.application.service import TalkToHarnessesService
-from talktoharnesses.django import asgi as asgi_mod
-from talktoharnesses.django.asgi import reset_service_for_tests
+from talktoharnesses.django.asgi import reset_service_for_tests, set_service_for_tests
 from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.providers.registry import AdapterRegistry
 from talktoharnesses.runtime.manager import RuntimeManager
@@ -50,7 +49,7 @@ def install_service(
     svc._worker_id = worker_id  # type: ignore[attr-defined]
     if prepare is not None:
         prepare(svc)
-    asgi_mod._service = svc  # type: ignore[attr-defined]
+    set_service_for_tests(svc)
     try:
         yield svc
     finally:

@@ -80,10 +80,24 @@ def test_the_hosts_inline_configuration_is_kept() -> None:
     assert content["agent"]["build"]["permission"]["webfetch"] == "deny"
 
 
-@pytest.mark.parametrize("inherited", ["{ // a comment\n}", "[]"])
+@pytest.mark.parametrize(
+    "inherited",
+    [
+        "{ // a comment\n}",
+        "[]",
+        '{"agent": "build"}',
+        '{"agent": []}',
+        '{"agent": {"build": []}}',
+        '{"agent": {"build": "ask"}}',
+        '{"permission": 123}',
+        '{"agent": {"build": {"permission": 123}}}',
+    ],
+)
 def test_an_unreadable_inline_configuration_is_refused(inherited: str) -> None:
-    with pytest.raises(DomainError, match=CONFIG_CONTENT_ENV):
-        asking_config_content({}, inherited)
+    with pytest.raises(DomainError) as exc:
+        asking_config_content({"build": ()}, inherited)
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert CONFIG_CONTENT_ENV in exc.value.message
 
 
 @pytest.mark.parametrize("yolo", [False, True])
@@ -136,3 +150,15 @@ async def test_a_session_starts_its_server_with_the_rules_of_its_probe(
     (environment,) = environments
     permission = json.loads(environment[CONFIG_CONTENT_ENV])["agent"]["plan"]["permission"]
     assert permission == {"bash**": {"*": "ask"}, "edit**": {"*": "deny"}}
+
+
+def test_build_environment_accepts_non_dict_mapping() -> None:
+    from types import MappingProxyType
+
+    class MappingAdapter(OpenCodeAdapter):
+        def build_environment(self, config: HarnessConfiguration) -> MappingProxyType[str, str]:
+            del config
+            return MappingProxyType({"FOO": "bar"})
+
+    config = HarnessConfiguration(kind=HarnessKind.OPENCODE, working_directory="/tmp")
+    assert service._build_environment(MappingAdapter(), config) == {"FOO": "bar"}

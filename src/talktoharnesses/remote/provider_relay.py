@@ -21,6 +21,7 @@ import os
 import secrets
 import socket
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 
 import httpx
@@ -67,6 +68,7 @@ class ProviderRelayApp(BaseHttpRelayApp):
         self,
         config: SandboxConfig,
         *,
+        environ: Mapping[str, str] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         loopback_alias: str | None = None,
     ) -> None:
@@ -78,6 +80,10 @@ class ProviderRelayApp(BaseHttpRelayApp):
             loopback_alias=loopback_alias,
         )
         self.config = config
+        self._environ = environ
+
+    def _active_environ(self) -> Mapping[str, str]:
+        return os.environ if self._environ is None else self._environ
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -89,11 +95,12 @@ class ProviderRelayApp(BaseHttpRelayApp):
             return
 
         tail = raw_path.removeprefix(PROVIDER_ROUTE_PREFIX)
+        environ = self._active_environ()
         if tail == "_providers":
             if method != "GET":
                 await json_response(send, 405, {"error": "method_not_allowed"})
                 return
-            providers = configured_provider_descriptors(self.config, os.environ)
+            providers = configured_provider_descriptors(self.config, environ)
             await json_response(send, 200, {"providers": providers})
             return
 
@@ -107,7 +114,7 @@ class ProviderRelayApp(BaseHttpRelayApp):
             await json_response(send, 403, {"error": "provider_path_denied"})
             return
 
-        upstream = resolve_provider_upstream(self.config, provider_id, os.environ)
+        upstream = resolve_provider_upstream(self.config, provider_id, environ)
         if upstream is None:
             await json_response(send, 404, {"error": "provider_not_configured"})
             return
@@ -183,8 +190,9 @@ class _SecretRequired:
 class LoopbackProviderRelay:
     """The provider routes of a host without sandboxes, for its one ``tth-harness`` split."""
 
-    def __init__(self, config: SandboxConfig) -> None:
+    def __init__(self, config: SandboxConfig, *, environ: Mapping[str, str] | None = None) -> None:
         self._config = config
+        self._environ = environ
         self._secret = secrets.token_urlsafe(32)
         self._lock = threading.Lock()
         self._server: RelayServer | None = None
@@ -204,7 +212,9 @@ class LoopbackProviderRelay:
                 self._port = listener.getsockname()[1]
                 self._server = serve_in_thread(
                     listener,
-                    _SecretRequired(ProviderRelayApp(self._config), self._secret),
+                    _SecretRequired(
+                        ProviderRelayApp(self._config, environ=self._environ), self._secret
+                    ),
                     name="tth-provider-relay-loopback",
                 )
             origin = f"http://{_RELAY_USER}:{self._secret}@127.0.0.1:{self._port}"

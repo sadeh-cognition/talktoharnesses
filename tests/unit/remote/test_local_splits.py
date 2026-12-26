@@ -13,23 +13,26 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from pathlib import Path
 from uuid import uuid4
 
 import httpx
 import pytest
 import pytest_asyncio
-from tth_types.adapter import HarnessSession
+from tth_types.adapter import HarnessSession, ResumeSessionRequest, StartSessionRequest
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
-from tth_types.harness import HarnessConfiguration
+from tth_types.harness import HarnessConfiguration, LaunchSnapshot
 from tth_types.providers import HarnessProviderConfigUpdate
+from tth_types.sandbox import SandboxPolicyRef
 
 from talktoharnesses.domain.models import SplitStreamCursor
 from talktoharnesses.remote import local_environment as environment_mod
 from talktoharnesses.remote import local_splits as local_mod
+from talktoharnesses.remote import local_venv as venv_mod
 from talktoharnesses.remote.adapter import RemoteHarnessAdapter
+from talktoharnesses.remote.host_info import harness_host_infos, kinds_on_platform
 from talktoharnesses.remote.local_environment import find_bash, local_environment
 from talktoharnesses.remote.local_splits import (
     LOCAL_PROGRAMS,
@@ -38,7 +41,7 @@ from talktoharnesses.remote.local_splits import (
     sandbox_backend,
 )
 from talktoharnesses.remote.provider_configs import save_provider_config
-from talktoharnesses.remote.registry import build_remote_adapter_registry, running_local_adapter
+from talktoharnesses.remote.registry import build_remote_adapter_registry, running_adapter
 from talktoharnesses.remote.sandbox import SandboxConfig
 from talktoharnesses.remote.sandbox_workspace import WorkspaceSetupFailed
 
@@ -189,7 +192,7 @@ async def test_a_killed_split_starts_again_at_the_same_endpoint(
     process.wait()
     if sys.platform == "win32":
         assert await asyncio.to_thread(_gone, child)
-    assert await splits.running_endpoint(CLAUDE) is None
+    assert await splits.running_endpoint(_configuration(state)) is None
 
     # Adapters keep the endpoint they resolved, so it must not move.
     assert await splits.endpoint(CLAUDE) == before
@@ -276,7 +279,7 @@ async def test_stop_spares_a_split_with_sessions(
 
     (state / "sessions").write_text("0")
     assert await splits.stop(configuration)
-    assert await splits.running_endpoint(CLAUDE) is None
+    assert await splits.running_endpoint(configuration) is None
 
 
 @pytest.mark.asyncio
@@ -285,12 +288,12 @@ async def test_status_is_unsandboxed_and_reading_it_starts_nothing(
 ) -> None:
     configuration = _configuration(tmp_path)
     assert (await splits.status(configuration)).state == "unsandboxed"
-    assert await running_local_adapter(splits, configuration) is None
+    assert await running_adapter(splits, configuration) is None
     assert splits._splits == {}
 
     assert (await splits.prepare(configuration)).state == "unsandboxed"
     await splits.endpoint(CLAUDE)
-    assert await running_local_adapter(splits, configuration) is not None
+    assert await running_adapter(splits, configuration) is not None
 
 
 @pytest.mark.asyncio
@@ -312,10 +315,11 @@ async def test_missing_sources_and_uv_name_the_fix(
     (sources / "tth-claude").mkdir(parents=True)
     (sources / "tth-claude" / "pyproject.toml").touch()
 
-    def nothing(_name: str) -> None:
+    def nothing(_name: str, path: str | None = None) -> None:
+        del path
         return None
 
-    monkeypatch.setattr(local_mod.shutil, "which", nothing)
+    monkeypatch.setattr(venv_mod.shutil, "which", nothing)
     with pytest.raises(DomainError) as no_uv:
         await local.endpoint(CLAUDE)
     assert no_uv.value.details["reason"] == "uv_missing"
@@ -472,12 +476,17 @@ def test_windows_never_picks_the_bash_on_path(
         path.parent.mkdir(parents=True)
         path.touch()
 
-    found: Callable[[str], str] = {
+    found: dict[str, str] = {
         "git": str(git),
         "bash": "C:/Windows/System32/bash.exe",
-    }.__getitem__
+    }
+
+    def which(name: str, path: str | None = None) -> str | None:
+        del path
+        return found.get(name)
+
     monkeypatch.setattr(environment_mod.sys, "platform", "win32")
-    monkeypatch.setattr(environment_mod.shutil, "which", found)
+    monkeypatch.setattr(environment_mod.shutil, "which", which)
 
     assert find_bash({}) == str(bash)
 
@@ -568,3 +577,300 @@ def test_a_login_runs_the_splits_own_module(
     assert "SECRET" not in environment
     with pytest.raises(DomainError, match="model providers"):
         splits.login_command(HarnessKind.HARNESS)
+
+
+# ----------------------------------------------------------------------
+# Regression tests for policy refusal, concurrency, env isolation, and host_info
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_remote_adapter_refuses_sandbox_policy_on_local_splits(
+    splits: LocalSplits, tmp_path: Path
+) -> None:
+    policy = SandboxPolicyRef(id=uuid4(), revision=1)
+    config = HarnessConfiguration(
+        kind=CLAUDE, working_directory=str(tmp_path), sandbox_policy=policy
+    )
+    adapter = RemoteHarnessAdapter(CLAUDE, splits)
+    ids = {"conversation_id": uuid4(), "binding_id": uuid4()}
+    from tth_types.harness import HarnessCapabilities
+
+    launch = LaunchSnapshot(
+        harness_version="1.0.0",
+        working_directory=str(tmp_path),
+        adapter_version="test",
+        capabilities=HarnessCapabilities(kind=CLAUDE, version="1.0.0"),
+    )
+
+    with pytest.raises(DomainError) as exc_probe:
+        await adapter.probe(config)
+    assert exc_probe.value.code is ErrorCode.INVALID_STATE
+
+    with pytest.raises(DomainError) as exc_start:
+        await adapter.start(StartSessionRequest(configuration=config, launch=launch, **ids))
+    assert exc_start.value.code is ErrorCode.INVALID_STATE
+
+    with pytest.raises(DomainError) as exc_resume:
+        await adapter.resume(
+            ResumeSessionRequest(configuration=config, launch=launch, native_session_id="n", **ids)
+        )
+    assert exc_resume.value.code is ErrorCode.INVALID_STATE
+
+    with pytest.raises(DomainError) as exc_ws:
+        await adapter.prepare_workspace(config, working_directory=str(tmp_path))
+    assert exc_ws.value.code is ErrorCode.INVALID_STATE
+
+    with pytest.raises(DomainError) as exc_running:
+        await running_adapter(splits, config)
+    assert exc_running.value.code is ErrorCode.INVALID_STATE
+
+    assert splits._splits == {}
+
+
+@pytest.mark.asyncio
+async def test_reattach_caches_running_endpoint_without_calling_endpoint_again(
+    splits: LocalSplits, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolved = await splits.endpoint(CLAUDE)
+    calls: list[HarnessKind] = []
+
+    async def forbid_endpoint(kind: HarnessKind, required_paths: tuple[str, ...] = ()) -> object:
+        del required_paths
+        calls.append(kind)
+        raise AssertionError("reattach must reuse running_endpoint instead of calling endpoint()")
+
+    monkeypatch.setattr(splits, "endpoint", forbid_endpoint)
+
+    from talktoharnesses.remote import adapter as adapter_mod
+
+    opened: list[str] = []
+
+    async def fake_open(
+        adapter: RemoteHarnessAdapter,
+        active: object,
+        *,
+        after: int,
+        waits: object,
+        sleep: object,
+    ) -> list[object]:
+        del active, after, waits, sleep
+        client = await adapter.client_for_split()
+        opened.append(str(client.base_url))
+        return []
+
+    monkeypatch.setattr(adapter_mod, "open_event_stream_patiently", fake_open)
+    adapter = RemoteHarnessAdapter(CLAUDE, splits)
+    ids = {"conversation_id": uuid4(), "binding_id": uuid4()}
+    await adapter.reattach(
+        HarnessSession(kind=CLAUDE, native_session_id="n", **ids),
+        configuration=_configuration(tmp_path),
+        cursor=SplitStreamCursor(session_id=uuid4(), binding_id=ids["binding_id"], frame_id=1),
+    )
+    assert calls == []
+    assert opened == [resolved.base_url]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_racing_with_sessions_check_and_launch_leaves_no_process(
+    splits: LocalSplits, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await splits.endpoint(CLAUDE)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    real_sessions = splits._sessions
+
+    async def slow_sessions(kind: HarnessKind, split: local_mod._Split) -> int | None:
+        entered.set()
+        await release.wait()
+        return await real_sessions(kind, split)
+
+    monkeypatch.setattr(splits, "_sessions", slow_sessions)
+    start_task = asyncio.create_task(splits._start(CLAUDE))
+    await entered.wait()
+    shutdown_task = asyncio.create_task(splits.shutdown())
+    await asyncio.sleep(0.05)
+    release.set()
+
+    with pytest.raises(DomainError) as refused:
+        await start_task
+    assert refused.value.details["reason"] == "shutting_down"
+    await shutdown_task
+    assert splits._splits[CLAUDE].process is None
+
+
+@pytest.mark.asyncio
+async def test_concurrent_start_and_stop_are_serialized(
+    splits: LocalSplits, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    await splits.endpoint(CLAUDE)
+    configuration = _configuration(tmp_path)
+    loop = asyncio.get_running_loop()
+    end_entered = asyncio.Event()
+    end_release = threading.Event()
+    real_end = splits._end
+
+    def slow_end(split: local_mod._Split) -> None:
+        loop.call_soon_threadsafe(end_entered.set)
+        end_release.wait(timeout=5.0)
+        real_end(split)
+
+    monkeypatch.setattr(splits, "_end", slow_end)
+    stop_task = asyncio.create_task(splits.stop(configuration))
+    await end_entered.wait()
+    start_task = asyncio.create_task(splits.endpoint(CLAUDE))
+    await asyncio.sleep(0.05)
+    end_release.set()
+
+    stopped = await stop_task
+    restarted = await start_task
+    assert stopped is True
+    assert restarted.base_url.startswith("http://127.0.0.1:")
+    assert splits._splits[CLAUDE].running
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX process-group grandchild check")
+@pytest.mark.asyncio
+async def test_shutdown_terminates_active_install_process_tree(
+    tmp_path: Path, environ: dict[str, str]
+) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    fake_uv = tmp_path / "bin" / "uv"
+    fake_uv.parent.mkdir(parents=True)
+    fake_uv.write_text(
+        "#!/bin/sh\n"
+        f"{sys.executable} -c 'import time; time.sleep(60)' &\n"
+        f"echo $! > {str(pid_file)!r}\n"
+        "wait\n"
+    )
+    fake_uv.chmod(0o755)
+    sources = tmp_path / "sources"
+    (sources / "tth-claude").mkdir(parents=True)
+    (sources / "tth-claude" / "pyproject.toml").touch()
+
+    local = LocalSplits(
+        SandboxConfig.from_env(environ),
+        environ={**environ, "PATH": str(fake_uv.parent)},
+        state_dir=tmp_path / "local",
+        sources_dir=sources,
+    )
+    install_task = asyncio.create_task(asyncio.to_thread(local._install, CLAUDE))
+    deadline = time.monotonic() + 5.0
+    while not pid_file.exists() or not pid_file.read_text().strip():
+        assert time.monotonic() < deadline
+        await asyncio.sleep(0.02)
+    grandchild_pid = int(pid_file.read_text().strip())
+
+    await local.shutdown()
+    with pytest.raises(DomainError):
+        await install_task
+    assert _gone(grandchild_pid)
+
+
+@pytest.mark.asyncio
+async def test_loopback_provider_relay_uses_injected_environ(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    injected = {"OPENAI_API_KEY": "sk-injected-only"}
+    local = LocalSplits(SandboxConfig(), environ=injected, state_dir=tmp_path / "local")
+    try:
+        url = await asyncio.to_thread(local._provider_relay.ensure)
+        async with httpx.AsyncClient(trust_env=False) as client:
+            resp = await client.get(url + "/_providers")
+        assert resp.status_code == 200
+        assert "openai" in {provider["id"] for provider in resp.json()["providers"]}
+    finally:
+        await local.shutdown()
+
+
+def test_windows_case_insensitive_env_helpers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Stub shutil.which because patching sys.platform="win32" on POSIX causes
+    # stdlib shutil.which to import Windows-only _winapi.
+    seen_paths: list[str | None] = []
+
+    def fake_which(cmd: str, path: str | None = None) -> str | None:
+        seen_paths.append(path)
+        if not path:
+            return None
+        for entry in path.split(os.pathsep):
+            candidate = Path(entry) / cmd
+            if candidate.is_file():
+                return str(candidate)
+        return None
+
+    monkeypatch.setattr(environment_mod.shutil, "which", fake_which)
+    monkeypatch.setattr(venv_mod.shutil, "which", fake_which)
+    monkeypatch.setattr(environment_mod.sys, "platform", "win32")
+    monkeypatch.setattr(venv_mod.sys, "platform", "win32")
+
+    git_bash = tmp_path / "ProgramFiles" / "Git" / "bin" / "bash.exe"
+    git_bash.parent.mkdir(parents=True)
+    git_bash.touch()
+    assert find_bash({"ProgramFiles": str(tmp_path / "ProgramFiles")}) == str(git_bash)
+
+    cli_dir = tmp_path / "cli"
+    cli_dir.mkdir()
+    opencode = cli_dir / "opencode"
+    opencode.touch()
+    opencode.chmod(0o755)
+    assert missing_program(HarnessKind.OPENCODE, {"Path": str(cli_dir)}) is None
+    assert str(cli_dir) in seen_paths
+    assert (
+        missing_program(
+            HarnessKind.OPENCODE,
+            {"talktoharnesses_opencode_executable": str(opencode)},
+        )
+        is None
+    )
+
+    env = local_environment(
+        {"tth_local_env": "my_var", "My_Var": "val", "Path": str(cli_dir)},
+        ("OTHER_KEY",),
+    )
+    assert env["My_Var"] == "val"
+
+
+def test_retrieve_outcome_logs_background_failure(caplog: pytest.LogCaptureFixture) -> None:
+    async def boom() -> None:
+        raise RuntimeError("prepare failed")
+
+    async def run() -> None:
+        task = asyncio.create_task(boom())
+        task.add_done_callback(local_mod._retrieve_outcome)  # type: ignore[arg-type]
+        with pytest.raises(RuntimeError):
+            await task
+
+    caplog.set_level("INFO", logger=local_mod.logger.name)
+    asyncio.run(run())
+    assert any("local split startup failed" in record.message for record in caplog.records)
+
+
+def test_host_info_introspection(tmp_path: Path) -> None:
+    manifest = tmp_path / "tth-grok" / "src" / "tth_grok" / "data" / "compatibility" / "grok.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"floor": {"platforms": ["linux"]}}))
+
+    assert HarnessKind.GROK in kinds_on_platform(
+        [HarnessKind.GROK], sources_dir=tmp_path, platform="linux"
+    )
+    assert HarnessKind.GROK not in kinds_on_platform(
+        [HarnessKind.GROK], sources_dir=tmp_path, platform="win32"
+    )
+
+    infos = harness_host_infos(
+        {"HOME": str(tmp_path), "ANTHROPIC_API_KEY": "sk-test", "PATH": ""},
+        sandboxes=False,
+        sources_dir=tmp_path,
+        platform="linux",
+    )
+    by_kind = {info.kind: info for info in infos}
+    assert by_kind[HarnessKind.CLAUDE].ready is True
+    assert by_kind[HarnessKind.CLAUDE].signs_in is True
+    assert by_kind[HarnessKind.CLAUDE].api_key_variable == "ANTHROPIC_API_KEY"
+    assert by_kind[HarnessKind.HARNESS].signs_in is False
+    assert by_kind[HarnessKind.OPENCODE].missing_program == "opencode"

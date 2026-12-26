@@ -39,7 +39,6 @@ logger = logging.getLogger(__name__)
 # ``opencode agent list`` prints ``name (mode)`` at column 0, then that agent's
 # permission ruleset as indented JSON.
 _AGENT_HEADER = re.compile(r"(?P<name>\S+) \((?P<mode>primary|subagent|all)\)")
-_AGENT_LINE = re.compile(rf"^{_AGENT_HEADER.pattern}\s*$", re.MULTILINE)
 _RULESET = TypeAdapter(tuple[PermissionRule, ...])
 
 
@@ -148,7 +147,8 @@ async def _project_metadata(executable: Path, *, working_directory: str) -> _Pro
         ),
         _configured_provider_names(executable, working_directory=working_directory),
     )
-    return _parse_agent_modes(agents), _parse_agent_rules(agents), configured_names
+    modes, agent_rules = _parse_agents(agents)
+    return modes, agent_rules, configured_names
 
 
 async def _configured_provider_names(executable: Path, *, working_directory: str) -> dict[str, str]:
@@ -184,42 +184,64 @@ async def _configured_provider_names(executable: Path, *, working_directory: str
 _HIDDEN_AGENTS = frozenset({"compaction", "summary", "title"})
 
 
-def _parse_agent_modes(output: str) -> tuple[HarnessModeInfo, ...]:
-    """Agents a prompt can select: ``primary`` and ``all``, never subagent-only.
+def _parse_agents(output: str) -> tuple[tuple[HarnessModeInfo, ...], AgentRules]:
+    """Parse ``opencode agent list`` in one sequential pass.
 
-    The CLI does not print OpenCode's ``hidden`` flag, so its known hidden
-    agents are left out by name.
+    Returns selectable primary/all modes (excluding known hidden agents) and
+    every agent's permission ruleset (hidden agents and subagents included).
+    Fails closed when the output is empty, malformed, or contains unexpected text.
     """
-    modes: list[HarnessModeInfo] = []
-    for line in output.splitlines():
-        match = _AGENT_HEADER.fullmatch(line)
-        if (
-            match is not None
-            and match["mode"] != "subagent"
-            and match["name"] not in _HIDDEN_AGENTS
-        ):
-            modes.append(HarnessModeInfo(id=match["name"]))
-    return tuple(modes)
-
-
-def _parse_agent_rules(output: str) -> AgentRules:
-    """Each agent's permission ruleset, hidden agents and subagents included."""
     decoder = json.JSONDecoder()
+    modes: list[HarnessModeInfo] = []
     agents: dict[str, tuple[PermissionRule, ...]] = {}
-    for match in _AGENT_LINE.finditer(output):
-        start = output.find("[", match.end())
+    index = 0
+    length = len(output)
+    while index < length:
+        while index < length and output[index].isspace():
+            index += 1
+        if index >= length:
+            break
+        line_end = output.find("\n", index)
+        if line_end < 0:
+            raise DomainError(
+                ErrorCode.PROVIDER_INCOMPATIBLE,
+                "malformed OpenCode agent list",
+            )
+        header = output[index:line_end].rstrip(" \t\r")
+        match = _AGENT_HEADER.fullmatch(header)
+        if match is None:
+            raise DomainError(
+                ErrorCode.PROVIDER_INCOMPATIBLE,
+                "malformed OpenCode agent list",
+            )
+        name = match["name"]
+        mode = match["mode"]
+        index = line_end + 1
+        while index < length and output[index].isspace():
+            index += 1
+        if not output.startswith("[", index):
+            raise DomainError(
+                ErrorCode.PROVIDER_INCOMPATIBLE,
+                "malformed OpenCode agent list",
+                details={"agent": name},
+            )
         try:
-            if output[match.end() : start].strip():
-                raise ValueError("an agent has no ruleset")
-            rules, _ = decoder.raw_decode(output, start)
-            agents[match["name"]] = _RULESET.validate_python(rules)
+            rules, index = decoder.raw_decode(output, index)
+            agents[name] = _RULESET.validate_python(rules)
         except ValueError as exc:
             raise DomainError(
                 ErrorCode.PROVIDER_INCOMPATIBLE,
                 "malformed OpenCode agent list",
-                details={"agent": match["name"]},
+                details={"agent": name},
             ) from exc
-    return agents
+        if mode != "subagent" and name not in _HIDDEN_AGENTS:
+            modes.append(HarnessModeInfo(id=name))
+    if not agents:
+        raise DomainError(
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            "OpenCode advertised no agents",
+        )
+    return tuple(modes), agents
 
 
 def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:

@@ -9,7 +9,7 @@ import pytest
 from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 
-from tth_opencode.shared import windows_job
+from tth_opencode.shared import process_tree, windows_job
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="checks the guards of other platforms")
@@ -100,10 +100,50 @@ def test_resume_process_success_and_failure(monkeypatch: pytest.MonkeyPatch) -> 
         windows_job.resume_process(2)
 
 
+@pytest.mark.parametrize("fail_at", ["query", "set"])
+def test_create_kill_on_close_job_closes_handle_on_error(
+    monkeypatch: pytest.MonkeyPatch, fail_at: str
+) -> None:
+    closed: list[object] = []
+    created = object()
+
+    class FakeWin32Job:
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+        JobObjectExtendedLimitInformation = 9
+
+        @staticmethod
+        def CreateJobObject(_sa: object, _name: str) -> object:
+            return created
+
+        @staticmethod
+        def QueryInformationJobObject(_job: object, _info: object) -> dict[str, dict[str, int]]:
+            if fail_at == "query":
+                raise OSError("query failed")
+            return {"BasicLimitInformation": {"LimitFlags": 0}}
+
+        @staticmethod
+        def SetInformationJobObject(_job: object, _info: object, _data: object) -> None:
+            if fail_at == "set":
+                raise OSError("set failed")
+
+    class FakeWin32Api:
+        @staticmethod
+        def CloseHandle(handle: object) -> None:
+            closed.append(handle)
+
+    monkeypatch.setattr(windows_job.sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "win32job", FakeWin32Job)
+    monkeypatch.setitem(sys.modules, "win32api", FakeWin32Api)
+
+    with pytest.raises(OSError):
+        windows_job.create_kill_on_close_job()
+    assert closed == [created]
+
+
 @pytest.mark.parametrize("argument", ["%PATH%", "a&calc", 'say "hi"', "a|b", "a^b", "!x!", "a\nb"])
 def test_a_batch_launcher_gets_no_argument_cmd_would_act_on(argument: str) -> None:
     with pytest.raises(DomainError) as refused:
-        windows_job.check_batch_arguments(r"C:\npm\opencode.CMD", ["serve", argument])
+        process_tree.check_batch_arguments(r"C:\npm\opencode.CMD", ["serve", argument])
     assert refused.value.code is ErrorCode.INVALID_EXECUTABLE
-    windows_job.check_batch_arguments(r"C:\bin\opencode.exe", ["serve", argument])
-    windows_job.check_batch_arguments(r"C:\npm\opencode.cmd", ["--model", "a/b-1.5:x (y)"])
+    process_tree.check_batch_arguments(r"C:\bin\opencode.exe", ["serve", argument])
+    process_tree.check_batch_arguments(r"C:\npm\opencode.cmd", ["--model", "a/b-1.5:x (y)"])

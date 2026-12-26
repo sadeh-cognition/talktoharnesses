@@ -19,78 +19,25 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, timedelta
 from pathlib import Path
 from typing import Any
 
-from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 
-from talktoharnesses.application.provider_logins import MANAGE_PROVIDER_LOGINS
-from talktoharnesses.django.auth import (
-    AuthenticationFailed,
-    authenticate_token_sync,
-    issue_token_sync,
-    replacement_expiry_sync,
-    validate_jwt_settings,
+from talktoharnesses.django.token_renewal import (
+    DEFAULT_MIN_VALID_DAYS,
+    DEFAULT_TOKEN_USERNAME,
+    ensure_token_valid,
+    read_token_file,
+    write_token_file,
 )
 from talktoharnesses.domain.errors import DomainError
-from talktoharnesses.gateway.credentials import atomic_write_text
+
+__all__ = ["DEFAULT_MIN_VALID_DAYS", "DEFAULT_USERNAME", "TOKEN_ENV", "Command", "write_token_file"]
 
 TOKEN_ENV = "TALKTOHARNESSES_API_TOKEN"
-DEFAULT_USERNAME = "agentbahn"
-DEFAULT_MIN_VALID_DAYS = 7.0
-
-
-def _service_user(username: str) -> Any:
-    """The active user ``username``, created without a usable password if missing."""
-    user_model: Any = get_user_model()
-    user, created = user_model.objects.get_or_create(**{user_model.USERNAME_FIELD: username})
-    if created:
-        user.set_unusable_password()
-        user.save()
-    if not user.is_active:
-        raise CommandError(f"user {username!r} is inactive; activate it or choose another user")
-    return user
-
-
-def _allow_provider_logins(user: Any) -> None:
-    """Let ``user`` sign harness kinds in to and out of their providers."""
-    from django.contrib.auth.models import Permission
-
-    app_label, codename = MANAGE_PROVIDER_LOGINS.split(".")
-    try:
-        permission = Permission.objects.get(content_type__app_label=app_label, codename=codename)
-    except Permission.DoesNotExist as exc:
-        raise CommandError(
-            f"the {MANAGE_PROVIDER_LOGINS} permission does not exist; run migrate first"
-        ) from exc
-    user.user_permissions.add(permission)
-
-
-def _read_token(path: Path) -> str | None:
-    try:
-        token = path.read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise CommandError(f"cannot read token file {path}: {exc}") from exc
-    return token or None
-
-
-def _token_expiry(token: str, user: Any) -> datetime | None:
-    """When ``token`` expires, if it currently authenticates as ``user``."""
-    try:
-        owner, expires_at = authenticate_token_sync(token)
-    except AuthenticationFailed:
-        return None
-    return expires_at if owner.pk == user.pk else None
-
-
-def write_token_file(path: Path, token: str) -> None:
-    """Atomically replace ``path`` with the bare token, readable by its owner only."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(path, token)
+DEFAULT_USERNAME = DEFAULT_TOKEN_USERNAME
 
 
 class Command(BaseCommand):
@@ -148,80 +95,48 @@ class Command(BaseCommand):
         current_file: Path | None = options.get("current_token_file")
         min_valid = timedelta(days=options["min_valid_days"])
         try:
-            ttl = validate_jwt_settings().token_ttl
+            current = (
+                read_token_file(current_file)
+                if current_file is not None
+                else os.environ.get(TOKEN_ENV)
+            )
+            outcome = ensure_token_valid(
+                username=username,
+                output_file=output_file,
+                current_token=current,
+                min_valid=min_valid,
+                allow_provider_logins=bool(options.get("allow_provider_logins")),
+                force=bool(options["force"]),
+            )
+        except OSError as exc:
+            raise CommandError(f"cannot access token file: {exc}") from exc
         except DomainError as exc:
             raise CommandError(exc.message) from exc
-        if ttl < min_valid:
-            self.stderr.write(
-                f"warning: the token lifetime ({ttl}) is shorter than --min-valid-days "
-                f"({min_valid}); every run issues a new token"
-            )
 
-        user = _service_user(username)
-        if options.get("allow_provider_logins"):
-            _allow_provider_logins(user)
-        current = _read_token(current_file) if current_file else os.environ.get(TOKEN_ENV)
-        written = _read_token(output_file) if output_file else None
-        token: str | None = None
-        expires_at: datetime | None = None
-        candidates = list(dict.fromkeys(item.strip() for item in (current, written) if item))
-        if not options["force"]:
-            deadline = datetime.now(UTC) + min_valid
-            expiries = {candidate: _token_expiry(candidate, user) for candidate in candidates}
-            for candidate, expiry in expiries.items():
-                if expiry is not None and expiry >= deadline:
-                    token, expires_at = candidate, expiry
-                    break
-            # The user's current token, merely close to expiry, is renewed; only a
-            # stale token held by the client is left alone for its replacement.
-            held = written if output_file is not None else current
-            if token is None and held and all(expiry is None for expiry in expiries.values()):
-                replaced = self._replacement(held.strip(), user)
-                if replaced is not None:
-                    self.stdout.write(
-                        json.dumps(
-                            {
-                                "username": username,
-                                "expires_at": replaced.astimezone(UTC).isoformat(
-                                    timespec="seconds"
-                                ),
-                                "reused": False,
-                                "replaced": True,
-                            }
-                        )
-                    )
-                    return
-        reused = token is not None
-        if token is None or expires_at is None:
-            try:
-                issued = issue_token_sync(user)
-            except DomainError as exc:
-                raise CommandError(f"could not issue a token for {username!r}: {exc}") from exc
-            token, expires_at = issued.token, issued.expires_at
+        for warning in outcome.warnings:
+            self.stderr.write(warning)
+
+        if outcome.replaced:
+            self.stdout.write(
+                json.dumps(
+                    {
+                        "username": outcome.username,
+                        "expires_at": outcome.expires_at.astimezone(UTC).isoformat(
+                            timespec="seconds"
+                        ),
+                        "reused": False,
+                        "replaced": True,
+                    }
+                )
+            )
+            return
 
         result: dict[str, object] = {
-            "username": username,
-            "token": token,
-            "expires_at": expires_at.astimezone(UTC).isoformat(timespec="seconds"),
-            "reused": reused,
+            "username": outcome.username,
+            "expires_at": outcome.expires_at.astimezone(UTC).isoformat(timespec="seconds"),
+            "reused": outcome.reused,
         }
-        if output_file is not None:
-            if written != token:
-                write_token_file(output_file, token)
-            # Container logs keep stdout; the secret stays in the file.
-            del result["token"]
+        if output_file is None:
+            # Container logs keep stdout; the secret stays in the file when --output-file is set.
+            result["token"] = outcome.token
         self.stdout.write(json.dumps(result))
-
-    def _replacement(self, held: str, user: Any) -> datetime | None:
-        """The expiry of the valid token that replaced ``held``, warned about."""
-        expiry = replacement_expiry_sync(held, user)
-        if expiry is None or expiry <= datetime.now(UTC):
-            return None
-        self.stderr.write(
-            f"warning: the current token of {user.get_username()!r} was replaced "
-            "(rotated through the API or issued elsewhere) by one valid until "
-            f"{expiry.astimezone(UTC).isoformat(timespec='seconds')}; keeping that "
-            "one, so the token file or variable is stale. Use --force to issue a new "
-            "token, which invalidates the replacement."
-        )
-        return expiry

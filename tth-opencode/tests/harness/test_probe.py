@@ -65,14 +65,18 @@ async def test_probe_opencode_success_and_error_paths(monkeypatch: pytest.Monkey
     async def ok_exec(*_a: object, **_k: object) -> _Proc:
         return _Proc(b"1.2.27")
 
-    async def models(*_a: object, **_k: object) -> str:
+    async def run_cmd(_exe: object, *args: str, **_k: object) -> str:
+        if args == ("agent", "list"):
+            return _AGENT_LIST
+        if args == ("debug", "config"):
+            return "{}"
         return (
             'opencode/big-pickle\n{"name":"Big Pickle","variants":{"low":{},"high":{}}}\n'
             'lmstudio/openai/gpt-oss-20b\n{"name":"GPT OSS 20B"}\n'
         )
 
     monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", ok_exec)
-    monkeypatch.setattr(probe_mod, "run_model_command", models)
+    monkeypatch.setattr(probe_mod, "run_model_command", run_cmd)
     caps, release, _rules = await probe_mod.probe_opencode(
         HarnessConfiguration(
             kind=HarnessKind.OPENCODE,
@@ -147,13 +151,18 @@ title (primary)
 
 
 def test_agent_list_advertises_selectable_primary_agents_only() -> None:
-    modes = probe_mod._parse_agent_modes(_AGENT_LIST)
+    modes, _rules = probe_mod._parse_agents(_AGENT_LIST)
     assert [mode.id for mode in modes] == ["build", "plan", "reviewer"]
-    assert probe_mod._parse_agent_modes("") == ()
+
+
+def test_agent_list_handles_trailing_whitespace_consistently() -> None:
+    modes, rules = probe_mod._parse_agents("build (primary)   \t\r\n  []\n")
+    assert [mode.id for mode in modes] == ["build"]
+    assert list(rules) == ["build"]
 
 
 def test_agent_list_carries_every_agents_rules() -> None:
-    rules = probe_mod._parse_agent_rules(_AGENT_LIST)
+    _modes, rules = probe_mod._parse_agents(_AGENT_LIST)
 
     assert list(rules) == [
         "build",
@@ -172,14 +181,21 @@ def test_agent_list_carries_every_agents_rules() -> None:
 @pytest.mark.parametrize(
     "output",
     [
+        "",
+        "   \n\t\n",
+        "unexpected output\n",
+        "build (primary)",
         "build (primary)\n",
         "build (primary)\nplan (primary)\n  []\n",
         'build (primary)\n  [{"a": 1}]\n',
+        "build (primary)\n  []\nextra trailing text\n",
+        "preamble\nbuild (primary)\n  []\n",
     ],
 )
 def test_an_agent_without_readable_rules_is_refused(output: str) -> None:
-    with pytest.raises(DomainError, match="malformed OpenCode agent list"):
-        probe_mod._parse_agent_rules(output)
+    with pytest.raises(DomainError) as exc:
+        probe_mod._parse_agents(output)
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
 
 
 def _fake_cli(

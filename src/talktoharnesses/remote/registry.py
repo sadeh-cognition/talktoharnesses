@@ -14,29 +14,17 @@ from tth_types.enums import HarnessKind
 from tth_types.harness import HarnessConfiguration
 
 from talktoharnesses.providers.registry import AdapterRegistry
-from talktoharnesses.remote.adapter import RemoteHarnessAdapter
+from talktoharnesses.remote.adapter import RemoteHarnessAdapter, RunningEndpointProvider
 from talktoharnesses.remote.local_splits import LocalSplits
 from talktoharnesses.remote.sandbox import SandboxManager
 from talktoharnesses.remote.scoped_sandboxes import ScopedSandboxManager
 
 
-async def running_sandbox_adapter(
-    sandboxes: ScopedSandboxManager, configuration: HarnessConfiguration
+async def running_adapter(
+    provider: RunningEndpointProvider, configuration: HarnessConfiguration
 ) -> RemoteHarnessAdapter | None:
-    """Create a probe adapter with no capability to prepare a sandbox."""
-    endpoint = await sandboxes.running_endpoint(configuration)
-    if endpoint is None:
-        return None
-    return RemoteHarnessAdapter(
-        configuration.kind, endpoint, adapter_version=package_version("talktoharnesses")
-    )
-
-
-async def running_local_adapter(
-    splits: LocalSplits, configuration: HarnessConfiguration
-) -> RemoteHarnessAdapter | None:
-    """Create a probe adapter with no capability to start a local split."""
-    endpoint = await splits.running_endpoint(configuration.kind)
+    """Create a probe adapter with no capability to prepare or start a split."""
+    endpoint = await provider.running_endpoint(configuration)
     if endpoint is None:
         return None
     return RemoteHarnessAdapter(

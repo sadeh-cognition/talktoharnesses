@@ -9,9 +9,6 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
-
 # Typed loosely: pywin32 is Windows-only and may be absent on other platforms.
 _HANDLE = Any
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -29,16 +26,20 @@ def create_kill_on_close_job() -> _HANDLE:
     import win32job  # type: ignore[import-untyped]
 
     job = win32job.CreateJobObject(None, "")
-    info = win32job.QueryInformationJobObject(
-        job,
-        win32job.JobObjectExtendedLimitInformation,
-    )
-    info["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    win32job.SetInformationJobObject(
-        job,
-        win32job.JobObjectExtendedLimitInformation,
-        info,
-    )
+    try:
+        info = win32job.QueryInformationJobObject(
+            job,
+            win32job.JobObjectExtendedLimitInformation,
+        )
+        info["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(
+            job,
+            win32job.JobObjectExtendedLimitInformation,
+            info,
+        )
+    except BaseException:
+        close_job(job)
+        raise
     # Keep a reference so the handle is not GC'd unexpectedly; caller owns it.
     _ = win32api
     return job
@@ -96,25 +97,6 @@ def close_job(job: _HANDLE) -> None:
         win32api.CloseHandle(job)
 
 
-# What cmd.exe acts on in a batch file's arguments, quoted or not.
-_BATCH_UNSAFE = frozenset('%!^&|<>"\r\n')
-
-
-def check_batch_arguments(program: str, args: Sequence[str]) -> None:
-    """Refuse arguments a ``.cmd`` or ``.bat`` launcher, such as npm's, would
-    not pass on as they are: cmd.exe expands variables and runs commands in them."""
-    if not program.lower().endswith((".cmd", ".bat")):
-        return
-    for arg in args:
-        if not _BATCH_UNSAFE.isdisjoint(arg):
-            raise DomainError(
-                ErrorCode.INVALID_EXECUTABLE,
-                f"cannot pass {arg!r} through the batch file {program}; "
-                "name the program it starts instead",
-                details={"path": program},
-            )
-
-
 async def create_process_in_job(
     program: str,
     args: Sequence[str],
@@ -131,7 +113,6 @@ async def create_process_in_job(
     if sys.platform != "win32":  # pragma: no cover
         msg = "Job Objects are Windows-only"
         raise RuntimeError(msg)
-    check_batch_arguments(program, args)
     process = await asyncio.create_subprocess_exec(
         program,
         *args,

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from uuid import uuid4
@@ -18,6 +17,7 @@ from tth_grok.runtime.handle import ProcessHandle
 from tth_grok.runtime.spec import ProcessSpec
 from tth_grok.shared.paths import resolve_launch_paths
 from tth_grok.shared.policy import RuntimePolicy
+from tth_grok.shared.process_tree import spawn_in_process_tree
 from tth_grok.shared.redaction import StreamingTextRedactor
 
 
@@ -214,20 +214,11 @@ class ProcessSupervisor:
         cwd = spec.launch.working_directory
         env = {**os.environ, **spec.environment} if spec.environment else None
 
-        if sys.platform == "win32":
-            from tth_grok.shared.windows_job import create_process_in_job
-
-            return await create_process_in_job(
-                program, args, stdin=asyncio.subprocess.PIPE, cwd=cwd, env=env
-            )
-        process = await asyncio.create_subprocess_exec(
+        tree = await spawn_in_process_tree(
             program,
-            *args,
+            args,
             stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
             env=env,
-            start_new_session=True,
         )
-        return process, None
+        return tree.process, tree.job

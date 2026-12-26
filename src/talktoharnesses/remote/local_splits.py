@@ -19,15 +19,13 @@ import contextvars
 import logging
 import os
 import secrets
-import shutil
-import signal
 import subprocess
 import sys
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Literal, TypedDict
+from typing import IO
 
 import httpx
 from tth_types.credentials import CredentialStatus
@@ -36,13 +34,31 @@ from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration
 from tth_types.sandbox import SandboxStatus
 
-from talktoharnesses.remote import local_split_runner, sandbox_workspace, workspace_runner
-from talktoharnesses.remote.credential_status import credential_statuses, harness_provider_status
+from talktoharnesses.remote import local_split_runner, local_venv, sandbox_workspace
+from talktoharnesses.remote.credential_status import credential_statuses
+from talktoharnesses.remote.docker_ops import kind_slug
 from talktoharnesses.remote.local_environment import (
     BASH_ENV,
+    env_get,
     find_bash,
     local_environment,
     put_first_on_path,
+)
+from talktoharnesses.remote.local_venv import (
+    BACKEND_ENV,
+    LOCAL_PROGRAMS,
+    SOURCES_DIR_ENV,
+    SPLIT_PYTHON,
+    STATE_DIR_ENV,
+    SandboxBackend,
+    default_sources_dir,
+    default_state_dir,
+    detached_popen_options,
+    missing_program,
+    private_directory,
+    sandbox_backend,
+    split_unavailable,
+    terminate_process_tree,
 )
 from talktoharnesses.remote.managed_logins import login_dir_from_env
 from talktoharnesses.remote.provider_relay import LoopbackProviderRelay
@@ -50,79 +66,33 @@ from talktoharnesses.remote.sandbox import SPLIT_ADAPTER_FACTORY_ENV, SandboxCon
 from talktoharnesses.remote.sandbox_mounts import MountedPath
 from talktoharnesses.remote.sandbox_sessions import health_field
 from talktoharnesses.remote.sandbox_workspace import (
-    WorkspaceSetupFailed,
     WorkspaceSetupOutcome,
     WorkspaceSetupStarted,
 )
 from talktoharnesses.remote.workspace_preparation import WorkspacePreparation
 
+__all__ = [
+    "BACKEND_ENV",
+    "LOCAL_PROGRAMS",
+    "SOURCES_DIR_ENV",
+    "SPLIT_PYTHON",
+    "STATE_DIR_ENV",
+    "LocalSplits",
+    "SandboxBackend",
+    "default_sources_dir",
+    "default_state_dir",
+    "missing_program",
+    "sandbox_backend",
+]
+
 logger = logging.getLogger(__name__)
 
-SandboxBackend = Literal["docker", "none"]
-BACKEND_ENV = "TTH_SANDBOX_BACKEND"
-STATE_DIR_ENV = "TTH_LOCAL_STATE_DIR"
-SOURCES_DIR_ENV = "TTH_LOCAL_SPLITS_DIR"
-# The interpreter the split images use too.
-SPLIT_PYTHON = "3.12"
-# The CLI a kind needs on this machine and the variable that names another one,
-# as each split's ``shared/paths.py`` resolves it; the other kinds bring theirs.
-LOCAL_PROGRAMS: Mapping[HarnessKind, tuple[str, str]] = {
-    HarnessKind.ANTIGRAVITY: ("agy", "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE"),
-    HarnessKind.CURSOR: ("cursor-agent", "TALKTOHARNESSES_CURSOR_EXECUTABLE"),
-    HarnessKind.GROK: ("grok", "TALKTOHARNESSES_GROK_EXECUTABLE"),
-    HarnessKind.MUSE: ("muse", "TALKTOHARNESSES_MUSE_EXECUTABLE"),
-    HarnessKind.OPENCODE: ("opencode", "TALKTOHARNESSES_OPENCODE_EXECUTABLE"),
-    HarnessKind.PRIME_AGENT: ("prime-agent", "TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE"),
-}
 _LOG_ROTATE_BYTES = 10 * 1024 * 1024
 _ERROR_TAIL_CHARS = 2000
 # Headroom over the runner's own shutdown grace before its tree is killed.
 _STOP_SECONDS = local_split_runner.SHUTDOWN_GRACE_SECONDS + 4.0
 # How long a running split may miss its health checks before it is replaced.
 _BUSY_SECONDS = 30.0
-
-
-def sandbox_backend(environ: Mapping[str, str]) -> SandboxBackend:
-    """How this host runs harnesses; Docker sandboxes unless it says otherwise."""
-    value = environ.get(BACKEND_ENV, "").strip().lower()
-    if value in ("", "docker"):
-        return "docker"
-    if value == "none":
-        return "none"
-    raise ValueError(f"{BACKEND_ENV} must be 'docker' or 'none', not {value!r}")
-
-
-def missing_program(kind: HarnessKind, environ: Mapping[str, str]) -> str | None:
-    """The CLI ``kind`` needs that this machine lacks, or ``None``."""
-    program = LOCAL_PROGRAMS.get(kind)
-    if program is None:
-        return None
-    name, variable = program
-    override = environ.get(variable)
-    if override is not None:
-        return None if Path(override).is_file() else override
-    return None if shutil.which(name, path=environ.get("PATH")) else name
-
-
-def default_state_dir(environ: Mapping[str, str]) -> Path:
-    configured = environ.get(STATE_DIR_ENV, "").strip()
-    if configured:
-        return Path(configured).expanduser().resolve()
-    if sys.platform == "win32":
-        base = environ.get("LOCALAPPDATA", "").strip() or "~/AppData/Local"
-        return (Path(base).expanduser() / "talktoharnesses" / "local").resolve()
-    return Path("~/.local/state/talktoharnesses/local").expanduser().resolve()
-
-
-def default_sources_dir(environ: Mapping[str, str]) -> Path:
-    """The directory holding ``tth-<kind>``: the configured one, else the
-    checkout this package runs from."""
-    configured = environ.get(SOURCES_DIR_ENV, "").strip()
-    if configured:
-        return Path(configured).expanduser().resolve()
-    import talktoharnesses
-
-    return Path(talktoharnesses.__file__).resolve().parents[2]
 
 
 def _provider_dir(environ: Mapping[str, str], state_dir: Path) -> str:
@@ -134,18 +104,6 @@ def _provider_dir(environ: Mapping[str, str], state_dir: Path) -> str:
     return login_dir_from_env(environ) or str(state_dir / "logins")
 
 
-def _slug(kind: HarnessKind) -> str:
-    return kind.value.replace("_", "-")
-
-
-def _unavailable(kind: HarnessKind, reason: str, message: str, **details: object) -> DomainError:
-    return DomainError(
-        ErrorCode.SANDBOX_UNAVAILABLE,
-        message,
-        details={"kind": kind.value, "reason": reason, **details},
-    )
-
-
 def _tail(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8", errors="replace")[-_ERROR_TAIL_CHARS:].strip()
@@ -154,21 +112,8 @@ def _tail(path: Path) -> str:
 
 
 def _retrieve_outcome(task: asyncio.Task[SplitEndpoint]) -> None:
-    if not task.cancelled():
-        task.exception()
-
-
-class _Detached(TypedDict, total=False):
-    creationflags: int
-    start_new_session: bool
-
-
-def _detached() -> _Detached:
-    """Popen options that keep a console's Ctrl+C, and a console window, away
-    from the split: the proxy stops it itself."""
-    if sys.platform == "win32":
-        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
-    return {"start_new_session": True}
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.info("local split startup failed: %r", error)
 
 
 @dataclass(slots=True)
@@ -208,18 +153,19 @@ class LocalSplits:
         state_dir: Path | None = None,
         sources_dir: Path | None = None,
     ) -> None:
-        # Logins are the ones each CLI keeps itself; the files and the login
-        # directory a sandbox would be given play no part.
-        self.config = config.model_copy(update={"auth_files": {}, "login_dir": None})
         self._environ = os.environ if environ is None else environ
         self.state_dir = state_dir or default_state_dir(self._environ)
         self.sources_dir = sources_dir or default_sources_dir(self._environ)
-        self.provider_config = config.model_copy(
-            update={"login_dir": _provider_dir(self._environ, self.state_dir)}
+        # Logins are the ones each CLI keeps itself; only tth-harness's provider
+        # configs use ``login_dir``.
+        self.config = config.model_copy(
+            update={"auth_files": {}, "login_dir": _provider_dir(self._environ, self.state_dir)}
         )
-        self._provider_relay = LoopbackProviderRelay(self.provider_config)
+        self._provider_relay = LoopbackProviderRelay(self.config, environ=environ)
         self._splits: dict[HarnessKind, _Split] = {}
-        self._installs: set[subprocess.Popen[bytes]] = set()
+        self._locks: dict[HarnessKind, asyncio.Lock] = {}
+        self._state_lock = threading.Lock()
+        self._active_children: set[subprocess.Popen[bytes]] = set()
         self._closing = False
         self._workspace_preparation = WorkspacePreparation(
             resolve=lambda _kind, path: MountedPath(host=Path(path), sandbox=path),
@@ -227,6 +173,46 @@ class LocalSplits:
             run=self._run_workspace_setup,
             timeout=config.workspace_setup_timeout,
         )
+
+    @property
+    def provider_config(self) -> SandboxConfig:
+        """The provider configuration shared with ``HostProviderConfigs``."""
+        return self.config
+
+    def _lock_for(self, kind: HarnessKind) -> asyncio.Lock:
+        lock = self._locks.get(kind)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[kind] = lock
+        return lock
+
+    def _is_closing(self) -> bool:
+        with self._state_lock:
+            return self._closing
+
+    def _ensure_not_closing(self, kind: HarnessKind) -> None:
+        if self._is_closing():
+            raise split_unavailable(kind, "shutting_down", "TalkToHarnesses is shutting down")
+
+    def _register_child(self, kind: HarnessKind, process: subprocess.Popen[bytes]) -> None:
+        with self._state_lock:
+            if self._closing:
+                raise split_unavailable(kind, "shutting_down", "TalkToHarnesses is shutting down")
+            self._active_children.add(process)
+
+    def _unregister_child(self, process: subprocess.Popen[bytes]) -> None:
+        with self._state_lock:
+            self._active_children.discard(process)
+
+    def _refuse_scoped_configuration(self, configuration: HarnessConfiguration) -> None:
+        if configuration.isolation_key is not None:
+            raise DomainError(ErrorCode.INVALID_STATE, "Sandbox isolation is not configured.")
+        if configuration.sandbox_policy is not None:
+            raise DomainError(
+                ErrorCode.INVALID_STATE,
+                "This host runs harnesses without a sandbox, so it cannot apply a "
+                "sandbox policy. Create the harness without one.",
+            )
 
     # ------------------------------------------------------------------
     # What RemoteHarnessAdapter asks for
@@ -249,8 +235,13 @@ class LocalSplits:
                 details={"kind": kind.value},
             ) from None
 
-    async def running_endpoint(self, kind: HarnessKind) -> SplitEndpoint | None:
+    async def running_endpoint(
+        self, configuration: HarnessConfiguration, *, require_ready: bool = True
+    ) -> SplitEndpoint | None:
         """The kind's endpoint if its split runs and answers; starts nothing."""
+        del require_ready
+        self._refuse_scoped_configuration(configuration)
+        kind = configuration.kind
         split = self._splits.get(kind)
         if split is None or not split.running or split.port == 0:
             return None
@@ -280,61 +271,75 @@ class LocalSplits:
 
     async def prepare(self, configuration: HarnessConfiguration) -> SandboxStatus:
         """Begin starting the kind's split, as its first use would."""
+        self._refuse_scoped_configuration(configuration)
         await self._start(configuration.kind)
         return await self.status(configuration)
 
     async def stop(self, configuration: HarnessConfiguration) -> bool:
         """Stop the kind's split now, unless it holds any session."""
-        split = self._splits.get(configuration.kind)
-        if split is None or not split.running or split.starting is not None:
-            return False
-        if await self._sessions(configuration.kind, split):
-            return False
-        await asyncio.to_thread(self._end, split)
-        return True
+        kind = configuration.kind
+        async with self._lock_for(kind):
+            split = self._splits.get(kind)
+            if split is None or not split.running or split.starting is not None:
+                return False
+            if await self._sessions(kind, split):
+                return False
+            await asyncio.to_thread(self._end, split)
+            return True
 
     async def credentials(self) -> tuple[CredentialStatus, ...]:
         """Every kind's credential as its CLI finds it: its own login under the
         user's home, or an API key in the proxy's environment."""
-        environ = {name: value for name, value in self._environ.items() if "_AUTH_FILE" not in name}
-        if sys.platform == "win32" or not environ.get("HOME", "").strip():
+        environ = dict(self._environ)
+        home = env_get(environ, "HOME")
+        if sys.platform == "win32" or not (home and home.strip()):
             # Windows CLIs look under the profile directory, whatever HOME says.
             environ["HOME"] = str(Path.home())
 
-        def read() -> tuple[CredentialStatus, ...]:
-            return tuple(
-                harness_provider_status(self.provider_config, environ)
-                if status.kind is HarnessKind.HARNESS
-                else status
-                for status in credential_statuses(self.config, environ)
-            )
-
-        return await asyncio.to_thread(read)
+        return await asyncio.to_thread(
+            credential_statuses,
+            self.config,
+            environ,
+            ignore_sandbox_auth_overrides=True,
+        )
 
     def login_command(self, kind: HarnessKind) -> tuple[list[str], dict[str, str]]:
         """Blocking; the command that signs the user in to ``kind`` with its own
         CLI, on the terminal it is run in, and the environment it needs."""
         if kind is HarnessKind.HARNESS:
-            raise _unavailable(
+            raise split_unavailable(
                 kind, "no_login", "the built-in harness has model providers, not a login"
             )
         self._install(kind)
-        environment = local_environment(self._environ)
-        return [str(self._python(kind)), "-m", f"tth_{kind.value}.login"], environment
+        return [str(self._python(kind)), "-m", f"tth_{kind.value}.login"], (
+            local_environment(self._environ)
+        )
 
     async def shutdown(self) -> None:
         """Stop every split; call once their sessions have been closed."""
-        self._closing = True
-        for install in tuple(self._installs):
-            install.kill()
-        for split in self._splits.values():
-            if split.starting is not None:
+        with self._state_lock:
+            self._closing = True
+            active_children = tuple(self._active_children)
+        for child in active_children:
+            terminate_process_tree(child)
+        kinds = tuple(set(self._splits) | set(self._locks))
+        for kind in kinds:
+            split = self._splits.get(kind)
+            if split is not None and split.starting is not None:
                 split.starting.cancel()
+        for kind in kinds:
+            split = self._splits.get(kind)
+            if split is not None and split.starting is not None:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await split.starting
-        await asyncio.gather(
-            *(asyncio.to_thread(self._end, split) for split in self._splits.values())
-        )
+
+        async def _stop_kind(kind: HarnessKind) -> None:
+            async with self._lock_for(kind):
+                split = self._splits.get(kind)
+                if split is not None:
+                    await asyncio.to_thread(self._end, split)
+
+        await asyncio.gather(*(_stop_kind(kind) for kind in kinds))
         await asyncio.to_thread(self._provider_relay.stop)
 
     # ------------------------------------------------------------------
@@ -343,35 +348,37 @@ class LocalSplits:
 
     async def _start(self, kind: HarnessKind) -> asyncio.Task[SplitEndpoint] | None:
         """The task starting the kind's split, or ``None`` when it answers."""
-        if self._closing:
-            raise _unavailable(kind, "shutting_down", "TalkToHarnesses is shutting down")
-        split = self._splits.setdefault(kind, _Split())
-        if (
-            split.starting is None
-            and split.running
-            and await self._sessions(kind, split) is not None
-        ):
-            return None
-        # No await from here on: concurrent callers share one start.
-        if split.starting is None:
+        async with self._lock_for(kind):
+            self._ensure_not_closing(kind)
+            split = self._splits.setdefault(kind, _Split())
+            if split.starting is not None:
+                return split.starting
+            if split.running and await self._sessions(kind, split) is not None:
+                self._ensure_not_closing(kind)
+                return None
+            self._ensure_not_closing(kind)
             # A fresh context, as in SandboxManager: the request that starts
             # the split is answered long before a first installation ends.
             split.starting = asyncio.create_task(
                 self._bring_up(kind, split), context=contextvars.Context()
             )
             split.starting.add_done_callback(_retrieve_outcome)
-        return split.starting
+            return split.starting
 
     async def _bring_up(self, kind: HarnessKind, split: _Split) -> SplitEndpoint:
         try:
+            self._ensure_not_closing(kind)
             if split.running and await self._answers_again(kind, split):
+                self._ensure_not_closing(kind)
                 return split.endpoint
             # A split that keeps running without answering is replaced.
             await asyncio.to_thread(self._end, split)
+            self._ensure_not_closing(kind)
             if not split.installed:
                 await asyncio.to_thread(self._install, kind)
                 split.installed = True
-            port_file = self._directory("run") / f"{_slug(kind)}.port"
+            self._ensure_not_closing(kind)
+            port_file = self._directory("run") / f"{kind_slug(kind)}.port"
             await asyncio.to_thread(self._launch, kind, split, port_file)
             try:
                 await self._wait_ready(kind, split, port_file)
@@ -388,78 +395,30 @@ class LocalSplits:
         replacing it would end the turns it runs."""
         deadline = asyncio.get_running_loop().time() + _BUSY_SECONDS
         while split.running and asyncio.get_running_loop().time() < deadline:
+            if self._is_closing():
+                return False
             if await self._sessions(kind, split) is not None:
                 return True
             await asyncio.sleep(self.config.health_poll_interval)
         return False
 
     def _directory(self, name: str) -> Path:
-        """Blocking; a directory of the state directory, for this user alone."""
-        path = self.state_dir / name
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return path
-
-    def _venv(self, kind: HarnessKind) -> Path:
-        return self.state_dir / "venvs" / _slug(kind)
+        return private_directory(self.state_dir, name)
 
     def _python(self, kind: HarnessKind) -> Path:
-        relative = "Scripts/python.exe" if sys.platform == "win32" else "bin/python"
-        return self._venv(kind) / relative
+        return local_venv.split_python(self.state_dir, kind)
 
     def _install(self, kind: HarnessKind) -> None:
-        """Blocking; bring the kind's own environment up to date with its lock file.
-
-        Kept apart from a checkout's ``.venv``, which belongs to its developer.
-        """
-        source = self.sources_dir / f"tth-{_slug(kind)}"
-        if not (source / "pyproject.toml").is_file():
-            raise _unavailable(
-                kind,
-                "sources_missing",
-                f"no sources for {kind.value} under {self.sources_dir}; set {SOURCES_DIR_ENV} "
-                "to a TalkToHarnesses checkout",
-            )
-        uv = shutil.which("uv")
-        if uv is None:
-            raise _unavailable(
-                kind,
-                "uv_missing",
-                "uv is not on PATH; it installs the harness services "
-                "(https://docs.astral.sh/uv/getting-started/installation/)",
-            )
-        self._directory("venvs")
-        command = [uv, "sync", "--frozen", "--no-dev", "--python", SPLIT_PYTHON]
-        environment = local_environment(self._environ)
-        environment["UV_PROJECT_ENVIRONMENT"] = str(self._venv(kind))
-        install = subprocess.Popen(
-            [*command, "--project", str(source)],
-            cwd=self.state_dir,
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            **_detached(),
+        local_venv.install_split(
+            kind,
+            state_dir=self.state_dir,
+            sources_dir=self.sources_dir,
+            environ=self._environ,
+            timeout=self.config.build_timeout,
+            before_spawn=lambda: self._ensure_not_closing(kind),
+            on_spawn=lambda process: self._register_child(kind, process),
+            on_exit=self._unregister_child,
         )
-        self._installs.add(install)
-        try:
-            written, _ = install.communicate(timeout=self.config.build_timeout)
-        except subprocess.TimeoutExpired:
-            install.kill()
-            install.communicate()
-            raise _unavailable(
-                kind, "install_timeout", f"installing the {kind.value} harness service timed out"
-            ) from None
-        finally:
-            self._installs.discard(install)
-        if install.returncode != 0:
-            output = written.decode("utf-8", errors="replace")[-_ERROR_TAIL_CHARS:].strip()
-            logger.warning("installing the %s split failed: %s", kind.value, output)
-            raise _unavailable(
-                kind,
-                "install_failed",
-                f"installing the {kind.value} harness service failed",
-                output=output,
-            )
 
     def _environment(self, kind: HarnessKind, split: _Split) -> dict[str, str]:
         api_keys = tuple(
@@ -489,7 +448,7 @@ class LocalSplits:
         return environment
 
     def _log_file(self, kind: HarnessKind) -> Path:
-        return self.state_dir / "logs" / f"{_slug(kind)}.log"
+        return self.state_dir / "logs" / f"{kind_slug(kind)}.log"
 
     def _open_log(self, kind: HarnessKind) -> IO[bytes]:
         self._directory("logs")
@@ -501,6 +460,7 @@ class LocalSplits:
 
     def _launch(self, kind: HarnessKind, split: _Split, port_file: Path) -> None:
         """Blocking; start the runner, whose stdin pipe is the split's lifeline."""
+        self._ensure_not_closing(kind)
         port_file.unlink(missing_ok=True)
         command = [
             str(self._python(kind)),
@@ -516,28 +476,38 @@ class LocalSplits:
         ]
         with self._open_log(kind) as log:
             try:
-                split.process = subprocess.Popen(
+                process = subprocess.Popen(
                     command,
                     cwd=self.state_dir,
                     env=self._environment(kind, split),
                     stdin=subprocess.PIPE,
                     stdout=log,
                     stderr=subprocess.STDOUT,
-                    **_detached(),
+                    **detached_popen_options(),
                 )
             except OSError as exc:
                 # Installed once, and gone since: install it again next time.
                 split.installed = False
-                raise _unavailable(
+                raise split_unavailable(
                     kind, "start_failed", f"could not start the {kind.value} harness service: {exc}"
                 ) from exc
+        with self._state_lock:
+            if self._closing:
+                aborted = True
+            else:
+                split.process = process
+                aborted = False
+        if aborted:
+            self._terminate_split_process(process)
+            raise split_unavailable(kind, "shutting_down", "TalkToHarnesses is shutting down")
 
     async def _wait_ready(self, kind: HarnessKind, split: _Split, port_file: Path) -> None:
         deadline = asyncio.get_running_loop().time() + self.config.health_timeout
         published = False
         while asyncio.get_running_loop().time() < deadline:
+            self._ensure_not_closing(kind)
             if not split.running:
-                raise _unavailable(
+                raise split_unavailable(
                     kind,
                     "exited",
                     f"the {kind.value} harness service stopped while starting; "
@@ -550,7 +520,7 @@ class LocalSplits:
             if published and await self._sessions(kind, split) is not None:
                 return
             await asyncio.sleep(min(0.1, self.config.health_poll_interval))
-        raise _unavailable(
+        raise split_unavailable(
             kind,
             "health_timeout",
             f"the {kind.value} harness service did not become healthy; see {self._log_file(kind)}",
@@ -570,11 +540,7 @@ class LocalSplits:
         sessions = health_field(response.content, "sessions")
         return sessions if isinstance(sessions, int) else 0
 
-    def _end(self, split: _Split) -> None:
-        """Blocking; close the split's lifeline, then kill what outstays it."""
-        process = split.process
-        if process is None:
-            return
+    def _terminate_split_process(self, process: subprocess.Popen[bytes]) -> None:
         if process.stdin is not None:
             with contextlib.suppress(OSError):
                 process.stdin.close()
@@ -582,14 +548,17 @@ class LocalSplits:
             process.wait(_STOP_SECONDS)
         except subprocess.TimeoutExpired:
             logger.warning("local split pid=%s ignored its shutdown; killing it", process.pid)
-            if sys.platform == "win32":
-                # Its Job Object takes the descendants with it.
-                process.kill()
-            else:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
+            terminate_process_tree(process)
             process.wait()
-        split.process = None
+
+    def _end(self, split: _Split) -> None:
+        """Blocking; close the split's lifeline, then kill what outstays it."""
+        with self._state_lock:
+            process = split.process
+            split.process = None
+        if process is None:
+            return
+        self._terminate_split_process(process)
 
     # ------------------------------------------------------------------
     # Workspace setup
@@ -604,79 +573,15 @@ class LocalSplits:
         redaction_patterns: tuple[str, ...],
         on_started: Callable[[WorkspaceSetupStarted], None],
     ) -> WorkspaceSetupOutcome:
-        """Blocking; run the directory's setup script as the proxy's user.
-
-        Every kind shares one environment here, so they share one stamp per
-        directory too: whichever starts there first sets it up for all.
-        """
-        report = sandbox_workspace.SetupReport(
-            place="this host",
+        return sandbox_workspace.run_local_setup(
+            state_dir=self.state_dir,
+            environ=self._environ,
             kind=kind,
             working_directory=working_directory,
             timeout=timeout,
             redaction_patterns=redaction_patterns,
             on_started=on_started,
+            before_spawn=lambda: self._ensure_not_closing(kind),
+            on_spawn=lambda process: self._register_child(kind, process),
+            on_exit=self._unregister_child,
         )
-
-        def refused(message: str) -> WorkspaceSetupFailed:
-            return WorkspaceSetupFailed(
-                "runner_error", kind=kind, working_directory=working_directory, message=message
-            )
-
-        bash = find_bash(self._environ)
-        if bash is None:
-            raise refused(
-                f"{sandbox_workspace.SETUP_FILE} needs bash"
-                + (": install Git for Windows, " if sys.platform == "win32" else ": install it, ")
-                + "or set TTH_LOCAL_BASH to it"
-            )
-        state = self._directory("workspaces") / sandbox_workspace.workspace_key(
-            os.path.normcase(working_directory)
-        )
-        command = [
-            sys.executable,
-            "-P",
-            workspace_runner.__file__,
-            "--working-directory",
-            working_directory,
-            "--state-dir",
-            str(state),
-            "--timeout",
-            str(timeout),
-            "--image-id",
-            f"local-{sys.platform}",
-            "--kind",
-            kind.value,
-            "--bash",
-            bash,
-            "--host-environment",
-        ]
-        try:
-            process = subprocess.Popen(
-                command,
-                cwd=self.state_dir,
-                env=local_environment(self._environ),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                **_detached(),
-            )
-        except OSError as exc:
-            raise refused(f"workspace setup could not run: {exc}") from exc
-        assert process.stdout is not None and process.stderr is not None
-        output = threading.Thread(
-            target=_pump, args=(process.stdout, report.feed_output), daemon=True
-        )
-        output.start()
-        _pump(process.stderr, report.feed_phases)
-        exit_status = process.wait()
-        output.join(timeout=workspace_runner.TERMINATE_GRACE_SECONDS)
-        return report.outcome(exit_status)
-
-
-def _pump(stream: IO[bytes], feed: Callable[[bytes], None]) -> None:
-    """Blocking; hand ``stream`` over in chunks as they arrive."""
-    descriptor = stream.fileno()
-    while chunk := os.read(descriptor, 4096):
-        feed(chunk)
-    stream.close()

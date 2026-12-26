@@ -111,16 +111,43 @@ def _without_proxy_environment(path: str) -> str:
     )
 
 
+def env_get(environ: Mapping[str, str], name: str) -> str | None:
+    """Look up ``name`` in ``environ`` (case-insensitively on Windows)."""
+    if name in environ:
+        return environ[name]
+    if sys.platform == "win32":
+        target = name.upper()
+        for key, value in environ.items():
+            if key.upper() == target:
+                return value
+    return None
+
+
+def env_path(environ: Mapping[str, str]) -> str:
+    """``PATH`` from ``environ`` (matching ``Path`` on Windows); ``""`` when absent
+    so ``shutil.which(..., path=env_path(environ))`` never falls back to ``os.environ``."""
+    return env_get(environ, "PATH") or ""
+
+
 def local_environment(environ: Mapping[str, str], names: tuple[str, ...] = ()) -> dict[str, str]:
     """The user's session variables in ``environ``, those :data:`EXTRA_ENV`
     names, and ``names``; blank values count as unset, as in Compose files."""
-    extra = {name.strip() for name in environ.get(EXTRA_ENV, "").split(",") if name.strip()}
+    raw_extra = env_get(environ, EXTRA_ENV) or ""
+    extra = {name.strip() for name in raw_extra.split(",") if name.strip()}
     wanted = extra | set(names)
-    result = {
-        name: value
-        for name, value in environ.items()
-        if value.strip() and (name in wanted or _is_session_name(name))
-    }
+    if sys.platform == "win32":
+        wanted_upper = {name.upper() for name in wanted}
+        result = {
+            name: value
+            for name, value in environ.items()
+            if value.strip() and (name.upper() in wanted_upper or _is_session_name(name))
+        }
+    else:
+        result = {
+            name: value
+            for name, value in environ.items()
+            if value.strip() and (name in wanted or _is_session_name(name))
+        }
     for name in result:
         if name.upper() == "PATH":
             result[name] = _without_proxy_environment(result[name])
@@ -141,13 +168,14 @@ def find_bash(environ: Mapping[str, str]) -> str | None:
     On Windows that is Git's: the ``bash.exe`` on ``PATH`` is usually WSL's,
     which would run the script in another system.
     """
-    configured = environ.get(BASH_ENV, "").strip()
+    configured = (env_get(environ, BASH_ENV) or "").strip()
     if configured:
         return configured if Path(configured).is_file() else None
+    search_path = env_path(environ)
     if sys.platform != "win32":
-        return shutil.which("bash")
+        return shutil.which("bash", path=search_path)
     candidates: list[Path] = []
-    git = shutil.which("git")
+    git = shutil.which("git", path=search_path)
     if git is not None:
         # <Git>/cmd/git.exe, <Git>/bin/git.exe or <Git>/mingw64/bin/git.exe
         candidates += [parent / "bin" / "bash.exe" for parent in Path(git).parents[1:3]]
@@ -155,7 +183,7 @@ def find_bash(environ: Mapping[str, str]) -> str | None:
         ("PROGRAMFILES", "Git/bin/bash.exe"),
         ("LOCALAPPDATA", "Programs/Git/bin/bash.exe"),
     ):
-        base = environ.get(variable, "").strip()
+        base = (env_get(environ, variable) or "").strip()
         if base:
             candidates.append(Path(base) / relative)
     return next((str(path) for path in candidates if path.is_file()), None)

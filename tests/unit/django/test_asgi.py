@@ -307,7 +307,8 @@ async def test_scope_reaper_runs_with_the_lifespan(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(ScopeReaperPolicy, "from_env", from_env)
 
     await asgi_mod._startup()
-    reaper = asgi_mod._scope_reaper
+    assert asgi_mod._runtime is not None
+    reaper = asgi_mod._runtime.reaper
     assert reaper is not None
     for _ in range(50):
         if passes:
@@ -316,19 +317,79 @@ async def test_scope_reaper_runs_with_the_lifespan(monkeypatch: pytest.MonkeyPat
     await asgi_mod._shutdown()
 
     assert passes == [None]
-    assert asgi_mod._scope_reaper is None
+    assert asgi_mod._runtime is None
     assert reaper._task is None
+
+
+@pytest.mark.asyncio
+async def test_partial_startup_failure_rolls_back_started_components(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    class FakeService:
+        async def start(self, _worker_id: str) -> None:
+            events.append("service.start")
+
+        async def stop(self) -> None:
+            events.append("service.stop")
+
+    class FakeReaper:
+        def start(self) -> None:
+            events.append("reaper.start")
+
+        async def stop(self) -> None:
+            events.append("reaper.stop")
+
+    class FakeLogins:
+        async def start(self) -> None:
+            events.append("logins.start")
+            raise RuntimeError("logins boom")
+
+        async def shutdown(self) -> None:
+            events.append("logins.shutdown")
+
+    class FakeLocal:
+        async def shutdown(self) -> None:
+            events.append("local.shutdown")
+
+    monkeypatch.setattr(
+        asgi_mod,
+        "_build_components",
+        lambda: asgi_mod._Components(
+            service=FakeService(),  # type: ignore[arg-type]
+            reaper=FakeReaper(),  # type: ignore[arg-type]
+            logins=FakeLogins(),  # type: ignore[arg-type]
+            local=FakeLocal(),  # type: ignore[arg-type]
+            lease_wait_seconds=0.0,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="logins boom"):
+        await asgi_mod._startup()
+
+    assert asgi_mod._runtime is None
+    assert events == [
+        "service.start",
+        "reaper.start",
+        "logins.start",
+        "reaper.stop",
+        "service.stop",
+        "local.shutdown",
+    ]
 
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
 async def test_a_running_service_renews_its_clients_token_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     from talktoharnesses.django.models import ApiToken
 
-    monkeypatch.delenv("TALKTOHARNESSES_API_TOKEN", raising=False)
+    # Even with an unrelated env token set, file renewal inspects only the file.
+    monkeypatch.setenv("TALKTOHARNESSES_API_TOKEN", "unrelated-env-token")
     monkeypatch.setattr(token_renewal, "CHECK_SECONDS", 0.05)
+    caplog.set_level("INFO", logger=token_renewal.logger.name)
     path = tmp_path / "token"
     renewal = token_renewal.start_token_renewal(
         {**os.environ, "TTH_TOKEN_OUTPUT_FILE": str(path), "TTH_TOKEN_USERNAME": "client"}
@@ -352,7 +413,86 @@ async def test_a_running_service_renews_its_clients_token_file(
         renewal.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await renewal
+    assert any("renewed token file" in record.message for record in caplog.records)
 
 
 def test_without_a_token_file_nothing_is_renewed() -> None:
     assert token_renewal.start_token_renewal({"TTH_TOKEN_OUTPUT_FILE": " "}) is None
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.asyncio
+async def test_persisted_policy_bound_conversation_fails_closed_without_sandboxes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from talktoharnesses.domain.models import ConversationHarnessBinding, HarnessInstance
+
+    monkeypatch.setenv("TTH_SANDBOX_BACKEND", "none")
+    components = asgi_mod._build_components()
+    service = components.service
+    assert components.local is not None
+    policy = SandboxPolicyRef(id=uuid4(), revision=1)
+    configuration = HarnessConfiguration(
+        kind=HarnessKind.CLAUDE,
+        working_directory=str(tmp_path),
+        sandbox_policy=policy,
+    )
+    now = datetime.now(UTC)
+    harness = await service._persistence.create_harness(
+        HarnessInstance(
+            owner_id="owner",
+            name="persisted-policy-harness",
+            kind=HarnessKind.CLAUDE,
+            configuration=configuration,
+            created_at=now,
+        )
+    )
+    adapter = service._registry.create(HarnessKind.CLAUDE)
+    with pytest.raises(DomainError) as exc:
+        await adapter.probe(harness.configuration)
+    assert exc.value.code is ErrorCode.INVALID_STATE
+    assert components.local._splits == {}
+
+    # Also verify ReadinessProbeMonitor skips/refuses persisted policy-bound harnesses.
+    assert (
+        await service._readiness._probe_one(
+            (await service._persistence.list_configured_harnesses_for_readiness())[0]
+        )
+        is False
+    )
+    assert components.local._splits == {}
+
+    # And RuntimeManager executing start/resume for a persisted policy-bound
+    # conversation fails closed with INVALID_STATE without launching a split.
+    from talktoharnesses.domain.models import Conversation
+    from talktoharnesses.domain.transitions import ConversationState
+
+    conversation = Conversation(owner_id="owner", created_at=now, updated_at=now)
+    binding = ConversationHarnessBinding(
+        conversation_id=conversation.id,
+        harness_instance_id=harness.id,
+        kind=HarnessKind.CLAUDE,
+        configuration=configuration,
+        created_at=now,
+    )
+    await service._persistence.save_snapshot(
+        ConversationState(conversation=conversation, binding=binding)
+    )
+    persisted = await service._persistence.get_worker_snapshot(conversation.id)
+    assert persisted.binding is not None
+    with pytest.raises(DomainError) as start_exc:
+        await service._runtime.start(
+            conversation_id=conversation.id,
+            owner_id="owner",
+            configuration=persisted.binding.configuration,
+        )
+    assert start_exc.value.code is ErrorCode.INVALID_STATE
+    with pytest.raises(DomainError) as resume_exc:
+        await service._runtime.resume(
+            conversation_id=conversation.id,
+            owner_id="owner",
+            configuration=persisted.binding.configuration,
+            native_session_id="native-1",
+        )
+    assert resume_exc.value.code is ErrorCode.INVALID_STATE
+    assert components.local._splits == {}

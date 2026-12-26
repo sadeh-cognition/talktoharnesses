@@ -1,4 +1,10 @@
-"""Muse split orchestration using the established supervised session lifecycle."""
+"""Create-session and probe orchestration for a supervised split.
+
+Absorbs the launch responsibilities the proxy's RuntimeManager used to hold
+for this kind: probe with timeout, executable resolution, launch snapshot,
+preflight, supervised spawn (including the startup bind-retry loop), and
+adapter start/resume.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +12,7 @@ import asyncio
 import contextlib
 import logging
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from importlib import import_module
 from typing import cast
 from uuid import UUID, uuid4
@@ -17,7 +23,7 @@ from tth_types.adapter import (
     ResumeSessionRequest,
     StartSessionRequest,
 )
-from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.enums import ErrorCode
 from tth_types.errors import DomainError
 from tth_types.harness import (
     HarnessCapabilities,
@@ -28,20 +34,22 @@ from tth_types.harness import (
 from tth_types.mcp import require_mcp_servers_supported
 from tth_types.split_api import CreateSessionRequest, ProbeRequest, ProbeResponse, SessionCreated
 
-from tth_muse.harness.adapter import MuseAdapter
-from tth_muse.harness.compatibility import compare_versions, load_muse_compatibility
 from tth_muse.runtime.handle import ProcessHandle
+from tth_muse.runtime.process_bound import EnvironmentProvidingAdapter
 from tth_muse.runtime.spec import ProcessSpec
 from tth_muse.runtime.supervisor import ProcessSupervisor
+from tth_muse.service_config import (
+    KIND,
+    advisory,
+    default_adapter_factory,
+    extra_shutdown,
+)
 from tth_muse.sessions import SessionEntry, get_session_store
-from tth_muse.shared.compatibility import version_advisory
 from tth_muse.shared.paths import resolve_directory, resolve_kind_executable
 from tth_muse.shared.policy import RuntimePolicy
 from tth_muse.shared.probe_handoff import ProbeHandoff
 
 logger = logging.getLogger(__name__)
-
-KIND = HarnessKind.MUSE
 
 _policy = RuntimePolicy()
 _supervisor = ProcessSupervisor(_policy)
@@ -49,10 +57,6 @@ _shutdown_task: asyncio.Task[None] | None = None
 
 AdapterFactory = Callable[[], HarnessAdapter]
 RetryStartup = Callable[[DomainError], Awaitable[tuple[str, ...] | None]]
-
-
-def _default_adapter_factory() -> HarnessAdapter:
-    return MuseAdapter()
 
 
 def _resolve_adapter_factory() -> AdapterFactory:
@@ -63,7 +67,7 @@ def _resolve_adapter_factory() -> AdapterFactory:
     """
     spec = os.environ.get("TTH_SPLIT_ADAPTER_FACTORY")
     if not spec:
-        return _default_adapter_factory
+        return default_adapter_factory
     module_name, _, attribute = spec.partition(":")
     module = import_module(module_name)
     return cast(AdapterFactory, getattr(module, attribute))
@@ -113,14 +117,13 @@ def _build_environment(
     adapter: HarnessAdapter, configuration: HarnessConfiguration
 ) -> dict[str, str]:
     """Extra child environment for process-bound adapters; empty when unsupported."""
-    build = getattr(adapter, "build_environment", None)
-    if not callable(build):
+    if not isinstance(adapter, EnvironmentProvidingAdapter):
         return {}
-    built = cast(Callable[[HarnessConfiguration], object], build)(configuration)
+    built: object = adapter.build_environment(configuration)
     if built is None:
         return {}
-    if isinstance(built, dict):
-        return {str(key): str(value) for key, value in cast(dict[object, object], built).items()}
+    if isinstance(built, Mapping):
+        return {str(key): str(value) for key, value in cast(Mapping[object, object], built).items()}
     raise DomainError(ErrorCode.INVALID_STATE, "build_environment must return a mapping")
 
 
@@ -170,14 +173,7 @@ def _build_launch(
 
 
 def _advisory(capabilities: HarnessCapabilities) -> VersionAdvisory:
-    doc = load_muse_compatibility()
-    latest = doc.latest_verified.version if doc.latest_verified is not None else None
-    return version_advisory(
-        probed=capabilities.version,
-        floor=doc.floor.version,
-        latest_verified=latest,
-        compare=compare_versions,
-    )
+    return advisory(capabilities)
 
 
 # The adapters the probe endpoint probed, for the session creates that follow.
@@ -397,11 +393,10 @@ async def shutdown() -> None:
 
 
 async def _drain_shutdown() -> None:
-    results = await asyncio.gather(
-        _supervisor.shutdown(),
-        get_session_store().shutdown(),
-        return_exceptions=True,
-    )
+    tasks: list[Awaitable[None]] = [_supervisor.shutdown(), get_session_store().shutdown()]
+    if extra_shutdown is not None:
+        tasks.append(extra_shutdown())
+    results = await asyncio.gather(*tasks, return_exceptions=True)
     failures = [result for result in results if isinstance(result, BaseException)]
     if failures:
         raise BaseExceptionGroup("service shutdown failed", failures)

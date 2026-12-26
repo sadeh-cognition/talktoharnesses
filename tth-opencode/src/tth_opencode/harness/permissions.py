@@ -65,12 +65,12 @@ def asking_config_content(agents: AgentRules, inherited: str | None) -> str:
     """``OPENCODE_CONFIG_CONTENT`` over ``inherited``, the value the host sets, if any."""
     config = _inherited_config(inherited)
     # Agents that appear while the server runs have no rules of their own here.
-    _section(config, "permission").update(
+    _permission_section(config).update(
         {_config_key(permission): "ask" for permission in _ASKED_PERMISSIONS}
     )
-    configured = _section(config, "agent")
+    configured = _object_section(config, "agent")
     for name, rules in agents.items():
-        _section(_section(configured, name), "permission").update(
+        _permission_section(_object_section(configured, name)).update(
             {
                 _config_key(permission): _asking(permission, rules)
                 for permission in _ASKED_PERMISSIONS
@@ -79,14 +79,38 @@ def asking_config_content(agents: AgentRules, inherited: str | None) -> str:
     return json.dumps(config)
 
 
-def _section(config: dict[str, object], key: str) -> dict[str, object]:
-    """The object under ``key``, made when missing; a lone action applies to everything."""
-    value = config.get(key)
+def _object_section(parent: dict[str, object], key: str) -> dict[str, object]:
+    """The JSON object under ``key``, initialized when absent or null; fail closed otherwise."""
+    value = parent.get(key)
+    if value is None:
+        section: dict[str, object] = {}
+        parent[key] = section
+        return section
     if isinstance(value, dict):
         return cast(dict[str, object], value)
-    section: dict[str, object] = {"*": value} if isinstance(value, str) else {}
-    config[key] = section
-    return section
+    raise DomainError(
+        ErrorCode.PROVIDER_INCOMPATIBLE,
+        f"{CONFIG_CONTENT_ENV} has a non-object {key!r} section, so approvals cannot be added",
+    )
+
+
+def _permission_section(parent: dict[str, object]) -> dict[str, object]:
+    """The ``permission`` object under ``parent``; expands string shorthand."""
+    value = parent.get("permission")
+    if value is None:
+        section: dict[str, object] = {}
+        parent["permission"] = section
+        return section
+    if isinstance(value, dict):
+        return cast(dict[str, object], value)
+    if isinstance(value, str):
+        section = {"*": value}
+        parent["permission"] = section
+        return section
+    raise DomainError(
+        ErrorCode.PROVIDER_INCOMPATIBLE,
+        f"{CONFIG_CONTENT_ENV} has an invalid 'permission' section, so approvals cannot be added",
+    )
 
 
 def _inherited_config(content: str | None) -> dict[str, object]:

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Mapping
 
 import pytest
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from tth_types.enums import HarnessKind
 
-from talktoharnesses.remote.local_splits import LocalSplits
+from talktoharnesses.remote import local_splits, local_venv, provider_relay
 
 
 @pytest.fixture
@@ -17,12 +18,27 @@ def signs_in_with(monkeypatch: pytest.MonkeyPatch) -> list[HarnessKind]:
     """The kinds asked for; the stand-in CLI ends with the code in ``CODE``."""
     kinds: list[HarnessKind] = []
 
-    def login_command(self: LocalSplits, kind: HarnessKind) -> tuple[list[str], dict[str, str]]:
+    def login_command(
+        kind: HarnessKind,
+        *,
+        environ: Mapping[str, str] | None = None,
+        timeout: float = 600.0,
+    ) -> tuple[list[str], dict[str, str]]:
+        del environ, timeout
         kinds.append(kind)
         code = "3" if kind is HarnessKind.CODEX else "0"
         return [sys.executable, "-c", f"raise SystemExit({code})"], {}
 
-    monkeypatch.setattr(LocalSplits, "login_command", login_command)
+    def forbid_runtime(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("talktoharnesses_login must not instantiate LocalSplits or relay")
+
+    monkeypatch.setattr(local_venv, "login_command", login_command)
+    monkeypatch.setattr(
+        "talktoharnesses.django.management.commands.talktoharnesses_login.login_command",
+        login_command,
+    )
+    monkeypatch.setattr(local_splits.LocalSplits, "__init__", forbid_runtime)
+    monkeypatch.setattr(provider_relay.LoopbackProviderRelay, "__init__", forbid_runtime)
     monkeypatch.setenv("TTH_SANDBOX_BACKEND", "none")
     return kinds
 

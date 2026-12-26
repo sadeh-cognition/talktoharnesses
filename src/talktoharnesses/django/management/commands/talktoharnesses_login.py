@@ -15,7 +15,7 @@ from typing import Any
 from django.core.management.base import BaseCommand, CommandError
 
 from talktoharnesses.domain.errors import DomainError
-from talktoharnesses.remote.local_splits import LocalSplits, sandbox_backend
+from talktoharnesses.remote.local_venv import login_command, sandbox_backend
 from talktoharnesses.remote.sandbox import SandboxConfig, harness_kind
 
 
@@ -33,7 +33,8 @@ class Command(BaseCommand):
                     "harnesses run in sandboxes here; sign in through the API "
                     "(POST /credentials/{kind}/logins) instead"
                 )
-            command, environment = LocalSplits(SandboxConfig.from_env()).login_command(kind)
+            timeout = SandboxConfig.from_env().build_timeout
+            command, environment = login_command(kind, environ=os.environ, timeout=timeout)
         except (DomainError, ValueError) as exc:
             raise CommandError(str(exc)) from exc
         if code := subprocess.run(command, env=environment, check=False).returncode:

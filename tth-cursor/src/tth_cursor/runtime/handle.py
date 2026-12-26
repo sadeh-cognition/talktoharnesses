@@ -5,9 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import os
-import signal
-import sys
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -24,6 +21,7 @@ from tth_types.process import (
 )
 
 from tth_cursor.shared.policy import RuntimePolicy
+from tth_cursor.shared.process_tree import ProcessTree
 from tth_cursor.shared.redaction import StreamingTextRedactor
 
 STDERR_RETENTION_BYTES = 10 * 1024 * 1024
@@ -58,7 +56,7 @@ class ProcessHandle:
         self._process = process
         self._policy = policy
         self._redactor = redactor
-        self._job = job
+        self._tree = ProcessTree(process=process, job=job)
         self._on_lifecycle = on_lifecycle
 
         # Bytes, so appending a chunk costs the chunk, not the retained tail.
@@ -68,7 +66,6 @@ class ProcessHandle:
         self._stdout_consumer_taken = False
         self._events_consumer_taken = False
         self._shutdown_task: asyncio.Task[None] | None = None
-        self._tree_terminated = False
         self._forced: _ForcedTermination | None = None
         self._exit_code: int | None = None
         self._exit_event = asyncio.Event()
@@ -195,7 +192,7 @@ class ProcessHandle:
         )
 
     async def force_terminate(self, *, reason: str | None = "forced") -> None:
-        if not self._tree_terminated:
+        if not self._tree.terminated:
             if self._process.returncode is None:
                 self._forced = _ForcedTermination(reason)
             if self._shutdown_task is not None:
@@ -264,11 +261,7 @@ class ProcessHandle:
         cast(Any, self._process)._transport.close()
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._process.wait(), timeout=1.0)
-        if self._job is not None:
-            from tth_cursor.shared.windows_job import close_job
-
-            close_job(self._job)
-            self._job = None
+        self._tree.close()
         self._publish_exit(self._process.returncode)
 
     def _publish_exit(self, code: int | None) -> None:
@@ -354,43 +347,10 @@ class ProcessHandle:
             return
 
     async def _signal_group(self, *, graceful: bool) -> None:
-        if self._process.returncode is not None:
-            return
-        pid = self._process.pid
-        if sys.platform == "win32":
-            # CREATE_NEW_PROCESS_GROUP: CTRL_BREAK_EVENT is the portable interrupt.
-            ctrl_break = getattr(signal, "CTRL_BREAK_EVENT", None)
-            if ctrl_break is not None:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    self._process.send_signal(ctrl_break)
-            return
-        sig = signal.SIGINT if graceful else signal.SIGTERM
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(pid, sig)
+        self._tree.signal_group(graceful=graceful)
 
     async def _kill_tree(self, *, hard: bool = False) -> None:
-        if self._tree_terminated:
-            return
-        pid = self._process.pid
-        if sys.platform == "win32":
-            if self._job is not None:
-                from tth_cursor.shared.windows_job import terminate_job
-
-                terminate_job(self._job, 1)
-            if self._process.returncode is None:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    self._process.kill()
-            self._tree_terminated = True
-            return
-        # The session/group is owned independently of its original leader.
-        # Even if TERM reaps the leader, descendants can still ignore TERM.
-        if not hard:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(pid, signal.SIGTERM)
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(
-                    self._process.wait(), timeout=self._policy.terminate_escalation
-                )
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(pid, signal.SIGKILL)
-        self._tree_terminated = True
+        await self._tree.terminate(
+            escalation_timeout=self._policy.terminate_escalation,
+            hard=hard,
+        )

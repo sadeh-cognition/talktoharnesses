@@ -4,19 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import os
-import signal
-import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
 
-from tth_harness.shared.windows_job import (
-    create_process_in_job,
-    release_job,
-    terminate_job,
-)
+from tth_harness.shared.process_tree import ProcessTree, spawn_in_process_tree
 
 _STREAM_CHUNK_BYTES = 8192
 
@@ -30,40 +22,19 @@ class SubprocessResult:
     truncated: bool = False
 
 
-class _Child(NamedTuple):
-    process: asyncio.subprocess.Process
-    # The Job Object that holds its whole tree; Windows has no process groups.
-    job: object | None
-
-
-async def _start(argv: Sequence[str], cwd: str | None) -> _Child:
+async def _start(argv: Sequence[str], cwd: str | None) -> ProcessTree:
     # Nothing answers a command that reads its input.
-    if sys.platform == "win32":
-        program, *args = argv
-        return _Child(
-            *await create_process_in_job(program, args, stdin=asyncio.subprocess.DEVNULL, cwd=cwd)
-        )
-    process = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=cwd,
+    program, *args = argv
+    return await spawn_in_process_tree(
+        program,
+        args,
         stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
+        cwd=cwd,
     )
-    return _Child(process, None)
 
 
-def _kill_tree(child: _Child) -> None:
-    if child.process.returncode is not None:
-        return
-    if sys.platform == "win32":
-        terminate_job(child.job)
-    else:
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(child.process.pid, signal.SIGKILL)
-    with contextlib.suppress(ProcessLookupError):
-        child.process.kill()
+def _kill_tree(child: ProcessTree) -> None:
+    child.kill()
 
 
 async def _read_stream_capped(
@@ -103,7 +74,7 @@ class SubprocessRunner:
     """Runs child processes in isolated process groups with capped capture and cleanup."""
 
     def __init__(self) -> None:
-        self._active: set[_Child] = set()
+        self._active: set[ProcessTree] = set()
 
     def terminate_all(self) -> None:
         for child in list(self._active):
@@ -121,6 +92,7 @@ class SubprocessRunner:
         child = await _start(argv, str(cwd) if cwd is not None else None)
         proc = child.process
         self._active.add(child)
+        clean_completion = False
 
         async def _collect() -> tuple[bytes, bytes, bool]:
             on_limit = (lambda: _kill_tree(child)) if stop_on_limit else None
@@ -156,6 +128,7 @@ class SubprocessRunner:
                 with contextlib.suppress(BaseException):
                     await proc.wait()
                 raise
+            clean_completion = not child.terminated
             return SubprocessResult(
                 stdout=stdout_b,
                 stderr=stderr_b,
@@ -164,5 +137,7 @@ class SubprocessRunner:
             )
         finally:
             self._active.discard(child)
-            if child.job is not None:
-                release_job(child.job)
+            if clean_completion:
+                child.release()
+            else:
+                child.close()

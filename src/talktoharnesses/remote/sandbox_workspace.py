@@ -15,19 +15,30 @@ shipped as source on the exec command line.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
-from collections.abc import Callable
+import os
+import subprocess
+import sys
+import threading
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import IO, Any, Literal, cast
 
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 
 from talktoharnesses.application.redaction import StreamingTextRedactor
 from talktoharnesses.remote import workspace_runner
+from talktoharnesses.remote.local_environment import find_bash, local_environment
+from talktoharnesses.remote.local_venv import (
+    detached_popen_options,
+    private_directory,
+    terminate_process_tree,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +153,28 @@ def output_tail(text: str, limit: int = OUTPUT_TAIL_BYTES) -> str:
     return ""
 
 
+def _runner_arguments(
+    *,
+    working_directory: str,
+    state_dir: str,
+    timeout: float,
+    image_id: str,
+    kind: HarnessKind,
+) -> list[str]:
+    return [
+        "--working-directory",
+        working_directory,
+        "--state-dir",
+        state_dir,
+        "--timeout",
+        str(timeout),
+        "--image-id",
+        image_id,
+        "--kind",
+        kind.value,
+    ]
+
+
 def runner_command(
     *,
     working_directory: str,
@@ -153,16 +186,38 @@ def runner_command(
         _RUNNER_PYTHON,
         "-c",
         _RUNNER_SOURCE,
-        "--working-directory",
-        working_directory,
-        "--state-dir",
-        state_directory(working_directory),
-        "--timeout",
-        str(timeout),
-        "--image-id",
-        image_id,
-        "--kind",
-        kind.value,
+        *_runner_arguments(
+            working_directory=working_directory,
+            state_dir=state_directory(working_directory),
+            timeout=timeout,
+            image_id=image_id,
+            kind=kind,
+        ),
+    ]
+
+
+def local_runner_command(
+    *,
+    working_directory: str,
+    state_dir: Path,
+    timeout: float,
+    kind: HarnessKind,
+    bash: str,
+) -> list[str]:
+    return [
+        sys.executable,
+        "-P",
+        workspace_runner.__file__,
+        *_runner_arguments(
+            working_directory=working_directory,
+            state_dir=str(state_dir),
+            timeout=timeout,
+            image_id=f"local-{sys.platform}",
+            kind=kind,
+        ),
+        "--bash",
+        bash,
+        "--host-environment",
     ]
 
 
@@ -448,6 +503,102 @@ def run_setup(
             message=f"workspace setup could not run in {container_name}: {exc}",
         ) from exc
     return report.outcome(exit_status)
+
+
+def run_local_setup(
+    *,
+    state_dir: Path,
+    environ: Mapping[str, str],
+    kind: HarnessKind,
+    working_directory: str,
+    timeout: float,
+    redaction_patterns: tuple[str, ...] = (),
+    on_started: Callable[[WorkspaceSetupStarted], None] | None = None,
+    before_spawn: Callable[[], None] | None = None,
+    on_spawn: Callable[[subprocess.Popen[bytes]], None] | None = None,
+    on_exit: Callable[[subprocess.Popen[bytes]], None] | None = None,
+) -> WorkspaceSetupOutcome:
+    """Blocking; run the directory's setup script as the proxy's user.
+
+    Every kind shares one environment here, so they share one stamp per
+    directory too: whichever starts there first sets it up for all.
+    """
+    report = SetupReport(
+        place="this host",
+        kind=kind,
+        working_directory=working_directory,
+        timeout=timeout,
+        redaction_patterns=redaction_patterns,
+        on_started=on_started,
+    )
+
+    def refused(message: str) -> WorkspaceSetupFailed:
+        return WorkspaceSetupFailed(
+            "runner_error", kind=kind, working_directory=working_directory, message=message
+        )
+
+    bash = find_bash(environ)
+    if bash is None:
+        raise refused(
+            f"{SETUP_FILE} needs bash"
+            + (": install Git for Windows, " if sys.platform == "win32" else ": install it, ")
+            + "or set TTH_LOCAL_BASH to it"
+        )
+    if before_spawn is not None:
+        before_spawn()
+    workspace_state = private_directory(state_dir, "workspaces") / workspace_key(
+        os.path.normcase(working_directory)
+    )
+    command = local_runner_command(
+        working_directory=working_directory,
+        state_dir=workspace_state,
+        timeout=timeout,
+        kind=kind,
+        bash=bash,
+    )
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=state_dir,
+            env=local_environment(environ),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **detached_popen_options(),
+        )
+    except OSError as exc:
+        raise refused(f"workspace setup could not run: {exc}") from exc
+    registered = False
+    try:
+        if on_spawn is not None:
+            on_spawn(process)
+            registered = True
+        assert process.stdout is not None and process.stderr is not None
+        output = threading.Thread(
+            target=_pump, args=(process.stdout, report.feed_output), daemon=True
+        )
+        output.start()
+        _pump(process.stderr, report.feed_phases)
+        exit_status = process.wait()
+        output.join(timeout=workspace_runner.TERMINATE_GRACE_SECONDS)
+    except BaseException:
+        if not registered:
+            terminate_process_tree(process)
+            with contextlib.suppress(OSError):
+                process.wait(timeout=5.0)
+        raise
+    finally:
+        if registered and on_exit is not None:
+            on_exit(process)
+    return report.outcome(exit_status)
+
+
+def _pump(stream: IO[bytes], feed: Callable[[bytes], None]) -> None:
+    """Blocking; hand ``stream`` over in chunks as they arrive."""
+    descriptor = stream.fileno()
+    while chunk := os.read(descriptor, 4096):
+        feed(chunk)
+    stream.close()
 
 
 def _optional_str(phase: dict[str, Any] | None, key: str) -> str | None:
