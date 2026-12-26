@@ -135,11 +135,27 @@ async def test_a_fork_reads_the_turns_that_ended_and_no_other() -> None:
         "second prompt",
         "second",
     ]
+    # Up to a turn: that one and those before it.
+    early = await persistence.read_retained_handoff(
+        cid, owner_id="owner", ended_only=True, through_turn_id=first
+    )
+    assert {entry.turn_id for entry in early.entries} == {first}
+    with pytest.raises(DomainError) as unknown:
+        await persistence.read_retained_handoff(cid, ended_only=True, through_turn_id=uuid4())
+    assert unknown.value.code is ErrorCode.NOT_FOUND
 
     # A turn that has not ended is left out, with everything it has so far.
     await TurnRecord.objects.filter(turn_id=second).aupdate(status=TurnStatus.RUNNING.value)
     ended = await persistence.read_retained_handoff(cid, owner_id="owner", ended_only=True)
     assert {entry.turn_id for entry in ended.entries} == {first}
+    with pytest.raises(DomainError) as unfinished:
+        await persistence.read_retained_handoff(cid, ended_only=True, through_turn_id=second)
+    assert unfinished.value.code is ErrorCode.INVALID_STATE
+    # Without ended_only, through_turn_id does not enforce fork's ended-turn rule.
+    through_running = await persistence.read_retained_handoff(
+        cid, owner_id="owner", ended_only=False, through_turn_id=second
+    )
+    assert {entry.turn_id for entry in through_running.entries} == {first, second}
     # The export still reads every retained row.
     exported, _title = await persistence.read_retained_export(cid, "owner")
     assert {entry.turn_id for entry in exported.entries} == {first, second}

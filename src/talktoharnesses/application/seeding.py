@@ -21,6 +21,7 @@ from talktoharnesses.application.persistence import Persistence
 from talktoharnesses.application.transcripts import (
     copied_handoff,
     handoff_to_transcript,
+    last_copied_source_turn_id,
     redact_transcript,
     transcript_to_handoff,
 )
@@ -96,12 +97,15 @@ class ConversationSeeder:
         """
         return await self._seeded_once(
             owner_id,
-            harness_id,
             idempotency_key,
             lambda conversation_id: self._import_transcript(
                 owner_id, harness_id, document, conversation_id
             ),
             namespace=_IMPORT_KEY_NAMESPACE,
+            matches_replay=lambda snapshot: (
+                snapshot.detail.harness_id in {None, harness_id}
+                and snapshot.detail.conversation.approval_subject is None
+            ),
         )
 
     async def fork_conversation(
@@ -110,6 +114,7 @@ class ConversationSeeder:
         conversation_id: UUID,
         harness_id: UUID,
         *,
+        through_turn_id: UUID | None = None,
         approval_subject: str | None = None,
         idempotency_key: str | None = None,
     ) -> ConversationSnapshot:
@@ -118,20 +123,26 @@ class ConversationSeeder:
 
         The copy is the retained messages and tool results of the turns that
         have ended, under new ids; a turn still queued, running or waiting is
-        left out. The source is not changed, and nothing links the two
+        left out. ``through_turn_id`` names the last turn to copy, which must
+        have ended; the turns after it are left out, and without it none is.
+        The source is not changed, and nothing links the two
         afterwards: each has its own session, turns and events. The fork has
         no manual title, so it is titled by its first copied prompt until it
         receives one of its own (``_recompute_derived_title``).
 
         Seeding is a full model turn, as for an import, and ``idempotency_key``
-        works as there, for this source: a retry returns the fork the first
-        attempt made, without reading the source again; a retry naming another
-        harness or approval subject is an idempotency conflict.
+        works as there, per source conversation: a retry returns the fork the
+        first attempt made, without reading the source again; a retry naming
+        another harness, approval subject, or ``through_turn_id`` is an
+        idempotency conflict.
         """
 
         async def fork(fork_id: UUID) -> ConversationSnapshot:
             copied = await self._persistence.read_retained_handoff(
-                conversation_id, owner_id=owner_id, ended_only=True
+                conversation_id,
+                owner_id=owner_id,
+                ended_only=True,
+                through_turn_id=through_turn_id,
             )
             return await self._seed_conversation(
                 owner_id,
@@ -139,28 +150,33 @@ class ConversationSeeder:
                 copied_handoff(copied),
                 fork_id,
                 approval_subject=approval_subject,
+                fork_through_turn_id=through_turn_id,
+                fork_last_copied_turn_id=last_copied_source_turn_id(copied),
             )
 
         return await self._seeded_once(
             owner_id,
-            harness_id,
             idempotency_key,
             fork,
             namespace=_FORK_KEY_NAMESPACE,
             scope_parts=(str(conversation_id),),
-            approval_subject=approval_subject,
+            matches_replay=lambda snapshot: (
+                snapshot.detail.harness_id in {None, harness_id}
+                and (snapshot.detail.conversation.approval_subject or None)
+                == (approval_subject or None)
+                and snapshot.detail.fork_through_turn_id == through_turn_id
+            ),
         )
 
     async def _seeded_once(
         self,
         owner_id: str,
-        harness_id: UUID,
         idempotency_key: str | None,
         create: Callable[[UUID], Awaitable[ConversationSnapshot]],
         *,
         namespace: UUID,
+        matches_replay: Callable[[ConversationSnapshot], bool],
         scope_parts: tuple[str, ...] = (),
-        approval_subject: str | None = None,
     ) -> ConversationSnapshot:
         """``create`` a seeded conversation once per owner, scope, and key."""
         if idempotency_key is None:
@@ -177,9 +193,8 @@ class ConversationSeeder:
             async with lock:
                 replay = await self._replayed_conversation(
                     owner_id,
-                    harness_id,
                     conversation_id,
-                    approval_subject=approval_subject,
+                    matches_replay,
                 )
                 if replay is not None:
                     return replay
@@ -189,9 +204,8 @@ class ConversationSeeder:
                     # Another worker committed the same import/fork first.
                     replay = await self._replayed_conversation(
                         owner_id,
-                        harness_id,
                         conversation_id,
-                        approval_subject=approval_subject,
+                        matches_replay,
                     )
                     if replay is None:
                         raise
@@ -206,10 +220,8 @@ class ConversationSeeder:
     async def _replayed_conversation(
         self,
         owner_id: str,
-        harness_id: UUID,
         conversation_id: UUID,
-        *,
-        approval_subject: str | None = None,
+        matches_replay: Callable[[ConversationSnapshot], bool],
     ) -> ConversationSnapshot | None:
         """The conversation an earlier import or fork with the same key created, if any."""
         try:
@@ -218,9 +230,7 @@ class ConversationSeeder:
             if exc.code is ErrorCode.NOT_FOUND:
                 return None
             raise
-        if snapshot.detail.harness_id not in {None, harness_id} or (
-            snapshot.detail.conversation.approval_subject or None
-        ) != (approval_subject or None):
+        if not matches_replay(snapshot):
             raise DomainError(
                 ErrorCode.IDEMPOTENCY_CONFLICT,
                 "idempotency key reused with a different payload",
@@ -261,6 +271,8 @@ class ConversationSeeder:
         *,
         title: str | None = None,
         approval_subject: str | None = None,
+        fork_through_turn_id: UUID | None = None,
+        fork_last_copied_turn_id: UUID | None = None,
     ) -> ConversationSnapshot:
         """Create ``conversation_id`` on the harness with ``handoff`` as its
         history: a fresh session is told it, its rows are written as completed
@@ -310,7 +322,9 @@ class ConversationSeeder:
                             "approval_subject": approval_subject or None,
                             "current_binding_id": active.id,
                         }
-                    )
+                    ),
+                    "fork_through_turn_id": fork_through_turn_id,
+                    "fork_last_copied_turn_id": fork_last_copied_turn_id,
                 }
             )
             turn_count = len({entry.turn_id for entry in handoff.entries})

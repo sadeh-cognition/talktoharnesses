@@ -169,6 +169,78 @@ async def test_fork_copies_the_ended_turns_into_a_conversation_of_its_own(
 
 
 @pytest.mark.asyncio
+async def test_fork_through_a_turn_copies_nothing_after_it(tmp_path: Path) -> None:
+    service, persistence, _publisher, adapters = _service(tmp_path)
+    harness = await service.create_harness(
+        "owner", name="a", configuration=_config(HarnessKind.GROK, tmp_path)
+    )
+    source_id = (await service.create_conversation("owner", harness.id)).detail.conversation.id
+    first = _turn(persistence, source_id, "build the thing", "done")
+    second = _turn(persistence, source_id, "now ship it", "shipped")
+    running = _turn(persistence, source_id, "and again", None, status=TurnStatus.RUNNING)
+    created = len(adapters)
+
+    early = await service.fork_conversation(
+        "owner", source_id, harness.id, through_turn_id=first, idempotency_key="k"
+    )
+    retry = await service.fork_conversation(
+        "owner", source_id, harness.id, through_turn_id=first, idempotency_key="k"
+    )
+    late = await service.fork_conversation(
+        "owner", source_id, harness.id, through_turn_id=second, idempotency_key="k-late"
+    )
+
+    assert [message.text for message in early.detail.messages] == ["build the thing", "done"]
+    assert "now ship it" not in adapters[created].submissions[0].prompt
+    # A key names one fork of the source: matching through_turn_id replays,
+    # while any differing through_turn_id (another turn or None) conflicts.
+    assert retry.detail.conversation.id == early.detail.conversation.id
+    assert late.detail.conversation.id != early.detail.conversation.id
+    assert [message.text for message in late.detail.messages] == [
+        "build the thing",
+        "done",
+        "now ship it",
+        "shipped",
+    ]
+    for conflicting_turn in (second, None):
+        with pytest.raises(DomainError) as conflict:
+            await service.fork_conversation(
+                "owner",
+                source_id,
+                harness.id,
+                through_turn_id=conflicting_turn,
+                idempotency_key="k",
+            )
+        assert conflict.value.code is ErrorCode.IDEMPOTENCY_CONFLICT
+
+    whole = await service.fork_conversation(
+        "owner", source_id, harness.id, idempotency_key="k-whole"
+    )
+    whole_retry = await service.fork_conversation(
+        "owner", source_id, harness.id, idempotency_key="k-whole"
+    )
+    assert whole_retry.detail.conversation.id == whole.detail.conversation.id
+    with pytest.raises(DomainError) as whole_conflict:
+        await service.fork_conversation(
+            "owner", source_id, harness.id, through_turn_id=first, idempotency_key="k-whole"
+        )
+    assert whole_conflict.value.code is ErrorCode.IDEMPOTENCY_CONFLICT
+
+    # read_retained_handoff with ended_only=False honors through_turn_id without
+    # enforcing fork's terminal-turn restriction.
+    through_running = await persistence.read_retained_handoff(
+        source_id, owner_id="owner", ended_only=False, through_turn_id=running
+    )
+    assert {entry.turn_id for entry in through_running.entries} == {first, second, running}
+
+    for turn_id, code in ((running, ErrorCode.INVALID_STATE), (uuid4(), ErrorCode.NOT_FOUND)):
+        with pytest.raises(DomainError) as refused:
+            await service.fork_conversation("owner", source_id, harness.id, through_turn_id=turn_id)
+        assert refused.value.code is code
+    await service.stop()
+
+
+@pytest.mark.asyncio
 async def test_fork_of_a_conversation_without_ended_turns_starts_empty(tmp_path: Path) -> None:
     service, persistence, publisher, adapters = _service(tmp_path)
     harness = await service.create_harness(
@@ -326,3 +398,70 @@ def test_a_copied_handoff_keeps_content_and_order_under_new_ids() -> None:
     assert not {entry.turn_id for entry in copy.entries} & {first, second}
     assert not {entry.id for entry in copy.entries} & {entry.id for entry in source.entries}
     assert copied_handoff(HandoffDocument()).entries == ()
+
+
+@pytest.mark.asyncio
+async def test_fork_records_last_copied_source_turn_id_skipping_empty_and_system_only_turns(
+    tmp_path: Path,
+) -> None:
+    service, persistence, _publisher, _adapters = _service(tmp_path)
+    harness = await service.create_harness(
+        "owner", name="a", configuration=_config(HarnessKind.GROK, tmp_path)
+    )
+    source_id = (await service.create_conversation("owner", harness.id)).detail.conversation.id
+    first = _turn(persistence, source_id, "build the thing", "done")
+    # Ended turn with only a system message (dropped by copied_handoff).
+    system_only = uuid4()
+    sys_msg = uuid4()
+    persistence.turns[source_id][system_only] = Turn(
+        id=system_only,
+        conversation_id=source_id,
+        status=TurnStatus.COMPLETED,
+        user_message_id=None,
+        created_at=_now(),
+        completed_at=_now(),
+    )
+    persistence.turn_order[source_id].append(system_only)
+    order = persistence.item_order_index.setdefault(source_id, {})
+    persistence.messages.setdefault(source_id, {})[sys_msg] = Message(
+        id=sys_msg,
+        turn_id=system_only,
+        role=MessageRole.SYSTEM,
+        text="internal note",
+        created_at=_now(),
+    )
+    order[sys_msg] = len(order) + 1
+    # Ended turn with no retained messages or tools at all.
+    empty_turn = uuid4()
+    persistence.turns[source_id][empty_turn] = Turn(
+        id=empty_turn,
+        conversation_id=source_id,
+        status=TurnStatus.COMPLETED,
+        user_message_id=None,
+        created_at=_now(),
+        completed_at=_now(),
+    )
+    persistence.turn_order[source_id].append(empty_turn)
+
+    whole = await service.fork_conversation(
+        "owner", source_id, harness.id, idempotency_key="skip-empty"
+    )
+    assert whole.detail.fork_through_turn_id is None
+    assert whole.detail.fork_last_copied_turn_id == first
+
+    # Replaying uses only get_conversation_snapshot (single read, never get_snapshot).
+    replay = await service.fork_conversation(
+        "owner", source_id, harness.id, idempotency_key="skip-empty"
+    )
+    assert replay.detail.conversation.id == whole.detail.conversation.id
+    assert replay.detail.fork_last_copied_turn_id == first
+    assert replay.detail.fork_through_turn_id is None
+
+    # A fork whose source has no surviving non-system entries records None.
+    empty_source_id = (
+        await service.create_conversation("owner", harness.id)
+    ).detail.conversation.id
+    empty_fork = await service.fork_conversation("owner", empty_source_id, harness.id)
+    assert empty_fork.detail.fork_last_copied_turn_id is None
+    assert empty_fork.detail.fork_through_turn_id is None
+    await service.stop()

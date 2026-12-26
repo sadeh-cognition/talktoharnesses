@@ -144,6 +144,54 @@ def test_fork_route_makes_a_conversation_with_the_sources_history(
     assert mismatch.status_code == 409
     assert mismatch.json()["code"] == "idempotency_conflict"
 
+    # Up to one of its turns, named by its id.
+    (source_turn,) = source.json()["detail"]["turns"]
+    assert detail["fork_through_turn_id"] is None
+    assert detail["fork_last_copied_turn_id"] == source_turn["id"]
+    # Reusing the whole-chat key with an explicit through_turn_id conflicts.
+    through_conflict = _fork(
+        client,
+        source_id,
+        {
+            "harness_id": str(harness_id),
+            "approval_subject": "person:1",
+            "through_turn_id": source_turn["id"],
+        },
+        HTTP_AUTHORIZATION=auth_header,
+        HTTP_IDEMPOTENCY_KEY="fork-1",
+    )
+    assert through_conflict.status_code == 409
+    assert through_conflict.json()["code"] == "idempotency_conflict"
+
+    up_to = _fork(
+        client,
+        source_id,
+        {"harness_id": str(harness_id), "through_turn_id": source_turn["id"]},
+        HTTP_AUTHORIZATION=auth_header,
+        HTTP_IDEMPOTENCY_KEY="fork-turn",
+    )
+    assert up_to.status_code == 201, up_to.content
+    assert len(up_to.json()["detail"]["messages"]) == 2
+    assert up_to.json()["detail"]["fork_through_turn_id"] == source_turn["id"]
+    assert up_to.json()["detail"]["fork_last_copied_turn_id"] == source_turn["id"]
+    # Reusing the partial-fork key for a whole-chat fork conflicts.
+    whole_conflict = _fork(
+        client,
+        source_id,
+        {"harness_id": str(harness_id)},
+        HTTP_AUTHORIZATION=auth_header,
+        HTTP_IDEMPOTENCY_KEY="fork-turn",
+    )
+    assert whole_conflict.status_code == 409
+    assert whole_conflict.json()["code"] == "idempotency_conflict"
+    other_turn = _fork(
+        client,
+        source_id,
+        {"harness_id": str(harness_id), "through_turn_id": str(uuid4())},
+        HTTP_AUTHORIZATION=auth_header,
+    )
+    assert other_turn.status_code == 404
+
     unknown = _fork(
         client, uuid4(), {"harness_id": str(harness_id)}, HTTP_AUTHORIZATION=auth_header
     )

@@ -958,6 +958,7 @@ class MemoryPersistence:
         *,
         owner_id: str | None = None,
         ended_only: bool = False,
+        through_turn_id: UUID | None = None,
     ) -> HandoffDocument:
         if owner_id is not None:
             await self._require_owned(conversation_id, owner_id)
@@ -967,6 +968,15 @@ class MemoryPersistence:
             allowed_turns = {
                 turn_id for turn_id, turn in turns.items() if turn.status in TERMINAL_TURN_STATUSES
             }
+        if through_turn_id is not None:
+            last = self.turns.get(conversation_id, {}).get(through_turn_id)
+            if last is None:
+                raise DomainError(ErrorCode.NOT_FOUND, "turn not found")
+            if ended_only and last.status not in TERMINAL_TURN_STATUSES:
+                raise DomainError(ErrorCode.INVALID_STATE, "The turn has not ended.")
+            ordered = self.turn_order.get(conversation_id, [])
+            kept = set(ordered[: ordered.index(through_turn_id) + 1])
+            allowed_turns = kept if allowed_turns is None else allowed_turns & kept
         turn_order = {
             turn_id: index
             for index, turn_id in enumerate(self.turn_order.get(conversation_id, []), start=1)
@@ -2302,6 +2312,8 @@ class MemoryPersistence:
             activity=activity,
             pending_interactions=tuple(pending),
             active_command=active_command,
+            fork_through_turn_id=state.fork_through_turn_id,
+            fork_last_copied_turn_id=state.fork_last_copied_turn_id,
         )
         return ConversationSnapshot(sequence=high_water, detail=detail)
 

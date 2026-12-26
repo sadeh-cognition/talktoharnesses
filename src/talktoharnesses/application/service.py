@@ -769,15 +769,18 @@ class TalkToHarnessesService:
         conversation_id: UUID,
         harness_id: UUID,
         *,
+        through_turn_id: UUID | None = None,
         approval_subject: str | None = None,
         idempotency_key: str | None = None,
     ) -> ConversationSnapshot:
         """Fork the owner's conversation: a new conversation on ``harness_id``
-        that begins with a copy of its ended turns and a fresh session told it."""
+        that begins with a copy of its ended turns, or of those up to
+        ``through_turn_id``, and a fresh session told it."""
         return await self._seeder.fork_conversation(
             owner_id,
             conversation_id,
             harness_id,
+            through_turn_id=through_turn_id,
             approval_subject=approval_subject,
             idempotency_key=idempotency_key,
         )
