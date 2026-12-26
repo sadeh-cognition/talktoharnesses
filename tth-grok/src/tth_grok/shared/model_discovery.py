@@ -8,7 +8,7 @@ from pathlib import Path
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 
-from tth_grok.shared.paths import resolve_directory, spawn_failed
+from tth_grok.shared.paths import naming_executable, resolve_directory
 
 
 async def run_model_command(
@@ -21,7 +21,7 @@ async def run_model_command(
         working_directory,
         error_code=ErrorCode.WORKING_DIRECTORY_NOT_FOUND,
     )
-    try:
+    with naming_executable(kind):
         process = await asyncio.create_subprocess_exec(
             str(executable),
             *args,
@@ -29,14 +29,14 @@ async def run_model_command(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-    except OSError as exc:
-        raise spawn_failed(kind, executable, exc) from exc
     stdout, stderr = await process.communicate()
     if process.returncode not in (0, None):
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             f"{kind.value} model discovery failed",
             details={
+                "reason": "model_discovery_failed",
+                "harness": kind.value,
                 "returncode": process.returncode,
                 "stderr": stderr.decode("utf-8", errors="replace")[:500],
             },

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 from functools import lru_cache
 from importlib import resources
 
@@ -18,7 +17,6 @@ from tth_grok.shared.compatibility import (
     LatestVerified,
     MatrixMode,
     ReleaseCapabilities,
-    assert_supported_platform,
     compare_dotted,
     enforce_operation,
     reject_below_floor,
@@ -98,7 +96,11 @@ def parse_version_stdout(version_stdout: str) -> tuple[str, str, str]:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "malformed grok version output",
-            details={"version_stdout": complete},
+            details={
+                "reason": "version_unreadable",
+                "harness": "grok",
+                "version_stdout": complete,
+            },
         )
     channel = match.group("channel") or "stable"
     return match.group("version"), match.group("build"), channel
@@ -110,25 +112,17 @@ def comparable_probe_version(capabilities: HarnessCapabilities) -> str:
     return parts[0] if parts else capabilities.version
 
 
-def match_release(
-    version_stdout: str,
-    *,
-    platform: str | None = None,
-) -> GrokReleaseRecord:
+def match_release(version_stdout: str) -> GrokReleaseRecord:
     """Match version stdout against the Grok floor; accept identities at or above it."""
     version, build, channel = parse_version_stdout(version_stdout)
-    plat = platform or sys.platform
     doc = load_grok_compatibility()
     floor = doc.floor
-    assert_supported_platform(plat, floor.platforms, harness_label="grok")
     reject_below_floor(
         probed=version,
         floor=floor.version,
         compare=compare_dotted,
         harness_label="grok",
         details={
-            "provider": "Grok",
-            "installed_version": f"{version} ({build}) [{channel}]",
             "cli_version": version,
             "cli_build": build,
             "cli_channel": channel,

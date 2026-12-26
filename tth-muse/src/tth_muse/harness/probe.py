@@ -17,7 +17,7 @@ from tth_muse.harness.connection import MuseConnection
 from tth_muse.runtime.spec import ProcessSpec
 from tth_muse.runtime.supervisor import ProcessSupervisor
 from tth_muse.shared.compatibility import assert_supported_platform, reject_below_floor
-from tth_muse.shared.paths import resolve_kind_executable, spawn_failed
+from tth_muse.shared.paths import naming_executable, resolve_kind_executable
 
 
 def build_argv(config: HarnessConfiguration) -> tuple[str, ...]:
@@ -59,24 +59,42 @@ async def _inspect_host(
     executable: Path, config: HarnessConfiguration
 ) -> tuple[str, tuple[HarnessModelInfo, ...]]:
     """Run ``muse --version`` and read the live ``model/list`` from a host."""
-    try:
+    with naming_executable(HarnessKind.MUSE):
         process = await asyncio.create_subprocess_exec(
             str(executable),
             "--version",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-    except OSError as exc:
-        raise spawn_failed(HarnessKind.MUSE, executable, exc) from exc
     try:
-        stdout, _stderr = await process.communicate()
+        stdout, stderr = await process.communicate()
     finally:
         if process.returncode is None:
             process.kill()
             await process.wait()
-    match = re.fullmatch(r"Muse Code (\d+\.\d+\.\d+) \(([^)]+)\)\s*", stdout.decode())
-    if process.returncode != 0 or match is None:
-        raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "Malformed Muse version output")
+    if process.returncode != 0:
+        raise DomainError(
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            "muse --version failed",
+            details={
+                "reason": "version_command_failed",
+                "harness": "muse",
+                "returncode": process.returncode,
+                "stderr": stderr.decode("utf-8", errors="replace")[:500],
+            },
+        )
+    version_stdout = stdout.decode("utf-8", errors="replace")
+    match = re.fullmatch(r"Muse Code (\d+\.\d+\.\d+) \(([^)]+)\)\s*", version_stdout)
+    if match is None:
+        raise DomainError(
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            "malformed Muse version output",
+            details={
+                "reason": "version_unreadable",
+                "harness": "muse",
+                "version_stdout": version_stdout[:200],
+            },
+        )
     version = match[2]
     doc = load_muse_compatibility()
     # Reject unsupported builds before spawning a host for the catalog.

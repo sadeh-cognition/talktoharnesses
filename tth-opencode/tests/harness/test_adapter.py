@@ -126,7 +126,7 @@ async def _probe_opencode(config: HarnessConfiguration):
     from tth_opencode.harness.compatibility import match_release
     from tth_opencode.harness.permissions import AgentRules
 
-    release = match_release("1.2.27", platform="linux")
+    release = match_release("1.2.27")
     rules: AgentRules = {}
     return release.to_harness_capabilities(), release, rules
 
@@ -924,7 +924,7 @@ async def test_mcp_attachment_on_create_and_resume(resume: bool, mcp_status: str
     client = McpClient("http://localhost")
     adapter = OpenCodeAdapter(http_client_factory=lambda _: client)
     adapter.prepare_port(19501)
-    release = match_release("1.2.27", platform="linux")
+    release = match_release("1.2.27")
     assert release.to_harness_capabilities().supports_mcp_servers
     adapter._release = release
     config = _config().model_copy(

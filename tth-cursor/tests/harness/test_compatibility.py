@@ -16,7 +16,7 @@ from tth_cursor.harness.compatibility import (
 def test_load_and_match_release() -> None:
     doc = load_cursor_compatibility()
     assert doc.adapter_version == "2026.8.5"
-    release = match_release("2026.08.11-e8db854", platform="linux")
+    release = match_release("2026.08.11-e8db854")
     assert release.id == "cursor-2026.08.11-e8db854"
     caps = release.to_harness_capabilities()
     assert caps.supports_resume is True

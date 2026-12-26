@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from functools import lru_cache
 from importlib import resources
 
@@ -22,7 +21,6 @@ from tth_opencode.shared.compatibility import (
     LatestVerified,
     MatrixMode,
     ReleaseCapabilities,
-    assert_supported_platform,
     compare_dotted,
     enforce_operation,
     reject_below_floor,
@@ -86,23 +84,21 @@ def parse_version_stdout(version_stdout: str) -> str:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "malformed opencode version output",
-            details={"version_stdout": complete},
+            details={
+                "reason": "version_unreadable",
+                "harness": "opencode",
+                "version_stdout": complete,
+            },
         )
     if complete.startswith("opencode "):
         complete = complete.removeprefix("opencode ").strip()
     return complete
 
 
-def match_release(
-    version_stdout: str,
-    *,
-    platform: str | None = None,
-) -> OpenCodeReleaseRecord:
+def match_release(version_stdout: str) -> OpenCodeReleaseRecord:
     version = parse_version_stdout(version_stdout)
-    plat = platform or sys.platform
     doc = load_opencode_compatibility()
     floor = doc.floor
-    assert_supported_platform(plat, floor.platforms, harness_label="opencode")
     reject_below_floor(
         probed=version,
         floor=floor.version,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from functools import lru_cache
 from importlib import resources
 
@@ -17,7 +16,6 @@ from tth_cursor.shared.compatibility import (
     LatestVerified,
     MatrixMode,
     ReleaseCapabilities,
-    assert_supported_platform,
     compare_cursor_date,
     enforce_operation,
     reject_below_floor,
@@ -80,7 +78,11 @@ def parse_version_stdout(version_stdout: str) -> str:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "malformed cursor version output",
-            details={"version_stdout": complete},
+            details={
+                "reason": "version_unreadable",
+                "harness": "cursor",
+                "version_stdout": complete,
+            },
         )
     return complete
 
@@ -90,16 +92,10 @@ def comparable_probe_version(capabilities: HarnessCapabilities) -> str:
     return capabilities.version.split("-", 1)[0]
 
 
-def match_release(
-    version_stdout: str,
-    *,
-    platform: str | None = None,
-) -> CursorReleaseRecord:
+def match_release(version_stdout: str) -> CursorReleaseRecord:
     version = parse_version_stdout(version_stdout)
-    plat = platform or sys.platform
     doc = load_cursor_compatibility()
     floor = doc.floor
-    assert_supported_platform(plat, floor.platforms, harness_label="cursor")
     reject_below_floor(
         probed=version,
         floor=floor.version,

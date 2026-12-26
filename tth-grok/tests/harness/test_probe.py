@@ -152,7 +152,7 @@ async def test_grok_resume_probe_reads_initialize_capability(
             kind=HarnessKind.GROK,
             working_directory="/tmp",
         ),
-        match_release("grok 1.0.0 (3cd0d0cbce)", platform="linux"),
+        match_release("grok 1.0.0 (3cd0d0cbce)"),
         capabilities,
     )
 
@@ -354,3 +354,36 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
     assert public_message(exc.value.code, details=exc.value.details) == (
         "grok is not supported on darwin; supported platforms: linux"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        (
+            "echo secret-output >&2; exit 3",
+            "the grok CLI failed when asked for its version; "
+            "check that it runs where the harness runs",
+        ),
+        (
+            "echo secret-output; echo more",
+            "the version the grok CLI reports could not be read; "
+            "install a release that TalkToHarnesses supports",
+        ),
+    ],
+)
+async def test_a_cli_without_a_usable_version_is_explained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, expected: str
+) -> None:
+    cli = tmp_path / "cli"
+    cli.write_text(f"#!/bin/sh\n{script}\n")
+    cli.chmod(0o755)
+    monkeypatch.setenv("TALKTOHARNESSES_GROK_EXECUTABLE", str(cli))
+
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_grok(
+            HarnessConfiguration(kind=HarnessKind.GROK, working_directory=str(tmp_path))
+        )
+
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert public_message(exc.value.code, details=exc.value.details) == expected

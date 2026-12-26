@@ -15,7 +15,7 @@ from tth_types.process import ProcessEvent
 
 from tth_muse.runtime.handle import ProcessHandle
 from tth_muse.runtime.spec import ProcessSpec
-from tth_muse.shared.paths import resolve_launch_paths
+from tth_muse.shared.paths import naming_executable, resolve_launch_paths
 from tth_muse.shared.policy import RuntimePolicy
 from tth_muse.shared.process_tree import spawn_in_process_tree
 from tth_muse.shared.redaction import StreamingTextRedactor
@@ -89,7 +89,8 @@ class ProcessSupervisor:
         # Re-validate security on the resolved path at spawn time.
         from tth_muse.shared.paths import resolve_directory, resolve_executable
 
-        resolve_executable(str(executable))
+        with naming_executable(launch.capabilities.kind):
+            resolve_executable(str(executable))
         resolve_directory(
             launch.working_directory,
             error_code=ErrorCode.WORKING_DIRECTORY_NOT_FOUND,
@@ -214,11 +215,12 @@ class ProcessSupervisor:
         cwd = spec.launch.working_directory
         env = {**os.environ, **spec.environment} if spec.environment else None
 
-        tree = await spawn_in_process_tree(
-            program,
-            args,
-            stdin=asyncio.subprocess.PIPE,
-            cwd=cwd,
-            env=env,
-        )
+        with naming_executable(spec.launch.capabilities.kind):
+            tree = await spawn_in_process_tree(
+                program,
+                args,
+                stdin=asyncio.subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+            )
         return tree.process, tree.job

@@ -160,17 +160,6 @@ def assert_supported_platform(
     harness_label: str,
 ) -> None:
     """Reject unknown or unpublished platforms."""
-    if platform not in _KNOWN_PLATFORMS:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            f"unsupported platform for {harness_label}",
-            details={
-                "reason": "unsupported_platform",
-                "harness": harness_label,
-                "platform": platform,
-                "supported_platforms": list(platforms),
-            },
-        )
     if platform not in platforms:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
@@ -198,7 +187,7 @@ def reject_below_floor(
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             f"malformed {harness_label} version for floor comparison",
-            details=details,
+            details={**details, "reason": "version_unreadable", "harness": harness_label},
         )
     if versus < 0:
         raise DomainError(

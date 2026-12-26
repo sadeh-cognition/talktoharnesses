@@ -68,7 +68,7 @@ class _UsageAcpProcess(_FakeAcpProcess):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stray_response", [False, True])
 async def test_live_xai_usage_is_emitted_before_prompt_terminal(stray_response: bool) -> None:
-    release = match_release("grok 1.0.5 (5115b46bc9) [stable]", platform="linux")
+    release = match_release("grok 1.0.5 (5115b46bc9) [stable]")
     adapter = GrokAdapter()
     adapter._release = release
     adapter._capabilities = release.to_harness_capabilities()
@@ -149,7 +149,7 @@ async def _started_adapter(
     session_model: str | None = None,
     model: str | None = None,
 ) -> tuple[GrokAdapter, Any]:
-    release = match_release("grok 1.0.5 (5115b46bc9) [stable]", platform="linux")
+    release = match_release("grok 1.0.5 (5115b46bc9) [stable]")
     adapter = GrokAdapter()
     adapter._release = release
     adapter._capabilities = release.to_harness_capabilities()
@@ -388,7 +388,7 @@ async def test_rejected_turn_model_fails_the_submit() -> None:
 
 async def test_start_passes_configured_mcp_servers_over_acp() -> None:
     proc = _FakeAcpProcess(agent_version="1.0.5")
-    release = match_release("grok 1.0.5 (5115b46bc9) [stable]", platform="linux")
+    release = match_release("grok 1.0.5 (5115b46bc9) [stable]")
     adapter = GrokAdapter()
     adapter._release = release
     adapter._capabilities = release.to_harness_capabilities()
@@ -436,7 +436,7 @@ async def test_start_passes_configured_mcp_servers_over_acp() -> None:
 async def test_probe_accepts_only_the_default_mode(
     monkeypatch: pytest.MonkeyPatch, mode: str | None
 ) -> None:
-    release = match_release("grok 1.0.5 (5115b46bc9) [stable]", platform="linux")
+    release = match_release("grok 1.0.5 (5115b46bc9) [stable]")
 
     async def probe_grok(_config: HarnessConfiguration):
         return release.to_harness_capabilities(), release
@@ -469,7 +469,7 @@ async def test_probe_rejects_a_mode_grok_cannot_apply(monkeypatch: pytest.Monkey
 @pytest.mark.asyncio
 async def test_start_and_resume_reject_a_mode_grok_cannot_apply() -> None:
     proc = _FakeAcpProcess(agent_version="1.0.5")
-    release = match_release("grok 1.0.5 (5115b46bc9) [stable]", platform="linux")
+    release = match_release("grok 1.0.5 (5115b46bc9) [stable]")
     adapter = GrokAdapter()
     adapter._release = release
     adapter._capabilities = release.to_harness_capabilities()

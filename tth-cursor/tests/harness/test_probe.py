@@ -222,7 +222,7 @@ async def test_cursor_effort_discovery_is_prompt_free_and_closes_process(
             kind=HarnessKind.CURSOR,
             working_directory="/tmp",
         ),
-        match_release("2026.08.04-aaa8809", platform="linux"),
+        match_release("2026.08.04-aaa8809"),
         capabilities,
         models,
     )
@@ -288,7 +288,7 @@ async def test_cursor_effort_discovery_rejects_inconsistent_worker_catalogs(
         await probe_mod._discover_model_efforts(
             Path("/tmp/cursor-agent"),
             HarnessConfiguration(kind=HarnessKind.CURSOR, working_directory="/tmp"),
-            match_release("2026.08.04-aaa8809", platform="linux"),
+            match_release("2026.08.04-aaa8809"),
             capabilities,
             (
                 HarnessModelInfo(id="auto", label="Auto"),
@@ -333,7 +333,7 @@ async def test_cursor_effort_discovery_closes_open_workers_when_another_fails_to
         await probe_mod._discover_model_efforts(
             Path("/tmp/cursor-agent"),
             HarnessConfiguration(kind=HarnessKind.CURSOR, working_directory="/tmp"),
-            match_release("2026.08.04-aaa8809", platform="linux"),
+            match_release("2026.08.04-aaa8809"),
             capabilities,
             (
                 HarnessModelInfo(id="auto", label="Auto"),
@@ -473,3 +473,36 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
     assert public_message(exc.value.code, details=exc.value.details) == (
         "cursor is not supported on darwin; supported platforms: linux"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        (
+            "echo secret-output >&2; exit 3",
+            "the cursor CLI failed when asked for its version; "
+            "check that it runs where the harness runs",
+        ),
+        (
+            "echo secret-output; echo more",
+            "the version the cursor CLI reports could not be read; "
+            "install a release that TalkToHarnesses supports",
+        ),
+    ],
+)
+async def test_a_cli_without_a_usable_version_is_explained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, expected: str
+) -> None:
+    cli = tmp_path / "cli"
+    cli.write_text(f"#!/bin/sh\n{script}\n")
+    cli.chmod(0o755)
+    monkeypatch.setenv("TALKTOHARNESSES_CURSOR_EXECUTABLE", str(cli))
+
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_cursor(
+            HarnessConfiguration(kind=HarnessKind.CURSOR, working_directory=str(tmp_path))
+        )
+
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert public_message(exc.value.code, details=exc.value.details) == expected

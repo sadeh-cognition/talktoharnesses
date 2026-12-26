@@ -45,7 +45,7 @@ from tth_cursor.runtime.supervisor import ProcessSupervisor
 from tth_cursor.shared.compatibility import assert_supported_platform
 from tth_cursor.shared.effort import validate_effort
 from tth_cursor.shared.model_discovery import run_model_command
-from tth_cursor.shared.paths import resolve_kind_executable, spawn_failed
+from tth_cursor.shared.paths import naming_executable, resolve_kind_executable
 
 _EFFORT_WORKER_COUNT = 4
 # The proxy treats these as "the kind's own mode": leave Cursor's session mode alone.
@@ -94,27 +94,27 @@ async def probe_cursor(
         sys.platform, load_cursor_compatibility().floor.platforms, harness_label="cursor"
     )
     executable = resolve_kind_executable(config.kind)
-    try:
+    with naming_executable(config.kind):
         proc = await asyncio.create_subprocess_exec(
             str(executable),
             "--version",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-    except OSError as exc:
-        raise spawn_failed(config.kind, executable, exc) from exc
     stdout_b, stderr_b = await proc.communicate()
     if proc.returncode not in (0, None):
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "cursor agent --version failed",
             details={
+                "reason": "version_command_failed",
+                "harness": config.kind.value,
                 "returncode": proc.returncode,
                 "stderr": stderr_b.decode("utf-8", errors="replace")[:500],
             },
         )
     version_stdout = stdout_b.decode("utf-8", errors="replace")
-    release = match_release(version_stdout, platform=sys.platform)
+    release = match_release(version_stdout)
     output = await run_model_command(
         executable,
         "--list-models",

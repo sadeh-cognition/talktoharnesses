@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -490,3 +491,37 @@ async def test_an_unsupported_platform_is_named_before_a_missing_cli(
     assert public_message(exc.value.code, details=exc.value.details) == (
         "opencode is not supported on darwin; supported platforms: linux, win32"
     )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell script")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        (
+            "echo secret-output >&2; exit 3",
+            "the opencode CLI failed when asked for its version; "
+            "check that it runs where the harness runs",
+        ),
+        (
+            "echo secret-output; echo more",
+            "the version the opencode CLI reports could not be read; "
+            "install a release that TalkToHarnesses supports",
+        ),
+    ],
+)
+async def test_a_cli_without_a_usable_version_is_explained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, expected: str
+) -> None:
+    cli = tmp_path / "cli"
+    cli.write_text(f"#!/bin/sh\n{script}\n")
+    cli.chmod(0o755)
+    monkeypatch.setenv("TALKTOHARNESSES_OPENCODE_EXECUTABLE", str(cli))
+
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_opencode(
+            HarnessConfiguration(kind=HarnessKind.OPENCODE, working_directory=str(tmp_path))
+        )
+
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert public_message(exc.value.code, details=exc.value.details) == expected

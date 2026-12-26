@@ -174,7 +174,7 @@ async def _probed_adapter(
     proc: _FakeAcpProcess | None = None,
 ) -> tuple[CursorAdapter, _FakeAcpProcess]:
     adapter = CursorAdapter()
-    release = match_release("2026.08.04-aaa8809", platform="linux")
+    release = match_release("2026.08.04-aaa8809")
     adapter._release = release
     adapter._capabilities = release.to_harness_capabilities()
     process = proc or _FakeAcpProcess(

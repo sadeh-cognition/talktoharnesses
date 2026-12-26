@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from functools import lru_cache
 from importlib import resources
 
@@ -18,7 +17,6 @@ from tth_prime_agent.shared.compatibility import (
     LatestVerified,
     MatrixMode,
     ReleaseCapabilities,
-    assert_supported_platform,
     compare_dotted,
     enforce_operation,
     reject_below_floor,
@@ -75,23 +73,21 @@ def parse_version_stdout(version_stdout: str) -> str:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "malformed prime-agent version output",
-            details={"version_stdout": version},
+            details={
+                "reason": "version_unreadable",
+                "harness": "prime_agent",
+                "version_stdout": version,
+            },
         )
     if version.startswith("prime-agent "):
         version = version.removeprefix("prime-agent ").strip()
     return version.removeprefix("v")
 
 
-def match_release(
-    version_stdout: str,
-    *,
-    platform: str | None = None,
-) -> PrimeAgentReleaseRecord:
+def match_release(version_stdout: str) -> PrimeAgentReleaseRecord:
     version = parse_version_stdout(version_stdout)
-    selected_platform = platform or sys.platform
     doc = load_prime_agent_compatibility()
     floor = doc.floor
-    assert_supported_platform(selected_platform, floor.platforms, harness_label="prime_agent")
     reject_below_floor(
         probed=version,
         floor=floor.version,

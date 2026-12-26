@@ -165,6 +165,30 @@ _EXECUTABLE_REASONS: Final[dict[str, str]] = {
 }
 
 
+# Fixed vocabulary for a harness CLI that runs but cannot be used. The CLI's own
+# output, which ``details`` may carry, never reaches these messages.
+_INCOMPATIBLE_REASONS: Final[dict[str, str]] = {
+    "authentication_required": (
+        "harness authentication failed; refresh the provider credentials on the TTH host"
+    ),
+    "authentication_failed": (
+        "harness authentication failed; refresh the provider credentials on the TTH host"
+    ),
+    "version_command_failed": (
+        "the {harness} CLI failed when asked for its version; check that it runs "
+        "where the harness runs"
+    ),
+    "version_unreadable": (
+        "the version the {harness} CLI reports could not be read; install a release "
+        "that TalkToHarnesses supports"
+    ),
+    "model_discovery_failed": (
+        "the {harness} CLI failed to list its models; check that it is signed in and "
+        "runs where the harness runs"
+    ),
+}
+
+
 def public_message(code: ErrorCode, *, details: Mapping[str, Any] | None = None) -> str:
     """Return a stable error code's message, made specific from checked ``details`` values."""
     if code in (ErrorCode.INVALID_EXECUTABLE, ErrorCode.EXECUTABLE_OWNER_MISMATCH):
@@ -270,6 +294,10 @@ def _executable_message(details: Mapping[str, Any] | None) -> str | None:
     )
 
 
+def _harness_label(details: Mapping[str, Any]) -> str:
+    return _safe(_SAFE_KIND_LABEL, details.get("harness")) or "this harness"
+
+
 def _platform_message(details: Mapping[str, Any]) -> str | None:
     platform = _safe(_SAFE_PLATFORM, details.get("platform"))
     raw_supported: object = details.get("supported_platforms")
@@ -279,7 +307,7 @@ def _platform_message(details: Mapping[str, Any]) -> str | None:
     names = [item for item in supported if item is not None]
     if not names or len(names) != len(supported):
         return None
-    harness = _safe(_SAFE_KIND_LABEL, details.get("harness")) or "this harness"
+    harness = _harness_label(details)
     return f"{harness} is not supported on {platform}; supported platforms: {', '.join(names)}"
 
 
@@ -288,7 +316,7 @@ def _below_floor_message(details: Mapping[str, Any]) -> str | None:
     floor = _safe(_SAFE_VERSION_VALUE, details.get("floor_version"))
     if probed is None or floor is None:
         return None
-    harness = _safe(_SAFE_KIND_LABEL, details.get("harness")) or "this harness"
+    harness = _harness_label(details)
     return f"{harness} version {probed} is below the minimum supported version {floor}"
 
 
@@ -296,38 +324,15 @@ def _incompatible_message(details: Mapping[str, Any] | None) -> str | None:
     if details is None:
         return None
     match details.get("reason"):
-        case "authentication_required" | "authentication_failed":
-            return "harness authentication failed; refresh the provider credentials on the TTH host"
         case "unsupported_platform":
             return _platform_message(details)
         case "below_floor":
             return _below_floor_message(details)
         case _:
-            return _version_mismatch_message(details)
-
-
-def _version_mismatch_message(details: Mapping[str, Any] | None) -> str | None:
-    if details is None:
-        return None
-    provider = details.get("provider")
-    installed = details.get("installed_version")
-    supported = details.get("supported_versions")
-    if not isinstance(provider, str) or not isinstance(installed, str):
-        return None
-    if not isinstance(supported, list):
-        return None
-    versions: list[str] = []
-    for raw_item in cast(list[object], supported):
-        if not isinstance(raw_item, str):
-            return None
-        if not _SAFE_VERSION_VALUE.fullmatch(raw_item):
-            return None
-        versions.append(raw_item)
-    if not _SAFE_VERSION_VALUE.fullmatch(provider) or not _SAFE_VERSION_VALUE.fullmatch(installed):
-        return None
-    return (
-        f"{provider} version {installed} is incompatible; supported versions: {', '.join(versions)}"
-    )
+            template = _reason_message(_INCOMPATIBLE_REASONS, details)
+            if template is None:
+                return None
+            return template.format(harness=_harness_label(details))
 
 
 # How a refused fork or thread reads once a harness CLI or the Python runtime

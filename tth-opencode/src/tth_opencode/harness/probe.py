@@ -34,7 +34,11 @@ from tth_opencode.harness.permissions import AgentRules, PermissionRule
 from tth_opencode.shared.compatibility import assert_supported_platform
 from tth_opencode.shared.effort import validate_effort
 from tth_opencode.shared.model_discovery import run_model_command
-from tth_opencode.shared.paths import resolve_directory, resolve_kind_executable, spawn_failed
+from tth_opencode.shared.paths import (
+    naming_executable,
+    resolve_directory,
+    resolve_kind_executable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -85,27 +89,27 @@ async def probe_opencode(
         sys.platform, load_opencode_compatibility().floor.platforms, harness_label="opencode"
     )
     executable = resolve_kind_executable(config.kind)
-    try:
+    with naming_executable(config.kind):
         proc = await asyncio.create_subprocess_exec(
             str(executable),
             "--version",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-    except OSError as exc:
-        raise spawn_failed(config.kind, executable, exc) from exc
     stdout_b, stderr_b = await proc.communicate()
     if proc.returncode not in (0, None):
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "opencode --version failed",
             details={
+                "reason": "version_command_failed",
+                "harness": config.kind.value,
                 "returncode": proc.returncode,
                 "stderr": stderr_b.decode("utf-8", errors="replace")[:500],
             },
         )
     version_stdout = stdout_b.decode("utf-8", errors="replace")
-    release = match_release(version_stdout, platform=sys.platform)
+    release = match_release(version_stdout)
     # The probe runs before ``opencode serve`` is spawned, so the agent list
     # comes from the CLI. Not concurrently with the model list: on a fresh
     # home both would create OpenCode's database and one fails mid-migration.

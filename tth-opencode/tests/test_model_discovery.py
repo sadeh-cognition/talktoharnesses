@@ -47,6 +47,8 @@ async def test_model_command_maps_launch_and_command_failures(
             working_directory="/tmp",
         )
     assert command.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert command.value.details["reason"] == "model_discovery_failed"
+    assert command.value.details["harness"] == "opencode"
     assert command.value.details["stderr"] == "catalog unavailable"
 
 

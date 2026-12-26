@@ -6,6 +6,7 @@ import contextlib
 import os
 import shutil
 import sys
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,23 @@ def _program_details(kind: HarnessKind) -> dict[str, str]:
     return details
 
 
+@contextlib.contextmanager
+def naming_executable(kind: HarnessKind) -> Generator[None]:
+    """Name ``kind``'s CLI in what fails inside, whether checking it or starting it."""
+    try:
+        yield
+    except DomainError as exc:
+        if exc.code in (ErrorCode.INVALID_EXECUTABLE, ErrorCode.EXECUTABLE_OWNER_MISMATCH):
+            exc.details.update(_program_details(kind))
+        raise
+    except OSError as exc:
+        raise DomainError(
+            ErrorCode.INVALID_EXECUTABLE,
+            f"failed to start the {kind.value} CLI: {exc}",
+            details={**_program_details(kind), "reason": "spawn_failed"},
+        ) from exc
+
+
 def resolve_kind_executable(kind: HarnessKind) -> Path:
     """Locate the process-bound CLI for ``kind`` from TTH env or PATH."""
     executable = _KIND_EXECUTABLES.get(kind)
@@ -58,33 +76,17 @@ def resolve_kind_executable(kind: HarnessKind) -> Path:
             details={"kind": kind.value},
         )
     name, environment_variable = executable
-    path = os.environ.get(environment_variable)
-    if path is None:
-        path = shutil.which(name)
-    if path is None:
-        raise DomainError(
-            ErrorCode.INVALID_EXECUTABLE,
-            f"{name} not found on PATH",
-            details={
-                **_program_details(kind),
-                "reason": "not_found_on_path",
-                "variable": environment_variable,
-            },
-        )
-    try:
+    with naming_executable(kind):
+        path = os.environ.get(environment_variable)
+        if path is None:
+            path = shutil.which(name)
+        if path is None:
+            raise DomainError(
+                ErrorCode.INVALID_EXECUTABLE,
+                f"{name} not found on PATH",
+                details={"reason": "not_found_on_path", "variable": environment_variable},
+            )
         return resolve_executable(path)
-    except DomainError as exc:
-        exc.details.update(_program_details(kind))
-        raise
-
-
-def spawn_failed(kind: HarnessKind, executable: Path, exc: OSError) -> DomainError:
-    """The error for a CLI of ``kind`` that was found but could not be started."""
-    return DomainError(
-        ErrorCode.INVALID_EXECUTABLE,
-        f"failed to execute {executable}: {exc}",
-        details={**_program_details(kind), "reason": "spawn_failed"},
-    )
 
 
 def resolve_executable(path: str) -> Path:

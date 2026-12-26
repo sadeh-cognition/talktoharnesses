@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 from functools import lru_cache
 from importlib import resources
 
@@ -18,7 +17,6 @@ from tth_antigravity.shared.compatibility import (
     LatestVerified,
     MatrixMode,
     ReleaseCapabilities,
-    assert_supported_platform,
     compare_dotted,
     enforce_operation,
     reject_below_floor,
@@ -86,21 +84,19 @@ def parse_version_stdout(version_stdout: str) -> str:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "malformed agy version output",
-            details={"version_stdout": complete[:200]},
+            details={
+                "reason": "version_unreadable",
+                "harness": "antigravity",
+                "version_stdout": complete[:200],
+            },
         )
     return match.group(1)
 
 
-def match_release(
-    version_stdout: str,
-    *,
-    platform: str | None = None,
-) -> AntigravityReleaseRecord:
+def match_release(version_stdout: str) -> AntigravityReleaseRecord:
     version = parse_version_stdout(version_stdout)
-    plat = platform or sys.platform
     doc = load_antigravity_compatibility()
     floor = doc.floor
-    assert_supported_platform(plat, floor.platforms, harness_label="antigravity")
     reject_below_floor(
         probed=version,
         floor=floor.version,

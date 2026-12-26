@@ -3307,6 +3307,9 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   them answered with a fixed phrase such as "invalid executable".
 - Splits check the platform before they look for the CLI, and Muse Code reports
   a CLI it cannot start instead of an internal error.
+- A CLI that fails when asked for its version, prints one that cannot be read,
+  or fails to list its models has a reason of its own, and launching a session
+  names the CLI as a probe does.
 - The proxy and the split images are upgraded together: an older split sends no
   reason, so its errors stay generic.
 - Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).

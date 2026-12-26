@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from tth_types.enums import ErrorCode
-from tth_types.errors import _EXECUTABLE_REASONS, public_message
+from tth_types.errors import _EXECUTABLE_REASONS, _INCOMPATIBLE_REASONS, public_message
 
 _VARIABLE = "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE"
 _AGY = {"kind": "antigravity", "executable": "agy"}
@@ -107,3 +107,25 @@ def test_a_faulty_compatibility_document_is_not_reported_as_the_hosts_platform()
         },
     )
     assert message == "provider incompatible"
+
+
+@pytest.mark.parametrize("reason", sorted(_INCOMPATIBLE_REASONS))
+def test_an_incompatible_cli_is_explained_without_its_output(reason: str) -> None:
+    details = {"reason": reason, "stderr": "sk-live", "version_stdout": "sk-live"}
+    for harness in ("cursor", "sk-live; rm -rf"):
+        message = public_message(
+            ErrorCode.PROVIDER_INCOMPATIBLE, details={**details, "harness": harness}
+        )
+        assert message != "provider incompatible"
+        assert "sk-live" not in message
+        assert "{" not in message
+
+
+def test_failed_model_discovery_names_the_cli_and_the_fix() -> None:
+    assert public_message(
+        ErrorCode.PROVIDER_INCOMPATIBLE,
+        details={"reason": "model_discovery_failed", "harness": "cursor", "returncode": 1},
+    ) == (
+        "the cursor CLI failed to list its models; check that it is signed in and "
+        "runs where the harness runs"
+    )

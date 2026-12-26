@@ -18,12 +18,12 @@ from tth_opencode.shared.sse_decoder import SseDecoder
 def test_load_and_match_release() -> None:
     doc = load_opencode_compatibility()
     assert doc.adapter_version == "2026.8.5"
-    release = match_release("1.2.27", platform="linux")
+    release = match_release("1.2.27")
     assert release.id == "opencode-1.2.27"
 
 
 def test_newer_patch_above_floor_is_accepted() -> None:
-    release = match_release("1.2.30", platform="linux")
+    release = match_release("1.2.30")
     assert release.id == "opencode-1.2.30"
 
 

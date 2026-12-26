@@ -417,7 +417,7 @@ def patch_probe(monkeypatch: Any) -> None:
     async def probe_antigravity(config: HarnessConfiguration):
         from tth_antigravity.harness.compatibility import match_release
 
-        release = match_release(AGY_VERSION, platform="linux")
+        release = match_release(AGY_VERSION)
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_antigravity.harness.adapter.probe_antigravity", probe_antigravity)

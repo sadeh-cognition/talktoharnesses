@@ -220,3 +220,52 @@ async def test_spawn_layers_spec_environment_over_the_parent_environment(
         await handle.close()
 
     assert marker.read_text() == f"{tmp_path / 'private-xdg'}|True"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable files")
+@pytest.mark.parametrize("reason", ["not_found", "spawn_failed", "batch_file_unsafe_args"])
+async def test_spawn_names_the_cli_it_cannot_launch(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    from tth_types.enums import ErrorCode
+    from tth_types.errors import DomainError
+    from tth_types.harness import LaunchSnapshot
+
+    from tth_grok.runtime.spec import ProcessSpec
+    from tth_grok.runtime.supervisor import ProcessSupervisor
+    from tth_grok.shared import process_tree
+
+    executable = tmp_path / "launcher.cmd"
+    if reason != "not_found":
+        executable.write_bytes(b"\x00not a program")
+        executable.chmod(0o755)
+    if reason == "batch_file_unsafe_args":
+
+        async def refuse(program: str, args: Any, **_kwargs: object) -> None:
+            process_tree.check_batch_arguments(program, args)
+
+        monkeypatch.setattr("tth_grok.runtime.supervisor.spawn_in_process_tree", refuse)
+    variable = "TALKTOHARNESSES_GROK_EXECUTABLE"
+    monkeypatch.setenv(variable, str(executable))
+    launch = LaunchSnapshot(
+        resolved_executable=str(executable),
+        harness_version="1",
+        working_directory=str(tmp_path),
+        adapter_version="test",
+        capabilities=HarnessCapabilities(kind=HarnessKind.GROK, version="1"),
+    )
+    spec = ProcessSpec(
+        conversation_id=uuid4(),
+        binding_id=uuid4(),
+        process_id=uuid4(),
+        launch=launch,
+        argv=("%PATH%",),
+    )
+
+    with pytest.raises(DomainError) as failure:
+        await ProcessSupervisor().spawn(spec)
+
+    assert failure.value.code is ErrorCode.INVALID_EXECUTABLE
+    assert failure.value.details["reason"] == reason
+    assert failure.value.details["executable"] == "grok"
+    assert failure.value.details["variable"] == variable
