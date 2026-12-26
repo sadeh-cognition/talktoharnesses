@@ -111,6 +111,17 @@ def transcript_to_handoff(document: TranscriptDocument) -> HandoffDocument:
     return HandoffDocument(entries=tuple(entries))
 
 
+def last_copied_source_turn_id(handoff: HandoffDocument) -> UUID | None:
+    """The source ``turn_id`` of the last surviving non-system entry that
+    ``copied_handoff`` keeps, or ``None`` when no entries survive."""
+    last_turn_id: UUID | None = None
+    for entry in sorted(handoff.entries, key=handoff_sort_key):
+        if isinstance(entry, HandoffMessage) and entry.role is MessageRole.SYSTEM:
+            continue
+        last_turn_id = entry.turn_id
+    return last_turn_id
+
+
 def copied_handoff(handoff: HandoffDocument) -> HandoffDocument:
     """A conversation's retained handoff as another conversation's own
     history, as a fork copies it: the same turns and entries in the same

@@ -146,6 +146,8 @@ def test_fork_route_makes_a_conversation_with_the_sources_history(
 
     # Up to one of its turns, named by its id.
     (source_turn,) = source.json()["detail"]["turns"]
+    assert detail["fork_through_turn_id"] is None
+    assert detail["fork_last_copied_turn_id"] == source_turn["id"]
     # Reusing the whole-chat key with an explicit through_turn_id conflicts.
     through_conflict = _fork(
         client,
@@ -170,6 +172,8 @@ def test_fork_route_makes_a_conversation_with_the_sources_history(
     )
     assert up_to.status_code == 201, up_to.content
     assert len(up_to.json()["detail"]["messages"]) == 2
+    assert up_to.json()["detail"]["fork_through_turn_id"] == source_turn["id"]
+    assert up_to.json()["detail"]["fork_last_copied_turn_id"] == source_turn["id"]
     # Reusing the partial-fork key for a whole-chat fork conflicts.
     whole_conflict = _fork(
         client,

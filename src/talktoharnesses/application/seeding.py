@@ -21,6 +21,7 @@ from talktoharnesses.application.persistence import Persistence
 from talktoharnesses.application.transcripts import (
     copied_handoff,
     handoff_to_transcript,
+    last_copied_source_turn_id,
     redact_transcript,
     transcript_to_handoff,
 )
@@ -96,12 +97,15 @@ class ConversationSeeder:
         """
         return await self._seeded_once(
             owner_id,
-            harness_id,
             idempotency_key,
             lambda conversation_id: self._import_transcript(
                 owner_id, harness_id, document, conversation_id
             ),
             namespace=_IMPORT_KEY_NAMESPACE,
+            matches_replay=lambda snapshot: (
+                snapshot.detail.harness_id in {None, harness_id}
+                and snapshot.detail.conversation.approval_subject is None
+            ),
         )
 
     async def fork_conversation(
@@ -147,32 +151,32 @@ class ConversationSeeder:
                 fork_id,
                 approval_subject=approval_subject,
                 fork_through_turn_id=through_turn_id,
+                fork_last_copied_turn_id=last_copied_source_turn_id(copied),
             )
 
         return await self._seeded_once(
             owner_id,
-            harness_id,
             idempotency_key,
             fork,
             namespace=_FORK_KEY_NAMESPACE,
             scope_parts=(str(conversation_id),),
-            approval_subject=approval_subject,
-            check_fork_through_turn=True,
-            fork_through_turn_id=through_turn_id,
+            matches_replay=lambda snapshot: (
+                snapshot.detail.harness_id in {None, harness_id}
+                and (snapshot.detail.conversation.approval_subject or None)
+                == (approval_subject or None)
+                and snapshot.detail.fork_through_turn_id == through_turn_id
+            ),
         )
 
     async def _seeded_once(
         self,
         owner_id: str,
-        harness_id: UUID,
         idempotency_key: str | None,
         create: Callable[[UUID], Awaitable[ConversationSnapshot]],
         *,
         namespace: UUID,
+        matches_replay: Callable[[ConversationSnapshot], bool],
         scope_parts: tuple[str, ...] = (),
-        approval_subject: str | None = None,
-        check_fork_through_turn: bool = False,
-        fork_through_turn_id: UUID | None = None,
     ) -> ConversationSnapshot:
         """``create`` a seeded conversation once per owner, scope, and key."""
         if idempotency_key is None:
@@ -189,11 +193,8 @@ class ConversationSeeder:
             async with lock:
                 replay = await self._replayed_conversation(
                     owner_id,
-                    harness_id,
                     conversation_id,
-                    approval_subject=approval_subject,
-                    check_fork_through_turn=check_fork_through_turn,
-                    fork_through_turn_id=fork_through_turn_id,
+                    matches_replay,
                 )
                 if replay is not None:
                     return replay
@@ -203,11 +204,8 @@ class ConversationSeeder:
                     # Another worker committed the same import/fork first.
                     replay = await self._replayed_conversation(
                         owner_id,
-                        harness_id,
                         conversation_id,
-                        approval_subject=approval_subject,
-                        check_fork_through_turn=check_fork_through_turn,
-                        fork_through_turn_id=fork_through_turn_id,
+                        matches_replay,
                     )
                     if replay is None:
                         raise
@@ -222,12 +220,8 @@ class ConversationSeeder:
     async def _replayed_conversation(
         self,
         owner_id: str,
-        harness_id: UUID,
         conversation_id: UUID,
-        *,
-        approval_subject: str | None = None,
-        check_fork_through_turn: bool = False,
-        fork_through_turn_id: UUID | None = None,
+        matches_replay: Callable[[ConversationSnapshot], bool],
     ) -> ConversationSnapshot | None:
         """The conversation an earlier import or fork with the same key created, if any."""
         try:
@@ -236,15 +230,7 @@ class ConversationSeeder:
             if exc.code is ErrorCode.NOT_FOUND:
                 return None
             raise
-        through_mismatch = False
-        if check_fork_through_turn:
-            state = await self._persistence.get_snapshot(conversation_id, owner_id)
-            through_mismatch = state.fork_through_turn_id != fork_through_turn_id
-        if (
-            snapshot.detail.harness_id not in {None, harness_id}
-            or (snapshot.detail.conversation.approval_subject or None) != (approval_subject or None)
-            or through_mismatch
-        ):
+        if not matches_replay(snapshot):
             raise DomainError(
                 ErrorCode.IDEMPOTENCY_CONFLICT,
                 "idempotency key reused with a different payload",
@@ -286,6 +272,7 @@ class ConversationSeeder:
         title: str | None = None,
         approval_subject: str | None = None,
         fork_through_turn_id: UUID | None = None,
+        fork_last_copied_turn_id: UUID | None = None,
     ) -> ConversationSnapshot:
         """Create ``conversation_id`` on the harness with ``handoff`` as its
         history: a fresh session is told it, its rows are written as completed
@@ -337,6 +324,7 @@ class ConversationSeeder:
                         }
                     ),
                     "fork_through_turn_id": fork_through_turn_id,
+                    "fork_last_copied_turn_id": fork_last_copied_turn_id,
                 }
             )
             turn_count = len({entry.turn_id for entry in handoff.entries})

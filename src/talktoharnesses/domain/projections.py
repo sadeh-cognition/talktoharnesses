@@ -267,6 +267,11 @@ class ConversationDetail(BaseModel):
     activity: tuple[ActivityProjection, ...] = ()
     pending_interactions: tuple[InteractionProjection, ...] = ()
     active_command: CommandProjection | None = None
+    # Fork boundary metadata recorded when this conversation was forked:
+    # the requested ``through_turn_id`` (None for a whole-chat fork) and the
+    # source ``turn_id`` of the last surviving copied entry (None if empty).
+    fork_through_turn_id: UUID | None = None
+    fork_last_copied_turn_id: UUID | None = None
 
     @staticmethod
     def binding_projection(

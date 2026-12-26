@@ -106,6 +106,9 @@ class ConversationState(BaseModel):
     # Requested ``through_turn_id`` when this conversation was created by a
     # fork, so keyed retries can detect a differing fork boundary.
     fork_through_turn_id: UUID | None = None
+    # Source ``turn_id`` of the last retained non-system entry copied into
+    # this fork, or ``None`` when no entries survived.
+    fork_last_copied_turn_id: UUID | None = None
 
     @model_validator(mode="before")
     @classmethod

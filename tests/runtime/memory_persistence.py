@@ -2312,6 +2312,8 @@ class MemoryPersistence:
             activity=activity,
             pending_interactions=tuple(pending),
             active_command=active_command,
+            fork_through_turn_id=state.fork_through_turn_id,
+            fork_last_copied_turn_id=state.fork_last_copied_turn_id,
         )
         return ConversationSnapshot(sequence=high_water, detail=detail)
 

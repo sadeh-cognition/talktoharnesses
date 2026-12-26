@@ -398,3 +398,70 @@ def test_a_copied_handoff_keeps_content_and_order_under_new_ids() -> None:
     assert not {entry.turn_id for entry in copy.entries} & {first, second}
     assert not {entry.id for entry in copy.entries} & {entry.id for entry in source.entries}
     assert copied_handoff(HandoffDocument()).entries == ()
+
+
+@pytest.mark.asyncio
+async def test_fork_records_last_copied_source_turn_id_skipping_empty_and_system_only_turns(
+    tmp_path: Path,
+) -> None:
+    service, persistence, _publisher, _adapters = _service(tmp_path)
+    harness = await service.create_harness(
+        "owner", name="a", configuration=_config(HarnessKind.GROK, tmp_path)
+    )
+    source_id = (await service.create_conversation("owner", harness.id)).detail.conversation.id
+    first = _turn(persistence, source_id, "build the thing", "done")
+    # Ended turn with only a system message (dropped by copied_handoff).
+    system_only = uuid4()
+    sys_msg = uuid4()
+    persistence.turns[source_id][system_only] = Turn(
+        id=system_only,
+        conversation_id=source_id,
+        status=TurnStatus.COMPLETED,
+        user_message_id=None,
+        created_at=_now(),
+        completed_at=_now(),
+    )
+    persistence.turn_order[source_id].append(system_only)
+    order = persistence.item_order_index.setdefault(source_id, {})
+    persistence.messages.setdefault(source_id, {})[sys_msg] = Message(
+        id=sys_msg,
+        turn_id=system_only,
+        role=MessageRole.SYSTEM,
+        text="internal note",
+        created_at=_now(),
+    )
+    order[sys_msg] = len(order) + 1
+    # Ended turn with no retained messages or tools at all.
+    empty_turn = uuid4()
+    persistence.turns[source_id][empty_turn] = Turn(
+        id=empty_turn,
+        conversation_id=source_id,
+        status=TurnStatus.COMPLETED,
+        user_message_id=None,
+        created_at=_now(),
+        completed_at=_now(),
+    )
+    persistence.turn_order[source_id].append(empty_turn)
+
+    whole = await service.fork_conversation(
+        "owner", source_id, harness.id, idempotency_key="skip-empty"
+    )
+    assert whole.detail.fork_through_turn_id is None
+    assert whole.detail.fork_last_copied_turn_id == first
+
+    # Replaying uses only get_conversation_snapshot (single read, never get_snapshot).
+    replay = await service.fork_conversation(
+        "owner", source_id, harness.id, idempotency_key="skip-empty"
+    )
+    assert replay.detail.conversation.id == whole.detail.conversation.id
+    assert replay.detail.fork_last_copied_turn_id == first
+    assert replay.detail.fork_through_turn_id is None
+
+    # A fork whose source has no surviving non-system entries records None.
+    empty_source_id = (
+        await service.create_conversation("owner", harness.id)
+    ).detail.conversation.id
+    empty_fork = await service.fork_conversation("owner", empty_source_id, harness.id)
+    assert empty_fork.detail.fork_last_copied_turn_id is None
+    assert empty_fork.detail.fork_through_turn_id is None
+    await service.stop()
