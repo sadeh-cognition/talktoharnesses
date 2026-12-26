@@ -145,54 +145,45 @@ def test_internal_worker_lease_error_is_not_a_retryable_503() -> None:
     assert "Retry-After" not in response
 
 
-def test_invalid_executable_maps_to_actionable_409_without_leaking_paths() -> None:
+@pytest.mark.parametrize(
+    ("code", "reason", "expected"),
+    [
+        (ErrorCode.INVALID_EXECUTABLE, "not_found", "was not found where the harness runs"),
+        (ErrorCode.EXECUTABLE_OWNER_MISMATCH, "owner_mismatch", "belongs to another user"),
+    ],
+)
+def test_an_unusable_executable_is_an_actionable_409_without_its_path(
+    code: ErrorCode, reason: str, expected: str
+) -> None:
+    path = r"C:\Users\alice\missing\agy.exe"
     response = domain_error_response(
         DomainError(
-            ErrorCode.INVALID_EXECUTABLE,
-            "agy not found on PATH",
+            code,
+            f"cannot use {path}",
             details={
-                "reason": "not_found_on_path",
+                "reason": reason,
                 "kind": "antigravity",
                 "executable": "agy",
                 "variable": "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE",
+                "path": path,
             },
         )
     )
+    body = json.loads(response.content)
     assert response.status_code == 409
-    assert json.loads(response.content) == {
-        "code": "invalid_executable",
-        "message": (
-            "the agy CLI for antigravity was not found on PATH on the TalkToHarnesses host; "
-            "install agy on PATH or set TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE"
-        ),
-    }
-
-    override_response = domain_error_response(
-        DomainError(
-            ErrorCode.INVALID_EXECUTABLE,
-            r"executable not found: C:\Users\alice\missing\agy.exe",
-            details={
-                "reason": "not_found",
-                "kind": "antigravity",
-                "executable": "agy",
-                "variable": "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE",
-                "path": r"C:\Users\alice\missing\agy.exe",
-            },
-        )
-    )
-    override_body = json.loads(override_response.content)
-    assert override_response.status_code == 409
-    assert override_body["code"] == "invalid_executable"
-    assert "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE" in override_body["message"]
-    assert "alice" not in override_body["message"]
+    assert body["code"] == code.value
+    assert expected in body["message"]
+    assert "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE" in body["message"]
+    assert "alice" not in body["message"]
 
 
-def test_provider_incompatible_platform_mismatch_names_supported_platforms() -> None:
+def test_an_unsupported_platform_is_a_409_naming_the_supported_ones() -> None:
     response = domain_error_response(
         DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "antigravity release not supported on this platform",
             details={
+                "reason": "unsupported_platform",
                 "harness": "antigravity",
                 "platform": "win32",
                 "supported_platforms": ["linux"],

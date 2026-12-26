@@ -30,6 +30,7 @@ from tth_antigravity.acp.schemas.antigravity_ext import (
 from tth_antigravity.harness.argv import build_antigravity_argv
 from tth_antigravity.harness.compatibility import (
     AntigravityReleaseRecord,
+    load_antigravity_compatibility,
     match_release,
 )
 from tth_antigravity.harness.control import (
@@ -47,8 +48,9 @@ from tth_antigravity.harness.control import (
 from tth_antigravity.runtime.handle import ProcessHandle
 from tth_antigravity.runtime.spec import ProcessSpec
 from tth_antigravity.runtime.supervisor import ProcessSupervisor
+from tth_antigravity.shared.compatibility import assert_supported_platform
 from tth_antigravity.shared.effort import validate_effort
-from tth_antigravity.shared.paths import resolve_kind_executable
+from tth_antigravity.shared.paths import resolve_kind_executable, spawn_failed
 
 # The proxy treats these as "the kind's own mode": leave agy's session alone.
 _DEFAULT_MODES = frozenset({"", "default"})
@@ -83,6 +85,10 @@ async def probe_antigravity(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, AntigravityReleaseRecord]:
     """Run ``agy --version``, match compatibility, discover models over ACP."""
+    # Before looking for the CLI: installing it would not help on this platform.
+    assert_supported_platform(
+        sys.platform, load_antigravity_compatibility().floor.platforms, harness_label="antigravity"
+    )
     executable = resolve_kind_executable(config.kind)
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -92,15 +98,7 @@ async def probe_antigravity(
             stderr=asyncio.subprocess.PIPE,
         )
     except OSError as exc:
-        raise DomainError(
-            ErrorCode.INVALID_EXECUTABLE,
-            f"failed to execute agy: {exc}",
-            details={
-                "reason": "spawn_failed",
-                "kind": config.kind.value,
-                "executable": str(executable),
-            },
-        ) from exc
+        raise spawn_failed(config.kind, executable, exc) from exc
     stdout_b, stderr_b = await proc.communicate()
     if proc.returncode not in (0, None):
         raise DomainError(

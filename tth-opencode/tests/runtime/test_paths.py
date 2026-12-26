@@ -304,6 +304,37 @@ def test_resolve_kind_executable_missing_path(monkeypatch: pytest.MonkeyPatch) -
         resolve_kind_executable(HarnessKind.OPENCODE)
     assert exc.value.code is ErrorCode.INVALID_EXECUTABLE
     assert "opencode" in exc.value.message
+    assert exc.value.details == {
+        "reason": "not_found_on_path",
+        "kind": "opencode",
+        "executable": "opencode",
+        "variable": "TALKTOHARNESSES_OPENCODE_EXECUTABLE",
+    }
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes and owners")
+@pytest.mark.parametrize("configured", [True, False])
+def test_an_owner_mismatch_names_the_cli_and_the_variable_in_use(
+    owned_python: Path, monkeypatch: pytest.MonkeyPatch, configured: bool
+) -> None:
+    variable = "TALKTOHARNESSES_OPENCODE_EXECUTABLE"
+
+    def found(_name: str) -> str:
+        return str(owned_python)
+
+    monkeypatch.setattr("tth_opencode.shared.paths.shutil.which", found)
+    monkeypatch.delenv(variable, raising=False)
+    if configured:
+        monkeypatch.setenv(variable, str(owned_python))
+    with (
+        patch("tth_opencode.shared.paths.os.geteuid", return_value=os.geteuid() + 1),
+        pytest.raises(DomainError) as exc,
+    ):
+        resolve_kind_executable(HarnessKind.OPENCODE)
+    assert exc.value.code is ErrorCode.EXECUTABLE_OWNER_MISMATCH
+    assert exc.value.details["reason"] == "owner_mismatch"
+    assert exc.value.details["executable"] == "opencode"
+    assert exc.value.details.get("variable") == (variable if configured else None)
 
 
 def test_resolve_kind_executable_does_not_fallback_from_invalid_env(

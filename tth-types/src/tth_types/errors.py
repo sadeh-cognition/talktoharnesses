@@ -67,7 +67,8 @@ _SAFE_KIND = re.compile(r"[a-z][a-z_]{0,31}")
 _SAFE_VARIABLE = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")
 _SAFE_EXECUTABLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _SAFE_PLATFORM = re.compile(r"[a-z0-9_.-]{1,32}")
-_SAFE_HARNESS_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}")
+# The splits' harness labels: a kind, or a package name such as tth-harness.
+_SAFE_KIND_LABEL = re.compile(r"[a-z][a-z_-]{0,31}")
 # A login file relative to $HOME; clients never see the host's absolute paths.
 _SAFE_LOGIN = re.compile(
     r"[A-Za-z0-9._][A-Za-z0-9._-]{0,63}(/[A-Za-z0-9._][A-Za-z0-9._-]{0,63}){0,7}"
@@ -138,27 +139,42 @@ _WORKSPACE_SETUP_REASONS: Final[dict[str, str]] = {
 }
 
 
+# Fixed vocabulary for a harness CLI that cannot be used. ``{program}`` is the
+# CLI in use, with the variable that names it when one does.
+_EXECUTABLE_REASONS: Final[dict[str, str]] = {
+    "not_found_on_path": (
+        "{cli} was not found on PATH where the harness runs; "
+        "install it there or set {variable} to its path"
+    ),
+    "not_found": "{program} was not found where the harness runs",
+    "not_a_file": "{program} is not a regular file",
+    "not_executable": "{program} is not executable by the user the harness runs as",
+    "owner_mismatch": (
+        "{program} belongs to another user than the one the harness runs as; "
+        "install it as that user, or set {variable} to a copy that user owns"
+    ),
+    "ownership_unreadable": "the owner of {program} could not be read",
+    "pywin32_missing": (
+        "pywin32, which checks who owns {program}, is not installed where the harness runs"
+    ),
+    "batch_file_unsafe_args": (
+        "{program} is a Windows batch file that cannot safely take these arguments; "
+        "set {variable} to the program it starts"
+    ),
+    "spawn_failed": "{program} was found but could not be started",
+}
+
+
 def public_message(code: ErrorCode, *, details: Mapping[str, Any] | None = None) -> str:
-    """Return a short generic message for a stable error code."""
-    if code is ErrorCode.INVALID_EXECUTABLE:
-        executable_message = _invalid_executable_message(details)
+    """Return a stable error code's message, made specific from checked ``details`` values."""
+    if code in (ErrorCode.INVALID_EXECUTABLE, ErrorCode.EXECUTABLE_OWNER_MISMATCH):
+        executable_message = _executable_message(details)
         if executable_message is not None:
             return executable_message
     if code is ErrorCode.PROVIDER_INCOMPATIBLE:
-        if details is not None and details.get("reason") in (
-            "authentication_required",
-            "authentication_failed",
-        ):
-            return "harness authentication failed; refresh the provider credentials on the TTH host"
-        version_message = _version_mismatch_message(details)
-        if version_message is not None:
-            return version_message
-        platform_message = _platform_mismatch_message(details)
-        if platform_message is not None:
-            return platform_message
-        floor_message = _floor_mismatch_message(details)
-        if floor_message is not None:
-            return floor_message
+        incompatible_message = _incompatible_message(details)
+        if incompatible_message is not None:
+            return incompatible_message
     if code is ErrorCode.SANDBOX_UNAVAILABLE:
         credential_message = _credential_message(details)
         if credential_message is not None:
@@ -234,106 +250,60 @@ def _reason_message(table: Mapping[str, str], details: Mapping[str, Any] | None)
     return table.get(reason)
 
 
-def _invalid_executable_message(details: Mapping[str, Any] | None) -> str | None:
-    """Name the host-side executable failure without echoing absolute host paths."""
-    if details is None:
+def _executable_message(details: Mapping[str, Any] | None) -> str | None:
+    """Name the harness CLI that cannot be used, by its command and variable only.
+
+    The paths in ``details`` name the host's users and layout, so they stay in
+    the log. The CLI runs in a sandbox or on the host itself, whichever the
+    harness does, so the wording claims neither.
+    """
+    template = _reason_message(_EXECUTABLE_REASONS, details)
+    if details is None or template is None:
         return None
-    reason = details.get("reason")
-    if not isinstance(reason, str):
-        return None
-    kind = _safe(_SAFE_KIND, details.get("kind"))
     executable = _safe(_SAFE_EXECUTABLE, details.get("executable"))
     variable = _safe(_SAFE_VARIABLE, details.get("variable"))
-
-    if reason == "not_found_on_path":
-        if executable is None:
-            return None
-        subject = f"the {executable} CLI" + (f" for {kind}" if kind else "")
-        remedy = f"install {executable} on PATH"
-        if variable is not None:
-            remedy += f" or set {variable}"
-        return f"{subject} was not found on PATH on the TalkToHarnesses host; {remedy}"
-
-    file_problems = {
-        "not_found": "was not found",
-        "not_a_file": "is not a regular file",
-        "not_executable": "is not executable",
-    }
-    if reason in file_problems:
-        problem = file_problems[reason]
-        if variable is not None:
-            subject = f"the {kind} executable" if kind else "the executable"
-            return f"{subject} configured by {variable} {problem} on the TalkToHarnesses host"
-        if executable is not None:
-            subject = f"the {executable} CLI" + (f" for {kind}" if kind else "")
-            return f"{subject} {problem} on the TalkToHarnesses host"
-        return f"the harness executable {problem} on the TalkToHarnesses host"
-
-    if reason == "pywin32_missing":
-        return (
-            "pywin32 is required for Windows executable ownership checks on the "
-            "TalkToHarnesses host"
-        )
-
-    if reason == "ownership_unreadable":
-        if variable is not None:
-            subject = f"the {kind} executable" if kind else "the executable"
-            return (
-                f"cannot read file ownership for {subject} configured by {variable} "
-                "on the TalkToHarnesses host"
-            )
-        if executable is not None:
-            subject = f"the {executable} CLI" + (f" for {kind}" if kind else "")
-            return f"cannot read file ownership for {subject} on the TalkToHarnesses host"
-        return "cannot read file ownership for the harness executable on the TalkToHarnesses host"
-
-    if reason == "batch_file_unsafe_args":
-        return (
-            "the harness executable is a Windows batch file that cannot safely accept "
-            "these arguments; point the executable override to the underlying program instead"
-        )
-
-    if reason == "spawn_failed":
-        if executable is not None:
-            subject = f"the {executable} CLI" + (f" for {kind}" if kind else "")
-            return f"failed to run {subject} on the TalkToHarnesses host"
-        if kind is not None:
-            return f"failed to run the {kind} CLI on the TalkToHarnesses host"
-        return "failed to run the harness CLI on the TalkToHarnesses host"
-
-    return None
+    cli = f"the {executable} CLI" if executable else "the harness executable"
+    return template.format(
+        cli=cli,
+        program=f"{cli}, named by {variable}," if variable else cli,
+        variable=variable or "its executable variable",
+    )
 
 
-def _platform_mismatch_message(details: Mapping[str, Any] | None) -> str | None:
-    if details is None:
-        return None
+def _platform_message(details: Mapping[str, Any]) -> str | None:
     platform = _safe(_SAFE_PLATFORM, details.get("platform"))
-    if platform is None:
+    raw_supported: object = details.get("supported_platforms")
+    if platform is None or not isinstance(raw_supported, list):
         return None
-    harness = _safe(_SAFE_HARNESS_LABEL, details.get("harness")) or "this harness"
-    raw_supported = details.get("supported_platforms")
-    if raw_supported is None:
-        return f"{harness} is not supported on {platform}"
-    if not isinstance(raw_supported, list) or not raw_supported:
+    supported = [_safe(_SAFE_PLATFORM, item) for item in cast(list[object], raw_supported)]
+    names = [item for item in supported if item is not None]
+    if not names or len(names) != len(supported):
         return None
-    supported: list[str] = []
-    for raw_item in cast(list[object], raw_supported):
-        item = _safe(_SAFE_PLATFORM, raw_item)
-        if item is None:
-            return None
-        supported.append(item)
-    return f"{harness} is not supported on {platform}; supported platforms: {', '.join(supported)}"
+    harness = _safe(_SAFE_KIND_LABEL, details.get("harness")) or "this harness"
+    return f"{harness} is not supported on {platform}; supported platforms: {', '.join(names)}"
 
 
-def _floor_mismatch_message(details: Mapping[str, Any] | None) -> str | None:
-    if details is None:
-        return None
+def _below_floor_message(details: Mapping[str, Any]) -> str | None:
     probed = _safe(_SAFE_VERSION_VALUE, details.get("probed_version"))
     floor = _safe(_SAFE_VERSION_VALUE, details.get("floor_version"))
     if probed is None or floor is None:
         return None
-    harness = _safe(_SAFE_HARNESS_LABEL, details.get("harness")) or "this harness"
+    harness = _safe(_SAFE_KIND_LABEL, details.get("harness")) or "this harness"
     return f"{harness} version {probed} is below the minimum supported version {floor}"
+
+
+def _incompatible_message(details: Mapping[str, Any] | None) -> str | None:
+    if details is None:
+        return None
+    match details.get("reason"):
+        case "authentication_required" | "authentication_failed":
+            return "harness authentication failed; refresh the provider credentials on the TTH host"
+        case "unsupported_platform":
+            return _platform_message(details)
+        case "below_floor":
+            return _below_floor_message(details)
+        case _:
+            return _version_mismatch_message(details)
 
 
 def _version_mismatch_message(details: Mapping[str, Any] | None) -> str | None:

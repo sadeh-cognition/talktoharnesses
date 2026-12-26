@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 import sys
+from pathlib import Path
 from uuid import uuid4
 
 from tth_types.enums import ErrorCode, HarnessKind
@@ -17,7 +17,7 @@ from tth_muse.harness.connection import MuseConnection
 from tth_muse.runtime.spec import ProcessSpec
 from tth_muse.runtime.supervisor import ProcessSupervisor
 from tth_muse.shared.compatibility import assert_supported_platform, reject_below_floor
-from tth_muse.shared.paths import resolve_kind_executable
+from tth_muse.shared.paths import resolve_kind_executable, spawn_failed
 
 
 def build_argv(config: HarnessConfiguration) -> tuple[str, ...]:
@@ -40,9 +40,11 @@ async def probe_muse(config: HarnessConfiguration) -> HarnessCapabilities:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE, "Muse MSP does not advertise effort discovery"
         )
+    doc = load_muse_compatibility()
+    # Before looking for the CLI: installing it would not help on this platform.
+    assert_supported_platform(sys.platform, doc.floor.platforms, harness_label="muse")
     executable = resolve_kind_executable(HarnessKind.MUSE)
     version, models = await _inspect_host(executable, config)
-    doc = load_muse_compatibility()
     if config.model is not None and config.model not in {model.id for model in models}:
         raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "Muse model is not in its catalog")
     return HarnessCapabilities(
@@ -54,15 +56,18 @@ async def probe_muse(config: HarnessConfiguration) -> HarnessCapabilities:
 
 
 async def _inspect_host(
-    executable: os.PathLike[str] | str, config: HarnessConfiguration
+    executable: Path, config: HarnessConfiguration
 ) -> tuple[str, tuple[HarnessModelInfo, ...]]:
     """Run ``muse --version`` and read the live ``model/list`` from a host."""
-    process = await asyncio.create_subprocess_exec(
-        str(executable),
-        "--version",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    try:
+        process = await asyncio.create_subprocess_exec(
+            str(executable),
+            "--version",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise spawn_failed(HarnessKind.MUSE, executable, exc) from exc
     try:
         stdout, _stderr = await process.communicate()
     finally:
@@ -75,7 +80,6 @@ async def _inspect_host(
     version = match[2]
     doc = load_muse_compatibility()
     # Reject unsupported builds before spawning a host for the catalog.
-    assert_supported_platform(sys.platform, doc.floor.platforms, harness_label="muse")
     reject_below_floor(
         probed=version,
         floor=doc.floor.version,

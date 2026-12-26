@@ -388,6 +388,24 @@ async def test_probe_missing_agy_on_path_produces_actionable_public_message(
 
     assert exc.value.code is ErrorCode.INVALID_EXECUTABLE
     assert public_message(exc.value.code, details=exc.value.details) == (
-        "the agy CLI for antigravity was not found on PATH on the TalkToHarnesses host; "
-        "install agy on PATH or set TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE"
+        "the agy CLI was not found on PATH where the harness runs; "
+        "install it there or set TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE to its path"
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_unsupported_platform_is_named_before_a_missing_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr("tth_antigravity.harness.probe.sys.platform", "darwin")
+
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_antigravity(
+            HarnessConfiguration(kind=HarnessKind.ANTIGRAVITY, working_directory="/tmp")
+        )
+
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "antigravity is not supported on darwin; supported platforms: linux"
     )

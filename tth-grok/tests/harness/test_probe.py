@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.errors import DomainError, public_message
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -336,3 +336,21 @@ def test_parse_initialize_result_handles_effort_fallbacks_and_edge_cases() -> No
     ]
     # Missing/unknown currentModelId falls back to the first model with non-empty efforts.
     assert parsed.default_efforts == custom.efforts
+
+
+@pytest.mark.asyncio
+async def test_an_unsupported_platform_is_named_before_a_missing_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TALKTOHARNESSES_GROK_EXECUTABLE", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr("tth_grok.harness.probe.sys.platform", "darwin")
+
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_grok(
+            HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp")
+        )
+
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "grok is not supported on darwin; supported platforms: linux"
+    )

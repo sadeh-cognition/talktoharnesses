@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.errors import DomainError, public_message
 from tth_types.harness import HarnessConfiguration
 
 from tests.releases import compatible_release
@@ -56,3 +56,21 @@ async def test_probe_accepts_version_on_stderr(
     assert release.id == compatible_release().id
     assert capabilities.version == floor
     assert capabilities.models[0].id == "prime-inference/openai/gpt-5.6-sol"
+
+
+@pytest.mark.asyncio
+async def test_an_unsupported_platform_is_named_before_a_missing_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TALKTOHARNESSES_PRIME_AGENT_EXECUTABLE", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr("tth_prime_agent.harness.probe.sys.platform", "darwin")
+
+    with pytest.raises(DomainError) as exc:
+        await probe_prime_agent(
+            HarnessConfiguration(kind=HarnessKind.PRIME_AGENT, working_directory="/tmp")
+        )
+
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "prime_agent is not supported on darwin; supported platforms: linux"
+    )

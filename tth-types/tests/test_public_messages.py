@@ -5,137 +5,105 @@ from __future__ import annotations
 import pytest
 
 from tth_types.enums import ErrorCode
-from tth_types.errors import public_message
+from tth_types.errors import _EXECUTABLE_REASONS, public_message
+
+_VARIABLE = "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE"
+_AGY = {"kind": "antigravity", "executable": "agy"}
+_CLI = "the agy CLI"
 
 
-def test_invalid_executable_not_found_on_path_names_cli_and_override() -> None:
+def _executable(reason: str, **details: object) -> str:
+    return public_message(ErrorCode.INVALID_EXECUTABLE, details={"reason": reason, **details})
+
+
+def test_a_cli_missing_from_path_is_named_with_both_remedies() -> None:
+    assert _executable("not_found_on_path", **_AGY, variable=_VARIABLE) == (
+        f"{_CLI} was not found on PATH where the harness runs; "
+        f"install it there or set {_VARIABLE} to its path"
+    )
+
+
+def test_a_variable_is_named_only_when_it_names_the_cli_in_use() -> None:
+    assert _executable("not_executable", **_AGY) == (
+        f"{_CLI} is not executable by the user the harness runs as"
+    )
+    assert _executable("not_executable", **_AGY, variable=_VARIABLE) == (
+        f"{_CLI}, named by {_VARIABLE}, is not executable by the user the harness runs as"
+    )
+
+
+def test_an_executable_of_another_user_says_how_to_fix_it() -> None:
     message = public_message(
-        ErrorCode.INVALID_EXECUTABLE,
-        details={
-            "reason": "not_found_on_path",
-            "kind": "antigravity",
-            "executable": "agy",
-            "variable": "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE",
-        },
+        ErrorCode.EXECUTABLE_OWNER_MISMATCH,
+        details={"reason": "owner_mismatch", **_AGY, "variable": _VARIABLE, "owner_uid": 0},
     )
     assert message == (
-        "the agy CLI for antigravity was not found on PATH on the TalkToHarnesses host; "
-        "install agy on PATH or set TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE"
+        f"{_CLI}, named by {_VARIABLE}, belongs to another user than the one the harness "
+        f"runs as; install it as that user, or set {_VARIABLE} to a copy that user owns"
     )
 
 
-@pytest.mark.parametrize(
-    ("reason", "expected_fragment"),
-    [
-        ("not_found", "was not found"),
-        ("not_a_file", "is not a regular file"),
-        ("not_executable", "is not executable"),
-    ],
-)
-def test_invalid_executable_override_problems_never_leak_host_paths(
-    reason: str, expected_fragment: str
-) -> None:
+@pytest.mark.parametrize("reason", sorted(_EXECUTABLE_REASONS))
+@pytest.mark.parametrize("names", [{}, _AGY, {**_AGY, "variable": _VARIABLE}])
+def test_no_executable_message_shows_a_host_path(reason: str, names: dict[str, str]) -> None:
+    path = r"C:\Users\alice\agy.exe"
+    message = _executable(reason, **names, path=path, resolved=path)
+    assert message != "invalid executable"
+    assert "alice" not in message
+    assert "{" not in message
+
+
+def test_unchecked_values_never_reach_an_executable_message() -> None:
+    message = _executable(
+        "not_found_on_path",
+        kind="antigravity",
+        executable="/home/alice/bin/agy",
+        variable="lower; rm -rf",
+    )
+    assert message.startswith("the harness executable was not found on PATH")
+    assert "alice" not in message
+    assert "rm -rf" not in message
+
+
+@pytest.mark.parametrize("details", [None, {}, {"reason": "unknown"}, {"reason": 3}])
+def test_an_unexplained_executable_error_stays_generic(details: dict[str, object] | None) -> None:
+    assert public_message(ErrorCode.INVALID_EXECUTABLE, details=details) == "invalid executable"
+
+
+def test_an_unsupported_platform_names_the_supported_ones() -> None:
+    details = {
+        "reason": "unsupported_platform",
+        "harness": "antigravity",
+        "platform": "win32",
+        "supported_platforms": ["linux"],
+    }
+    assert public_message(ErrorCode.PROVIDER_INCOMPATIBLE, details=details) == (
+        "antigravity is not supported on win32; supported platforms: linux"
+    )
+    for unsafe in ({"platform": "win32; rm -rf"}, {"supported_platforms": ["linux", "a b"]}):
+        message = public_message(ErrorCode.PROVIDER_INCOMPATIBLE, details={**details, **unsafe})
+        assert message == "provider incompatible"
+
+
+def test_a_version_below_the_floor_names_the_minimum() -> None:
+    details = {
+        "reason": "below_floor",
+        "harness": "antigravity",
+        "probed_version": "1.2.0",
+        "floor_version": "1.4.12",
+    }
+    assert public_message(ErrorCode.PROVIDER_INCOMPATIBLE, details=details) == (
+        "antigravity version 1.2.0 is below the minimum supported version 1.4.12"
+    )
+
+
+def test_a_faulty_compatibility_document_is_not_reported_as_the_hosts_platform() -> None:
     message = public_message(
-        ErrorCode.INVALID_EXECUTABLE,
-        details={
-            "reason": reason,
-            "kind": "antigravity",
-            "executable": "agy",
-            "variable": "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE",
-            "path": r"C:\Users\secret\bin\agy.exe",
-        },
-    )
-    assert expected_fragment in message
-    assert "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE" in message
-    assert "antigravity" in message
-    assert "secret" not in message
-    assert "C:\\" not in message
-
-
-def test_invalid_executable_windows_and_spawn_reasons() -> None:
-    assert "pywin32" in public_message(
-        ErrorCode.INVALID_EXECUTABLE,
-        details={"reason": "pywin32_missing", "path": r"C:\Users\alice\agy.exe"},
-    )
-    ownership = public_message(
-        ErrorCode.INVALID_EXECUTABLE,
-        details={
-            "reason": "ownership_unreadable",
-            "kind": "antigravity",
-            "executable": "agy",
-            "path": r"C:\Users\alice\agy.exe",
-        },
-    )
-    assert "cannot read file ownership" in ownership
-    assert "agy" in ownership
-    assert "alice" not in ownership
-
-    batch = public_message(
-        ErrorCode.INVALID_EXECUTABLE,
-        details={"reason": "batch_file_unsafe_args", "path": r"C:\Users\alice\agy.cmd"},
-    )
-    assert "Windows batch file" in batch
-    assert "alice" not in batch
-
-    spawn = public_message(
-        ErrorCode.INVALID_EXECUTABLE,
-        details={
-            "reason": "spawn_failed",
-            "kind": "antigravity",
-            "executable": r"C:\Users\alice\agy.exe",
-        },
-    )
-    assert spawn == "failed to run the antigravity CLI on the TalkToHarnesses host"
-    assert "alice" not in spawn
-
-
-def test_invalid_executable_rejects_untrusted_values() -> None:
-    assert (
-        public_message(
-            ErrorCode.INVALID_EXECUTABLE,
-            details={
-                "reason": "not_found_on_path",
-                "kind": "antigravity",
-                "executable": "/home/secret/bin/agy",
-                "variable": "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE",
-            },
-        )
-        == "invalid executable"
-    )
-    assert public_message(ErrorCode.INVALID_EXECUTABLE) == "invalid executable"
-
-
-def test_provider_incompatible_platform_and_floor_messages() -> None:
-    platform_message = public_message(
         ErrorCode.PROVIDER_INCOMPATIBLE,
         details={
             "harness": "antigravity",
-            "platform": "win32",
+            "platform": "darwin",
             "supported_platforms": ["linux"],
         },
     )
-    assert platform_message == "antigravity is not supported on win32; supported platforms: linux"
-
-    floor_message = public_message(
-        ErrorCode.PROVIDER_INCOMPATIBLE,
-        details={
-            "harness": "antigravity",
-            "probed_version": "1.2.0",
-            "floor_version": "1.4.12",
-        },
-    )
-    assert (
-        floor_message == "antigravity version 1.2.0 is below the minimum supported version 1.4.12"
-    )
-
-    # Untrusted values fall back cleanly.
-    unsafe = public_message(
-        ErrorCode.PROVIDER_INCOMPATIBLE,
-        details={
-            "harness": "antigravity; SECRET=1",
-            "platform": "win32; rm -rf",
-            "supported_platforms": ["linux"],
-        },
-    )
-    assert unsafe == "provider incompatible"
-    assert "SECRET" not in unsafe
+    assert message == "provider incompatible"

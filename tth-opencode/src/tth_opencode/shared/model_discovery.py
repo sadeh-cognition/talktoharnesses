@@ -5,16 +5,16 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from tth_types.enums import ErrorCode
+from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 
-from tth_opencode.shared.paths import resolve_directory
+from tth_opencode.shared.paths import resolve_directory, spawn_failed
 
 
 async def run_model_command(
     executable: Path,
     *args: str,
-    provider: str,
+    kind: HarnessKind,
     working_directory: str,
 ) -> str:
     resolved_working_directory = resolve_directory(
@@ -30,16 +30,12 @@ async def run_model_command(
             stderr=asyncio.subprocess.PIPE,
         )
     except OSError as exc:
-        raise DomainError(
-            ErrorCode.INVALID_EXECUTABLE,
-            f"failed to discover {provider} models: {exc}",
-            details={"executable": str(executable)},
-        ) from exc
+        raise spawn_failed(kind, executable, exc) from exc
     stdout, stderr = await process.communicate()
     if process.returncode not in (0, None):
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
-            f"{provider} model discovery failed",
+            f"{kind.value} model discovery failed",
             details={
                 "returncode": process.returncode,
                 "stderr": stderr.decode("utf-8", errors="replace")[:500],

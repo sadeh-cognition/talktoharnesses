@@ -31,6 +31,7 @@ from tth_cursor.acp.schemas.cursor_ext import (
 from tth_cursor.harness.argv import build_cursor_argv
 from tth_cursor.harness.compatibility import (
     CursorReleaseRecord,
+    load_cursor_compatibility,
     match_release,
 )
 from tth_cursor.harness.control import (
@@ -41,9 +42,10 @@ from tth_cursor.harness.control import (
 from tth_cursor.runtime.handle import ProcessHandle
 from tth_cursor.runtime.spec import ProcessSpec
 from tth_cursor.runtime.supervisor import ProcessSupervisor
+from tth_cursor.shared.compatibility import assert_supported_platform
 from tth_cursor.shared.effort import validate_effort
 from tth_cursor.shared.model_discovery import run_model_command
-from tth_cursor.shared.paths import resolve_kind_executable
+from tth_cursor.shared.paths import resolve_kind_executable, spawn_failed
 
 _EFFORT_WORKER_COUNT = 4
 # The proxy treats these as "the kind's own mode": leave Cursor's session mode alone.
@@ -87,6 +89,10 @@ async def probe_cursor(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, CursorReleaseRecord]:
     """Run ``agent --version``, match compatibility, return capabilities + release."""
+    # Before looking for the CLI: installing it would not help on this platform.
+    assert_supported_platform(
+        sys.platform, load_cursor_compatibility().floor.platforms, harness_label="cursor"
+    )
     executable = resolve_kind_executable(config.kind)
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -96,15 +102,7 @@ async def probe_cursor(
             stderr=asyncio.subprocess.PIPE,
         )
     except OSError as exc:
-        raise DomainError(
-            ErrorCode.INVALID_EXECUTABLE,
-            f"failed to execute cursor agent: {exc}",
-            details={
-                "reason": "spawn_failed",
-                "kind": config.kind.value,
-                "executable": str(executable),
-            },
-        ) from exc
+        raise spawn_failed(config.kind, executable, exc) from exc
     stdout_b, stderr_b = await proc.communicate()
     if proc.returncode not in (0, None):
         raise DomainError(
@@ -120,7 +118,7 @@ async def probe_cursor(
     output = await run_model_command(
         executable,
         "--list-models",
-        provider="Cursor",
+        kind=config.kind,
         working_directory=config.working_directory,
     )
     models = _parse_models(output)

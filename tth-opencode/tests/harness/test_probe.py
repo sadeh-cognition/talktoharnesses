@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.errors import DomainError, public_message
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration
 
 from tth_opencode.harness import probe as probe_mod
@@ -210,8 +210,8 @@ def _fake_cli(
     async def version_exec(*_a: object, **_k: object) -> _Proc:
         return _Proc(b"1.2.27")
 
-    async def run(exe: Path, *args: str, provider: str, working_directory: str) -> str:
-        assert provider == "OpenCode"
+    async def run(exe: Path, *args: str, kind: HarnessKind, working_directory: str) -> str:
+        assert kind is HarnessKind.OPENCODE
         calls.append((exe, args, working_directory))
         if args == ("agent", "list"):
             return _AGENT_LIST
@@ -256,7 +256,7 @@ async def test_probe_names_each_model_provider_from_config_then_the_catalog(
         config='{"provider": {"lmstudio": {"name": "LM Studio"}, "opencode": {"name": "Zen"}}}',
     )
 
-    async def run(exe: Path, *args: str, provider: str, working_directory: str) -> str:
+    async def run(exe: Path, *args: str, kind: HarnessKind, working_directory: str) -> str:
         if args[0] == "models":
             return (
                 'opencode-go/glm-5.3\n{"providerID":"opencode-go","name":"GLM-5.3"}\n'
@@ -265,7 +265,7 @@ async def test_probe_names_each_model_provider_from_config_then_the_catalog(
                 'lmstudio/openai/gpt-oss-20b\n{"name":"GPT OSS 20B"}\n'
                 'ollama/qwen3\n{"providerID":"ollama"}\n'
             )
-        return await cli(exe, *args, provider=provider, working_directory=working_directory)
+        return await cli(exe, *args, kind=kind, working_directory=working_directory)
 
     cli = probe_mod.run_model_command
     monkeypatch.setattr(probe_mod, "run_model_command", run)
@@ -472,3 +472,21 @@ async def test_probe_rejects_a_mode_that_is_not_a_selectable_agent(
 )
 def test_opencode_agent_maps_default_modes_to_no_agent(mode: str | None, agent: str | None) -> None:
     assert probe_mod.opencode_agent(mode) == agent
+
+
+@pytest.mark.asyncio
+async def test_an_unsupported_platform_is_named_before_a_missing_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TALKTOHARNESSES_OPENCODE_EXECUTABLE", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr("tth_opencode.harness.probe.sys.platform", "darwin")
+
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_opencode(
+            HarnessConfiguration(kind=HarnessKind.OPENCODE, working_directory="/tmp")
+        )
+
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "opencode is not supported on darwin; supported platforms: linux, win32"
+    )

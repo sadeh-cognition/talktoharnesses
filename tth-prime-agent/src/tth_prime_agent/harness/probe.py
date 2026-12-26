@@ -15,11 +15,13 @@ from tth_types.harness import (
 
 from tth_prime_agent.harness.compatibility import (
     PrimeAgentReleaseRecord,
+    load_prime_agent_compatibility,
     match_release,
 )
+from tth_prime_agent.shared.compatibility import assert_supported_platform
 from tth_prime_agent.shared.effort import validate_effort
 from tth_prime_agent.shared.model_discovery import run_model_command
-from tth_prime_agent.shared.paths import resolve_kind_executable
+from tth_prime_agent.shared.paths import resolve_kind_executable, spawn_failed
 
 
 async def probe_prime_agent(
@@ -31,6 +33,10 @@ async def probe_prime_agent(
             "Prime Agent mode no longer represents thinking; recreate the harness with effort",
             details={"mode": config.mode},
         )
+    # Before looking for the CLI: installing it would not help on this platform.
+    assert_supported_platform(
+        sys.platform, load_prime_agent_compatibility().floor.platforms, harness_label="prime_agent"
+    )
     executable = resolve_kind_executable(config.kind)
     try:
         process = await asyncio.create_subprocess_exec(
@@ -40,15 +46,7 @@ async def probe_prime_agent(
             stderr=asyncio.subprocess.PIPE,
         )
     except OSError as exc:
-        raise DomainError(
-            ErrorCode.INVALID_EXECUTABLE,
-            f"failed to execute prime-agent: {exc}",
-            details={
-                "reason": "spawn_failed",
-                "kind": config.kind.value,
-                "executable": str(executable),
-            },
-        ) from exc
+        raise spawn_failed(config.kind, executable, exc) from exc
     stdout, stderr = await process.communicate()
     if process.returncode not in (0, None):
         raise DomainError(
@@ -65,7 +63,7 @@ async def probe_prime_agent(
         executable,
         "model",
         "list",
-        provider="Prime Agent",
+        kind=config.kind,
         working_directory=config.working_directory,
     )
     models = _parse_models(output)

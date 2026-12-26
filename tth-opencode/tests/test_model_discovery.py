@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from tth_types.enums import ErrorCode
+from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 
 from tth_opencode.shared import model_discovery as discovery
@@ -28,10 +28,12 @@ async def test_model_command_maps_launch_and_command_failures(
         await discovery.run_model_command(
             Path("/missing"),
             "models",
-            provider="Example",
+            kind=HarnessKind.OPENCODE,
             working_directory="/tmp",
         )
     assert launch.value.code is ErrorCode.INVALID_EXECUTABLE
+    assert launch.value.details["reason"] == "spawn_failed"
+    assert launch.value.details["executable"] == "opencode"
 
     async def failed(*_args: object, **_kwargs: object) -> _FailedProcess:
         return _FailedProcess()
@@ -41,7 +43,7 @@ async def test_model_command_maps_launch_and_command_failures(
         await discovery.run_model_command(
             Path("/example"),
             "models",
-            provider="Example",
+            kind=HarnessKind.OPENCODE,
             working_directory="/tmp",
         )
     assert command.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
@@ -56,7 +58,7 @@ async def test_model_command_preserves_missing_working_directory(
         await discovery.run_model_command(
             Path("/example"),
             "models",
-            provider="Example",
+            kind=HarnessKind.OPENCODE,
             working_directory=str(tmp_path / "missing"),
         )
     assert exc.value.code is ErrorCode.WORKING_DIRECTORY_NOT_FOUND

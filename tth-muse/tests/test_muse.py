@@ -20,7 +20,7 @@ from tth_types.adapter import (
     TurnRequest,
 )
 from tth_types.enums import ApprovalDecision, ErrorCode, FileOperation, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.errors import DomainError, public_message
 from tth_types.events import (
     AssistantMessageCompletedPayload,
     HarnessEvent,
@@ -1259,3 +1259,40 @@ async def test_adapter_environment_points_host_at_private_config_dir(
         )
     )
     assert not xdg_root.exists()
+
+
+@pytest.mark.asyncio
+async def test_an_unsupported_platform_is_named_before_a_missing_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TALKTOHARNESSES_MUSE_EXECUTABLE", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr("tth_muse.harness.probe.sys.platform", "darwin")
+
+    with pytest.raises(DomainError) as exc:
+        await probe_muse(HarnessConfiguration(kind=HarnessKind.MUSE, working_directory="/tmp"))
+
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "muse is not supported on darwin; supported platforms: linux"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_cli_that_cannot_be_started_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    def installed(_kind: HarnessKind) -> Path:
+        return Path("/home/alice/bin/muse")
+
+    async def cannot_launch(*_args: object, **_kwargs: object) -> None:
+        raise OSError("Exec format error")
+
+    monkeypatch.delenv("TALKTOHARNESSES_MUSE_EXECUTABLE", raising=False)
+    monkeypatch.setattr("tth_muse.harness.probe.resolve_kind_executable", installed)
+    monkeypatch.setattr("tth_muse.harness.probe.asyncio.create_subprocess_exec", cannot_launch)
+
+    with pytest.raises(DomainError) as exc:
+        await probe_muse(HarnessConfiguration(kind=HarnessKind.MUSE, working_directory="/tmp"))
+
+    assert exc.value.code is ErrorCode.INVALID_EXECUTABLE
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "the muse CLI was found but could not be started"
+    )

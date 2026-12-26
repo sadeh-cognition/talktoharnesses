@@ -25,14 +25,16 @@ from tth_grok.acp.protocol import grok_acp_protocol
 from tth_grok.harness.argv import build_grok_argv
 from tth_grok.harness.compatibility import (
     GrokReleaseRecord,
+    load_grok_compatibility,
     match_release,
 )
 from tth_grok.harness.control import initialize_grok
 from tth_grok.runtime.spec import ProcessSpec
 from tth_grok.runtime.supervisor import ProcessSupervisor
+from tth_grok.shared.compatibility import assert_supported_platform
 from tth_grok.shared.effort import validate_effort
 from tth_grok.shared.model_discovery import run_model_command
-from tth_grok.shared.paths import resolve_kind_executable
+from tth_grok.shared.paths import resolve_kind_executable, spawn_failed
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +46,10 @@ class _InitializeProbe:
 
 async def probe_grok(config: HarnessConfiguration) -> tuple[HarnessCapabilities, GrokReleaseRecord]:
     """Run ``grok --version``, match compatibility, return capabilities + release."""
+    # Before looking for the CLI: installing it would not help on this platform.
+    assert_supported_platform(
+        sys.platform, load_grok_compatibility().floor.platforms, harness_label="grok"
+    )
     executable = resolve_kind_executable(config.kind)
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -53,15 +59,7 @@ async def probe_grok(config: HarnessConfiguration) -> tuple[HarnessCapabilities,
             stderr=asyncio.subprocess.PIPE,
         )
     except OSError as exc:
-        raise DomainError(
-            ErrorCode.INVALID_EXECUTABLE,
-            f"failed to execute grok: {exc}",
-            details={
-                "reason": "spawn_failed",
-                "kind": config.kind.value,
-                "executable": str(executable),
-            },
-        ) from exc
+        raise spawn_failed(config.kind, executable, exc) from exc
     stdout_b, stderr_b = await proc.communicate()
     if proc.returncode not in (0, None):
         raise DomainError(
@@ -78,7 +76,7 @@ async def probe_grok(config: HarnessConfiguration) -> tuple[HarnessCapabilities,
         await run_model_command(
             executable,
             "models",
-            provider="Grok",
+            kind=config.kind,
             working_directory=config.working_directory,
         )
     )

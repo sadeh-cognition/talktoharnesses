@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.errors import DomainError, public_message
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -455,3 +455,21 @@ async def test_failed_cursor_effort_discovery_is_not_cached(
 
     assert attempts == 2
     assert [model.id for model in capabilities.models] == ["auto"]
+
+
+@pytest.mark.asyncio
+async def test_an_unsupported_platform_is_named_before_a_missing_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TALKTOHARNESSES_CURSOR_EXECUTABLE", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr("tth_cursor.harness.probe.sys.platform", "darwin")
+
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_cursor(
+            HarnessConfiguration(kind=HarnessKind.CURSOR, working_directory="/tmp")
+        )
+
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "cursor is not supported on darwin; supported platforms: linux"
+    )

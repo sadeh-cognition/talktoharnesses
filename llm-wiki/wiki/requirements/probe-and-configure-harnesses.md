@@ -126,6 +126,17 @@ resolves to. A session model the CLI does not list is passed to it as is.
 
 Since 2026-11-17 a session start launches the harness twice, not three times. The proxy probes a configuration (`POST /v1/probe`) and records the launch, then creates the session (`POST /v1/sessions`), whose adapter must be probed before it starts; each probe launched the harness. The probe endpoint keeps the adapter it probed, and its capabilities, under a `probe_id` it returns (`ProbeResponse.probe_id`); the proxy's adapter that made the probe sends it back once with the session create that follows (`CreateSessionRequest.probe_id`), and the split goes on with that adapter instead of probing a new one. A probe is kept for 60 seconds and handed over once (`ProbeHandoff`, the vendored `shared/probe_handoff.py`); a create that names no probe, or one unknown, taken or expired, probes as before, and a split image that returns no probe id is sent none. A probe no create follows (readiness, a capabilities refresh) is dropped when it expires. Every probe through the endpoint launches the harness, so capability and model discovery is never served from memory. Muse's and OpenCode's own 60-second caches, which existed for this double probe, are gone: each probe through the endpoint pays its cost again, Muse's `muse --version` and throwaway `muse serve`, OpenCode's `opencode agent list` and `opencode debug config` (about a second, run together). That cost falls on background readiness probes and an explicit re-probe, which should see an edited project config at once, not on a session start, so the caches were not brought back. The change takes effect when the split images are rebuilt. An earlier version of this branch matched the session create to a remembered probe by its whole configuration through an ambient flag (`RecentProbes`, `reusing_recent_probe`), and fell back to a second probe whenever the two configurations' JSON differed.
 
+Since 2026-12-26 a probe that cannot use the harness's CLI says why. A split
+whose platform its floor does not list fails with `provider_incompatible` before
+it looks for the CLI, since installing one would not help. After that, a CLI
+that is missing, is not an executable file, or cannot be started fails with
+`invalid_executable`, and one that belongs to another user with
+`executable_owner_mismatch`. The split names the cause in `details.reason`, with
+the CLI's command and, when it named the CLI in use, the
+`TALKTOHARNESSES_<KIND>_EXECUTABLE` variable; `public_message` words the reason
+from a fixed vocabulary and never shows a path. The wording says "where the
+harness runs", because that is a sandbox or the host depending on the backend.
+
 ## Gap
 
 No gap remains against the documented floor-and-probe contract.
@@ -162,6 +173,7 @@ No gap remains against the documented floor-and-probe contract.
 - `tth-types/src/tth_types/harness.py` (`HarnessProviderInfo`, `HarnessModelInfo.provider`, `HarnessCapabilities.providers` and its provider check)
 - `tth-opencode/src/tth_opencode/harness/probe.py` (`_configured_provider_names`, `_catalog_path`, `_read_catalog_names`)
 - `tth-*/src/tth_*/harness/compatibility.py`
+- `tth-*/src/tth_*/shared/paths.py` (`resolve_kind_executable`, `spawn_failed`), `tth-*/src/tth_*/shared/compatibility.py` (`assert_supported_platform`, `reject_below_floor`), `tth-types/src/tth_types/errors.py` (`public_message`, `_EXECUTABLE_REASONS`)
 - `tth-*/src/tth_*/data/compatibility/*.json`
 - `src/talktoharnesses/django/api/routes.py`
 - `tth-types/src/tth_types/harness.py` (`HarnessServiceTierInfo`, `HarnessModelInfo.service_tiers`, `HarnessModelInfo.default_service_tier`, `HarnessCapabilities.service_tiers`, `HarnessConfiguration.service_tier`), `src/talktoharnesses/providers/effort.py` (`effective_service_tiers`, `validate_service_tier`), `src/talktoharnesses/remote/adapter.py` (`RemoteHarnessAdapter.probe`), `src/talktoharnesses/application/service.py` (`create_harness`, `_validate_switch_target`), `tth-codex/src/tth_codex/harness/probe.py` (`_service_tiers`, `_catalog_default_tier`), `tth-codex/src/tth_codex/harness/adapter.py` (`BrokerAsyncCodex.thread_start`, `thread_resume`, `CodexAdapter._offers_tier`)
@@ -181,6 +193,7 @@ No gap remains against the documented floor-and-probe contract.
 - `tth-types/tests/test_wire_contract.py` (`test_capabilities_list_every_provider_their_models_name`)
 - `tth-*/tests/harness/test_compatibility.py`
 - `tth-*/tests/runtime/test_paths.py`
+- `tth-types/tests/test_public_messages.py`, `tests/unit/django/test_api_errors.py` (`test_an_unusable_executable_is_an_actionable_409_without_its_path`), `tth-*/tests/harness/test_probe.py` (`test_an_unsupported_platform_is_named_before_a_missing_cli`), `tth-muse/tests/test_muse.py` (`test_a_cli_that_cannot_be_started_is_named`)
 - `tests/unit/django/test_api.py` (`test_create_harness_rejects_an_invalid_configuration`, case `executable-path`)
 - `tests/unit/django/test_sandbox_store.py`
 - `tests/live/test_*_sandbox_live.py` (`tests/live/test_opencode_sandbox_live.py` requires a labelled `opencode` provider)

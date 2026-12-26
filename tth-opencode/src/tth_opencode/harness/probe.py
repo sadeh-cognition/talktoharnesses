@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import cast
 
 from pydantic import TypeAdapter
-from tth_types.enums import ErrorCode
+from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.harness import (
     HarnessCapabilities,
@@ -27,12 +27,14 @@ from tth_types.harness import (
 
 from tth_opencode.harness.compatibility import (
     OpenCodeReleaseRecord,
+    load_opencode_compatibility,
     match_release,
 )
 from tth_opencode.harness.permissions import AgentRules, PermissionRule
+from tth_opencode.shared.compatibility import assert_supported_platform
 from tth_opencode.shared.effort import validate_effort
 from tth_opencode.shared.model_discovery import run_model_command
-from tth_opencode.shared.paths import resolve_directory, resolve_kind_executable
+from tth_opencode.shared.paths import resolve_directory, resolve_kind_executable, spawn_failed
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +80,10 @@ def require_advertised_mode(mode: str | None, modes: tuple[HarnessModeInfo, ...]
 async def probe_opencode(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, OpenCodeReleaseRecord, AgentRules]:
+    # Before looking for the CLI: installing it would not help on this platform.
+    assert_supported_platform(
+        sys.platform, load_opencode_compatibility().floor.platforms, harness_label="opencode"
+    )
     executable = resolve_kind_executable(config.kind)
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -87,15 +93,7 @@ async def probe_opencode(
             stderr=asyncio.subprocess.PIPE,
         )
     except OSError as exc:
-        raise DomainError(
-            ErrorCode.INVALID_EXECUTABLE,
-            f"failed to execute opencode: {exc}",
-            details={
-                "reason": "spawn_failed",
-                "kind": config.kind.value,
-                "executable": str(executable),
-            },
-        ) from exc
+        raise spawn_failed(config.kind, executable, exc) from exc
     stdout_b, stderr_b = await proc.communicate()
     if proc.returncode not in (0, None):
         raise DomainError(
@@ -120,7 +118,7 @@ async def probe_opencode(
         "models",
         "--verbose",
         "--refresh",
-        provider="OpenCode",
+        kind=config.kind,
         working_directory=config.working_directory,
     )
     models = _parse_models(output)
@@ -146,7 +144,7 @@ async def _project_metadata(executable: Path, *, working_directory: str) -> _Pro
             executable,
             "agent",
             "list",
-            provider="OpenCode",
+            kind=HarnessKind.OPENCODE,
             working_directory=working_directory,
         ),
         _configured_provider_names(executable, working_directory=working_directory),
@@ -168,7 +166,7 @@ async def _configured_provider_names(executable: Path, *, working_directory: str
             executable,
             "debug",
             "config",
-            provider="OpenCode",
+            kind=HarnessKind.OPENCODE,
             working_directory=working_directory,
         )
         config: object = json.loads(output)

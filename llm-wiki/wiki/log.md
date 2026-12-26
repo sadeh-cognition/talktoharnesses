@@ -3298,3 +3298,15 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `tests/unit/test_client.py`.
 - Pages: [Fork conversations](requirements/fork-conversations.md) and the
   [HTTP API map](maps/http-api.md).
+
+## [2026-12-26] fix | A probe says why it cannot use the harness's CLI
+
+- `invalid_executable` and `executable_owner_mismatch` name the CLI, the
+  variable that names it and the cause, without a path; `provider_incompatible`
+  names an unsupported platform or a version below the floor. Before, all of
+  them answered with a fixed phrase such as "invalid executable".
+- Splits check the platform before they look for the CLI, and Muse Code reports
+  a CLI it cannot start instead of an internal error.
+- The proxy and the split images are upgraded together: an older split sends no
+  reason, so its errors stay generic.
+- Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).
