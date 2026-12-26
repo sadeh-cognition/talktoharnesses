@@ -373,10 +373,10 @@ class ClaudeAdapter:
 
         Claude Code hands a queued message to the model after the next tool
         result. A native turn that ends first is followed by one the CLI runs
-        for the steer, which stays in the steered turn: the turn ends only once
-        the CLI reports each of its messages ended (``TurnLifecycle``). CLI
-        2.1.316 refuses a steer passed as PostToolUse hook context as a prompt
-        injection, so the steer goes in as a real user message.
+        for the steer, which stays in the steered turn (``TurnLifecycle`` decides
+        when that ends). CLI 2.1.316 refuses a steer passed as PostToolUse hook
+        context as a prompt injection, so the steer goes in as a real user
+        message.
         """
         self._require_session(session)
         if self._release is None or not self._release.capabilities.supports_steer:

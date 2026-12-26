@@ -224,6 +224,45 @@ async def test_a_result_settles_a_completed_message_its_list_leaves_out() -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["interrupted", "error", "stream failure"])
+async def test_a_message_completed_before_its_turn_ends_is_no_leftover(ending: str) -> None:
+    """The CLI never reports it again, so the next turn must not wait for it. An
+    interrupted or error result may name none of the messages it took in."""
+    lifecycle, recorder = _lifecycle()
+    turn_id = uuid4()
+    assert lifecycle.begin(turn_id, "prompt")
+    await lifecycle.on_native(_report("prompt", "started"))
+    lifecycle.add("steer")
+    await lifecycle.on_native(_report("steer", "started"))
+    await lifecycle.on_native(_report("steer", "completed"))
+    if ending == "stream failure":
+        lifecycle.fail("provider_error", "stream failed", stop=True)
+    else:
+        if ending == "interrupted":
+            lifecycle.interrupt()
+        await lifecycle.on_native(_result(is_error=True))
+    terminal = "turn_interrupted" if ending == "interrupted" else "turn_failed"
+    assert recorder.terminals() == [(terminal, turn_id)]
+    # The prompt's own end is still to come, and is all the drain waits for.
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(lifecycle.await_drain(), timeout=0.01)
+    await lifecycle.on_native(_report("prompt", "cancelled"))
+    await asyncio.wait_for(lifecycle.await_drain(), timeout=0.1)
+
+
+@pytest.mark.asyncio
+async def test_an_injected_error_result_that_names_nothing_ends_an_answered_turn() -> None:
+    lifecycle, recorder = _lifecycle()
+    turn_id = uuid4()
+    assert lifecycle.begin(turn_id, "prompt")
+    await lifecycle.on_native(_report("prompt", "started"))
+    await lifecycle.on_native(_report("prompt", "completed"))
+    await lifecycle.on_native(_result(is_error=True, origin=_NOTIFICATION))
+    assert recorder.terminals() == [("turn_failed", turn_id)]
+    await asyncio.wait_for(lifecycle.await_drain(), timeout=0.1)
+
+
+@pytest.mark.asyncio
 async def test_an_interrupt_ends_the_turn_on_its_held_result() -> None:
     lifecycle, recorder = _lifecycle()
     turn_id = await _steered_turn_with_held_result(lifecycle, recorder)

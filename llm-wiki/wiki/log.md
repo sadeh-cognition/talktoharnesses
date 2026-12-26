@@ -3320,7 +3320,10 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   instead of staying active. Checked on the bundled CLI against a local dummy
   API: normal, steered, batched, interrupted, slash-command, compacted and
   injected native turns each name every message they took in, and a prompt
-  withdrawn before it starts ends `cancelled` alone.
+  withdrawn before it starts ends `cancelled` alone. The SDK documents that an
+  interrupted or error result may name none, so the next result settles a
+  message already reported `completed` whether it names it or not; such a
+  message is never left for the next turn to wait on.
 - With the pair exact, the mode for a CLI that reports no lifecycle is gone: a
   quiet CLI is bounded by the 30 s held result and the 60 s wait for leftovers.
 - The probe accepts only the exact pair of SDK and CLI, as Codex's does;

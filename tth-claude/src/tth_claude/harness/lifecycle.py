@@ -35,27 +35,28 @@ class _HeldResult:
 
 @dataclass(slots=True)
 class _ActiveTurn:
-    """A turn's messages still owed an end, and any native result held for them.
+    """A turn's messages the CLI has not ended, and any native result held for them.
 
-    ``completed`` are those of ``commands`` a native turn has answered and
-    whose result, which comes next, is still to be read.
+    ``answered`` are those it reported completed ahead of their result, which
+    is the next one read. A message is in one of the two sets at most, so
+    ``commands`` is what an ended turn leaves to drain.
     """
 
     prompt_command: str
     commands: set[str]
-    completed: set[str] = field(default_factory=set[str])
+    answered: set[str] = field(default_factory=set[str])
     held: _HeldResult | None = None
 
     def settle(self, result: ClaudeResultMessage) -> bool:
         """Drop the messages ``result`` answers; whether it answers any.
 
-        Completed ones go too: a result lists at most 64 messages.
+        It answers the ``answered`` ones whether it names them or not: it lists
+        64 messages at most, and an interrupted or error result may list none.
         """
-        named = self.commands.intersection(result.user_message_uuids or ())
-        if named:
-            self.commands -= named | self.completed
-            self.completed.clear()
-        return bool(named)
+        settled = self.answered | self.commands.intersection(result.user_message_uuids or ())
+        self.commands -= settled
+        self.answered = set()
+        return bool(settled)
 
     def cancel_held_timer(self) -> None:
         if self.held is not None:
@@ -295,12 +296,12 @@ class TurnLifecycle:
             return
         if turn is None or command not in turn.commands:
             return
+        turn.commands.discard(command)
         if turn.held is None and report.state == "completed":
             # Answered in a native turn it did not start: that one's result follows.
-            turn.completed.add(command)
+            turn.answered.add(command)
             return
-        turn.commands.discard(command)
-        if turn.commands:
+        if turn.commands or turn.answered:
             return
         if turn.held is not None:
             self._finish_turn(turn.held.result)
