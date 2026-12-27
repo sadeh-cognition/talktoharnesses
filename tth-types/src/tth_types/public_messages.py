@@ -441,6 +441,12 @@ _TIMEOUT_REASONS: Final[dict[str, _Formatter]] = {
         "{harness} did not answer in time when it was probed; check that it runs "
         "where the harness runs"
     ),
+    TimeoutReason.START: _about_harness(
+        "{harness} did not start a session in time; check that it runs where the harness runs"
+    ),
+    TimeoutReason.RESUME: _about_harness(
+        "{harness} did not resume its session in time; check that it runs where the harness runs"
+    ),
 }
 
 

@@ -14,7 +14,7 @@ from tth_types.adapter import (
     ResumeSessionRequest,
     StartSessionRequest,
 )
-from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.enums import ErrorCode, HarnessKind, TimeoutReason
 from tth_types.errors import DomainError
 from tth_types.harness import (
     HarnessCapabilities,
@@ -29,9 +29,9 @@ from tth_harness.harness.adapter import TthHarnessAdapter
 from tth_harness.harness.compatibility import load_harness_compatibility
 from tth_harness.sessions import SessionEntry, get_session_store
 from tth_harness.shared.compatibility import compare_dotted, version_advisory
+from tth_harness.shared.deadline import in_time
 from tth_harness.shared.directories import resolve_directory
 from tth_harness.shared.policy import RuntimePolicy
-from tth_harness.shared.probe_deadline import probe_in_time
 from tth_harness.shared.probe_handoff import ProbeHandoff
 
 KIND = HarnessKind.HARNESS
@@ -124,8 +124,11 @@ _probes: ProbeHandoff[tuple[HarnessAdapter, HarnessCapabilities]] = ProbeHandoff
 async def probe(request: ProbeRequest) -> ProbeResponse:
     adapter = adapter_factory()
     _apply_redaction(adapter, request.redaction_patterns)
-    capabilities = await probe_in_time(
-        adapter, request.configuration, timeout=_policy.start_resume_timeout
+    capabilities = await in_time(
+        adapter.probe(request.configuration),
+        KIND,
+        TimeoutReason.PROBE,
+        timeout=_policy.start_resume_timeout,
     )
     require_mcp_servers_supported(request.configuration, capabilities)
     launch = _build_launch(request.configuration, capabilities, request.adapter_version)
@@ -144,8 +147,11 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
     _import_seen(adapter, request.seen_native_ids, request.seen_stream_offsets)
 
     if capabilities is None:
-        capabilities = await probe_in_time(
-            adapter, request.configuration, timeout=_policy.start_resume_timeout
+        capabilities = await in_time(
+            adapter.probe(request.configuration),
+            KIND,
+            TimeoutReason.PROBE,
+            timeout=_policy.start_resume_timeout,
         )
     require_mcp_servers_supported(request.configuration, capabilities)
     launch = _build_launch(request.configuration, capabilities, request.adapter_version)
@@ -154,7 +160,7 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
     await store.close_binding(request.conversation_id, request.binding_id)
 
     if request.mode == "start":
-        session = await asyncio.wait_for(
+        session = await in_time(
             adapter.start(
                 StartSessionRequest(
                     conversation_id=request.conversation_id,
@@ -164,6 +170,8 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
                     workspace_grant=request.workspace_grant,
                 )
             ),
+            KIND,
+            TimeoutReason.START,
             timeout=_policy.start_resume_timeout,
         )
     else:
@@ -172,7 +180,7 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
                 ErrorCode.INVALID_STATE,
                 "native_session_id is required to resume a session",
             )
-        session = await asyncio.wait_for(
+        session = await in_time(
             adapter.resume(
                 ResumeSessionRequest(
                     conversation_id=request.conversation_id,
@@ -185,6 +193,8 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
                     session_usage=request.session_usage,
                 )
             ),
+            KIND,
+            TimeoutReason.RESUME,
             timeout=_policy.start_resume_timeout,
         )
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -13,6 +12,7 @@ from tth_types.errors import incompatible
 from tth_antigravity.shared.compatibility import assert_supported_platform
 from tth_antigravity.shared.directories import resolve_directory
 from tth_antigravity.shared.paths import naming_executable, resolve_kind_executable
+from tth_antigravity.shared.process_tree import spawn_in_process_tree
 
 
 def locate_cli(kind: HarnessKind, platforms: Sequence[str]) -> Path:
@@ -33,27 +33,25 @@ async def run_cli(
 
     A command that exits with an error is ``provider_incompatible`` for
     ``reason``, which ``public_message`` words; ``None`` when the caller does
-    without the output. A cancelled call leaves no process behind.
+    without the output. A cancelled call kills the command and what it started.
     """
     cwd = (
         None
         if working_directory is None
-        else resolve_directory(working_directory, error_code=ErrorCode.WORKING_DIRECTORY_NOT_FOUND)
+        else str(
+            resolve_directory(working_directory, error_code=ErrorCode.WORKING_DIRECTORY_NOT_FOUND)
+        )
     )
     with naming_executable(kind):
-        process = await asyncio.create_subprocess_exec(
-            str(executable),
-            *args,
-            cwd=cwd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        tree = await spawn_in_process_tree(str(executable), args, cwd=cwd)
+    process = tree.process
     try:
         stdout, stderr = await process.communicate()
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
+    except BaseException:
+        tree.kill()
+        await tree.reap()
+        raise
+    tree.release()
     if process.returncode != 0:
         raise incompatible(
             kind,

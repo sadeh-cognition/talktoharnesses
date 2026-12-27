@@ -705,18 +705,6 @@ async def test_conversation_metadata_retention_and_probe_views() -> None:
     assert models == probe.capabilities.models
     assert modes == probe.capabilities.modes
 
-    class _BoomAdapter:
-        kind = HarnessKind.GROK
-
-        async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
-            del config
-            raise RuntimeError("native probe crashed")
-
-    service._registry.create = lambda kind: _BoomAdapter()  # type: ignore[method-assign, return-value]
-    with pytest.raises(DomainError) as exc:
-        await service.probe_harness("owner", h.id)
-    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-
     with pytest.raises(DomainError):
         await service.interrupt("owner", cid)
 
@@ -786,6 +774,27 @@ async def test_probe_harness_releases_adapter_after_success_and_failure() -> Non
     with pytest.raises(DomainError):
         await service.probe_harness("owner", h.id)
     assert released == ["ok", "fail"]
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_probe_failure_is_logged_and_sends_the_client_to_the_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, _p, _pub = grok_service(_now)
+    config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
+    h = await service.create_harness("owner", name="h", configuration=config)
+    cause = ValueError("the split's reply has another schema")
+
+    class _UnreadableReply(GrokProbeAdapter):
+        async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
+            raise cause
+
+    service._registry.create = lambda kind: _UnreadableReply()  # type: ignore[method-assign, return-value]
+    with pytest.raises(DomainError) as failure:
+        await service.probe_harness("owner", h.id)
+    assert failure.value.code is ErrorCode.RUNTIME_START_FAILED
+    logged = [record.exc_info for record in caplog.records if str(h.id) in record.getMessage()]
+    assert [info and info[1] for info in logged] == [cause]
 
 
 # ---------------------------------------------------------------------------

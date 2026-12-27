@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 from uuid import UUID
 
 from tth_types.process import (
@@ -253,15 +252,7 @@ class ProcessHandle:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self._tasks.clear()
-        if self._process.returncode is None:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                self._process.kill()
-        # asyncio.Process has no public pipe-close API. Closing its transport
-        # releases stdout/stderr even when a descendant still holds their writers.
-        cast(Any, self._process)._transport.close()
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(self._process.wait(), timeout=1.0)
-        self._tree.close()
+        await self._tree.reap()
         self._publish_exit(self._process.returncode)
 
     def _publish_exit(self, code: int | None) -> None:

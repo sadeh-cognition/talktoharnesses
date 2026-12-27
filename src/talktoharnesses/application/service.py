@@ -477,8 +477,10 @@ class TalkToHarnessesService:
         except DomainError:
             raise
         except Exception as exc:
+            # The client is sent to the server's log, so the cause has to be there.
+            logger.exception("harness probe failed harness=%s", harness_id)
             raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
+                ErrorCode.RUNTIME_START_FAILED,
                 "harness probe failed",
                 details={"harness_id": str(harness_id)},
             ) from exc

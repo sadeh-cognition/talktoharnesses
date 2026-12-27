@@ -3374,3 +3374,19 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
   [Split services](decisions/split-services.md) and
   [Development guidelines](operations/development-guidelines.md).
+
+## [2026-12-27] fix | A hanging start is named, and a hanging CLI ends with its children
+
+- A session that does not start or resume within the split's start timeout is
+  `runtime_timeout` with reason `start` or `resume` and names the harness, as a probe
+  already did. `shared/deadline.py` (`in_time`) replaces `shared/probe_deadline.py` in
+  every split, and `tests/test_deadline.py` its required test.
+- `run_cli` starts a CLI in a process tree of its own and ends the whole tree when it is
+  cancelled. It killed only the process it had started, so the child of a launcher held
+  up a probe past its timeout. `ProcessTree.reap` now also ends a supervised process.
+- An unexpected probe failure is `runtime_start_failed` instead of
+  `provider_incompatible`, and the proxy logs its cause.
+- From strict review round 10 of `fix/actionable-runtime-probe-errors`.
+- Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Split services](decisions/split-services.md) and
+  [Development guidelines](operations/development-guidelines.md).

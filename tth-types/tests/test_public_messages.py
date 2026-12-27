@@ -84,12 +84,24 @@ def test_every_reason_has_its_wording() -> None:
     assert set(_TIMEOUT_REASONS) == set(TimeoutReason)
 
 
-def test_only_a_timeout_that_says_what_took_too_long_is_explained() -> None:
-    details = {"kind": "prime_agent", "reason": TimeoutReason.PROBE}
+@pytest.mark.parametrize(
+    ("reason", "what"),
+    [
+        (TimeoutReason.PROBE, "answer in time when it was probed"),
+        (TimeoutReason.START, "start a session in time"),
+        (TimeoutReason.RESUME, "resume its session in time"),
+    ],
+)
+def test_a_timeout_that_says_what_took_too_long_is_explained(
+    reason: TimeoutReason, what: str
+) -> None:
+    details = {"kind": "prime_agent", "reason": reason}
     assert public_message(ErrorCode.RUNTIME_TIMEOUT, details=details) == (
-        "Prime Agent did not answer in time when it was probed; "
-        "check that it runs where the harness runs"
+        f"Prime Agent did not {what}; check that it runs where the harness runs"
     )
+
+
+def test_a_timeout_that_does_not_say_keeps_the_fixed_message() -> None:
     for other in ({"kind": "prime_agent"}, {"conversation_id": "1"}):
         assert public_message(ErrorCode.RUNTIME_TIMEOUT, details=other) == "runtime timeout"
 

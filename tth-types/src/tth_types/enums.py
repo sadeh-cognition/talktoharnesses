@@ -298,6 +298,8 @@ class TimeoutReason(StrEnum):
     """What took too long: ``details["reason"]`` of a ``runtime_timeout`` that says so."""
 
     PROBE = "probe"
+    START = "start"
+    RESUME = "resume"
 
 
 class HarnessSetting(StrEnum):

@@ -9,7 +9,7 @@ import signal
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from tth_types.enums import ErrorCode, ExecutableReason
 from tth_types.errors import DomainError
@@ -20,6 +20,9 @@ from tth_harness.shared.windows_job import (
     release_job,
     terminate_job,
 )
+
+# How long a killed root may take to be reaped once its pipes are closed.
+_REAP_TIMEOUT = 1.0
 
 # What cmd.exe acts on in a batch file's arguments, quoted or not.
 _BATCH_UNSAFE = frozenset('%!^&|<>"\r\n')
@@ -96,6 +99,21 @@ class ProcessTree:
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self.process.wait(), timeout=escalation_timeout)
         self.kill()
+
+    async def reap(self) -> None:
+        """Wait for the killed root and let go of its pipes and job.
+
+        A descendant that left the group, and so outlived ``kill``, may hold the
+        pipes open; asyncio would wait for it. ``asyncio.subprocess.Process`` has no
+        public way to close them, so this closes its transport.
+        """
+        if self.process.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                self.process.kill()
+        cast(Any, self.process)._transport.close()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.process.wait(), timeout=_REAP_TIMEOUT)
+        self.close()
 
     def close(self) -> None:
         """Close the Windows Job Object (killing any remaining members)."""

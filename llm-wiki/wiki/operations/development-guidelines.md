@@ -46,7 +46,7 @@ path checks, the split HTTP surface) must stay identical across splits. The
 static gate runs `python scripts/check_split_drift.py`; when you change one
 copy, re-sync the others in the same change. The check also requires every
 split to carry `tests/test_streaming_contract.py`, `tests/test_probe_handoff.py` and
-`tests/test_probe_deadline.py`.
+`tests/test_deadline.py`.
 Runtime logic the splits share is vendored this way. `tth-types` keeps wire schemas,
 the test-time streaming contract (`tth_types.stream_contract`), and only such logic
 as reads or fills those schemas and must give the same answer everywhere: the
