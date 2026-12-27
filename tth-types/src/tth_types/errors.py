@@ -38,6 +38,12 @@ _PROCESS_LIMIT_TEXTS: Final = (
 )
 
 
+def names_process_limit(text: str) -> bool:
+    """Whether ``text``, an error or what a CLI printed, tells of a refused fork or thread."""
+    lowered = text.lower()
+    return any(marker in lowered for marker in _PROCESS_LIMIT_TEXTS)
+
+
 def process_limit_reached(exc: BaseException) -> bool:
     """Whether ``exc``, or an error it was raised from, is a refused fork or thread.
 
@@ -52,19 +58,18 @@ def process_limit_reached(exc: BaseException) -> bool:
         seen.add(id(current))
         if isinstance(current, OSError) and current.errno == errno.EAGAIN:
             return True
-        text = str(current).lower()
-        if any(marker in text for marker in _PROCESS_LIMIT_TEXTS):
+        if names_process_limit(str(current)):
             return True
         current = current.__cause__ or current.__context__
     return False
 
 
-def process_limit_error(kind: HarnessKind, message: str) -> DomainError:
+def process_limit_error(kind: HarnessKind, message: str, /, **details: object) -> DomainError:
     """The error of a sandbox with no process left for ``kind``'s CLI."""
     return DomainError(
         ErrorCode.SANDBOX_UNAVAILABLE,
         message,
-        details={"kind": kind.value, "reason": "process_limit_reached"},
+        details={**details, "kind": kind.value, "reason": "process_limit_reached"},
     )
 
 

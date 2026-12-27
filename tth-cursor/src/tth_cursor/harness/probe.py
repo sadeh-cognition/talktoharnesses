@@ -39,6 +39,7 @@ from tth_cursor.harness.control import (
     initialize_cursor,
     set_cursor_config_option,
 )
+from tth_cursor.runtime.discovery import SharedDiscovery
 from tth_cursor.runtime.handle import ProcessHandle
 from tth_cursor.runtime.spec import ProcessSpec
 from tth_cursor.runtime.supervisor import ProcessSupervisor
@@ -60,14 +61,9 @@ _EffortDiscovery = tuple[
     tuple[HarnessModeInfo, ...],
 ]
 _EffortCacheKey = tuple[str, str, str, str]
-_EFFORT_CACHE: dict[
-    _EffortCacheKey,
-    _EffortDiscovery,
-] = {}
-_EFFORT_IN_FLIGHT: dict[
-    tuple[asyncio.AbstractEventLoop, _EffortCacheKey],
-    asyncio.Task[_EffortDiscovery],
-] = {}
+discoveries: SharedDiscovery[_EffortCacheKey, _EffortDiscovery] = SharedDiscovery(
+    "cursor-effort-discovery"
+)
 
 
 @dataclass(slots=True)
@@ -95,15 +91,17 @@ async def probe_cursor(
     models = _parse_models(output)
     capabilities = release.to_harness_capabilities()
     cache_key = (str(executable), release.id, config.working_directory, output)
-    cached = await _cached_model_efforts(
+    default_efforts, models, load_session, modes = await discoveries.result(
         cache_key,
-        executable,
-        config,
-        release,
-        capabilities,
-        models,
+        partial(
+            _discover_model_efforts,
+            executable=executable,
+            config=config,
+            release=release,
+            capabilities=capabilities,
+            models=models,
+        ),
     )
-    default_efforts, models, load_session, modes = cached
     capabilities = capabilities.model_copy(
         update={
             "models": models,
@@ -118,72 +116,15 @@ async def probe_cursor(
     return capabilities, release
 
 
-async def _cached_model_efforts(
-    cache_key: _EffortCacheKey,
-    executable: Path,
-    config: HarnessConfiguration,
-    release: CursorReleaseRecord,
-    capabilities: HarnessCapabilities,
-    models: tuple[HarnessModelInfo, ...],
-) -> _EffortDiscovery:
-    cached = _EFFORT_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    loop = asyncio.get_running_loop()
-    in_flight_key = (loop, cache_key)
-    task = _EFFORT_IN_FLIGHT.get(in_flight_key)
-    if task is None:
-        task = asyncio.create_task(
-            _discover_model_efforts(
-                executable,
-                config,
-                release,
-                capabilities,
-                models,
-            ),
-            name="cursor-effort-discovery",
-        )
-        _EFFORT_IN_FLIGHT[in_flight_key] = task
-        task.add_done_callback(partial(_finish_effort_discovery, cache_key, in_flight_key))
-    result = await asyncio.shield(task)
-    _EFFORT_CACHE[cache_key] = result
-    return result
-
-
-async def shutdown_discovery() -> None:
-    """End this event loop's shared discoveries and the CLIs they started."""
-    loop = asyncio.get_running_loop()
-    tasks = [task for (owner, _key), task in _EFFORT_IN_FLIGHT.items() if owner is loop]
-    for task in tasks:
-        task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-
-
-def _finish_effort_discovery(
-    cache_key: _EffortCacheKey,
-    in_flight_key: tuple[asyncio.AbstractEventLoop, _EffortCacheKey],
-    task: asyncio.Task[_EffortDiscovery],
-) -> None:
-    if _EFFORT_IN_FLIGHT.get(in_flight_key) is task:
-        del _EFFORT_IN_FLIGHT[in_flight_key]
-    if task.cancelled():
-        return
-    try:
-        result = task.result()
-    except Exception:  # noqa: BLE001 - failed discovery remains retryable
-        return
-    _EFFORT_CACHE[cache_key] = result
-
-
 async def _discover_model_efforts(
+    supervisor: ProcessSupervisor,
+    *,
     executable: Path,
     config: HarnessConfiguration,
     release: CursorReleaseRecord,
     capabilities: HarnessCapabilities,
     models: tuple[HarnessModelInfo, ...],
 ) -> _EffortDiscovery:
-    supervisor = ProcessSupervisor()
     launch = supervisor.build_launch_snapshot(
         executable_path=str(executable),
         working_directory=config.working_directory,
@@ -253,10 +194,6 @@ async def _discover_model_efforts(
             workers[0].load_session,
             modes,
         )
-    except asyncio.CancelledError:
-        # The service shuts down: also end a CLI that was still being created.
-        await supervisor.shutdown()
-        raise
     finally:
         for task in open_tasks:
             if not task.done():

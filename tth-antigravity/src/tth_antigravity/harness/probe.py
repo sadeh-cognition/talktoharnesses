@@ -6,12 +6,9 @@ import asyncio
 import contextlib
 import re
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -45,6 +42,7 @@ from tth_antigravity.harness.control import (
     supports_resume_session,
     thought_level_option,
 )
+from tth_antigravity.runtime.discovery import SharedDiscovery
 from tth_antigravity.runtime.handle import ProcessHandle
 from tth_antigravity.runtime.spec import ProcessSpec
 from tth_antigravity.runtime.supervisor import ProcessSupervisor
@@ -60,10 +58,7 @@ class _Discovery:
 
 
 _CacheKey = tuple[str, str, str]
-_CACHE: dict[_CacheKey, _Discovery] = {}
-_IN_FLIGHT: dict[tuple[asyncio.AbstractEventLoop, _CacheKey], asyncio.Task[_Discovery]] = {}
-_SUPERVISORS: dict[asyncio.AbstractEventLoop, ProcessSupervisor] = {}
-_SHUTDOWNS: dict[asyncio.AbstractEventLoop, asyncio.Task[None]] = {}
+discoveries: SharedDiscovery[_CacheKey, _Discovery] = SharedDiscovery("antigravity-model-discovery")
 _DISCOVERY_TIMEOUT = 45.0
 _CLEANUP_TIMEOUT = 2.0
 _PROCESS_CLOSE_TIMEOUT = 5.0
@@ -76,12 +71,13 @@ async def probe_antigravity(
     executable = locate_cli(config.kind, load_antigravity_compatibility().floor.platforms)
     release = match_release(await cli_version(executable, config.kind))
     capabilities = release.to_harness_capabilities()
-    discovery = await _cached_discovery(
-        (str(executable), release.id, config.working_directory),
-        executable,
-        config,
-        release,
-        capabilities,
+
+    async def discover(supervisor: ProcessSupervisor) -> _Discovery:
+        async with asyncio.timeout(_DISCOVERY_TIMEOUT):
+            return await _discover(supervisor, executable, config, release, capabilities)
+
+    discovery = await discoveries.result(
+        (str(executable), release.id, config.working_directory), discover
     )
     capabilities = capabilities.model_copy(
         update={
@@ -97,105 +93,13 @@ async def probe_antigravity(
     return capabilities, release
 
 
-async def _cached_discovery(
-    cache_key: _CacheKey,
-    executable: Path,
-    config: HarnessConfiguration,
-    release: AntigravityReleaseRecord,
-    capabilities: HarnessCapabilities,
-) -> _Discovery:
-    cached = _CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    loop = asyncio.get_running_loop()
-    shutdown = _SHUTDOWNS.get(loop)
-    if shutdown is not None and not shutdown.done():
-        raise DomainError(ErrorCode.INVALID_STATE, "discovery is shutting down")
-    in_flight_key = (loop, cache_key)
-    task = _IN_FLIGHT.get(in_flight_key)
-    if task is None:
-        task = asyncio.create_task(
-            _discover_with_deadline(executable, config, release, capabilities),
-            name="antigravity-model-discovery",
-        )
-        _IN_FLIGHT[in_flight_key] = task
-        task.add_done_callback(partial(_finish_discovery, cache_key, in_flight_key))
-    result = await asyncio.shield(task)
-    _CACHE[cache_key] = result
-    return result
-
-
-async def shutdown_discovery() -> None:
-    """The split lifespan owns and drains this event loop's shared discoveries."""
-    loop = asyncio.get_running_loop()
-    shutdown = _SHUTDOWNS.get(loop)
-    if shutdown is None:
-        shutdown = asyncio.create_task(_drain_discovery(loop), name="discovery-shutdown")
-        _SHUTDOWNS[loop] = shutdown
-    cancelled = False
-    try:
-        while not shutdown.done():
-            try:
-                await asyncio.shield(shutdown)
-            except asyncio.CancelledError:
-                cancelled = True
-        shutdown.result()
-    finally:
-        if _SHUTDOWNS.get(loop) is shutdown and shutdown.done():
-            del _SHUTDOWNS[loop]
-    if cancelled:
-        raise asyncio.CancelledError
-
-
-async def _drain_discovery(loop: asyncio.AbstractEventLoop) -> None:
-    tasks = [task for (owner, _key), task in _IN_FLIGHT.items() if owner is loop]
-    for task in tasks:
-        task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    supervisor = _SUPERVISORS.get(loop)
-    if supervisor is not None:
-        await supervisor.shutdown()
-        if _SUPERVISORS.get(loop) is supervisor:
-            del _SUPERVISORS[loop]
-
-
-async def _discover_with_deadline(
-    executable: Path,
-    config: HarnessConfiguration,
-    release: AntigravityReleaseRecord,
-    capabilities: HarnessCapabilities,
-) -> _Discovery:
-    async with asyncio.timeout(_DISCOVERY_TIMEOUT):
-        return await _discover(executable, config, release, capabilities)
-
-
-def _finish_discovery(
-    cache_key: _CacheKey,
-    in_flight_key: tuple[asyncio.AbstractEventLoop, _CacheKey],
-    task: asyncio.Task[_Discovery],
-) -> None:
-    if _IN_FLIGHT.get(in_flight_key) is task:
-        del _IN_FLIGHT[in_flight_key]
-    if task.cancelled():
-        return
-    try:
-        result = task.result()
-    except Exception:  # noqa: BLE001 - a failed discovery stays retryable
-        return
-    _CACHE[cache_key] = result
-
-
 async def _discover(
+    supervisor: ProcessSupervisor,
     executable: Path,
     config: HarnessConfiguration,
     release: AntigravityReleaseRecord,
     capabilities: HarnessCapabilities,
 ) -> _Discovery:
-    loop = asyncio.get_running_loop()
-    supervisor = _SUPERVISORS.get(loop)
-    if supervisor is None:
-        supervisor = ProcessSupervisor()
-        _SUPERVISORS[loop] = supervisor
     launch = supervisor.build_launch_snapshot(
         executable_path=str(executable),
         working_directory=config.working_directory,

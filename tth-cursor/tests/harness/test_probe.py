@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
@@ -23,6 +23,8 @@ from tth_types.public_messages import public_message
 from tests.fakes import _FakeAcpProcess
 from tth_cursor.harness import probe as probe_mod
 from tth_cursor.harness.compatibility import match_release
+from tth_cursor.runtime import discovery
+from tth_cursor.runtime.supervisor import ProcessSupervisor
 
 _CURSOR_MODES = (
     HarnessModeInfo(id="agent", label="Agent"),
@@ -60,8 +62,9 @@ def _patch_supervisor(
     *,
     later_process_type: type[_FakeAcpProcess] = _FakeAcpProcess,
     first_process_type: type[_FakeAcpProcess] = _FakeAcpProcess,
-) -> None:
-    """Replace ProcessSupervisor with one that records the fake processes it spawns.
+) -> ProcessSupervisor:
+    """Replace discovery's ProcessSupervisor with one that records the fake processes
+    it spawns, and return one.
 
     The first spawn uses ``first_process_type``; later spawns use
     ``later_process_type``.
@@ -89,13 +92,14 @@ def _patch_supervisor(
         async def shutdown(self) -> None:
             return None
 
-    monkeypatch.setattr(probe_mod, "ProcessSupervisor", _Supervisor)
+    monkeypatch.setattr(discovery, "ProcessSupervisor", _Supervisor)
+    return cast(ProcessSupervisor, _Supervisor())
 
 
 @pytest.fixture(autouse=True)
 def clear_effort_discovery_state() -> None:
-    probe_mod._EFFORT_CACHE.clear()
-    probe_mod._EFFORT_IN_FLIGHT.clear()
+    probe_mod.discoveries._results.clear()
+    probe_mod.discoveries._running.clear()
 
 
 @pytest.mark.parametrize("output", ("", "Available models", "Available models\nbad-row"))
@@ -127,18 +131,14 @@ async def test_probe_cursor_success_and_error_paths(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(probe_mod, "run_cli", models)
 
     async def efforts(
-        _executable: Path,
-        _config: HarnessConfiguration,
-        _release: object,
-        _capabilities: HarnessCapabilities,
-        catalog: tuple[HarnessModelInfo, ...],
+        _supervisor: ProcessSupervisor, *, models: tuple[HarnessModelInfo, ...], **_kwargs: object
     ) -> _Discovery:
         values = (
             HarnessEffortInfo(id="low", label="Low"),
             HarnessEffortInfo(id="medium", label="Medium"),
             HarnessEffortInfo(id="high", label="High"),
         )
-        discovered = tuple(model.model_copy(update={"efforts": values}) for model in catalog)
+        discovered = tuple(model.model_copy(update={"efforts": values}) for model in models)
         return values, discovered, True, _CURSOR_MODES
 
     monkeypatch.setattr(probe_mod, "_discover_model_efforts", efforts)
@@ -232,7 +232,7 @@ async def test_cursor_effort_discovery_is_prompt_free_and_closes_process(
         version="2026.08.04-aaa8809",
     )
 
-    _patch_supervisor(monkeypatch, capabilities, processes)
+    supervisor = _patch_supervisor(monkeypatch, capabilities, processes)
     monkeypatch.setattr(probe_mod, "_EFFORT_WORKER_COUNT", 2)
     models = (
         HarnessModelInfo(id="auto", label="Auto"),
@@ -241,14 +241,15 @@ async def test_cursor_effort_discovery_is_prompt_free_and_closes_process(
     )
 
     default_efforts, discovered, load_session, modes = await probe_mod._discover_model_efforts(
-        Path("/tmp/cursor-agent"),
-        HarnessConfiguration(
+        supervisor,
+        executable=Path("/tmp/cursor-agent"),
+        config=HarnessConfiguration(
             kind=HarnessKind.CURSOR,
             working_directory="/tmp",
         ),
-        match_release("2026.08.04-aaa8809"),
-        capabilities,
-        models,
+        release=match_release("2026.08.04-aaa8809"),
+        capabilities=capabilities,
+        models=models,
     )
 
     assert default_efforts == ()
@@ -303,18 +304,19 @@ async def test_cursor_effort_discovery_rejects_inconsistent_worker_catalogs(
             model["options"] = values[:-1]
             return options
 
-    _patch_supervisor(
+    supervisor = _patch_supervisor(
         monkeypatch, capabilities, processes, later_process_type=_DifferentCatalogProcess
     )
     monkeypatch.setattr(probe_mod, "_EFFORT_WORKER_COUNT", 2)
 
     with pytest.raises(DomainError, match="inconsistent model options"):
         await probe_mod._discover_model_efforts(
-            Path("/tmp/cursor-agent"),
-            HarnessConfiguration(kind=HarnessKind.CURSOR, working_directory="/tmp"),
-            match_release("2026.08.04-aaa8809"),
-            capabilities,
-            (
+            supervisor,
+            executable=Path("/tmp/cursor-agent"),
+            config=HarnessConfiguration(kind=HarnessKind.CURSOR, working_directory="/tmp"),
+            release=match_release("2026.08.04-aaa8809"),
+            capabilities=capabilities,
+            models=(
                 HarnessModelInfo(id="auto", label="Auto"),
                 HarnessModelInfo(id="composer-2.5", label="Composer 2.5"),
             ),
@@ -334,7 +336,7 @@ async def test_cursor_effort_discovery_closes_open_workers_when_another_fails_to
         version="2026.08.04-aaa8809",
     )
 
-    _patch_supervisor(monkeypatch, capabilities, processes)
+    supervisor = _patch_supervisor(monkeypatch, capabilities, processes)
     original_open = probe_mod._open_effort_worker
     first_opened = asyncio.Event()
     open_calls = 0
@@ -355,11 +357,12 @@ async def test_cursor_effort_discovery_closes_open_workers_when_another_fails_to
 
     with pytest.raises(OSError, match="spawn failed"):
         await probe_mod._discover_model_efforts(
-            Path("/tmp/cursor-agent"),
-            HarnessConfiguration(kind=HarnessKind.CURSOR, working_directory="/tmp"),
-            match_release("2026.08.04-aaa8809"),
-            capabilities,
-            (
+            supervisor,
+            executable=Path("/tmp/cursor-agent"),
+            config=HarnessConfiguration(kind=HarnessKind.CURSOR, working_directory="/tmp"),
+            release=match_release("2026.08.04-aaa8809"),
+            capabilities=capabilities,
+            models=(
                 HarnessModelInfo(id="auto", label="Auto"),
                 HarnessModelInfo(id="composer-2.5", label="Composer 2.5"),
             ),
@@ -400,11 +403,7 @@ async def test_cursor_effort_discovery_is_single_flight_and_survives_waiter_canc
     )
 
     async def discover(
-        _executable: Path,
-        config: HarnessConfiguration,
-        _release: object,
-        _capabilities: HarnessCapabilities,
-        _models: tuple[HarnessModelInfo, ...],
+        _supervisor: ProcessSupervisor, *, config: HarnessConfiguration, **_kwargs: object
     ) -> _Discovery:
         calls.append(config.working_directory)
         started.set()
@@ -462,11 +461,7 @@ async def test_failed_cursor_effort_discovery_is_not_cached(
     attempts = 0
 
     async def discover(
-        _executable: Path,
-        _config: HarnessConfiguration,
-        _release: object,
-        _capabilities: HarnessCapabilities,
-        models: tuple[HarnessModelInfo, ...],
+        _supervisor: ProcessSupervisor, *, models: tuple[HarnessModelInfo, ...], **_kwargs: object
     ) -> _Discovery:
         nonlocal attempts
         attempts += 1
@@ -579,12 +574,13 @@ async def test_a_hung_discovery_ends_and_the_next_probe_starts_a_new_one(
     # The probe gives up first, as it does when the split's own limit is reached.
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(probe_mod.probe_cursor(config), 0.05)
-    (discovery,) = probe_mod._EFFORT_IN_FLIGHT.values()
-    await asyncio.wait([discovery], timeout=2)
+    running = probe_mod.discoveries._running[asyncio.get_running_loop()]
+    (hung,) = running.tasks.values()
+    await asyncio.wait([hung], timeout=2)
 
-    assert isinstance(discovery.exception(), TimeoutError)
+    assert isinstance(hung.exception(), TimeoutError)
     assert processes[0].returncode is not None
-    assert not probe_mod._EFFORT_IN_FLIGHT
+    assert not running.tasks
     found, _release = await probe_mod.probe_cursor(config)
     assert len(processes) == 2
     assert found.models
@@ -615,4 +611,4 @@ async def test_shutdown_ends_a_running_discovery(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(asyncio.CancelledError):
         await probe
     assert processes[0].returncode is not None
-    assert not probe_mod._EFFORT_IN_FLIGHT
+    assert not probe_mod.discoveries._running

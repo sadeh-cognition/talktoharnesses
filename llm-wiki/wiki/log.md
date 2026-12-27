@@ -3420,3 +3420,16 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   process can be reaped between opening and reading `/proc/<pid>/stat`.
 - From strict review round 12 of `fix/actionable-runtime-probe-errors`.
 - Page: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).
+
+## [2026-12-27] fix | One shared model discovery, and a CLI out of threads is the sandbox's limit
+
+- Cursor and Antigravity share model discoveries between probes through one vendored
+  `SharedDiscovery` (`runtime/discovery.py`). Each had its own copy of that logic, which
+  the drift check did not compare, and Cursor's still took new discoveries while the
+  split shut down.
+- A CLI that starts and then fails because the sandbox has no process left for one of its
+  threads is `sandbox_unavailable` with `process_limit_reached` (`names_process_limit`). It
+  read as a CLI that is not signed in or does not run.
+- From strict review round 13 of `fix/actionable-runtime-probe-errors`.
+- Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md) and
+  [Split services](decisions/split-services.md).

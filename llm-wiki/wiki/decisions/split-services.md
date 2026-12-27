@@ -42,8 +42,8 @@ The monolith was split at the `HarnessAdapter` seam in commit `4764402`.
   requires each split's `tests/test_streaming_contract.py`,
   `tests/test_probe_handoff.py` and `tests/test_deadline.py`, so a new split cannot leave them out;
   `tests/test_streamed_text.py` is vendored like the other shared tests, and
-  `shared/streamed_text.py`, `shared/probe_handoff.py`, `shared/deadline.py` and (in the ACP splits)
-  `acp/text_streams.py` are shared modules. tth-types also holds
+  `shared/streamed_text.py`, `shared/probe_handoff.py`, `shared/deadline.py`, (in the ACP splits)
+  `acp/text_streams.py` and (in Cursor and Antigravity) `runtime/discovery.py` are shared modules. tth-types also holds
   `stream_contract`, a test-time definition of the streaming contract the
   splits' tests check, which no service imports, and the logic that reads or
   fills its schemas and must give one answer everywhere: `turn_model`,

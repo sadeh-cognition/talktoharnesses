@@ -10,7 +10,7 @@ from tth_types.harness import HarnessCapabilities, VersionAdvisory
 
 from tth_antigravity.harness.adapter import AntigravityAdapter
 from tth_antigravity.harness.compatibility import load_antigravity_compatibility
-from tth_antigravity.harness.probe import shutdown_discovery
+from tth_antigravity.harness.probe import discoveries
 from tth_antigravity.shared.compatibility import compare_dotted, version_advisory
 
 KIND = HarnessKind.ANTIGRAVITY
@@ -31,4 +31,4 @@ def advisory(capabilities: HarnessCapabilities) -> VersionAdvisory:
     )
 
 
-extra_shutdown: Callable[[], Awaitable[None]] | None = shutdown_discovery
+extra_shutdown: Callable[[], Awaitable[None]] | None = discoveries.shutdown

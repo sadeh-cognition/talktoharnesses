@@ -10,7 +10,7 @@ from tth_types.harness import HarnessCapabilities, VersionAdvisory
 
 from tth_cursor.harness.adapter import CursorAdapter
 from tth_cursor.harness.compatibility import comparable_probe_version, load_cursor_compatibility
-from tth_cursor.harness.probe import shutdown_discovery
+from tth_cursor.harness.probe import discoveries
 from tth_cursor.shared.compatibility import compare_cursor_date, version_advisory
 
 KIND = HarnessKind.CURSOR
@@ -31,4 +31,4 @@ def advisory(capabilities: HarnessCapabilities) -> VersionAdvisory:
     )
 
 
-extra_shutdown: Callable[[], Awaitable[None]] | None = shutdown_discovery
+extra_shutdown: Callable[[], Awaitable[None]] | None = discoveries.shutdown

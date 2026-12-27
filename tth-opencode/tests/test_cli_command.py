@@ -61,6 +61,24 @@ async def test_a_cli_command_maps_launch_and_command_failures(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in CLI is a shell script")
+async def test_a_cli_that_runs_out_of_processes_is_not_called_broken(tmp_path: Path) -> None:
+    """The CLI starts, and the sandbox then refuses it a thread."""
+    cli = tmp_path / "cli"
+    cli.write_text(
+        "#!/bin/sh\n"
+        "echo 'failed to spawn thread: Resource temporarily unavailable (os error 11)' >&2\n"
+        "exit 101\n"
+    )
+    cli.chmod(0o755)
+    with pytest.raises(DomainError) as exc:
+        await cli_command.cli_version(cli, HarnessKind.OPENCODE)
+    assert exc.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+    assert exc.value.details["reason"] == "process_limit_reached"
+    assert exc.value.details["returncode"] == 101
+
+
+@pytest.mark.asyncio
 async def test_a_cli_command_preserves_missing_working_directory(
     tmp_path: Path,
 ) -> None:
