@@ -899,6 +899,23 @@ class AsyncTalkToHarnessesClient:
         )
         return self._parse_model(ConversationSnapshot, response)
 
+    async def rename_conversation(
+        self,
+        conversation_id: UUID,
+        *,
+        title: str | None,
+        timeout: _Timeout = _UNSET,
+    ) -> ConversationSnapshot:
+        """Give the conversation a title, or with None take it away again."""
+        response = await self._request(
+            "PUT",
+            f"conversations/{conversation_id}/title",
+            accepted=200,
+            json={"title": title},
+            timeout=timeout,
+        )
+        return self._parse_model(ConversationSnapshot, response)
+
     async def pin_conversation(
         self,
         conversation_id: UUID,

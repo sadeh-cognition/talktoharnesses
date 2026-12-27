@@ -837,6 +837,12 @@ async def test_conversation_methods(handler: RecordingHandler) -> None:
         assert json.loads(handler.requests[-1].content) == {"until": until.isoformat()}
 
         handler.respond(200, snap)
+        await client.rename_conversation(_CONV_ID, title="Mine")
+        assert handler.requests[-1].method == "PUT"
+        _assert_url(handler.requests[-1], f"conversations/{_CONV_ID}/title")
+        assert json.loads(handler.requests[-1].content) == {"title": "Mine"}
+
+        handler.respond(200, snap)
         await client.set_retention_exemption(_CONV_ID, exempt=True)
         assert json.loads(handler.requests[-1].content) == {"exempt": True}
 

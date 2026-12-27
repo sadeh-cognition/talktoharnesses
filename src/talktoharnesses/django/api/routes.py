@@ -28,6 +28,7 @@ from talktoharnesses.django.api.schemas import (
     ForkConversationBody,
     ImportTranscriptBody,
     InteractionDraftBody,
+    RenameConversationBody,
     ResolveInteractionBody,
     RetentionExemptionBody,
     RetentionPolicyBody,
@@ -431,6 +432,15 @@ async def unarchive_conversation(
     request: HttpRequest, conversation_id: UUID
 ) -> ConversationSnapshot:
     return await get_service().unarchive_conversation(_owner(request), conversation_id)
+
+
+@router.put("/conversations/{conversation_id}/title", response=ConversationSnapshot)
+async def rename_conversation(
+    request: HttpRequest, conversation_id: UUID, body: RenameConversationBody
+) -> ConversationSnapshot:
+    return await get_service().rename_conversation(
+        _owner(request), conversation_id, title=body.title
+    )
 
 
 @router.post("/conversations/{conversation_id}/pin", response=ConversationSnapshot)

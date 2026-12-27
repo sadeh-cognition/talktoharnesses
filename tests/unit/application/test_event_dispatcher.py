@@ -8,8 +8,11 @@ from uuid import uuid4
 import pytest
 
 from talktoharnesses.application.event_dispatcher import EventOrigin, dispatch_harness_event
-from talktoharnesses.domain.enums import HarnessKind
+from talktoharnesses.domain.enums import ErrorCode, HarnessKind
+from talktoharnesses.domain.errors import DomainError
 from talktoharnesses.domain.events import (
+    ConversationRenamedPayload,
+    ConversationTitleUpdatedPayload,
     CostUpdatedPayload,
     HarnessEvent,
     ProviderWarningPayload,
@@ -22,7 +25,12 @@ from talktoharnesses.domain.models import (
     SessionUsageTotals,
     SplitStreamCursor,
 )
-from talktoharnesses.domain.transitions import new_conversation_state, start_turn, submit_turn
+from talktoharnesses.domain.transitions import (
+    new_conversation_state,
+    rename_conversation,
+    start_turn,
+    submit_turn,
+)
 
 
 @pytest.mark.parametrize(
@@ -112,3 +120,29 @@ def test_dispatch_folds_active_turn_usage_and_cost_into_binding_on_terminal() ->
         cost="0.0125",
         currency="USD",
     )
+
+
+def test_dispatch_applies_native_title_and_rejects_manual_rename_event() -> None:
+    now = datetime(2026, 8, 21, tzinfo=UTC)
+    state = rename_conversation(
+        new_conversation_state(owner_id="owner", now=now),
+        title="Manual",
+        now=now,
+    ).state
+
+    native = dispatch_harness_event(
+        state,
+        ConversationTitleUpdatedPayload(title_native="Native"),
+        now=now,
+    )
+    assert native.state.conversation.title_native == "Native"
+    assert native.state.conversation.title_manual == "Manual"
+    assert native.state.conversation.display_title == "Manual"
+
+    with pytest.raises(DomainError) as exc_info:
+        dispatch_harness_event(
+            native.state,
+            ConversationRenamedPayload(title_manual="Spoofed"),
+            now=now,
+        )
+    assert exc_info.value.code is ErrorCode.UNSUPPORTED_NATIVE_EVENT

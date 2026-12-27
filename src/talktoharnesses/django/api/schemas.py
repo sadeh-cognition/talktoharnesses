@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Self
+from typing import Annotated, Any, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from tth_types.harness import (
     ISOLATION_KEY_DESCRIPTION,
     IsolationKey,
@@ -167,6 +167,16 @@ class ForkConversationBody(BaseModel):
     through_turn_id: UUID | None = None
     # Whose standing approval rules apply in the fork (``SubjectRuleScope``).
     approval_subject: str | None = Field(default=None, min_length=1, max_length=255)
+
+
+class RenameConversationBody(BaseModel):
+    model_config = _REQUEST
+
+    # Null takes a given title away again.
+    title: (
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+        | None
+    )
 
 
 class SnoozeBody(BaseModel):
