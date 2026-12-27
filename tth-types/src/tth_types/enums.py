@@ -291,6 +291,7 @@ class IncompatibleReason(StrEnum):
     NO_MODEL = "no_model"
     MODEL_WITHOUT_PROVIDER = "model_without_provider"
     MCP_SERVERS_UNSUPPORTED = "mcp_servers_unsupported"
+    MCP_SERVER_UNREACHABLE = "mcp_server_unreachable"
     NOT_PROBED = "not_probed"
 
 

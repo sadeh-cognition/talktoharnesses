@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
 from tth_types.errors import DomainError
 from tth_types.harness import (
     HarnessCapabilities,
@@ -18,6 +18,7 @@ from tth_types.offered_settings import (
     effective_efforts,
     effective_service_tiers,
     selected_mode,
+    split_provider_model,
     validate_effort,
     validate_mode,
     validate_model,
@@ -206,3 +207,22 @@ def test_a_model_is_refused_by_the_id_the_harness_would_list_it_under() -> None:
     with pytest.raises(DomainError) as exc:
         validate_model(configuration.model_copy(update={"model": "gpt-5[fast=true]"}), capabilities)
     assert (exc.value.details["setting"], exc.value.details["value"]) == ("model", "gpt-5")
+
+
+def test_a_model_is_split_at_its_first_slash() -> None:
+    assert split_provider_model(HarnessKind.OPENCODE, "openrouter/anthropic/claude") == (
+        "openrouter",
+        "anthropic/claude",
+    )
+
+
+@pytest.mark.parametrize("model", ["", "gpt-5", "/gpt-5", "openai/"])
+def test_a_model_without_its_provider_is_refused(model: str) -> None:
+    with pytest.raises(DomainError) as exc:
+        split_provider_model(HarnessKind.PRIME_AGENT, model)
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert exc.value.details == {
+        "kind": "prime_agent",
+        "reason": IncompatibleReason.MODEL_WITHOUT_PROVIDER,
+        "model": model,
+    }

@@ -13,7 +13,6 @@ from uuid import UUID
 from tth_types.harness import HarnessConfiguration
 
 from talktoharnesses.application.persistence import Persistence
-from talktoharnesses.domain.enums import ErrorCode
 from talktoharnesses.domain.errors import DomainError
 from talktoharnesses.domain.models import HarnessProjection
 from talktoharnesses.providers.adapter import HarnessAdapter
@@ -110,10 +109,7 @@ class ReadinessProbeMonitor:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.warning(
-                    "readiness probe refresh failed code=%s",
-                    ErrorCode.PROVIDER_INCOMPATIBLE.value,
-                )
+                logger.exception("readiness probe refresh failed")
                 refreshed = False
 
     async def _sleep_until_refresh_due(self) -> None:
@@ -192,10 +188,7 @@ class ReadinessProbeMonitor:
             logger.warning("readiness probe failed code=%s", exc.code.value)
             return False
         except Exception:
-            logger.warning(
-                "readiness probe failed code=%s",
-                ErrorCode.PROVIDER_INCOMPATIBLE.value,
-            )
+            logger.exception("readiness probe failed harness=%s", harness.id)
             return False
         finally:
             if adapter is not None:

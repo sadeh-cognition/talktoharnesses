@@ -158,12 +158,15 @@ A value the harness offers but not together with another setting, such as a Clau
 mode with yolo, names both. `tth-harness` says when the provider relay does not
 answer, when no provider is configured to supply a model, and when a model does
 not name a provider it knows; OpenCode and Prime Agent say so too when a turn's model names no provider. A harness that supports no MCP servers
-says to remove them, and a switch to a harness without a successful probe says to probe it
-first. A probe that does not end within the split's start timeout, as when the CLI hangs,
+says to remove them, an MCP server OpenCode cannot connect to is named, and a switch to a
+harness without a successful probe says to probe it first. A probe that does not end within the split's start timeout, as when the CLI hangs,
 is `runtime_timeout` with reason `probe` and names the harness, and so is a session that
 does not start or resume within it, with reason `start` or `resume` (`in_time`, the
 vendored `shared/deadline.py`); before 2026-12-27 they read "protocol error". The timeout
-also ends what a hanging CLI started itself (`ProcessTree.reap`). A probe that fails in a
+also ends what a hanging CLI started itself (`ProcessTree.reap`). The client's
+`probe_harness` waits longer than the proxy does for the sandbox and the split together
+(`PROBE_TIMEOUT_SECONDS`), so the split's message reaches it; before 2026-12-27 it gave up
+after 30 seconds with none. A probe that fails in a
 way nothing foresaw, such as a split's reply the proxy cannot read, is
 `runtime_start_failed`, which points to the server's log, where its cause is. Messages
 call a harness by the name people know it by, such as "Prime Agent". A failed sign-in names the harness. A model or agent list the split cannot parse still reads "provider incompatible". A

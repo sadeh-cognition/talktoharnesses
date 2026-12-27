@@ -72,16 +72,3 @@ async def fetch_configured_providers(
         if provider is not None:
             providers.append(provider)
     return providers
-
-
-def split_provider_model(model: str) -> tuple[str, str]:
-    """Split ``'<provider>/<model_id>'`` into ``(provider_id, raw_model_id)``."""
-    provider_id, sep, raw_model = model.partition("/")
-    if not sep or not provider_id or not raw_model:
-        raise incompatible(
-            HarnessKind.HARNESS,
-            IncompatibleReason.MODEL_WITHOUT_PROVIDER,
-            f"tth-harness model {model!r} must have the form '<provider>/<model>'",
-            model=model,
-        )
-    return provider_id, raw_model

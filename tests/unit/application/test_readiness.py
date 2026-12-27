@@ -202,6 +202,29 @@ async def test_notify_success_and_db_fallback_respect_freshness_window() -> None
 
 
 @pytest.mark.asyncio
+async def test_an_unexpected_probe_failure_is_logged_with_its_cause(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = _Clock(datetime(2026, 8, 9, 12, 0, 0, tzinfo=UTC))
+    persistence = MemoryPersistence()
+    harness = _harness()
+    await persistence.create_harness(harness)
+    cause = ValueError("the split's reply has another schema")
+
+    class _UnreadableReply(_OkAdapter):
+        async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
+            raise cause
+
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.GROK, lambda: _UnreadableReply())  # type: ignore[arg-type, return-value]
+    monitor = ReadinessProbeMonitor(persistence, registry, clock)
+    await monitor.start()
+    await monitor.shutdown()
+    logged = [r.exc_info for r in caplog.records if str(harness.id) in r.getMessage()]
+    assert [info and info[1] for info in logged] == [cause]
+
+
+@pytest.mark.asyncio
 async def test_refresh_retries_remaining_after_preferred_fails() -> None:
     clock = _Clock(datetime(2026, 8, 9, 12, 0, 0, tzinfo=UTC))
     persistence = MemoryPersistence()

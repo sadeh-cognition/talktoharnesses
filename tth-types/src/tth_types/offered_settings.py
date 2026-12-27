@@ -8,8 +8,8 @@ way, so the rule lives here, beside the capabilities it reads.
 
 from __future__ import annotations
 
-from tth_types.enums import HarnessKind, HarnessSetting
-from tth_types.errors import require_offered
+from tth_types.enums import HarnessKind, HarnessSetting, IncompatibleReason
+from tth_types.errors import incompatible, require_offered
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -37,6 +37,19 @@ def advertised_model_id(capabilities: HarnessCapabilities, model: str) -> str:
         return model
     model_id = model.partition("[")[0].strip()
     return "auto" if model_id == "default" else model_id
+
+
+def split_provider_model(kind: HarnessKind, model: str) -> tuple[str, str]:
+    """The provider and the provider's own model id that ``<provider>/<model>`` names."""
+    provider, _slash, model_id = model.partition("/")
+    if not provider or not model_id:
+        raise incompatible(
+            kind,
+            IncompatibleReason.MODEL_WITHOUT_PROVIDER,
+            f"{kind.value} model must be <provider>/<model>",
+            model=model,
+        )
+    return provider, model_id
 
 
 def _advertised_model(

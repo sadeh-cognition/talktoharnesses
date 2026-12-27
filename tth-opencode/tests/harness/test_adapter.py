@@ -969,7 +969,10 @@ async def test_mcp_attachment_on_create_and_resume(resume: bool, mcp_status: str
         else:
             with pytest.raises(DomainError, match="could not connect to MCP server") as error:
                 await operation
-            assert error.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+            message = public_message(error.value.code, details=error.value.details)
+            assert message.startswith(
+                'OpenCode could not connect to the MCP server "agentbahn_wiki"; '
+            )
             assert "secret" not in str(error.value)
             assert not any(path == "/session" for path, _ in client.posts)
         assert client.posts[0] == (

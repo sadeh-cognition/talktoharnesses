@@ -1627,6 +1627,35 @@ async def test_sse_cancellation_during_backoff() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_probe_outlasts_the_servers_own_limits(handler: RecordingHandler) -> None:
+    from talktoharnesses.client import PROBE_TIMEOUT_SECONDS
+    from talktoharnesses.remote.adapter import _UNARY_TIMEOUT
+    from talktoharnesses.remote.sandbox import SandboxConfig
+    from talktoharnesses.runtime.policy import RuntimePolicy
+
+    # The split names a harness that hangs, so each wait has to outlast the one inside it.
+    split_request = _UNARY_TIMEOUT.read
+    assert split_request is not None
+    assert RuntimePolicy().start_resume_timeout < split_request
+    sandbox_wait = SandboxConfig.model_fields["prepare_grace"].default
+    assert sandbox_wait + split_request < PROBE_TIMEOUT_SECONDS
+
+    async with _mock_client(handler) as client:
+        handler.respond(200, _probe())
+        await client.probe_harness(_HARNESS_ID)
+        assert handler.requests[-1].extensions["timeout"]["read"] == PROBE_TIMEOUT_SECONDS
+
+        handler.respond(200, _probe())
+        await client.probe_harness(_HARNESS_ID, timeout=5.0)
+        assert handler.requests[-1].extensions["timeout"]["read"] == 5.0
+
+    async with _mock_client(handler, timeout=None) as client:
+        handler.respond(200, _probe())
+        await client.probe_harness(_HARNESS_ID)
+        assert handler.requests[-1].extensions["timeout"]["read"] is None
+
+
+@pytest.mark.asyncio
 async def test_import_transcript_is_keyed_and_outlasts_the_seed(handler: RecordingHandler) -> None:
     from talktoharnesses.client import IMPORT_TIMEOUT_SECONDS
     from talktoharnesses.runtime.policy import RuntimePolicy

@@ -120,6 +120,10 @@ _COMMAND_RETRY_MIN_S = 0.1
 # default ``RuntimePolicy`` start and seed limits (370s) with room for the
 # sandbox to prepare; the client cannot import that policy without the runtime.
 IMPORT_TIMEOUT_SECONDS = 600.0
+# A probe answers only after the harness was launched and asked for its models.
+# The server names what went wrong when that takes too long, so the client has to
+# outlast it: the wait for the sandbox (60s) and the request to the split (90s).
+PROBE_TIMEOUT_SECONDS = 180.0
 
 logger = logging.getLogger(__name__)
 
@@ -272,6 +276,12 @@ class AsyncTalkToHarnessesClient:
     def _resolved_timeout(self, timeout: _Timeout) -> float | None:
         if isinstance(timeout, _UnsetType):
             return self._timeout
+        return timeout
+
+    def _timeout_of_at_least(self, seconds: float, timeout: _Timeout) -> float | None:
+        """``timeout``, or for an unset one the client's own raised to ``seconds``."""
+        if isinstance(timeout, _UnsetType):
+            return None if self._timeout is None else max(self._timeout, seconds)
         return timeout
 
     async def _command(
@@ -457,11 +467,16 @@ class AsyncTalkToHarnessesClient:
         *,
         timeout: _Timeout = _UNSET,
     ) -> HarnessProbeProjection:
+        """Launch the harness and store what it can do.
+
+        An unset ``timeout`` waits at least ``PROBE_TIMEOUT_SECONDS``, so that a
+        harness that hangs is reported by the server, which names it.
+        """
         response = await self._request(
             "POST",
             f"harnesses/{harness_id}/probe",
             accepted=200,
-            timeout=timeout,
+            timeout=self._timeout_of_at_least(PROBE_TIMEOUT_SECONDS, timeout),
         )
         return self._parse_model(HarnessProbeProjection, response)
 
@@ -787,8 +802,6 @@ class AsyncTalkToHarnessesClient:
         is given) returns the conversation the first attempt created instead
         of importing it twice; pass a stable key to make re-submissions safe.
         """
-        if isinstance(timeout, _UnsetType):
-            timeout = None if self._timeout is None else max(self._timeout, IMPORT_TIMEOUT_SECONDS)
         response = await self._request(
             "POST",
             "conversations/import",
@@ -798,7 +811,7 @@ class AsyncTalkToHarnessesClient:
                 "document": document.model_dump(mode="json"),
             },
             headers={"Idempotency-Key": idempotency_key or str(uuid4())},
-            timeout=timeout,
+            timeout=self._timeout_of_at_least(IMPORT_TIMEOUT_SECONDS, timeout),
         )
         return self._parse_model(ConversationSnapshot, response)
 
@@ -823,8 +836,6 @@ class AsyncTalkToHarnessesClient:
         is given) returns the fork the first attempt made instead of forking
         twice; pass a stable key to make re-submissions safe.
         """
-        if isinstance(timeout, _UnsetType):
-            timeout = None if self._timeout is None else max(self._timeout, IMPORT_TIMEOUT_SECONDS)
         body: dict[str, Any] = {"harness_id": str(harness_id)}
         if through_turn_id is not None:
             body["through_turn_id"] = str(through_turn_id)
@@ -836,7 +847,7 @@ class AsyncTalkToHarnessesClient:
             accepted=201,
             json=body,
             headers={"Idempotency-Key": idempotency_key or str(uuid4())},
-            timeout=timeout,
+            timeout=self._timeout_of_at_least(IMPORT_TIMEOUT_SECONDS, timeout),
         )
         return self._parse_model(ConversationSnapshot, response)
 

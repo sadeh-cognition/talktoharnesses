@@ -41,7 +41,7 @@ from tth_types.harness import (
     StructuredQuestionPayload,
     WorkspaceGrant,
 )
-from tth_types.offered_settings import selected_mode, validate_effort
+from tth_types.offered_settings import selected_mode, split_provider_model, validate_effort
 from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
 
 from tth_harness.agent.loop import repair_transcript, run_turn
@@ -54,7 +54,6 @@ from tth_harness.providers.registry import (
     build_provider,
     fetch_configured_providers,
     provider_gateway_url,
-    split_provider_model,
 )
 from tth_harness.shared.questions import canonical_answer_values
 
@@ -410,7 +409,7 @@ class TthHarnessAdapter:
         return active
 
     def _resolve_provider(self, model: str) -> tuple[ModelProvider, str]:
-        provider_id, raw_model = split_provider_model(model)
+        provider_id, raw_model = split_provider_model(HarnessKind.HARNESS, model)
         provider = build_provider(provider_id, self._base_url())
         if provider is None:
             raise unsupported_setting(

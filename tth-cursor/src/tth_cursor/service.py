@@ -182,16 +182,24 @@ def _advisory(capabilities: HarnessCapabilities) -> VersionAdvisory:
 _probes: ProbeHandoff[tuple[HarnessAdapter, HarnessCapabilities]] = ProbeHandoff()
 
 
-async def probe(request: ProbeRequest) -> ProbeResponse:
-    adapter = adapter_factory()
-    _apply_redaction(adapter, request.redaction_patterns)
+async def _probe_adapter(
+    adapter: HarnessAdapter, configuration: HarnessConfiguration
+) -> HarnessCapabilities:
+    """What the harness can do, once it answered in time and takes the configured MCP servers."""
     capabilities = await in_time(
-        adapter.probe(request.configuration),
+        adapter.probe(configuration),
         KIND,
         TimeoutReason.PROBE,
         timeout=_policy.start_resume_timeout,
     )
-    require_mcp_servers_supported(request.configuration, capabilities)
+    require_mcp_servers_supported(configuration, capabilities)
+    return capabilities
+
+
+async def probe(request: ProbeRequest) -> ProbeResponse:
+    adapter = adapter_factory()
+    _apply_redaction(adapter, request.redaction_patterns)
+    capabilities = await _probe_adapter(adapter, request.configuration)
     process_bound = callable(getattr(adapter, "build_argv", None))
     launch = _build_launch(
         request.configuration,
@@ -287,13 +295,7 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
     _import_seen(adapter, request.seen_native_ids, request.seen_stream_offsets)
 
     if capabilities is None:
-        capabilities = await in_time(
-            adapter.probe(request.configuration),
-            KIND,
-            TimeoutReason.PROBE,
-            timeout=_policy.start_resume_timeout,
-        )
-    require_mcp_servers_supported(request.configuration, capabilities)
+        capabilities = await _probe_adapter(adapter, request.configuration)
     argv = _build_argv(adapter, request.configuration)
     environment = _build_environment(adapter, request.configuration) if argv is not None else {}
     launch = _build_launch(

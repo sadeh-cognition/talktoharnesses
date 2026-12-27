@@ -17,8 +17,8 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting, IncompatibleReason
-from tth_types.errors import DomainError, incompatible, require_offered
+from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting
+from tth_types.errors import DomainError, require_offered
 from tth_types.events import HarnessEvent
 from tth_types.harness import (
     HarnessCapabilities,
@@ -26,7 +26,7 @@ from tth_types.harness import (
     InteractionAnswer,
 )
 from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
-from tth_types.offered_settings import selected_mode
+from tth_types.offered_settings import selected_mode, split_provider_model
 from tth_types.turn_model import TurnModels
 
 from tth_prime_agent.acp.framing import FrameDecodeError, iter_json_frames
@@ -212,7 +212,7 @@ class PrimeAgentAdapter:
             raise
 
     async def _set_model(self, model: str) -> None:
-        provider, model_id = self._split_model(model)
+        provider, model_id = split_provider_model(HarnessKind.PRIME_AGENT, model)
         try:
             await self._request("set_model", provider=provider, modelId=model_id)
         except DomainError as exc:
@@ -463,15 +463,3 @@ class PrimeAgentAdapter:
                 "prime agent state missing persisted sessionFile",
             )
         return session_file
-
-    @staticmethod
-    def _split_model(model: str) -> tuple[str, str]:
-        provider, _slash, model_id = model.partition("/")
-        if not provider or not model_id:
-            raise incompatible(
-                HarnessKind.PRIME_AGENT,
-                IncompatibleReason.MODEL_WITHOUT_PROVIDER,
-                "prime agent per-turn model must be provider/model",
-                model=model,
-            )
-        return provider, model_id

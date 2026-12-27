@@ -219,6 +219,24 @@ def test_an_incompatible_error_always_carries_its_harness_and_reason() -> None:
     assert public_message(unexplained.code, details=unexplained.details) == "provider incompatible"
 
 
+@pytest.mark.parametrize(
+    ("server", "named"),
+    [("docs_v2", 'the MCP server "docs_v2"'), ("sk-live; rm -rf", "an MCP server")],
+)
+def test_an_mcp_server_that_cannot_be_reached_is_named(server: str, named: str) -> None:
+    error = incompatible(
+        HarnessKind.OPENCODE,
+        IncompatibleReason.MCP_SERVER_UNREACHABLE,
+        "not connected",
+        server=server,
+        status="needs_auth",
+    )
+    assert public_message(error.code, details=error.details) == (
+        f"OpenCode could not connect to {named}; check its URL and credentials, and that "
+        "it can be reached from where the harness runs"
+    )
+
+
 def test_failed_model_discovery_names_the_cli_and_the_fix() -> None:
     assert public_message(
         ErrorCode.PROVIDER_INCOMPATIBLE,

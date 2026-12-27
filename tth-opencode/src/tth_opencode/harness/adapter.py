@@ -31,7 +31,7 @@ from tth_types.harness import (
     InteractionAnswer,
 )
 from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
-from tth_types.offered_settings import selected_mode, validate_mode
+from tth_types.offered_settings import selected_mode, split_provider_model, validate_mode
 
 from tth_opencode.harness.argv import build_opencode_argv
 from tth_opencode.harness.compatibility import (
@@ -90,14 +90,7 @@ def _allocate_loopback_port() -> int:
 
 def _opencode_model_ref(model: str) -> dict[str, str]:
     """Map `provider/model` strings to OpenCode's prompt_async model object."""
-    provider_id, _slash, model_id = model.partition("/")
-    if not provider_id or not model_id:
-        raise incompatible(
-            HarnessKind.OPENCODE,
-            IncompatibleReason.MODEL_WITHOUT_PROVIDER,
-            "opencode model must be providerID/modelID",
-            model=model,
-        )
+    provider_id, model_id = split_provider_model(HarnessKind.OPENCODE, model)
     return {"providerID": provider_id, "modelID": model_id}
 
 
@@ -494,10 +487,12 @@ class OpenCodeAdapter:
             self._raise_http(response, "POST /mcp")
             status = _mapping(_mapping(response.json()).get(server.name)).get("status")
             if status != "connected":
-                raise DomainError(
-                    ErrorCode.PROVIDER_INCOMPATIBLE,
+                raise incompatible(
+                    HarnessKind.OPENCODE,
+                    IncompatibleReason.MCP_SERVER_UNREACHABLE,
                     f"OpenCode could not connect to MCP server {server.name!r}",
-                    details={"server": server.name, "status": status},
+                    server=server.name,
+                    status=status,
                 )
 
     async def _wait_healthy(self) -> None:

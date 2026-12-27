@@ -89,6 +89,8 @@ _HARNESS_NAMES: Final[dict[str, str]] = {
 _SAFE_VARIABLE = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")
 # A CLI's command or a package's name.
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# A configured MCP server's name, as ``HarnessMcpServer`` limits it.
+_SAFE_MCP_SERVER = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # A configured model, mode, effort or tier, such as ``gpt-5[fast=true]``.
 _SAFE_SETTING_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/@\[\]=,+-]{0,127}")
 _SETTINGS: Final = frozenset(HarnessSetting)
@@ -376,6 +378,15 @@ def _setting_message(details: Mapping[str, Any]) -> str | None:
     return f"{message}; choose one of: {', '.join(supported)}{other_model}"
 
 
+def _mcp_server_message(details: Mapping[str, Any]) -> str:
+    server = _safe(_SAFE_MCP_SERVER, details.get("server"))
+    named = f'the MCP server "{server}"' if server else "an MCP server"
+    return (
+        f"{_harness_name(details)} could not connect to {named}; check its URL and "
+        "credentials, and that it can be reached from where the harness runs"
+    )
+
+
 def _about_harness(template: str) -> _Formatter:
     return lambda details: template.format(harness=_harness_name(details))
 
@@ -430,6 +441,7 @@ _INCOMPATIBLE_REASONS: Final[dict[str, _Formatter]] = {
     IncompatibleReason.MCP_SERVERS_UNSUPPORTED: _about_harness(
         "{harness} does not support MCP servers; remove them from the harness configuration"
     ),
+    IncompatibleReason.MCP_SERVER_UNREACHABLE: _mcp_server_message,
     IncompatibleReason.NOT_PROBED: _about_harness(
         "this {harness} harness has no successful probe yet; probe it before switching to it"
     ),

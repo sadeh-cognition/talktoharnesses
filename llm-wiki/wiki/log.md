@@ -3390,3 +3390,19 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
   [Split services](decisions/split-services.md) and
   [Development guidelines](operations/development-guidelines.md).
+
+## [2026-12-27] fix | The client waits for a probe's answer, and an unreachable MCP server is named
+
+- `AsyncTalkToHarnessesClient.probe_harness` waits at least `PROBE_TIMEOUT_SECONDS` (180)
+  when no timeout is given. It gave up after 30 seconds, before the split's 60-second limit
+  could name the harness that hangs.
+- An MCP server OpenCode cannot connect to is `provider_incompatible` with reason
+  `mcp_server_unreachable` and its name, instead of reading "provider incompatible".
+- `tth_types.offered_settings.split_provider_model` replaces the copies OpenCode, Prime
+  Agent and `tth-harness` had of the `<provider>/<model>` rule.
+- Each split's `service.py` probes through one `_probe_adapter`, which holds the deadline
+  and the MCP check.
+- The readiness monitor logs the cause of an unexpected probe failure instead of
+  `provider_incompatible`.
+- From strict review round 11 of `fix/actionable-runtime-probe-errors`.
+- Page: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).
