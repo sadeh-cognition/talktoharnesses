@@ -45,42 +45,22 @@ def test_provider_authentication_failure_has_safe_actionable_message(reason: str
     assert json.loads(response.content) == {
         "code": "provider_incompatible",
         "message": (
-            "harness authentication failed; refresh the provider credentials on the TTH host"
+            "authentication of this harness failed; refresh the provider credentials on the "
+            "TalkToHarnesses host"
         ),
     }
 
 
-def test_provider_version_mismatch_includes_safe_versions() -> None:
+def test_a_version_below_the_floor_does_not_echo_untrusted_values() -> None:
     response = domain_error_response(
         DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
-            "unknown grok release",
+            "grok release is below the compatibility floor",
             details={
-                "provider": "Grok",
-                "installed_version": "1.0.3 (1a29d5bc12) [stable]",
-                "supported_versions": ["1.0.0 (3cd0d0cbce) [stable]"],
-            },
-        )
-    )
-
-    assert json.loads(response.content) == {
-        "code": ErrorCode.PROVIDER_INCOMPATIBLE.value,
-        "message": (
-            "Grok version 1.0.3 (1a29d5bc12) [stable] is incompatible; "
-            "supported versions: 1.0.0 (3cd0d0cbce) [stable]"
-        ),
-    }
-
-
-def test_provider_version_mismatch_does_not_echo_untrusted_values() -> None:
-    response = domain_error_response(
-        DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "unknown release",
-            details={
-                "provider": "Grok",
-                "installed_version": "1.0.3; SECRET_TOKEN=sk-live",
-                "supported_versions": ["1.0.0"],
+                "reason": "below_floor",
+                "kind": "grok",
+                "probed_version": "1.0.3; SECRET_TOKEN=sk-live",
+                "floor_version": "1.0.0",
             },
         )
     )
@@ -143,3 +123,56 @@ def test_internal_worker_lease_error_is_not_a_retryable_503() -> None:
     )
     assert response.status_code == 409
     assert "Retry-After" not in response
+
+
+@pytest.mark.parametrize(
+    ("code", "reason", "expected"),
+    [
+        (ErrorCode.INVALID_EXECUTABLE, "not_found", "was not found where the harness runs"),
+        (ErrorCode.EXECUTABLE_OWNER_MISMATCH, "owner_mismatch", "belongs to another user"),
+    ],
+)
+def test_an_unusable_executable_is_an_actionable_409_without_its_path(
+    code: ErrorCode, reason: str, expected: str
+) -> None:
+    path = r"C:\Users\alice\missing\agy.exe"
+    response = domain_error_response(
+        DomainError(
+            code,
+            f"cannot use {path}",
+            details={
+                "reason": reason,
+                "kind": "antigravity",
+                "executable": "agy",
+                "variable": "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE",
+                "variable_set": True,
+                "path": path,
+            },
+        )
+    )
+    body = json.loads(response.content)
+    assert response.status_code == 409
+    assert body["code"] == code.value
+    assert expected in body["message"]
+    assert "TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE" in body["message"]
+    assert "alice" not in body["message"]
+
+
+def test_an_unsupported_platform_is_a_409_naming_the_supported_ones() -> None:
+    response = domain_error_response(
+        DomainError(
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            "antigravity release not supported on this platform",
+            details={
+                "reason": "unsupported_platform",
+                "kind": "antigravity",
+                "platform": "win32",
+                "supported_platforms": ["linux"],
+            },
+        )
+    )
+    assert response.status_code == 409
+    assert json.loads(response.content) == {
+        "code": "provider_incompatible",
+        "message": "Antigravity is not supported on win32; supported platforms: linux",
+    }

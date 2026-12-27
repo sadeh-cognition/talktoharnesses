@@ -246,3 +246,71 @@ class ErrorCode(StrEnum):
     NOT_FOUND = "not_found"
     PERMISSION_DENIED = "permission_denied"
     LOGIN_IN_PROGRESS = "login_in_progress"
+
+
+class ExecutableReason(StrEnum):
+    """Why a harness's CLI cannot be used: ``details["reason"]`` of an
+    ``invalid_executable`` or ``executable_owner_mismatch``."""
+
+    NOT_FOUND_ON_PATH = "not_found_on_path"
+    NOT_FOUND = "not_found"
+    CANNOT_REACH = "cannot_reach"
+    NOT_A_FILE = "not_a_file"
+    NOT_EXECUTABLE = "not_executable"
+    OWNER_MISMATCH = "owner_mismatch"
+    OWNERSHIP_UNREADABLE = "ownership_unreadable"
+    PYWIN32_MISSING = "pywin32_missing"
+    BATCH_FILE_UNSAFE_ARGS = "batch_file_unsafe_args"
+    SPAWN_FAILED = "spawn_failed"
+
+
+class DirectoryReason(StrEnum):
+    """Why a harness cannot work in a directory that exists: ``details["reason"]`` of a
+    ``working_directory_not_found`` or ``workspace_root_not_found``."""
+
+    NOT_A_DIRECTORY = "not_a_directory"
+    CANNOT_ENTER = "cannot_enter"
+
+
+class IncompatibleReason(StrEnum):
+    """What a ``provider_incompatible`` found: its ``details["reason"]``."""
+
+    AUTHENTICATION_REQUIRED = "authentication_required"
+    AUTHENTICATION_FAILED = "authentication_failed"
+    UNSUPPORTED_PLATFORM = "unsupported_platform"
+    BELOW_FLOOR = "below_floor"
+    VERSION_COMMAND_FAILED = "version_command_failed"
+    VERSION_UNREADABLE = "version_unreadable"
+    MODEL_DISCOVERY_FAILED = "model_discovery_failed"
+    AGENT_DISCOVERY_FAILED = "agent_discovery_failed"
+    SDK_MISSING = "sdk_missing"
+    SDK_VERSION_MISMATCH = "sdk_version_mismatch"
+    UNSUPPORTED_SETTING = "unsupported_setting"
+    CONFLICTING_SETTINGS = "conflicting_settings"
+    PROVIDER_RELAY_FAILED = "provider_relay_failed"
+    NO_MODEL = "no_model"
+    MODEL_WITHOUT_PROVIDER = "model_without_provider"
+    MCP_SERVERS_UNSUPPORTED = "mcp_servers_unsupported"
+    MCP_SERVER_UNREACHABLE = "mcp_server_unreachable"
+    NOT_PROBED = "not_probed"
+
+
+class TimeoutReason(StrEnum):
+    """What took too long: ``details["reason"]`` of a ``runtime_timeout`` that says so."""
+
+    PROBE = "probe"
+    START = "start"
+    RESUME = "resume"
+
+
+class HarnessSetting(StrEnum):
+    """What a refused configuration names: a ``HarnessConfiguration`` field, or a part
+    of its model, the provider before the slash or a parameter in Cursor's brackets."""
+
+    EFFORT = "effort"
+    MODE = "mode"
+    MODEL = "model"
+    MODEL_PARAMETER = "model_parameter"
+    PROVIDER = "provider"
+    SERVICE_TIER = "service_tier"
+    YOLO = "yolo"

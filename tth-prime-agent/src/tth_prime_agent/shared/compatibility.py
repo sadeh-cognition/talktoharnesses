@@ -7,8 +7,8 @@ from collections.abc import Callable, Sequence
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
+from tth_types.errors import DomainError, incompatible
 from tth_types.harness import VersionAdvisory
 
 _COMPAT = ConfigDict(extra="forbid", frozen=True)
@@ -157,24 +157,27 @@ def assert_supported_platform(
     platform: str,
     platforms: Sequence[str],
     *,
-    harness_label: str,
+    kind: HarnessKind,
 ) -> None:
     """Reject unknown or unpublished platforms."""
-    if platform not in _KNOWN_PLATFORMS:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            f"unsupported platform for {harness_label}",
-            details={"harness": harness_label, "platform": platform},
-        )
     if platform not in platforms:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            f"{harness_label} release not supported on this platform",
-            details={
-                "platform": platform,
-                "supported_platforms": list(platforms),
-            },
+        raise incompatible(
+            kind,
+            IncompatibleReason.UNSUPPORTED_PLATFORM,
+            f"{kind.value} release not supported on this platform",
+            platform=platform,
+            supported_platforms=list(platforms),
         )
+
+
+def version_unreadable(kind: HarnessKind, output: str) -> DomainError:
+    """The error of a CLI or SDK whose version is missing or in a form the split cannot read."""
+    return incompatible(
+        kind,
+        IncompatibleReason.VERSION_UNREADABLE,
+        f"missing or malformed {kind.value} version",
+        version_output=output[:200],
+    )
 
 
 def reject_below_floor(
@@ -182,22 +185,19 @@ def reject_below_floor(
     probed: str,
     floor: str,
     compare: VersionCompare,
-    harness_label: str,
+    kind: HarnessKind,
     details: dict[str, object],
 ) -> None:
     """Fail when the probed identity is older than the packaged floor."""
     versus = compare(probed, floor)
     if versus is None:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            f"malformed {harness_label} version for floor comparison",
-            details=details,
-        )
+        raise version_unreadable(kind, probed)
     if versus < 0:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            f"{harness_label} release is below the compatibility floor",
-            details={**details, "floor_version": floor, "probed_version": probed},
+        raise incompatible(
+            kind,
+            IncompatibleReason.BELOW_FLOOR,
+            f"{kind.value} release is below the compatibility floor",
+            **{**details, "floor_version": floor, "probed_version": probed},
         )
 
 
@@ -206,7 +206,7 @@ def enforce_operation(
     *,
     mode: MatrixMode,
     platforms: Sequence[str],
-    harness_label: str,
+    kind: HarnessKind,
     platform: str | None = None,
     enforce: bool = True,
 ) -> None:
@@ -216,7 +216,7 @@ def enforce_operation(
     assert_supported_platform(
         platform or sys.platform,
         platforms,
-        harness_label=harness_label,
+        kind=kind,
     )
     if mode == "create":
         return
@@ -225,15 +225,15 @@ def enforce_operation(
         return
     raise DomainError(
         ErrorCode.PROVIDER_INCOMPATIBLE,
-        f"{harness_label} does not advertise {mode}",
-        details={"harness": harness_label, "mode": mode},
+        f"{kind.value} does not advertise {mode}",
+        details={"kind": kind.value, "mode": mode},
     )
 
 
 def validate_floor_document(
     doc: FloorDocument,
     *,
-    harness_label: str,
+    kind: HarnessKind,
     compare: VersionCompare,
 ) -> None:
     """Reject malformed floors or latest_verified entries below the floor."""
@@ -241,26 +241,26 @@ def validate_floor_document(
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "compatibility floor is missing a version",
-            details={"harness": harness_label},
+            details={"kind": kind.value},
         )
     if compare(doc.floor.version, doc.floor.version) is None:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "compatibility floor version is malformed",
-            details={"harness": harness_label, "floor_version": doc.floor.version},
+            details={"kind": kind.value, "floor_version": doc.floor.version},
         )
     if not doc.floor.platforms:
         raise DomainError(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "compatibility floor requires at least one platform",
-            details={"harness": harness_label},
+            details={"kind": kind.value},
         )
     for platform in doc.floor.platforms:
         if platform not in _KNOWN_PLATFORMS:
             raise DomainError(
                 ErrorCode.PROVIDER_INCOMPATIBLE,
                 "unsupported platform in compatibility floor",
-                details={"harness": harness_label, "platform": platform},
+                details={"kind": kind.value, "platform": platform},
             )
     latest = doc.latest_verified
     if latest is None:
@@ -271,7 +271,7 @@ def validate_floor_document(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "latest_verified is below the compatibility floor",
             details={
-                "harness": harness_label,
+                "kind": kind.value,
                 "floor_version": doc.floor.version,
                 "latest_verified": latest.version,
             },
@@ -281,7 +281,7 @@ def validate_floor_document(
             ErrorCode.PROVIDER_INCOMPATIBLE,
             "latest_verified platform is absent from the floor",
             details={
-                "harness": harness_label,
+                "kind": kind.value,
                 "platform": latest.platform,
                 "supported_platforms": list(doc.floor.platforms),
             },

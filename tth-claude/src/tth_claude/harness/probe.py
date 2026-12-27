@@ -10,8 +10,8 @@ import sys
 import urllib.request
 from typing import Any, cast
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
+from tth_types.errors import DomainError, incompatible, process_limit_error, process_limit_reached
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -19,12 +19,15 @@ from tth_types.harness import (
     HarnessModeInfo,
     HarnessModelInfo,
 )
+from tth_types.offered_settings import validate_effort
 
 from tth_claude.harness.compatibility import (
     ClaudeReleaseRecord,
+    load_claude_compatibility,
     match_release,
 )
-from tth_claude.shared.effort import validate_effort
+from tth_claude.shared.compatibility import assert_supported_platform, version_unreadable
+from tth_claude.shared.sdk import sdk_missing
 
 # The CLI names the models none of its aliases resolves to only from the
 # catalog its organization is served, and in a home it has not run in before
@@ -73,11 +76,7 @@ def _import_claude_sdk() -> Any:
     try:
         import claude_agent_sdk
     except ImportError as exc:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "claude-agent-sdk extra is not installed",
-            details={"extra": "claude"},
-        ) from exc
+        raise sdk_missing(HarnessKind.CLAUDE) from exc
     return claude_agent_sdk
 
 
@@ -87,27 +86,24 @@ def _bundled_cli_version() -> str:
 
         return str(__cli_version__)
     except Exception as exc:  # noqa: BLE001
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "unable to determine bundled Claude Code CLI version",
-        ) from exc
+        raise version_unreadable(HarnessKind.CLAUDE, f"no bundled CLI version: {exc}") from exc
 
 
 async def probe_claude(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, ClaudeReleaseRecord]:
     """Match installed SDK + CLI identity to a compatibility release."""
+    # Before importing the SDK: installing it would not help on this platform.
+    assert_supported_platform(
+        sys.platform, load_claude_compatibility().floor.platforms, kind=HarnessKind.CLAUDE
+    )
     sdk = _import_claude_sdk()
     sdk_version = str(getattr(sdk, "__version__", "") or "")
     if not sdk_version:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "claude_agent_sdk.__version__ missing",
-        )
+        raise version_unreadable(HarnessKind.CLAUDE, sdk_version)
     release = match_release(
         sdk_version=sdk_version,
         cli_version=_bundled_cli_version(),
-        platform=sys.platform,
     )
     models = await _account_models(sdk, config.working_directory)
     capabilities = release.to_harness_capabilities().model_copy(
@@ -170,19 +166,21 @@ async def _discover_models(
             if keep_running > 0:
                 await asyncio.sleep(keep_running)
     except Exception as exc:  # noqa: BLE001
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Claude model discovery failed",
+        message = f"Claude model discovery failed: {type(exc).__name__}: {exc}"
+        if process_limit_reached(exc):
+            raise process_limit_error(HarnessKind.CLAUDE, message) from exc
+        raise incompatible(
+            HarnessKind.CLAUDE, IncompatibleReason.MODEL_DISCOVERY_FAILED, message
         ) from exc
-    if not isinstance(server_info, dict):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Claude advertised no models",
-        )
-    raw_models = cast(dict[object, object], server_info).get("models")
+    raw_models = (
+        cast(dict[object, object], server_info).get("models")
+        if isinstance(server_info, dict)
+        else None
+    )
     if not isinstance(raw_models, list) or not raw_models:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.CLAUDE,
+            IncompatibleReason.MODEL_DISCOVERY_FAILED,
             "Claude advertised no models",
         )
     models: list[HarnessModelInfo] = []

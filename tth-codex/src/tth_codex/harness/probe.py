@@ -7,8 +7,8 @@ import logging
 import sys
 from typing import Any, cast
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError, process_limit_reached
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
+from tth_types.errors import DomainError, incompatible, process_limit_error, process_limit_reached
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -17,12 +17,15 @@ from tth_types.harness import (
     HarnessModelInfo,
     HarnessServiceTierInfo,
 )
+from tth_types.offered_settings import selected_mode, validate_effort
 
 from tth_codex.harness.compatibility import (
     CodexReleaseRecord,
+    load_codex_compatibility,
     match_release,
 )
-from tth_codex.shared.effort import validate_effort
+from tth_codex.shared.compatibility import assert_supported_platform, version_unreadable
+from tth_codex.shared.sdk import sdk_missing
 
 logger = logging.getLogger(__name__)
 
@@ -41,15 +44,14 @@ CODEX_MODE_ALIASES = {
     "workspace-write": "workspace_write",
     "full-access": "full_access",
 }
-# Modes that mean Codex's own default mode, workspace write.
-_DEFAULT_MODES = frozenset({"", "default"})
 
 
 def canonical_codex_mode(mode: str | None) -> str | None:
     """The ``CODEX_MODES`` id a configured mode selects; None if it names none."""
-    if mode is None or mode in _DEFAULT_MODES:
+    selected = selected_mode(mode)
+    if selected is None:
         return "workspace_write"
-    canonical = CODEX_MODE_ALIASES.get(mode, mode)
+    canonical = CODEX_MODE_ALIASES.get(selected, selected)
     return canonical if any(info.id == canonical for info in CODEX_MODES) else None
 
 
@@ -72,11 +74,7 @@ def _import_openai_codex() -> Any:
     try:
         import openai_codex
     except ImportError as exc:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "openai-codex extra is not installed",
-            details={"extra": "codex"},
-        ) from exc
+        raise sdk_missing(HarnessKind.CODEX) from exc
     return openai_codex
 
 
@@ -92,18 +90,18 @@ async def probe_codex(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, CodexReleaseRecord]:
     """Match installed SDK + runtime versions to a compatibility release."""
+    # Before importing the SDK: installing it would not help on this platform.
+    assert_supported_platform(
+        sys.platform, load_codex_compatibility().floor.platforms, kind=HarnessKind.CODEX
+    )
     openai_codex = _import_openai_codex()
     sdk_version = str(getattr(openai_codex, "__version__", "") or "")
     if not sdk_version:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "openai_codex.__version__ missing",
-        )
+        raise version_unreadable(HarnessKind.CODEX, sdk_version)
     runtime_version = _runtime_version()
     release = match_release(
         sdk_version=sdk_version,
         runtime_version=runtime_version,
-        platform=sys.platform,
     )
     models, default_model = await _discover_models(openai_codex, config.working_directory)
     capabilities = release.to_harness_capabilities().model_copy(
@@ -129,11 +127,7 @@ def _discovery_failure(exc: Exception) -> DomainError:
     """
     message = f"Codex model discovery failed: {type(exc).__name__}: {exc}"
     if process_limit_reached(exc):
-        return DomainError(
-            ErrorCode.SANDBOX_UNAVAILABLE,
-            message,
-            details={"kind": "codex", "reason": "process_limit_reached"},
-        )
+        return process_limit_error(HarnessKind.CODEX, message)
     return DomainError(ErrorCode.RUNTIME_START_FAILED, message)
 
 
@@ -150,8 +144,9 @@ async def _discover_models(
         raise _discovery_failure(exc) from exc
     data = getattr(response, "data", None)
     if not isinstance(data, list) or not data:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.CODEX,
+            IncompatibleReason.MODEL_DISCOVERY_FAILED,
             "Codex advertised no models",
         )
     models: list[HarnessModelInfo] = []

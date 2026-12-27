@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
+from tth_types.public_messages import public_message
 
 from talktoharnesses.remote import docker_ops
 from talktoharnesses.remote.local_environment import env_get

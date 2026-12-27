@@ -49,6 +49,7 @@ from tests.live.report import (
     describe_failure,
     start_report,
 )
+from tth_types.offered_settings import effective_efforts
 from tth_types.sandbox import CommandCheck, CommandGuardCoverage, CommandRule
 
 from talktoharnesses.client import APIError, AsyncTalkToHarnessesClient
@@ -86,7 +87,6 @@ from talktoharnesses.domain.models import (
     HarnessConfiguration,
     HarnessProjection,
 )
-from talktoharnesses.providers.effort import effective_efforts
 
 # Capabilities a gate states it expects; the probe must advertise exactly these.
 Feature = Literal[

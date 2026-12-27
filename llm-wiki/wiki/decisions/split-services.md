@@ -39,13 +39,22 @@ The monolith was split at the `HarnessAdapter` seam in commit `4764402`.
   `scripts/check_split_drift.py` (run by the static CI gate) diffs every
   vendored module across the splits after normalizing the per-split package,
   kind, and executable tokens, so the copies cannot drift silently. It also
-  requires each split's `tests/test_streaming_contract.py` and
-  `tests/test_probe_handoff.py`, so a new split cannot leave them out;
+  requires each split's `tests/test_streaming_contract.py`,
+  `tests/test_probe_handoff.py` and `tests/test_deadline.py`, so a new split cannot leave them out;
   `tests/test_streamed_text.py` is vendored like the other shared tests, and
-  `shared/streamed_text.py`, `shared/probe_handoff.py` and (in the ACP splits)
-  `acp/text_streams.py` are shared modules. The one module in tth-types that
-  is no wire schema is `stream_contract`, a test-time definition of the
-  streaming contract the splits' tests check: no service imports it.
+  `shared/streamed_text.py`, `shared/probe_handoff.py`, `shared/deadline.py`, (in the ACP splits)
+  `acp/text_streams.py` and (in Cursor and Antigravity) `runtime/discovery.py` are shared modules. tth-types also holds
+  `stream_contract`, a test-time definition of the streaming contract the
+  splits' tests check, which no service imports, and the logic that reads or
+  fills its schemas and must give one answer everywhere: `turn_model`,
+  `turn_failures` and `usage`. Since 2026-12-26 that includes the constructors of
+  the `DomainError`s several splits raise (`incompatible`, `unsupported_setting`,
+  `conflicting_settings`, `process_limit_error`) and `require_offered`, the check that
+  raises `unsupported_setting`, and since 2026-12-27 `offered_settings`, which reads the models,
+  modes, efforts and tiers on offer from probed capabilities, and what counts as the default mode. The proxy and the splits each had a copy of
+  the last one, which the drift check did not compare, and the copies had come to
+  disagree on Cursor's default model. How a harness is asked what it offers stays
+  in its split.
   `tth-prime-agent` speaks JSONL rather than ACP JSON-RPC and vendors only the
   frame decoder from the ACP package.
 

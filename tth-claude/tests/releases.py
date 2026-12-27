@@ -14,7 +14,6 @@ def compatible_release() -> ClaudeReleaseRecord:
     return match_release(
         sdk_version=floor.sdk_version,
         cli_version=floor.version,
-        platform="linux",
     )
 
 

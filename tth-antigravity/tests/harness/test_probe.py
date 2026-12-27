@@ -12,9 +12,11 @@ import pytest
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration, LaunchSnapshot
+from tth_types.public_messages import public_message
 
 from tests.fakes import AGY_VERSION, MODES, FakeAgyProcess
 from tth_antigravity.harness import probe as probe_mod
+from tth_antigravity.runtime import discovery
 
 
 class _Proc:
@@ -28,9 +30,12 @@ class _Proc:
 
 @pytest.fixture(autouse=True)
 def clear_discovery_state() -> None:
-    probe_mod._SUPERVISORS.clear()
-    probe_mod._CACHE.clear()  # pyright: ignore[reportPrivateUsage]
-    probe_mod._IN_FLIGHT.clear()  # pyright: ignore[reportPrivateUsage]
+    probe_mod.discoveries._results.clear()
+    probe_mod.discoveries._running.clear()
+
+
+def _running_discoveries() -> int:
+    return sum(len(running.tasks) for running in probe_mod.discoveries._running.values())
 
 
 def _install(
@@ -40,7 +45,7 @@ def _install(
     returncode: int = 0,
     make_process: Callable[[], FakeAgyProcess] = FakeAgyProcess,
 ) -> list[FakeAgyProcess]:
-    probe_mod._SUPERVISORS.pop(asyncio.get_running_loop(), None)
+    probe_mod.discoveries._running.clear()
     spawned: list[FakeAgyProcess] = []
 
     async def create_subprocess_exec(*argv: str, **_kwargs: object) -> _Proc:
@@ -68,9 +73,9 @@ def _install(
     def resolve(_kind: HarnessKind) -> Path:
         return Path("/usr/local/bin/agy")
 
-    monkeypatch.setattr(probe_mod, "resolve_kind_executable", resolve)
+    monkeypatch.setattr("tth_antigravity.shared.cli_command.resolve_kind_executable", resolve)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
-    monkeypatch.setattr(probe_mod, "ProcessSupervisor", _Supervisor)
+    monkeypatch.setattr(discovery, "ProcessSupervisor", _Supervisor)
     return spawned
 
 
@@ -142,9 +147,9 @@ async def test_probe_reports_supports_resume_from_session_capabilities(
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        ({"model": "gemini-0"}, "model is not advertised"),
+        ({"model": "gemini-0"}, "does not support the requested model"),
         ({"effort": "max"}, "does not support the requested effort"),
-        ({"mode": "plan"}, "mode is not advertised"),
+        ({"mode": "plan"}, "does not support the requested mode"),
     ],
 )
 async def test_probe_rejects_what_agy_does_not_advertise(
@@ -176,7 +181,7 @@ async def test_probe_discovers_and_validates_advertised_modes(
     with pytest.raises(DomainError) as exc:
         await probe_mod.probe_antigravity(_config(mode="read-only"))
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert "mode is not advertised" in str(exc.value)
+    assert "does not support the requested mode" in str(exc.value)
 
 
 async def test_probe_version_failures(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -226,8 +231,8 @@ async def test_stalled_discovery_expires_closes_process_and_can_retry(
     with pytest.raises(TimeoutError):
         await probe_mod.probe_antigravity(_config())
     assert spawned[0].returncode == 0
-    assert not probe_mod._IN_FLIGHT
-    assert not probe_mod._CACHE
+    assert not _running_discoveries()
+    assert not probe_mod.discoveries._results
     fresh = _install(monkeypatch)
     await probe_mod.probe_antigravity(_config())
     assert len(fresh) == 1
@@ -250,7 +255,7 @@ async def test_discovery_cleanup_bounds_acp_close_and_escalates_process_close(
     await asyncio.wait_for(probe_mod.probe_antigravity(_config()), 1)
     assert spawned[0].forced
     assert spawned[0].returncode == -9
-    assert not probe_mod._IN_FLIGHT
+    assert not _running_discoveries()
 
 
 @pytest.mark.parametrize("shutdown", [False, True])
@@ -276,7 +281,7 @@ async def test_shared_discovery_survives_one_waiter_and_is_drained_by_shutdown(
     await asyncio.sleep(0)
     first.cancel()
     await asyncio.gather(first, return_exceptions=True)
-    assert len(probe_mod._IN_FLIGHT) == 1
+    assert _running_discoveries() == 1
     if shutdown:
         # This lifespan owns its supervisor; do not close later tests' service.
         monkeypatch.setattr(service, "_supervisor", ProcessSupervisor())
@@ -289,89 +294,71 @@ async def test_shared_discovery_survives_one_waiter_and_is_drained_by_shutdown(
         await second
     assert len(spawned) == 1
     assert spawned[0].returncode == 0
-    assert not probe_mod._IN_FLIGHT
+    assert not _running_discoveries()
 
 
-@pytest.mark.parametrize("creation_timeout", [0.01, 10.0])
-async def test_shutdown_owns_blocked_real_creation_and_reaps_late_children(
-    tmp_path: Path, creation_timeout: float
+async def test_probe_missing_agy_on_path_produces_actionable_public_message(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import sys
+    monkeypatch.delenv("TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE", raising=False)
+    monkeypatch.setenv("PATH", "")
 
-    from tth_antigravity.harness.compatibility import match_release
-    from tth_antigravity.runtime.spec import ProcessSpec
-    from tth_antigravity.runtime.supervisor import ProcessSupervisor
-    from tth_antigravity.shared.policy import RuntimePolicy
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_antigravity(_config())
 
-    entered, release = asyncio.Event(), asyncio.Event()
+    assert exc.value.code is ErrorCode.INVALID_EXECUTABLE
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "the agy CLI was not found on PATH where the harness runs; "
+        "install it there or set TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE to its path"
+    )
 
-    class GatedSupervisor(ProcessSupervisor):
-        children: list[asyncio.subprocess.Process]
-        creations = 0
 
-        def __init__(self) -> None:
-            super().__init__(
-                RuntimePolicy(creation_timeout=creation_timeout, terminate_escalation=0.05)
-            )
-            self.children = []
+@pytest.mark.asyncio
+async def test_an_unsupported_platform_is_named_before_a_missing_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr("tth_antigravity.shared.cli_command.sys.platform", "darwin")
 
-        async def _create_process(
-            self, spec: ProcessSpec
-        ) -> tuple[asyncio.subprocess.Process, object | None]:
-            self.creations += 1
-            entered.set()
-            await release.wait()
-            child, job = await super()._create_process(
-                spec.model_copy(update={"argv": ("-c", "import time; time.sleep(30)")})
-            )
-            self.children.append(child)
-            return child, job
-
-    supervisor = GatedSupervisor()
-    probe_mod._SUPERVISORS[asyncio.get_running_loop()] = supervisor
-    record = match_release("1.4.12", platform=sys.platform)
-    config = _config(working_directory=str(tmp_path))
-    import shutil
-
-    executable = tmp_path / "python"
-    shutil.copy2(Path(sys.executable).resolve(), executable)
-    key = (str(executable), record.id, str(tmp_path))
-
-    async def discover() -> probe_mod._Discovery:
-        return await probe_mod._cached_discovery(
-            key, executable, config, record, record.to_harness_capabilities()
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_antigravity(
+            HarnessConfiguration(kind=HarnessKind.ANTIGRAVITY, working_directory="/tmp")
         )
 
-    first = asyncio.create_task(discover())
-    await asyncio.wait_for(entered.wait(), 1)
-    if creation_timeout < 1:
-        with pytest.raises(DomainError) as failure:
-            await asyncio.wait_for(first, 1)
-        assert failure.value.code is ErrorCode.RUNTIME_TIMEOUT
-        assert not probe_mod._IN_FLIGHT
-        assert supervisor._late_cleanup_tasks
-        # Timeout retirement permits a retry while the first creation stays owned.
-        entered.clear()
-        first = asyncio.create_task(discover())
-        await asyncio.wait_for(entered.wait(), 1)
-        assert supervisor.creations == 2
-    shutdown = asyncio.create_task(probe_mod.shutdown_discovery())
-    await asyncio.sleep(0.02)
-    assert not shutdown.done()
-    repeated_shutdown = asyncio.create_task(probe_mod.shutdown_discovery())
-    await asyncio.sleep(0)
-    repeated_shutdown.cancel()
-    await asyncio.sleep(0)
-    assert not repeated_shutdown.done()
-    release.set()
-    await asyncio.wait_for(shutdown, 2)
-    with pytest.raises(asyncio.CancelledError):
-        await repeated_shutdown
-    await probe_mod.shutdown_discovery()
-    await asyncio.gather(first, return_exceptions=True)
-    assert supervisor.children
-    assert all(child.returncode is not None for child in supervisor.children)
-    assert not supervisor._creation_tasks
-    assert not supervisor._late_cleanup_tasks
-    assert not probe_mod._IN_FLIGHT
-    assert not probe_mod._SUPERVISORS
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "Antigravity is not supported on darwin; supported platforms: linux"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        (
+            "echo secret-output >&2; exit 3",
+            "the Antigravity CLI failed when asked for its version; "
+            "check that it runs where the harness runs",
+        ),
+        (
+            "echo secret-output; echo more",
+            "the installed Antigravity version could not be read; "
+            "install a release that TalkToHarnesses supports",
+        ),
+    ],
+)
+async def test_a_cli_without_a_usable_version_is_explained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, expected: str
+) -> None:
+    cli = tmp_path / "cli"
+    cli.write_text(f"#!/bin/sh\n{script}\n")
+    cli.chmod(0o755)
+    monkeypatch.setenv("TALKTOHARNESSES_ANTIGRAVITY_EXECUTABLE", str(cli))
+
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_antigravity(
+            HarnessConfiguration(kind=HarnessKind.ANTIGRAVITY, working_directory=str(tmp_path))
+        )
+
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert public_message(exc.value.code, details=exc.value.details) == expected

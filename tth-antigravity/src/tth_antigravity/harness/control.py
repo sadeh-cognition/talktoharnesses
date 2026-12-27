@@ -6,8 +6,8 @@ import asyncio
 import os
 from typing import Any, cast
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting, IncompatibleReason
+from tth_types.errors import DomainError, incompatible, require_offered
 
 from tth_antigravity import __version__
 from tth_antigravity.acp.connection import AcpConnection
@@ -136,11 +136,12 @@ def select_auth_method(methods: frozenset[str]) -> str:
     """
     if os.environ.get(_GEMINI_API_KEY) and "gemini-api-key" in methods:
         return "gemini-api-key"
-    raise DomainError(
-        ErrorCode.PROVIDER_INCOMPATIBLE,
+    raise incompatible(
+        HarnessKind.ANTIGRAVITY,
+        IncompatibleReason.AUTHENTICATION_REQUIRED,
         "Antigravity credentials are unavailable; seed the sandbox from an agy login "
         "or pass GEMINI_API_KEY into the sandbox",
-        details={"reason": "authentication_required", "auth_methods": sorted(methods)},
+        auth_methods=sorted(methods),
     )
 
 
@@ -151,14 +152,12 @@ async def authenticate_antigravity(connection: AcpConnection[Any], methods: froz
         future, _ = await connection.request("authenticate", {"methodId": method_id})
         await future
     except JsonRpcRemoteError as exc:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.ANTIGRAVITY,
+            IncompatibleReason.AUTHENTICATION_FAILED,
             "Antigravity authentication failed; refresh the sandbox agy login or GEMINI_API_KEY",
-            details={
-                "reason": "authentication_failed",
-                "method_id": method_id,
-                "remote_code": exc.code,
-            },
+            method_id=method_id,
+            remote_code=exc.code,
         ) from exc
     return method_id
 
@@ -184,14 +183,12 @@ async def request_with_authentication(
     except JsonRpcRemoteError as exc:
         if exc.code != ACP_AUTH_REQUIRED:
             raise
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.ANTIGRAVITY,
+            IncompatibleReason.AUTHENTICATION_FAILED,
             "Antigravity still requires authentication after a headless login",
-            details={
-                "reason": "authentication_failed",
-                "method_id": method_id,
-                "remote_code": exc.code,
-            },
+            method_id=method_id,
+            remote_code=exc.code,
         ) from exc
 
 
@@ -244,17 +241,15 @@ async def set_config_option(
             "Antigravity configuration option is not advertised",
             details={"config_id": config_id},
         )
-    advertised = tuple(item.value for item in option.options)
-    if value not in advertised:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Antigravity configuration value is not advertised",
-            details={
-                "config_id": config_id,
-                "value": value,
-                "advertised_values": list(advertised),
-            },
-        )
+    # The options set are the model, the mode and the selected model's thinking level.
+    is_effort = option.category == "thought_level"
+    require_offered(
+        HarnessKind.ANTIGRAVITY,
+        HarnessSetting.EFFORT if is_effort else HarnessSetting(config_id),
+        value,
+        (item.value for item in option.options),
+        model=require_model_option(options).currentValue if is_effort else None,
+    )
     if skip_if_current and option.currentValue == value:
         return options
     result: object = None

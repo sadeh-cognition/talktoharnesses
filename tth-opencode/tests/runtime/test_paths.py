@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 from pathlib import Path
@@ -12,10 +13,12 @@ import pytest
 from pydantic import ValidationError
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
+from tth_types.public_messages import public_message
 
 from tth_opencode.shared import paths as paths_mod
+from tth_opencode.shared.directories import effective_access, resolve_directory
 from tth_opencode.shared.paths import (
-    resolve_directory,
+    naming_executable,
     resolve_executable,
     resolve_kind_executable,
     resolve_launch_paths,
@@ -95,7 +98,7 @@ def test_effective_access_fallback_and_stat_failure(tmp_path: Path, owned_python
         raise TypeError("no effective_ids")
 
     with patch.object(paths_mod.os, "access", side_effect=_access_raises):
-        assert paths_mod._effective_access(owned_python) is True
+        assert effective_access(owned_python) is True
 
     with (
         patch.object(Path, "stat", side_effect=OSError("gone")),
@@ -151,7 +154,7 @@ def test_effective_access_on_windows_skips_effective_ids(
         return True
 
     monkeypatch.setattr(paths_mod.os, "access", access_ok)
-    assert paths_mod._effective_access(exe) is True
+    assert effective_access(exe) is True
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes and owners")
@@ -184,10 +187,10 @@ def test_effective_access_group_and_other_bits(
     monkeypatch.setattr(paths_mod.os, "getegid", lambda: 20)
     monkeypatch.setattr(paths_mod.os, "getgroups", lambda: [20])
     monkeypatch.setattr(Path, "stat", stat_group)
-    assert paths_mod._effective_access(exe) is True
+    assert effective_access(exe) is True
     monkeypatch.setattr(Path, "stat", stat_other)
     monkeypatch.setattr(paths_mod.os, "getgroups", empty_groups)
-    assert paths_mod._effective_access(exe) is True
+    assert effective_access(exe) is True
 
 
 def test_windows_ownership_reads_sids_through_pywin32(
@@ -304,6 +307,40 @@ def test_resolve_kind_executable_missing_path(monkeypatch: pytest.MonkeyPatch) -
         resolve_kind_executable(HarnessKind.OPENCODE)
     assert exc.value.code is ErrorCode.INVALID_EXECUTABLE
     assert "opencode" in exc.value.message
+    assert exc.value.details == {
+        "reason": "not_found_on_path",
+        "kind": "opencode",
+        "executable": "opencode",
+        "variable": "TALKTOHARNESSES_OPENCODE_EXECUTABLE",
+        "variable_set": False,
+    }
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes and owners")
+@pytest.mark.parametrize("configured", [True, False])
+def test_an_owner_mismatch_names_the_cli_and_the_variable_to_set(
+    owned_python: Path, monkeypatch: pytest.MonkeyPatch, configured: bool
+) -> None:
+    variable = "TALKTOHARNESSES_OPENCODE_EXECUTABLE"
+
+    def found(_name: str) -> str:
+        return str(owned_python)
+
+    monkeypatch.setattr("tth_opencode.shared.paths.shutil.which", found)
+    monkeypatch.delenv(variable, raising=False)
+    if configured:
+        monkeypatch.setenv(variable, str(owned_python))
+    with (
+        patch("tth_opencode.shared.paths.os.geteuid", return_value=os.geteuid() + 1),
+        pytest.raises(DomainError) as exc,
+    ):
+        resolve_kind_executable(HarnessKind.OPENCODE)
+    assert exc.value.code is ErrorCode.EXECUTABLE_OWNER_MISMATCH
+    assert exc.value.details["reason"] == "owner_mismatch"
+    assert exc.value.details["executable"] == "opencode"
+    message = public_message(exc.value.code, details=exc.value.details)
+    assert (f"named by {variable}" in message) is configured
+    assert f"set {variable} to a copy that user owns" in message
 
 
 def test_resolve_kind_executable_does_not_fallback_from_invalid_env(
@@ -356,3 +393,53 @@ def test_harness_configuration_rejects_legacy_executable_path() -> None:
         HarnessConfiguration.model_validate_json(
             '{"kind":"grok","working_directory":"/tmp","executable_path":"/old/grok"}'
         )
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permissions that bind"
+)
+def test_resolve_directory_refuses_one_it_cannot_enter(tmp_path: Path) -> None:
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o600)
+    with pytest.raises(DomainError) as exc:
+        resolve_directory(str(locked), error_code=ErrorCode.WORKING_DIRECTORY_NOT_FOUND)
+    assert exc.value.code is ErrorCode.WORKING_DIRECTORY_NOT_FOUND
+    assert exc.value.details["reason"] == "cannot_enter"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permissions that bind"
+)
+def test_what_a_locked_parent_hides_is_not_called_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    project = home / "project"
+    project.mkdir(parents=True)
+    executable = home / "opencode"
+    executable.write_text("#!/bin/sh\n")
+    executable.chmod(0o755)
+    monkeypatch.setenv("TALKTOHARNESSES_OPENCODE_EXECUTABLE", str(executable))
+    home.chmod(0)
+    try:
+        with pytest.raises(DomainError) as directory:
+            resolve_directory(str(project), error_code=ErrorCode.WORKING_DIRECTORY_NOT_FOUND)
+        with pytest.raises(DomainError) as cli:
+            resolve_kind_executable(HarnessKind.OPENCODE)
+    finally:
+        home.chmod(0o755)
+    assert public_message(directory.value.code, details=directory.value.details) == (
+        "the working directory cannot be entered by the user the harness runs as; "
+        "check its permissions and those of the directories above it"
+    )
+    assert public_message(cli.value.code, details=cli.value.details) == (
+        "the opencode CLI, named by TALKTOHARNESSES_OPENCODE_EXECUTABLE, cannot be reached by "
+        "the user the harness runs as; check the permissions of the directories above it"
+    )
+
+
+def test_a_refused_fork_is_the_process_limit_not_the_cli() -> None:
+    with pytest.raises(DomainError) as exc, naming_executable(HarnessKind.OPENCODE):
+        raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+    assert exc.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+    assert exc.value.details == {"kind": "opencode", "reason": "process_limit_reached"}

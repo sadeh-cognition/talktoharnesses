@@ -326,7 +326,7 @@ def _patch_probe(monkeypatch: Any, kind: HarnessKind) -> None:
     async def probe_grok(config: HarnessConfiguration):
         from tth_grok.harness.compatibility import match_release
 
-        release = match_release("grok 1.0.0 (3cd0d0cbce)", platform="linux")
+        release = match_release("grok 1.0.0 (3cd0d0cbce)")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_grok.harness.adapter.probe_grok", probe_grok)

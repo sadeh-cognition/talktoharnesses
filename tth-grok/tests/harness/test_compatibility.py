@@ -20,7 +20,7 @@ def test_load_and_match_release() -> None:
     doc = load_grok_compatibility()
     assert doc.adapter_version == "2026.8.5"
     assert doc.floor.version == "1.0.0"
-    release = match_release("grok 1.0.0 (3cd0d0cbce) [stable]", platform="linux")
+    release = match_release("grok 1.0.0 (3cd0d0cbce) [stable]")
     assert release.id == "grok-1.0.0-3cd0d0cbce"
     caps = release.to_harness_capabilities()
     assert caps.supports_resume is True
@@ -46,7 +46,7 @@ def test_load_and_match_release() -> None:
     ],
 )
 def test_match_release_above_floor(output: str, release_id: str, cli_version: str) -> None:
-    release = match_release(output, platform="linux")
+    release = match_release(output)
     assert release.id == release_id
     assert release.cli_version == cli_version
 
@@ -56,13 +56,6 @@ def test_below_floor_fails() -> None:
         match_release("grok 0.9.0 (deadbeef) [stable]")
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
     assert "floor" in str(exc.value).lower()
-
-
-def test_unpublished_platform_fails() -> None:
-    with pytest.raises(DomainError) as exc:
-        match_release("grok 1.0.5 (5115b46bc9) [stable]", platform="darwin")
-    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details["supported_platforms"] == ["linux"]
 
 
 def test_malformed_version_fails() -> None:

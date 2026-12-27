@@ -40,6 +40,7 @@ VENDORED_SOURCE: dict[str, bool | str] = {
     "auth.py": False,
     "errors.py": False,
     "runtime/__init__.py": False,
+    "runtime/discovery.py": False,
     "runtime/handle.py": False,
     "runtime/process_bound.py": False,
     "runtime/spec.py": False,
@@ -48,14 +49,15 @@ VENDORED_SOURCE: dict[str, bool | str] = {
     "sessions.py": True,
     "settings.py": False,
     "shared/__init__.py": False,
+    "shared/cli_command.py": False,
     "shared/command_check.py": False,
     "shared/compatibility.py": False,
-    "shared/effort.py": False,
+    "shared/deadline.py": False,
+    "shared/directories.py": False,
     "shared/login_cli.py": False,
     "shared/logs.py": False,
     "shared/model_calls.py": False,
-    "shared/model_discovery.py": False,
-    "shared/paths.py": True,
+    "shared/paths.py": False,
     "shared/policy.py": False,
     "shared/private_env.py": False,
     "shared/probe_handoff.py": False,
@@ -63,6 +65,7 @@ VENDORED_SOURCE: dict[str, bool | str] = {
     "shared/protobuf.py": False,
     "shared/questions.py": False,
     "shared/redaction.py": False,
+    "shared/sdk.py": False,
     "shared/sse_decoder.py": False,
     "shared/streamed_text.py": False,
     "shared/windows_job.py": False,
@@ -77,7 +80,8 @@ VENDORED_TESTS: dict[str, bool] = {
     "acp/test_jsonrpc.py": False,
     "test_adapter_conformance.py": False,
     "test_command_check.py": False,
-    "test_effort.py": False,
+    "test_deadline.py": False,
+    "test_discovery.py": False,
     "test_login_cli.py": False,
     "test_logging_config.py": False,
     "test_private_env.py": False,
@@ -91,7 +95,11 @@ VENDORED_TESTS: dict[str, bool] = {
 
 # Tests no split may be without: a new adapter has to keep the contract they
 # check, where the other vendored files only have to match the copies that exist.
-REQUIRED_TESTS: tuple[str, ...] = ("test_probe_handoff.py", "test_streaming_contract.py")
+REQUIRED_TESTS: tuple[str, ...] = (
+    "test_deadline.py",
+    "test_probe_handoff.py",
+    "test_streaming_contract.py",
+)
 
 
 # Files whose copies name their own kind (``HarnessKind.GROK``, the executable env

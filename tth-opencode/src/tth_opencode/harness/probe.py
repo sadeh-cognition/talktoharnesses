@@ -7,15 +7,14 @@ import json
 import logging
 import os
 import re
-import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
 
 from pydantic import TypeAdapter
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
+from tth_types.errors import DomainError, incompatible
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -24,15 +23,16 @@ from tth_types.harness import (
     HarnessModelInfo,
     HarnessProviderInfo,
 )
+from tth_types.offered_settings import validate_effort, validate_mode
 
 from tth_opencode.harness.compatibility import (
     OpenCodeReleaseRecord,
+    load_opencode_compatibility,
     match_release,
 )
 from tth_opencode.harness.permissions import AgentRules, PermissionRule
-from tth_opencode.shared.effort import validate_effort
-from tth_opencode.shared.model_discovery import run_model_command
-from tth_opencode.shared.paths import resolve_directory, resolve_kind_executable
+from tth_opencode.shared.cli_command import cli_version, locate_cli, run_cli
+from tth_opencode.shared.directories import resolve_directory
 
 logger = logging.getLogger(__name__)
 
@@ -51,59 +51,16 @@ _catalog_cache: dict[Path, tuple[tuple[int, int], Mapping[str, str]]] = {}
 # a partial file waits this long and reads once more.
 _CATALOG_RETRY_SECONDS = 0.1
 
-# Modes that select OpenCode's own default primary agent: send no ``agent``.
-_DEFAULT_MODES = frozenset({"", "default"})
-
 
 def reset_probe_cache_for_tests() -> None:
     _catalog_cache.clear()
 
 
-def opencode_agent(mode: str | None) -> str | None:
-    """The agent a configured mode selects; None means OpenCode's default primary agent."""
-    return None if mode is None or mode in _DEFAULT_MODES else mode
-
-
-def require_advertised_mode(mode: str | None, modes: tuple[HarnessModeInfo, ...]) -> None:
-    """Reject a mode the probe did not list as a primary agent."""
-    agent = opencode_agent(mode)
-    if agent is not None and modes and all(info.id != agent for info in modes):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "opencode has no primary agent for the configured mode",
-            details={"mode": mode},
-        )
-
-
 async def probe_opencode(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, OpenCodeReleaseRecord, AgentRules]:
-    executable = resolve_kind_executable(config.kind)
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            str(executable),
-            "--version",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except OSError as exc:
-        raise DomainError(
-            ErrorCode.INVALID_EXECUTABLE,
-            f"failed to execute opencode: {exc}",
-            details={"executable": str(executable)},
-        ) from exc
-    stdout_b, stderr_b = await proc.communicate()
-    if proc.returncode not in (0, None):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "opencode --version failed",
-            details={
-                "returncode": proc.returncode,
-                "stderr": stderr_b.decode("utf-8", errors="replace")[:500],
-            },
-        )
-    version_stdout = stdout_b.decode("utf-8", errors="replace")
-    release = match_release(version_stdout, platform=sys.platform)
+    executable = locate_cli(config.kind, load_opencode_compatibility().floor.platforms)
+    release = match_release(await cli_version(executable, config.kind))
     # The probe runs before ``opencode serve`` is spawned, so the agent list
     # comes from the CLI. Not concurrently with the model list: on a fresh
     # home both would create OpenCode's database and one fails mid-migration.
@@ -111,24 +68,25 @@ async def probe_opencode(
     # bundled in the CLI and fetches the live one only for later calls, so the
     # probe advertised models (1.18.19: deepseek-v4-flash) its turns no longer
     # know. A refresh that fails still lists the bundled catalog.
-    output = await run_model_command(
+    output = await run_cli(
         executable,
         "models",
         "--verbose",
         "--refresh",
-        provider="OpenCode",
+        kind=config.kind,
+        reason=IncompatibleReason.MODEL_DISCOVERY_FAILED,
         working_directory=config.working_directory,
     )
     models = _parse_models(output)
     modes, agent_rules, configured_names = await _project_metadata(
         executable, working_directory=config.working_directory
     )
-    require_advertised_mode(config.mode, modes)
     # OpenCode names a provider from its config, else from the catalog.
     names = {**await _catalog_provider_names(config.working_directory), **configured_names}
     capabilities = release.to_harness_capabilities(
         models=models, modes=modes, providers=_model_providers(models, names)
     )
+    validate_mode(config, capabilities)
     validate_effort(config, capabilities)
     return capabilities, release, agent_rules
 
@@ -138,11 +96,12 @@ async def _project_metadata(executable: Path, *, working_directory: str) -> _Pro
     names the project's config sets."""
     # The model list has created OpenCode's database, so these two can run together.
     agents, configured_names = await asyncio.gather(
-        run_model_command(
+        run_cli(
             executable,
             "agent",
             "list",
-            provider="OpenCode",
+            kind=HarnessKind.OPENCODE,
+            reason=IncompatibleReason.AGENT_DISCOVERY_FAILED,
             working_directory=working_directory,
         ),
         _configured_provider_names(executable, working_directory=working_directory),
@@ -160,11 +119,12 @@ async def _configured_provider_names(executable: Path, *, working_directory: str
     leaves them to the catalog.
     """
     try:
-        output = await run_model_command(
+        output = await run_cli(
             executable,
             "debug",
             "config",
-            provider="OpenCode",
+            kind=HarnessKind.OPENCODE,
+            reason=None,
             working_directory=working_directory,
         )
         config: object = json.loads(output)
@@ -237,8 +197,9 @@ def _parse_agents(output: str) -> tuple[tuple[HarnessModeInfo, ...], AgentRules]
         if mode != "subagent" and name not in _HIDDEN_AGENTS:
             modes.append(HarnessModeInfo(id=name))
     if not agents:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.OPENCODE,
+            IncompatibleReason.AGENT_DISCOVERY_FAILED,
             "OpenCode advertised no agents",
         )
     return tuple(modes), agents
@@ -309,8 +270,9 @@ def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:
             )
         )
     if not models:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.OPENCODE,
+            IncompatibleReason.MODEL_DISCOVERY_FAILED,
             "OpenCode advertised no models",
         )
     return tuple(models)

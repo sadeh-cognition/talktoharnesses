@@ -10,7 +10,7 @@ from tth_prime_agent.harness.compatibility import (
 
 
 def compatible_release() -> PrimeAgentReleaseRecord:
-    return match_release(load_prime_agent_compatibility().floor.version, platform="linux")
+    return match_release(load_prime_agent_compatibility().floor.version)
 
 
 async def compatible_probe(

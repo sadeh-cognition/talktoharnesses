@@ -3342,3 +3342,138 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   [Floor-and-probe compatibility](capabilities/floor-and-probe-compatibility.md),
   its [decision](decisions/floor-and-probe-compatibility.md)
   and [Model call capture](interfaces/model-call-capture.md).
+
+## [2026-12-26] fix | A probe says why it cannot use the harness's CLI
+
+- `invalid_executable` and `executable_owner_mismatch` name the CLI, the
+  variable that names it and the cause, without a path; `provider_incompatible`
+  names an unsupported platform or a version below the floor. Before, all of
+  them answered with a fixed phrase such as "invalid executable".
+- Splits check the platform before they look for the CLI, and Muse Code reports
+  a CLI it cannot start instead of an internal error.
+- A CLI that fails when asked for its version, prints one that cannot be read,
+  or fails to list its models or agents has a reason of its own, and launching a
+  session names the CLI as a probe does.
+- A Codex or Claude SDK that is missing or has another version than required is
+  named with both versions.
+- A sandbox out of processes and a working directory that cannot be entered are
+  reported as such, not as a CLI that could not be started.
+- An effort, model, mode or service tier the harness does not offer is named with
+  the ones to choose from, and with the selected model when that model's own list
+  is the limit; a failed Claude model listing says so. Cursor and Antigravity
+  sessions refuse them in the same words, and Cursor's probe checks the model.
+- A mode that cannot be combined with yolo names both instead of saying that the
+  harness does not offer the mode.
+- `tth-harness` names a provider relay that does not answer, a missing provider and
+  a model without a known provider.
+- A failed sign-in names the harness: "authentication of grok failed; …".
+- The proxy and the split images are upgraded together: an older split sends no
+  reason, so its errors stay generic.
+- Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).
+
+## [2026-12-26] fix | What a locked parent hides is not called missing, and Cursor's default model has one id
+
+- A CLI or a working directory below a directory the harness's user cannot enter
+  is reported as such instead of "not found".
+- The proxy's harness switch accepts Cursor's `default` model, as the probe does:
+  `advertised_model_id` maps it to `auto` on both sides.
+- Codex and Claude check the platform before they import their SDK, and the six
+  splits with a CLI find it through one `locate_cli`.
+- The user approved (strict review round 07 of
+  `fix/actionable-runtime-probe-errors`, finding 3) one exception to "no runtime
+  logic in `tth-types`": the `DomainError` constructors and `require_offered`.
+- Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Split services](decisions/split-services.md) and
+  [Development guidelines](operations/development-guidelines.md).
+
+## [2026-12-27] refactor | One rule for what a model offers, and one name per harness
+
+- `tth_types.offered_settings` replaces the proxy's `providers/effort.py` and the
+  `shared/effort.py` of eight splits, which nothing compared with each other.
+- Errors name their harness by its `HarnessKind`, under `details.kind`, and messages
+  use the name people know: "authentication of Grok failed", "the Prime Agent CLI
+  failed when asked for its version", "no Codex credentials on the TalkToHarnesses
+  host".
+- An OpenCode turn whose model names no provider, and an OpenCode that lists no
+  agents, are explained instead of reading "provider incompatible".
+- Strict review round 08 of `fix/actionable-runtime-probe-errors` replaces the
+  exception to "no runtime logic in `tth-types`" recorded in round 07: the rule now
+  names all the logic that is there.
+- Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Split services](decisions/split-services.md) and
+  [Development guidelines](operations/development-guidelines.md).
+
+## [2026-12-27] fix | One rule for the default mode, and a hung probe is named
+
+- `tth_types.offered_settings` also decides the model and the mode
+  (`validate_model`, `validate_mode`, `selected_mode`), which the proxy and seven
+  splits each had their own copy of. Prime Agent takes `default`, as every other
+  harness does; it refused it before.
+- A probe that outlives the split's start timeout is `runtime_timeout` with reason
+  `probe` and names the harness, instead of reading "protocol error". Every split
+  vendors `shared/probe_deadline.py` and must carry `tests/test_probe_deadline.py`.
+- Unsupported MCP servers, and a switch to a harness with no successful probe, are
+  explained instead of reading "provider incompatible".
+- From strict review round 09 of `fix/actionable-runtime-probe-errors`.
+- Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Split services](decisions/split-services.md) and
+  [Development guidelines](operations/development-guidelines.md).
+
+## [2026-12-27] fix | A hanging start is named, and a hanging CLI ends with its children
+
+- A session that does not start or resume within the split's start timeout is
+  `runtime_timeout` with reason `start` or `resume` and names the harness, as a probe
+  already did. `shared/deadline.py` (`in_time`) replaces `shared/probe_deadline.py` in
+  every split, and `tests/test_deadline.py` its required test.
+- `run_cli` starts a CLI in a process tree of its own and ends the whole tree when it is
+  cancelled. It killed only the process it had started, so the child of a launcher held
+  up a probe past its timeout. `ProcessTree.reap` now also ends a supervised process.
+- An unexpected probe failure is `runtime_start_failed` instead of
+  `provider_incompatible`, and the proxy logs its cause.
+- From strict review round 10 of `fix/actionable-runtime-probe-errors`.
+- Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Split services](decisions/split-services.md) and
+  [Development guidelines](operations/development-guidelines.md).
+
+## [2026-12-27] fix | The client waits for a probe's answer, and an unreachable MCP server is named
+
+- `AsyncTalkToHarnessesClient.probe_harness` waits at least `PROBE_TIMEOUT_SECONDS` (180)
+  when no timeout is given. It gave up after 30 seconds, before the split's 60-second limit
+  could name the harness that hangs.
+- An MCP server OpenCode cannot connect to is `provider_incompatible` with reason
+  `mcp_server_unreachable` and its name, instead of reading "provider incompatible".
+- `tth_types.offered_settings.split_provider_model` replaces the copies OpenCode, Prime
+  Agent and `tth-harness` had of the `<provider>/<model>` rule.
+- Each split's `service.py` probes through one `_probe_adapter`, which holds the deadline
+  and the MCP check.
+- The readiness monitor logs the cause of an unexpected probe failure instead of
+  `provider_incompatible`.
+- From strict review round 11 of `fix/actionable-runtime-probe-errors`.
+- Page: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).
+
+## [2026-12-27] fix | A Cursor CLI that hung once no longer fails every later probe
+
+- Cursor's shared model discovery ends when the CLI leaves a step unanswered for 45 seconds
+  (`_STEP_TIMEOUT`), and with the split (`shutdown_discovery`). It had no limit, so later
+  probes joined the hung one and timed out until the split restarted, and its CLI processes
+  stayed. A discovery that is only slow still finishes for the next probe.
+- A CLI cancelled while it is being started ends with its children, in every split
+  (`spawn_in_process_tree`). asyncio killed only the launcher and then waited for a child
+  that held its pipes, so a probe could outlast its timeout.
+- OpenCode's cancelled-command test failed now and then because of that, and because a
+  process can be reaped between opening and reading `/proc/<pid>/stat`.
+- From strict review round 12 of `fix/actionable-runtime-probe-errors`.
+- Page: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).
+
+## [2026-12-27] fix | One shared model discovery, and a CLI out of threads is the sandbox's limit
+
+- Cursor and Antigravity share model discoveries between probes through one vendored
+  `SharedDiscovery` (`runtime/discovery.py`). Each had its own copy of that logic, which
+  the drift check did not compare, and Cursor's still took new discoveries while the
+  split shut down.
+- A CLI that starts and then fails because the sandbox has no process left for one of its
+  threads is `sandbox_unavailable` with `process_limit_reached` (`names_process_limit`). It
+  read as a CLI that is not signed in or does not run.
+- From strict review round 13 of `fix/actionable-runtime-probe-errors`.
+- Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md) and
+  [Split services](decisions/split-services.md).

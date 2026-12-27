@@ -2,66 +2,36 @@
 
 from __future__ import annotations
 
-import asyncio
-import sys
-
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting, IncompatibleReason
+from tth_types.errors import DomainError, incompatible, require_offered
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessModelInfo,
 )
+from tth_types.offered_settings import selected_mode, validate_effort
 
 from tth_prime_agent.harness.compatibility import (
     PrimeAgentReleaseRecord,
+    load_prime_agent_compatibility,
     match_release,
 )
-from tth_prime_agent.shared.effort import validate_effort
-from tth_prime_agent.shared.model_discovery import run_model_command
-from tth_prime_agent.shared.paths import resolve_kind_executable
+from tth_prime_agent.shared.cli_command import cli_version, locate_cli, run_cli
 
 
 async def probe_prime_agent(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, PrimeAgentReleaseRecord]:
-    if config.mode is not None:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Prime Agent mode no longer represents thinking; recreate the harness with effort",
-            details={"mode": config.mode},
-        )
-    executable = resolve_kind_executable(config.kind)
-    try:
-        process = await asyncio.create_subprocess_exec(
-            str(executable),
-            "--version",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except OSError as exc:
-        raise DomainError(
-            ErrorCode.INVALID_EXECUTABLE,
-            f"failed to execute prime-agent: {exc}",
-            details={"executable": str(executable)},
-        ) from exc
-    stdout, stderr = await process.communicate()
-    if process.returncode not in (0, None):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "prime-agent --version failed",
-            details={
-                "returncode": process.returncode,
-                "stderr": stderr.decode("utf-8", errors="replace")[:500],
-            },
-        )
-    version_output = stdout if stdout.strip() else stderr
-    release = match_release(version_output.decode("utf-8", errors="replace"), platform=sys.platform)
-    output = await run_model_command(
+    # Thinking is the effort now.
+    require_offered(config.kind, HarnessSetting.MODE, selected_mode(config.mode), ())
+    executable = locate_cli(config.kind, load_prime_agent_compatibility().floor.platforms)
+    release = match_release(await cli_version(executable, config.kind))
+    output = await run_cli(
         executable,
         "model",
         "list",
-        provider="Prime Agent",
+        kind=config.kind,
+        reason=IncompatibleReason.MODEL_DISCOVERY_FAILED,
         working_directory=config.working_directory,
     )
     models = _parse_models(output)
@@ -88,8 +58,9 @@ def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:
         provider, model_id = columns[:2]
         models.append(HarnessModelInfo(id=f"{provider}/{model_id}", label=model_id))
     if not models:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.PRIME_AGENT,
+            IncompatibleReason.MODEL_DISCOVERY_FAILED,
             "Prime Agent advertised no models",
         )
     return tuple(models)

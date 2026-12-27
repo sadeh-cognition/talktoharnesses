@@ -18,8 +18,14 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import (
+    ApprovalDecision,
+    ErrorCode,
+    HarnessKind,
+    HarnessSetting,
+    IncompatibleReason,
+)
+from tth_types.errors import DomainError, incompatible, require_offered, unsupported_setting
 from tth_types.events import (
     HarnessEvent,
     InteractionRequestedPayload,
@@ -35,6 +41,8 @@ from tth_types.harness import (
     StructuredQuestionPayload,
     WorkspaceGrant,
 )
+from tth_types.offered_settings import selected_mode, split_provider_model, validate_effort
+from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
 
 from tth_harness.agent.loop import repair_transcript, run_turn
 from tth_harness.agent.mcp_bridge import McpBridge
@@ -46,29 +54,23 @@ from tth_harness.providers.registry import (
     build_provider,
     fetch_configured_providers,
     provider_gateway_url,
-    split_provider_model,
 )
-from tth_harness.shared.effort import validate_effort
 from tth_harness.shared.questions import canonical_answer_values
 
 HARNESS_MODES: tuple[HarnessModeInfo, ...] = (
     HarnessModeInfo(id="code", label="Code (tools)"),
     HarnessModeInfo(id="model", label="Model (text only)"),
 )
-_VALID_MODES = frozenset({"default", "code", "model"})
 
 
 def normalize_mode(mode: str | None) -> str:
-    if mode is None or not mode.strip() or mode.strip() == "default":
+    selected = selected_mode((mode or "").strip())
+    if selected is None:
         return "code"
-    cleaned = mode.strip()
-    if cleaned not in _VALID_MODES:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            f"tth-harness does not support mode {mode!r}.",
-            details={"mode": mode, "supported_modes": ["code", "model"]},
-        )
-    return cleaned
+    require_offered(
+        HarnessKind.HARNESS, HarnessSetting.MODE, selected, (info.id for info in HARNESS_MODES)
+    )
+    return selected
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,10 +300,10 @@ class TthHarnessAdapter:
             or self._cached_default_model
         )
         if not chosen_model:
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "No model is selected and no provider models are available. Configure a provider "
-                "(such as llama.cpp or a cloud API key) in Settings first.",
+            raise incompatible(
+                HarnessKind.HARNESS,
+                IncompatibleReason.NO_MODEL,
+                "no model is selected and no configured provider lists one",
             )
 
         provider, raw_model = self._resolve_provider(chosen_model)
@@ -407,13 +409,14 @@ class TthHarnessAdapter:
         return active
 
     def _resolve_provider(self, model: str) -> tuple[ModelProvider, str]:
-        provider_id, raw_model = split_provider_model(model)
+        provider_id, raw_model = split_provider_model(HarnessKind.HARNESS, model)
         provider = build_provider(provider_id, self._base_url())
         if provider is None:
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                f"Unsupported tth-harness provider {provider_id!r}.",
-                details={"provider": provider_id},
+            raise unsupported_setting(
+                HarnessKind.HARNESS,
+                HarnessSetting.PROVIDER,
+                provider_id,
+                supported=HARNESS_PROVIDER_DEFINITIONS,
             )
         return provider, raw_model
 

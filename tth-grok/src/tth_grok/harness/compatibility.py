@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 from functools import lru_cache
 from importlib import resources
 
 from pydantic import BaseModel, ConfigDict, Field
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import HarnessKind
 from tth_types.harness import HarnessCapabilities, HarnessEffortInfo
 
 from tth_grok.shared.compatibility import (
@@ -18,11 +16,11 @@ from tth_grok.shared.compatibility import (
     LatestVerified,
     MatrixMode,
     ReleaseCapabilities,
-    assert_supported_platform,
     compare_dotted,
     enforce_operation,
     reject_below_floor,
     validate_floor_document,
+    version_unreadable,
 )
 
 _COMPAT = ConfigDict(extra="forbid", frozen=True)
@@ -86,7 +84,7 @@ def load_grok_compatibility() -> GrokCompatibilityDoc:
     root = resources.files("tth_grok.data.compatibility")
     data = (root / "grok.json").read_text(encoding="utf-8")
     doc = GrokCompatibilityDoc.model_validate(json.loads(data))
-    validate_floor_document(doc, harness_label="grok", compare=compare_dotted)
+    validate_floor_document(doc, kind=HarnessKind.GROK, compare=compare_dotted)
     return doc
 
 
@@ -95,11 +93,7 @@ def parse_version_stdout(version_stdout: str) -> tuple[str, str, str]:
     complete = version_stdout.strip()
     match = _VERSION_RE.fullmatch(complete)
     if match is None:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "malformed grok version output",
-            details={"version_stdout": complete},
-        )
+        raise version_unreadable(HarnessKind.GROK, complete)
     channel = match.group("channel") or "stable"
     return match.group("version"), match.group("build"), channel
 
@@ -110,25 +104,17 @@ def comparable_probe_version(capabilities: HarnessCapabilities) -> str:
     return parts[0] if parts else capabilities.version
 
 
-def match_release(
-    version_stdout: str,
-    *,
-    platform: str | None = None,
-) -> GrokReleaseRecord:
+def match_release(version_stdout: str) -> GrokReleaseRecord:
     """Match version stdout against the Grok floor; accept identities at or above it."""
     version, build, channel = parse_version_stdout(version_stdout)
-    plat = platform or sys.platform
     doc = load_grok_compatibility()
     floor = doc.floor
-    assert_supported_platform(plat, floor.platforms, harness_label="grok")
     reject_below_floor(
         probed=version,
         floor=floor.version,
         compare=compare_dotted,
-        harness_label="grok",
+        kind=HarnessKind.GROK,
         details={
-            "provider": "Grok",
-            "installed_version": f"{version} ({build}) [{channel}]",
             "cli_version": version,
             "cli_build": build,
             "cli_channel": channel,
@@ -163,7 +149,7 @@ def enforce_published_operation(
         release.capabilities,
         mode=mode,
         platforms=release.platforms,
-        harness_label="grok",
+        kind=HarnessKind.GROK,
         platform=platform,
         enforce=enforce_published,
     )

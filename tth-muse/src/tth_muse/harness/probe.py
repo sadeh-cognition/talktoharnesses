@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
-import asyncio
-import os
 import re
-import sys
+from pathlib import Path
 from uuid import uuid4
 
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import HarnessKind, HarnessSetting
+from tth_types.errors import require_offered
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration, HarnessModelInfo
+from tth_types.offered_settings import selected_mode, validate_model
 
 from tth_muse.harness.compatibility import compare_versions, load_muse_compatibility
 from tth_muse.harness.connection import MuseConnection
 from tth_muse.runtime.spec import ProcessSpec
 from tth_muse.runtime.supervisor import ProcessSupervisor
-from tth_muse.shared.compatibility import assert_supported_platform, reject_below_floor
-from tth_muse.shared.paths import resolve_kind_executable
+from tth_muse.shared.cli_command import cli_version, locate_cli
+from tth_muse.shared.compatibility import (
+    reject_below_floor,
+    version_unreadable,
+)
 
 
 def build_argv(config: HarnessConfiguration) -> tuple[str, ...]:
@@ -26,61 +28,42 @@ def build_argv(config: HarnessConfiguration) -> tuple[str, ...]:
 
 def require_default_mode(mode: str | None) -> None:
     """Muse's approval policy comes from ``yolo``, so only the default mode is honest."""
-    if mode not in {None, "", "default"}:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Muse does not apply a mode; recreate the harness without one",
-            details={"mode": mode},
-        )
+    require_offered(HarnessKind.MUSE, HarnessSetting.MODE, selected_mode(mode), ())
 
 
 async def probe_muse(config: HarnessConfiguration) -> HarnessCapabilities:
     require_default_mode(config.mode)
-    if config.effort is not None:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE, "Muse MSP does not advertise effort discovery"
-        )
-    executable = resolve_kind_executable(HarnessKind.MUSE)
-    version, models = await _inspect_host(executable, config)
+    # MSP does not advertise efforts.
+    require_offered(HarnessKind.MUSE, HarnessSetting.EFFORT, config.effort, ())
     doc = load_muse_compatibility()
-    if config.model is not None and config.model not in {model.id for model in models}:
-        raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "Muse model is not in its catalog")
-    return HarnessCapabilities(
+    executable = locate_cli(HarnessKind.MUSE, doc.floor.platforms)
+    version, models = await _inspect_host(executable, config)
+    capabilities = HarnessCapabilities(
         kind=HarnessKind.MUSE,
         version=version,
         models=models,
         **doc.floor.capabilities.model_dump(),
     )
+    validate_model(config, capabilities)
+    return capabilities
 
 
 async def _inspect_host(
-    executable: os.PathLike[str] | str, config: HarnessConfiguration
+    executable: Path, config: HarnessConfiguration
 ) -> tuple[str, tuple[HarnessModelInfo, ...]]:
     """Run ``muse --version`` and read the live ``model/list`` from a host."""
-    process = await asyncio.create_subprocess_exec(
-        str(executable),
-        "--version",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        stdout, _stderr = await process.communicate()
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
-    match = re.fullmatch(r"Muse Code (\d+\.\d+\.\d+) \(([^)]+)\)\s*", stdout.decode())
-    if process.returncode != 0 or match is None:
-        raise DomainError(ErrorCode.PROVIDER_INCOMPATIBLE, "Malformed Muse version output")
+    version_stdout = await cli_version(executable, HarnessKind.MUSE)
+    match = re.fullmatch(r"Muse Code (\d+\.\d+\.\d+) \(([^)]+)\)\s*", version_stdout)
+    if match is None:
+        raise version_unreadable(HarnessKind.MUSE, version_stdout)
     version = match[2]
     doc = load_muse_compatibility()
     # Reject unsupported builds before spawning a host for the catalog.
-    assert_supported_platform(sys.platform, doc.floor.platforms, harness_label="muse")
     reject_below_floor(
         probed=version,
         floor=doc.floor.version,
         compare=compare_versions,
-        harness_label="muse",
+        kind=HarnessKind.MUSE,
         details={"cli_version": version},
     )
     caps = HarnessCapabilities(

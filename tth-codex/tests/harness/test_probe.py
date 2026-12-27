@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration, HarnessServiceTierInfo
+from tth_types.public_messages import public_message
 
 from tests.releases import compatible_release
 from tth_codex.harness import probe as probe_mod
@@ -233,6 +235,7 @@ async def test_probe_missing_version_fails(monkeypatch: pytest.MonkeyPatch) -> N
             HarnessConfiguration(kind=HarnessKind.CODEX, working_directory="/tmp")
         )
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert exc.value.details["reason"] == "version_unreadable"
 
 
 def test_runtime_version_falls_back_to_the_openai_codex_package(
@@ -303,3 +306,28 @@ async def test_discovery_refused_a_process_names_the_sandbox_pids_limit(
     assert exc.value.code is ErrorCode.SANDBOX_UNAVAILABLE
     assert exc.value.details == {"kind": "codex", "reason": "process_limit_reached"}
     assert "pids limit" in public_message(exc.value.code, details=exc.value.details)
+
+
+def test_a_missing_sdk_is_explained(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "openai_codex", None)
+    with pytest.raises(DomainError) as exc:
+        probe_mod._import_openai_codex()
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "the SDK of the Codex harness is not installed where the harness runs; "
+        "rebuild the harness's image or install the SDK there"
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_unsupported_platform_is_named_before_a_missing_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "openai_codex", None)
+    monkeypatch.setattr("tth_codex.harness.probe.sys.platform", "darwin")
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_codex(
+            HarnessConfiguration(kind=HarnessKind.CODEX, working_directory="/tmp")
+        )
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "Codex is not supported on darwin; supported platforms: linux, win32"
+    )

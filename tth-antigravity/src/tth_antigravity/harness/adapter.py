@@ -18,8 +18,8 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind, HarnessSetting
+from tth_types.errors import DomainError, unsupported_setting
 from tth_types.events import HarnessEvent, InteractionRequestedPayload
 from tth_types.harness import (
     CanonicalQuestion,
@@ -29,6 +29,7 @@ from tth_types.harness import (
 )
 from tth_types.mcp import acp_mcp_servers
 from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
+from tth_types.offered_settings import selected_mode
 from tth_types.turn_model import TurnModels
 
 from tth_antigravity.acp.connection import AcpConnection
@@ -66,7 +67,7 @@ from tth_antigravity.harness.model_calls import (
     count_turns,
 )
 from tth_antigravity.harness.normalizer import AntigravityNormalizer
-from tth_antigravity.harness.probe import probe_antigravity, requested_antigravity_mode
+from tth_antigravity.harness.probe import probe_antigravity
 from tth_antigravity.runtime.handle import ProcessHandle
 from tth_antigravity.shared.model_calls import TurnIndexTracker
 from tth_antigravity.shared.questions import canonical_answer_values, canonical_questions
@@ -577,7 +578,7 @@ class AntigravityAdapter:
         if set_model and configuration.model is not None:
             await self._set_option(session_id, "model", configuration.model)
         await self._apply_effort(session_id)
-        requested_mode = requested_antigravity_mode(configuration.mode)
+        requested_mode = selected_mode(configuration.mode)
         if requested_mode is not None:
             await self._set_option(session_id, "mode", requested_mode)
 
@@ -587,10 +588,12 @@ class AntigravityAdapter:
             return
         thought = thought_level_option(self._config_options)
         if thought is None:
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "Antigravity model does not advertise a thinking level",
-                details={"model": self._current_model()},
+            raise unsupported_setting(
+                HarnessKind.ANTIGRAVITY,
+                HarnessSetting.EFFORT,
+                self._effort,
+                supported=(),
+                model=self._current_model(),
             )
         await self._set_option(session_id, thought.id, self._effort, force=force)
 

@@ -5,14 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
-import sys
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -20,6 +16,7 @@ from tth_types.harness import (
     HarnessModeInfo,
     HarnessModelInfo,
 )
+from tth_types.offered_settings import validate_effort, validate_mode, validate_model
 
 from tth_antigravity.acp.connection import AcpConnection
 from tth_antigravity.acp.protocol import antigravity_acp_protocol
@@ -30,6 +27,7 @@ from tth_antigravity.acp.schemas.antigravity_ext import (
 from tth_antigravity.harness.argv import build_antigravity_argv
 from tth_antigravity.harness.compatibility import (
     AntigravityReleaseRecord,
+    load_antigravity_compatibility,
     match_release,
 )
 from tth_antigravity.harness.control import (
@@ -44,21 +42,11 @@ from tth_antigravity.harness.control import (
     supports_resume_session,
     thought_level_option,
 )
+from tth_antigravity.runtime.discovery import SharedDiscovery
 from tth_antigravity.runtime.handle import ProcessHandle
 from tth_antigravity.runtime.spec import ProcessSpec
 from tth_antigravity.runtime.supervisor import ProcessSupervisor
-from tth_antigravity.shared.effort import validate_effort
-from tth_antigravity.shared.paths import resolve_kind_executable
-
-# The proxy treats these as "the kind's own mode": leave agy's session alone.
-_DEFAULT_MODES = frozenset({"", "default"})
-
-
-def requested_antigravity_mode(mode: str | None) -> str | None:
-    """Return the agy mode to set, or None to keep the session's default."""
-    if mode is None or mode in _DEFAULT_MODES:
-        return None
-    return mode
+from tth_antigravity.shared.cli_command import cli_version, locate_cli
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,10 +58,7 @@ class _Discovery:
 
 
 _CacheKey = tuple[str, str, str]
-_CACHE: dict[_CacheKey, _Discovery] = {}
-_IN_FLIGHT: dict[tuple[asyncio.AbstractEventLoop, _CacheKey], asyncio.Task[_Discovery]] = {}
-_SUPERVISORS: dict[asyncio.AbstractEventLoop, ProcessSupervisor] = {}
-_SHUTDOWNS: dict[asyncio.AbstractEventLoop, asyncio.Task[None]] = {}
+discoveries: SharedDiscovery[_CacheKey, _Discovery] = SharedDiscovery("antigravity-model-discovery")
 _DISCOVERY_TIMEOUT = 45.0
 _CLEANUP_TIMEOUT = 2.0
 _PROCESS_CLOSE_TIMEOUT = 5.0
@@ -83,38 +68,16 @@ async def probe_antigravity(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, AntigravityReleaseRecord]:
     """Run ``agy --version``, match compatibility, discover models over ACP."""
-    executable = resolve_kind_executable(config.kind)
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            str(executable),
-            "--version",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except OSError as exc:
-        raise DomainError(
-            ErrorCode.INVALID_EXECUTABLE,
-            f"failed to execute agy: {exc}",
-            details={"executable": str(executable)},
-        ) from exc
-    stdout_b, stderr_b = await proc.communicate()
-    if proc.returncode not in (0, None):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "agy --version failed",
-            details={
-                "returncode": proc.returncode,
-                "stderr": stderr_b.decode("utf-8", errors="replace")[:500],
-            },
-        )
-    release = match_release(stdout_b.decode("utf-8", errors="replace"), platform=sys.platform)
+    executable = locate_cli(config.kind, load_antigravity_compatibility().floor.platforms)
+    release = match_release(await cli_version(executable, config.kind))
     capabilities = release.to_harness_capabilities()
-    discovery = await _cached_discovery(
-        (str(executable), release.id, config.working_directory),
-        executable,
-        config,
-        release,
-        capabilities,
+
+    async def discover(supervisor: ProcessSupervisor) -> _Discovery:
+        async with asyncio.timeout(_DISCOVERY_TIMEOUT):
+            return await _discover(supervisor, executable, config, release, capabilities)
+
+    discovery = await discoveries.result(
+        (str(executable), release.id, config.working_directory), discover
     )
     capabilities = capabilities.model_copy(
         update={
@@ -124,122 +87,19 @@ async def probe_antigravity(
             "supports_resume": capabilities.supports_resume and discovery.resume_session,
         }
     )
+    validate_model(config, capabilities)
     validate_effort(config, capabilities)
-    requested_mode = requested_antigravity_mode(config.mode)
-    if requested_mode is not None and all(mode.id != requested_mode for mode in discovery.modes):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Antigravity mode is not advertised",
-            details={"mode": config.mode, "advertised_modes": [m.id for m in discovery.modes]},
-        )
-    if config.model is not None and all(model.id != config.model for model in discovery.models):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Antigravity model is not advertised",
-            details={"model": config.model, "advertised_models": [m.id for m in discovery.models]},
-        )
+    validate_mode(config, capabilities)
     return capabilities, release
 
 
-async def _cached_discovery(
-    cache_key: _CacheKey,
-    executable: Path,
-    config: HarnessConfiguration,
-    release: AntigravityReleaseRecord,
-    capabilities: HarnessCapabilities,
-) -> _Discovery:
-    cached = _CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    loop = asyncio.get_running_loop()
-    shutdown = _SHUTDOWNS.get(loop)
-    if shutdown is not None and not shutdown.done():
-        raise DomainError(ErrorCode.INVALID_STATE, "discovery is shutting down")
-    in_flight_key = (loop, cache_key)
-    task = _IN_FLIGHT.get(in_flight_key)
-    if task is None:
-        task = asyncio.create_task(
-            _discover_with_deadline(executable, config, release, capabilities),
-            name="antigravity-model-discovery",
-        )
-        _IN_FLIGHT[in_flight_key] = task
-        task.add_done_callback(partial(_finish_discovery, cache_key, in_flight_key))
-    result = await asyncio.shield(task)
-    _CACHE[cache_key] = result
-    return result
-
-
-async def shutdown_discovery() -> None:
-    """The split lifespan owns and drains this event loop's shared discoveries."""
-    loop = asyncio.get_running_loop()
-    shutdown = _SHUTDOWNS.get(loop)
-    if shutdown is None:
-        shutdown = asyncio.create_task(_drain_discovery(loop), name="discovery-shutdown")
-        _SHUTDOWNS[loop] = shutdown
-    cancelled = False
-    try:
-        while not shutdown.done():
-            try:
-                await asyncio.shield(shutdown)
-            except asyncio.CancelledError:
-                cancelled = True
-        shutdown.result()
-    finally:
-        if _SHUTDOWNS.get(loop) is shutdown and shutdown.done():
-            del _SHUTDOWNS[loop]
-    if cancelled:
-        raise asyncio.CancelledError
-
-
-async def _drain_discovery(loop: asyncio.AbstractEventLoop) -> None:
-    tasks = [task for (owner, _key), task in _IN_FLIGHT.items() if owner is loop]
-    for task in tasks:
-        task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    supervisor = _SUPERVISORS.get(loop)
-    if supervisor is not None:
-        await supervisor.shutdown()
-        if _SUPERVISORS.get(loop) is supervisor:
-            del _SUPERVISORS[loop]
-
-
-async def _discover_with_deadline(
-    executable: Path,
-    config: HarnessConfiguration,
-    release: AntigravityReleaseRecord,
-    capabilities: HarnessCapabilities,
-) -> _Discovery:
-    async with asyncio.timeout(_DISCOVERY_TIMEOUT):
-        return await _discover(executable, config, release, capabilities)
-
-
-def _finish_discovery(
-    cache_key: _CacheKey,
-    in_flight_key: tuple[asyncio.AbstractEventLoop, _CacheKey],
-    task: asyncio.Task[_Discovery],
-) -> None:
-    if _IN_FLIGHT.get(in_flight_key) is task:
-        del _IN_FLIGHT[in_flight_key]
-    if task.cancelled():
-        return
-    try:
-        result = task.result()
-    except Exception:  # noqa: BLE001 - a failed discovery stays retryable
-        return
-    _CACHE[cache_key] = result
-
-
 async def _discover(
+    supervisor: ProcessSupervisor,
     executable: Path,
     config: HarnessConfiguration,
     release: AntigravityReleaseRecord,
     capabilities: HarnessCapabilities,
 ) -> _Discovery:
-    loop = asyncio.get_running_loop()
-    supervisor = _SUPERVISORS.get(loop)
-    if supervisor is None:
-        supervisor = ProcessSupervisor()
-        _SUPERVISORS[loop] = supervisor
     launch = supervisor.build_launch_snapshot(
         executable_path=str(executable),
         working_directory=config.working_directory,

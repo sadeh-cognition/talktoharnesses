@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import json
-import sys
 from functools import lru_cache
 from importlib import resources
 
 from pydantic import BaseModel, ConfigDict, Field
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import HarnessKind
 from tth_types.harness import HarnessCapabilities, HarnessEffortInfo
 
 from tth_prime_agent.harness.argv import THINKING_LEVELS
@@ -18,11 +16,11 @@ from tth_prime_agent.shared.compatibility import (
     LatestVerified,
     MatrixMode,
     ReleaseCapabilities,
-    assert_supported_platform,
     compare_dotted,
     enforce_operation,
     reject_below_floor,
     validate_floor_document,
+    version_unreadable,
 )
 
 _COMPAT = ConfigDict(extra="forbid", frozen=True)
@@ -65,38 +63,28 @@ def load_prime_agent_compatibility() -> PrimeAgentCompatibilityDoc:
     root = resources.files("tth_prime_agent.data.compatibility")
     data = (root / "prime_agent.json").read_text(encoding="utf-8")
     doc = PrimeAgentCompatibilityDoc.model_validate(json.loads(data))
-    validate_floor_document(doc, harness_label="prime_agent", compare=compare_dotted)
+    validate_floor_document(doc, kind=HarnessKind.PRIME_AGENT, compare=compare_dotted)
     return doc
 
 
 def parse_version_stdout(version_stdout: str) -> str:
     version = version_stdout.strip()
     if not version or "\n" in version:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "malformed prime-agent version output",
-            details={"version_stdout": version},
-        )
+        raise version_unreadable(HarnessKind.PRIME_AGENT, version)
     if version.startswith("prime-agent "):
         version = version.removeprefix("prime-agent ").strip()
     return version.removeprefix("v")
 
 
-def match_release(
-    version_stdout: str,
-    *,
-    platform: str | None = None,
-) -> PrimeAgentReleaseRecord:
+def match_release(version_stdout: str) -> PrimeAgentReleaseRecord:
     version = parse_version_stdout(version_stdout)
-    selected_platform = platform or sys.platform
     doc = load_prime_agent_compatibility()
     floor = doc.floor
-    assert_supported_platform(selected_platform, floor.platforms, harness_label="prime_agent")
     reject_below_floor(
         probed=version,
         floor=floor.version,
         compare=compare_dotted,
-        harness_label="prime_agent",
+        kind=HarnessKind.PRIME_AGENT,
         details={"cli_version": version},
     )
     return PrimeAgentReleaseRecord(
@@ -119,7 +107,7 @@ def enforce_published_operation(
         release.capabilities,
         mode=mode,
         platforms=release.platforms,
-        harness_label="prime_agent",
+        kind=HarnessKind.PRIME_AGENT,
         platform=platform,
         enforce=enforce_published,
     )

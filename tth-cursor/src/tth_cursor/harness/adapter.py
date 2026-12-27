@@ -18,8 +18,8 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind, HarnessSetting
+from tth_types.errors import DomainError, conflicting_settings, unsupported_setting
 from tth_types.events import HarnessEvent, InteractionRequestedPayload
 from tth_types.harness import (
     HarnessCapabilities,
@@ -28,6 +28,7 @@ from tth_types.harness import (
 )
 from tth_types.mcp import acp_mcp_servers
 from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
+from tth_types.offered_settings import selected_mode
 
 from tth_cursor.acp.connection import AcpConnection
 from tth_cursor.acp.grants import SessionGrants
@@ -58,7 +59,7 @@ from tth_cursor.harness.model_calls import (
     count_turns,
 )
 from tth_cursor.harness.normalizer import CursorNormalizer
-from tth_cursor.harness.probe import probe_cursor, requested_cursor_mode
+from tth_cursor.harness.probe import probe_cursor
 from tth_cursor.runtime.handle import ProcessHandle
 from tth_cursor.shared.model_calls import TurnIndexTracker
 from tth_cursor.shared.questions import canonical_answer_values, canonical_questions
@@ -462,20 +463,29 @@ class CursorAdapter:
             thought_options = tuple(
                 option for option in options if option.category == "thought_level"
             )
-            if len(thought_options) != 1:
+            if not thought_options:
+                raise unsupported_setting(
+                    HarnessKind.CURSOR,
+                    HarnessSetting.EFFORT,
+                    configured_effort,
+                    supported=(),
+                    model=_capture_model_selection(options).model_id,
+                )
+            if len(thought_options) > 1:
                 raise DomainError(
                     ErrorCode.PROVIDER_INCOMPATIBLE,
-                    "Cursor model does not advertise exactly one thought-level option",
+                    "Cursor model advertises more than one thought-level option",
                     details={"advertised_count": len(thought_options)},
                 )
             thought_option = thought_options[0]
             if selection is not None and any(
                 parameter_id == thought_option.id for parameter_id, _value in selection.parameters
             ):
-                raise DomainError(
-                    ErrorCode.PROVIDER_INCOMPATIBLE,
-                    "Cursor effort conflicts with a thought-level model parameter",
-                    details={"config_id": thought_option.id},
+                raise conflicting_settings(
+                    HarnessKind.CURSOR,
+                    HarnessSetting.EFFORT,
+                    configured_effort,
+                    other=HarnessSetting.MODEL_PARAMETER,
                 )
             options = await self._set_config_option(
                 session_id=session_id,
@@ -484,7 +494,7 @@ class CursorAdapter:
                 options=options,
             )
 
-        requested_mode = requested_cursor_mode(configured_mode)
+        requested_mode = selected_mode(configured_mode)
         if requested_mode is not None:
             options = await self._set_config_option(
                 session_id=session_id,
@@ -575,10 +585,12 @@ class CursorAdapter:
         for param_id, value in selection.parameters:
             option = find_cursor_config_option(options, param_id)
             if option is None:
-                raise DomainError(
-                    ErrorCode.PROVIDER_INCOMPATIBLE,
-                    "Cursor model parameter is not advertised for the selected model",
-                    details={"parameter_id": param_id, "model_id": selection.model_id},
+                raise unsupported_setting(
+                    HarnessKind.CURSOR,
+                    HarnessSetting.MODEL_PARAMETER,
+                    f"{param_id}={value}",
+                    supported=(),
+                    model=selection.model_id,
                 )
             if option.category not in _MODEL_PARAMETER_CATEGORIES:
                 raise DomainError(

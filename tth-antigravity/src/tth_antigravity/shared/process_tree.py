@@ -9,9 +9,9 @@ import signal
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
-from tth_types.enums import ErrorCode
+from tth_types.enums import ErrorCode, ExecutableReason
 from tth_types.errors import DomainError
 
 from tth_antigravity.shared.windows_job import (
@@ -20,6 +20,9 @@ from tth_antigravity.shared.windows_job import (
     release_job,
     terminate_job,
 )
+
+# How long a killed root may take to be reaped once its pipes are closed.
+_REAP_TIMEOUT = 1.0
 
 # What cmd.exe acts on in a batch file's arguments, quoted or not.
 _BATCH_UNSAFE = frozenset('%!^&|<>"\r\n')
@@ -36,7 +39,7 @@ def check_batch_arguments(program: str, args: Sequence[str]) -> None:
                 ErrorCode.INVALID_EXECUTABLE,
                 f"cannot pass {arg!r} through the batch file {program}; "
                 "name the program it starts instead",
-                details={"path": program},
+                details={"reason": ExecutableReason.BATCH_FILE_UNSAFE_ARGS, "path": program},
             )
 
 
@@ -97,6 +100,21 @@ class ProcessTree:
             await asyncio.wait_for(self.process.wait(), timeout=escalation_timeout)
         self.kill()
 
+    async def reap(self) -> None:
+        """Wait for the killed root and let go of its pipes and job.
+
+        A descendant that left the group, and so outlived ``kill``, may hold the
+        pipes open; asyncio would wait for it. ``asyncio.subprocess.Process`` has no
+        public way to close them, so this closes its transport.
+        """
+        if self.process.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                self.process.kill()
+        cast(Any, self.process)._transport.close()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.process.wait(), timeout=_REAP_TIMEOUT)
+        self.close()
+
     def close(self) -> None:
         """Close the Windows Job Object (killing any remaining members)."""
         if self.job is not None:
@@ -118,7 +136,30 @@ async def spawn_in_process_tree(
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> ProcessTree:
-    """Spawn ``program`` in an isolated POSIX session or Windows kill-on-close Job Object."""
+    """Spawn ``program`` in an isolated POSIX session or Windows kill-on-close Job Object.
+
+    A cancelled call first finishes the spawn and then ends the whole tree. Left to
+    itself, asyncio kills only the root, and waits for a child that holds its pipes.
+    """
+    spawning = asyncio.create_task(_spawn(program, args, stdin=stdin, cwd=cwd, env=env))
+    try:
+        return await asyncio.shield(spawning)
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):  # a failed spawn left nothing to end
+            tree = await spawning
+            tree.kill()
+            await tree.reap()
+        raise
+
+
+async def _spawn(
+    program: str,
+    args: Sequence[str],
+    *,
+    stdin: int | None,
+    cwd: str | None,
+    env: Mapping[str, str] | None,
+) -> ProcessTree:
     if sys.platform == "win32":
         check_batch_arguments(program, args)
         process, job = await create_process_in_job(program, args, stdin=stdin, cwd=cwd, env=env)

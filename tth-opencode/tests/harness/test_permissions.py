@@ -114,7 +114,7 @@ async def test_a_session_starts_its_server_with_the_rules_of_its_probe(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:
     monkeypatch.delenv(CONFIG_CONTENT_ENV, raising=False)
-    release = match_release("1.2.27", platform="linux")
+    release = match_release("1.2.27")
     plan = (PermissionRule(permission="edit", pattern="*", action="deny"),)
 
     async def probe(

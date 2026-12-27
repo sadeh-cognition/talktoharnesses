@@ -12,6 +12,7 @@ import pytest
 from tests.runtime.fakes import FakeAdapter, SeedReply
 from tests.runtime.memory_persistence import MemoryPersistence
 from tests.unit.application.service_doubles import RecordingPublisher
+from tth_types.public_messages import public_message
 from tth_types.sandbox import (
     SandboxPolicy,
     SandboxPolicyRef,
@@ -212,6 +213,9 @@ async def test_switch_target_requires_successful_probe(tmp_path: Path) -> None:
     with pytest.raises(DomainError) as exc:
         await service.switch_harness("owner", cid, harness_id=unprobed.id, idempotency_key="k1")
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "this Codex harness has no successful probe yet; probe it before switching to it"
+    )
 
 
 # ---------------------------------------------------------------------------

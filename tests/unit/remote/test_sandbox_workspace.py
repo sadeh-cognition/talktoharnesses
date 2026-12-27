@@ -9,7 +9,8 @@ from typing import Any
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
+from tth_types.public_messages import public_message
 
 from talktoharnesses.remote import sandbox_workspace, workspace_runner
 from talktoharnesses.remote.sandbox_workspace import (

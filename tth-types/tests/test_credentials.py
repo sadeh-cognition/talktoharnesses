@@ -24,7 +24,7 @@ def test_status_round_trips_on_the_wire() -> None:
         state="unauthenticated",
         required=False,
         reason="credential_missing",
-        message="no opencode credentials on the TalkToHarnesses host",
+        message="no OpenCode credentials on the TalkToHarnesses host",
         login_file=".local/share/opencode/auth.json",
     )
 

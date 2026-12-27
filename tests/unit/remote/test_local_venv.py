@@ -79,6 +79,8 @@ def test_the_programs_are_the_ones_each_split_resolves() -> None:
     for kind in HarnessKind:
         package = f"tth_{kind.value}"
         source = root / package.replace("_", "-") / "src" / package / "shared" / "paths.py"
+        if not source.exists():
+            continue  # The kind brings its own program.
         for node in ast.parse(source.read_text(encoding="utf-8")).body:
             if isinstance(node, ast.AnnAssign) and isinstance(node.value, ast.Dict):
                 for key, value in zip(node.value.keys, node.value.values, strict=True):

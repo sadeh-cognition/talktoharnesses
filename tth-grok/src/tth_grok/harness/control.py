@@ -11,8 +11,8 @@ from __future__ import annotations
 import os
 from typing import Any, cast
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
+from tth_types.errors import DomainError, incompatible
 
 from tth_grok import __version__
 from tth_grok.acp.connection import AcpConnection
@@ -94,11 +94,12 @@ def _select_auth_method(auth_methods: frozenset[str]) -> str:
         return "xai.api_key"
     if "cached_token" in auth_methods:
         return "cached_token"
-    raise DomainError(
-        ErrorCode.PROVIDER_INCOMPATIBLE,
+    raise incompatible(
+        HarnessKind.GROK,
+        IncompatibleReason.AUTHENTICATION_REQUIRED,
         "Grok credentials are unavailable; seed the sandbox from a Grok login "
         "or pass XAI_API_KEY into the sandbox",
-        details={"reason": "authentication_required", "auth_methods": sorted(auth_methods)},
+        auth_methods=sorted(auth_methods),
     )
 
 
@@ -111,14 +112,12 @@ async def authenticate_grok(connection: AcpConnection[Any], auth_methods: frozen
         )
         await future
     except JsonRpcRemoteError as exc:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.GROK,
+            IncompatibleReason.AUTHENTICATION_FAILED,
             "Grok authentication failed; refresh the sandbox Grok login or XAI_API_KEY",
-            details={
-                "reason": "authentication_failed",
-                "method_id": method_id,
-                "remote_code": exc.code,
-            },
+            method_id=method_id,
+            remote_code=exc.code,
         ) from exc
     return method_id
 
@@ -144,14 +143,12 @@ async def request_with_authentication(
     except JsonRpcRemoteError as exc:
         if exc.code != ACP_AUTH_REQUIRED:
             raise
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.GROK,
+            IncompatibleReason.AUTHENTICATION_FAILED,
             "Grok still requires authentication after a headless login",
-            details={
-                "reason": "authentication_failed",
-                "method_id": method_id,
-                "remote_code": exc.code,
-            },
+            method_id=method_id,
+            remote_code=exc.code,
         ) from exc
 
 

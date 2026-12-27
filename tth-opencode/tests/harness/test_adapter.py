@@ -27,7 +27,13 @@ from tth_types.events import (
     ToolStartedPayload,
     TurnCompletedPayload,
 )
-from tth_types.harness import HarnessCapabilities, HarnessConfiguration, LaunchSnapshot
+from tth_types.harness import (
+    HarnessCapabilities,
+    HarnessConfiguration,
+    HarnessModeInfo,
+    LaunchSnapshot,
+)
+from tth_types.public_messages import public_message
 
 from tth_opencode.harness import adapter as adapter_module
 from tth_opencode.harness.adapter import OpenCodeAdapter
@@ -126,9 +132,10 @@ async def _probe_opencode(config: HarnessConfiguration):
     from tth_opencode.harness.compatibility import match_release
     from tth_opencode.harness.permissions import AgentRules
 
-    release = match_release("1.2.27", platform="linux")
+    release = match_release("1.2.27")
     rules: AgentRules = {}
-    return release.to_harness_capabilities(), release, rules
+    modes = (HarnessModeInfo(id="build"), HarnessModeInfo(id="plan"))
+    return release.to_harness_capabilities(modes=modes), release, rules
 
 
 @pytest.mark.asyncio
@@ -691,13 +698,13 @@ def test_opencode_model_ref_parsing() -> None:
         "providerID": "anthropic",
         "modelID": "claude-sonnet-4/extra",
     }
-    with pytest.raises(DomainError) as missing:
-        _opencode_model_ref("gpt-5")
-    assert missing.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    with pytest.raises(DomainError):
-        _opencode_model_ref("/only-model")
-    with pytest.raises(DomainError):
-        _opencode_model_ref("provider/")
+    for malformed in ("gpt-5", "/only-model", "provider/"):
+        with pytest.raises(DomainError) as refused:
+            _opencode_model_ref(malformed)
+        assert refused.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+        assert public_message(refused.value.code, details=refused.value.details) == (
+            "OpenCode needs a model named <provider>/<model>; choose one it lists"
+        )
 
 
 @pytest.mark.asyncio
@@ -924,7 +931,7 @@ async def test_mcp_attachment_on_create_and_resume(resume: bool, mcp_status: str
     client = McpClient("http://localhost")
     adapter = OpenCodeAdapter(http_client_factory=lambda _: client)
     adapter.prepare_port(19501)
-    release = match_release("1.2.27", platform="linux")
+    release = match_release("1.2.27")
     assert release.to_harness_capabilities().supports_mcp_servers
     adapter._release = release
     config = _config().model_copy(
@@ -962,7 +969,10 @@ async def test_mcp_attachment_on_create_and_resume(resume: bool, mcp_status: str
         else:
             with pytest.raises(DomainError, match="could not connect to MCP server") as error:
                 await operation
-            assert error.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+            message = public_message(error.value.code, details=error.value.details)
+            assert message.startswith(
+                'OpenCode could not connect to the MCP server "agentbahn_wiki"; '
+            )
             assert "secret" not in str(error.value)
             assert not any(path == "/session" for path, _ in client.posts)
         assert client.posts[0] == (
@@ -1224,7 +1234,7 @@ async def test_configured_mode_must_be_an_advertised_primary_agent(
     with pytest.raises(DomainError) as exc:
         await open_session("explore", 19523)
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"mode": "explore"}
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "explore")
 
     adapter, client = await open_session("plan", 19524)
     assert adapter._session is not None

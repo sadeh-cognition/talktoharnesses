@@ -92,7 +92,7 @@ SPLIT_SPECS: tuple[SplitSpec, ...] = (
         executable="prime-agent",
         floor_style="cli",
         transport_style="jsonl_rpc",
-        modes_doc="none; any mode is rejected (effort replaced it).",
+        modes_doc="none; any mode other than `default` is rejected (effort replaced it).",
     ),
     SplitSpec(
         kind="muse",

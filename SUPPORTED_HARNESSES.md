@@ -110,7 +110,7 @@ only.
 - Floor: CLI `>= 0.10.2` on linux
 - Latest verified: `prime-agent-0.10.2` on linux
 - Models and efforts are discovered at probe from the installed CLI.
-- Modes: none; any mode is rejected (effort replaced it).
+- Modes: none; any mode other than `default` is rejected (effort replaced it).
 - Transport: JSONL RPC
 
 ### Adapter capabilities

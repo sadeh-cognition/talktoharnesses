@@ -336,7 +336,7 @@ async def test_probe_refuses_a_tier_the_model_does_not_offer() -> None:
             )
         )
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"service_tier": "priority", "advertised_service_tiers": []}
+    assert (exc.value.details["value"], exc.value.details["supported"]) == ("priority", [])
 
 
 async def test_probe_caches_launch_and_advisory() -> None:

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import io
 import json
+import sys
 from types import SimpleNamespace
 from typing import Any
 
@@ -12,9 +14,10 @@ import pytest
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration
+from tth_types.public_messages import public_message
 
 from tth_claude.harness.compatibility import load_claude_compatibility
-from tth_claude.harness.probe import probe_claude
+from tth_claude.harness.probe import _discover_models, _import_claude_sdk, probe_claude
 
 _FLOOR = load_claude_compatibility().floor
 
@@ -140,20 +143,10 @@ async def test_bundled_cli_probe_success_and_import_edges(
         await probe_claude(HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp"))
     assert missing.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
 
-    def _bundled_fail() -> str:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "unable to determine bundled Claude Code CLI version",
-        )
-
-    monkeypatch.setattr(
-        probe_mod,
-        "_import_claude_sdk",
-        lambda: SimpleNamespace(__version__=_FLOOR.sdk_version),
-    )
-    monkeypatch.setattr(probe_mod, "_bundled_cli_version", _bundled_fail)
-    with pytest.raises(DomainError):
-        await probe_claude(HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp"))
+    monkeypatch.undo()
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk._cli_version", None)
+    with pytest.raises(DomainError) as no_cli_version:
+        probe_mod._bundled_cli_version()
 
     monkeypatch.setattr(
         probe_mod,
@@ -162,7 +155,11 @@ async def test_bundled_cli_probe_success_and_import_edges(
     )
     with pytest.raises(DomainError) as no_ver:
         await probe_claude(HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp"))
-    assert no_ver.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    for unreadable in (no_cli_version, no_ver):
+        assert public_message(unreadable.value.code, details=unreadable.value.details) == (
+            "the installed Claude version could not be read; "
+            "install a release that TalkToHarnesses supports"
+        )
 
 
 class _FreshHomeSdk:
@@ -384,3 +381,59 @@ def _not_json(*_args: object, **_kwargs: object) -> io.BytesIO:
 
 def _not_a_model_list(*_args: object, **_kwargs: object) -> io.BytesIO:
     return io.BytesIO(b'{"data": "none"}')
+
+
+def test_a_missing_sdk_is_explained(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)
+    with pytest.raises(DomainError) as exc:
+        _import_claude_sdk()
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "the SDK of the Claude harness is not installed where the harness runs; "
+        "rebuild the harness's image or install the SDK there"
+    )
+
+
+@pytest.mark.parametrize(
+    ("failure", "code", "expected"),
+    [
+        (
+            RuntimeError("Control request timeout: initialize"),
+            ErrorCode.PROVIDER_INCOMPATIBLE,
+            "the Claude CLI failed to list its models",
+        ),
+        (
+            BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
+            ErrorCode.SANDBOX_UNAVAILABLE,
+            "pids limit",
+        ),
+    ],
+)
+async def test_a_failed_discovery_is_explained(
+    failure: Exception, code: ErrorCode, expected: str
+) -> None:
+    class Client:
+        def __init__(self, _options: object) -> None: ...
+
+        async def __aenter__(self) -> None:
+            raise failure
+
+        async def __aexit__(self, *_exc: object) -> None: ...
+
+    sdk = SimpleNamespace(ClaudeAgentOptions=SimpleNamespace, ClaudeSDKClient=Client)
+    with pytest.raises(DomainError) as exc:
+        await _discover_models(sdk, "/tmp")
+    assert exc.value.code is code
+    assert expected in public_message(exc.value.code, details=exc.value.details)
+
+
+@pytest.mark.asyncio
+async def test_an_unsupported_platform_is_named_before_a_missing_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)
+    monkeypatch.setattr("tth_claude.harness.probe.sys.platform", "darwin")
+    with pytest.raises(DomainError) as exc:
+        await probe_claude(HarnessConfiguration(kind=HarnessKind.CLAUDE, working_directory="/tmp"))
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "Claude is not supported on darwin; supported platforms: linux, win32"
+    )

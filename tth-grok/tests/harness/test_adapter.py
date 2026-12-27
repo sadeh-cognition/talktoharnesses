@@ -68,7 +68,7 @@ class _UsageAcpProcess(_FakeAcpProcess):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stray_response", [False, True])
 async def test_live_xai_usage_is_emitted_before_prompt_terminal(stray_response: bool) -> None:
-    release = match_release("grok 1.0.5 (5115b46bc9) [stable]", platform="linux")
+    release = match_release("grok 1.0.5 (5115b46bc9) [stable]")
     adapter = GrokAdapter()
     adapter._release = release
     adapter._capabilities = release.to_harness_capabilities()
@@ -149,7 +149,7 @@ async def _started_adapter(
     session_model: str | None = None,
     model: str | None = None,
 ) -> tuple[GrokAdapter, Any]:
-    release = match_release("grok 1.0.5 (5115b46bc9) [stable]", platform="linux")
+    release = match_release("grok 1.0.5 (5115b46bc9) [stable]")
     adapter = GrokAdapter()
     adapter._release = release
     adapter._capabilities = release.to_harness_capabilities()
@@ -256,6 +256,7 @@ async def test_unusable_or_rejected_authentication_fails_start(
         await _started_adapter(proc)
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
     assert exc.value.details["reason"] == reason
+    assert exc.value.details["kind"] == "grok"
     methods = [request["method"] for request in proc.requests]
     assert methods == ["initialize", "session/new", *(["authenticate"] if reject_auth else [])]
 
@@ -388,7 +389,7 @@ async def test_rejected_turn_model_fails_the_submit() -> None:
 
 async def test_start_passes_configured_mcp_servers_over_acp() -> None:
     proc = _FakeAcpProcess(agent_version="1.0.5")
-    release = match_release("grok 1.0.5 (5115b46bc9) [stable]", platform="linux")
+    release = match_release("grok 1.0.5 (5115b46bc9) [stable]")
     adapter = GrokAdapter()
     adapter._release = release
     adapter._capabilities = release.to_harness_capabilities()
@@ -436,7 +437,7 @@ async def test_start_passes_configured_mcp_servers_over_acp() -> None:
 async def test_probe_accepts_only_the_default_mode(
     monkeypatch: pytest.MonkeyPatch, mode: str | None
 ) -> None:
-    release = match_release("grok 1.0.5 (5115b46bc9) [stable]", platform="linux")
+    release = match_release("grok 1.0.5 (5115b46bc9) [stable]")
 
     async def probe_grok(_config: HarnessConfiguration):
         return release.to_harness_capabilities(), release
@@ -463,13 +464,13 @@ async def test_probe_rejects_a_mode_grok_cannot_apply(monkeypatch: pytest.Monkey
         )
 
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"mode": "plan"}
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "plan")
 
 
 @pytest.mark.asyncio
 async def test_start_and_resume_reject_a_mode_grok_cannot_apply() -> None:
     proc = _FakeAcpProcess(agent_version="1.0.5")
-    release = match_release("grok 1.0.5 (5115b46bc9) [stable]", platform="linux")
+    release = match_release("grok 1.0.5 (5115b46bc9) [stable]")
     adapter = GrokAdapter()
     adapter._release = release
     adapter._capabilities = release.to_harness_capabilities()
@@ -504,7 +505,7 @@ async def test_start_and_resume_reject_a_mode_grok_cannot_apply() -> None:
 
     for exc in (start_exc, resume_exc):
         assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-        assert exc.value.details == {"mode": "plan"}
+        assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "plan")
     assert proc.requests == []
 
 

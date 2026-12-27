@@ -29,7 +29,7 @@ from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
 from tth_types.logins import (
     CredentialsInteraction,
     LoginAnswer,
@@ -42,6 +42,7 @@ from tth_types.logins import (
     TerminalInteraction,
     parse_login_interaction,
 )
+from tth_types.public_messages import public_message
 
 from talktoharnesses.gateway.credentials import MissingLogin
 from talktoharnesses.remote.managed_logins import ManagedLogins

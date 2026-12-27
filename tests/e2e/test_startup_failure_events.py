@@ -59,8 +59,9 @@ class _SseBody(httpx.AsyncByteStream):
         (
             409,
             "provider_incompatible",
-            {"reason": "authentication_required"},
-            "harness authentication failed; refresh the provider credentials on the TTH host",
+            {"reason": "authentication_required", "kind": "grok"},
+            "authentication of Grok failed; refresh the provider credentials on the "
+            "TalkToHarnesses host",
         ),
     ],
 )

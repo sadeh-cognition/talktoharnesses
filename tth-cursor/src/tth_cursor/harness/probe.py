@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import sys
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
+from tth_types.errors import DomainError, incompatible
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -21,6 +20,7 @@ from tth_types.harness import (
     HarnessModelInfo,
     LaunchSnapshot,
 )
+from tth_types.offered_settings import validate_effort, validate_mode, validate_model
 
 from tth_cursor.acp.connection import AcpConnection
 from tth_cursor.acp.protocol import cursor_acp_protocol
@@ -31,6 +31,7 @@ from tth_cursor.acp.schemas.cursor_ext import (
 from tth_cursor.harness.argv import build_cursor_argv
 from tth_cursor.harness.compatibility import (
     CursorReleaseRecord,
+    load_cursor_compatibility,
     match_release,
 )
 from tth_cursor.harness.control import (
@@ -38,24 +39,20 @@ from tth_cursor.harness.control import (
     initialize_cursor,
     set_cursor_config_option,
 )
+from tth_cursor.runtime.discovery import SharedDiscovery
 from tth_cursor.runtime.handle import ProcessHandle
 from tth_cursor.runtime.spec import ProcessSpec
 from tth_cursor.runtime.supervisor import ProcessSupervisor
-from tth_cursor.shared.effort import validate_effort
-from tth_cursor.shared.model_discovery import run_model_command
-from tth_cursor.shared.paths import resolve_kind_executable
+from tth_cursor.shared.cli_command import cli_version, locate_cli, run_cli
 
 _EFFORT_WORKER_COUNT = 4
-# The proxy treats these as "the kind's own mode": leave Cursor's session mode alone.
-_DEFAULT_MODES = frozenset({"", "default"})
+_STEP_TIMEOUT = 45.0
+"""Seconds the CLI has to open a session or to switch its model.
 
-
-def requested_cursor_mode(mode: str | None) -> str | None:
-    """Return the Cursor mode to set, or None to keep the session's default."""
-    if mode is None or mode in _DEFAULT_MODES:
-        return None
-    return mode
-
+Discovery outlives the probe that started it, so one the CLI never answers
+would hold up every later probe. It is the steps that are limited and not the
+whole: one that is only slow goes on, for the next probe to find its result.
+"""
 
 _EffortDiscovery = tuple[
     tuple[HarnessEffortInfo, ...],
@@ -64,14 +61,9 @@ _EffortDiscovery = tuple[
     tuple[HarnessModeInfo, ...],
 ]
 _EffortCacheKey = tuple[str, str, str, str]
-_EFFORT_CACHE: dict[
-    _EffortCacheKey,
-    _EffortDiscovery,
-] = {}
-_EFFORT_IN_FLIGHT: dict[
-    tuple[asyncio.AbstractEventLoop, _EffortCacheKey],
-    asyncio.Task[_EffortDiscovery],
-] = {}
+discoveries: SharedDiscovery[_EffortCacheKey, _EffortDiscovery] = SharedDiscovery(
+    "cursor-effort-discovery"
+)
 
 
 @dataclass(slots=True)
@@ -87,50 +79,29 @@ async def probe_cursor(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, CursorReleaseRecord]:
     """Run ``agent --version``, match compatibility, return capabilities + release."""
-    executable = resolve_kind_executable(config.kind)
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            str(executable),
-            "--version",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except OSError as exc:
-        raise DomainError(
-            ErrorCode.INVALID_EXECUTABLE,
-            f"failed to execute cursor agent: {exc}",
-            details={"executable": str(executable)},
-        ) from exc
-    stdout_b, stderr_b = await proc.communicate()
-    if proc.returncode not in (0, None):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "cursor agent --version failed",
-            details={
-                "returncode": proc.returncode,
-                "stderr": stderr_b.decode("utf-8", errors="replace")[:500],
-            },
-        )
-    version_stdout = stdout_b.decode("utf-8", errors="replace")
-    release = match_release(version_stdout, platform=sys.platform)
-    output = await run_model_command(
+    executable = locate_cli(config.kind, load_cursor_compatibility().floor.platforms)
+    release = match_release(await cli_version(executable, config.kind))
+    output = await run_cli(
         executable,
         "--list-models",
-        provider="Cursor",
+        kind=config.kind,
+        reason=IncompatibleReason.MODEL_DISCOVERY_FAILED,
         working_directory=config.working_directory,
     )
     models = _parse_models(output)
     capabilities = release.to_harness_capabilities()
     cache_key = (str(executable), release.id, config.working_directory, output)
-    cached = await _cached_model_efforts(
+    default_efforts, models, load_session, modes = await discoveries.result(
         cache_key,
-        executable,
-        config,
-        release,
-        capabilities,
-        models,
+        partial(
+            _discover_model_efforts,
+            executable=executable,
+            config=config,
+            release=release,
+            capabilities=capabilities,
+            models=models,
+        ),
     )
-    default_efforts, models, load_session, modes = cached
     capabilities = capabilities.model_copy(
         update={
             "models": models,
@@ -139,74 +110,21 @@ async def probe_cursor(
             "supports_resume": load_session,
         }
     )
+    validate_model(config, capabilities)
     validate_effort(config, capabilities)
-    requested_mode = requested_cursor_mode(config.mode)
-    if requested_mode is not None and all(mode.id != requested_mode for mode in modes):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Cursor mode is not advertised",
-            details={"mode": config.mode},
-        )
+    validate_mode(config, capabilities)
     return capabilities, release
 
 
-async def _cached_model_efforts(
-    cache_key: _EffortCacheKey,
-    executable: Path,
-    config: HarnessConfiguration,
-    release: CursorReleaseRecord,
-    capabilities: HarnessCapabilities,
-    models: tuple[HarnessModelInfo, ...],
-) -> _EffortDiscovery:
-    cached = _EFFORT_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    loop = asyncio.get_running_loop()
-    in_flight_key = (loop, cache_key)
-    task = _EFFORT_IN_FLIGHT.get(in_flight_key)
-    if task is None:
-        task = asyncio.create_task(
-            _discover_model_efforts(
-                executable,
-                config,
-                release,
-                capabilities,
-                models,
-            ),
-            name="cursor-effort-discovery",
-        )
-        _EFFORT_IN_FLIGHT[in_flight_key] = task
-        task.add_done_callback(partial(_finish_effort_discovery, cache_key, in_flight_key))
-    result = await asyncio.shield(task)
-    _EFFORT_CACHE[cache_key] = result
-    return result
-
-
-def _finish_effort_discovery(
-    cache_key: _EffortCacheKey,
-    in_flight_key: tuple[asyncio.AbstractEventLoop, _EffortCacheKey],
-    task: asyncio.Task[_EffortDiscovery],
-) -> None:
-    if _EFFORT_IN_FLIGHT.get(in_flight_key) is task:
-        del _EFFORT_IN_FLIGHT[in_flight_key]
-    if task.cancelled():
-        return
-    try:
-        result = task.result()
-    except Exception:  # noqa: BLE001 - failed discovery remains retryable
-        return
-    _EFFORT_CACHE[cache_key] = result
-
-
 async def _discover_model_efforts(
+    supervisor: ProcessSupervisor,
+    *,
     executable: Path,
     config: HarnessConfiguration,
     release: CursorReleaseRecord,
     capabilities: HarnessCapabilities,
     models: tuple[HarnessModelInfo, ...],
 ) -> _EffortDiscovery:
-    supervisor = ProcessSupervisor()
     launch = supervisor.build_launch_snapshot(
         executable_path=str(executable),
         working_directory=config.working_directory,
@@ -219,7 +137,8 @@ async def _discover_model_efforts(
     opened: list[_EffortWorker] = []
 
     async def open_worker() -> _EffortWorker:
-        worker = await _open_effort_worker(supervisor, launch, release)
+        async with asyncio.timeout(_STEP_TIMEOUT):
+            worker = await _open_effort_worker(supervisor, launch, release)
         opened.append(worker)
         return worker
 
@@ -395,13 +314,14 @@ async def _discover_worker_models(
         model_value = "default" if model.id == "auto" else model.id
         model_option = _require_model_option(options)
         if model_option.currentValue != model_value:
-            options = await set_cursor_config_option(
-                worker.connection,
-                session_id=worker.session_id,
-                config_id="model",
-                value=model_value,
-                options=options,
-            )
+            async with asyncio.timeout(_STEP_TIMEOUT):
+                options = await set_cursor_config_option(
+                    worker.connection,
+                    session_id=worker.session_id,
+                    config_id="model",
+                    value=model_value,
+                    options=options,
+                )
         discovered.append(
             (index, model.model_copy(update={"efforts": _efforts_from_options(options)}))
         )
@@ -454,8 +374,9 @@ def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:
             )
         )
     if not models:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.CURSOR,
+            IncompatibleReason.MODEL_DISCOVERY_FAILED,
             "Cursor advertised no models",
         )
     return tuple(models)

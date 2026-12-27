@@ -21,8 +21,8 @@ from tth_types.adapter import (
     SteerRequest,
     TurnRequest,
 )
-from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import ApprovalDecision, ErrorCode, HarnessKind, HarnessSetting
+from tth_types.errors import DomainError, conflicting_settings, require_offered
 from tth_types.events import HarnessEvent, InteractionRequestedPayload
 from tth_types.harness import (
     HarnessCapabilities,
@@ -64,7 +64,6 @@ ClientFactory = Callable[[Any], Any]
 # The raw message stream of a connected client (``native_transport``).
 TransportResolver = Callable[[Any], NativeTransport]
 _ClaudeEffort = Literal["low", "medium", "high", "max"]
-_MODE_IDS = frozenset(mode.id for mode in CLAUDE_MODES)
 # Stream failures in a row (no message between them) the reader retries.
 _STREAM_RETRIES = 3
 # What every session's CLI runs with, over the split's own environment.
@@ -111,18 +110,12 @@ def _permission_mode(config: HarnessConfiguration) -> PermissionMode:
     mode = config.mode or "default"
     if config.yolo:
         if mode != "default":
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "Claude yolo already bypasses permissions; it takes no other mode",
-                details={"mode": config.mode},
+            # Yolo already bypasses permissions.
+            raise conflicting_settings(
+                config.kind, HarnessSetting.MODE, mode, other=HarnessSetting.YOLO
             )
         return "bypassPermissions"
-    if mode not in _MODE_IDS:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "unsupported Claude mode",
-            details={"mode": config.mode},
-        )
+    require_offered(config.kind, HarnessSetting.MODE, mode, (info.id for info in CLAUDE_MODES))
     return cast(PermissionMode, mode)
 
 

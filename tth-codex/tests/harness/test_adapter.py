@@ -45,6 +45,7 @@ from tth_types.harness import (
     LaunchSnapshot,
     WorkspaceGrant,
 )
+from tth_types.public_messages import public_message
 
 from tests.harness.fakes import FakeCodex, harness_config
 from tests.releases import launch_snapshot
@@ -184,7 +185,7 @@ async def test_start_and_resume_run_on_the_configured_service_tier(
     async def fake_probe(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
 
-        release = match_release(sdk_version="0.169.0", runtime_version="0.169.0", platform="linux")
+        release = match_release(sdk_version="0.169.0", runtime_version="0.169.0")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
@@ -228,7 +229,7 @@ async def test_start_and_every_resume_attempt_carry_the_workspace_grant(
     async def fake_probe(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
 
-        release = match_release(sdk_version="0.169.0", runtime_version="0.169.0", platform="linux")
+        release = match_release(sdk_version="0.169.0", runtime_version="0.169.0")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_codex.harness.adapter.probe_codex", fake_probe)
@@ -273,7 +274,7 @@ def _tiered_probe(release_caps_models: tuple[HarnessModelInfo, ...]):
     async def fake_probe(config: HarnessConfiguration):
         from tth_codex.harness.compatibility import match_release
 
-        release = match_release(sdk_version="0.169.0", runtime_version="0.169.0", platform="linux")
+        release = match_release(sdk_version="0.169.0", runtime_version="0.169.0")
         caps = release.to_harness_capabilities().model_copy(update={"models": release_caps_models})
         return caps, release
 
@@ -307,7 +308,10 @@ async def test_a_turn_model_without_the_threads_tier_is_refused_up_front(
     with pytest.raises(DomainError) as exc:
         await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi", model="gpt-plain"))
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"model": "gpt-plain", "service_tier": "priority"}
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        'Codex does not offer the service tier "priority" for the model "gpt-plain"; '
+        "leave the service tier unset, or choose another model"
+    )
     assert not FakeCodex.instances[0].threads[0].handles
     # A model the probe did not list is left to Codex.
     await adapter.submit(session, TurnRequest(turn_id=uuid4(), prompt="hi", model="gpt-unlisted"))
@@ -1253,7 +1257,8 @@ def test_codex_settings_reject_an_unknown_mode() -> None:
     with pytest.raises(DomainError) as exc:
         _codex_settings("danger-zone")
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"mode": "danger-zone"}
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "danger-zone")
+    assert exc.value.details["supported"] == ["read_only", "workspace_write", "full_access"]
 
 
 def test_codex_settings_import_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1320,7 +1325,7 @@ async def test_probe_rejects_unsupported_codex_mode(
         await adapter.probe(harness_config().model_copy(update={"mode": "plan"}))
 
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"mode": "plan"}
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "plan")
 
 
 @pytest.mark.asyncio

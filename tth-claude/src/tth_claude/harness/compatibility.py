@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import json
-import sys
 from functools import lru_cache
 from importlib import resources
 
 from pydantic import BaseModel, ConfigDict, Field
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
+from tth_types.enums import HarnessKind
 from tth_types.harness import HarnessCapabilities
 
 from tth_claude.shared.compatibility import (
@@ -17,11 +15,11 @@ from tth_claude.shared.compatibility import (
     LatestVerified,
     MatrixMode,
     ReleaseCapabilities,
-    assert_supported_platform,
     compare_dotted,
     enforce_operation,
     validate_floor_document,
 )
+from tth_claude.shared.sdk import require_version
 
 _COMPAT = ConfigDict(extra="forbid", frozen=True)
 
@@ -62,7 +60,7 @@ def load_claude_compatibility() -> ClaudeCompatibilityDoc:
     root = resources.files("tth_claude.data.compatibility")
     data = (root / "claude.json").read_text(encoding="utf-8")
     doc = ClaudeCompatibilityDoc.model_validate(json.loads(data))
-    validate_floor_document(doc, harness_label="claude", compare=compare_dotted)
+    validate_floor_document(doc, kind=HarnessKind.CLAUDE, compare=compare_dotted)
     return doc
 
 
@@ -70,23 +68,16 @@ def match_release(
     *,
     sdk_version: str,
     cli_version: str,
-    platform: str | None = None,
 ) -> ClaudeReleaseRecord:
-    plat = platform or sys.platform
     doc = load_claude_compatibility()
     floor = doc.floor
-    assert_supported_platform(plat, floor.platforms, harness_label="claude")
     # The SDK is pinned and runs only the CLI it bundles: the floor is that exact pair.
-    if sdk_version != floor.sdk_version or cli_version != floor.version:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "unknown claude release",
-            details={
-                "sdk_version": sdk_version,
-                "cli_version": cli_version,
-                "floor_sdk_version": floor.sdk_version,
-                "floor_cli_version": floor.version,
-            },
+    for package, installed, required in (
+        ("claude-agent-sdk", sdk_version, floor.sdk_version),
+        ("claude-code", cli_version, floor.version),
+    ):
+        require_version(
+            package=package, installed=installed, required=required, kind=HarnessKind.CLAUDE
         )
     return ClaudeReleaseRecord(
         id=f"claude-agent-sdk-{sdk_version}-bundled-{cli_version}",
@@ -109,7 +100,7 @@ def enforce_published_operation(
         release.capabilities,
         mode=mode,
         platforms=release.platforms,
-        harness_label="claude",
+        kind=HarnessKind.CLAUDE,
         platform=platform,
         enforce=enforce_published,
     )

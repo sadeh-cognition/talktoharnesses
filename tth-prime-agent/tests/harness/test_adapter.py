@@ -166,7 +166,10 @@ def test_build_argv_uses_effort_and_rejects_legacy_mode() -> None:
     assert "--extension" not in argv
     # Prime Agent has no permission prompts, so yolo adds no flag.
     assert adapter.build_argv(_config().model_copy(update={"yolo": True})) == argv
-    with pytest.raises(DomainError, match="mode no longer represents thinking"):
+    # The default mode is every harness's own.
+    for mode in ("", "default"):
+        assert adapter.build_argv(_config().model_copy(update={"mode": mode})) == argv
+    with pytest.raises(DomainError, match="does not support the requested mode"):
         adapter.build_argv(_config().model_copy(update={"mode": "high", "effort": None}))
 
 

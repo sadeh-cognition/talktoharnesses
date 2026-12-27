@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from tth_types.harness import (
     HarnessConfiguration,
     LaunchSnapshot,
 )
+from tth_types.public_messages import public_message
 
 from tests.fakes import _FakeAcpProcess
 from tth_grok.harness import probe as probe_mod
@@ -78,7 +80,7 @@ async def test_probe_grok_success_and_error_paths(monkeypatch: pytest.MonkeyPatc
     def _resolve_kind(_kind: object) -> Path:
         return executable
 
-    monkeypatch.setattr(probe_mod, "resolve_kind_executable", _resolve_kind)
+    monkeypatch.setattr("tth_grok.shared.cli_command.resolve_kind_executable", _resolve_kind)
 
     async def ok_exec(*_a: object, **_k: object) -> _Proc:
         return _Proc(b"grok 1.0.1 (3cd0d0cbce)")
@@ -86,8 +88,8 @@ async def test_probe_grok_success_and_error_paths(monkeypatch: pytest.MonkeyPatc
     async def models(*_a: object, **_k: object) -> str:
         return "Default model: grok-4.5\n\nAvailable models:\n  * grok-4.5 (default)\n"
 
-    monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", ok_exec)
-    monkeypatch.setattr(probe_mod, "run_model_command", models)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", ok_exec)
+    monkeypatch.setattr(probe_mod, "run_cli", models)
 
     async def no_resume(*_args: object) -> probe_mod._InitializeProbe:
         return probe_mod._InitializeProbe(load_session=False)
@@ -107,7 +109,7 @@ async def test_probe_grok_success_and_error_paths(monkeypatch: pytest.MonkeyPatc
     async def boom(*_a: object, **_k: object) -> _Proc:
         raise OSError("cannot exec")
 
-    monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", boom)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", boom)
     with pytest.raises(DomainError) as os_exc:
         await probe_mod.probe_grok(
             HarnessConfiguration(
@@ -120,7 +122,7 @@ async def test_probe_grok_success_and_error_paths(monkeypatch: pytest.MonkeyPatc
     async def bad_rc(*_a: object, **_k: object) -> _Proc:
         return _Proc(b"", returncode=3)
 
-    monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", bad_rc)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", bad_rc)
     with pytest.raises(DomainError) as rc_exc:
         await probe_mod.probe_grok(
             HarnessConfiguration(
@@ -152,7 +154,7 @@ async def test_grok_resume_probe_reads_initialize_capability(
             kind=HarnessKind.GROK,
             working_directory="/tmp",
         ),
-        match_release("grok 1.0.0 (3cd0d0cbce)", platform="linux"),
+        match_release("grok 1.0.0 (3cd0d0cbce)"),
         capabilities,
     )
 
@@ -174,7 +176,7 @@ async def test_probe_grok_reads_per_model_efforts_and_labels_from_initialize(
     def _resolve_kind(_kind: object) -> Path:
         return executable
 
-    monkeypatch.setattr(probe_mod, "resolve_kind_executable", _resolve_kind)
+    monkeypatch.setattr("tth_grok.shared.cli_command.resolve_kind_executable", _resolve_kind)
 
     async def ok_exec(*_a: object, **_k: object) -> _Proc:
         return _Proc(b"grok 1.0.98 (11c359439e88) [stable]")
@@ -243,8 +245,8 @@ async def test_probe_grok_reads_per_model_efforts_and_labels_from_initialize(
         spawned.append(proc)
         return proc
 
-    monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", ok_exec)
-    monkeypatch.setattr(probe_mod, "run_model_command", models)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", ok_exec)
+    monkeypatch.setattr(probe_mod, "run_cli", models)
     monkeypatch.setattr(
         probe_mod,
         "ProcessSupervisor",
@@ -336,3 +338,54 @@ def test_parse_initialize_result_handles_effort_fallbacks_and_edge_cases() -> No
     ]
     # Missing/unknown currentModelId falls back to the first model with non-empty efforts.
     assert parsed.default_efforts == custom.efforts
+
+
+@pytest.mark.asyncio
+async def test_an_unsupported_platform_is_named_before_a_missing_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TALKTOHARNESSES_GROK_EXECUTABLE", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr("tth_grok.shared.cli_command.sys.platform", "darwin")
+
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_grok(
+            HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp")
+        )
+
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "Grok is not supported on darwin; supported platforms: linux"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        (
+            "echo secret-output >&2; exit 3",
+            "the Grok CLI failed when asked for its version; "
+            "check that it runs where the harness runs",
+        ),
+        (
+            "echo secret-output; echo more",
+            "the installed Grok version could not be read; "
+            "install a release that TalkToHarnesses supports",
+        ),
+    ],
+)
+async def test_a_cli_without_a_usable_version_is_explained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, expected: str
+) -> None:
+    cli = tmp_path / "cli"
+    cli.write_text(f"#!/bin/sh\n{script}\n")
+    cli.chmod(0o755)
+    monkeypatch.setenv("TALKTOHARNESSES_GROK_EXECUTABLE", str(cli))
+
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_grok(
+            HarnessConfiguration(kind=HarnessKind.GROK, working_directory=str(tmp_path))
+        )
+
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert public_message(exc.value.code, details=exc.value.details) == expected

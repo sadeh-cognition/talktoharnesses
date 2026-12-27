@@ -38,6 +38,7 @@ from tth_types.harness import (
     InteractionAnswer,
     LaunchSnapshot,
 )
+from tth_types.public_messages import public_message
 
 from tth_muse.harness import adapter as adapter_module
 from tth_muse.harness import config_dir as config_dir_module
@@ -928,7 +929,7 @@ async def test_probe_rejects_a_mode_muse_cannot_apply() -> None:
             HarnessConfiguration(kind=HarnessKind.MUSE, working_directory="/tmp", mode="plan")
         )
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"mode": "plan"}
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "plan")
 
 
 @pytest.mark.parametrize("resume", [False, True])
@@ -965,7 +966,7 @@ async def test_start_and_resume_reject_a_mode_muse_cannot_apply(
         else:
             await adapter.start(request)
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"mode": "plan"}
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "plan")
     assert host.commands == []
 
 
@@ -1259,3 +1260,75 @@ async def test_adapter_environment_points_host_at_private_config_dir(
         )
     )
     assert not xdg_root.exists()
+
+
+@pytest.mark.asyncio
+async def test_an_unsupported_platform_is_named_before_a_missing_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TALKTOHARNESSES_MUSE_EXECUTABLE", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr("tth_muse.shared.cli_command.sys.platform", "darwin")
+
+    with pytest.raises(DomainError) as exc:
+        await probe_muse(HarnessConfiguration(kind=HarnessKind.MUSE, working_directory="/tmp"))
+
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "Muse is not supported on darwin; supported platforms: linux"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_cli_that_cannot_be_started_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    def installed(_kind: HarnessKind) -> Path:
+        return Path("/home/alice/bin/muse")
+
+    async def cannot_launch(*_args: object, **_kwargs: object) -> None:
+        raise OSError("Exec format error")
+
+    monkeypatch.delenv("TALKTOHARNESSES_MUSE_EXECUTABLE", raising=False)
+    monkeypatch.setattr("tth_muse.shared.cli_command.resolve_kind_executable", installed)
+    monkeypatch.setattr(
+        "tth_muse.shared.process_tree.asyncio.create_subprocess_exec", cannot_launch
+    )
+
+    with pytest.raises(DomainError) as exc:
+        await probe_muse(HarnessConfiguration(kind=HarnessKind.MUSE, working_directory="/tmp"))
+
+    assert exc.value.code is ErrorCode.INVALID_EXECUTABLE
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "the muse CLI was found but could not be started"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        (
+            "echo secret-output >&2; exit 3",
+            "the Muse CLI failed when asked for its version; "
+            "check that it runs where the harness runs",
+        ),
+        (
+            "echo secret-output; echo more",
+            "the installed Muse version could not be read; "
+            "install a release that TalkToHarnesses supports",
+        ),
+    ],
+)
+async def test_a_cli_without_a_usable_version_is_explained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, expected: str
+) -> None:
+    cli = tmp_path / "cli"
+    cli.write_text(f"#!/bin/sh\n{script}\n")
+    cli.chmod(0o755)
+    monkeypatch.setenv("TALKTOHARNESSES_MUSE_EXECUTABLE", str(cli))
+
+    with pytest.raises(DomainError) as exc:
+        await probe_muse(
+            HarnessConfiguration(kind=HarnessKind.MUSE, working_directory=str(tmp_path))
+        )
+
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert public_message(exc.value.code, details=exc.value.details) == expected

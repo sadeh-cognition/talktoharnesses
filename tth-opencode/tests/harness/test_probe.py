@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
 from tth_types.errors import DomainError
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration
+from tth_types.public_messages import public_message
 
 from tth_opencode.harness import probe as probe_mod
 
@@ -60,7 +62,7 @@ async def test_probe_opencode_success_and_error_paths(monkeypatch: pytest.Monkey
     def _resolve_kind(_kind: object) -> Path:
         return executable
 
-    monkeypatch.setattr(probe_mod, "resolve_kind_executable", _resolve_kind)
+    monkeypatch.setattr("tth_opencode.shared.cli_command.resolve_kind_executable", _resolve_kind)
 
     async def ok_exec(*_a: object, **_k: object) -> _Proc:
         return _Proc(b"1.2.27")
@@ -76,7 +78,7 @@ async def test_probe_opencode_success_and_error_paths(monkeypatch: pytest.Monkey
         )
 
     monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", ok_exec)
-    monkeypatch.setattr(probe_mod, "run_model_command", run_cmd)
+    monkeypatch.setattr(probe_mod, "run_cli", run_cmd)
     caps, release, _rules = await probe_mod.probe_opencode(
         HarnessConfiguration(
             kind=HarnessKind.OPENCODE,
@@ -201,7 +203,7 @@ def test_an_agent_without_readable_rules_is_refused(output: str) -> None:
 def _fake_cli(
     monkeypatch: pytest.MonkeyPatch, executable: Path, *, config: str = "{}"
 ) -> list[tuple[Path, tuple[str, ...], str]]:
-    """Stub ``--version`` and route ``run_model_command`` by subcommand."""
+    """Stub ``--version`` and route ``run_cli`` by subcommand."""
     calls: list[tuple[Path, tuple[str, ...], str]] = []
 
     def _resolve_kind(_kind: object) -> Path:
@@ -210,8 +212,14 @@ def _fake_cli(
     async def version_exec(*_a: object, **_k: object) -> _Proc:
         return _Proc(b"1.2.27")
 
-    async def run(exe: Path, *args: str, provider: str, working_directory: str) -> str:
-        assert provider == "OpenCode"
+    async def run(
+        exe: Path,
+        *args: str,
+        kind: HarnessKind,
+        reason: IncompatibleReason | None,
+        working_directory: str,
+    ) -> str:
+        assert kind is HarnessKind.OPENCODE
         calls.append((exe, args, working_directory))
         if args == ("agent", "list"):
             return _AGENT_LIST
@@ -219,9 +227,9 @@ def _fake_cli(
             return config
         return 'opencode/big-pickle\n{"name":"Big Pickle"}\n'
 
-    monkeypatch.setattr(probe_mod, "resolve_kind_executable", _resolve_kind)
+    monkeypatch.setattr("tth_opencode.shared.cli_command.resolve_kind_executable", _resolve_kind)
     monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", version_exec)
-    monkeypatch.setattr(probe_mod, "run_model_command", run)
+    monkeypatch.setattr(probe_mod, "run_cli", run)
     return calls
 
 
@@ -256,7 +264,13 @@ async def test_probe_names_each_model_provider_from_config_then_the_catalog(
         config='{"provider": {"lmstudio": {"name": "LM Studio"}, "opencode": {"name": "Zen"}}}',
     )
 
-    async def run(exe: Path, *args: str, provider: str, working_directory: str) -> str:
+    async def run(
+        exe: Path,
+        *args: str,
+        kind: HarnessKind,
+        reason: IncompatibleReason | None,
+        working_directory: str,
+    ) -> str:
         if args[0] == "models":
             return (
                 'opencode-go/glm-5.3\n{"providerID":"opencode-go","name":"GLM-5.3"}\n'
@@ -265,10 +279,10 @@ async def test_probe_names_each_model_provider_from_config_then_the_catalog(
                 'lmstudio/openai/gpt-oss-20b\n{"name":"GPT OSS 20B"}\n'
                 'ollama/qwen3\n{"providerID":"ollama"}\n'
             )
-        return await cli(exe, *args, provider=provider, working_directory=working_directory)
+        return await cli(exe, *args, kind=kind, reason=reason, working_directory=working_directory)
 
-    cli = probe_mod.run_model_command
-    monkeypatch.setattr(probe_mod, "run_model_command", run)
+    cli = probe_mod.run_cli
+    monkeypatch.setattr(probe_mod, "run_cli", run)
     catalog.write_text(
         '{"opencode": {"name": "OpenCode", "models": {}},'
         ' "opencode-go": {"name": "OpenCode Go", "models": {}}}'
@@ -464,11 +478,84 @@ async def test_probe_rejects_a_mode_that_is_not_a_selectable_agent(
             HarnessConfiguration(kind=HarnessKind.OPENCODE, working_directory="/tmp", mode=mode)
         )
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-    assert exc.value.details == {"mode": mode}
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", mode)
 
 
+@pytest.mark.asyncio
+async def test_an_unsupported_platform_is_named_before_a_missing_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TALKTOHARNESSES_OPENCODE_EXECUTABLE", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr("tth_opencode.shared.cli_command.sys.platform", "darwin")
+
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_opencode(
+            HarnessConfiguration(kind=HarnessKind.OPENCODE, working_directory="/tmp")
+        )
+
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "OpenCode is not supported on darwin; supported platforms: linux, win32"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell script")
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("mode", "agent"), [(None, None), ("", None), ("default", None), ("plan", "plan")]
+    ("script", "expected"),
+    [
+        (
+            "echo secret-output >&2; exit 3",
+            "the OpenCode CLI failed when asked for its version; "
+            "check that it runs where the harness runs",
+        ),
+        (
+            "echo secret-output; echo more",
+            "the installed OpenCode version could not be read; "
+            "install a release that TalkToHarnesses supports",
+        ),
+    ],
 )
-def test_opencode_agent_maps_default_modes_to_no_agent(mode: str | None, agent: str | None) -> None:
-    assert probe_mod.opencode_agent(mode) == agent
+async def test_a_cli_without_a_usable_version_is_explained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, expected: str
+) -> None:
+    cli = tmp_path / "cli"
+    cli.write_text(f"#!/bin/sh\n{script}\n")
+    cli.chmod(0o755)
+    monkeypatch.setenv("TALKTOHARNESSES_OPENCODE_EXECUTABLE", str(cli))
+
+    with pytest.raises(DomainError) as exc:
+        await probe_mod.probe_opencode(
+            HarnessConfiguration(kind=HarnessKind.OPENCODE, working_directory=str(tmp_path))
+        )
+
+    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
+    assert public_message(exc.value.code, details=exc.value.details) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in CLI is a shell script")
+@pytest.mark.parametrize("exit_status", [1, 0])
+async def test_a_failed_or_empty_agent_list_is_not_called_a_model_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_status: int
+) -> None:
+    cli = tmp_path / "cli"
+    cli.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  --version) echo 1.2.27 ;;\n"
+        '  models) echo opencode/big-pickle; echo \'{"name":"Big Pickle"}\' ;;\n'
+        "  debug) echo '{}' ;;\n"
+        f"  *) exit {exit_status} ;;\n"
+        "esac\n"
+    )
+    cli.chmod(0o755)
+    monkeypatch.setenv("TALKTOHARNESSES_OPENCODE_EXECUTABLE", str(cli))
+
+    with pytest.raises(DomainError) as exc:
+        await _probe(str(tmp_path))
+
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "the OpenCode CLI failed to list its agents; check its configuration and that "
+        "it runs where the harness runs"
+    )

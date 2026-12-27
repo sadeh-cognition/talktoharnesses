@@ -12,7 +12,8 @@ from uuid import uuid4
 import pytest
 from docker.errors import APIError, ImageNotFound, NotFound
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError, public_message
+from tth_types.errors import DomainError
+from tth_types.public_messages import public_message
 from tth_types.sandbox import LocalService, SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
 from tth_types.split_api import SplitHealth
 
@@ -727,16 +728,18 @@ def _credential_scope(tmp_path: Path, config: SandboxConfig) -> IsolatedSandbox:
 
 
 @pytest.mark.parametrize(
-    ("kind", "api_keys", "login", "fixes"),
+    ("kind", "name", "api_keys", "login", "fixes"),
     [
         (
             HarnessKind.CLAUDE,
+            "Claude",
             ("ANTHROPIC_API_KEY",),
             ".claude/.credentials.json",
             "set TTH_SANDBOX_CLAUDE_AUTH_FILE to a credential file, or set ANTHROPIC_API_KEY",
         ),
         (
             HarnessKind.PRIME_AGENT,
+            "Prime Agent",
             (),
             ".prime/agent/auth.json",
             "or set TTH_SANDBOX_PRIME_AGENT_AUTH_FILE to a credential file",
@@ -747,13 +750,14 @@ def test_kind_without_any_credential_names_the_fixes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     kind: HarnessKind,
+    name: str,
     api_keys: tuple[str, ...],
     login: str,
     fixes: str,
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
-    for name in api_keys:
-        monkeypatch.delenv(name, raising=False)
+    for variable in api_keys:
+        monkeypatch.delenv(variable, raising=False)
     manager = _credential_scope(tmp_path, SandboxConfig(env_passthrough={kind: api_keys}))
     monkeypatch.setattr(manager, "_docker_client", _unreachable_docker)
 
@@ -766,7 +770,7 @@ def test_kind_without_any_credential_names_the_fixes(
     expected = tmp_path / login
     public = public_message(error.code, details=error.details)
     assert public == (
-        f"no {kind.value} credentials on the TalkToHarnesses host: "
+        f"no {name} credentials on the TalkToHarnesses host: "
         f"log in so that ~/{login} exists, {fixes}"
     )
     # Clients never learn the host's paths; the logged message adds the full one.
@@ -814,7 +818,7 @@ def test_a_claude_login_file_needs_a_gateway_that_keeps_only_the_claude_login(
     assert error.code is ErrorCode.SANDBOX_UNAVAILABLE
     assert error.details["reason"] == "credential_missing"
     public = public_message(error.code, details=error.details)
-    assert public.startswith("no claude credentials on the TalkToHarnesses host: log in")
+    assert public.startswith("no Claude credentials on the TalkToHarnesses host: log in")
     assert public.endswith("or set ANTHROPIC_API_KEY")
     # The host log names the file that was read; clients never see its path.
     assert error.message == f"{public} ({login})"
@@ -928,7 +932,7 @@ def test_configured_auth_file_that_is_gone_fails_clearly(
     }
     public = public_message(error.code, details=error.details)
     assert public == (
-        "the codex credential file that TTH_SANDBOX_CODEX_AUTH_FILE names was not found on "
+        "the Codex credential file that TTH_SANDBOX_CODEX_AUTH_FILE names was not found on "
         "the TalkToHarnesses host; log in there or set TTH_SANDBOX_CODEX_AUTH_FILE to an "
         "existing credential file"
     )

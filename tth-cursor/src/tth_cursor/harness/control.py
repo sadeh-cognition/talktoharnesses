@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any, cast
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting
+from tth_types.errors import DomainError, require_offered
 
 from tth_cursor import __version__
 from tth_cursor.acp.connection import AcpConnection
@@ -95,6 +95,31 @@ def find_cursor_config_option(
     return next((option for option in options if option.id == config_id), None)
 
 
+def _require_offered_value(
+    option: CursorSelectConfigOption,
+    value: str,
+    options: tuple[CursorSelectConfigOption, ...],
+) -> None:
+    """Refuse a value ``option`` does not list, by the setting that configures it."""
+    offered = [item.value for item in option.options]
+    if option.id in {"model", "mode"}:
+        require_offered(HarnessKind.CURSOR, HarnessSetting(option.id), value, offered)
+        return
+    # The other options are the selected model's own.
+    model_option = find_cursor_config_option(options, "model")
+    model = model_option.currentValue if model_option is not None else None
+    if option.category == "thought_level":
+        require_offered(HarnessKind.CURSOR, HarnessSetting.EFFORT, value, offered, model=model)
+        return
+    require_offered(
+        HarnessKind.CURSOR,
+        HarnessSetting.MODEL_PARAMETER,
+        f"{option.id}={value}",
+        (f"{option.id}={item}" for item in offered),
+        model=model,
+    )
+
+
 async def set_cursor_config_option(
     connection: AcpConnection[Any],
     *,
@@ -110,17 +135,7 @@ async def set_cursor_config_option(
             "Cursor configuration option is not advertised",
             details={"config_id": config_id},
         )
-    advertised = tuple(item.value for item in option.options)
-    if value not in advertised:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "Cursor configuration value is not advertised",
-            details={
-                "config_id": config_id,
-                "value": value,
-                "advertised_values": list(advertised),
-            },
-        )
+    _require_offered_value(option, value, options)
     if option.currentValue == value:
         return options
     result: object = None

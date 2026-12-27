@@ -13,7 +13,15 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from tth_types.credentials import CredentialStatus
+from tth_types.enums import IncompatibleReason
+from tth_types.errors import incompatible
 from tth_types.model_calls import ModelCallSections, TurnModelCalls
+from tth_types.offered_settings import (
+    validate_effort,
+    validate_mode,
+    validate_model,
+    validate_service_tier,
+)
 from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
 
 from talktoharnesses.application.command_processor import CommandProcessor
@@ -99,11 +107,6 @@ from talktoharnesses.domain.turn_summaries import (
     TurnSummaries,
     TurnSummaryQuery,
 )
-from talktoharnesses.providers.effort import (
-    advertised_model_id,
-    validate_effort,
-    validate_service_tier,
-)
 from talktoharnesses.providers.registry import AdapterRegistry, release_probe_adapter
 from talktoharnesses.runtime.manager import RuntimeManager
 from talktoharnesses.sandbox_policies import SandboxPolicyStore
@@ -165,6 +168,15 @@ def _adapter_probe_advisory(adapter: object) -> VersionAdvisory | None:
         if isinstance(advisory, VersionAdvisory):
             return advisory
     return None
+
+
+def _not_probed(harness: HarnessProjection) -> DomainError:
+    return incompatible(
+        harness.kind,
+        IncompatibleReason.NOT_PROBED,
+        "target harness has no successful probe",
+        harness_id=str(harness.id),
+    )
 
 
 class TalkToHarnessesService:
@@ -466,8 +478,10 @@ class TalkToHarnessesService:
         except DomainError:
             raise
         except Exception as exc:
+            # The client is sent to the server's log, so the cause has to be there.
+            logger.exception("harness probe failed harness=%s", harness_id)
             raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
+                ErrorCode.RUNTIME_START_FAILED,
                 "harness probe failed",
                 details={"harness_id": str(harness_id)},
             ) from exc
@@ -1429,45 +1443,18 @@ class TalkToHarnessesService:
             try:
                 resolved_probe = await self._persistence.get_harness_probe(harness.id, owner_id)
             except DomainError as exc:
-                raise DomainError(
-                    ErrorCode.PROVIDER_INCOMPATIBLE,
-                    "target harness has no successful probe",
-                    details={"harness_id": str(harness.id)},
-                ) from exc
+                raise _not_probed(harness) from exc
         else:
             resolved_probe = probe
         if resolved_probe is None:
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "target harness has no successful probe",
-                details={"harness_id": str(harness.id)},
-            )
+            raise _not_probed(harness)
         configuration = harness.configuration
         capabilities = resolved_probe.capabilities
-        if (
-            configuration.model
-            and capabilities.models
-            and all(
-                m.id != advertised_model_id(capabilities, configuration.model)
-                for m in capabilities.models
-            )
-        ):
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "target harness does not support the requested model",
-                details={"model": configuration.model},
-            )
-        # "default" is every kind's own mode, accepted though never advertised.
-        if (
-            configuration.mode not in {None, "", "default"}
-            and capabilities.modes
-            and all(m.id != configuration.mode for m in capabilities.modes)
-        ):
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "target harness does not support the requested mode",
-                details={"mode": configuration.mode},
-            )
+        # A stored probe that lists no models or no modes leaves the check to the split.
+        if capabilities.models:
+            validate_model(configuration, capabilities)
+        if capabilities.modes:
+            validate_mode(configuration, capabilities)
         validate_effort(configuration, capabilities)
         validate_service_tier(configuration, capabilities)
 

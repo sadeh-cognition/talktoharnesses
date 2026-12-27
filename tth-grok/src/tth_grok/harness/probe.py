@@ -2,37 +2,35 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
+from tth_types.errors import DomainError, incompatible
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessEffortInfo,
     HarnessModelInfo,
 )
+from tth_types.offered_settings import validate_effort
 
 from tth_grok.acp.connection import AcpConnection
 from tth_grok.acp.protocol import grok_acp_protocol
 from tth_grok.harness.argv import build_grok_argv
 from tth_grok.harness.compatibility import (
     GrokReleaseRecord,
+    load_grok_compatibility,
     match_release,
 )
 from tth_grok.harness.control import initialize_grok
 from tth_grok.runtime.spec import ProcessSpec
 from tth_grok.runtime.supervisor import ProcessSupervisor
-from tth_grok.shared.effort import validate_effort
-from tth_grok.shared.model_discovery import run_model_command
-from tth_grok.shared.paths import resolve_kind_executable
+from tth_grok.shared.cli_command import cli_version, locate_cli, run_cli
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,37 +42,14 @@ class _InitializeProbe:
 
 async def probe_grok(config: HarnessConfiguration) -> tuple[HarnessCapabilities, GrokReleaseRecord]:
     """Run ``grok --version``, match compatibility, return capabilities + release."""
-    executable = resolve_kind_executable(config.kind)
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            str(executable),
-            "--version",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except OSError as exc:
-        raise DomainError(
-            ErrorCode.INVALID_EXECUTABLE,
-            f"failed to execute grok: {exc}",
-            details={"executable": str(executable)},
-        ) from exc
-    stdout_b, stderr_b = await proc.communicate()
-    if proc.returncode not in (0, None):
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
-            "grok --version failed",
-            details={
-                "returncode": proc.returncode,
-                "stderr": stderr_b.decode("utf-8", errors="replace")[:500],
-            },
-        )
-    version_stdout = stdout_b.decode("utf-8", errors="replace")
-    release = match_release(version_stdout, platform=sys.platform)
+    executable = locate_cli(config.kind, load_grok_compatibility().floor.platforms)
+    release = match_release(await cli_version(executable, config.kind))
     models = _parse_models(
-        await run_model_command(
+        await run_cli(
             executable,
             "models",
-            provider="Grok",
+            kind=config.kind,
+            reason=IncompatibleReason.MODEL_DISCOVERY_FAILED,
             working_directory=config.working_directory,
         )
     )
@@ -227,8 +202,9 @@ def _parse_models(output: str) -> tuple[HarnessModelInfo, ...]:
             )
         models.append(HarnessModelInfo(id=model_id))
     if not models:
-        raise DomainError(
-            ErrorCode.PROVIDER_INCOMPATIBLE,
+        raise incompatible(
+            HarnessKind.GROK,
+            IncompatibleReason.MODEL_DISCOVERY_FAILED,
             "Grok advertised no models",
         )
     return tuple(models)

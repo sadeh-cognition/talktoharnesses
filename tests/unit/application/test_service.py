@@ -705,18 +705,6 @@ async def test_conversation_metadata_retention_and_probe_views() -> None:
     assert models == probe.capabilities.models
     assert modes == probe.capabilities.modes
 
-    class _BoomAdapter:
-        kind = HarnessKind.GROK
-
-        async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
-            del config
-            raise RuntimeError("native probe crashed")
-
-    service._registry.create = lambda kind: _BoomAdapter()  # type: ignore[method-assign, return-value]
-    with pytest.raises(DomainError) as exc:
-        await service.probe_harness("owner", h.id)
-    assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
-
     with pytest.raises(DomainError):
         await service.interrupt("owner", cid)
 
@@ -786,6 +774,27 @@ async def test_probe_harness_releases_adapter_after_success_and_failure() -> Non
     with pytest.raises(DomainError):
         await service.probe_harness("owner", h.id)
     assert released == ["ok", "fail"]
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_probe_failure_is_logged_and_sends_the_client_to_the_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, _p, _pub = grok_service(_now)
+    config = HarnessConfiguration(kind=HarnessKind.GROK, working_directory="/tmp/ws")
+    h = await service.create_harness("owner", name="h", configuration=config)
+    cause = ValueError("the split's reply has another schema")
+
+    class _UnreadableReply(GrokProbeAdapter):
+        async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
+            raise cause
+
+    service._registry.create = lambda kind: _UnreadableReply()  # type: ignore[method-assign, return-value]
+    with pytest.raises(DomainError) as failure:
+        await service.probe_harness("owner", h.id)
+    assert failure.value.code is ErrorCode.RUNTIME_START_FAILED
+    logged = [record.exc_info for record in caplog.records if str(h.id) in record.getMessage()]
+    assert [info and info[1] for info in logged] == [cause]
 
 
 # ---------------------------------------------------------------------------
@@ -1123,7 +1132,7 @@ async def test_switch_validation_accepts_the_default_mode_but_not_an_unadvertise
         else:
             with pytest.raises(DomainError) as exc:
                 await service._validate_switch_target("owner", harness)
-            assert exc.value.details == {"mode": "plan"}
+            assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "plan")
 
 
 @pytest.mark.asyncio
@@ -1134,12 +1143,17 @@ async def test_switch_validation_matches_a_cursor_selector_by_its_model_id() -> 
     service, p, _pub = grok_service(_now)
     for kind, model, accepted in (
         (HarnessKind.CURSOR, "composer-2.5[fast=false]", True),
+        # Cursor lists its default model as "auto".
+        (HarnessKind.CURSOR, "default", True),
+        (HarnessKind.CURSOR, "default[]", True),
         (HarnessKind.CURSOR, "composer-3[fast=false]", False),
         # Only Cursor's model ids take parameters.
         (HarnessKind.CODEX, "composer-2.5[fast=false]", False),
     ):
         capabilities = HarnessCapabilities(
-            kind=kind, version="1", models=(HarnessModelInfo(id="composer-2.5"),)
+            kind=kind,
+            version="1",
+            models=(HarnessModelInfo(id="auto"), HarnessModelInfo(id="composer-2.5")),
         )
         config = HarnessConfiguration(kind=kind, working_directory="/ws", model=model)
         harness = await service.create_harness("owner", name=model, configuration=config)
@@ -1149,7 +1163,9 @@ async def test_switch_validation_matches_a_cursor_selector_by_its_model_id() -> 
         else:
             with pytest.raises(DomainError) as exc:
                 await service._validate_switch_target("owner", harness)
-            assert exc.value.details == {"model": model}
+            # A Cursor selector is refused by its model id, without the parameters.
+            refused = "composer-3" if kind is HarnessKind.CURSOR else model
+            assert (exc.value.details["setting"], exc.value.details["value"]) == ("model", refused)
 
 
 @pytest.mark.asyncio

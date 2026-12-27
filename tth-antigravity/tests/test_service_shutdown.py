@@ -14,6 +14,7 @@ from tth_types.harness import HarnessCapabilities, LaunchSnapshot
 
 from tth_antigravity import service
 from tth_antigravity.harness import probe
+from tth_antigravity.runtime.discovery import _Running
 from tth_antigravity.runtime.spec import ProcessSpec
 from tth_antigravity.runtime.supervisor import ProcessSupervisor
 from tth_antigravity.sessions import SessionStore
@@ -53,7 +54,7 @@ async def test_shutdown_drains_primary_and_discovery_without_delaying_sessions(
     monkeypatch.setattr(service, "_shutdown_task", None)
     monkeypatch.setattr(service, "get_session_store", lambda: store)
     loop = asyncio.get_running_loop()
-    probe._SUPERVISORS[loop] = discovery
+    probe.discoveries._running[loop] = _Running(discovery)
     executable = tmp_path / "python"
     shutil.copy2(Path(sys.executable).resolve(), executable)
     spec = ProcessSpec(
@@ -102,7 +103,7 @@ async def test_shutdown_drains_primary_and_discovery_without_delaying_sessions(
     for owner in (primary, discovery):
         assert not owner._creation_tasks
         assert not owner._late_cleanup_tasks
-    assert loop not in probe._SUPERVISORS
+    assert loop not in probe.discoveries._running
 
 
 async def test_shutdown_waits_for_other_drains_before_reporting_failure(

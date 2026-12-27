@@ -284,7 +284,7 @@ def _patch_probe(monkeypatch: Any, kind: HarnessKind) -> None:
     async def probe_cursor(config: HarnessConfiguration):
         from tth_cursor.harness.compatibility import match_release
 
-        release = match_release("2026.08.04-aaa8809", platform="linux")
+        release = match_release("2026.08.04-aaa8809")
         return release.to_harness_capabilities(), release
 
     monkeypatch.setattr("tth_cursor.harness.adapter.probe_cursor", probe_cursor)

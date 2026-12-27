@@ -222,7 +222,7 @@ Cause, found 2026-10-25 by timing the probe's workload in fresh containers on
 a live scope's network and instrumenting its gateway:
 
 - Only the first probe in a split process is slow: effort discovery
-  (`_EFFORT_CACHE` in `tth_cursor/harness/probe.py`) opens four ACP sessions
+  (`discoveries` in `tth_cursor/harness/probe.py`) opens four ACP sessions
   and sets each of about 46 models. That takes about 25 s with or without the
   gateway, which leaves 35 s of the 60 s budget.
 - Through a proxy, Cursor opens a new CONNECT tunnel for nearly every request

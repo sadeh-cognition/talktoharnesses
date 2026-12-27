@@ -408,7 +408,7 @@ def test_delivered_protocol_fault_is_outcome_unknown() -> None:
 
 def test_initialize_requires_pinned_identity_and_resume_capability() -> None:
     adapter = GrokAdapter()
-    adapter._release = match_release("grok 1.0.0 (3cd0d0cbce) [stable]", platform="linux")
+    adapter._release = match_release("grok 1.0.0 (3cd0d0cbce) [stable]")
     with pytest.raises(DomainError) as exc:
         adapter._validate_initialize_identity({})
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
