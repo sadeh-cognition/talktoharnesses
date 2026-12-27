@@ -48,6 +48,7 @@ from tth_muse.sessions import SessionEntry, get_session_store
 from tth_muse.shared.directories import resolve_directory
 from tth_muse.shared.paths import resolve_kind_executable
 from tth_muse.shared.policy import RuntimePolicy
+from tth_muse.shared.probe_deadline import probe_in_time
 from tth_muse.shared.probe_handoff import ProbeHandoff
 
 logger = logging.getLogger(__name__)
@@ -184,9 +185,8 @@ _probes: ProbeHandoff[tuple[HarnessAdapter, HarnessCapabilities]] = ProbeHandoff
 async def probe(request: ProbeRequest) -> ProbeResponse:
     adapter = adapter_factory()
     _apply_redaction(adapter, request.redaction_patterns)
-    capabilities = await asyncio.wait_for(
-        adapter.probe(request.configuration),
-        timeout=_policy.start_resume_timeout,
+    capabilities = await probe_in_time(
+        adapter, request.configuration, timeout=_policy.start_resume_timeout
     )
     require_mcp_servers_supported(request.configuration, capabilities)
     process_bound = callable(getattr(adapter, "build_argv", None))
@@ -280,9 +280,8 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
     _import_seen(adapter, request.seen_native_ids, request.seen_stream_offsets)
 
     if capabilities is None:
-        capabilities = await asyncio.wait_for(
-            adapter.probe(request.configuration),
-            timeout=_policy.start_resume_timeout,
+        capabilities = await probe_in_time(
+            adapter, request.configuration, timeout=_policy.start_resume_timeout
         )
     require_mcp_servers_supported(request.configuration, capabilities)
     argv = _build_argv(adapter, request.configuration)

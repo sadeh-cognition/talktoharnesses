@@ -7,8 +7,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from tth_types.enums import HarnessKind, HarnessSetting
-from tth_types.errors import require_offered, unsupported_setting
+from tth_types.errors import require_offered
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration, HarnessModelInfo
+from tth_types.offered_settings import selected_mode, validate_model
 
 from tth_muse.harness.compatibility import compare_versions, load_muse_compatibility
 from tth_muse.harness.connection import MuseConnection
@@ -27,13 +28,7 @@ def build_argv(config: HarnessConfiguration) -> tuple[str, ...]:
 
 def require_default_mode(mode: str | None) -> None:
     """Muse's approval policy comes from ``yolo``, so only the default mode is honest."""
-    if mode not in {None, "", "default"}:
-        raise unsupported_setting(
-            HarnessKind.MUSE,
-            HarnessSetting.MODE,
-            mode,
-            supported=(),
-        )
+    require_offered(HarnessKind.MUSE, HarnessSetting.MODE, selected_mode(mode), ())
 
 
 async def probe_muse(config: HarnessConfiguration) -> HarnessCapabilities:
@@ -43,15 +38,14 @@ async def probe_muse(config: HarnessConfiguration) -> HarnessCapabilities:
     doc = load_muse_compatibility()
     executable = locate_cli(HarnessKind.MUSE, doc.floor.platforms)
     version, models = await _inspect_host(executable, config)
-    require_offered(
-        HarnessKind.MUSE, HarnessSetting.MODEL, config.model, (model.id for model in models)
-    )
-    return HarnessCapabilities(
+    capabilities = HarnessCapabilities(
         kind=HarnessKind.MUSE,
         version=version,
         models=models,
         **doc.floor.capabilities.model_dump(),
     )
+    validate_model(config, capabilities)
+    return capabilities
 
 
 async def _inspect_host(

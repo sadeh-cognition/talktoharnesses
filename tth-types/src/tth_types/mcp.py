@@ -11,8 +11,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from tth_types.enums import ErrorCode
-from tth_types.errors import DomainError
+from tth_types.enums import IncompatibleReason
+from tth_types.errors import incompatible
 from tth_types.harness import HarnessCapabilities, HarnessConfiguration, HarnessMcpServer
 
 
@@ -27,14 +27,11 @@ def require_mcp_servers_supported(
     """
     if not config.mcp_servers or capabilities.supports_mcp_servers:
         return
-    raise DomainError(
-        ErrorCode.PROVIDER_INCOMPATIBLE,
-        f"{capabilities.kind.value} does not support configured MCP servers; "
-        "remove mcp_servers from the harness configuration",
-        details={
-            "kind": config.kind.value,
-            "mcp_servers": [server.name for server in config.mcp_servers],
-        },
+    raise incompatible(
+        capabilities.kind,
+        IncompatibleReason.MCP_SERVERS_UNSUPPORTED,
+        f"{capabilities.kind.value} does not support configured MCP servers",
+        mcp_servers=[server.name for server in config.mcp_servers],
     )
 
 

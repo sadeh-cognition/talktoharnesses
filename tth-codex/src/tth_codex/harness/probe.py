@@ -17,7 +17,7 @@ from tth_types.harness import (
     HarnessModelInfo,
     HarnessServiceTierInfo,
 )
-from tth_types.offered_settings import validate_effort
+from tth_types.offered_settings import selected_mode, validate_effort
 
 from tth_codex.harness.compatibility import (
     CodexReleaseRecord,
@@ -44,15 +44,14 @@ CODEX_MODE_ALIASES = {
     "workspace-write": "workspace_write",
     "full-access": "full_access",
 }
-# Modes that mean Codex's own default mode, workspace write.
-_DEFAULT_MODES = frozenset({"", "default"})
 
 
 def canonical_codex_mode(mode: str | None) -> str | None:
     """The ``CODEX_MODES`` id a configured mode selects; None if it names none."""
-    if mode is None or mode in _DEFAULT_MODES:
+    selected = selected_mode(mode)
+    if selected is None:
         return "workspace_write"
-    canonical = CODEX_MODE_ALIASES.get(mode, mode)
+    canonical = CODEX_MODE_ALIASES.get(selected, selected)
     return canonical if any(info.id == canonical for info in CODEX_MODES) else None
 
 

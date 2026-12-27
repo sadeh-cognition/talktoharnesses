@@ -3358,3 +3358,19 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
   [Split services](decisions/split-services.md) and
   [Development guidelines](operations/development-guidelines.md).
+
+## [2026-12-27] fix | One rule for the default mode, and a hung probe is named
+
+- `tth_types.offered_settings` also decides the model and the mode
+  (`validate_model`, `validate_mode`, `selected_mode`), which the proxy and seven
+  splits each had their own copy of. Prime Agent takes `default`, as every other
+  harness does; it refused it before.
+- A probe that outlives the split's start timeout is `runtime_timeout` with reason
+  `probe` and names the harness, instead of reading "protocol error". Every split
+  vendors `shared/probe_deadline.py` and must carry `tests/test_probe_deadline.py`.
+- Unsupported MCP servers, and a switch to a harness with no successful probe, are
+  explained instead of reading "provider incompatible".
+- From strict review round 09 of `fix/actionable-runtime-probe-errors`.
+- Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Split services](decisions/split-services.md) and
+  [Development guidelines](operations/development-guidelines.md).

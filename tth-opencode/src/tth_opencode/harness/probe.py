@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import cast
 
 from pydantic import TypeAdapter
-from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting, IncompatibleReason
-from tth_types.errors import DomainError, incompatible, require_offered
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
+from tth_types.errors import DomainError, incompatible
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -23,7 +23,7 @@ from tth_types.harness import (
     HarnessModelInfo,
     HarnessProviderInfo,
 )
-from tth_types.offered_settings import validate_effort
+from tth_types.offered_settings import validate_effort, validate_mode
 
 from tth_opencode.harness.compatibility import (
     OpenCodeReleaseRecord,
@@ -51,28 +51,9 @@ _catalog_cache: dict[Path, tuple[tuple[int, int], Mapping[str, str]]] = {}
 # a partial file waits this long and reads once more.
 _CATALOG_RETRY_SECONDS = 0.1
 
-# Modes that select OpenCode's own default primary agent: send no ``agent``.
-_DEFAULT_MODES = frozenset({"", "default"})
-
 
 def reset_probe_cache_for_tests() -> None:
     _catalog_cache.clear()
-
-
-def opencode_agent(mode: str | None) -> str | None:
-    """The agent a configured mode selects; None means OpenCode's default primary agent."""
-    return None if mode is None or mode in _DEFAULT_MODES else mode
-
-
-def require_advertised_mode(mode: str | None, modes: tuple[HarnessModeInfo, ...]) -> None:
-    """Reject a mode the probe did not list as a primary agent."""
-    if modes:
-        require_offered(
-            HarnessKind.OPENCODE,
-            HarnessSetting.MODE,
-            opencode_agent(mode),
-            (info.id for info in modes),
-        )
 
 
 async def probe_opencode(
@@ -100,12 +81,12 @@ async def probe_opencode(
     modes, agent_rules, configured_names = await _project_metadata(
         executable, working_directory=config.working_directory
     )
-    require_advertised_mode(config.mode, modes)
     # OpenCode names a provider from its config, else from the catalog.
     names = {**await _catalog_provider_names(config.working_directory), **configured_names}
     capabilities = release.to_harness_capabilities(
         models=models, modes=modes, providers=_model_providers(models, names)
     )
+    validate_mode(config, capabilities)
     validate_effort(config, capabilities)
     return capabilities, release, agent_rules
 

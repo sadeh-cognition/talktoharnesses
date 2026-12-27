@@ -1,9 +1,9 @@
-"""Which of a harness's settings a selected model offers, and refusing the others.
+"""Which settings a harness, and the model selected on it, offers; refusing the others.
 
 The proxy checks a configuration against the capabilities a probe stored, and a
 split against those it has just probed. Both must read a model's own list, the
-harness-wide one it inherits and a model selector in the same way, so the rule
-lives here, beside the capabilities it reads.
+harness-wide one it inherits, a model selector and the default mode in the same
+way, so the rule lives here, beside the capabilities it reads.
 """
 
 from __future__ import annotations
@@ -17,6 +17,14 @@ from tth_types.harness import (
     HarnessModelInfo,
     HarnessServiceTierInfo,
 )
+
+# Modes that select the harness's own default one, which it need not list.
+_DEFAULT_MODES = frozenset({"", "default"})
+
+
+def selected_mode(mode: str | None) -> str | None:
+    """The mode a configured one selects; None for the harness's own default."""
+    return None if mode is None or mode in _DEFAULT_MODES else mode
 
 
 def advertised_model_id(capabilities: HarnessCapabilities, model: str) -> str:
@@ -74,6 +82,31 @@ def effective_service_tiers(
     """
     own = _own_service_tiers(capabilities, model)
     return capabilities.service_tiers if own is None else own
+
+
+def validate_model(
+    configuration: HarnessConfiguration,
+    capabilities: HarnessCapabilities,
+) -> None:
+    model = configuration.model
+    require_offered(
+        capabilities.kind,
+        HarnessSetting.MODEL,
+        advertised_model_id(capabilities, model) if model else None,
+        (item.id for item in capabilities.models),
+    )
+
+
+def validate_mode(
+    configuration: HarnessConfiguration,
+    capabilities: HarnessCapabilities,
+) -> None:
+    require_offered(
+        capabilities.kind,
+        HarnessSetting.MODE,
+        selected_mode(configuration.mode),
+        (item.id for item in capabilities.modes),
+    )
 
 
 def validate_effort(

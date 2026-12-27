@@ -290,6 +290,14 @@ class IncompatibleReason(StrEnum):
     PROVIDER_RELAY_FAILED = "provider_relay_failed"
     NO_MODEL = "no_model"
     MODEL_WITHOUT_PROVIDER = "model_without_provider"
+    MCP_SERVERS_UNSUPPORTED = "mcp_servers_unsupported"
+    NOT_PROBED = "not_probed"
+
+
+class TimeoutReason(StrEnum):
+    """What took too long: ``details["reason"]`` of a ``runtime_timeout`` that says so."""
+
+    PROBE = "probe"
 
 
 class HarnessSetting(StrEnum):

@@ -28,6 +28,7 @@ from tth_types.harness import (
 )
 from tth_types.mcp import acp_mcp_servers
 from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
+from tth_types.offered_settings import selected_mode
 
 from tth_cursor.acp.connection import AcpConnection
 from tth_cursor.acp.grants import SessionGrants
@@ -58,7 +59,7 @@ from tth_cursor.harness.model_calls import (
     count_turns,
 )
 from tth_cursor.harness.normalizer import CursorNormalizer
-from tth_cursor.harness.probe import probe_cursor, requested_cursor_mode
+from tth_cursor.harness.probe import probe_cursor
 from tth_cursor.runtime.handle import ProcessHandle
 from tth_cursor.shared.model_calls import TurnIndexTracker
 from tth_cursor.shared.questions import canonical_answer_values, canonical_questions
@@ -493,7 +494,7 @@ class CursorAdapter:
                 options=options,
             )
 
-        requested_mode = requested_cursor_mode(configured_mode)
+        requested_mode = selected_mode(configured_mode)
         if requested_mode is not None:
             options = await self._set_config_option(
                 session_id=session_id,

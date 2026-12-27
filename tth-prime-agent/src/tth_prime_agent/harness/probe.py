@@ -9,7 +9,7 @@ from tth_types.harness import (
     HarnessConfiguration,
     HarnessModelInfo,
 )
-from tth_types.offered_settings import validate_effort
+from tth_types.offered_settings import selected_mode, validate_effort
 
 from tth_prime_agent.harness.compatibility import (
     PrimeAgentReleaseRecord,
@@ -23,7 +23,7 @@ async def probe_prime_agent(
     config: HarnessConfiguration,
 ) -> tuple[HarnessCapabilities, PrimeAgentReleaseRecord]:
     # Thinking is the effort now.
-    require_offered(config.kind, HarnessSetting.MODE, config.mode, ())
+    require_offered(config.kind, HarnessSetting.MODE, selected_mode(config.mode), ())
     executable = locate_cli(config.kind, load_prime_agent_compatibility().floor.platforms)
     release = match_release(await cli_version(executable, config.kind))
     output = await run_cli(

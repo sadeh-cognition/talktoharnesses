@@ -27,7 +27,12 @@ from tth_types.events import (
     ToolStartedPayload,
     TurnCompletedPayload,
 )
-from tth_types.harness import HarnessCapabilities, HarnessConfiguration, LaunchSnapshot
+from tth_types.harness import (
+    HarnessCapabilities,
+    HarnessConfiguration,
+    HarnessModeInfo,
+    LaunchSnapshot,
+)
 from tth_types.public_messages import public_message
 
 from tth_opencode.harness import adapter as adapter_module
@@ -129,7 +134,8 @@ async def _probe_opencode(config: HarnessConfiguration):
 
     release = match_release("1.2.27")
     rules: AgentRules = {}
-    return release.to_harness_capabilities(), release, rules
+    modes = (HarnessModeInfo(id="build"), HarnessModeInfo(id="plan"))
+    return release.to_harness_capabilities(modes=modes), release, rules
 
 
 @pytest.mark.asyncio

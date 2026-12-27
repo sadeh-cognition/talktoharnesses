@@ -1,4 +1,4 @@
-"""Efforts, service tiers and model ids resolved against probed capabilities."""
+"""Configured settings resolved against probed capabilities."""
 
 from __future__ import annotations
 
@@ -10,13 +10,17 @@ from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
     HarnessEffortInfo,
+    HarnessModeInfo,
     HarnessModelInfo,
     HarnessServiceTierInfo,
 )
 from tth_types.offered_settings import (
     effective_efforts,
     effective_service_tiers,
+    selected_mode,
     validate_effort,
+    validate_mode,
+    validate_model,
     validate_service_tier,
 )
 
@@ -167,3 +171,38 @@ def test_cursor_model_selector_uses_base_model_efforts() -> None:
         ),
         capabilities,
     )
+
+
+@pytest.mark.parametrize(
+    ("mode", "selected"), [(None, None), ("", None), ("default", None), ("plan", "plan")]
+)
+def test_the_default_mode_selects_none(mode: str | None, selected: str | None) -> None:
+    assert selected_mode(mode) == selected
+
+
+@pytest.mark.parametrize("listed", [(), (HarnessModeInfo(id="plan"),)])
+def test_every_harness_takes_its_default_mode_but_no_unlisted_one(
+    listed: tuple[HarnessModeInfo, ...],
+) -> None:
+    capabilities = HarnessCapabilities(kind=HarnessKind.CURSOR, version="1", modes=listed)
+    configuration = HarnessConfiguration(kind=HarnessKind.CURSOR, working_directory="/tmp")
+    for mode in (None, "", "default", *(info.id for info in listed)):
+        validate_mode(configuration.model_copy(update={"mode": mode}), capabilities)
+    with pytest.raises(DomainError) as exc:
+        validate_mode(configuration.model_copy(update={"mode": "ask"}), capabilities)
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", "ask")
+    assert exc.value.details["supported"] == [info.id for info in listed]
+
+
+def test_a_model_is_refused_by_the_id_the_harness_would_list_it_under() -> None:
+    capabilities = HarnessCapabilities(
+        kind=HarnessKind.CURSOR,
+        version="1",
+        models=(HarnessModelInfo(id="auto"), HarnessModelInfo(id="composer-2.5")),
+    )
+    configuration = HarnessConfiguration(kind=HarnessKind.CURSOR, working_directory="/tmp")
+    for model in (None, "", "default", "composer-2.5[fast=false]"):
+        validate_model(configuration.model_copy(update={"model": model}), capabilities)
+    with pytest.raises(DomainError) as exc:
+        validate_model(configuration.model_copy(update={"model": "gpt-5[fast=true]"}), capabilities)
+    assert (exc.value.details["setting"], exc.value.details["value"]) == ("model", "gpt-5")

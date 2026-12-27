@@ -481,13 +481,6 @@ async def test_probe_rejects_a_mode_that_is_not_a_selectable_agent(
     assert (exc.value.details["setting"], exc.value.details["value"]) == ("mode", mode)
 
 
-@pytest.mark.parametrize(
-    ("mode", "agent"), [(None, None), ("", None), ("default", None), ("plan", "plan")]
-)
-def test_opencode_agent_maps_default_modes_to_no_agent(mode: str | None, agent: str | None) -> None:
-    assert probe_mod.opencode_agent(mode) == agent
-
-
 @pytest.mark.asyncio
 async def test_an_unsupported_platform_is_named_before_a_missing_cli(
     monkeypatch: pytest.MonkeyPatch,

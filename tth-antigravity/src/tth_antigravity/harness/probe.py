@@ -10,8 +10,8 @@ from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
-from tth_types.enums import ErrorCode, HarnessSetting
-from tth_types.errors import DomainError, require_offered
+from tth_types.enums import ErrorCode
+from tth_types.errors import DomainError
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -19,7 +19,7 @@ from tth_types.harness import (
     HarnessModeInfo,
     HarnessModelInfo,
 )
-from tth_types.offered_settings import validate_effort
+from tth_types.offered_settings import validate_effort, validate_mode, validate_model
 
 from tth_antigravity.acp.connection import AcpConnection
 from tth_antigravity.acp.protocol import antigravity_acp_protocol
@@ -49,16 +49,6 @@ from tth_antigravity.runtime.handle import ProcessHandle
 from tth_antigravity.runtime.spec import ProcessSpec
 from tth_antigravity.runtime.supervisor import ProcessSupervisor
 from tth_antigravity.shared.cli_command import cli_version, locate_cli
-
-# The proxy treats these as "the kind's own mode": leave agy's session alone.
-_DEFAULT_MODES = frozenset({"", "default"})
-
-
-def requested_antigravity_mode(mode: str | None) -> str | None:
-    """Return the agy mode to set, or None to keep the session's default."""
-    if mode is None or mode in _DEFAULT_MODES:
-        return None
-    return mode
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,19 +91,9 @@ async def probe_antigravity(
             "supports_resume": capabilities.supports_resume and discovery.resume_session,
         }
     )
-    require_offered(
-        config.kind,
-        HarnessSetting.MODEL,
-        config.model,
-        (model.id for model in discovery.models),
-    )
+    validate_model(config, capabilities)
     validate_effort(config, capabilities)
-    require_offered(
-        config.kind,
-        HarnessSetting.MODE,
-        requested_antigravity_mode(config.mode),
-        (mode.id for mode in discovery.modes),
-    )
+    validate_mode(config, capabilities)
     return capabilities, release
 
 

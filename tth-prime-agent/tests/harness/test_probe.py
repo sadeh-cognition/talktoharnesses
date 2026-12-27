@@ -31,8 +31,9 @@ def test_prime_agent_model_list_rejects_malformed_output(output: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="the stand-in CLI is a shell script")
-async def test_probe_accepts_version_on_stderr(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("mode", [None, "", "default"])
+async def test_probe_accepts_version_on_stderr_and_the_default_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str | None
 ) -> None:
     floor = load_prime_agent_compatibility().floor.version
     executable = tmp_path / "prime-agent"
@@ -52,6 +53,7 @@ async def test_probe_accepts_version_on_stderr(
         HarnessConfiguration(
             kind=HarnessKind.PRIME_AGENT,
             working_directory=str(tmp_path),
+            mode=mode,
         )
     )
     assert release.id == compatible_release().id

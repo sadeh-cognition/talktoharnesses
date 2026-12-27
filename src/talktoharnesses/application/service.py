@@ -13,12 +13,13 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from tth_types.credentials import CredentialStatus
-from tth_types.enums import HarnessSetting
-from tth_types.errors import require_offered
+from tth_types.enums import IncompatibleReason
+from tth_types.errors import incompatible
 from tth_types.model_calls import ModelCallSections, TurnModelCalls
 from tth_types.offered_settings import (
-    advertised_model_id,
     validate_effort,
+    validate_mode,
+    validate_model,
     validate_service_tier,
 )
 from tth_types.sandbox import SandboxPolicyRevision, SandboxStatus, SaveSandboxPolicy
@@ -166,6 +167,15 @@ def _adapter_probe_advisory(adapter: object) -> VersionAdvisory | None:
         if isinstance(advisory, VersionAdvisory):
             return advisory
     return None
+
+
+def _not_probed(harness: HarnessProjection) -> DomainError:
+    return incompatible(
+        harness.kind,
+        IncompatibleReason.NOT_PROBED,
+        "target harness has no successful probe",
+        harness_id=str(harness.id),
+    )
 
 
 class TalkToHarnessesService:
@@ -1422,36 +1432,18 @@ class TalkToHarnessesService:
             try:
                 resolved_probe = await self._persistence.get_harness_probe(harness.id, owner_id)
             except DomainError as exc:
-                raise DomainError(
-                    ErrorCode.PROVIDER_INCOMPATIBLE,
-                    "target harness has no successful probe",
-                    details={"harness_id": str(harness.id)},
-                ) from exc
+                raise _not_probed(harness) from exc
         else:
             resolved_probe = probe
         if resolved_probe is None:
-            raise DomainError(
-                ErrorCode.PROVIDER_INCOMPATIBLE,
-                "target harness has no successful probe",
-                details={"harness_id": str(harness.id)},
-            )
+            raise _not_probed(harness)
         configuration = harness.configuration
         capabilities = resolved_probe.capabilities
-        if configuration.model and capabilities.models:
-            require_offered(
-                harness.kind,
-                HarnessSetting.MODEL,
-                advertised_model_id(capabilities, configuration.model),
-                (m.id for m in capabilities.models),
-            )
-        # "default" is every kind's own mode, accepted though never advertised.
-        if configuration.mode not in {"", "default"} and capabilities.modes:
-            require_offered(
-                harness.kind,
-                HarnessSetting.MODE,
-                configuration.mode,
-                (m.id for m in capabilities.modes),
-            )
+        # A stored probe that lists no models or no modes leaves the check to the split.
+        if capabilities.models:
+            validate_model(configuration, capabilities)
+        if capabilities.modes:
+            validate_mode(configuration, capabilities)
         validate_effort(configuration, capabilities)
         validate_service_tier(configuration, capabilities)
 

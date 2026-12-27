@@ -31,6 +31,7 @@ from tth_harness.sessions import SessionEntry, get_session_store
 from tth_harness.shared.compatibility import compare_dotted, version_advisory
 from tth_harness.shared.directories import resolve_directory
 from tth_harness.shared.policy import RuntimePolicy
+from tth_harness.shared.probe_deadline import probe_in_time
 from tth_harness.shared.probe_handoff import ProbeHandoff
 
 KIND = HarnessKind.HARNESS
@@ -123,9 +124,8 @@ _probes: ProbeHandoff[tuple[HarnessAdapter, HarnessCapabilities]] = ProbeHandoff
 async def probe(request: ProbeRequest) -> ProbeResponse:
     adapter = adapter_factory()
     _apply_redaction(adapter, request.redaction_patterns)
-    capabilities = await asyncio.wait_for(
-        adapter.probe(request.configuration),
-        timeout=_policy.start_resume_timeout,
+    capabilities = await probe_in_time(
+        adapter, request.configuration, timeout=_policy.start_resume_timeout
     )
     require_mcp_servers_supported(request.configuration, capabilities)
     launch = _build_launch(request.configuration, capabilities, request.adapter_version)
@@ -144,9 +144,8 @@ async def create_session(request: CreateSessionRequest) -> SessionCreated:
     _import_seen(adapter, request.seen_native_ids, request.seen_stream_offsets)
 
     if capabilities is None:
-        capabilities = await asyncio.wait_for(
-            adapter.probe(request.configuration),
-            timeout=_policy.start_resume_timeout,
+        capabilities = await probe_in_time(
+            adapter, request.configuration, timeout=_policy.start_resume_timeout
         )
     require_mcp_servers_supported(request.configuration, capabilities)
     launch = _build_launch(request.configuration, capabilities, request.adapter_version)

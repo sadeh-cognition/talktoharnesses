@@ -41,7 +41,7 @@ from tth_types.harness import (
     StructuredQuestionPayload,
     WorkspaceGrant,
 )
-from tth_types.offered_settings import validate_effort
+from tth_types.offered_settings import selected_mode, validate_effort
 from tth_types.providers import HARNESS_PROVIDER_DEFINITIONS
 
 from tth_harness.agent.loop import repair_transcript, run_turn
@@ -65,13 +65,13 @@ HARNESS_MODES: tuple[HarnessModeInfo, ...] = (
 
 
 def normalize_mode(mode: str | None) -> str:
-    cleaned = (mode or "").strip()
-    if cleaned in {"", "default"}:
+    selected = selected_mode((mode or "").strip())
+    if selected is None:
         return "code"
     require_offered(
-        HarnessKind.HARNESS, HarnessSetting.MODE, cleaned, (info.id for info in HARNESS_MODES)
+        HarnessKind.HARNESS, HarnessSetting.MODE, selected, (info.id for info in HARNESS_MODES)
     )
-    return cleaned
+    return selected
 
 
 @dataclass(frozen=True, slots=True)

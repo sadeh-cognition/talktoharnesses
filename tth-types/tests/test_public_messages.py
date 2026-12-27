@@ -11,6 +11,7 @@ from tth_types.enums import (
     HarnessKind,
     HarnessSetting,
     IncompatibleReason,
+    TimeoutReason,
 )
 from tth_types.errors import (
     DomainError,
@@ -24,6 +25,7 @@ from tth_types.public_messages import (
     _EXECUTABLE_REASONS,
     _HARNESS_NAMES,
     _INCOMPATIBLE_REASONS,
+    _TIMEOUT_REASONS,
     public_message,
 )
 
@@ -79,6 +81,17 @@ def test_every_reason_has_its_wording() -> None:
     assert set(_DIRECTORY_REASONS) == set(DirectoryReason)
     assert set(_EXECUTABLE_REASONS) == set(ExecutableReason)
     assert set(_INCOMPATIBLE_REASONS) == set(IncompatibleReason)
+    assert set(_TIMEOUT_REASONS) == set(TimeoutReason)
+
+
+def test_only_a_timeout_that_says_what_took_too_long_is_explained() -> None:
+    details = {"kind": "prime_agent", "reason": TimeoutReason.PROBE}
+    assert public_message(ErrorCode.RUNTIME_TIMEOUT, details=details) == (
+        "Prime Agent did not answer in time when it was probed; "
+        "check that it runs where the harness runs"
+    )
+    for other in ({"kind": "prime_agent"}, {"conversation_id": "1"}):
+        assert public_message(ErrorCode.RUNTIME_TIMEOUT, details=other) == "runtime timeout"
 
 
 @pytest.mark.parametrize("reason", sorted(_EXECUTABLE_REASONS))

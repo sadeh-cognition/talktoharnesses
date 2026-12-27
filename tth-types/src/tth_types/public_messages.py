@@ -14,6 +14,7 @@ from tth_types.enums import (
     HarnessKind,
     HarnessSetting,
     IncompatibleReason,
+    TimeoutReason,
 )
 
 # Words an error from its details, or None when they do not say enough.
@@ -426,12 +427,26 @@ _INCOMPATIBLE_REASONS: Final[dict[str, _Formatter]] = {
     IncompatibleReason.MODEL_WITHOUT_PROVIDER: _about_harness(
         "{harness} needs a model named <provider>/<model>; choose one it lists"
     ),
+    IncompatibleReason.MCP_SERVERS_UNSUPPORTED: _about_harness(
+        "{harness} does not support MCP servers; remove them from the harness configuration"
+    ),
+    IncompatibleReason.NOT_PROBED: _about_harness(
+        "this {harness} harness has no successful probe yet; probe it before switching to it"
+    ),
+}
+
+# Fixed vocabulary for what a harness did not do in time.
+_TIMEOUT_REASONS: Final[dict[str, _Formatter]] = {
+    TimeoutReason.PROBE: _about_harness(
+        "{harness} did not answer in time when it was probed; check that it runs "
+        "where the harness runs"
+    ),
 }
 
 
-def _incompatible_message(details: Mapping[str, Any]) -> str | None:
+def _worded_by_reason(table: Mapping[str, _Formatter], details: Mapping[str, Any]) -> str | None:
     reason = details.get("reason")
-    formatter = _INCOMPATIBLE_REASONS.get(reason) if isinstance(reason, str) else None
+    formatter = table.get(reason) if isinstance(reason, str) else None
     return formatter(details) if formatter is not None else None
 
 
@@ -441,7 +456,8 @@ _FORMATTERS: Final[dict[ErrorCode, _Formatter]] = {
     ErrorCode.WORKSPACE_ROOT_NOT_FOUND: partial(_directory_message, "a workspace root"),
     ErrorCode.INVALID_EXECUTABLE: _executable_message,
     ErrorCode.EXECUTABLE_OWNER_MISMATCH: _executable_message,
-    ErrorCode.PROVIDER_INCOMPATIBLE: _incompatible_message,
+    ErrorCode.PROVIDER_INCOMPATIBLE: partial(_worded_by_reason, _INCOMPATIBLE_REASONS),
+    ErrorCode.RUNTIME_TIMEOUT: partial(_worded_by_reason, _TIMEOUT_REASONS),
     ErrorCode.SANDBOX_UNAVAILABLE: _sandbox_message,
     ErrorCode.WORKSPACE_SETUP_FAILED: partial(_reason_message, _WORKSPACE_SETUP_REASONS),
 }

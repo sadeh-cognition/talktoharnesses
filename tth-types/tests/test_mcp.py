@@ -19,6 +19,7 @@ from tth_types.mcp import (
     codex_mcp_overrides,
     require_mcp_servers_supported,
 )
+from tth_types.public_messages import public_message
 
 
 def _server(name: str = "memory", **overrides: object) -> HarnessMcpServer:
@@ -92,6 +93,9 @@ def test_require_mcp_servers_supported_rejects_unsupported_kind() -> None:
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
     assert "opencode does not support configured MCP servers" in exc.value.message
     assert exc.value.details["mcp_servers"] == ["memory"]
+    assert public_message(exc.value.code, details=exc.value.details) == (
+        "OpenCode does not support MCP servers; remove them from the harness configuration"
+    )
 
 
 def test_claude_mapping_uses_http_server_configs() -> None:

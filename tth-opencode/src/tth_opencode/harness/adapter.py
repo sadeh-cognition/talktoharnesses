@@ -31,6 +31,7 @@ from tth_types.harness import (
     InteractionAnswer,
 )
 from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
+from tth_types.offered_settings import selected_mode, validate_mode
 
 from tth_opencode.harness.argv import build_opencode_argv
 from tth_opencode.harness.compatibility import (
@@ -44,7 +45,7 @@ from tth_opencode.harness.permissions import (
     AgentRules,
     asking_config_content,
 )
-from tth_opencode.harness.probe import opencode_agent, probe_opencode, require_advertised_mode
+from tth_opencode.harness.probe import probe_opencode
 from tth_opencode.harness.schemas import OpenCodeHealth, OpenCodeSession
 from tth_opencode.runtime.handle import ProcessHandle
 from tth_opencode.shared.questions import canonical_answer_values, canonical_questions
@@ -254,7 +255,7 @@ class OpenCodeAdapter:
         model = request.model or session.model
         if model:
             self._turn_options["model"] = _opencode_model_ref(model)
-        agent = opencode_agent(session.mode)
+        agent = selected_mode(session.mode)
         if agent:
             self._turn_options["agent"] = agent
         if session.effort:
@@ -782,5 +783,5 @@ class OpenCodeAdapter:
 
     def _require_advertised_mode(self, config: HarnessConfiguration) -> None:
         """Reject a mode the probe did not list as a primary agent."""
-        modes = self._capabilities.modes if self._capabilities is not None else ()
-        require_advertised_mode(config.mode, modes)
+        if self._capabilities is not None:
+            validate_mode(config, self._capabilities)

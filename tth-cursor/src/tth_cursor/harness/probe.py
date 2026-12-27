@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
-from tth_types.enums import ErrorCode, HarnessKind, HarnessSetting, IncompatibleReason
-from tth_types.errors import DomainError, incompatible, require_offered
+from tth_types.enums import ErrorCode, HarnessKind, IncompatibleReason
+from tth_types.errors import DomainError, incompatible
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -20,7 +20,7 @@ from tth_types.harness import (
     HarnessModelInfo,
     LaunchSnapshot,
 )
-from tth_types.offered_settings import advertised_model_id, validate_effort
+from tth_types.offered_settings import validate_effort, validate_mode, validate_model
 
 from tth_cursor.acp.connection import AcpConnection
 from tth_cursor.acp.protocol import cursor_acp_protocol
@@ -45,16 +45,6 @@ from tth_cursor.runtime.supervisor import ProcessSupervisor
 from tth_cursor.shared.cli_command import cli_version, locate_cli, run_cli
 
 _EFFORT_WORKER_COUNT = 4
-# The proxy treats these as "the kind's own mode": leave Cursor's session mode alone.
-_DEFAULT_MODES = frozenset({"", "default"})
-
-
-def requested_cursor_mode(mode: str | None) -> str | None:
-    """Return the Cursor mode to set, or None to keep the session's default."""
-    if mode is None or mode in _DEFAULT_MODES:
-        return None
-    return mode
-
 
 _EffortDiscovery = tuple[
     tuple[HarnessEffortInfo, ...],
@@ -115,19 +105,9 @@ async def probe_cursor(
             "supports_resume": load_session,
         }
     )
-    require_offered(
-        config.kind,
-        HarnessSetting.MODEL,
-        advertised_model_id(capabilities, config.model) if config.model else None,
-        (model.id for model in models),
-    )
+    validate_model(config, capabilities)
     validate_effort(config, capabilities)
-    require_offered(
-        config.kind,
-        HarnessSetting.MODE,
-        requested_cursor_mode(config.mode),
-        (mode.id for mode in modes),
-    )
+    validate_mode(config, capabilities)
     return capabilities, release
 
 

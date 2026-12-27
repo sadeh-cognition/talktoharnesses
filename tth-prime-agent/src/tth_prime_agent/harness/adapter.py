@@ -26,6 +26,7 @@ from tth_types.harness import (
     InteractionAnswer,
 )
 from tth_types.model_calls import TurnModelCallsReport, TurnModelCallsStatus
+from tth_types.offered_settings import selected_mode
 from tth_types.turn_model import TurnModels
 
 from tth_prime_agent.acp.framing import FrameDecodeError, iter_json_frames
@@ -117,7 +118,7 @@ class PrimeAgentAdapter:
 
     def build_argv(self, config: HarnessConfiguration) -> tuple[str, ...]:
         # Thinking is the effort now.
-        require_offered(config.kind, HarnessSetting.MODE, config.mode, ())
+        require_offered(config.kind, HarnessSetting.MODE, selected_mode(config.mode), ())
         return build_prime_agent_argv(model=config.model, effort=config.effort)
 
     async def probe(self, config: HarnessConfiguration) -> HarnessCapabilities:
