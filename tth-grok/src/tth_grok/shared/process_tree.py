@@ -136,7 +136,30 @@ async def spawn_in_process_tree(
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> ProcessTree:
-    """Spawn ``program`` in an isolated POSIX session or Windows kill-on-close Job Object."""
+    """Spawn ``program`` in an isolated POSIX session or Windows kill-on-close Job Object.
+
+    A cancelled call first finishes the spawn and then ends the whole tree. Left to
+    itself, asyncio kills only the root, and waits for a child that holds its pipes.
+    """
+    spawning = asyncio.create_task(_spawn(program, args, stdin=stdin, cwd=cwd, env=env))
+    try:
+        return await asyncio.shield(spawning)
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):  # a failed spawn left nothing to end
+            tree = await spawning
+            tree.kill()
+            await tree.reap()
+        raise
+
+
+async def _spawn(
+    program: str,
+    args: Sequence[str],
+    *,
+    stdin: int | None,
+    cwd: str | None,
+    env: Mapping[str, str] | None,
+) -> ProcessTree:
     if sys.platform == "win32":
         check_batch_arguments(program, args)
         process, job = await create_process_in_job(program, args, stdin=stdin, cwd=cwd, env=env)

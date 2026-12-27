@@ -163,7 +163,13 @@ harness without a successful probe says to probe it first. A probe that does not
 is `runtime_timeout` with reason `probe` and names the harness, and so is a session that
 does not start or resume within it, with reason `start` or `resume` (`in_time`, the
 vendored `shared/deadline.py`); before 2026-12-27 they read "protocol error". The timeout
-also ends what a hanging CLI started itself (`ProcessTree.reap`). The client's
+also ends what a hanging CLI started itself (`ProcessTree.reap`), also when it comes while
+the CLI is still being started (`spawn_in_process_tree`). Cursor and Antigravity
+share one model discovery between probes, which outlives a probe that timed out. A hung one
+ends by itself, so that the next probe starts a new one: Antigravity's after 45 seconds in
+all (`_DISCOVERY_TIMEOUT`), Cursor's once the CLI leaves one step unanswered that long
+(`_STEP_TIMEOUT`), since it asks for each model in turn and may be only slow. Before
+2026-12-27 Cursor's ended only with the split. The client's
 `probe_harness` waits longer than the proxy does for the sandbox and the split together
 (`PROBE_TIMEOUT_SECONDS`), so the split's message reaches it; before 2026-12-27 it gave up
 after 30 seconds with none. A probe that fails in a

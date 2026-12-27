@@ -3406,3 +3406,17 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   `provider_incompatible`.
 - From strict review round 11 of `fix/actionable-runtime-probe-errors`.
 - Page: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).
+
+## [2026-12-27] fix | A Cursor CLI that hung once no longer fails every later probe
+
+- Cursor's shared model discovery ends when the CLI leaves a step unanswered for 45 seconds
+  (`_STEP_TIMEOUT`), and with the split (`shutdown_discovery`). It had no limit, so later
+  probes joined the hung one and timed out until the split restarted, and its CLI processes
+  stayed. A discovery that is only slow still finishes for the next probe.
+- A CLI cancelled while it is being started ends with its children, in every split
+  (`spawn_in_process_tree`). asyncio killed only the launcher and then waited for a child
+  that held its pipes, so a probe could outlast its timeout.
+- OpenCode's cancelled-command test failed now and then because of that, and because a
+  process can be reaped between opening and reading `/proc/<pid>/stat`.
+- From strict review round 12 of `fix/actionable-runtime-probe-errors`.
+- Page: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md).

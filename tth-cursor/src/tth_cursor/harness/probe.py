@@ -45,6 +45,13 @@ from tth_cursor.runtime.supervisor import ProcessSupervisor
 from tth_cursor.shared.cli_command import cli_version, locate_cli, run_cli
 
 _EFFORT_WORKER_COUNT = 4
+_STEP_TIMEOUT = 45.0
+"""Seconds the CLI has to open a session or to switch its model.
+
+Discovery outlives the probe that started it, so one the CLI never answers
+would hold up every later probe. It is the steps that are limited and not the
+whole: one that is only slow goes on, for the next probe to find its result.
+"""
 
 _EffortDiscovery = tuple[
     tuple[HarnessEffortInfo, ...],
@@ -144,6 +151,15 @@ async def _cached_model_efforts(
     return result
 
 
+async def shutdown_discovery() -> None:
+    """End this event loop's shared discoveries and the CLIs they started."""
+    loop = asyncio.get_running_loop()
+    tasks = [task for (owner, _key), task in _EFFORT_IN_FLIGHT.items() if owner is loop]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
 def _finish_effort_discovery(
     cache_key: _EffortCacheKey,
     in_flight_key: tuple[asyncio.AbstractEventLoop, _EffortCacheKey],
@@ -180,7 +196,8 @@ async def _discover_model_efforts(
     opened: list[_EffortWorker] = []
 
     async def open_worker() -> _EffortWorker:
-        worker = await _open_effort_worker(supervisor, launch, release)
+        async with asyncio.timeout(_STEP_TIMEOUT):
+            worker = await _open_effort_worker(supervisor, launch, release)
         opened.append(worker)
         return worker
 
@@ -236,6 +253,10 @@ async def _discover_model_efforts(
             workers[0].load_session,
             modes,
         )
+    except asyncio.CancelledError:
+        # The service shuts down: also end a CLI that was still being created.
+        await supervisor.shutdown()
+        raise
     finally:
         for task in open_tasks:
             if not task.done():
@@ -356,13 +377,14 @@ async def _discover_worker_models(
         model_value = "default" if model.id == "auto" else model.id
         model_option = _require_model_option(options)
         if model_option.currentValue != model_value:
-            options = await set_cursor_config_option(
-                worker.connection,
-                session_id=worker.session_id,
-                config_id="model",
-                value=model_value,
-                options=options,
-            )
+            async with asyncio.timeout(_STEP_TIMEOUT):
+                options = await set_cursor_config_option(
+                    worker.connection,
+                    session_id=worker.session_id,
+                    config_id="model",
+                    value=model_value,
+                    options=options,
+                )
         discovered.append(
             (index, model.model_copy(update={"efforts": _efforts_from_options(options)}))
         )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tth_types.enums import ErrorCode, HarnessKind
@@ -58,10 +59,11 @@ def _patch_supervisor(
     processes: list[_FakeAcpProcess],
     *,
     later_process_type: type[_FakeAcpProcess] = _FakeAcpProcess,
+    first_process_type: type[_FakeAcpProcess] = _FakeAcpProcess,
 ) -> None:
     """Replace ProcessSupervisor with one that records the fake processes it spawns.
 
-    The first spawn is a plain ``_FakeAcpProcess``; later spawns use
+    The first spawn uses ``first_process_type``; later spawns use
     ``later_process_type``.
     """
 
@@ -76,13 +78,16 @@ def _patch_supervisor(
             )
 
         async def spawn(self, _spec: object) -> _FakeAcpProcess:
-            process_type = later_process_type if processes else _FakeAcpProcess
+            process_type = later_process_type if processes else first_process_type
             process = process_type(
                 agent_name="cursor",
                 agent_version="2026.08.04-aaa8809",
             )
             processes.append(process)
             return process
+
+        async def shutdown(self) -> None:
+            return None
 
     monkeypatch.setattr(probe_mod, "ProcessSupervisor", _Supervisor)
 
@@ -529,3 +534,85 @@ async def test_a_cli_without_a_usable_version_is_explained(
 
     assert exc.value.code is ErrorCode.PROVIDER_INCOMPATIBLE
     assert public_message(exc.value.code, details=exc.value.details) == expected
+
+
+def _patch_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CLI that answers ``--version`` and lists one model."""
+
+    async def version_exec(*_args: object, **_kwargs: object) -> _Proc:
+        return _Proc(b"2026.08.04-aaa8809")
+
+    async def list_models(*_args: object, **_kwargs: object) -> str:
+        return "Available models\n\nauto - Auto (default)\n"
+
+    monkeypatch.setattr(
+        "tth_cursor.shared.cli_command.resolve_kind_executable",
+        _resolve_to(Path("/tmp/cursor-agent")),
+    )
+    monkeypatch.setattr(probe_mod.asyncio, "create_subprocess_exec", version_exec)
+    monkeypatch.setattr(probe_mod, "run_cli", list_models)
+
+
+def _never_answering(method: str) -> type[_FakeAcpProcess]:
+    class _Hung(_FakeAcpProcess):
+        async def _respond(self, msg: dict[str, Any]) -> None:
+            if msg.get("method") != method:
+                await super()._respond(msg)
+
+    return _Hung
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["initialize", "session/new", "session/set_config_option"])
+async def test_a_hung_discovery_ends_and_the_next_probe_starts_a_new_one(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    processes: list[_FakeAcpProcess] = []
+    capabilities = HarnessCapabilities(kind=HarnessKind.CURSOR, version="2026.08.04-aaa8809")
+    _patch_cli(monkeypatch)
+    _patch_supervisor(
+        monkeypatch, capabilities, processes, first_process_type=_never_answering(method)
+    )
+    monkeypatch.setattr(probe_mod, "_STEP_TIMEOUT", 0.2)
+    config = HarnessConfiguration(kind=HarnessKind.CURSOR, working_directory="/tmp")
+
+    # The probe gives up first, as it does when the split's own limit is reached.
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(probe_mod.probe_cursor(config), 0.05)
+    (discovery,) = probe_mod._EFFORT_IN_FLIGHT.values()
+    await asyncio.wait([discovery], timeout=2)
+
+    assert isinstance(discovery.exception(), TimeoutError)
+    assert processes[0].returncode is not None
+    assert not probe_mod._EFFORT_IN_FLIGHT
+    found, _release = await probe_mod.probe_cursor(config)
+    assert len(processes) == 2
+    assert found.models
+
+
+@pytest.mark.asyncio
+async def test_shutdown_ends_a_running_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tth_cursor import service
+    from tth_cursor.runtime.supervisor import ProcessSupervisor
+
+    processes: list[_FakeAcpProcess] = []
+    capabilities = HarnessCapabilities(kind=HarnessKind.CURSOR, version="2026.08.04-aaa8809")
+    _patch_cli(monkeypatch)
+    _patch_supervisor(
+        monkeypatch, capabilities, processes, first_process_type=_never_answering("session/new")
+    )
+    config = HarnessConfiguration(kind=HarnessKind.CURSOR, working_directory="/tmp")
+    probe = asyncio.create_task(probe_mod.probe_cursor(config))
+    async with asyncio.timeout(2):
+        while not (processes and processes[0].requests):
+            await asyncio.sleep(0)
+
+    # This lifespan owns its supervisor; do not close later tests' service.
+    monkeypatch.setattr(service, "_supervisor", ProcessSupervisor())
+    monkeypatch.setattr(service, "_shutdown_task", None)
+    await service.shutdown()
+
+    with pytest.raises(asyncio.CancelledError):
+        await probe
+    assert processes[0].returncode is not None
+    assert not probe_mod._EFFORT_IN_FLIGHT

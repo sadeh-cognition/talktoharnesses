@@ -5,6 +5,7 @@ import os
 import shutil
 import signal
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,8 @@ def _running(pid: int) -> bool:
         return stat.read_text().rpartition(")")[2].split()[0] != "Z"
     except FileNotFoundError:
         return not Path("/proc/self").exists()
+    except ProcessLookupError:  # reaped between opening the file and reading it
+        return False
 
 
 async def _pid_in(pid_file: Path) -> int:
@@ -121,6 +124,32 @@ async def test_a_cancelled_command_leaves_no_process(tmp_path: Path, command: st
     await _cancel(running)
     async with asyncio.timeout(5):
         while _running(pid):
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in CLI is a shell script")
+@pytest.mark.parametrize("ticks", range(1, 9))
+async def test_a_command_cancelled_while_it_starts_leaves_no_process(
+    tmp_path: Path, ticks: int
+) -> None:
+    """The CLI and its child may run before asyncio has connected their pipes."""
+    pid_file = tmp_path / "pid"
+    cli = tmp_path / "cli"
+    pid_file.touch()
+    cli.write_text(f"#!/bin/sh\nsleep 60 & echo $! > {pid_file}; wait\n")
+    cli.chmod(0o755)
+    running = asyncio.create_task(cli_command.cli_version(cli, HarnessKind.OPENCODE))
+    for _ in range(ticks):
+        await asyncio.sleep(0)
+    deadline = time.monotonic() + 1
+    # Blocks the event loop, so that the spawn gets no further meanwhile.
+    while not pid_file.read_text() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    await _cancel(running)
+    pid = pid_file.read_text()  # empty when the CLI did not get to start its child
+    async with asyncio.timeout(5):
+        while pid and _running(int(pid)):
             await asyncio.sleep(0.01)
 
 
