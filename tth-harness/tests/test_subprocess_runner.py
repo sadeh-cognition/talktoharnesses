@@ -23,7 +23,11 @@ def _pid_alive(pid: int) -> bool:
     except ProcessLookupError:
         return False
     stat = Path(f"/proc/{pid}/stat")
-    return not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    try:
+        return stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        # Gone since the signal, unless the platform has no /proc.
+        return not Path("/proc/self").exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX process-group grandchild check")

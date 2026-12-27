@@ -78,8 +78,10 @@ async def test_shutdown_finalizes_when_exited_child_stderr_has_no_eof(
             # longer execute or hold pipes. Shutdown must stop the live child.
             async with asyncio.timeout(1):
                 stat = Path(f"/proc/{descendant}/stat")
-                while stat.exists() and stat.read_text().split()[2] != "Z":
-                    await asyncio.sleep(0.01)
+                # It can be reaped at any point, also between two looks at it.
+                with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                    while stat.read_text().split()[2] != "Z":
+                        await asyncio.sleep(0.01)
         else:
             with pytest.raises(ProcessLookupError):
                 os.kill(descendant, 0)

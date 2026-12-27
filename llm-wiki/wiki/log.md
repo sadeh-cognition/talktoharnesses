@@ -3489,6 +3489,8 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   otherwise holds the output back.
 - The `tth-harness` suite probes as on Linux when it runs on macOS, which the
   harness does not publish and still refuses.
+- Tests that wait for a process to end no longer fail when it is reaped while
+  they read its `/proc` entry.
 - The proxy restart gate looks for the log line a given-up reattach writes
   since 2026-11-13.
 - [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md)

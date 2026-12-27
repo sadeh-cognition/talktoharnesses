@@ -89,7 +89,11 @@ def _alive(pid: int) -> bool:
         return False
     # An orphan nobody has reaped yet is dead all the same.
     stat = Path(f"/proc/{pid}/stat")
-    return not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    try:
+        return stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        # Gone since the signal, unless the platform has no /proc.
+        return not Path("/proc/self").exists()
 
 
 def _gone(pid: int) -> bool:

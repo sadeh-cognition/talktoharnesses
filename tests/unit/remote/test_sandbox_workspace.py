@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import Iterator
 from types import SimpleNamespace
@@ -357,8 +358,10 @@ def _pid_gone(pid: int) -> bool:
         except ProcessLookupError:
             return True
         stat = Path(f"/proc/{pid}/stat")
-        if stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
-            return True
+        # A process gone since the signal is found gone on the next pass.
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            if stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                return True
         time.sleep(0.1)
     return False
 
