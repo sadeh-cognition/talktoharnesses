@@ -14,6 +14,7 @@ from tth_types.events import ConversationEvent as ConversationEvent
 from tth_types.events import (
     ConversationMetadataChangedPayload as ConversationMetadataChangedPayload,
 )
+from tth_types.events import ConversationRenamedPayload as ConversationRenamedPayload
 from tth_types.events import ConversationTitleUpdatedPayload as ConversationTitleUpdatedPayload
 from tth_types.events import CostUpdatedPayload as CostUpdatedPayload
 from tth_types.events import EventPayload as EventPayload

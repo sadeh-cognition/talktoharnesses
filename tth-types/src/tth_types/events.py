@@ -436,8 +436,15 @@ class ConversationTitleUpdatedPayload(BaseModel):
     model_config = FROZEN
 
     type: Literal["conversation_title_updated"] = "conversation_title_updated"
-    title_native: str | None = None
-    # The title a person or client gave it, which goes before the native one.
+    title_native: str
+
+
+class ConversationRenamedPayload(BaseModel):
+    """Manual title set or cleared by a person or client."""
+
+    model_config = FROZEN
+
+    type: Literal["conversation_renamed"] = "conversation_renamed"
     title_manual: str | None = None
 
 
@@ -622,6 +629,7 @@ EventPayload = Annotated[
     | FileChangeProposedPayload
     | FileChangeAppliedPayload
     | ConversationTitleUpdatedPayload
+    | ConversationRenamedPayload
     | ConversationMetadataChangedPayload
     | RetentionExemptionChangedPayload
     | TranscriptImportedPayload

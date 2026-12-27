@@ -28,6 +28,7 @@ from talktoharnesses.domain.events import (
     ActivityStartedPayload,
     ConversationEvent,
     ConversationMetadataChangedPayload,
+    ConversationRenamedPayload,
     ConversationTitleUpdatedPayload,
     CostUpdatedPayload,
     EventPayload,
@@ -1617,11 +1618,18 @@ def fail_switch(
 def apply_native_title(
     state: ConversationState,
     *,
-    title_native: str | None,
+    title_native: str,
     now: datetime,
 ) -> TransitionResult:
     """Update conversation.title_native and emit conversation_title_updated."""
-    return _apply_title(state, now=now, activity=True, title_native=title_native)
+    payload = ConversationTitleUpdatedPayload(title_native=title_native)
+    return _apply_title(
+        state,
+        conversation=state.conversation.model_copy(update={"title_native": payload.title_native}),
+        payload=payload,
+        now=now,
+        activity=True,
+    )
 
 
 def rename_conversation(
@@ -1635,27 +1643,34 @@ def rename_conversation(
     ``updated_at``, which lists order by, stays: a new name is no activity."""
     if state.conversation.deleted_at is not None:
         raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
-    return _apply_title(state, now=now, activity=False, title_manual=title)
+    normalized: str | None = None
+    if title is not None:
+        normalized = title.strip()
+        if not normalized:
+            raise DomainError(ErrorCode.INVALID_STATE, "conversation title must not be empty")
+    return _apply_title(
+        state,
+        conversation=state.conversation.model_copy(update={"title_manual": normalized}),
+        payload=ConversationRenamedPayload(title_manual=normalized),
+        now=now,
+        activity=False,
+    )
 
 
 def _apply_title(
     state: ConversationState,
     *,
+    conversation: Conversation,
+    payload: ConversationTitleUpdatedPayload | ConversationRenamedPayload,
     now: datetime,
     activity: bool,
-    **titles: str | None,
 ) -> TransitionResult:
     ts = _now(now)
-    new_state = _replace_conversation(state, **titles)
+    new_state = state.model_copy(update={"conversation": conversation})
     new_state, events = _appended(
         new_state,
         ts,
-        [
-            ConversationTitleUpdatedPayload(
-                title_native=new_state.conversation.title_native,
-                title_manual=new_state.conversation.title_manual,
-            )
-        ],
+        [payload],
         activity=activity,
     )
     return TransitionResult(state=new_state, events=events)

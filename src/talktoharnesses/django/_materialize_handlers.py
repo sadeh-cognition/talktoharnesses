@@ -42,6 +42,7 @@ from talktoharnesses.domain.events import (
     CommandRequestedPayload,
     ConversationEvent,
     ConversationMetadataChangedPayload,
+    ConversationRenamedPayload,
     ConversationTitleUpdatedPayload,
     CostUpdatedPayload,
     FileChangeAppliedPayload,
@@ -301,7 +302,7 @@ def classify_events(events: Sequence[ConversationEvent]) -> tuple[ProjectionEffe
                 | TurnCancelledPayload()
             ):
                 effects |= ProjectionEffects.REBUILD_SEARCH_BODY
-            case ConversationTitleUpdatedPayload():
+            case ConversationTitleUpdatedPayload() | ConversationRenamedPayload():
                 effects |= ProjectionEffects.REFRESH_SEARCH_TITLE
             case TranscriptImportedPayload():
                 effects |= (
@@ -692,6 +693,7 @@ def apply_event(ctx: EventContext) -> None:
             | FileChangeProposedPayload()
             | FileChangeAppliedPayload()
             | ConversationTitleUpdatedPayload()
+            | ConversationRenamedPayload()
             | ConversationMetadataChangedPayload()
             | RetentionExemptionChangedPayload()
             | TranscriptImportedPayload()
