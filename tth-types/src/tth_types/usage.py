@@ -91,9 +91,7 @@ def _counted_from_mapping(mapping: Mapping[str, object]) -> _TokenCounts:
 
 def _counted_from_attrs(obj: object) -> _TokenCounts:
     return {
-        name: count
-        for name in _TOKEN_FIELDS
-        if (count := _counted(getattr(obj, name))) is not None
+        name: count for name in _TOKEN_FIELDS if (count := _counted(getattr(obj, name))) is not None
     }
 
 

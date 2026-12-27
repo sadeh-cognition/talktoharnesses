@@ -18,8 +18,8 @@ from tth_antigravity.acp.schemas.base import (
 
 # agy uses session/resume (never session/load), session/set_config_option, and session/close.
 ANTIGRAVITY_ALLOWED_OUTBOUND_METHODS: frozenset[str] = (
-    (ALLOWED_OUTBOUND_METHODS - {"session/load"}) | ANTIGRAVITY_EXTRA_OUTBOUND_METHODS
-)
+    ALLOWED_OUTBOUND_METHODS - {"session/load"}
+) | ANTIGRAVITY_EXTRA_OUTBOUND_METHODS
 
 
 SessionUpdateT = TypeVar("SessionUpdateT")

@@ -223,7 +223,10 @@ async def test_crashed_proxy_reattaches_live_split_sessions(
                 reason == "turn_lost_on_restart"
                 for _, reason, _ in proxy.recovery_attempts(victim.conversation_id)
             )
-            assert f"reattach_failed conversation={victim.conversation_id}" in proxy.logs()
+            assert (
+                f"conversation {victim.conversation_id}: reattach to its split session given up"
+                in proxy.logs()
+            )
 
             # The next turns: the survivor's runtime is live, the victim resumes natively.
             follow_up = await client.submit_turn(

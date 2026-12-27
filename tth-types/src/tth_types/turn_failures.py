@@ -82,6 +82,7 @@ _OVERLOADED = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 
+
 def _http_status_pattern(code: int) -> str:
     """Regex fragment matching explicit HTTP status wording for ``code``."""
     return (

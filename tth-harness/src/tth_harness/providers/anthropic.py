@@ -271,11 +271,7 @@ class AnthropicProvider:
                 details={"provider": self.id},
             ) from exc
 
-        if (
-            input_tokens is not None
-            or output_tokens is not None
-            or cached_input_tokens is not None
-        ):
+        if input_tokens is not None or output_tokens is not None or cached_input_tokens is not None:
             yield UsageDelta(
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,

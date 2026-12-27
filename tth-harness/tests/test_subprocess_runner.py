@@ -58,6 +58,8 @@ async def test_job_release_only_on_clean_completion_and_close_on_forced_paths(
 ) -> None:
     events: list[tuple[str, object]] = []
     job = object()
+    # On Windows a job handle closes, and kills the job, once nothing holds it.
+    real_jobs: list[object] = []
 
     monkeypatch.setattr(process_tree, "release_job", lambda j: events.append(("release", j)))
     monkeypatch.setattr(process_tree, "close_job", lambda j: events.append(("close", j)))
@@ -76,6 +78,7 @@ async def test_job_release_only_on_clean_completion_and_close_on_forced_paths(
         env: MappingProxyType[str, str] | None = None,
     ) -> process_tree.ProcessTree:
         tree = await real_spawn(program, args, stdin=stdin, cwd=cwd, env=env)
+        real_jobs.append(tree.job)
         tree.job = job
         return tree
 
@@ -114,7 +117,7 @@ async def test_job_release_only_on_clean_completion_and_close_on_forced_paths(
         assert ("release", job) not in events
     elif mode == "limit":
         res = await runner.run(
-            [sys.executable, "-c", "print('x' * 50000); import time; time.sleep(10)"],
+            [sys.executable, "-c", "print('x' * 50000, flush=True); import time; time.sleep(10)"],
             timeout=5.0,
             max_capture_bytes=16,
             stop_on_limit=True,

@@ -357,6 +357,24 @@ async def test_provider_relay_allowlist_and_auth_injection(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs Unix sockets")
+@pytest.mark.parametrize("has_proc", [True, False])
+def test_a_unix_socket_binds_below_a_path_over_the_address_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_proc: bool
+) -> None:
+    from talktoharnesses.remote import unix_http_relay
+    from talktoharnesses.remote.unix_http_relay import bind_unix_socket
+
+    if not has_proc:  # as on macOS
+        monkeypatch.setattr(unix_http_relay, "_FD_DIRECTORY", tmp_path / "absent")
+    directory = tmp_path / ("state-" + "x" * 120)
+    directory.mkdir()
+    path = directory / "relay.sock"
+    with bind_unix_socket(path):
+        assert path.is_socket()
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs Unix sockets")
 def test_unix_relay_registry_closes_app_client_on_stop(tmp_path: Path) -> None:
     import time
 

@@ -3477,3 +3477,18 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - From strict review round 13 of `fix/actionable-runtime-probe-errors`.
 - Pages: [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md) and
   [Split services](decisions/split-services.md).
+
+## [2026-12-27] repair | Make the CI gates pass on master again
+
+- On macOS, which has no `/proc/self/fd`, a relay socket below a path over the
+  Unix address limit now binds through a short link to its directory; the
+  runtime OS gate failed there. Linux binds as before.
+- The subprocess runner's job test keeps the real Windows job handle it swaps
+  out: dropped, it closed the job and killed the child before the test's
+  timeout, cancel or limit. Its output-limit case flushes, since Python 3.14
+  otherwise holds the output back.
+- The proxy restart gate looks for the log line a given-up reattach writes
+  since 2026-11-13.
+- [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md)
+  cites the tests that replaced the two removed with the mode for a CLI that
+  reports no lifecycle. Its behavior and acceptance criteria are unchanged.

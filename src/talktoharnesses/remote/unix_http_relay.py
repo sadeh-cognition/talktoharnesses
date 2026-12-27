@@ -14,6 +14,7 @@ import asyncio
 import json
 import os
 import socket
+import tempfile
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping
 from pathlib import Path
@@ -48,6 +49,9 @@ Scope = MutableMapping[str, Any]
 Message = MutableMapping[str, Any]
 Receive = Callable[[], Awaitable[Message]]
 Send = Callable[[Message], Awaitable[None]]
+
+# Names this process's open descriptors on Linux; macOS has no such paths.
+_FD_DIRECTORY = Path("/proc/self/fd")
 
 # Connection-scoped and sandbox-supplied credential headers never cross a relay.
 DROPPED_REQUEST_HEADERS = frozenset(
@@ -196,14 +200,22 @@ def bind_unix_socket(path: Path) -> socket.socket:
     ensure_posix_host()
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     path.unlink(missing_ok=True)
-    directory = os.open(path.parent, os.O_RDONLY)
-    try:
-        # Sandbox state paths can exceed the Unix socket path limit; binding
-        # through the directory descriptor keeps the address short.
-        target = str(path) if len(str(path)) < 100 else f"/proc/self/fd/{directory}/{path.name}"
-        sock.bind(target)
-    finally:
-        os.close(directory)
+    # Sandbox state paths can exceed the Unix socket path limit; binding
+    # through the directory descriptor keeps the address short.
+    if len(str(path)) < 100:
+        sock.bind(str(path))
+    elif _FD_DIRECTORY.is_dir():
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            sock.bind(f"{_FD_DIRECTORY}/{directory}/{path.name}")
+        finally:
+            os.close(directory)
+    else:
+        # macOS has no /proc: bind through a short link to the directory.
+        with tempfile.TemporaryDirectory(prefix="tth-") as short:
+            link = Path(short) / "d"
+            link.symlink_to(path.parent.absolute(), target_is_directory=True)
+            sock.bind(f"{link}/{path.name}")
     path.chmod(0o600)
     sock.listen(128)
     return sock
