@@ -82,6 +82,7 @@ from talktoharnesses.domain.transitions import (
     edit_queued_prompt,
     new_conversation_state,
     pin_conversation,
+    rename_conversation,
     runtime_idle,
     set_retention_exemption,
     snooze_conversation,
@@ -660,6 +661,14 @@ class TalkToHarnessesService:
         self, owner_id: str, conversation_id: UUID
     ) -> ConversationSnapshot:
         return await self._mutate(owner_id, conversation_id, unarchive_conversation)
+
+    async def rename_conversation(
+        self, owner_id: str, conversation_id: UUID, *, title: str | None
+    ) -> ConversationSnapshot:
+        def _fn(state: ConversationState, *, now: datetime) -> TransitionResult:
+            return rename_conversation(state, now=now, title=title)
+
+        return await self._mutate(owner_id, conversation_id, _fn)
 
     async def pin_conversation(self, owner_id: str, conversation_id: UUID) -> ConversationSnapshot:
         return await self._mutate(owner_id, conversation_id, pin_conversation)

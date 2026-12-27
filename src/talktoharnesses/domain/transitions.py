@@ -1617,22 +1617,46 @@ def fail_switch(
 def apply_native_title(
     state: ConversationState,
     *,
-    title_native: str,
+    title_native: str | None,
     now: datetime,
 ) -> TransitionResult:
     """Update conversation.title_native and emit conversation_title_updated."""
+    return _apply_title(state, now=now, activity=True, title_native=title_native)
+
+
+def rename_conversation(
+    state: ConversationState,
+    *,
+    title: str | None,
+    now: datetime,
+) -> TransitionResult:
+    """Give the conversation a title that goes before the harness's own, or
+    with ``None`` take it away again. A busy conversation can be renamed. Its
+    ``updated_at``, which lists order by, stays: a new name is no activity."""
+    if state.conversation.deleted_at is not None:
+        raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
+    return _apply_title(state, now=now, activity=False, title_manual=title)
+
+
+def _apply_title(
+    state: ConversationState,
+    *,
+    now: datetime,
+    activity: bool,
+    **titles: str | None,
+) -> TransitionResult:
     ts = _now(now)
-    new_state = state.model_copy(
-        update={
-            "conversation": state.conversation.model_copy(
-                update={"title_native": title_native, "updated_at": ts}
-            )
-        }
-    )
-    new_state, events = append_events(
+    new_state = _replace_conversation(state, **titles)
+    new_state, events = _appended(
         new_state,
         ts,
-        [ConversationTitleUpdatedPayload(title_native=title_native)],
+        [
+            ConversationTitleUpdatedPayload(
+                title_native=new_state.conversation.title_native,
+                title_manual=new_state.conversation.title_manual,
+            )
+        ],
+        activity=activity,
     )
     return TransitionResult(state=new_state, events=events)
 
@@ -1709,6 +1733,7 @@ __all__ = [
     "record_turn_usage",
     "register_activity",
     "remember_native_ids",
+    "rename_conversation",
     "cancel_open_interactions",
     "request_interaction",
     "resume_session",

@@ -436,7 +436,9 @@ class ConversationTitleUpdatedPayload(BaseModel):
     model_config = FROZEN
 
     type: Literal["conversation_title_updated"] = "conversation_title_updated"
-    title_native: str
+    title_native: str | None = None
+    # The title a person or client gave it, which goes before the native one.
+    title_manual: str | None = None
 
 
 class ConversationMetadataChangedPayload(BaseModel):

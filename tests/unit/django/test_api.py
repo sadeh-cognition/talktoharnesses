@@ -230,6 +230,19 @@ def test_create_harness_and_conversation(service: TalkToHarnessesService, auth_h
     listed = client.get("/api/v1/conversations", HTTP_AUTHORIZATION=auth_header)
     assert listed.status_code == 200
     assert len(listed.json()["items"]) == 1
+    address = f"/api/v1/conversations/{snap['detail']['conversation']['id']}/title"
+    renames: tuple[tuple[dict[str, str | None], int, str], ...] = (
+        ({"title": "  Renamed  "}, 200, "Renamed"),
+        ({"title": " "}, 422, "Renamed"),
+        ({"title": None}, 200, "Untitled conversation"),
+    )
+    for body, status, title in renames:
+        renamed = client.put(
+            address, body, content_type="application/json", HTTP_AUTHORIZATION=auth_header
+        )
+        assert renamed.status_code == status, renamed.content
+        listed = client.get("/api/v1/conversations", HTTP_AUTHORIZATION=auth_header)
+        assert [item["title"] for item in listed.json()["items"]] == [title]
     assert fetched.json()["configuration"]["yolo"] is False
     assert "executable_path" not in fetched.json()["configuration"]
 

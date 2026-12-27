@@ -69,18 +69,18 @@ def test_utc_datetime_accepted() -> None:
                 "title_manual": "Manual title",
                 "title_derived": "Derived title",
             },
-            "Native title",
-            id="native-first",
+            "Manual title",
+            id="manual-first",
         ),
         pytest.param(
-            {"title_manual": "Manual title", "title_derived": "Derived title"},
-            "Manual title",
-            id="manual-over-derived",
+            {"title_native": "Native title", "title_derived": "Derived title"},
+            "Native title",
+            id="native-over-derived",
         ),
         pytest.param({"title_derived": "Derived title"}, "Derived title", id="derived-last"),
     ],
 )
-def test_display_title_prefers_native_manual_then_derived(
+def test_display_title_prefers_manual_native_then_derived(
     titles: dict[str, str], expected: str
 ) -> None:
     now = datetime(2026, 1, 1, tzinfo=UTC)
