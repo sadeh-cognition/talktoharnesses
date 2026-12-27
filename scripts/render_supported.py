@@ -79,7 +79,7 @@ def _floor_label(spec: SplitSpec, floor: dict[str, Any]) -> str:
             f"`{floor['runtime_version']}` (exact)"
         )
     if spec.floor_style == "claude_sdk":
-        return f"SDK `{floor['sdk_version']}` + CLI `>= {floor['version']}`"
+        return f"SDK `{floor['sdk_version']}` + CLI `{floor['version']}` (exact)"
     return f"CLI `>= {floor['version']}`"
 
 
@@ -95,7 +95,9 @@ def render(documents: list[tuple[SplitSpec, dict[str, Any]]]) -> str:
         "adapter-owned capability flags. Models and efforts are discovered at probe",
         "from the installed CLI; each kind states which modes it applies, and a",
         "mode a kind does not apply is rejected. Newer identities above the floor",
-        "are accepted; `latest_verified` is advisory only.",
+        "are accepted, except where the floor is marked exact: a harness whose pinned",
+        "SDK brings its own runtime runs only that pair. `latest_verified` is advisory",
+        "only.",
         "",
     ]
     for spec, document in documents:

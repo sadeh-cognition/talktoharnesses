@@ -4,7 +4,7 @@ Claude Code records every session in
 ``$CLAUDE_CONFIG_DIR/projects/<project-slug>/<session_id>.jsonl`` (default
 ``~/.claude/projects/<project-slug>/<session_id>.jsonl``).
 
-Since CLI 2.1.300 (below the split's floor of 2.1.316), Claude Code records
+Since CLI 2.1.300 (below the split's floor), Claude Code records
 each main-thread API request alongside the transcript:
 - ``api-request-shape``: ``shapeHash`` -> ``{system: [...], tools: [...]}``
 - ``api-request-blob``: ``hash`` -> ``{role, content}`` for injected messages

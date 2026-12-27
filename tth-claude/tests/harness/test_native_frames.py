@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 from claude_agent_sdk import ClaudeSDKClient
+from claude_agent_sdk._internal.query import Query
 from tth_types.enums import ErrorCode, ToolOutcome
 from tth_types.errors import DomainError
 from tth_types.events import ToolCompletedPayload, ToolStartedPayload
@@ -337,10 +338,31 @@ def test_a_result_names_whether_the_cli_injected_its_message(
     frame: dict[str, object] = {"type": "result", "subtype": "success", "session_id": "s1"}
     if origin is not None:
         frame["origin"] = origin
+    # The message it took in may be the adapter's all the same.
+    frame |= {"user_message_uuid": "u1", "user_message_uuids": ["u1"]}
     result = parse_native_frame(frame)
 
     assert isinstance(result, ClaudeResultMessage)
     assert result.injected is injected
+    assert result.took_in == {"u1"}
+
+
+@pytest.mark.parametrize(
+    ("named", "took_in"),
+    [
+        ({}, set[str]()),
+        ({"user_message_uuids": []}, set[str]()),
+        ({"user_message_uuid": "u2", "user_message_uuids": ["u1", "u2"]}, {"u1", "u2"}),
+        # Some error results name the last message alone.
+        ({"user_message_uuid": "u2"}, {"u2"}),
+    ],
+)
+def test_a_result_names_the_messages_it_took_in(
+    named: dict[str, object], took_in: set[str]
+) -> None:
+    result = parse_native_frame({"type": "result", "subtype": "error", "session_id": "s1", **named})
+    assert isinstance(result, ClaudeResultMessage)
+    assert result.took_in == took_in
 
 
 @pytest.mark.parametrize("status", ["404", 404.0, True, None, {"code": 404}])
@@ -375,6 +397,12 @@ def test_a_conversation_reset_fails_the_session_plainly() -> None:
     assert "reset" in failure.value.message
 
 
+def test_the_pinned_sdk_has_the_private_stream() -> None:
+    """The other tests set ``_query`` themselves, so only this one sees the SDK move it."""
+    assert "_query" in vars(ClaudeSDKClient())
+    assert callable(getattr(Query, "receive_messages", None))
+
+
 def test_an_sdk_without_its_private_stream_is_incompatible() -> None:
     client = ClaudeSDKClient.__new__(ClaudeSDKClient)
     with pytest.raises(DomainError) as exc:
@@ -383,7 +411,7 @@ def test_an_sdk_without_its_private_stream_is_incompatible() -> None:
 
 
 def _stream(event: object, **envelope: object) -> dict[str, object]:
-    """A ``stream_event`` frame as claude-agent-sdk 0.2.176 reads one."""
+    """A ``stream_event`` frame as the pinned SDK reads one."""
     return {
         "type": "stream_event",
         "uuid": "u1",

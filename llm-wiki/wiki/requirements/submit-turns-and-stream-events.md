@@ -37,7 +37,7 @@ Since 2026-11-28 a turn's submission is delivered like an interaction answer: th
 
 ## Gap
 
-No gap remains against the event-sequencing contract. Claude Code's partial-message frames have not been read from a live session: the adapter's tests are written from the SDK's types (`claude-agent-sdk` 0.2.176) and the bundled CLI's schema (2.1.316).
+No gap remains against the event-sequencing contract. Claude Code's partial-message frames have not been read from a live session: the adapter's tests are written from the pinned SDK's types and its bundled CLI's schema.
 
 ## Acceptance criteria
 
