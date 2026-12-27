@@ -9,17 +9,17 @@ tags:
   - type/capability
   - capability/compatibility
   - status/implemented
-last_verified: 2026-12-08
-verified_against_commit: 186f237fa278f96166c6f9e08bba0cadde250818
+last_verified: 2026-12-26
+verified_against_commit: 23056eb72ed09d6c1bce00f08738eb9559e57108
 ---
 
 # Floor-and-Probe Compatibility
 
-Each harness packages one floor identity, published platforms, and adapter-owned capability flags. Probe rejects identities older than the floor or on an unpublished platform. Newer identities are accepted.
+Each harness packages one floor identity, published platforms, and adapter-owned capability flags. Probe rejects identities older than the floor or on an unpublished platform. Newer identities are accepted, except for a harness whose pinned SDK brings its own runtime (Claude Code and Codex): there the floor is that exact pair, and any other is rejected.
 
 ## Product value
 
-Consumers get a hard contract without a patch grid. A new CLI patch above the floor does not require a compatibility JSON edit to run. `SUPPORTED_HARNESSES.md` is aggregated from compatibility data owned by each split project. `latest_verified` is advisory (`verified`, `behind_verified`, `ahead_of_verified`, `unknown`) and never fails a probe.
+Consumers get a hard contract without a patch grid. A new patch of an installed CLI above the floor does not require a compatibility JSON edit to run; an SDK bump moves the exact pair of Claude Code or Codex with it. `SUPPORTED_HARNESSES.md` is aggregated from compatibility data owned by each split project. `latest_verified` is advisory (`verified`, `behind_verified`, `ahead_of_verified`, `unknown`) and never fails a probe.
 
 ## Current implementation
 

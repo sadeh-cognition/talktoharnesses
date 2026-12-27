@@ -115,20 +115,39 @@ class ClaudeResultMessage(BaseModel):
     # ``{"kind": "human"}``, for a message the adapter sent; another kind
     # (``task-notification``, ...) for one the CLI injected itself.
     origin: dict[str, Any] | None = None
+    # The uuids of the user messages this native turn took in: those that
+    # started it, then any handed over while it ran, 64 at most. Some error
+    # results name only the last of them, in the singular field.
+    user_message_uuids: list[str] | None = None
+    user_message_uuid: str | None = None
+
+    @property
+    def took_in(self) -> frozenset[str]:
+        """The user messages the result names as taken in by its native turn, if any."""
+        if self.user_message_uuids:
+            return frozenset(self.user_message_uuids)
+        return frozenset({self.user_message_uuid} if self.user_message_uuid else ())
 
     @property
     def injected(self) -> bool:
-        """Whether the CLI ran this native turn for a message it injected itself."""
+        """Whether a message the CLI injected itself started this native turn.
+
+        It may still have taken in, and answered, one the adapter sent.
+        """
         return self.origin is not None and self.origin.get("kind") != "human"
 
 
 class ClaudeCommandLifecycle(BaseModel):
     """The CLI's report on one user message it was sent (``command_lifecycle``).
 
-    ``command_uuid`` is the uuid the message was sent with. CLI 2.1.316
-    reports ``queued``, ``started`` (handed to the model, mid-turn or as a
-    native turn of its own), ``completed`` and ``cancelled``. Fields the CLI
-    adds later are ignored: only these two decide anything.
+    ``command_uuid`` is the uuid the message was sent with. The CLI reports
+    ``queued``, ``started`` (handed to the model, mid-turn or as a native turn
+    of its own) and the states that end the message (see ``ended``). A message
+    that started a native turn ends after that turn's result; one handed over
+    mid-turn ends just before it. No step is certain: a message may end
+    without having been queued or started, and one whose native turn crashes
+    may never be reported ended. Fields the CLI adds later are ignored: only
+    these two decide anything.
     """
 
     model_config = ConfigDict(extra="ignore", frozen=True)
@@ -136,6 +155,11 @@ class ClaudeCommandLifecycle(BaseModel):
     type: Literal["command_lifecycle"] = "command_lifecycle"
     command_uuid: str
     state: str
+
+    @property
+    def ended(self) -> bool:
+        """Whether the CLI is done with the message."""
+        return self.state in {"completed", "cancelled", "discarded", "refused"}
 
 
 # The steps of the assistant message the model is writing (``stream_event``).

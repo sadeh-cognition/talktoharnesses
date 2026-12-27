@@ -49,6 +49,8 @@ class FakeClaudeClient:
         default_factory=asyncio.Queue[dict[str, object] | None]
     )
     auto_reply: bool = True
+    # The messages the native turn has taken in, which its result names.
+    taken: list[str] = field(default_factory=list[str])
 
     def __post_init__(self) -> None:
         resume = option_get(self.options, "resume")
@@ -104,11 +106,20 @@ class FakeClaudeClient:
                 "session_id": self.session_id,
                 "is_error": False,
                 "stop_reason": "end_turn",
+                **self._answered(),
             }
         )
         self.lifecycle(command, "completed")
 
+    def _answered(self) -> dict[str, object]:
+        """What the native turn's result says of its messages; nothing if it took none."""
+        taken = list(self.taken)
+        self.taken.clear()
+        return {"user_message_uuid": taken[-1], "user_message_uuids": taken} if taken else {}
+
     def lifecycle(self, command: str, state: str) -> None:
+        if state == "started":
+            self.taken.append(command)
         self.feed.put_nowait({"type": "command_lifecycle", "command_uuid": command, "state": state})
 
     def receive_messages(self) -> AsyncIterator[dict[str, object]]:
@@ -203,6 +214,7 @@ class ScriptedClaudeClient(FakeClaudeClient):
             "total_cost_usd": cost,
             "usage": usage,
             "origin": origin,
+            **self._answered(),
         }
         if model_usage is not None:
             frame["modelUsage"] = model_usage

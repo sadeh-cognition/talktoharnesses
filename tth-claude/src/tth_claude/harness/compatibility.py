@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from functools import lru_cache
 from importlib import resources
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from tth_types.enums import HarnessKind
@@ -18,7 +17,6 @@ from tth_claude.shared.compatibility import (
     ReleaseCapabilities,
     compare_dotted,
     enforce_operation,
-    reject_below_floor,
     validate_floor_document,
 )
 from tth_claude.shared.sdk import require_version
@@ -37,7 +35,6 @@ class ClaudeReleaseRecord(BaseModel):
     id: str
     sdk_version: str
     cli_version: str
-    cli_source: Literal["bundled", "explicit"] = "bundled"
     platforms: list[str] = Field(default_factory=list)
     capabilities: ReleaseCapabilities = Field(default_factory=ReleaseCapabilities)
     notes: str | None = None
@@ -71,32 +68,21 @@ def match_release(
     *,
     sdk_version: str,
     cli_version: str,
-    cli_source: Literal["bundled", "explicit"] = "bundled",
 ) -> ClaudeReleaseRecord:
     doc = load_claude_compatibility()
     floor = doc.floor
-    require_version(
-        package="claude-agent-sdk",
-        installed=sdk_version,
-        required=floor.sdk_version,
-        kind=HarnessKind.CLAUDE,
-    )
-    reject_below_floor(
-        probed=cli_version,
-        floor=floor.version,
-        compare=compare_dotted,
-        kind=HarnessKind.CLAUDE,
-        details={
-            "sdk_version": sdk_version,
-            "cli_version": cli_version,
-            "cli_source": cli_source,
-        },
-    )
+    # The SDK is pinned and runs only the CLI it bundles: the floor is that exact pair.
+    for package, installed, required in (
+        ("claude-agent-sdk", sdk_version, floor.sdk_version),
+        ("claude-code", cli_version, floor.version),
+    ):
+        require_version(
+            package=package, installed=installed, required=required, kind=HarnessKind.CLAUDE
+        )
     return ClaudeReleaseRecord(
-        id=f"claude-agent-sdk-{sdk_version}-{cli_source}-{cli_version}",
+        id=f"claude-agent-sdk-{sdk_version}-bundled-{cli_version}",
         sdk_version=sdk_version,
         cli_version=cli_version,
-        cli_source=cli_source,
         platforms=list(floor.platforms),
         capabilities=floor.capabilities,
         notes=floor.notes,

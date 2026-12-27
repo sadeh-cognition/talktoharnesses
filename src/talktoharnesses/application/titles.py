@@ -10,7 +10,7 @@ def derive_title_from_user_message(text: str) -> str | None:
 
     Collapses internal whitespace and returns ``None`` for empty/whitespace-only
     text. Callers store the result as ``Conversation.title_derived``; precedence
-    over native/manual titles is expressed only by ``Conversation.display_title``.
+    over manual/native titles is expressed only by ``Conversation.display_title``.
     """
     words = text.split()
     if not words:

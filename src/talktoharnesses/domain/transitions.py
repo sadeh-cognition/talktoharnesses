@@ -28,6 +28,7 @@ from talktoharnesses.domain.events import (
     ActivityStartedPayload,
     ConversationEvent,
     ConversationMetadataChangedPayload,
+    ConversationRenamedPayload,
     ConversationTitleUpdatedPayload,
     CostUpdatedPayload,
     EventPayload,
@@ -1621,18 +1622,56 @@ def apply_native_title(
     now: datetime,
 ) -> TransitionResult:
     """Update conversation.title_native and emit conversation_title_updated."""
-    ts = _now(now)
-    new_state = state.model_copy(
-        update={
-            "conversation": state.conversation.model_copy(
-                update={"title_native": title_native, "updated_at": ts}
-            )
-        }
+    payload = ConversationTitleUpdatedPayload(title_native=title_native)
+    return _apply_title(
+        state,
+        conversation=state.conversation.model_copy(update={"title_native": payload.title_native}),
+        payload=payload,
+        now=now,
+        activity=True,
     )
-    new_state, events = append_events(
+
+
+def rename_conversation(
+    state: ConversationState,
+    *,
+    title: str | None,
+    now: datetime,
+) -> TransitionResult:
+    """Give the conversation a title that goes before the harness's own, or
+    with ``None`` take it away again. A busy conversation can be renamed. Its
+    ``updated_at``, which lists order by, stays: a new name is no activity."""
+    if state.conversation.deleted_at is not None:
+        raise DomainError(ErrorCode.NOT_FOUND, "conversation not found")
+    normalized: str | None = None
+    if title is not None:
+        normalized = title.strip()
+        if not normalized:
+            raise DomainError(ErrorCode.INVALID_STATE, "conversation title must not be empty")
+    return _apply_title(
+        state,
+        conversation=state.conversation.model_copy(update={"title_manual": normalized}),
+        payload=ConversationRenamedPayload(title_manual=normalized),
+        now=now,
+        activity=False,
+    )
+
+
+def _apply_title(
+    state: ConversationState,
+    *,
+    conversation: Conversation,
+    payload: ConversationTitleUpdatedPayload | ConversationRenamedPayload,
+    now: datetime,
+    activity: bool,
+) -> TransitionResult:
+    ts = _now(now)
+    new_state = state.model_copy(update={"conversation": conversation})
+    new_state, events = _appended(
         new_state,
         ts,
-        [ConversationTitleUpdatedPayload(title_native=title_native)],
+        [payload],
+        activity=activity,
     )
     return TransitionResult(state=new_state, events=events)
 
@@ -1709,6 +1748,7 @@ __all__ = [
     "record_turn_usage",
     "register_activity",
     "remember_native_ids",
+    "rename_conversation",
     "cancel_open_interactions",
     "request_interaction",
     "resume_session",

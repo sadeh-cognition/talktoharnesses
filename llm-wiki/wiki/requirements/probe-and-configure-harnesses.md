@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/adapters
   - status/implemented
-last_verified: 2026-12-08
-verified_against_commit: 186f237fa278f96166c6f9e08bba0cadde250818
+last_verified: 2026-12-26
+verified_against_commit: 435f78639c83909295220563285ba1a099688fda
 sources:
   - raw/product/readme.md
   - raw/product/snappy-chat-approved-plan.md
@@ -94,9 +94,9 @@ model, mode or effort fails the probe.
 
 Claude Code advertises the models its CLI lists (`get_server_info`), each
 alias labelled with the version it resolves to, and on a login nothing else.
-The CLI names
-an account's newer models, such as `claude-fable-5-2`, only from the model
-catalog its organization is served
+The CLI names the models none of its aliases resolves to, such as
+`claude-opus-5-5` on CLI 2.1.358 (whose `opus` is Opus 5.6 and `fable` Fable
+5.2), only from the model catalog its organization is served
 (`GET /api/organizations/<id>/model_selector/cc`), and reads that catalog only
 when the account's feature flags (`POST /api/eval/sdk-*`) turn it on. The
 gateway admits both since 2026-11-10, for Claude Code alone (see
@@ -140,8 +140,9 @@ harness runs", because that is a sandbox or the host depending on the backend.
 Launching a session checks the CLI again and names it in the same way. A CLI that
 runs but fails when asked for its version, prints one the split cannot read, or
 fails to list its models or agents is `provider_incompatible` with a reason of its
-own; its output stays in the log. So is a Codex or Claude SDK that is missing or has
-another version than the split is pinned to, and the message names both versions; one
+own; its output stays in the log. So is a Codex or Claude SDK that is missing, or that,
+or whose bundled CLI, has another version than the split is pinned to, and the message
+names both versions; one
 whose version is missing reads as a CLI whose version cannot be read. An
 effort, model, mode or service tier the harness does not offer is
 `provider_incompatible` too, and the message names the value and, when they are
@@ -240,7 +241,7 @@ No gap remains against the documented floor-and-probe contract.
 - `tth-types/tests/test_wire_contract.py` (`test_capabilities_list_every_provider_their_models_name`)
 - `tth-*/tests/harness/test_compatibility.py`
 - `tth-*/tests/runtime/test_paths.py`
-- `tth-types/tests/test_public_messages.py`, `tests/unit/django/test_api_errors.py` (`test_an_unusable_executable_is_an_actionable_409_without_its_path`), `tth-*/tests/harness/test_probe.py` (`test_an_unsupported_platform_is_named_before_a_missing_cli`), `tth-muse/tests/test_muse.py` (`test_a_cli_that_cannot_be_started_is_named`), `tth-*/tests/harness/test_probe.py` (`test_a_cli_without_a_usable_version_is_explained`), `tth-*/tests/test_process_bound.py` (`test_spawn_names_the_cli_it_cannot_launch`), `tth-opencode/tests/test_cli_command.py`, `tests/test_discovery.py` of `tth-cursor` and `tth-antigravity`, `tth-opencode/tests/runtime/test_paths.py` (`test_a_refused_fork_is_the_process_limit_not_the_cli`, `test_resolve_directory_refuses_one_it_cannot_enter`, `test_what_a_locked_parent_hides_is_not_called_missing`), `tth-codex/tests/harness/test_compatibility.py` (`test_another_version_names_the_package_and_the_required_one`), `tth-codex/tests/harness/test_probe.py` and `tth-claude/tests/harness/test_probe.py` (`test_a_missing_sdk_is_explained`, `test_an_unsupported_platform_is_named_before_a_missing_sdk`), `tth-claude/tests/harness/test_probe.py` (`test_a_failed_discovery_is_explained`), `tth-harness/tests/test_harness_refusals.py`, `tth-*/tests/test_deadline.py`, `tests/unit/application/test_service.py` (`test_an_unexpected_probe_failure_is_logged_and_sends_the_client_to_the_log`), `tth-types/tests/test_mcp.py` (`test_require_mcp_servers_supported_rejects_unsupported_kind`), `tests/unit/application/test_switch_harness.py` (`test_switch_target_requires_successful_probe`), `tth-prime-agent/tests/harness/test_probe.py` (`test_probe_accepts_version_on_stderr_and_the_default_mode`), `tth-cursor/tests/harness/test_adapter.py` (`test_unsupported_parameter_value_fails`), `tth-types/tests/test_offered_settings.py` (`test_a_refused_effort_names_the_model_only_when_its_own_list_is_the_limit`), `tth-opencode/tests/harness/test_probe.py` (`test_a_failed_or_empty_agent_list_is_not_called_a_model_list`)
+- `tth-types/tests/test_public_messages.py`, `tests/unit/django/test_api_errors.py` (`test_an_unusable_executable_is_an_actionable_409_without_its_path`), `tth-*/tests/harness/test_probe.py` (`test_an_unsupported_platform_is_named_before_a_missing_cli`), `tth-muse/tests/test_muse.py` (`test_a_cli_that_cannot_be_started_is_named`), `tth-*/tests/harness/test_probe.py` (`test_a_cli_without_a_usable_version_is_explained`), `tth-*/tests/test_process_bound.py` (`test_spawn_names_the_cli_it_cannot_launch`), `tth-opencode/tests/test_cli_command.py`, `tests/test_discovery.py` of `tth-cursor` and `tth-antigravity`, `tth-opencode/tests/runtime/test_paths.py` (`test_a_refused_fork_is_the_process_limit_not_the_cli`, `test_resolve_directory_refuses_one_it_cannot_enter`, `test_what_a_locked_parent_hides_is_not_called_missing`), `tth-codex/tests/harness/test_compatibility.py` (`test_another_version_names_the_package_and_the_required_one`), `tth-claude/tests/harness/test_compatibility.py` (`test_any_other_pair_names_what_is_installed_and_required`), `tth-codex/tests/harness/test_probe.py` and `tth-claude/tests/harness/test_probe.py` (`test_a_missing_sdk_is_explained`, `test_an_unsupported_platform_is_named_before_a_missing_sdk`), `tth-claude/tests/harness/test_probe.py` (`test_a_failed_discovery_is_explained`), `tth-harness/tests/test_harness_refusals.py`, `tth-*/tests/test_deadline.py`, `tests/unit/application/test_service.py` (`test_an_unexpected_probe_failure_is_logged_and_sends_the_client_to_the_log`), `tth-types/tests/test_mcp.py` (`test_require_mcp_servers_supported_rejects_unsupported_kind`), `tests/unit/application/test_switch_harness.py` (`test_switch_target_requires_successful_probe`), `tth-prime-agent/tests/harness/test_probe.py` (`test_probe_accepts_version_on_stderr_and_the_default_mode`), `tth-cursor/tests/harness/test_adapter.py` (`test_unsupported_parameter_value_fails`), `tth-types/tests/test_offered_settings.py` (`test_a_refused_effort_names_the_model_only_when_its_own_list_is_the_limit`), `tth-opencode/tests/harness/test_probe.py` (`test_a_failed_or_empty_agent_list_is_not_called_a_model_list`)
 - `tests/unit/django/test_api.py` (`test_create_harness_rejects_an_invalid_configuration`, case `executable-path`)
 - `tests/unit/django/test_sandbox_store.py`
 - `tests/live/test_*_sandbox_live.py` (`tests/live/test_opencode_sandbox_live.py` requires a labelled `opencode` provider)

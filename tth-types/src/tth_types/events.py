@@ -439,6 +439,15 @@ class ConversationTitleUpdatedPayload(BaseModel):
     title_native: str
 
 
+class ConversationRenamedPayload(BaseModel):
+    """Manual title set or cleared by a person or client."""
+
+    model_config = FROZEN
+
+    type: Literal["conversation_renamed"] = "conversation_renamed"
+    title_manual: str | None = None
+
+
 class ConversationMetadataChangedPayload(BaseModel):
     """Complete current metadata values for archive/pin/snooze/delete clients."""
 
@@ -620,6 +629,7 @@ EventPayload = Annotated[
     | FileChangeProposedPayload
     | FileChangeAppliedPayload
     | ConversationTitleUpdatedPayload
+    | ConversationRenamedPayload
     | ConversationMetadataChangedPayload
     | RetentionExemptionChangedPayload
     | TranscriptImportedPayload

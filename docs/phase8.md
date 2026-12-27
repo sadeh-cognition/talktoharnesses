@@ -24,7 +24,7 @@
 Phase 8 starts only after all Phase 7 adapter and live gates pass. Reconcile the merged checkout
 before implementation:
 
-- `Conversation.display_title` already expresses the required precedence of native, manual,
+- `Conversation.display_title` already expresses the required precedence of manual, native,
   derived, and fallback titles. `ConversationAggregate` and `ConversationShell` already contain the
   Phase 5 lightweight list fields, and archive, pin, snooze, and soft-delete are already functional.
   Phase 8 must reuse these contracts instead of creating richer parallel projections.
@@ -151,8 +151,8 @@ the relational rows provide transactional history and deletion/query integrity.
 
 Keep `Conversation.display_title` as the single precedence rule:
 
-1. Non-empty native title.
-2. Non-empty preserved manual title.
+1. Non-empty title a person or client gave (`rename_conversation`).
+2. Non-empty native title.
 3. Derived title.
 4. `Untitled conversation`.
 

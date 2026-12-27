@@ -85,10 +85,12 @@ class Conversation(BaseModel):
 
     @property
     def display_title(self) -> str:
-        if self.title_native:
-            return self.title_native
+        """The title a person or client gave it, else the harness's own, else
+        the first words of its first prompt."""
         if self.title_manual:
             return self.title_manual
+        if self.title_native:
+            return self.title_native
         if self.title_derived:
             return self.title_derived
         return "Untitled conversation"

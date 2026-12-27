@@ -3299,6 +3299,50 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - Pages: [Fork conversations](requirements/fork-conversations.md) and the
   [HTTP API map](maps/http-api.md).
 
+## [2026-12-26] update | Claude Code 2.1.358 for Opus 5.6
+
+- Claude Code moved to `claude-agent-sdk` 0.2.205 (bundled CLI 2.1.358), and
+  its floor to that pair: the split runs only the CLI its pinned SDK bundles.
+  The notes no longer say explicit CLI paths are accepted; no code took one.
+  On the same login, CLI 2.1.316 lists no model newer than Opus 5.5, and
+  2.1.358 lists Opus 5.6 and Sonnet 5.6.
+- The CLI's aliases moved with it: `default` and `opus` now run Opus 5.6,
+  `sonnet` Sonnet 5.6 and `fable` Fable 5.2. Fable 5.2 is listed only as
+  `fable`, no longer as `claude-fable-5-2`.
+- The adapter now ends a message on all four terminal states of the CLI's
+  schema, adding `discarded` and `refused` to `completed` and `cancelled`; CLI
+  2.1.316 already named them.
+- The adapter now reads which messages a result answers (`user_message_uuids`,
+  in the SDK's types since this bump) instead of inferring it from the order of
+  the reports. A message handed over mid-turn is reported `completed` just
+  before its result, also in a native turn a notification started, whose
+  result then ends the turn. A turn whose messages the CLI all dropped fails
+  instead of staying active. Checked on the bundled CLI against a local dummy
+  API: normal, steered, batched, interrupted, slash-command, compacted and
+  injected native turns each name every message they took in, and a prompt
+  withdrawn before it starts ends `cancelled` alone. The SDK documents that an
+  interrupted or error result may name none, so the next result settles a
+  message already reported `completed` whether it names it or not; such a
+  message is never left for the next turn to wait on. Some error results name
+  their last message only in `user_message_uuid`, which the adapter reads too,
+  and a result that names only an earlier turn's messages is ignored.
+- With the pair exact, the mode for a CLI that reports no lifecycle is gone: a
+  quiet CLI is bounded by the 30 s held result and the 60 s wait for leftovers.
+- The probe accepts only the exact pair of SDK and CLI, as Codex's does;
+  `SUPPORTED_HARNESSES.md` and the compatibility pages now state that exception
+  to accepting newer identities. Tests check that the floor is the pinned SDK
+  and the CLI it bundles, and that the SDK still has the private stream the
+  adapter reads.
+- The Claude Code gate passed, last on 2026-12-27 on the final code; three
+  newly called routes stay denied and are expected denials.
+- Pages: [Testing guidelines](operations/testing-guidelines.md),
+  [Probe and configure harnesses](requirements/probe-and-configure-harnesses.md),
+  [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md),
+  [Submit turns and stream events](requirements/submit-turns-and-stream-events.md),
+  [Floor-and-probe compatibility](capabilities/floor-and-probe-compatibility.md),
+  its [decision](decisions/floor-and-probe-compatibility.md)
+  and [Model call capture](interfaces/model-call-capture.md).
+
 ## [2026-12-26] fix | A probe says why it cannot use the harness's CLI
 
 - `invalid_executable` and `executable_owner_mismatch` name the CLI, the

@@ -113,7 +113,7 @@ async def test_bundled_cli_probe_success_and_import_edges(
             working_directory="/tmp",
         )
     )
-    assert release.cli_source == "bundled"
+    assert release.cli_version == _FLOOR.version
     assert caps.kind is HarnessKind.CLAUDE
     assert [(model.id, model.label) for model in caps.models] == [
         ("default", "Default (recommended) · Opus 5.5"),
@@ -421,7 +421,7 @@ async def test_a_failed_discovery_is_explained(
 
     sdk = SimpleNamespace(ClaudeAgentOptions=SimpleNamespace, ClaudeSDKClient=Client)
     with pytest.raises(DomainError) as exc:
-        await _discover_models(sdk, "/tmp", None)
+        await _discover_models(sdk, "/tmp")
     assert exc.value.code is code
     assert expected in public_message(exc.value.code, details=exc.value.details)
 

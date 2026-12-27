@@ -284,7 +284,7 @@ Each subphase adds one adapter, its feature extra, strict schemas, manifest entr
 
 - Always create a new native session when changing harness kind, including switching back.
 - Include retained user/assistant messages and canonical tool results in handoff. Exclude raw events, native prose summaries, and generated tool summaries.
-- Centralize title projection with precedence: native, preserved manual, first eight words of earliest retained user message, then `Untitled conversation`.
+- Centralize title projection with precedence: manual, native, first eight words of earliest retained user message, then `Untitled conversation`.
 - Replace the portable search query with:
 
   - PostgreSQL full-text vectors and GIN indexes.
