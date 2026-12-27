@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -14,6 +15,7 @@ from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration, LaunchSnapshot
 from tth_types.public_messages import public_message
 
+from tth_harness.harness import compatibility
 from tth_harness.harness.adapter import TthHarnessAdapter
 
 
@@ -38,6 +40,16 @@ async def test_a_probe_names_a_relay_that_does_not_answer(
     assert public_message(exc.value.code, details=exc.value.details).startswith(
         "the TalkToHarnesses provider relay did not list the model providers of tth-harness; "
     )
+
+
+def test_a_platform_the_harness_does_not_publish_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(compatibility, "sys", SimpleNamespace(platform="darwin"))
+    with pytest.raises(DomainError, match="not supported on this platform"):
+        compatibility.load_harness_compatibility().to_capabilities(
+            models=(), providers=(), modes=()
+        )
 
 
 @pytest.mark.asyncio

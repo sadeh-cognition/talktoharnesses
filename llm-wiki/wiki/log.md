@@ -3487,6 +3487,8 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   out: dropped, it closed the job and killed the child before the test's
   timeout, cancel or limit. Its output-limit case flushes, since Python 3.14
   otherwise holds the output back.
+- The `tth-harness` suite probes as on Linux when it runs on macOS, which the
+  harness does not publish and still refuses.
 - The proxy restart gate looks for the log line a given-up reattach writes
   since 2026-11-13.
 - [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md)

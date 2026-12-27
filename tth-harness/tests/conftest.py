@@ -8,6 +8,7 @@ import shutil
 import sys
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -36,6 +37,7 @@ from tth_types.harness import (
 )
 
 from tth_harness import service, sessions
+from tth_harness.harness import compatibility
 
 os.environ.setdefault("OTEL_EXPORTER_OTLP_ENDPOINT", "0")
 if sys.platform == "win32" and (_git := shutil.which("git")) is not None:
@@ -43,6 +45,13 @@ if sys.platform == "win32" and (_git := shutil.which("git")) is not None:
     for _parent in Path(_git).parents[1:3]:
         if (_parent / "bin" / "bash.exe").is_file():
             os.environ.setdefault("TTH_LOCAL_BASH", str(_parent / "bin" / "bash.exe"))
+
+
+@pytest.fixture(autouse=True)
+def published_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Probe as on Linux when the suite runs on macOS, which the harness does not publish."""
+    if compatibility.sys.platform == "darwin":
+        monkeypatch.setattr(compatibility, "sys", SimpleNamespace(platform="linux"))
 
 
 class FakeAdapter:
