@@ -105,7 +105,7 @@ async def live_http(
         container_proxy.client() as client,
     ):
         health = await client.health()
-        assert health["status"] == "ok"
+        assert health.status == "ok"
         yield LiveHttp(
             client=client,
             workspace=container_proxy.layout.workspace,

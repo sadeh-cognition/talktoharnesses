@@ -50,6 +50,7 @@ from talktoharnesses.domain.models import (
     HarnessModelInfo,
     HarnessProbeProjection,
     HarnessProjection,
+    HealthProjection,
     InteractionAuditProjection,
     InteractionProjection,
     InteractionResolutionInput,
@@ -107,7 +108,6 @@ _HARNESS_MODES = TypeAdapter(tuple[HarnessModeInfo, ...])
 _CREDENTIALS = TypeAdapter(tuple[CredentialStatus, ...])
 _HARNESS_PROVIDERS = TypeAdapter(tuple[HarnessProviderStatus, ...])
 _LOGINS = TypeAdapter(tuple[LoginFlow, ...])
-_HEALTH = TypeAdapter(dict[str, str])
 
 _BACKOFF_CAP_S = 30.0
 _BACKOFF_INITIAL_S = 1.0
@@ -378,9 +378,9 @@ class AsyncTalkToHarnessesClient:
         )
         return self._parse_model(SandboxPolicyRevision, response)
 
-    async def health(self, *, timeout: _Timeout = _UNSET) -> dict[str, str]:
+    async def health(self, *, timeout: _Timeout = _UNSET) -> HealthProjection:
         response = await self._request("GET", "health", accepted=200, timeout=timeout)
-        return _HEALTH.validate_json(response.content)
+        return self._parse_model(HealthProjection, response)
 
     async def ready(self, *, timeout: _Timeout = _UNSET) -> ReadinessProjection:
         response = await self._request("GET", "ready", accepted=(200, 503), timeout=timeout)

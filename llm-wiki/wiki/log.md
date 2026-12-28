@@ -3505,3 +3505,13 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - Pages: [HTTP and SSE API](interfaces/http-and-sse-api.md).
   Evidence: `src/talktoharnesses/django/asgi.py` (`STARTED_AT`),
   `tests/unit/django/test_api.py`.
+
+## [2026-12-28] update | The health answer is typed
+
+- `GET /api/v1/health` and `AsyncTalkToHarnessesClient.health()` answer a
+  `HealthProjection` (`status`, optional `started_at`) in place of a dictionary
+  of strings, so the schema describes the field and clients need not parse it.
+  An answer without `started_at`, as from an older server, is still read.
+- Pages: [HTTP and SSE API](interfaces/http-and-sse-api.md).
+  Evidence: `src/talktoharnesses/domain/projections.py`,
+  `tests/unit/test_client.py`, `tests/unit/django/test_api.py`.

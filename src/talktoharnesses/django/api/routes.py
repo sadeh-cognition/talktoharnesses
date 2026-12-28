@@ -53,6 +53,7 @@ from talktoharnesses.domain.models import (
     HarnessModelInfo,
     HarnessProbeProjection,
     HarnessProjection,
+    HealthProjection,
     InteractionAuditProjection,
     InteractionProjection,
     MessageProjection,
@@ -99,9 +100,9 @@ def _auth_header(request: HttpRequest) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-@router.get("/health", auth=None, response={200: dict[str, str]})
-async def health(request: HttpRequest) -> dict[str, str]:
-    return {"status": "ok", "started_at": STARTED_AT.isoformat()}
+@router.get("/health", auth=None, response=HealthProjection)
+async def health(request: HttpRequest) -> HealthProjection:
+    return HealthProjection(status="ok", started_at=STARTED_AT)
 
 
 @router.get(

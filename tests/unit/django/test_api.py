@@ -120,6 +120,17 @@ def test_openapi_describes_cursor_model_selector_on_existing_fields() -> None:
     assert "provider-native mechanisms" in yolo_field["description"]
 
 
+def test_openapi_describes_when_the_process_started() -> None:
+    openapi = cast(dict[str, Any], api.get_openapi_schema(path_prefix="/api/v1"))
+    answer = openapi["paths"]["/api/v1/health"]["get"]["responses"][200]
+    reference = answer["content"]["application/json"]["schema"]["$ref"]
+    health = openapi["components"]["schemas"][reference.rsplit("/", 1)[-1]]
+
+    assert health["properties"]["status"]["const"] == "ok"
+    assert {"type": "string", "format": "date-time"} in health["properties"]["started_at"]["anyOf"]
+    assert health["required"] == ["status"]
+
+
 @pytest.fixture
 def user(db: Any) -> Any:
     User: Any = get_user_model()
