@@ -67,7 +67,7 @@ TOOLCHAIN_ENV: dict[str, str] = {
     "YARN_CACHE_FOLDER": "/data/yarn/cache",
 }
 
-WorkspaceSetupStatus = Literal["succeeded", "skipped", "absent"]
+WorkspaceSetupStatus = Literal["succeeded", "skipped", "conflicted", "absent"]
 WorkspaceSetupFailureReason = Literal["exit_status", "timeout", "lock_timeout", "runner_error"]
 
 
@@ -353,7 +353,7 @@ class SetupReport:
             self._final = phase
             if phase.get("directory_lock") is False:
                 logger.warning(
-                    "workspace setup in %s for %s ran without the shared directory lock",
+                    "workspace setup in %s for %s could not take the shared directory lock",
                     self._place,
                     self._working_directory,
                 )
@@ -407,6 +407,14 @@ class SetupReport:
                 working_directory=working_directory,
                 stamp=_optional_str(final, "stamp"),
             )
+        if final is not None and final_phase == "conflicted":
+            logger.warning(
+                "workspace setup in %s for %s not run: merge conflict markers in %s",
+                self._place,
+                working_directory,
+                ", ".join(final["conflicts"]),
+            )
+            return WorkspaceSetupOutcome(status="conflicted", working_directory=working_directory)
         if final_phase == "end":
             exit_code = _optional_int(final, "exit_code")
             duration_ms = _optional_int(final, "duration_ms")
