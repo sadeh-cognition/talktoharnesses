@@ -355,7 +355,11 @@ async def test_candidate_sets_up_workspace_roots_without_events(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", [None, "skipped", "absent"], ids=["disabled", "skip", "absent"])
+@pytest.mark.parametrize(
+    "outcome",
+    [None, "skipped", "conflicted", "absent"],
+    ids=["disabled", "skip", "conflicted", "absent"],
+)
 async def test_quiet_workspace_outcomes_emit_no_events(
     short_policy: RuntimePolicy,
     workdir: Path,

@@ -590,17 +590,20 @@ Contract:
   the script while the stamp matches. Editing any of those, rebuilding the
   image or a failed run makes the next session run it again.
 - While `.tth/setup.sh` or one of those manifests holds merge conflict
-  markers, TTH skips the script and starts the session, so a harness can be
-  the one to resolve the conflict. The proxy logs a warning naming the files.
-  Nothing is stamped, so the first session after the conflict is resolved
-  runs the script.
+  markers, TTH does not run the script and starts the session anyway, so a
+  harness can be the one to resolve the conflict. The proxy logs a warning
+  naming the files. The stamp is left as it was, so the next session after the
+  resolution runs the script, unless the files are back to their stamped
+  content (after `git merge --abort`, say). A conflict in any other file, such
+  as a manifest more than one level down, does not hold the script back.
 - Each kind stamps a directory separately, so every kind that opens a session
   there runs the script once. The runner also takes a `flock` on the
   directory itself, which all kinds' sandboxes share through the bind mount,
   so two kinds never run setup in one directory at the same time; the second
   waits (within the setup timeout) and then finds the dependencies installed.
   A filesystem that cannot lock a directory runs setup without that lock;
-  the runner reports `directory_lock: false` on its `start` or `skip` phase.
+  the runner reports `directory_lock: false` on its `start`, `skip` or
+  `conflicted` phase.
   The proxy logs a warning, `workspace setup in <container> for <directory>
   ran without the shared directory lock`, naming the container and directory.
   The normal locked path omits the field. Other lock errors, including EINVAL,
@@ -613,7 +616,7 @@ Contract:
   in `/data/tth/workspaces/<key>/setup.log` (capped at 4 MiB).
 - `workspace_setup_started` and `workspace_setup_completed` events bracket a
   run so clients can show "preparing workspace"; a missing script, a
-  matching stamp or a skip for conflict markers emits nothing.
+  matching stamp or a script held back by conflict markers emits nothing.
 - Concurrent sessions in the same directory and kind wait for each other
   (`asyncio` lock in the proxy, `flock` on the data volume). Different kinds
   do not serialize; keep the script safe to run twice.

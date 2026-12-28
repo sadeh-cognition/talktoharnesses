@@ -10,11 +10,11 @@ Protocol with the proxy:
 
 * stdout carries the setup script's merged stdout/stderr, verbatim;
 * stderr carries one JSON object per line with a ``phase`` key:
-  ``absent`` (no setup file), ``skip`` (stamp matches, or ``conflicts``
-  names files with merge conflict markers), ``start``, ``end`` (with
-  ``exit_code`` and ``duration_ms``), ``timeout``, ``lock_timeout`` or
-  ``error``;
-* the exit status is 0 for absent/skip/success, 1 when the script exited
+  ``absent`` (no setup file), ``skip`` (stamp matches), ``conflicted`` (not
+  run; ``conflicts`` names the files with merge conflict markers), ``start``,
+  ``end`` (with ``exit_code`` and ``duration_ms``), ``timeout``,
+  ``lock_timeout`` or ``error``;
+* the exit status is 0 for absent/skip/conflicted/success, 1 when the script exited
   non-zero, 2 on timeout, 3 on a runner error and 4 when a lock could not be
   taken in time.
 
@@ -28,9 +28,10 @@ dependency manifests; it is written only after a successful run so a failed
 setup is retried on the next session.
 
 While the script or one of those manifests holds merge conflict markers the
-script is not run: it could only fail on them, which would keep out the
-session meant to resolve them. No stamp is written, so the first session after
-the conflict is resolved runs it.
+script is not run: it would likely fail on them, which would keep out the
+session meant to resolve them. The stamp is left as it was, so the next session
+after the resolution runs the script unless the files are back to what the last
+successful run left. A conflict in any other file does not hold the script back.
 """
 
 from __future__ import annotations
@@ -66,13 +67,17 @@ EXIT_TIMEOUT = 2
 EXIT_RUNNER_ERROR = 3
 EXIT_LOCK_TIMEOUT = 4
 
-# Dependency manifests and lockfiles whose content invalidates the stamp.
+# Dependency manifests and lockfiles whose content invalidates the stamp and
+# whose merge conflicts hold the script back.
 # Checked in the working directory and one level down (a ``frontend/`` next to
 # a Python backend is the common shape).
 MANIFEST_NAMES: tuple[str, ...] = (
     "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
     "uv.lock",
     "poetry.lock",
+    "Pipfile",
     "Pipfile.lock",
     "requirements.txt",
     ".python-version",
@@ -80,14 +85,18 @@ MANIFEST_NAMES: tuple[str, ...] = (
     "package-lock.json",
     "npm-shrinkwrap.json",
     "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
     "yarn.lock",
     "bun.lock",
     "bun.lockb",
     ".nvmrc",
     ".node-version",
     ".tool-versions",
+    "Cargo.toml",
     "Cargo.lock",
+    "go.mod",
     "go.sum",
+    "Gemfile",
     "Gemfile.lock",
 )
 _SKIPPED_DIRECTORIES = frozenset({"node_modules", ".venv"})
@@ -547,7 +556,7 @@ def main(argv: list[str] | None = None) -> int:
             _emit("skip", stamp=stamp, **lock_signal)
             return 0
         if conflicts := conflicted_inputs(working_directory):
-            _emit("skip", conflicts=conflicts, **lock_signal)
+            _emit("conflicted", conflicts=conflicts, **lock_signal)
             return 0
         _emit("start", stamp=stamp, setup_file=SETUP_FILE, **lock_signal)
         exit_code, duration_ms = run_script(
