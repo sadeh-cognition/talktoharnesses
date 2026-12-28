@@ -590,9 +590,9 @@ Contract:
   the script while the stamp matches. Editing any of those, rebuilding the
   image or a failed run makes the next session run it again.
 - While `.tth/setup.sh` or one of those manifests holds merge conflict
-  markers, TTH does not run the script and starts the session anyway, so a
-  harness can be the one to resolve the conflict. The proxy logs a warning
-  naming the files. The stamp is left as it was, so the next session after the
+  markers (a line starting with `<<<<<<< ` or `>>>>>>> `), TTH does not run
+  the script and starts the session anyway, so a harness can be the one to
+  resolve the conflict. The proxy logs a warning naming the files. The stamp is left as it was, so the next session after the
   resolution runs the script, unless the files are back to their stamped
   content (after `git merge --abort`, say). A conflict in any other file, such
   as a manifest more than one level down, does not hold the script back.
@@ -605,7 +605,7 @@ Contract:
   the runner reports `directory_lock: false` on its `start`, `skip` or
   `conflicted` phase.
   The proxy logs a warning, `workspace setup in <container> for <directory>
-  ran without the shared directory lock`, naming the container and directory.
+  could not take the shared directory lock`, naming the container and directory.
   The normal locked path omits the field. Other lock errors, including EINVAL,
   fail setup rather than silently disabling the lock.
 - Exit status 0 is success. Anything else fails the session: the turn ends

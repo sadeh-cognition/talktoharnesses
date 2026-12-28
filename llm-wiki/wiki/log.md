@@ -3530,6 +3530,10 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - `Cargo.toml`, `go.mod`, `Gemfile`, `Pipfile`, `setup.py`, `setup.cfg` and
   `pnpm-workspace.yaml` now count as manifests, so setup reruns once in
   directories that hold one.
+- One outer marker (`<<<<<<< ` or `>>>>>>> `) is enough, so a half-resolved
+  conflict holds the script back too. The proxy's warning about a missing
+  directory lock now says setup "could not take the shared directory lock",
+  which is also true when the script did not run.
 - Evidence: `src/talktoharnesses/remote/workspace_runner.py`
   (`conflicted_inputs`), `src/talktoharnesses/remote/sandbox_workspace.py`,
   `tests/unit/remote/test_workspace_runner.py`,

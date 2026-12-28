@@ -210,6 +210,21 @@ def test_conflict_markers_hold_the_script_back_until_they_are_resolved(
     assert [phase["phase"] for phase in phases] == ["start", "end"]
 
 
+@pytest.mark.parametrize("left", ["<<<<<<< feature\nours\n", "theirs\n>>>>>>> master\n"])
+def test_a_half_resolved_conflict_holds_the_script_back(
+    repo: Path, state: Path, run: Callable[..., Result], left: str
+) -> None:
+    """As when a session stops midway: the next one has to be able to finish."""
+    _write_setup(repo, "echo ran\n")
+    (repo / "pyproject.toml").write_text(left)
+
+    assert run(repo, state) == (
+        0,
+        "",
+        [{"phase": "conflicted", "conflicts": ["pyproject.toml"]}],
+    )
+
+
 def test_undoing_a_conflicted_merge_matches_the_earlier_stamp(
     repo: Path, state: Path, run: Callable[..., Result]
 ) -> None:

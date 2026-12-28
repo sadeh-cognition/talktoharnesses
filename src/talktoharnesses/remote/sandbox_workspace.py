@@ -353,7 +353,7 @@ class SetupReport:
             self._final = phase
             if phase.get("directory_lock") is False:
                 logger.warning(
-                    "workspace setup in %s for %s ran without the shared directory lock",
+                    "workspace setup in %s for %s could not take the shared directory lock",
                     self._place,
                     self._working_directory,
                 )

@@ -162,22 +162,28 @@ def test_conflicted_phase_is_its_own_outcome_and_is_logged(
     ) in [record.getMessage() for record in caplog.records]
 
 
-@pytest.mark.parametrize("phase", ["start", "skip"])
+@pytest.mark.parametrize("phase", ["start", "skip", "conflicted"])
 @pytest.mark.parametrize("lock_signal", [{}, {"directory_lock": False}])
 def test_degraded_directory_lock_is_logged(
     caplog: pytest.LogCaptureFixture, phase: str, lock_signal: dict[str, bool]
 ) -> None:
-    chunks: list[Chunk] = [(None, _phase(phase=phase, stamp="abc", **lock_signal))]
+    fields: dict[str, Any] = (
+        {"conflicts": ["pyproject.toml"]} if phase == "conflicted" else {"stamp": "abc"}
+    )
+    chunks: list[Chunk] = [(None, _phase(phase=phase, **fields, **lock_signal))]
     if phase == "start":
         chunks.append((None, _phase(phase="end", exit_code=0)))
     _run(FakeDocker(chunks))
     warnings = [
         record.getMessage()
         for record in caplog.records
-        if "without the shared directory lock" in record.getMessage()
+        if "the shared directory lock" in record.getMessage()
     ]
     assert warnings == (
-        ["workspace setup in tth-codex for /home/dev/project ran without the shared directory lock"]
+        [
+            "workspace setup in tth-codex for /home/dev/project "
+            "could not take the shared directory lock"
+        ]
         if lock_signal
         else []
     )

@@ -100,8 +100,9 @@ MANIFEST_NAMES: tuple[str, ...] = (
     "Gemfile.lock",
 )
 _SKIPPED_DIRECTORIES = frozenset({"node_modules", ".venv"})
-# A whole conflict as Git writes it, so a lone line of ``=`` is not one.
-_CONFLICT = re.compile(rb"^<{7} .*?^={7}\r?$.*?^>{7} ", re.MULTILINE | re.DOTALL)
+# Either outer marker Git writes, so a half-resolved conflict counts too. A line
+# of ``=`` alone does not: it can be an underline in a comment.
+_CONFLICT_MARKER = re.compile(rb"^(?:<{7}|>{7}) ", re.MULTILINE)
 # flock errors of a filesystem that cannot lock a directory; the run then goes
 # ahead without the cross-kind lock, as it did before there was one.
 _UNSUPPORTED_LOCK_ERRNOS = frozenset({errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP})
@@ -174,7 +175,7 @@ def conflicted_inputs(working_directory: Path) -> list[str]:
     return [
         path.relative_to(working_directory).as_posix()
         for path in (working_directory / SETUP_FILE, *stamp_inputs(working_directory))
-        if _CONFLICT.search(path.read_bytes())
+        if _CONFLICT_MARKER.search(path.read_bytes())
     ]
 
 
