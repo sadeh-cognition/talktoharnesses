@@ -69,6 +69,48 @@ def test_rejected_claude_login_leaves_only_the_api_key(
     assert set(vault._handles) == set(env.values())
 
 
+@pytest.mark.parametrize(
+    ("kind", "document", "key"),
+    [
+        pytest.param(
+            HarnessKind.CODEX,
+            {"tokens": {"loginEnded": "time_limit"}},
+            "OPENAI_API_KEY",
+            id="codex-ended",
+        ),
+        pytest.param(
+            HarnessKind.CODEX,
+            {"tokens": {"access_token": _EXPIRED_JWT}},
+            "OPENAI_API_KEY",
+            id="codex-expired",
+        ),
+        pytest.param(
+            HarnessKind.OPENCODE,
+            {"openai": {"loginEnded": "time_limit"}},
+            "OPENAI_API_KEY",
+            id="opencode-ended",
+        ),
+        pytest.param(
+            HarnessKind.OPENCODE,
+            {"openai": _OLD_OPENCODE},
+            "OPENAI_API_KEY",
+            id="opencode-expired",
+        ),
+    ],
+)
+def test_rejected_login_leaves_only_the_api_key(
+    tmp_path: Path, kind: HarnessKind, document: dict[str, Any], key: str
+) -> None:
+    path = tmp_path / "auth.json"
+    atomic_json(path, document)
+    vault = CredentialVault(kind=kind, seed="scope", auth_file=path, api_keys={key: "real-key"})
+
+    env, virtual_login = vault.admit(now=_NOW)
+
+    assert virtual_login is None and list(env) == [key]
+    assert set(vault._handles) == set(env.values())
+
+
 def test_claude_id_token_alone_is_not_a_login(tmp_path: Path) -> None:
     path = tmp_path / "auth.json"
     atomic_json(path, {"claudeAiOauth": {"idToken": "id-only"}})
@@ -106,7 +148,7 @@ def test_unroutable_key_fails_before_expired_login_is_judged(tmp_path: Path) -> 
         vault.admit(now=_NOW)
 
 
-def test_failed_read_restores_handles_from_the_last_good_read(tmp_path: Path) -> None:
+def test_failed_read_keeps_handles_from_the_last_good_read(tmp_path: Path) -> None:
     path = tmp_path / "auth.json"
     atomic_json(path, {"tokens": {"access_token": "live"}})
     vault = CredentialVault(kind=HarnessKind.CODEX, seed="scope", auth_file=path)

@@ -434,20 +434,13 @@ class IsolatedSandbox(SandboxManager):
     def _service_names(self) -> list[str]:
         return [service.name for service in self.revision.policy.local_services]
 
-    def _credentials(self, kind: HarnessKind) -> HostCredentials:
-        """Blocking; the kind's credential sources, or the reason it has none."""
-        credentials = self.config.host_credentials(kind, os.environ)
-        problem = credentials.problem()
-        if problem is not None:
-            raise problem
-        return credentials
-
     def _check_prerequisites(self, kind: HarnessKind) -> None:
         """Blocking; before any image build or container work, a kind without a
         usable credential, a bind source the daemon cannot reach (the state
         directory, the login, a project or read-only root), and a missing
         gateway network fail first."""
-        credentials = self._credentials(kind)
+        credentials = self.config.host_credentials(kind, os.environ)
+        credentials.admit(seed="")
         self._daemon_path(self.state)
         if credentials.auth_file:
             self._daemon_path(Path(credentials.auth_file).resolve().parent)
@@ -457,14 +450,11 @@ class IsolatedSandbox(SandboxManager):
 
     def _checked_prerequisites(self, kind: HarnessKind) -> _Prerequisites:
         """Blocking; what :meth:`_check_prerequisites` found, checking now when it
-        did not run. The login is checked again: an image build may have taken
-        minutes, and a login gone since must fail as such."""
+        did not run."""
         checked = self._prerequisites.pop(kind, None)
         if checked is None:
             self._check_prerequisites(kind)
             checked = self._prerequisites.pop(kind)
-        elif (problem := checked.credentials.problem()) is not None:
-            raise problem
         return checked
 
     def _ensure_container(self, kind: HarnessKind, token: str) -> None:
@@ -480,6 +470,7 @@ class IsolatedSandbox(SandboxManager):
             client = self._docker_client(kind)
             self._ensure_gateway_image(client, kind, auth_file)
             identity = ScopeIdentity.load_or_create(self.state / "identity.json")
+            # The login may have disappeared or expired during the image build.
             virtual_env, virtual_auth = credentials.admit(seed=identity.seed)
             network_name = self.layout.network
             try:

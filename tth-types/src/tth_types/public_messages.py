@@ -231,8 +231,20 @@ def _harness_name(details: Mapping[str, Any]) -> str:
     return _known_harness(details) or "this harness"
 
 
+def _expired_login_fixes(source: object, variable: str, login: str | None) -> list[str] | None:
+    match source:
+        case "configured_file":
+            return [f"update the credential file that {variable} names"]
+        case "managed_login":
+            return ["sign in again through TalkToHarnesses"]
+        case "host_login":
+            return [f"sign in again so that ~/{login} is updated"] if login else []
+        case _:
+            return None
+
+
 def _credential_message(details: Mapping[str, Any]) -> str | None:
-    """Name the host-side fix for a missing credential, from operator-set values only.
+    """Name the host-side fix for a missing or expired credential, from operator-set values only.
 
     Every value comes from the proxy host's configuration (the kind, its login
     file under ``$HOME``, and environment variable names), never from a
@@ -258,31 +270,23 @@ def _credential_message(details: Mapping[str, Any]) -> str | None:
     api_keys = _safe_list(_SAFE_VARIABLE, details.get("api_key_variables", []))
     if variable is None or api_keys is None:
         return None
-    expired = reason == "credential_expired"
-    source = details.get("source")
-    fixes: list[str] = []
-    if expired and source == "configured_file":
-        fixes.append(f"update the credential file that {variable} names")
-    elif expired and source == "managed_login":
-        fixes.append("sign in again through TalkToHarnesses")
-    else:
-        if expired and source != "host_login":
+    raw_login = details.get("login")
+    login = _safe(_SAFE_LOGIN, raw_login)
+    if raw_login is not None and (login is None or ".." in login.split("/")):
+        return None
+
+    if reason == "credential_expired":
+        headline = f"the {harness} credentials on the TalkToHarnesses host have expired"
+        fixes = _expired_login_fixes(details.get("source"), variable, login)
+        if fixes is None:
             return None
-        raw_login = details.get("login")
-        if raw_login is not None:
-            login = _safe(_SAFE_LOGIN, raw_login)
-            if login is None or ".." in login.split("/"):
-                return None
-            if expired:
-                fixes.append(f"sign in again so that ~/{login} is updated")
-            else:
-                fixes.append(f"log in so that ~/{login} exists")
+    else:
+        headline = f"no {harness} credentials on the TalkToHarnesses host"
+        fixes = [f"log in so that ~/{login} exists"] if login else []
     fixes.append(f"set {variable} to a credential file")
     fixes.extend(f"set {key}" for key in api_keys)
     alternatives = fixes[0] if len(fixes) == 1 else ", ".join(fixes[:-1]) + ", or " + fixes[-1]
-    if expired:
-        return f"the {harness} credentials on the TalkToHarnesses host have expired: {alternatives}"
-    return f"no {harness} credentials on the TalkToHarnesses host: {alternatives}"
+    return f"{headline}: {alternatives}"
 
 
 def _reason_message(table: Mapping[str, str], details: Mapping[str, Any]) -> str | None:

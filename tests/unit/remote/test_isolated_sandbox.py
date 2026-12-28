@@ -727,29 +727,56 @@ def _credential_scope(tmp_path: Path, config: SandboxConfig) -> IsolatedSandbox:
     )
 
 
-def test_preparation_refuses_expired_login_before_creating_network(
+async def test_preparation_refuses_expired_login_before_building_images(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "codex.json"
     path.write_text('{"tokens": {"access_token": "old", "expiresAt": 1577836800}}')
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("TTH_SANDBOX_CODEX_AUTH_FILE", str(path))
     config = SandboxConfig(auth_files={HarnessKind.CODEX: str(path)})
     manager = _credential_scope(tmp_path, config)
-    client = Mock()
-    monkeypatch.setattr(manager, "_docker_client", Mock(return_value=client))
-    monkeypatch.setattr(manager, "_ensure_gateway_image", Mock())
+    build = Mock()
+    gateway_image = Mock()
+    monkeypatch.setattr(manager, "_docker_client", _unreachable_docker)
+    monkeypatch.setattr(manager, "_ensure_image", build)
+    monkeypatch.setattr(manager, "_ensure_gateway_image", gateway_image)
 
     with pytest.raises(DomainError) as refused:
-        manager._ensure_container(HarnessKind.CODEX, "control")
+        await manager._start_container(HarnessKind.CODEX, "control")
+
     assert refused.value.code is ErrorCode.SANDBOX_UNAVAILABLE
     assert refused.value.details["reason"] == "credential_expired"
-    message = public_message(refused.value.code, details=refused.value.details)
-    assert "update the credential file that TTH_SANDBOX_CODEX_AUTH_FILE names" in message
-    assert str(tmp_path) not in message
-    client.networks.get.assert_not_called()
+    build.assert_not_called()
+    gateway_image.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["auth_file_missing", "credential_expired"])
+async def test_preparation_rechecks_login_after_building_the_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    manager = _scope(tmp_path)
+    login = Path(manager.config.auth_files[HarnessKind.CODEX])
+    client = Mock()
+    monkeypatch.setattr(manager, "_docker_client", _returning(client))
+    monkeypatch.setattr(manager, "_ensure_gateway_image", Mock())
+
+    def build(kind: HarnessKind) -> None:
+        if reason == "auth_file_missing":
+            login.unlink()
+        else:
+            login.write_text('{"tokens": {"access_token": "old", "expiresAt": 1577836800}}')
+
+    monkeypatch.setattr(manager, "_ensure_image", build)
+
+    with pytest.raises(DomainError) as refused:
+        await manager._start_container(HarnessKind.CODEX, "control")
+
+    assert refused.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+    assert refused.value.details["reason"] == reason
     client.networks.create.assert_not_called()
+    client.containers.run.assert_not_called()
+    client.containers.create.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -808,8 +835,7 @@ def test_a_claude_login_file_needs_a_gateway_that_keeps_only_the_claude_login(
 ) -> None:
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     login = tmp_path / ".credentials.json"
-    # A host that signed out of Claude Code but not of its MCP servers.
-    login.write_text('{"mcpOAuth": {"slack": {"serverName": "slack", "accessToken": "real"}}}')
+    login.write_text('{"claudeAiOauth": {"accessToken": "claude"}, "mcpOAuth": {}}')
     manager = _credential_scope(
         tmp_path,
         SandboxConfig(
@@ -832,6 +858,7 @@ def test_a_claude_login_file_needs_a_gateway_that_keeps_only_the_claude_login(
     manager._ensure_gateway_image(client, HarnessKind.CLAUDE)
     manager._ensure_gateway_image(client, HarnessKind.CODEX, str(login))
 
+    login.write_text('{"mcpOAuth": {"slack": {"serverName": "slack", "accessToken": "real"}}}')
     # The file holds no Claude Code login: the fix is to sign in, as for a
     # host without the file, and no container was started for it.
     client.images.get.return_value.attrs = {
@@ -1279,12 +1306,6 @@ async def test_prerequisites_are_checked_once_per_preparation(
     await manager._start_container(HarnessKind.CODEX, "control")
 
     assert placements == [HarnessKind.CODEX] and containers == [HarnessKind.CODEX]
-    # A login gone during the image build still fails as such.
-    manager._check_prerequisites(HarnessKind.CODEX)
-    Path(manager.config.auth_files[HarnessKind.CODEX]).unlink()
-    with pytest.raises(DomainError) as excinfo:
-        manager._checked_prerequisites(HarnessKind.CODEX)
-    assert excinfo.value.details["reason"] == "auth_file_missing"
 
 
 def test_the_gateway_image_offers_the_feature_of_every_kind() -> None:

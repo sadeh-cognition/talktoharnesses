@@ -164,7 +164,8 @@ Tuning environment:
   `sandbox_unavailable`, reason `credential_missing`, whose message names the
   expected file (relative to the proxy's `$HOME`; the host log has the full
   path), the `TTH_SANDBOX_<KIND>_AUTH_FILE` variable and the API key
-  variables. Both checks run before any image build or container. Default
+  variables. Credential admission runs before any image build and again before
+  creating the sandbox. Default
   logins are looked up on each preparation: one created after the proxy
   started is found without a restart, and after a logout an API key that is
   set takes over. A configured auth file (the variable set) that does not
@@ -174,11 +175,11 @@ Tuning environment:
   Credential status uses the same [local expiry policy](../llm-wiki/wiki/requirements/sign-in-to-providers.md#local-expiry).
 - `TTH_SANDBOX_CREDENTIAL_OPTIONAL`: comma-separated kinds (such as
   `opencode,muse`; kind values or the image slugs `credential_table` prints,
-  so `prime-agent` and `prime_agent` both work) whose sandboxes start without
-  any host credential, for a free model or a provider the project configures
-  itself. Unset, it is `opencode`, whose free models need none; set it, even
+  so `prime-agent` and `prime_agent` both work) whose sandboxes can start without
+  host credentials when no login file resolves, for a free model or a provider
+  the project configures itself. Unset, it is `opencode`, whose free models need none; set it, even
   blank, to change that. A missing configured auth file still blocks
-  preparation, and a present login is subject to the
+  preparation. A resolved file must pass the
   [local expiry policy](../llm-wiki/wiki/requirements/sign-in-to-providers.md#local-expiry).
   An unknown kind fails startup. Installers read these
   defaults from `python -m talktoharnesses.remote.credential_table`, one

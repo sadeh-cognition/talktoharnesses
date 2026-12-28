@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from tth_types.credentials import CredentialReason, CredentialSource
+from tth_types.credentials import CredentialSource
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.public_messages import public_message
@@ -125,6 +125,12 @@ def default_auth_file(env: Mapping[str, str], spec: AuthFileSpec) -> Path | None
     return Path(home) / spec.default_relative_path if home else None
 
 
+_AdmissionFailure = (
+    tuple[Literal["auth_file_missing", "credential_missing"], None]
+    | tuple[Literal["credential_expired", "unsupported_login"], CredentialSource]
+)
+
+
 class CredentialAdmissionError(DomainError):
     """Why admission failed and which credential, if any, was rejected."""
 
@@ -132,13 +138,13 @@ class CredentialAdmissionError(DomainError):
         self,
         code: ErrorCode,
         *,
-        reason: CredentialReason,
-        source: CredentialSource | None,
+        failure: _AdmissionFailure,
         details: Mapping[str, Any],
         path: str | None = None,
     ) -> None:
-        self.reason: CredentialReason = reason
-        self.source: CredentialSource | None = source
+        reason, source = failure
+        self.reason = reason
+        self.source = source
         error_details = {**details, "reason": reason}
         if source is not None:
             error_details["source"] = source
@@ -191,8 +197,7 @@ class HostCredentials:
                 return None
             return CredentialAdmissionError(
                 ErrorCode.SANDBOX_UNAVAILABLE,
-                reason="auth_file_missing",
-                source=None,
+                failure=("auth_file_missing", None),
                 details={
                     "kind": self.kind.value,
                     "path": self.auth_file,
@@ -217,36 +222,32 @@ class HostCredentials:
             auth_file=Path(resolved.path) if resolved else None,
             api_keys=self.api_keys,
         )
+        source: CredentialSource = resolved.source if resolved is not None else "api_key"
         try:
             return vault.admit()
         except ExpiredLogin as exc:
-            raise self._credential_problem(
-                "credential_expired", source=resolved.source if resolved else None
-            ) from exc
+            raise self._credential_problem(("credential_expired", source)) from exc
         except MissingLogin as exc:
             raise self.missing() from exc
+        except UnsupportedApiKey as exc:
+            raise self._unsupported("api_key") from exc
         except (OSError, ValueError) as exc:
-            source: CredentialSource = (
-                resolved.source
-                if resolved is not None and not isinstance(exc, UnsupportedApiKey)
-                else "api_key"
-            )
-            raise CredentialAdmissionError(
-                ErrorCode.CREDENTIAL_PROXY_UNSUPPORTED,
-                reason="unsupported_login",
-                source=source,
-                details={},
-            ) from exc
+            raise self._unsupported(source) from exc
 
-    def _credential_problem(
-        self, reason: CredentialReason, *, source: AuthFileSource | None = None
-    ) -> CredentialAdmissionError:
+    @staticmethod
+    def _unsupported(source: CredentialSource) -> CredentialAdmissionError:
+        return CredentialAdmissionError(
+            ErrorCode.CREDENTIAL_PROXY_UNSUPPORTED,
+            failure=("unsupported_login", source),
+            details={},
+        )
+
+    def _credential_problem(self, failure: _AdmissionFailure) -> CredentialAdmissionError:
         spec = AUTH_FILE_DEFAULTS.get(self.kind)
         default = str(self.default_auth_file) if self.default_auth_file is not None else None
         return CredentialAdmissionError(
             ErrorCode.SANDBOX_UNAVAILABLE,
-            reason=reason,
-            source=source,
+            failure=failure,
             details={
                 "kind": self.kind.value,
                 "login": (
@@ -262,7 +263,7 @@ class HostCredentials:
 
     def missing(self) -> CredentialAdmissionError:
         """Name the remedies when no login is available, even if a file exists."""
-        return self._credential_problem("credential_missing")
+        return self._credential_problem(("credential_missing", None))
 
 
 def configured_auth_files(env: Mapping[str, str]) -> dict[HarnessKind, str]:

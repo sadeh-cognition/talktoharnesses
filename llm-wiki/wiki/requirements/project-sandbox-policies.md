@@ -96,8 +96,8 @@ as credential status. Default logins are looked up on each preparation, never fr
 startup: one created after the proxy started is found, and one deleted
 falls back to an API key. Kinds listed in `TTH_SANDBOX_CREDENTIAL_OPTIONAL`
 (kind values or image slugs such as `prime-agent`; unset, OpenCode, whose
-free models need none) can start without a credential. A missing configured file
-still blocks preparation, and a present login is subject to the
+free models need none) can start without credentials when no login file resolves.
+A missing configured file still blocks preparation. A resolved file must pass the
 [local expiry policy](sign-in-to-providers.md#local-expiry).
 `SandboxConfig.host_credentials` resolves what `HostCredentials` checks.
 `credentialed_kinds` lists kinds that pass the credential presence check without

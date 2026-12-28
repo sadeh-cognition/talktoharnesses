@@ -15,6 +15,13 @@ verified_against_commit: 78003994d9fe93108ce5a6bc3591ab2e2ef904d9
 
 Entries are appended using `## [YYYY-MM-DD] operation | Title`.
 
+## [2026-12-28] repair | Clarify when a local login blocks sandbox preparation
+
+- Updated [Sign in to Providers](requirements/sign-in-to-providers.md) and
+  [Project Sandbox Policies](requirements/project-sandbox-policies.md) with
+  pre-build admission, API key takeover, and the rule for optional kinds with
+  a resolved login file.
+
 ## [2026-12-12] repair | Emit per-turn Claude usage and cost deltas across turns and resume
 
 - Claude Code's `modelUsage` and `total_cost_usd` are session-cumulative across

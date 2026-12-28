@@ -174,6 +174,17 @@ _WITH_API_KEY = ("authenticated", "api_key", None, None)
     ("document", "api_keys", "expected"),
     [
         pytest.param(_ENDED, {}, _REJECTED, id="ended"),
+        pytest.param(
+            {"tokens": None},
+            {},
+            (
+                "unknown",
+                "configured_file",
+                "unsupported_login",
+                ErrorCode.CREDENTIAL_PROXY_UNSUPPORTED,
+            ),
+            id="cleared-codex-without-a-key",
+        ),
         pytest.param(_EXPIRED, {}, _REJECTED, id="timestamp-expired"),
         pytest.param(
             {"tokens": {"access_token": f"eyJhbGciOiJSUzI1NiJ9.{_EXPIRED_CLAIMS}.sig"}},
@@ -286,5 +297,59 @@ def test_optional_kind_refuses_a_present_expired_login(tmp_path: Path) -> None:
     )
     with pytest.raises(CredentialAdmissionError, match="have expired"):
         config.host_credentials(kind, environ).admit(seed="test")
+    path.unlink()
+    assert config.host_credentials(kind, environ).admit(seed="test") == ({}, None)
+
+
+@pytest.mark.parametrize(
+    ("document", "state", "source", "reason"),
+    [
+        pytest.param(
+            {"anthropic": {"type": "oauth", "access": "old", "expires": _PAST}},
+            "unknown",
+            "host_login",
+            "credential_expired",
+            id="expired",
+        ),
+        pytest.param(
+            {"cursor": {"type": "api_key", "key": "other"}},
+            "unauthenticated",
+            None,
+            "credential_missing",
+            id="missing-entry",
+        ),
+    ],
+)
+def test_prime_agent_key_cannot_replace_a_rejected_login_file(
+    tmp_path: Path, document: dict[str, Any], state: str, source: str | None, reason: str
+) -> None:
+    _write(tmp_path / ".prime/agent/auth.json", document)
+    environ = {
+        "HOME": str(tmp_path),
+        "TTH_SANDBOX_ENV_PRIME_AGENT": "PRIME_API_KEY",
+        "PRIME_API_KEY": "key",
+    }
+    kind = HarnessKind.PRIME_AGENT
+    status = _statuses(environ)[kind]
+    assert (status.state, status.source, status.reason) == (state, source, reason)
+    with pytest.raises(CredentialAdmissionError) as refused:
+        SandboxConfig.from_env(environ).host_credentials(kind, environ).admit(seed="test")
+    assert (refused.value.source, refused.value.reason) == (source, reason)
+
+
+def test_optional_kind_refuses_a_file_without_its_own_login(tmp_path: Path) -> None:
+    path = _write(tmp_path / ".claude/.credentials.json", {"mcpOAuth": {}})
+    environ = {"HOME": str(tmp_path), "TTH_SANDBOX_CREDENTIAL_OPTIONAL": "claude"}
+    kind = HarnessKind.CLAUDE
+    config = SandboxConfig.from_env(environ)
+    status = _statuses(environ)[kind]
+    assert (status.required, status.state, status.reason) == (
+        False,
+        "unauthenticated",
+        "credential_missing",
+    )
+    with pytest.raises(CredentialAdmissionError) as refused:
+        config.host_credentials(kind, environ).admit(seed="test")
+    assert refused.value.reason == "credential_missing"
     path.unlink()
     assert config.host_credentials(kind, environ).admit(seed="test") == ({}, None)

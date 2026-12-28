@@ -43,14 +43,17 @@ still never enters an agent sandbox
   expired login, an unreadable file or an unsupported format.
 - `source`: `api_key`, `configured_file` (`TTH_SANDBOX_<KIND>_AUTH_FILE`),
   `managed_login` (a login made through a sign-in) or `host_login` (the kind's
-  login under `$HOME`). An expired login keeps its source. A valid API key
-  takes precedence over a login.
+  login under `$HOME`). An expired login keeps its source when admission
+  refuses it. An unreadable or unsupported login file is reported with its
+  own source and blocks preparation even with a valid API key. See
+  [Local expiry](#local-expiry) for when a key takes over.
 - `reason` (`credential_missing`, `credential_expired`, `auth_file_missing`,
   `unsupported_login`) and `message`, for a kind that is not `authenticated`.
   The message gives the same guidance as a failed sandbox preparation.
-- `required`: false when the kind may start with no credential
-  (`TTH_SANDBOX_CREDENTIAL_OPTIONAL`, OpenCode by default). See
-  [Local expiry](#local-expiry) for how a present login is checked.
+- `required`: false for kinds that may start without a credential
+  (`TTH_SANDBOX_CREDENTIAL_OPTIONAL`, OpenCode by default). A
+  `credential_missing` result can also mean that a resolved file holds no
+  login and blocks preparation. See [Local expiry](#local-expiry).
 - `login_file` (relative to the home directory) and `api_key_variables`.
 - `can_sign_in`: whether a sign-in would become the kind's login. False where
   the host keeps no managed logins, `TTH_SANDBOX_<KIND>_AUTH_FILE` fixes the
@@ -63,23 +66,32 @@ without the sandbox layer answers with an empty list.
 
 #### Local expiry
 
-Status and sandbox preparation use the same host-side check. Each reads the
-selected login file once and uses only local information, without asking the
-provider. A cleared login with an ended marker is expired. A live refresh token
+Status and sandbox preparation use the same host-side check. The check reads
+the selected login file once and uses only local information. Preparation
+checks before building images, then checks again before creating the sandbox
+so that a login lost or expired during the build is caught. A cleared login with an ended marker is expired. A live refresh token
 keeps a login usable even after its access deadline. With no refresh token,
 access expires at the stored deadline or the JWT's expiry claim when no file
 deadline is available. If refresh has already expired, access must have more
 than five minutes left when its deadline is known. A multi-provider file is
 expired only when every login in it has expired.
 
-An admitted API key takes over from an ended or timestamp-expired login. Without
-a key, preparation fails with `credential_expired` and the status reports
-`unknown` with the login's source. `TTH_SANDBOX_CREDENTIAL_OPTIONAL` allows a
-kind to start when no credential resolves. A present expired login still blocks
-preparation until it is renewed, removed, or replaced by an admitted API key.
-If removing a configured login file, clear its `TTH_SANDBOX_<KIND>_AUTH_FILE`
-override too. A running gateway applies no timestamp cutoff on its per-request
-credential read.
+For kinds that can use a standalone API key, an admitted key is used over a
+usable login and can take over when a resolved file lacks a login or its login
+has ended or expired. Prime Agent reads its key from its login file, so a
+passthrough key cannot replace a missing or expired login in that file. When
+no key can take over from an expired login, preparation fails with
+`credential_expired` and status reports `unknown` with the login's source.
+Unreadable files and unsupported formats block preparation even with a valid key.
+
+`TTH_SANDBOX_CREDENTIAL_OPTIONAL` allows a kind to start without credentials
+only when no login file resolves. A present file whose login is expired,
+unsupported or missing still blocks preparation unless an admitted key can take
+over under the rule above. For example, Claude Code may leave a file with only
+MCP server logins after signing out. Renew or fix the login, remove the file, or
+use an admitted key where supported. If removing a configured login file, clear
+its `TTH_SANDBOX_<KIND>_AUTH_FILE` override too. A running gateway applies no
+timestamp cutoff on its per-request credential read.
 
 ### Sign-in flows
 
@@ -241,9 +253,12 @@ The official client has `list_credentials`, `start_login`, `list_logins`,
   in every split package
 - `tests/unit/remote/test_credential_status.py`
   (`test_status_and_sandbox_start_agree_on_login_admission`,
-  `test_optional_kind_refuses_a_present_expired_login`)
+  `test_optional_kind_refuses_a_present_expired_login`,
+  `test_optional_kind_refuses_a_file_without_its_own_login`,
+  `test_prime_agent_key_cannot_replace_a_rejected_login_file`)
 - `tests/unit/remote/test_isolated_sandbox.py`
-  (`test_preparation_refuses_expired_login_before_creating_network`)
+  (`test_preparation_refuses_expired_login_before_building_images`,
+  `test_preparation_rechecks_login_after_building_the_image`)
 - `tests/unit/gateway/test_credentials.py` covers local token deadlines and refresh writes.
 - `tests/unit/gateway/test_gateway_http.py`
   (`test_running_gateway_admits_access_inside_the_refresh_window`)
@@ -256,7 +271,7 @@ The official client has `list_credentials`, `start_login`, `list_logins`,
   (`test_credentials_follow_the_proxy_environment`)
 - `tests/unit/application/test_service.py`
   (`test_credentials_are_read_through_the_sandbox_layer`)
-- `tests/unit/django/test_api.py` (`test_credentials_route`,
+- `tests/unit/django/test_provider_login_api.py` (`test_credentials_route`,
   `test_provider_sign_in_routes`)
 - `tests/unit/django/test_issue_token_command.py`
 - `tests/unit/test_client.py`

@@ -418,10 +418,21 @@ def test_an_expired_credential_names_the_harness_and_remedies(source: str, fix: 
         f"the Claude credentials on the TalkToHarnesses host have expired: {fix}, "
         "set TTH_SANDBOX_CLAUDE_AUTH_FILE to a credential file, or set ANTHROPIC_API_KEY"
     )
+
+
+@pytest.mark.parametrize(
+    ("source", "login"),
+    [("unexpected", ".claude/.credentials.json"), ("host_login", "../private/auth.json")],
+)
+def test_expired_credential_with_unsafe_details_uses_fixed_message(source: str, login: str) -> None:
+    details = {
+        "kind": "claude",
+        "reason": "credential_expired",
+        "source": source,
+        "login": login,
+        "auth_file_variable": "TTH_SANDBOX_CLAUDE_AUTH_FILE",
+    }
     assert (
-        public_message(
-            ErrorCode.SANDBOX_UNAVAILABLE,
-            details={**details, "source": "unexpected"},
-        )
+        public_message(ErrorCode.SANDBOX_UNAVAILABLE, details=details)
         == "provider credential for this harness has expired on the TalkToHarnesses host"
     )

@@ -199,7 +199,6 @@ class SharedLoginFileSpec:
 
     label: str
     own_entry_key: str | None = None
-    fallback_to_api_key_if_missing_entry: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +208,7 @@ class KindCredentialSpec:
     fallback_provider: str | None = None
     shared_file: SharedLoginFileSpec | None = None
     muse_api_origin_rewrite: bool = False
+    api_key_without_login: bool = True
 
 
 KIND_CREDENTIAL_SPECS: Mapping[HarnessKind, KindCredentialSpec] = {
@@ -219,12 +219,12 @@ KIND_CREDENTIAL_SPECS: Mapping[HarnessKind, KindCredentialSpec] = {
         shared_file=SharedLoginFileSpec(
             label="Claude Code",
             own_entry_key=_CLAUDE_LOGIN_ENTRY,
-            fallback_to_api_key_if_missing_entry=True,
         ),
     ),
     HarnessKind.OPENCODE: KindCredentialSpec(),
     HarnessKind.PRIME_AGENT: KindCredentialSpec(
         fallback_provider="prime",
+        api_key_without_login=False,
         shared_file=SharedLoginFileSpec(label="Prime Agent"),
     ),
     HarnessKind.MUSE: KindCredentialSpec(muse_api_origin_rewrite=True),
@@ -285,7 +285,9 @@ class CredentialVault:
         payload = json.dumps([path, jwt_prefix]).encode()
         return "tth_" + hmac.new(self.seed, payload, hashlib.sha256).hexdigest()
 
-    def _handle(self, value: str, path: tuple[str, ...]) -> str:
+    def _handle(
+        self, value: str, path: tuple[str, ...], handles: dict[str, CredentialHandle]
+    ) -> str:
         identifier = self._signature(path)
         provider = self._provider(path)
         # Native clients can inspect JWT account/expiry claims without receiving
@@ -293,24 +295,26 @@ class CredentialVault:
         if (decoded := decode_jwt(value)) is not None:
             prefix, _ = decoded
             identifier = prefix + "." + self._signature(path, prefix)
-        self._handles[identifier] = CredentialHandle(secret=value, provider=provider, path=path)
+        handles[identifier] = CredentialHandle(secret=value, provider=provider, path=path)
         return identifier
 
-    def _virtualize(self, value: Any, path: tuple[str, ...] = ()) -> Any:
+    def _virtualize(
+        self, value: Any, handles: dict[str, CredentialHandle], path: tuple[str, ...] = ()
+    ) -> Any:
         if isinstance(value, dict):
             return {
-                str(key): self._virtualize(child, (*path, str(key)))
+                str(key): self._virtualize(child, handles, (*path, str(key)))
                 for key, child in cast(dict[str, Any], value).items()
             }
         if isinstance(value, list):
             return [
-                self._virtualize(child, (*path, str(index)))
+                self._virtualize(child, handles, (*path, str(index)))
                 for index, child in enumerate(cast(list[Any], value))
             ]
         if isinstance(value, str) and value:
             key = key_name(next((part for part in reversed(path) if not part.isdigit()), ""))
             if key in _SECRET_KEYS:
-                return self._handle(value, path)
+                return self._handle(value, path, handles)
             if self._spec.muse_api_origin_rewrite and key == "apibaseurl":
                 if value.rstrip("/") != f"https://{META_API_HOST}/v1":
                     raise UnsupportedCredential("The Muse API origin is not supported.")
@@ -352,27 +356,33 @@ class CredentialVault:
             if self._own_entry(name, shared)
         }
 
-    def _virtual_login(self, native: Any, *, is_expired: ExpiryRule) -> Any:
+    def _virtual_login(
+        self, native: Any, handles: dict[str, CredentialHandle], *, is_expired: ExpiryRule
+    ) -> Any:
+        """Validate the selected login and keep its handles only when usable.
+
+        A configured API key can replace a missing or expired login only for
+        kinds that can use the key without the login document.
+        """
         shared = self._spec.shared_file
         selected = self._own_entries(native)
         roots = selected.values() if shared is not None else (selected,)
         outcome = classify_login(roots, is_expired=is_expired)
 
-        # Even rejected logins must pass field validation. Keep the environment
-        # key handles separately so a fallback discards every rejected login handle.
-        api_key_handles = self._handles.copy()
-        document = self._virtualize(selected)
+        # Rejected logins still have to pass field validation.
+        login_handles: dict[str, CredentialHandle] = {}
+        document = self._virtualize(selected, login_handles)
         if outcome == "usable":
+            handles.update(login_handles)
             return document
-        self._handles = api_key_handles
+        if self._spec.api_key_without_login and self.api_keys:
+            return None
         if outcome == "expired":
-            if api_key_handles:
-                return None
             raise ExpiredLogin(f"The {self.kind.value} login has expired.")
         if shared is not None:
-            if api_key_handles and shared.fallback_to_api_key_if_missing_entry:
-                return None
             raise MissingLogin(f"The {shared.label} credential file holds no {shared.label} login.")
+        # Preserve the unsupported-credential result if no handles remain.
+        # Cursor may still supply a login from its separate exchange store.
         return None
 
     def _known_provider(self, path: tuple[str, ...]) -> str | None:
@@ -396,34 +406,28 @@ class CredentialVault:
         finds where to persist its rotated tokens. The caller is refused all
         the same, by the raise.
         """
-        return self._read_snapshot(is_expired=lambda login: login.ended_without_tokens)
+        return self._snapshot(is_expired=lambda login: login.ended_without_tokens)
 
     def admit(self, *, now: float | None = None) -> tuple[dict[str, str], Any | None]:
         """Seed a new sandbox only if its local credential can still be used."""
         checked_at = time.time() if now is None else now
-        return self._read_snapshot(is_expired=lambda login: login.is_expired(checked_at))
-
-    def _read_snapshot(self, *, is_expired: ExpiryRule) -> tuple[dict[str, str], Any | None]:
-        previous = self._handles
-        self._handles = {}
-        try:
-            return self._snapshot(is_expired=is_expired)
-        except BaseException:
-            self._handles = previous
-            raise
+        return self._snapshot(is_expired=lambda login: login.is_expired(checked_at))
 
     def _snapshot(self, *, is_expired: ExpiryRule) -> tuple[dict[str, str], Any | None]:
+        handles: dict[str, CredentialHandle] = {}
         try:
-            env = {name: self._handle(value, (name,)) for name, value in self.api_keys.items()}
+            env = {
+                name: self._handle(value, (name,), handles) for name, value in self.api_keys.items()
+            }
         except UnsupportedCredential as exc:
             raise UnsupportedApiKey(str(exc)) from exc
         document = None
         if self.auth_file is not None:
             native = json.loads(self.auth_file.read_text())
-            document = self._virtual_login(native, is_expired=is_expired)
+            document = self._virtual_login(native, handles, is_expired=is_expired)
         if self.cursor_login_file is not None and self.cursor_login_file.exists():
             login = CursorLoginTokens.model_validate_json(self.cursor_login_file.read_text())
-            self._virtualize(login.model_dump(), ("cursor_login",))
+            self._virtualize(login.model_dump(), handles, ("cursor_login",))
         if self._spec.muse_api_origin_rewrite:
             if document is None and "META_API_KEY" in env:
                 document = {
@@ -449,8 +453,9 @@ class CredentialVault:
                 if not isinstance(meta, dict):
                     raise UnsupportedCredential("The Muse credential file is not supported.")
                 cast(dict[str, Any], meta)["api_base_url"] = META_GATEWAY_BASE
-        if not self._handles:
+        if not handles:
             raise UnsupportedCredential("No supported host credential was configured.")
+        self._handles = handles
         return env, document
 
     def substitute(self, value: str, provider: str) -> str:
@@ -522,7 +527,7 @@ class CredentialVault:
             login = CursorLoginTokens.model_validate(document)
             path = self.exchange_file(exchange)
             atomic_json(path, login.model_dump())
-            return self._virtualize(login.model_dump(), ("cursor_login",))
+            return self._virtualize(login.model_dump(), self._handles, ("cursor_login",))
         if not isinstance(document, dict) or self.auth_file is None:
             raise UnsupportedCredential("Unsupported token refresh response.")
         refresh_spec = PROVIDER_REFRESH_SPECS.get(provider, _DEFAULT_REFRESH_SPEC)
@@ -569,7 +574,7 @@ class CredentialVault:
             for part in path[:-1]:
                 parent = parent[part]
             parent[path[-1]] = value
-            return self._handle(value, path)
+            return self._handle(value, path, self._handles)
 
         output = replace(document)
         deadlines = RefreshDeadlines.from_response(cast(dict[str, Any], document), time.time())
