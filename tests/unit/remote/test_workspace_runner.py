@@ -182,6 +182,76 @@ def test_manifests_written_by_the_script_are_stamped(
     assert run(repo, state)[2][0]["phase"] == "skip"
 
 
+_CONFLICTED = "<<<<<<< feature\nours\n=======\ntheirs\n>>>>>>> master\n"
+
+
+@pytest.mark.parametrize(
+    "name", ["pyproject.toml", "go.mod", "frontend/package.json", ".tth/setup.sh"]
+)
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_conflict_markers_hold_the_script_back_until_they_are_resolved(
+    repo: Path, state: Path, run: Callable[..., Result], name: str, newline: str
+) -> None:
+    """Setup would likely fail on them and keep out the session that resolves them."""
+    (repo / "frontend").mkdir()
+    _write_setup(repo, "echo ran\n")
+    assert run(repo, state)[0] == 0
+    stamp = workspace_runner.read_stamp(state)
+    before = (repo / name).read_text() if (repo / name).exists() else "{}\n"
+    (repo / name).write_text(before + _CONFLICTED, newline=newline)
+
+    assert run(repo, state) == (0, "", [{"phase": "conflicted", "conflicts": [name]}])
+    assert workspace_runner.read_stamp(state) == stamp
+
+    (repo / name).write_text(before + "# resolved\n")
+    code, out, phases = run(repo, state)
+
+    assert (code, out) == (0, "ran\n")
+    assert [phase["phase"] for phase in phases] == ["start", "end"]
+
+
+@pytest.mark.parametrize("left", ["<<<<<<< feature\nours\n", "theirs\n>>>>>>> master\n"])
+def test_a_half_resolved_conflict_holds_the_script_back(
+    repo: Path, state: Path, run: Callable[..., Result], left: str
+) -> None:
+    """As when a session stops midway: the next one has to be able to finish."""
+    _write_setup(repo, "echo ran\n")
+    (repo / "pyproject.toml").write_text(left)
+
+    assert run(repo, state) == (
+        0,
+        "",
+        [{"phase": "conflicted", "conflicts": ["pyproject.toml"]}],
+    )
+
+
+def test_undoing_a_conflicted_merge_matches_the_earlier_stamp(
+    repo: Path, state: Path, run: Callable[..., Result]
+) -> None:
+    """As after ``git merge --abort``: the environment still fits the files."""
+    _write_setup(repo, "echo ran\n")
+    manifest = repo / "pyproject.toml"
+    manifest.write_text("[project]\n")
+    assert run(repo, state)[0] == 0
+    manifest.write_text(_CONFLICTED)
+    assert run(repo, state)[2][0]["phase"] == "conflicted"
+
+    manifest.write_text("[project]\n")
+
+    stamp = workspace_runner.read_stamp(state)
+    assert run(repo, state) == (0, "", [{"phase": "skip", "stamp": stamp}])
+
+
+def test_marker_like_lines_and_conflicts_elsewhere_do_not_hold_the_script_back(
+    repo: Path, state: Path, run: Callable[..., Result]
+) -> None:
+    (repo / "requirements.txt").write_text("# Pinned\n=======\n# <<<<<<< none >>>>>>> here\n")
+    (repo / "log.md").write_text(_CONFLICTED)
+    _write_setup(repo, "echo ran\n")
+
+    assert run(repo, state)[1] == "ran\n"
+
+
 def test_stamp_ignores_hidden_and_dependency_directories(repo: Path) -> None:
     _write_setup(repo, "true\n")
     for directory in (".git", "node_modules", ".venv", "frontend"):
