@@ -3496,3 +3496,9 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md)
   cites the tests that replaced the two removed with the mode for a CLI that
   reports no lifecycle. Its behavior and acceptance criteria are unchanged.
+
+## [2026-12-28] implement | The admin keeps its styles without TTH_DEBUG
+
+- The repository's host serves the admin's static files itself; with
+  `TTH_DEBUG` off, as in the `tth-proxy` image and Agentbahn's production
+  stack, its pages had none. Updated [Deployment](operations/deployment.md).
