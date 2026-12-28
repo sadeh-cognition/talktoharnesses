@@ -3508,3 +3508,8 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - Django's own handler around the host's ASGI application serves the static
   files, at `STATIC_URL`, in place of a URL route. Updated the evidence in
   [Deployment](operations/deployment.md).
+
+## [2026-12-28] repair | Production stack review, round 4
+
+- The baseline commit of [Deployment](operations/deployment.md) contains the
+  static files handler and the test the page cites.
