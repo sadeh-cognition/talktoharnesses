@@ -60,6 +60,7 @@ from talktoharnesses.domain import (
     HarnessModelInfo,
     HarnessProbeProjection,
     HarnessProjection,
+    HealthProjection,
     InteractionAuditProjection,
     InteractionKind,
     InteractionProjection,
@@ -337,7 +338,7 @@ async def test_context_manager_and_aclose(handler: RecordingHandler) -> None:
 
     async with _mock_client(handler, token=None) as client:
         result = await client.health()
-        assert result == {"status": "ok"}
+        assert result == HealthProjection(status="ok")
     # Explicit close after context is already closed should still be safe.
     await client.aclose()
 
@@ -595,10 +596,16 @@ async def test_submit_turn_does_not_retry_other_refusals_or_without_a_budget(
 async def test_health_ready_and_tokens(handler: RecordingHandler) -> None:
 
     async with _mock_client(handler, token="old-token") as client:
-        handler.respond(200, {"status": "ok"})
-        assert await client.health() == {"status": "ok"}
+        handler.respond(200, HealthProjection(status="ok", started_at=_NOW))
+        health = await client.health()
+        assert health.status == "ok"
+        assert health.started_at == _NOW
         assert handler.requests[-1].method == "GET"
         _assert_url(handler.requests[-1], "health")
+
+        # A server from before the field does not say when it started.
+        handler.respond(200, {"status": "ok"})
+        assert (await client.health()).started_at is None
 
         handler.respond(503, ReadinessProjection(ready=False, reason="not_ready"))
         ready = await client.ready()
@@ -643,6 +650,8 @@ async def test_health_ready_and_tokens(handler: RecordingHandler) -> None:
     "payload",
     [
         b'{"status": 1}',
+        b'{"status": "ok", "started_at": "soon"}',
+        b'{"status": "ok", "started_at": "2026-01-01T00:00:00"}',
         b'["status", "ok"]',
         b"not-json",
     ],

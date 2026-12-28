@@ -113,7 +113,7 @@ async def test_containerized_proxy_serves_and_recovers(container_proxy: Containe
     assert token_stat.st_uid == os.getuid()
 
     async with proxy.client() as client:
-        assert (await client.health())["status"] == "ok"
+        assert (await client.health()).status == "ok"
         configuration = await scoped_configuration(
             client,
             HarnessConfiguration(

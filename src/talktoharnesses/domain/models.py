@@ -99,6 +99,7 @@ from talktoharnesses.domain.projections import ConversationSnapshot as Conversat
 from talktoharnesses.domain.projections import ErrorProjection as ErrorProjection
 from talktoharnesses.domain.projections import HarnessProbeProjection as HarnessProbeProjection
 from talktoharnesses.domain.projections import HarnessProjection as HarnessProjection
+from talktoharnesses.domain.projections import HealthProjection as HealthProjection
 from talktoharnesses.domain.projections import InteractionProjection as InteractionProjection
 from talktoharnesses.domain.projections import (
     InteractionResolutionResult as InteractionResolutionResult,

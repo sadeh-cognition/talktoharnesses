@@ -375,8 +375,8 @@ class ContainerProxy:
                 # proxy has none. Commands sent before startup recovery ends
                 # are refused as worker_unavailable, which the client retries.
                 with contextlib.suppress(Exception):
-                    if (await probe.health()).get("status") == "ok":
-                        return
+                    await probe.health()
+                    return
                 await asyncio.sleep(0.5)
         raise AssertionError(f"proxy not up after {timeout}s; log tail:\n{self.logs()[-4000:]}")
 

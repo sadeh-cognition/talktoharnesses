@@ -199,7 +199,7 @@ def test_phase5_authenticated_conversation_gate(
                 token=token_a.token,
             ) as official:
                 health = await official.health()
-                assert health["status"] == "ok"
+                assert health.status == "ok"
 
                 harness = await official.create_harness(
                     name="official-client",

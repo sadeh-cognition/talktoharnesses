@@ -39,7 +39,7 @@ from talktoharnesses.django.api.schemas import (
     TurnSummaryQueryBody,
 )
 from talktoharnesses.django.api.sse import open_sse_stream, parse_last_event_id
-from talktoharnesses.django.asgi import get_service
+from talktoharnesses.django.asgi import STARTED_AT, get_service
 from talktoharnesses.django.auth import owner_id_for_user, revoke_token, rotate_token
 from talktoharnesses.domain.models import (
     ActivityProjection,
@@ -53,6 +53,7 @@ from talktoharnesses.domain.models import (
     HarnessModelInfo,
     HarnessProbeProjection,
     HarnessProjection,
+    HealthProjection,
     InteractionAuditProjection,
     InteractionProjection,
     MessageProjection,
@@ -99,9 +100,9 @@ def _auth_header(request: HttpRequest) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-@router.get("/health", auth=None, response={200: dict[str, str]})
-async def health(request: HttpRequest) -> dict[str, str]:
-    return {"status": "ok"}
+@router.get("/health", auth=None, response=HealthProjection)
+async def health(request: HttpRequest) -> HealthProjection:
+    return HealthProjection(status="ok", started_at=STARTED_AT)
 
 
 @router.get(

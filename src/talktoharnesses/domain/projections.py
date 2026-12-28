@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Generic, Literal, TypedDict, TypeVar
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 from tth_types.harness import (
     HarnessCapabilities,
     HarnessConfiguration,
@@ -335,6 +335,16 @@ class ErrorProjection(BaseModel):
 
     code: str
     message: str
+
+
+class HealthProjection(BaseModel):
+    """That the process is up. ``started_at`` says since when; a server from
+    before the field does not say."""
+
+    model_config = FROZEN
+
+    status: Literal["ok"]
+    started_at: AwareDatetime | None = None
 
 
 class ReadinessProjection(BaseModel):

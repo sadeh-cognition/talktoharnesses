@@ -3497,6 +3497,25 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   cites the tests that replaced the two removed with the mode for a CLI that
   reports no lifecycle. Its behavior and acceptance criteria are unchanged.
 
+## [2026-12-28] update | Health says when the process started
+
+- `GET /api/v1/health` answers `started_at` beside `status`. A client that keeps
+  the models a harness advertised can tell that they were read before an
+  upgrade, which always restarts the process, and probe again. Agentbahn does.
+- Pages: [HTTP and SSE API](interfaces/http-and-sse-api.md).
+  Evidence: `src/talktoharnesses/django/asgi.py` (`STARTED_AT`),
+  `tests/unit/django/test_api.py`.
+
+## [2026-12-28] update | The health answer is typed
+
+- `GET /api/v1/health` and `AsyncTalkToHarnessesClient.health()` answer a
+  `HealthProjection` (`status`, optional `started_at`) in place of a dictionary
+  of strings, so the schema describes the field and clients need not parse it.
+  An answer without `started_at`, as from an older server, is still read.
+- Pages: [HTTP and SSE API](interfaces/http-and-sse-api.md).
+  Evidence: `src/talktoharnesses/domain/projections.py`,
+  `tests/unit/test_client.py`, `tests/unit/django/test_api.py`.
+
 ## [2026-12-28] implement | The admin keeps its styles without TTH_DEBUG
 
 - The repository's host serves the admin's static files itself; with
@@ -3513,3 +3532,26 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 
 - The baseline commit of [Deployment](operations/deployment.md) contains the
   static files handler and the test the page cites.
+
+## [2026-12-28] repair | Workspace setup waits for merge conflicts to be resolved
+
+- A session no longer fails with `workspace_setup_failed` in a directory whose
+  `.tth/setup.sh` or dependency manifests hold merge conflict markers. The
+  script is held back (`conflicted`) with the stamp left as it was, so the next
+  session after the resolution runs it unless the files match that stamp.
+  Agentbahn's run 529 failed this way: `uv sync` could not parse the
+  conflicted `pyproject.toml` that the session was started to resolve.
+- Pages: [Provision sandbox workspaces](requirements/provision-sandbox-workspaces.md)
+  (intent, current behavior, gap, acceptance criteria, test evidence), from the
+  approved [workspace setup merge conflicts amendment](../raw/product/workspace-setup-merge-conflicts-amendment.md).
+- `Cargo.toml`, `go.mod`, `Gemfile`, `Pipfile`, `setup.py`, `setup.cfg` and
+  `pnpm-workspace.yaml` now count as manifests, so setup reruns once in
+  directories that hold one.
+- One outer marker (`<<<<<<< ` or `>>>>>>> `) is enough, so a half-resolved
+  conflict holds the script back too. The proxy's warning about a missing
+  directory lock now says setup "could not take the shared directory lock",
+  which is also true when the script did not run.
+- Evidence: `src/talktoharnesses/remote/workspace_runner.py`
+  (`conflicted_inputs`), `src/talktoharnesses/remote/sandbox_workspace.py`,
+  `tests/unit/remote/test_workspace_runner.py`,
+  `tests/unit/remote/test_sandbox_workspace.py`.
