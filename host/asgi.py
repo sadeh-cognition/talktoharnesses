@@ -13,9 +13,11 @@ from host.telemetry import configure_opentelemetry, instrument_django  # noqa: E
 configure_opentelemetry()
 instrument_django()
 
+from django.contrib.staticfiles.handlers import ASGIStaticFilesHandler  # noqa: E402
 from django.core.asgi import get_asgi_application  # noqa: E402
 
-django_app = get_asgi_application()
+# The admin's styles, also with TTH_DEBUG off: no web server serves them.
+django_app = ASGIStaticFilesHandler(get_asgi_application())
 
 from talktoharnesses.django.asgi import talktoharnesses_lifespan  # noqa: E402
 

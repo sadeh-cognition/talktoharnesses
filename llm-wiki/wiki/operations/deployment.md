@@ -7,8 +7,8 @@ audiences:
 tags:
   - type/operation
   - audience/developer
-last_verified: 2026-11-15
-verified_against_commit: ce56569699e7a2c6f97e37978bfb28f167816d4e
+last_verified: 2026-12-28
+verified_against_commit: 14f9a65bc8e5c6f76ce5268181d98bdae7cd2834
 ---
 
 # Deployment
@@ -39,6 +39,8 @@ The repository's own host (`host/settings.py`) reads `TTH_SECRET_KEY` and
 stripped content), then the plain variable, then a generated file in
 `TTH_SECRETS_DIR`, and only then falls back to fixed local-development keys,
 which it refuses when `TTH_DEBUG` is off. A blank variable counts as unset.
+It serves the admin's static files itself, also with `TTH_DEBUG` off
+(`host/asgi.py`, `tests/unit/test_host_asgi.py`).
 `TALKTOHARNESSES_TOKEN_TTL_DAYS` (default 30, a positive whole number) sets
 the token lifetime.
 
