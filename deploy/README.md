@@ -592,10 +592,11 @@ Contract:
 - While `.tth/setup.sh` or one of those manifests holds merge conflict
   markers (a line starting with `<<<<<<< ` or `>>>>>>> `), TTH does not run
   the script and starts the session anyway, so a harness can be the one to
-  resolve the conflict. The proxy logs a warning naming the files. The stamp is left as it was, so the next session after the
-  resolution runs the script, unless the files are back to their stamped
-  content (after `git merge --abort`, say). A conflict in any other file, such
-  as a manifest more than one level down, does not hold the script back.
+  resolve the conflict. The proxy logs a warning naming the files. The stamp is
+  left as it was, so the next session after the resolution runs the script,
+  unless the files are back to their stamped content (after
+  `git merge --abort`, say). A conflict in any other file, such as a manifest
+  more than one level down, does not hold the script back.
 - Each kind stamps a directory separately, so every kind that opens a session
   there runs the script once. The runner also takes a `flock` on the
   directory itself, which all kinds' sandboxes share through the bind mount,

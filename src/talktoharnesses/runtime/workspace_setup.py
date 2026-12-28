@@ -211,12 +211,12 @@ async def prepare_workspace(
     """Run the adapter's setup hook in every setup directory, in order,
     bracketing each real run with lifecycle events.
 
-    Adapters without the hook, disabled setup, a missing script or a
-    matching stamp leave no events behind. Returns whether at least one
-    lifecycle event was committed so callers can skip reloading state when
-    setup was a no-op. The first setup failure propagates as
-    :class:`WorkspaceSetupFailed` after its completion event is recorded;
-    the directories after it are not set up.
+    Adapters without the hook, disabled setup, a missing script, a matching
+    stamp or a script held back by merge conflict markers leave no events
+    behind. Returns whether at least one lifecycle event was committed so
+    callers can skip reloading state when setup was a no-op. The first setup
+    failure propagates as :class:`WorkspaceSetupFailed` after its completion
+    event is recorded; the directories after it are not set up.
     """
     preparer = workspace_preparer(adapter)
     if preparer is None:
