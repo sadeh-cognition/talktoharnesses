@@ -23,6 +23,7 @@ from tth_types.sandbox import SandboxPolicyRevision
 from talktoharnesses.domain.errors import SandboxReplacementDeferred
 from talktoharnesses.gateway.credentials import (
     CredentialVault,
+    ExpiredLogin,
     MissingLogin,
     UnsupportedCredential,
     atomic_json,
@@ -497,6 +498,8 @@ class IsolatedSandbox(SandboxManager):
                 )
                 try:
                     virtual_env, virtual_auth = vault.snapshot()
+                except ExpiredLogin as exc:
+                    raise credentials.expired() from exc
                 except MissingLogin as exc:
                     # The file is there, the kind's login in it is not: the fix is
                     # the one for a host that never signed in.

@@ -23,6 +23,7 @@ from talktoharnesses.command_policy import check_argv, check_command
 from talktoharnesses.django.sandbox_policies import DjangoSandboxPolicyStore
 from talktoharnesses.gateway.credentials import (
     CredentialVault,
+    ExpiredLogin,
     MissingLogin,
     UnsupportedCredential,
     atomic_json,
@@ -508,9 +509,176 @@ def test_claude_login_leaves_the_hosts_mcp_server_logins_out_of_the_sandbox(
         api_keys={"ANTHROPIC_API_KEY": "real-key"},
     ).snapshot()
     assert document is None and list(env) == ["ANTHROPIC_API_KEY"]
+
+    # When Claude Code's session ends (time_limit), it clears accessToken and
+    # refreshToken and records loginEnded alongside mcpOAuth.
+    ended = {
+        "claudeAiOauth": {
+            "accessToken": "",
+            "refreshToken": "",
+            "expiresAt": 0,
+            "refreshTokenExpiresAt": 1798469629629,
+            "loginEnded": "time_limit",
+        },
+        "mcpOAuth": mcp_logins,
+    }
+    atomic_json(path, ended)
+    with pytest.raises(ExpiredLogin, match="has expired"):
+        CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path).snapshot()
+    env, document = CredentialVault(
+        kind=HarnessKind.CLAUDE,
+        seed="scope",
+        auth_file=path,
+        api_keys={"ANTHROPIC_API_KEY": "real-key"},
+    ).snapshot()
+    assert document is None and list(env) == ["ANTHROPIC_API_KEY"]
+
+    # Cleared tokens without loginEnded are a missing login, not an unsupported one.
+    atomic_json(
+        path,
+        {
+            "claudeAiOauth": {"accessToken": "", "refreshToken": ""},
+            "mcpOAuth": mcp_logins,
+        },
+    )
+    with pytest.raises(MissingLogin, match="holds no Claude Code login"):
+        CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path).snapshot()
+
+    # An unknown field inside an ended login still fails closed as UnsupportedCredential.
+    atomic_json(
+        path,
+        {
+            "claudeAiOauth": {
+                "accessToken": "",
+                "refreshToken": "",
+                "loginEnded": "time_limit",
+                "custom_secret": "never-allow",
+            }
+        },
+    )
+    with pytest.raises(UnsupportedCredential, match="unsupported field"):
+        CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path).snapshot()
+
     atomic_json(path, ["claudeAiOauth"])
     with pytest.raises(UnsupportedCredential, match="Claude Code credential file"):
         CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path).snapshot()
+
+
+def test_anthropic_refresh_admits_metadata_and_updates_refresh_expiry(tmp_path: Path) -> None:
+    path = tmp_path / ".credentials.json"
+    atomic_json(
+        path,
+        {
+            "claudeAiOauth": {
+                "accessToken": "old-access",
+                "refreshToken": "old-refresh",
+                "expiresAt": 1792948223198,
+                "refreshTokenExpiresAt": 1795540223198,
+            }
+        },
+    )
+    vault = CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path)
+    vault.snapshot()
+    before = time.time()
+    response = vault.refreshed(
+        {
+            "token_type": "Bearer",
+            "access_token": "rotated-access",
+            "refresh_token": "rotated-refresh",
+            "expires_in": 28800,
+            "refresh_token_expires_in": 86400,
+            "scope": "user:inference",
+            "token_uuid": "tok-uuid-1",
+            "account": {"uuid": "acct-uuid-1", "email_address": "person@example.com"},
+            "organization": {"uuid": "org-uuid-1", "name": "Org"},
+        },
+        "anthropic",
+    )
+    assert "rotated-" not in json.dumps(response)
+    assert response["token_uuid"] == "tok-uuid-1"
+    assert response["account"]["email_address"] == "person@example.com"
+    assert response["organization"]["uuid"] == "org-uuid-1"
+    host = json.loads(path.read_text())["claudeAiOauth"]
+    assert host["accessToken"] == "rotated-access"
+    assert host["refreshToken"] == "rotated-refresh"
+    assert int((before + 28700) * 1000) < host["expiresAt"] < int((time.time() + 28900) * 1000)
+    assert (
+        int((before + 86300) * 1000)
+        < host["refreshTokenExpiresAt"]
+        < int((time.time() + 86500) * 1000)
+    )
+
+
+def test_local_login_expiry_checks_timestamps_and_jwt_claims(tmp_path: Path) -> None:
+    now = 1_800_000_000.0
+    claude_path = tmp_path / ".credentials.json"
+
+    # Refresh token expired + access token inside 5-minute refresh window -> expired.
+    atomic_json(
+        claude_path,
+        {
+            "claudeAiOauth": {
+                "accessToken": "a",
+                "refreshToken": "r",
+                "expiresAt": int((now + 120) * 1000),
+                "refreshTokenExpiresAt": int((now - 3600) * 1000),
+            }
+        },
+    )
+    assert CredentialVault(kind=HarnessKind.CLAUDE, seed="", auth_file=claude_path).is_expired(
+        now=now
+    )
+
+    # Refresh token expired, but access token still has 2 hours left -> usable.
+    atomic_json(
+        claude_path,
+        {
+            "claudeAiOauth": {
+                "accessToken": "a",
+                "refreshToken": "r",
+                "expiresAt": int((now + 7200) * 1000),
+                "refreshTokenExpiresAt": int((now - 3600) * 1000),
+            }
+        },
+    )
+    assert not CredentialVault(kind=HarnessKind.CLAUDE, seed="", auth_file=claude_path).is_expired(
+        now=now
+    )
+
+    # Access-only JWT with past exp -> expired; with refresh_token -> still refreshable.
+    past_claims = (
+        base64.urlsafe_b64encode(json.dumps({"exp": int(now - 60)}).encode()).decode().rstrip("=")
+    )
+    expired_jwt = f"eyJhbGciOiJSUzI1NiJ9.{past_claims}.sig"
+    codex_path = tmp_path / "codex.json"
+    atomic_json(codex_path, {"tokens": {"access_token": expired_jwt}})
+    assert CredentialVault(kind=HarnessKind.CODEX, seed="", auth_file=codex_path).is_expired(
+        now=now
+    )
+    atomic_json(codex_path, {"tokens": {"access_token": expired_jwt, "refresh_token": "r"}})
+    assert not CredentialVault(kind=HarnessKind.CODEX, seed="", auth_file=codex_path).is_expired(
+        now=now
+    )
+
+    # Multi-provider login (OpenCode): not expired while any entry remains valid.
+    opencode_path = tmp_path / "opencode.json"
+    atomic_json(
+        opencode_path,
+        {
+            "openai": {"type": "oauth", "access": "old", "expires": int((now - 60) * 1000)},
+            "anthropic": {"type": "api", "key": "sk-ant"},
+        },
+    )
+    assert not CredentialVault(
+        kind=HarnessKind.OPENCODE, seed="", auth_file=opencode_path
+    ).is_expired(now=now)
+    atomic_json(
+        opencode_path,
+        {"openai": {"type": "oauth", "access": "old", "expires": int((now - 60) * 1000)}},
+    )
+    assert CredentialVault(kind=HarnessKind.OPENCODE, seed="", auth_file=opencode_path).is_expired(
+        now=now
+    )
 
 
 def test_a_failed_snapshot_keeps_the_handles_a_refresh_in_flight_needs(tmp_path: Path) -> None:

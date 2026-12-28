@@ -129,6 +129,7 @@ _CREDENTIAL_UNAVAILABLE = re.compile(
           credential_or_gateway_unavailable
         | credential_proxy_unsupported
         | credential_missing
+        | credential_expired
         | auth_file_missing
       ) {_END}
     """,

@@ -1138,7 +1138,7 @@ async def test_gateway_credential_denial_is_not_overwritten_by_response_hook(
     ],
 )
 async def test_oauth_token_exchange_error_preserves_allowlisted_code_only(
-    tmp_path: Path, body: str, expected_error: str
+    tmp_path: Path, body: str, expected_error: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     proxy = gateway(
         tmp_path,
@@ -1159,9 +1159,14 @@ async def test_oauth_token_exchange_error_preserves_allowlisted_code_only(
     await proxy.requestheaders(exchange)
     proxy.request(exchange)
     exchange.response = http.Response.make(400, body.encode(), {"Content-Type": "application/json"})
-    proxy.response(exchange)
+    with caplog.at_level(logging.WARNING, logger="talktoharnesses.gateway.server"):
+        proxy.response(exchange)
     assert exchange.response.json() == {"error": expected_error, "status": 400}
     assert "refresh_lock" not in exchange.metadata
+    assert f"credential_exchange_failed provider=xai status=400 error={expected_error}" in (
+        caplog.text
+    )
+    assert "secret-upstream-detail" not in caplog.text
 
 
 async def test_non_refresh_routes_still_mask_oauth_error_codes(tmp_path: Path) -> None:

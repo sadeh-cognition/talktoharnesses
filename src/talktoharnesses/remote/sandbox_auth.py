@@ -179,16 +179,13 @@ class HostCredentials:
             return None
         return self.missing()
 
-    def missing(self) -> DomainError:
-        """The kind has no credential here: names the login to create and the
-        variables to set. Also the answer for a login file that is there but
-        holds no login of the kind, which only reading it finds out."""
+    def _credential_problem(self, reason: str) -> DomainError:
         spec = AUTH_FILE_DEFAULTS.get(self.kind)
         default = str(self.default_auth_file) if self.default_auth_file is not None else None
         return _credential_error(
             {
                 "kind": self.kind.value,
-                "reason": "credential_missing",
+                "reason": reason,
                 "auth_file": default,
                 "login": (
                     spec.default_relative_path.as_posix()
@@ -200,6 +197,16 @@ class HostCredentials:
             },
             self.auth_file or default,
         )
+
+    def missing(self) -> DomainError:
+        """The kind has no credential here: names the login to create and the
+        variables to set. Also the answer for a login file that is there but
+        holds no login of the kind, which only reading it finds out."""
+        return self._credential_problem("credential_missing")
+
+    def expired(self) -> DomainError:
+        """The kind's local login has expired and cannot be refreshed."""
+        return self._credential_problem("credential_expired")
 
 
 def configured_auth_files(env: Mapping[str, str]) -> dict[HarnessKind, str]:

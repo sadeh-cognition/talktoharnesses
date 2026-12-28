@@ -150,3 +150,94 @@ def test_unsupported_api_key_reports_api_key_source_with_or_without_auth_file(
         "host_login",
         "unsupported_login",
     )
+
+
+def test_expired_and_ended_claude_logins_report_credential_expired(tmp_path: Path) -> None:
+    import time
+
+    now_ms = int(time.time() * 1000)
+    home = tmp_path / "home"
+    creds = home / ".claude" / ".credentials.json"
+    environ = {"HOME": str(home)}
+
+    # 1. Refresh token already expired, access token inside the 5-minute refresh window.
+    _write(
+        creds,
+        {
+            "claudeAiOauth": {
+                "accessToken": "still-present-access",
+                "refreshToken": "expired-refresh",
+                "expiresAt": now_ms + 60_000,
+                "refreshTokenExpiresAt": now_ms - 3_600_000,
+            }
+        },
+    )
+    claude = _statuses(environ)[HarnessKind.CLAUDE]
+    assert (claude.state, claude.source, claude.reason) == (
+        "unauthenticated",
+        None,
+        "credential_expired",
+    )
+    assert claude.message is not None and "expired" in claude.message
+
+    # With ANTHROPIC_API_KEY set, the sandbox uses the key instead of the expired login.
+    with_key = _statuses({**environ, "ANTHROPIC_API_KEY": "sk-ant"})[HarnessKind.CLAUDE]
+    assert (with_key.state, with_key.source, with_key.reason) == ("authenticated", "api_key", None)
+
+    # 2. Access token still has hours left even though refresh token expired: still usable.
+    _write(
+        creds,
+        {
+            "claudeAiOauth": {
+                "accessToken": "still-valid-access",
+                "refreshToken": "expired-refresh",
+                "expiresAt": now_ms + 7_200_000,
+                "refreshTokenExpiresAt": now_ms - 3_600_000,
+            }
+        },
+    )
+    still_valid = _statuses(environ)[HarnessKind.CLAUDE]
+    assert (still_valid.state, still_valid.source, still_valid.reason) == (
+        "authenticated",
+        "host_login",
+        None,
+    )
+
+    # 3. Access token expired, but refresh token is not expired (still refreshable).
+    _write(
+        creds,
+        {
+            "claudeAiOauth": {
+                "accessToken": "old-access",
+                "refreshToken": "valid-refresh",
+                "expiresAt": now_ms - 60_000,
+                "refreshTokenExpiresAt": now_ms + 86_400_000,
+            }
+        },
+    )
+    refreshable = _statuses(environ)[HarnessKind.CLAUDE]
+    assert (refreshable.state, refreshable.source) == ("authenticated", "host_login")
+
+    # 4. Host CLI cleared tokens and wrote loginEnded: "time_limit".
+    _write(
+        creds,
+        {
+            "mcpOAuth": {},
+            "claudeAiOauth": {
+                "accessToken": "",
+                "refreshToken": "",
+                "expiresAt": 0,
+                "refreshTokenExpiresAt": now_ms - 3_600_000,
+                "loginEnded": "time_limit",
+            },
+        },
+    )
+    ended = _statuses(environ)[HarnessKind.CLAUDE]
+    assert (ended.state, ended.source, ended.reason) == (
+        "unauthenticated",
+        None,
+        "credential_expired",
+    )
+    # API key fallback still works when Claude's login has ended.
+    ended_with_key = _statuses({**environ, "ANTHROPIC_API_KEY": "sk-ant"})[HarnessKind.CLAUDE]
+    assert (ended_with_key.state, ended_with_key.source) == ("authenticated", "api_key")

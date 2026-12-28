@@ -90,6 +90,12 @@ _METADATA_KEYS = frozenset(
         # Claude Code 2.1.334 records the account's and organization's ids.
         "accountuuid",
         "organizationuuid",
+        # Anthropic's OAuth refresh response metadata (platform.claude.com).
+        "emailaddress",
+        "tokenuuid",
+        "uuid",
+        # Claude Code records why an OAuth session ended (e.g. "time_limit").
+        "loginended",
         "subscription",
         "ratelimittier",
         "billingtype",
@@ -124,6 +130,25 @@ _METADATA_KEYS = frozenset(
         "idtokenemail",
     }
 )
+
+_ACCESS_SECRET_KEYS = frozenset(
+    {
+        "token",
+        "access",
+        "accesstoken",
+        "key",
+        "apikey",
+        "openaiapikey",
+        "anthropicapikey",
+    }
+)
+_REFRESH_SECRET_KEYS = frozenset({"refresh", "refreshtoken"})
+_ACCESS_EXPIRY_KEYS = frozenset({"expiresat", "expires", "expiry", "expiration"})
+_REFRESH_EXPIRY_KEYS = frozenset({"refreshtokenexpiresat", "refreshexpiresat", "refreshexpiry"})
+# Native CLIs (e.g. Claude Code) refresh ~5 minutes before access-token expiry.
+# Once the refresh token is already expired and the access token enters that
+# refresh window, the next turn will fail to refresh.
+_REFRESH_SKEW_SECONDS = 300.0
 
 # An OAuth client secret a native client sends with its refresh: agy's own
 # installed-app secret, public by design (Go's oauth2 sends it in the body).
@@ -245,6 +270,131 @@ class UnsupportedCredential(ValueError):
 
 class MissingLogin(UnsupportedCredential):
     """The login file holds no login of the kind: its user has to sign in."""
+
+
+class ExpiredLogin(MissingLogin):
+    """The login file records an expired or ended login: its user has to sign in again."""
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _parse_timestamp(value: object) -> float | None:
+    if _is_number(value):
+        numeric = float(cast(int | float, value))
+        if numeric <= 0:
+            return 0.0
+        return numeric / 1000.0 if numeric > 1e12 else numeric
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return None
+        return parsed.timestamp()
+    return None
+
+
+def _jwt_exp(value: str) -> float | None:
+    parts = value.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+    except (ValueError, UnicodeError):
+        return None
+    return _parse_timestamp(claims.get("exp")) if isinstance(claims, dict) else None
+
+
+def _credential_entries(value: Any) -> list[Mapping[str, Any]]:
+    """Collect leaf credential dicts (those carrying token or login-ended fields)."""
+    if not isinstance(value, dict):
+        return []
+    mapping = cast(dict[str, Any], value)
+    marker_keys = _ACCESS_SECRET_KEYS | _REFRESH_SECRET_KEYS | {"loginended"}
+    if any(key_name(str(key)) in marker_keys for key in mapping):
+        return [mapping]
+    entries: list[Mapping[str, Any]] = []
+    for child in mapping.values():
+        if isinstance(child, dict):
+            entries.extend(_credential_entries(child))
+    return entries
+
+
+def _has_login_ended(value: Any) -> bool:
+    return any(
+        isinstance(entry_value, str) and bool(entry_value)
+        for entry in _credential_entries(value)
+        for entry_key, entry_value in entry.items()
+        if key_name(str(entry_key)) == "loginended"
+    )
+
+
+def _entry_is_expired(entry: Mapping[str, Any], now: float) -> bool:
+    has_access = any(
+        isinstance(value, str) and bool(value)
+        for key, value in entry.items()
+        if key_name(str(key)) in _ACCESS_SECRET_KEYS
+    )
+    has_refresh = any(
+        isinstance(value, str) and bool(value)
+        for key, value in entry.items()
+        if key_name(str(key)) in _REFRESH_SECRET_KEYS
+    )
+    login_ended = any(
+        isinstance(value, str) and bool(value)
+        for key, value in entry.items()
+        if key_name(str(key)) == "loginended"
+    )
+    if login_ended and not has_access and not has_refresh:
+        return True
+    access_exp = next(
+        (
+            ts
+            for key, value in entry.items()
+            if key_name(str(key)) in _ACCESS_EXPIRY_KEYS
+            and (ts := _parse_timestamp(value)) is not None
+        ),
+        None,
+    )
+    if access_exp is None:
+        access_exp = next(
+            (
+                ts
+                for key, value in entry.items()
+                if key_name(str(key)) in _ACCESS_SECRET_KEYS
+                and isinstance(value, str)
+                and (ts := _jwt_exp(value)) is not None
+            ),
+            None,
+        )
+    refresh_exp = next(
+        (
+            ts
+            for key, value in entry.items()
+            if key_name(str(key)) in _REFRESH_EXPIRY_KEYS
+            and (ts := _parse_timestamp(value)) is not None
+        ),
+        None,
+    )
+    if not has_access and has_refresh and refresh_exp is not None and refresh_exp <= now:
+        return True
+    if (
+        has_refresh
+        and refresh_exp is not None
+        and refresh_exp <= now
+        and access_exp is not None
+        and access_exp <= now + _REFRESH_SKEW_SECONDS
+    ):
+        return True
+    return not has_refresh and access_exp is not None and access_exp <= now
+
+
+def _document_is_expired(native: Any, now: float) -> bool:
+    entries = _credential_entries(native)
+    return bool(entries) and all(_entry_is_expired(entry, now) for entry in entries)
 
 
 class CredentialVault:
@@ -395,7 +545,22 @@ class CredentialVault:
         if self.auth_file is not None:
             native = self._own_entries(json.loads(self.auth_file.read_text()))
             if native is not None:
+                handles_before = len(self._handles)
                 document = self._virtualize(native)
+                if len(self._handles) == handles_before:
+                    shared = self._spec.shared_file
+                    if (
+                        shared is not None
+                        and shared.fallback_to_api_key_if_missing_entry
+                        and self.api_keys
+                    ):
+                        document = None
+                    elif _has_login_ended(native):
+                        raise ExpiredLogin(f"The {self.kind.value} login has expired.")
+                    elif shared is not None:
+                        raise MissingLogin(
+                            f"The {shared.label} credential file holds no {shared.label} login."
+                        )
         if self.cursor_login_file is not None and self.cursor_login_file.exists():
             login = CursorLoginTokens.model_validate_json(self.cursor_login_file.read_text())
             self._virtualize(login.model_dump(), ("cursor_login",))
@@ -427,6 +592,20 @@ class CredentialVault:
         if not self._handles:
             raise UnsupportedCredential("No supported host credential was configured.")
         return env, document
+
+    def is_expired(self, *, now: float | None = None) -> bool:
+        """Whether the configured login file is locally known to be expired.
+
+        Checks only local expiry timestamps and ended-login markers, never the
+        provider. Returns False when no auth file is configured or when the
+        login file holds no login entry of this kind.
+        """
+        if self.auth_file is None:
+            return False
+        native = self._own_entries(json.loads(self.auth_file.read_text()))
+        if native is None:
+            return False
+        return _document_is_expired(native, time.time() if now is None else now)
 
     def substitute(self, value: str, provider: str) -> str:
         """Only call for an admitted authentication field, never a prompt body."""
@@ -547,27 +726,47 @@ class CredentialVault:
             return self._handle(value, path)
 
         output = replace(document)
-        lifetime = cast(dict[str, Any], document).get("expires_in")
-        if isinstance(lifetime, (int, float)):
+        doc_mapping = cast(dict[str, Any], document)
+        lifetime = doc_mapping.get("expires_in")
+        refresh_lifetime = doc_mapping.get("refresh_token_expires_in")
+        refresh_expires_at = doc_mapping.get("refresh_token_expires_at")
+        has_access_lifetime = _is_number(lifetime)
+        has_refresh_lifetime = _is_number(refresh_lifetime)
+        has_refresh_expires_at = _is_number(refresh_expires_at)
+        if has_access_lifetime or has_refresh_lifetime or has_refresh_expires_at:
+            now = time.time()
             for path in paths.values():
                 parent = native
                 for part in path[:-1]:
                     parent = parent[part]
                 for field, value in tuple(parent.items()):
-                    if key_name(field) in {"expiresat", "expires"} and isinstance(
-                        value, (int, float)
-                    ):
-                        parent[field] = int(
-                            (time.time() + lifetime) * (1000 if value > 1e12 else 1)
-                        )
-                    elif (
-                        refresh_spec.rfc3339_expiry_field is not None
-                        and key_name(field) == refresh_spec.rfc3339_expiry_field
-                        and isinstance(value, str)
-                    ):
-                        parent[field] = datetime.fromtimestamp(
-                            time.time() + lifetime, tz=UTC
-                        ).isoformat()
+                    normalized_field = key_name(field)
+                    if has_access_lifetime:
+                        if normalized_field in {"expiresat", "expires"} and _is_number(value):
+                            parent[field] = int(
+                                (now + float(cast(int | float, lifetime)))
+                                * (1000 if value > 1e12 else 1)
+                            )
+                        elif (
+                            refresh_spec.rfc3339_expiry_field is not None
+                            and normalized_field == refresh_spec.rfc3339_expiry_field
+                            and isinstance(value, str)
+                        ):
+                            parent[field] = datetime.fromtimestamp(
+                                now + float(cast(int | float, lifetime)), tz=UTC
+                            ).isoformat()
+                    if normalized_field in _REFRESH_EXPIRY_KEYS and _is_number(value):
+                        if has_refresh_lifetime:
+                            parent[field] = int(
+                                (now + float(cast(int | float, refresh_lifetime)))
+                                * (1000 if value > 1e12 else 1)
+                            )
+                        elif has_refresh_expires_at:
+                            raw_refresh_exp = float(cast(int | float, refresh_expires_at))
+                            parent[field] = int(
+                                raw_refresh_exp
+                                * (1000 if value > 1e12 and raw_refresh_exp <= 1e12 else 1)
+                            )
         self._persist(native, json.loads(text), stamp)
         if rejected:
             # Field names only: values can be credentials.

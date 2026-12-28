@@ -554,6 +554,12 @@ class PolicyGateway:
                             if exchange is TokenExchange.REFRESH
                             else None
                         ) or "provider_request_failed"
+                        logger.warning(
+                            "credential_exchange_failed provider=%s status=%d error=%s",
+                            route.provider,
+                            flow.response.status_code,
+                            error_code,
+                        )
                         flow.response.content = json.dumps(
                             {"error": error_code, "status": flow.response.status_code}
                         ).encode()

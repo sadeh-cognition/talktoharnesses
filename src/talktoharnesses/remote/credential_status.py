@@ -20,7 +20,7 @@ from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.public_messages import public_message
 
-from talktoharnesses.gateway.credentials import CredentialVault, MissingLogin
+from talktoharnesses.gateway.credentials import CredentialVault, ExpiredLogin, MissingLogin
 from talktoharnesses.remote.provider_configs import list_provider_statuses
 from talktoharnesses.remote.sandbox import SandboxConfig
 from talktoharnesses.remote.sandbox_auth import (
@@ -86,11 +86,16 @@ def _evaluate(kind: HarnessKind, credentials: HostCredentials) -> _CredentialOut
             return _Unsupported("api_key")
     if resolved is not None:
         try:
-            _read(kind, credentials)
+            vault = _read(kind, credentials)
+            expired = not credentials.api_keys and vault.is_expired()
+        except ExpiredLogin:
+            return _Unauthenticated(credentials.expired())
         except MissingLogin:
             return _Unauthenticated(credentials.missing())
         except (OSError, ValueError):
             return _Unsupported(resolved.source)
+        if expired:
+            return _Unauthenticated(credentials.expired())
         return _Authenticated("api_key" if credentials.api_keys else resolved.source)
     return _Authenticated("api_key")
 
@@ -136,19 +141,22 @@ def _read_api_keys(kind: HarnessKind, api_keys: dict[str, str]) -> None:
     CredentialVault(kind=kind, seed="", auth_file=None, api_keys=api_keys).snapshot()
 
 
-def _read(kind: HarnessKind, credentials: HostCredentials) -> None:
+def _read(kind: HarnessKind, credentials: HostCredentials) -> CredentialVault:
     """Read the credential as a sandbox's gateway would, and keep nothing of it.
 
-    Raises :class:`MissingLogin` for a login file without a login of the kind,
+    Raises :class:`ExpiredLogin` when the file records an ended login,
+    :class:`MissingLogin` for a login file without a login of the kind,
     and :class:`OSError` or :class:`ValueError` (an unreadable file, or the
     gateway's ``UnsupportedCredential``) for one the gateway cannot use.
     """
-    CredentialVault(
+    vault = CredentialVault(
         kind=kind,
         seed="",
         auth_file=Path(credentials.auth_file) if credentials.auth_file else None,
         api_keys=credentials.api_keys,
-    ).snapshot()
+    )
+    vault.snapshot()
+    return vault
 
 
 def _harness_provider_status(config: SandboxConfig, environ: Mapping[str, str]) -> CredentialStatus:
@@ -195,6 +203,9 @@ def _harness_provider_status(config: SandboxConfig, environ: Mapping[str, str]) 
 
 
 def _reason(problem: DomainError) -> CredentialReason:
-    if problem.details.get("reason") == "auth_file_missing":
+    reason = problem.details.get("reason")
+    if reason == "auth_file_missing":
         return "auth_file_missing"
+    if reason == "credential_expired":
+        return "credential_expired"
     return "credential_missing"

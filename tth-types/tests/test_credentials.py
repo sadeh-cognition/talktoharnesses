@@ -28,7 +28,16 @@ def test_status_round_trips_on_the_wire() -> None:
         login_file=".local/share/opencode/auth.json",
     )
 
-    for status in (authenticated, missing):
+    expired = CredentialStatus(
+        kind=HarnessKind.CLAUDE,
+        state="unauthenticated",
+        reason="credential_expired",
+        message="the Claude credentials on the TalkToHarnesses host have expired",
+        login_file=".claude/.credentials.json",
+        api_key_variables=("ANTHROPIC_API_KEY",),
+    )
+
+    for status in (authenticated, missing, expired):
         assert CredentialStatus.model_validate_json(status.model_dump_json()) == status
     assert authenticated.model_dump(mode="json") == {
         "kind": "codex",

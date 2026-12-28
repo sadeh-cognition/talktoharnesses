@@ -127,6 +127,9 @@ _SANDBOX_UNAVAILABLE_REASONS: Final[dict[str, str]] = {
     "credential_missing": (
         "no provider credential is configured for this harness on the TalkToHarnesses host"
     ),
+    "credential_expired": (
+        "provider credential for this harness has expired on the TalkToHarnesses host"
+    ),
     "path_on_volume": (
         "a path the sandbox needs is on a Docker named volume of the TalkToHarnesses "
         "container; mount a host directory there instead"
@@ -249,7 +252,7 @@ def _credential_message(details: Mapping[str, Any]) -> str | None:
             f"the {harness} credential file that {variable} names was not found on the "
             f"TalkToHarnesses host; log in there or set {variable} to an existing credential file"
         )
-    if reason != "credential_missing":
+    if reason not in {"credential_missing", "credential_expired"}:
         return None
     variable = _safe(_SAFE_VARIABLE, details.get("auth_file_variable"))
     api_keys = _safe_list(_SAFE_VARIABLE, details.get("api_key_variables", []))
@@ -261,10 +264,15 @@ def _credential_message(details: Mapping[str, Any]) -> str | None:
         login = _safe(_SAFE_LOGIN, raw_login)
         if login is None or ".." in login.split("/"):
             return None
-        fixes.append(f"log in so that ~/{login} exists")
+        if reason == "credential_expired":
+            fixes.append(f"sign in again so that ~/{login} is updated")
+        else:
+            fixes.append(f"log in so that ~/{login} exists")
     fixes.append(f"set {variable} to a credential file")
     fixes.extend(f"set {key}" for key in api_keys)
     alternatives = fixes[0] if len(fixes) == 1 else ", ".join(fixes[:-1]) + ", or " + fixes[-1]
+    if reason == "credential_expired":
+        return f"the {harness} credentials on the TalkToHarnesses host have expired: {alternatives}"
     return f"no {harness} credentials on the TalkToHarnesses host: {alternatives}"
 
 
