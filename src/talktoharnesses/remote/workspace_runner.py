@@ -10,9 +10,10 @@ Protocol with the proxy:
 
 * stdout carries the setup script's merged stdout/stderr, verbatim;
 * stderr carries one JSON object per line with a ``phase`` key:
-  ``absent`` (no setup file), ``skip`` (stamp matches), ``start``,
-  ``end`` (with ``exit_code`` and ``duration_ms``), ``timeout``,
-  ``lock_timeout`` or ``error``;
+  ``absent`` (no setup file), ``skip`` (stamp matches, or ``conflicts``
+  names files with merge conflict markers), ``start``, ``end`` (with
+  ``exit_code`` and ``duration_ms``), ``timeout``, ``lock_timeout`` or
+  ``error``;
 * the exit status is 0 for absent/skip/success, 1 when the script exited
   non-zero, 2 on timeout, 3 on a runner error and 4 when a lock could not be
   taken in time.
@@ -25,6 +26,11 @@ time instead of running ``npm ci`` over each other.
 The stamp is a digest of the script, the container image and the workspace's
 dependency manifests; it is written only after a successful run so a failed
 setup is retried on the next session.
+
+While the script or one of those manifests holds merge conflict markers the
+script is not run: it could only fail on them, which would keep out the
+session meant to resolve them. No stamp is written, so the first session after
+the conflict is resolved runs it.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -84,6 +91,8 @@ MANIFEST_NAMES: tuple[str, ...] = (
     "Gemfile.lock",
 )
 _SKIPPED_DIRECTORIES = frozenset({"node_modules", ".venv"})
+# A whole conflict as Git writes it, so a lone line of ``=`` is not one.
+_CONFLICT = re.compile(rb"^<{7} .*?^={7}\r?$.*?^>{7} ", re.MULTILINE | re.DOTALL)
 # flock errors of a filesystem that cannot lock a directory; the run then goes
 # ahead without the cross-kind lock, as it did before there was one.
 _UNSUPPORTED_LOCK_ERRNOS = frozenset({errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP})
@@ -149,6 +158,15 @@ def compute_stamp(working_directory: Path, *, image_id: str) -> str:
         digest.update(f"\0{relative}\0".encode())
         digest.update(path.read_bytes())
     return digest.hexdigest()
+
+
+def conflicted_inputs(working_directory: Path) -> list[str]:
+    """The setup file and manifests that hold merge conflict markers."""
+    return [
+        path.relative_to(working_directory).as_posix()
+        for path in (working_directory / SETUP_FILE, *stamp_inputs(working_directory))
+        if _CONFLICT.search(path.read_bytes())
+    ]
 
 
 def setup_environment(environ: dict[str, str], *, kind: str) -> dict[str, str]:
@@ -527,6 +545,9 @@ def main(argv: list[str] | None = None) -> int:
         stamp = compute_stamp(working_directory, image_id=args.image_id)
         if read_stamp(state_dir) == stamp:
             _emit("skip", stamp=stamp, **lock_signal)
+            return 0
+        if conflicts := conflicted_inputs(working_directory):
+            _emit("skip", conflicts=conflicts, **lock_signal)
             return 0
         _emit("start", stamp=stamp, setup_file=SETUP_FILE, **lock_signal)
         exit_code, duration_ms = run_script(

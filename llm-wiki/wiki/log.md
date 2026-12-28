@@ -3515,3 +3515,16 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - Pages: [HTTP and SSE API](interfaces/http-and-sse-api.md).
   Evidence: `src/talktoharnesses/domain/projections.py`,
   `tests/unit/test_client.py`, `tests/unit/django/test_api.py`.
+
+## [2026-12-28] repair | Workspace setup waits for merge conflicts to be resolved
+
+- A session no longer fails with `workspace_setup_failed` in a directory whose
+  `.tth/setup.sh` or dependency manifests hold merge conflict markers. Setup is
+  skipped without a stamp and runs in the first session after the resolution.
+  Agentbahn's run 529 failed this way: `uv sync` could not parse the
+  conflicted `pyproject.toml` that the session was started to resolve.
+- Pages: [Provision sandbox workspaces](requirements/provision-sandbox-workspaces.md)
+  (current behavior, test evidence). Its acceptance criteria are unchanged.
+  Evidence: `src/talktoharnesses/remote/workspace_runner.py`
+  (`conflicted_inputs`), `tests/unit/remote/test_workspace_runner.py`,
+  `tests/unit/remote/test_sandbox_workspace.py`.

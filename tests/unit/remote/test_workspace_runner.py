@@ -182,6 +182,42 @@ def test_manifests_written_by_the_script_are_stamped(
     assert run(repo, state)[2][0]["phase"] == "skip"
 
 
+_CONFLICTED = "<<<<<<< feature\nours\n=======\ntheirs\n>>>>>>> master\n"
+
+
+@pytest.mark.parametrize("name", ["pyproject.toml", "frontend/package.json", ".tth/setup.sh"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_conflict_markers_skip_the_script_until_they_are_resolved(
+    repo: Path, state: Path, run: Callable[..., Result], name: str, newline: str
+) -> None:
+    """Setup would only fail on them and keep out the session that resolves them."""
+    (repo / "frontend").mkdir()
+    _write_setup(repo, "echo ran\n")
+    assert run(repo, state)[0] == 0
+    stamp = workspace_runner.read_stamp(state)
+    before = (repo / name).read_text() if (repo / name).exists() else "{}\n"
+    (repo / name).write_text(before + _CONFLICTED, newline=newline)
+
+    assert run(repo, state) == (0, "", [{"phase": "skip", "conflicts": [name]}])
+    assert workspace_runner.read_stamp(state) == stamp
+
+    (repo / name).write_text(before + "# resolved\n")
+    code, out, phases = run(repo, state)
+
+    assert (code, out) == (0, "ran\n")
+    assert [phase["phase"] for phase in phases] == ["start", "end"]
+
+
+def test_marker_like_lines_and_conflicts_elsewhere_do_not_skip_the_script(
+    repo: Path, state: Path, run: Callable[..., Result]
+) -> None:
+    (repo / "requirements.txt").write_text("# Pinned\n=======\n# <<<<<<< none >>>>>>> here\n")
+    (repo / "log.md").write_text(_CONFLICTED)
+    _write_setup(repo, "echo ran\n")
+
+    assert run(repo, state)[1] == "ran\n"
+
+
 def test_stamp_ignores_hidden_and_dependency_directories(repo: Path) -> None:
     _write_setup(repo, "true\n")
     for directory in (".git", "node_modules", ".venv", "frontend"):

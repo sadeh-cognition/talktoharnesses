@@ -146,6 +146,23 @@ def test_absent_and_skip_phases_produce_quiet_outcomes() -> None:
     assert skipped.stamp == "abc"
 
 
+def test_setup_skipped_for_conflicts_starts_the_session_and_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    started: list[WorkspaceSetupStarted] = []
+    phase = _phase(phase="skip", conflicts=["pyproject.toml", "uv.lock"])
+
+    outcome = _run(FakeDocker([(None, phase)]), on_started=started.append)
+
+    assert outcome.status == "skipped"
+    assert outcome.stamp is None
+    assert started == []
+    assert (
+        "workspace setup in tth-codex for /home/dev/project skipped: "
+        "merge conflict markers in pyproject.toml, uv.lock"
+    ) in [record.getMessage() for record in caplog.records]
+
+
 @pytest.mark.parametrize("phase", ["start", "skip"])
 @pytest.mark.parametrize("lock_signal", [{}, {"directory_lock": False}])
 def test_degraded_directory_lock_is_logged(

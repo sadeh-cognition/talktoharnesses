@@ -357,6 +357,13 @@ class SetupReport:
                     self._place,
                     self._working_directory,
                 )
+            if conflicts := phase.get("conflicts"):
+                logger.warning(
+                    "workspace setup in %s for %s skipped: merge conflict markers in %s",
+                    self._place,
+                    self._working_directory,
+                    ", ".join(map(str, conflicts)),
+                )
             if phase["phase"] == "start" and self._on_started is not None:
                 self._on_started(
                     WorkspaceSetupStarted(

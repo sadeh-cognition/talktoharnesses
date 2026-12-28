@@ -589,6 +589,11 @@ Contract:
   `Gemfile.lock` and the like) under `/data/tth/workspaces/<key>/` and skips
   the script while the stamp matches. Editing any of those, rebuilding the
   image or a failed run makes the next session run it again.
+- While `.tth/setup.sh` or one of those manifests holds merge conflict
+  markers, TTH skips the script and starts the session, so a harness can be
+  the one to resolve the conflict. The proxy logs a warning naming the files.
+  Nothing is stamped, so the first session after the conflict is resolved
+  runs the script.
 - Each kind stamps a directory separately, so every kind that opens a session
   there runs the script once. The runner also takes a `flock` on the
   directory itself, which all kinds' sandboxes share through the bind mount,
@@ -607,8 +612,8 @@ Contract:
   `workspace_setup_completed` event; the full output is in the proxy log and
   in `/data/tth/workspaces/<key>/setup.log` (capped at 4 MiB).
 - `workspace_setup_started` and `workspace_setup_completed` events bracket a
-  run so clients can show "preparing workspace"; a missing script or a
-  matching stamp emits nothing.
+  run so clients can show "preparing workspace"; a missing script, a
+  matching stamp or a skip for conflict markers emits nothing.
 - Concurrent sessions in the same directory and kind wait for each other
   (`asyncio` lock in the proxy, `flock` on the data volume). Different kinds
   do not serialize; keep the script safe to run twice.
