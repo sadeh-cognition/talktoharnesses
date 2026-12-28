@@ -13,10 +13,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from tth_types.credentials import CredentialReason, CredentialSource
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.public_messages import public_message
 
+from talktoharnesses.gateway.credentials import (
+    CredentialVault,
+    ExpiredLogin,
+    MissingLogin,
+    UnsupportedApiKey,
+)
 from talktoharnesses.remote import docker_ops
 from talktoharnesses.remote.local_environment import env_get
 from talktoharnesses.remote.sandbox_specs import HARNESS_SANDBOX_SPECS, AuthFileSpec
@@ -179,7 +186,37 @@ class HostCredentials:
             return None
         return self.missing()
 
-    def _credential_problem(self, reason: str) -> DomainError:
+    def admit(self, *, seed: str) -> tuple[dict[str, str], Any | None]:
+        """Check the host credential and produce the virtual sandbox inputs."""
+        if (problem := self.problem()) is not None:
+            raise problem
+        if self.resolved_auth_file is None and not self.api_keys:
+            return {}, None
+        vault = CredentialVault(
+            kind=self.kind,
+            seed=seed,
+            auth_file=Path(self.resolved_auth_file.path) if self.resolved_auth_file else None,
+            api_keys=self.api_keys,
+        )
+        try:
+            return vault.admit()
+        except ExpiredLogin as exc:
+            raise self.expired() from exc
+        except MissingLogin as exc:
+            raise self.missing() from exc
+        except (OSError, ValueError) as exc:
+            source: CredentialSource = (
+                self.resolved_auth_file.source
+                if self.resolved_auth_file is not None and not isinstance(exc, UnsupportedApiKey)
+                else "api_key"
+            )
+            raise DomainError(
+                ErrorCode.CREDENTIAL_PROXY_UNSUPPORTED,
+                "The configured login cannot be proxied safely.",
+                details={"source": source, "reason": "unsupported_login"},
+            ) from exc
+
+    def _credential_problem(self, reason: CredentialReason) -> DomainError:
         spec = AUTH_FILE_DEFAULTS.get(self.kind)
         default = str(self.default_auth_file) if self.default_auth_file is not None else None
         return _credential_error(

@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -117,6 +118,33 @@ async def test_credentials_only_substituted_for_provider_authentication(tmp_path
     )
     await proxy.requestheaders(wrong_endpoint)
     assert wrong_endpoint.response and wrong_endpoint.response.status_code == 403
+
+
+async def test_running_gateway_admits_access_inside_the_refresh_window(tmp_path: Path) -> None:
+    now = time.time()
+    proxy = gateway(
+        tmp_path,
+        auth_data={
+            "tokens": {
+                "access_token": "real-access",
+                "refresh_token": "expired-refresh",
+                "expiresAt": now + 120,
+                "refreshTokenExpiresAt": now - 3600,
+            }
+        },
+    )
+    _, virtual = proxy.vault.admit(now=now - 600)
+    assert virtual is not None
+    request = flow(
+        "https://api.openai.com/v1/responses",
+        "POST",
+        Authorization="Bearer " + virtual["tokens"]["access_token"],
+    )
+    await proxy.requestheaders(request)
+    proxy.request(request)
+
+    assert request.response is None
+    assert request.request.headers["Authorization"] == "Bearer real-access"
 
 
 async def test_control_route_requires_distinct_host_token(tmp_path: Path) -> None:

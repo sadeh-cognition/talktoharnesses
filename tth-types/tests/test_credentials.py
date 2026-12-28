@@ -30,7 +30,8 @@ def test_status_round_trips_on_the_wire() -> None:
 
     expired = CredentialStatus(
         kind=HarnessKind.CLAUDE,
-        state="unauthenticated",
+        state="unknown",
+        source="configured_file",
         reason="credential_expired",
         message="the Claude credentials on the TalkToHarnesses host have expired",
         login_file=".claude/.credentials.json",
@@ -74,6 +75,7 @@ def test_status_round_trips_on_the_wire() -> None:
         {"state": "unknown", "source": "host_login"},
         # Unknown fields and values are refused.
         {"state": "authenticated", "source": "keychain"},
+        {"state": "unauthenticated", "reason": "credential_mising", "message": "why"},
         {"state": "authenticated", "source": "api_key", "label": "someone@example.com"},
     ],
 )

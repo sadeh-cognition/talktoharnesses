@@ -12,13 +12,21 @@ import sys
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 
 from pydantic import BaseModel, Field
 from tth_types.enums import HarnessKind
 
+from talktoharnesses.gateway.credential_expiry import (
+    ACCESS_EXPIRY_KEYS,
+    LOGIN_ENDED,
+    REFRESH_EXPIRY_KEYS,
+    RefreshDeadlines,
+    decode_jwt,
+    key_name,
+    login_entries,
+)
 from talktoharnesses.gateway.routes import (
     KIND_PROVIDERS,
     META_API_HOST,
@@ -69,11 +77,10 @@ _METADATA_KEYS = frozenset(
         "id",
         "provider",
         "providerid",
-        "expiresat",
-        "expires",
-        "expiry",
-        "expiration",
+        *ACCESS_EXPIRY_KEYS,
+        *REFRESH_EXPIRY_KEYS,
         "expiresin",
+        "refreshtokenexpiresin",
         "lastrefresh",
         "updatedat",
         "createdat",
@@ -95,7 +102,7 @@ _METADATA_KEYS = frozenset(
         "tokenuuid",
         "uuid",
         # Claude Code records why an OAuth session ended (e.g. "time_limit").
-        "loginended",
+        LOGIN_ENDED,
         "subscription",
         "ratelimittier",
         "billingtype",
@@ -130,25 +137,6 @@ _METADATA_KEYS = frozenset(
         "idtokenemail",
     }
 )
-
-_ACCESS_SECRET_KEYS = frozenset(
-    {
-        "token",
-        "access",
-        "accesstoken",
-        "key",
-        "apikey",
-        "openaiapikey",
-        "anthropicapikey",
-    }
-)
-_REFRESH_SECRET_KEYS = frozenset({"refresh", "refreshtoken"})
-_ACCESS_EXPIRY_KEYS = frozenset({"expiresat", "expires", "expiry", "expiration"})
-_REFRESH_EXPIRY_KEYS = frozenset({"refreshtokenexpiresat", "refreshexpiresat", "refreshexpiry"})
-# Native CLIs (e.g. Claude Code) refresh ~5 minutes before access-token expiry.
-# Once the refresh token is already expired and the access token enters that
-# refresh window, the next turn will fail to refresh.
-_REFRESH_SKEW_SECONDS = 300.0
 
 # An OAuth client secret a native client sends with its refresh: agy's own
 # installed-app secret, public by design (Go's oauth2 sends it in the body).
@@ -260,12 +248,12 @@ assert set(KIND_CREDENTIAL_SPECS) == set(HarnessKind), (
 )
 
 
-def key_name(value: str) -> str:
-    return value.lower().replace("_", "").replace("-", "")
-
-
 class UnsupportedCredential(ValueError):
     """The native credential format has not been admitted by the gateway."""
+
+
+class UnsupportedApiKey(UnsupportedCredential):
+    """The API key variable cannot be routed to a provider."""
 
 
 class MissingLogin(UnsupportedCredential):
@@ -274,127 +262,6 @@ class MissingLogin(UnsupportedCredential):
 
 class ExpiredLogin(MissingLogin):
     """The login file records an expired or ended login: its user has to sign in again."""
-
-
-def _is_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def _parse_timestamp(value: object) -> float | None:
-    if _is_number(value):
-        numeric = float(cast(int | float, value))
-        if numeric <= 0:
-            return 0.0
-        return numeric / 1000.0 if numeric > 1e12 else numeric
-    if isinstance(value, str) and value.strip():
-        try:
-            parsed = datetime.fromisoformat(value)
-        except ValueError:
-            return None
-        if parsed.tzinfo is None:
-            return None
-        return parsed.timestamp()
-    return None
-
-
-def _jwt_exp(value: str) -> float | None:
-    parts = value.split(".")
-    if len(parts) != 3:
-        return None
-    try:
-        claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
-    except (ValueError, UnicodeError):
-        return None
-    return _parse_timestamp(claims.get("exp")) if isinstance(claims, dict) else None
-
-
-def _credential_entries(value: Any) -> list[Mapping[str, Any]]:
-    """Collect leaf credential dicts (those carrying token or login-ended fields)."""
-    if not isinstance(value, dict):
-        return []
-    mapping = cast(dict[str, Any], value)
-    marker_keys = _ACCESS_SECRET_KEYS | _REFRESH_SECRET_KEYS | {"loginended"}
-    if any(key_name(str(key)) in marker_keys for key in mapping):
-        return [mapping]
-    entries: list[Mapping[str, Any]] = []
-    for child in mapping.values():
-        if isinstance(child, dict):
-            entries.extend(_credential_entries(child))
-    return entries
-
-
-def _has_login_ended(value: Any) -> bool:
-    return any(
-        isinstance(entry_value, str) and bool(entry_value)
-        for entry in _credential_entries(value)
-        for entry_key, entry_value in entry.items()
-        if key_name(str(entry_key)) == "loginended"
-    )
-
-
-def _entry_is_expired(entry: Mapping[str, Any], now: float) -> bool:
-    has_access = any(
-        isinstance(value, str) and bool(value)
-        for key, value in entry.items()
-        if key_name(str(key)) in _ACCESS_SECRET_KEYS
-    )
-    has_refresh = any(
-        isinstance(value, str) and bool(value)
-        for key, value in entry.items()
-        if key_name(str(key)) in _REFRESH_SECRET_KEYS
-    )
-    login_ended = any(
-        isinstance(value, str) and bool(value)
-        for key, value in entry.items()
-        if key_name(str(key)) == "loginended"
-    )
-    if login_ended and not has_access and not has_refresh:
-        return True
-    access_exp = next(
-        (
-            ts
-            for key, value in entry.items()
-            if key_name(str(key)) in _ACCESS_EXPIRY_KEYS
-            and (ts := _parse_timestamp(value)) is not None
-        ),
-        None,
-    )
-    if access_exp is None:
-        access_exp = next(
-            (
-                ts
-                for key, value in entry.items()
-                if key_name(str(key)) in _ACCESS_SECRET_KEYS
-                and isinstance(value, str)
-                and (ts := _jwt_exp(value)) is not None
-            ),
-            None,
-        )
-    refresh_exp = next(
-        (
-            ts
-            for key, value in entry.items()
-            if key_name(str(key)) in _REFRESH_EXPIRY_KEYS
-            and (ts := _parse_timestamp(value)) is not None
-        ),
-        None,
-    )
-    if not has_access and has_refresh and refresh_exp is not None and refresh_exp <= now:
-        return True
-    if (
-        has_refresh
-        and refresh_exp is not None
-        and refresh_exp <= now
-        and access_exp is not None
-        and access_exp <= now + _REFRESH_SKEW_SECONDS
-    ):
-        return True
-    return not has_refresh and access_exp is not None and access_exp <= now
-
-
-def _document_is_expired(native: Any, now: float) -> bool:
-    entries = _credential_entries(native)
-    return bool(entries) and all(_entry_is_expired(entry, now) for entry in entries)
 
 
 class CredentialVault:
@@ -435,31 +302,31 @@ class CredentialVault:
         provider = self._provider(path)
         # Native clients can inspect JWT account/expiry claims without receiving
         # a provider-valid signature. Authorization is substituted at the gateway.
-        parts = value.split(".")
-        if len(parts) == 3:
-            try:
-                json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
-                prefix = f"{parts[0]}.{parts[1]}"
-                identifier = prefix + "." + self._signature(path, prefix)
-            except (ValueError, UnicodeError):
-                pass
+        if (decoded := decode_jwt(value)) is not None:
+            prefix, _ = decoded
+            identifier = prefix + "." + self._signature(path, prefix)
         self._handles[identifier] = CredentialHandle(secret=value, provider=provider, path=path)
         return identifier
 
-    def _virtualize(self, value: Any, path: tuple[str, ...] = ()) -> Any:
+    def _virtualize(
+        self, value: Any, path: tuple[str, ...] = (), *, validate_only: bool = False
+    ) -> Any:
         if isinstance(value, dict):
             return {
-                str(key): self._virtualize(child, (*path, str(key)))
+                str(key): self._virtualize(child, (*path, str(key)), validate_only=validate_only)
                 for key, child in cast(dict[str, Any], value).items()
             }
         if isinstance(value, list):
             return [
-                self._virtualize(child, (*path, str(index)))
+                self._virtualize(child, (*path, str(index)), validate_only=validate_only)
                 for index, child in enumerate(cast(list[Any], value))
             ]
         if isinstance(value, str) and value:
             key = key_name(next((part for part in reversed(path) if not part.isdigit()), ""))
             if key in _SECRET_KEYS:
+                if validate_only:
+                    self._provider(path)
+                    return None
                 return self._handle(value, path)
             if self._spec.muse_api_origin_rewrite and key == "apibaseurl":
                 if value.rstrip("/") != f"https://{META_API_HOST}/v1":
@@ -490,24 +357,41 @@ class CredentialVault:
         never enter the sandbox, and their tokens never become Anthropic handles
         a refresh could write an Anthropic token over.
 
-        A file without the kind's login is a missing login, not an unsupported
-        one. Claude Code alone runs on its API key then, with no login file in
-        the sandbox: a host that signed out keeps the file for its MCP servers.
         """
         shared = self._spec.shared_file
         if shared is None:
             return document
         if not isinstance(document, dict):
             raise UnsupportedCredential(f"The {shared.label} credential file is not supported.")
-        entries = {
-            str(name): entry
+        return {
+            name: entry
             for name, entry in cast(dict[str, Any], document).items()
-            if self._own_entry(str(name), shared)
+            if self._own_entry(name, shared)
         }
-        if entries:
-            return entries
-        if shared.fallback_to_api_key_if_missing_entry and self.api_keys:
+
+    def _select_login(self, native: Any, *, admission_time: float | None) -> Any:
+        shared = self._spec.shared_file
+        selected = self._own_entries(native)
+        roots = selected.values() if shared is not None else (selected,)
+        entries = [entry for root in roots for entry in login_entries(root, _SECRET_KEYS)]
+        has_login = any(has_secret for _, has_secret in entries)
+        expired = bool(entries) and all(
+            login.ended_without_tokens
+            if admission_time is None
+            else login.is_expired(admission_time)
+            for login, _ in entries
+        )
+        missing = shared is not None and not has_login
+        if not (expired or missing):
+            return selected
+
+        # A stale or cleared entry must still fail closed on unsupported fields.
+        self._virtualize(selected, validate_only=True)
+        if self.api_keys and (expired or (shared and shared.fallback_to_api_key_if_missing_entry)):
             return None
+        if expired:
+            raise ExpiredLogin(f"The {self.kind.value} login has expired.")
+        assert shared is not None
         raise MissingLogin(f"The {shared.label} credential file holds no {shared.label} login.")
 
     def _known_provider(self, path: tuple[str, ...]) -> str | None:
@@ -531,36 +415,32 @@ class CredentialVault:
         finds where to persist its rotated tokens. The caller is refused all
         the same, by the raise.
         """
+        return self._read_snapshot(admission_time=None)
+
+    def admit(self, *, now: float | None = None) -> tuple[dict[str, str], Any | None]:
+        """Seed a new sandbox only if its local credential can still be used."""
+        return self._read_snapshot(admission_time=time.time() if now is None else now)
+
+    def _read_snapshot(self, *, admission_time: float | None) -> tuple[dict[str, str], Any | None]:
         previous = self._handles
         self._handles = {}
         try:
-            return self._snapshot()
+            return self._snapshot(admission_time=admission_time)
         except BaseException:
             self._handles = previous
             raise
 
-    def _snapshot(self) -> tuple[dict[str, str], Any | None]:
-        env = {name: self._handle(value, (name,)) for name, value in self.api_keys.items()}
+    def _snapshot(self, *, admission_time: float | None) -> tuple[dict[str, str], Any | None]:
+        try:
+            env = {name: self._handle(value, (name,)) for name, value in self.api_keys.items()}
+        except UnsupportedCredential as exc:
+            raise UnsupportedApiKey(str(exc)) from exc
         document = None
         if self.auth_file is not None:
-            native = self._own_entries(json.loads(self.auth_file.read_text()))
-            if native is not None:
-                handles_before = len(self._handles)
-                document = self._virtualize(native)
-                if len(self._handles) == handles_before:
-                    shared = self._spec.shared_file
-                    if (
-                        shared is not None
-                        and shared.fallback_to_api_key_if_missing_entry
-                        and self.api_keys
-                    ):
-                        document = None
-                    elif _has_login_ended(native):
-                        raise ExpiredLogin(f"The {self.kind.value} login has expired.")
-                    elif shared is not None:
-                        raise MissingLogin(
-                            f"The {shared.label} credential file holds no {shared.label} login."
-                        )
+            native = json.loads(self.auth_file.read_text())
+            selected = self._select_login(native, admission_time=admission_time)
+            if selected is not None:
+                document = self._virtualize(selected)
         if self.cursor_login_file is not None and self.cursor_login_file.exists():
             login = CursorLoginTokens.model_validate_json(self.cursor_login_file.read_text())
             self._virtualize(login.model_dump(), ("cursor_login",))
@@ -592,20 +472,6 @@ class CredentialVault:
         if not self._handles:
             raise UnsupportedCredential("No supported host credential was configured.")
         return env, document
-
-    def is_expired(self, *, now: float | None = None) -> bool:
-        """Whether the configured login file is locally known to be expired.
-
-        Checks only local expiry timestamps and ended-login markers, never the
-        provider. Returns False when no auth file is configured or when the
-        login file holds no login entry of this kind.
-        """
-        if self.auth_file is None:
-            return False
-        native = self._own_entries(json.loads(self.auth_file.read_text()))
-        if native is None:
-            return False
-        return _document_is_expired(native, time.time() if now is None else now)
 
     def substitute(self, value: str, provider: str) -> str:
         """Only call for an admitted authentication field, never a prompt body."""
@@ -726,47 +592,16 @@ class CredentialVault:
             return self._handle(value, path)
 
         output = replace(document)
-        doc_mapping = cast(dict[str, Any], document)
-        lifetime = doc_mapping.get("expires_in")
-        refresh_lifetime = doc_mapping.get("refresh_token_expires_in")
-        refresh_expires_at = doc_mapping.get("refresh_token_expires_at")
-        has_access_lifetime = _is_number(lifetime)
-        has_refresh_lifetime = _is_number(refresh_lifetime)
-        has_refresh_expires_at = _is_number(refresh_expires_at)
-        if has_access_lifetime or has_refresh_lifetime or has_refresh_expires_at:
-            now = time.time()
-            for path in paths.values():
+        deadlines = RefreshDeadlines.from_response(cast(dict[str, Any], document), time.time())
+        if deadlines.access is not None or deadlines.refresh is not None:
+            for parent_path in dict.fromkeys(path[:-1] for path in paths.values()):
                 parent = native
-                for part in path[:-1]:
+                for part in parent_path:
                     parent = parent[part]
-                for field, value in tuple(parent.items()):
-                    normalized_field = key_name(field)
-                    if has_access_lifetime:
-                        if normalized_field in {"expiresat", "expires"} and _is_number(value):
-                            parent[field] = int(
-                                (now + float(cast(int | float, lifetime)))
-                                * (1000 if value > 1e12 else 1)
-                            )
-                        elif (
-                            refresh_spec.rfc3339_expiry_field is not None
-                            and normalized_field == refresh_spec.rfc3339_expiry_field
-                            and isinstance(value, str)
-                        ):
-                            parent[field] = datetime.fromtimestamp(
-                                now + float(cast(int | float, lifetime)), tz=UTC
-                            ).isoformat()
-                    if normalized_field in _REFRESH_EXPIRY_KEYS and _is_number(value):
-                        if has_refresh_lifetime:
-                            parent[field] = int(
-                                (now + float(cast(int | float, refresh_lifetime)))
-                                * (1000 if value > 1e12 else 1)
-                            )
-                        elif has_refresh_expires_at:
-                            raw_refresh_exp = float(cast(int | float, refresh_expires_at))
-                            parent[field] = int(
-                                raw_refresh_exp
-                                * (1000 if value > 1e12 and raw_refresh_exp <= 1e12 else 1)
-                            )
+                for field, value in parent.items():
+                    parent[field] = deadlines.encode(
+                        field, value, rfc3339_field=refresh_spec.rfc3339_expiry_field
+                    )
         self._persist(native, json.loads(text), stamp)
         if rejected:
             # Field names only: values can be credentials.

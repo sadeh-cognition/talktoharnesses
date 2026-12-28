@@ -21,13 +21,7 @@ from tth_types.harness import HarnessMcpServer, WorkspaceGrant
 from tth_types.sandbox import SandboxPolicyRevision
 
 from talktoharnesses.domain.errors import SandboxReplacementDeferred
-from talktoharnesses.gateway.credentials import (
-    CredentialVault,
-    ExpiredLogin,
-    MissingLogin,
-    UnsupportedCredential,
-    atomic_json,
-)
+from talktoharnesses.gateway.credentials import atomic_json
 from talktoharnesses.gateway.routes import (
     GATEWAY_HOST,
     GATEWAY_PORT,
@@ -486,29 +480,7 @@ class IsolatedSandbox(SandboxManager):
             client = self._docker_client(kind)
             self._ensure_gateway_image(client, kind, auth_file)
             identity = ScopeIdentity.load_or_create(self.state / "identity.json")
-            if auth_file is None and not keys:
-                virtual_env: dict[str, str] = {}
-                virtual_auth: Any | None = None
-            else:
-                vault = CredentialVault(
-                    kind=kind,
-                    seed=identity.seed,
-                    auth_file=Path(auth_file) if auth_file else None,
-                    api_keys=keys,
-                )
-                try:
-                    virtual_env, virtual_auth = vault.snapshot()
-                except ExpiredLogin as exc:
-                    raise credentials.expired() from exc
-                except MissingLogin as exc:
-                    # The file is there, the kind's login in it is not: the fix is
-                    # the one for a host that never signed in.
-                    raise credentials.missing() from exc
-                except (OSError, ValueError, UnsupportedCredential) as exc:
-                    raise DomainError(
-                        ErrorCode.CREDENTIAL_PROXY_UNSUPPORTED,
-                        "The configured login cannot be proxied safely.",
-                    ) from exc
+            virtual_env, virtual_auth = credentials.admit(seed=identity.seed)
             network_name = self.layout.network
             try:
                 network = client.networks.get(network_name)

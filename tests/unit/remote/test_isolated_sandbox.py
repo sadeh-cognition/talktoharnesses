@@ -18,7 +18,7 @@ from tth_types.sandbox import LocalService, SandboxPolicy, SandboxPolicyRef, San
 from tth_types.split_api import SplitHealth
 
 from talktoharnesses.domain.errors import SandboxReplacementDeferred
-from talktoharnesses.gateway.credentials import ExpiredLogin, MissingLogin
+from talktoharnesses.gateway.credentials import MissingLogin
 from talktoharnesses.gateway.server import GatewayConfig
 from talktoharnesses.remote import custom_images, docker_ops
 from talktoharnesses.remote.host_paths import HostPathMap, HostPaths
@@ -823,28 +823,6 @@ def test_a_claude_login_file_needs_a_gateway_that_keeps_only_the_claude_login(
     # The host log names the file that was read; clients never see its path.
     assert error.message == f"{public} ({login})"
     assert isinstance(error.__cause__, MissingLogin)
-    client.containers.run.assert_not_called()
-
-    # An ended Claude login (cleared tokens + loginEnded) reports credential_expired
-    # instead of credential_proxy_unsupported.
-    login.write_text(
-        json.dumps(
-            {
-                "mcpOAuth": {},
-                "claudeAiOauth": {
-                    "accessToken": "",
-                    "refreshToken": "",
-                    "expiresAt": 0,
-                    "loginEnded": "time_limit",
-                },
-            }
-        )
-    )
-    with pytest.raises(DomainError) as expired:
-        manager._ensure_container(HarnessKind.CLAUDE, "control")
-    assert expired.value.code is ErrorCode.SANDBOX_UNAVAILABLE
-    assert expired.value.details["reason"] == "credential_expired"
-    assert isinstance(expired.value.__cause__, ExpiredLogin)
     client.containers.run.assert_not_called()
 
 

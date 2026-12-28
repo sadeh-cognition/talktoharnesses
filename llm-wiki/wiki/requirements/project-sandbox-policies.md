@@ -8,8 +8,8 @@ audiences:
 tags:
   - type/requirement
   - status/implemented
-last_verified: 2026-11-07
-verified_against_commit: 629ec4fcecc3970d405d6b8b4a5b78d205b108ec
+last_verified: 2026-12-28
+verified_against_commit: cacdccf56f18743337956a88e6d252af9248ab0b
 ---
 
 # Project sandbox policies
@@ -90,7 +90,9 @@ expected login file (relative to `$HOME` for API clients; the host log has the
 full path), its `TTH_SANDBOX_<KIND>_AUTH_FILE` variable and the API key
 variables; a configured login file that is gone fails with reason
 `auth_file_missing`, naming the variable (and, in the host log only, the
-path). Default logins are looked up on each preparation, never frozen at
+path). An expired login fails preparation with `credential_expired` unless
+an admitted API key takes over, under the same [local expiry policy](sign-in-to-providers.md#local-expiry)
+as credential status. Default logins are looked up on each preparation, never frozen at
 startup: one created after the proxy started is found, and one deleted
 falls back to an API key. Kinds listed in `TTH_SANDBOX_CREDENTIAL_OPTIONAL`
 (kind values or image slugs such as `prime-agent`; unset, OpenCode, whose

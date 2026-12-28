@@ -607,7 +607,6 @@ retry recovery, capacity failures, and duplicate completion delivery. See
 - Inspected baseline: `95f006ecec870bd6b22549fd96755f723776970e`.
 - Updated [Isolated Harness Runtimes](capabilities/isolated-harness-runtimes.md)
   and the deployment guide.
-
 ## Related
 
 - [Wiki index](index.md)
@@ -3538,3 +3537,7 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   (`conflicted_inputs`), `src/talktoharnesses/remote/sandbox_workspace.py`,
   `tests/unit/remote/test_workspace_runner.py`,
   `tests/unit/remote/test_sandbox_workspace.py`.
+
+## [2026-12-28] implement | Use the same credential expiry check for status and preparation
+
+[Provider status](requirements/sign-in-to-providers.md) and [sandbox preparation](requirements/project-sandbox-policies.md) now use the same local login admission rules. An expired login retains its credential source.

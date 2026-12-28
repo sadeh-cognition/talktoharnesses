@@ -169,7 +169,9 @@ Tuning environment:
   started is found without a restart, and after a logout an API key that is
   set takes over. A configured auth file (the variable set) that does not
   exist fails with reason `auth_file_missing`, naming the variable (the host
-  log adds the path), and is logged at startup.
+  log adds the path), and is logged at startup. An expired login fails sandbox
+  preparation with `credential_expired` unless an admitted API key takes over.
+  Credential status uses the same [local expiry policy](../llm-wiki/wiki/requirements/sign-in-to-providers.md#local-expiry).
 - `TTH_SANDBOX_CREDENTIAL_OPTIONAL`: comma-separated kinds (such as
   `opencode,muse`; kind values or the image slugs `credential_table` prints,
   so `prime-agent` and `prime_agent` both work) whose sandboxes start without

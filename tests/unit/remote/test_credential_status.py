@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+import base64
 import json
+import time
 from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
+from uuid import uuid4
 
+import pytest
 from tth_types.credentials import CredentialStatus
-from tth_types.enums import HarnessKind
+from tth_types.enums import ErrorCode, HarnessKind
+from tth_types.errors import DomainError
+from tth_types.public_messages import public_message
+from tth_types.sandbox import SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
 
 from talktoharnesses.remote.credential_status import credential_statuses
+from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
+from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import SandboxConfig
 
 _CODEX_LOGIN = {"tokens": {"access_token": "a", "refresh_token": "r", "account_id": "acct"}}
@@ -152,92 +163,93 @@ def test_unsupported_api_key_reports_api_key_source_with_or_without_auth_file(
     )
 
 
-def test_expired_and_ended_claude_logins_report_credential_expired(tmp_path: Path) -> None:
-    import time
+class _Admitted(Exception):
+    """Stop preparation at its first network operation after credential admission."""
 
-    now_ms = int(time.time() * 1000)
-    home = tmp_path / "home"
-    creds = home / ".claude" / ".credentials.json"
-    environ = {"HOME": str(home)}
 
-    # 1. Refresh token already expired, access token inside the 5-minute refresh window.
-    _write(
-        creds,
-        {
-            "claudeAiOauth": {
-                "accessToken": "still-present-access",
-                "refreshToken": "expired-refresh",
-                "expiresAt": now_ms + 60_000,
-                "refreshTokenExpiresAt": now_ms - 3_600_000,
+@pytest.mark.parametrize(
+    ("scenario", "use_key", "rejected"),
+    [
+        pytest.param("ended", False, True, id="ended"),
+        pytest.param("timestamp", False, True, id="timestamp-expired"),
+        pytest.param("jwt", False, True, id="access-only-jwt"),
+        pytest.param("refreshable", False, False, id="refreshable"),
+        pytest.param("timestamp", True, False, id="timestamp-expired-with-api-key"),
+        pytest.param("ended", True, False, id="ended-with-api-key"),
+    ],
+)
+def test_status_and_sandbox_start_agree_on_login_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, use_key: bool, rejected: bool
+) -> None:
+    now = int(time.time())
+    claims = base64.urlsafe_b64encode(json.dumps({"exp": now - 60}).encode()).decode().rstrip("=")
+    document = {
+        "ended": {"tokens": {"access_token": "", "loginEnded": "time_limit"}},
+        "timestamp": {"tokens": {"access_token": "a", "expiresAt": now - 60}},
+        "jwt": {"tokens": {"access_token": f"eyJhbGciOiJSUzI1NiJ9.{claims}.sig"}},
+        "refreshable": {
+            "tokens": {
+                "access_token": "a",
+                "expiresAt": now - 60,
+                "refresh_token": "r",
+                "refreshTokenExpiresAt": now + 3600,
             }
         },
-    )
-    claude = _statuses(environ)[HarnessKind.CLAUDE]
-    assert (claude.state, claude.source, claude.reason) == (
-        "unauthenticated",
-        None,
-        "credential_expired",
-    )
-    assert claude.message is not None and "expired" in claude.message
+    }[scenario]
+    path = _write(tmp_path / "configured.json", document)
+    environ = {"HOME": str(tmp_path), "TTH_SANDBOX_CODEX_AUTH_FILE": str(path)}
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    if use_key:
+        environ["OPENAI_API_KEY"] = "sk-test"
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
 
-    # With ANTHROPIC_API_KEY set, the sandbox uses the key instead of the expired login.
-    with_key = _statuses({**environ, "ANTHROPIC_API_KEY": "sk-ant"})[HarnessKind.CLAUDE]
-    assert (with_key.state, with_key.source, with_key.reason) == ("authenticated", "api_key", None)
+    reads = 0
+    read_text = Path.read_text
 
-    # 2. Access token still has hours left even though refresh token expired: still usable.
-    _write(
-        creds,
-        {
-            "claudeAiOauth": {
-                "accessToken": "still-valid-access",
-                "refreshToken": "expired-refresh",
-                "expiresAt": now_ms + 7_200_000,
-                "refreshTokenExpiresAt": now_ms - 3_600_000,
-            }
-        },
-    )
-    still_valid = _statuses(environ)[HarnessKind.CLAUDE]
-    assert (still_valid.state, still_valid.source, still_valid.reason) == (
-        "authenticated",
-        "host_login",
-        None,
-    )
+    def count_reads(self: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal reads
+        if self == path:
+            reads += 1
+        return read_text(self, *args, **kwargs)
 
-    # 3. Access token expired, but refresh token is not expired (still refreshable).
-    _write(
-        creds,
-        {
-            "claudeAiOauth": {
-                "accessToken": "old-access",
-                "refreshToken": "valid-refresh",
-                "expiresAt": now_ms - 60_000,
-                "refreshTokenExpiresAt": now_ms + 86_400_000,
-            }
-        },
-    )
-    refreshable = _statuses(environ)[HarnessKind.CLAUDE]
-    assert (refreshable.state, refreshable.source) == ("authenticated", "host_login")
+    monkeypatch.setattr(Path, "read_text", count_reads)
+    status = _statuses(environ)[HarnessKind.CODEX]
+    status_reads = reads
 
-    # 4. Host CLI cleared tokens and wrote loginEnded: "time_limit".
-    _write(
-        creds,
-        {
-            "mcpOAuth": {},
-            "claudeAiOauth": {
-                "accessToken": "",
-                "refreshToken": "",
-                "expiresAt": 0,
-                "refreshTokenExpiresAt": now_ms - 3_600_000,
-                "loginEnded": "time_limit",
-            },
-        },
+    config = SandboxConfig.from_env(environ)
+    manager = IsolatedSandbox(
+        config,
+        store=None,
+        revision=SandboxPolicyRevision(
+            ref=SandboxPolicyRef(id=uuid4(), revision=1),
+            policy=SandboxPolicy(project_root=str(tmp_path)),
+        ),
+        name="scope",
+        mount_plan=MountPlan.for_roots((str(tmp_path),), ()),
+        state_root=tmp_path / "private",
     )
-    ended = _statuses(environ)[HarnessKind.CLAUDE]
-    assert (ended.state, ended.source, ended.reason) == (
-        "unauthenticated",
-        None,
-        "credential_expired",
-    )
-    # API key fallback still works when Claude's login has ended.
-    ended_with_key = _statuses({**environ, "ANTHROPIC_API_KEY": "sk-ant"})[HarnessKind.CLAUDE]
-    assert (ended_with_key.state, ended_with_key.source) == ("authenticated", "api_key")
+    client = Mock()
+    monkeypatch.setattr(manager, "_docker_client", Mock(return_value=client))
+    monkeypatch.setattr(manager, "_ensure_gateway_image", Mock())
+    client.networks.get.side_effect = _Admitted
+    if rejected:
+        with pytest.raises(DomainError) as refused:
+            manager._ensure_container(HarnessKind.CODEX, "control")
+        assert (status.state, status.source, status.reason) == (
+            "unknown",
+            "configured_file",
+            "credential_expired",
+        )
+        failure = refused.value
+        assert failure.code == ErrorCode.SANDBOX_UNAVAILABLE
+        assert failure.details["reason"] == status.reason
+        assert public_message(failure.code, details=failure.details) == status.message
+        client.networks.get.assert_not_called()
+    else:
+        source = "api_key" if use_key else "configured_file"
+        assert (status.state, status.source, status.reason) == ("authenticated", source, None)
+        with pytest.raises(_Admitted):
+            manager._ensure_container(HarnessKind.CODEX, "control")
+    assert status_reads == 1
+    assert reads - status_reads == 1

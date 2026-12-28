@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/http
   - status/partially-implemented
-last_verified: 2026-12-10
-verified_against_commit: 53bc6bf7b04421ee2977bd838170d3c21ef0fc15
+last_verified: 2026-12-28
+verified_against_commit: cacdccf56f18743337956a88e6d252af9248ab0b
 sources:
   - raw/engineering/adr-0010-provider-login.md
   - raw/engineering/provider-login-flows.md
@@ -39,16 +39,15 @@ still never enters an agent sandbox
 
 - `state`: `authenticated` when the kind has a credential its sandboxes can
   use; `unauthenticated` when it has none, or a configured login file is gone;
-  `unknown` when a login is there that the gateway cannot use (an unreadable
-  file, or a form it does not support). TalkToHarnesses reads the credential
-  and does not ask the provider whether it is still valid.
+  `unknown` when the resolved credential cannot be used, including an
+  expired login, an unreadable file or an unsupported format.
 - `source`: `api_key`, `configured_file` (`TTH_SANDBOX_<KIND>_AUTH_FILE`),
   `managed_login` (a login made through a sign-in) or `host_login` (the kind's
-  login under `$HOME`). An API key that is set is named over a login, as
-  sandboxes use it.
-- `reason` (`credential_missing`, `auth_file_missing`, `unsupported_login`) and
-  `message`, for a kind that is not `authenticated`. The message is the one a
-  failed sandbox preparation gives and names the fixes.
+  login under `$HOME`). An expired login keeps its source. A valid API key
+  takes precedence over a login.
+- `reason` (`credential_missing`, `credential_expired`, `auth_file_missing`,
+  `unsupported_login`) and `message`, for a kind that is not `authenticated`.
+  The message gives the same guidance as a failed sandbox preparation.
 - `required`: false for a kind whose sandboxes start without a credential
   (`TTH_SANDBOX_CREDENTIAL_OPTIONAL`, OpenCode by default).
 - `login_file` (relative to the home directory) and `api_key_variables`.
@@ -57,10 +56,25 @@ still never enters an agent sandbox
   kind's login file.
 - `has_managed_login`: whether a managed login is kept, in use or not.
 
-A status never carries a secret or an absolute host path. The read validates
-each login file the way a sandbox's gateway does and starts no container. Any
-authenticated user may read it, and the answer is the same for every user. A
-service composed without the sandbox layer answers with an empty list.
+A status never carries a secret or an absolute host path. Any authenticated
+user may read it, and the answer is the same for every user. A service composed
+without the sandbox layer answers with an empty list.
+
+#### Local expiry
+
+Status and sandbox preparation use the same host-side check. Each reads the
+selected login file once and uses only local information, without asking the
+provider. A cleared login with an ended marker is expired. A live refresh token
+keeps a login usable even after its access deadline. With no refresh token,
+access expires at the stored deadline or the JWT's expiry claim when no file
+deadline is available. If refresh has already expired, access must have more
+than five minutes left when its deadline is known. A multi-provider file is
+expired only when every login in it has expired.
+
+An admitted API key takes over from an ended or timestamp-expired login. Without
+a key, preparation fails with `credential_expired` and the status reports
+`unknown` with the login's source. A running gateway still uses its normal
+per-request credential read, which applies no timestamp cutoff.
 
 ### Sign-in flows
 
@@ -218,6 +232,10 @@ The official client has `list_credentials`, `start_login`, `list_logins`,
 - `tth-<kind>/tests/test_login.py` and `tth-<kind>/tests/test_login_cli.py`
   in every split package
 - `tests/unit/remote/test_credential_status.py`
+  (`test_status_and_sandbox_start_agree_on_login_admission`)
+- `tests/unit/gateway/test_credentials.py` covers local token deadlines and refresh writes.
+- `tests/unit/gateway/test_gateway_http.py`
+  (`test_running_gateway_admits_access_inside_the_refresh_window`)
 - `tests/unit/remote/test_managed_logins.py`
 - `tests/unit/remote/test_login_containers.py` (against a stand-in for the
   Docker daemon)
