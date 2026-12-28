@@ -79,9 +79,10 @@ def _jwt_expiry(value: str) -> float | None:
 
 @dataclass(frozen=True, slots=True)
 class LoginExpiry:
+    """A login with a token or an ended marker. Without tokens, it has ended."""
+
     has_access: bool
     has_refresh: bool
-    ended: bool
     access_expires_at: float | None
     refresh_expires_at: float | None
 
@@ -89,12 +90,8 @@ class LoginExpiry:
     def has_tokens(self) -> bool:
         return self.has_access or self.has_refresh
 
-    @property
-    def ended_without_tokens(self) -> bool:
-        return self.ended and not self.has_tokens
-
     def is_expired(self, now: float) -> bool:
-        if self.ended_without_tokens:
+        if not self.has_tokens:
             return True
         skew = 0
         if self.has_refresh:
@@ -139,7 +136,6 @@ def login_entries(value: Any) -> Iterator[LoginExpiry]:
         yield LoginExpiry(
             has_access,
             has_refresh,
-            ended,
             access_expiry if access_expiry is not None else jwt_expiry,
             refresh_expiry,
         )
@@ -154,12 +150,12 @@ ExpiryRule = Callable[[LoginExpiry], bool]
 def classify_login(
     roots: Iterable[Any], *, is_expired: ExpiryRule
 ) -> Literal["usable", "missing", "expired"]:
-    entries = [entry for root in roots for entry in login_entries(root)]
-    if entries and all(is_expired(entry) for entry in entries):
-        return "expired"
-    if any(entry.has_tokens for entry in entries):
-        return "usable"
-    return "missing"
+    outcome: Literal["missing", "expired"] = "missing"
+    for entry in (entry for root in roots for entry in login_entries(root)):
+        if not is_expired(entry):
+            return "usable"
+        outcome = "expired"
+    return outcome
 
 
 @dataclass(frozen=True, slots=True)

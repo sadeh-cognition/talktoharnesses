@@ -3555,3 +3555,8 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 admission code and documents expiry for optional kinds. The
 [sandbox policy page](requirements/project-sandbox-policies.md) distinguishes
 credential presence from admission.
+
+## [2026-12-29] repair | Apply Prime Agent login requirements to host credential status
+
+The [provider sign-in requirement](requirements/sign-in-to-providers.md)
+covers Prime Agent with no login file and points to the host admission tests.

@@ -30,6 +30,7 @@ from tth_types.errors import DomainError
 from tth_types.sandbox import SandboxStatus
 
 from talktoharnesses.domain.errors import SandboxReplacementDeferred
+from talktoharnesses.gateway.credentials import KIND_CREDENTIAL_SPECS
 from talktoharnesses.remote import docker_ops, sandbox_auth, sandbox_rtk, sandbox_workspace
 from talktoharnesses.remote.container_spec import BindMountSpec as BindMountSpec
 from talktoharnesses.remote.container_spec import ContainerSpec as ContainerSpec
@@ -252,15 +253,20 @@ class SandboxConfig(BaseModel):
         )
 
     def host_credentials(self, kind: HarnessKind, environ: Mapping[str, str]) -> HostCredentials:
-        """``kind``'s credential sources: its auth file and the passthrough API keys
-        ``environ`` sets (``HOME`` there locates the default login).
+        """``kind``'s auth file and, where supported, its passthrough API keys.
+
+        ``HOME`` in ``environ`` locates the default login.
 
         A blank variable is no credential: Compose files pass optional keys as
         ``KEY: ${KEY:-}``, and a blank API key would replace the host login.
         """
-        names = tuple(
-            name for name in self.env_passthrough.get(kind, ()) if name != SPLIT_ADAPTER_FACTORY_ENV
-        )
+        names = ()
+        if KIND_CREDENTIAL_SPECS[kind].api_key_without_login:
+            names = tuple(
+                name
+                for name in self.env_passthrough.get(kind, ())
+                if name != SPLIT_ADAPTER_FACTORY_ENV
+            )
         spec = sandbox_auth.AUTH_FILE_DEFAULTS.get(kind)
         return HostCredentials(
             kind=kind,

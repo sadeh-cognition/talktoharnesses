@@ -302,8 +302,31 @@ def test_optional_kind_refuses_a_present_expired_login(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("kind", "variable"),
+    [
+        (HarnessKind.CLAUDE, "ANTHROPIC_API_KEY"),
+        (HarnessKind.CODEX, "OPENAI_API_KEY"),
+        (HarnessKind.OPENCODE, "OPENAI_API_KEY"),
+    ],
+)
+def test_standalone_api_key_is_admitted(tmp_path: Path, kind: HarnessKind, variable: str) -> None:
+    environ = {
+        "HOME": str(tmp_path),
+        f"TTH_SANDBOX_ENV_{kind.value.upper()}": variable,
+        variable: "key",
+    }
+    status = _statuses(environ)[kind]
+    assert (status.state, status.source, status.reason) == ("authenticated", "api_key", None)
+    credentials = SandboxConfig.from_env(environ).host_credentials(kind, environ)
+    virtual_env, document = credentials.admit(seed="test")
+    assert set(virtual_env) == {variable}
+    assert document is None
+
+
+@pytest.mark.parametrize(
     ("document", "state", "source", "reason"),
     [
+        pytest.param(None, "unauthenticated", None, "credential_missing", id="no-file"),
         pytest.param(
             {"anthropic": {"type": "oauth", "access": "old", "expires": _PAST}},
             "unknown",
@@ -318,23 +341,54 @@ def test_optional_kind_refuses_a_present_expired_login(tmp_path: Path) -> None:
             "credential_missing",
             id="missing-entry",
         ),
+        pytest.param(
+            {"ANTHROPIC_API_KEY": "key"},
+            "unauthenticated",
+            None,
+            "credential_missing",
+            id="bare-top-level-key",
+        ),
+        pytest.param(
+            {"prime-inference": {"type": "api_key", "key": "file-key"}},
+            "authenticated",
+            "host_login",
+            None,
+            id="usable",
+        ),
     ],
 )
-def test_prime_agent_key_cannot_replace_a_rejected_login_file(
-    tmp_path: Path, document: dict[str, Any], state: str, source: str | None, reason: str
+def test_prime_agent_credentials_come_from_its_login_file(
+    tmp_path: Path,
+    document: dict[str, Any] | None,
+    state: str,
+    source: str | None,
+    reason: str | None,
 ) -> None:
-    _write(tmp_path / ".prime/agent/auth.json", document)
+    if document is not None:
+        _write(tmp_path / ".prime/agent/auth.json", document)
     environ = {
         "HOME": str(tmp_path),
+        "TTH_LOGIN_DIR": str(tmp_path / "managed"),
         "TTH_SANDBOX_ENV_PRIME_AGENT": "PRIME_API_KEY",
         "PRIME_API_KEY": "key",
     }
     kind = HarnessKind.PRIME_AGENT
     status = _statuses(environ)[kind]
     assert (status.state, status.source, status.reason) == (state, source, reason)
+    assert status.api_key_variables == ()
+    assert status.can_sign_in
+    credentials = SandboxConfig.from_env(environ).host_credentials(kind, environ)
+    if reason is None:
+        virtual_env, virtual_login = credentials.admit(seed="test")
+        assert virtual_env == {}
+        assert virtual_login is not None
+        return
+
     with pytest.raises(CredentialAdmissionError) as refused:
-        SandboxConfig.from_env(environ).host_credentials(kind, environ).admit(seed="test")
+        credentials.admit(seed="test")
     assert (refused.value.source, refused.value.reason) == (source, reason)
+    assert status.message == refused.value.public_message
+    assert "PRIME_API_KEY" not in refused.value.public_message
 
 
 def test_optional_kind_refuses_a_file_without_its_own_login(tmp_path: Path) -> None:

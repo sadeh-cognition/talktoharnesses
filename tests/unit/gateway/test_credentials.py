@@ -46,32 +46,26 @@ def test_cleared_claude_login(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "entry",
-    [
-        pytest.param({**_CLOSED_CLAUDE, "idToken": "id-only"}, id="cleared"),
-        pytest.param({**_CLOSED_CLAUDE, "loginEnded": "time_limit"}, id="ended"),
-        pytest.param({"accessToken": "a", "expiresAt": _NOW - 60}, id="expired"),
-    ],
-)
-def test_rejected_claude_login_leaves_only_the_api_key(
-    tmp_path: Path, entry: dict[str, Any]
-) -> None:
-    path = tmp_path / "auth.json"
-    atomic_json(path, {"claudeAiOauth": entry})
-    vault = CredentialVault(
-        kind=HarnessKind.CLAUDE,
-        seed="scope",
-        auth_file=path,
-        api_keys={"ANTHROPIC_API_KEY": "real-key"},
-    )
-    env, document = vault.admit(now=_NOW)
-    assert document is None and list(env) == ["ANTHROPIC_API_KEY"]
-    assert set(vault._handles) == set(env.values())
-
-
-@pytest.mark.parametrize(
     ("kind", "document", "key"),
     [
+        pytest.param(
+            HarnessKind.CLAUDE,
+            {"claudeAiOauth": {**_CLOSED_CLAUDE, "idToken": "id-only"}},
+            "ANTHROPIC_API_KEY",
+            id="claude-cleared",
+        ),
+        pytest.param(
+            HarnessKind.CLAUDE,
+            {"claudeAiOauth": {**_CLOSED_CLAUDE, "loginEnded": "time_limit"}},
+            "ANTHROPIC_API_KEY",
+            id="claude-ended",
+        ),
+        pytest.param(
+            HarnessKind.CLAUDE,
+            {"claudeAiOauth": {"accessToken": "a", "expiresAt": _NOW - 60}},
+            "ANTHROPIC_API_KEY",
+            id="claude-expired",
+        ),
         pytest.param(
             HarnessKind.CODEX,
             {"tokens": {"loginEnded": "time_limit"}},
@@ -168,7 +162,7 @@ def test_failed_read_keeps_handles_from_the_last_good_read(tmp_path: Path) -> No
 def test_login_expiry_uses_refresh_skew(
     access_lifetime: int, refresh_lifetime: int, expired: bool
 ) -> None:
-    login = LoginExpiry(True, True, False, _NOW + access_lifetime, _NOW + refresh_lifetime)
+    login = LoginExpiry(True, True, _NOW + access_lifetime, _NOW + refresh_lifetime)
     assert login.is_expired(_NOW) is expired
 
 

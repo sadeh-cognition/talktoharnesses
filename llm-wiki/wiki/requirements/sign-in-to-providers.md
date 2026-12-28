@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/http
   - status/partially-implemented
-last_verified: 2026-12-28
-verified_against_commit: cacdccf56f18743337956a88e6d252af9248ab0b
+last_verified: 2026-12-29
+verified_against_commit: 8b9167bffbfd3cf063bc5e43e365f13caf462b1f
 sources:
   - raw/engineering/adr-0010-provider-login.md
   - raw/engineering/provider-login-flows.md
@@ -78,9 +78,10 @@ expired only when every login in it has expired.
 
 For kinds that can use a standalone API key, an admitted key is used over a
 usable login and can take over when a resolved file lacks a login or its login
-has ended or expired. Prime Agent reads its key from its login file, so a
-passthrough key cannot replace a missing or expired login in that file. When
-no key can take over from an expired login, preparation fails with
+has ended or expired. Prime Agent reads its key from its login file. A
+passthrough API key alone never admits Prime Agent, whether the file is absent
+or contains a missing or expired login. When no key can take over from an
+expired login, preparation fails with
 `credential_expired` and status reports `unknown` with the login's source.
 Unreadable files and unsupported formats block preparation even with a valid key.
 
@@ -255,9 +256,10 @@ The official client has `list_credentials`, `start_login`, `list_logins`,
   (`test_status_and_sandbox_start_agree_on_login_admission`,
   `test_optional_kind_refuses_a_present_expired_login`,
   `test_optional_kind_refuses_a_file_without_its_own_login`,
-  `test_prime_agent_key_cannot_replace_a_rejected_login_file`)
+  `test_prime_agent_credentials_come_from_its_login_file`,
+  `test_standalone_api_key_is_admitted`)
 - `tests/unit/remote/test_isolated_sandbox.py`
-  (`test_preparation_refuses_expired_login_before_building_images`,
+  (`test_prerequisites_fail_before_any_image_build_or_container`,
   `test_preparation_rechecks_login_after_building_the_image`)
 - `tests/unit/gateway/test_credentials.py` covers local token deadlines and refresh writes.
 - `tests/unit/gateway/test_gateway_http.py`

@@ -366,6 +366,7 @@ class CredentialVault:
         """
         shared = self._spec.shared_file
         selected = self._own_entries(native)
+        # Judge shared entries individually so a bare top-level string cannot count as a login.
         roots = selected.values() if shared is not None else (selected,)
         outcome = classify_login(roots, is_expired=is_expired)
 
@@ -406,7 +407,7 @@ class CredentialVault:
         finds where to persist its rotated tokens. The caller is refused all
         the same, by the raise.
         """
-        return self._snapshot(is_expired=lambda login: login.ended_without_tokens)
+        return self._snapshot(is_expired=lambda login: not login.has_tokens)
 
     def admit(self, *, now: float | None = None) -> tuple[dict[str, str], Any | None]:
         """Seed a new sandbox only if its local credential can still be used."""

@@ -727,30 +727,6 @@ def _credential_scope(tmp_path: Path, config: SandboxConfig) -> IsolatedSandbox:
     )
 
 
-async def test_preparation_refuses_expired_login_before_building_images(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = tmp_path / "codex.json"
-    path.write_text('{"tokens": {"access_token": "old", "expiresAt": 1577836800}}')
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    config = SandboxConfig(auth_files={HarnessKind.CODEX: str(path)})
-    manager = _credential_scope(tmp_path, config)
-    build = Mock()
-    gateway_image = Mock()
-    monkeypatch.setattr(manager, "_docker_client", _unreachable_docker)
-    monkeypatch.setattr(manager, "_ensure_image", build)
-    monkeypatch.setattr(manager, "_ensure_gateway_image", gateway_image)
-
-    with pytest.raises(DomainError) as refused:
-        await manager._start_container(HarnessKind.CODEX, "control")
-
-    assert refused.value.code is ErrorCode.SANDBOX_UNAVAILABLE
-    assert refused.value.details["reason"] == "credential_expired"
-    build.assert_not_called()
-    gateway_image.assert_not_called()
-
-
 @pytest.mark.parametrize("reason", ["auth_file_missing", "credential_expired"])
 async def test_preparation_rechecks_login_after_building_the_image(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
@@ -1037,37 +1013,68 @@ def test_missing_gateway_network_is_reported(tmp_path: Path) -> None:
     )
 
 
-@pytest.mark.parametrize("problem", ["credential_missing", "gateway_network_missing"])
+@pytest.fixture
+def codex_home(tmp_path: Path, login_document: dict[str, Any] | None) -> Path:
+    home = tmp_path / "home"
+    if login_document is not None:
+        auth = home / ".codex" / "auth.json"
+        auth.parent.mkdir(parents=True)
+        auth.write_text(json.dumps(login_document))
+    return home
+
+
+@pytest.mark.parametrize(
+    ("login_document", "gateway_network", "problem"),
+    [
+        pytest.param(None, None, "credential_missing", id="credential_missing"),
+        pytest.param(
+            {"tokens": {"access_token": "old", "expiresAt": 1577836800}},
+            None,
+            "credential_expired",
+            id="credential_expired",
+        ),
+        pytest.param(
+            {"tokens": {"access_token": "real-secret"}},
+            "tth-absent",
+            "gateway_network_missing",
+            id="gateway_network_missing",
+        ),
+    ],
+)
 async def test_prerequisites_fail_before_any_image_build_or_container(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    codex_home: Path,
+    gateway_network: str | None,
+    problem: str,
 ) -> None:
     """A missing image would otherwise be built first, for up to the build timeout."""
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(codex_home))
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    auth = tmp_path / "auth.json"
-    auth.write_text('{"tokens":{"access_token":"real-secret"}}')
-    missing_credential = problem == "credential_missing"
     manager = _credential_scope(
         tmp_path,
         SandboxConfig(
             env_passthrough={HarnessKind.CODEX: ("OPENAI_API_KEY",)},
-            auth_files={} if missing_credential else {HarnessKind.CODEX: str(auth)},
-            gateway_network=None if missing_credential else "tth-absent",
+            gateway_network=gateway_network,
         ),
     )
     client: Any = Mock()
     client.networks.get.side_effect = NotFound("tth-absent")
-    monkeypatch.setattr(manager, "_docker_client", _returning(client))
-
-    def no_build(kind: HarnessKind) -> None:
-        raise AssertionError(f"no image build for {kind} before the prerequisites hold")
-
-    monkeypatch.setattr(manager, "_ensure_image", no_build)
+    docker_client = Mock(return_value=client)
+    build = Mock()
+    gateway_image = Mock()
+    monkeypatch.setattr(manager, "_docker_client", docker_client)
+    monkeypatch.setattr(manager, "_ensure_image", build)
+    monkeypatch.setattr(manager, "_ensure_gateway_image", gateway_image)
 
     with pytest.raises(DomainError) as excinfo:
         await manager._start_container(HarnessKind.CODEX, "control")
 
+    assert excinfo.value.code is ErrorCode.SANDBOX_UNAVAILABLE
     assert excinfo.value.details["reason"] == problem
+    build.assert_not_called()
+    gateway_image.assert_not_called()
+    assert docker_client.called == (gateway_network is not None)
     client.containers.run.assert_not_called()
     client.containers.create.assert_not_called()
     client.networks.create.assert_not_called()
