@@ -15,14 +15,13 @@ from tth_types.credentials import (
     CredentialState,
     CredentialStatus,
 )
-from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
-from tth_types.public_messages import public_message
+from tth_types.enums import HarnessKind
 
 from talktoharnesses.remote.provider_configs import list_provider_statuses
 from talktoharnesses.remote.sandbox import SandboxConfig
 from talktoharnesses.remote.sandbox_auth import (
     AUTH_FILE_DEFAULTS,
+    CredentialAdmissionError,
     unsandboxed_credential_environ,
 )
 
@@ -59,26 +58,22 @@ def _status(
     has_managed_login = managed is not None and managed.exists(kind)
     state: CredentialState
     reason: CredentialReason | None = None
-    source: CredentialSource | None
     message: str | None = None
-    resolved = credentials.resolved_auth_file
+    source = credentials.source
     try:
         credentials.admit(seed="")
-        if resolved is None and not credentials.api_keys:
-            # Optional credentials allow start, but still report having no login.
-            raise credentials.missing()
-    except DomainError as problem:
-        reason = problem.details["reason"]
-        message = public_message(problem.code, details=problem.details)
-        if problem.code == ErrorCode.CREDENTIAL_PROXY_UNSUPPORTED:
-            state, source = "unknown", problem.details["source"]
-        elif reason == "credential_expired" and resolved is not None:
-            state, source = "unknown", resolved.source
-        else:
-            state, source = "unauthenticated", None
+    except CredentialAdmissionError as problem:
+        source = problem.source
+        state = "unauthenticated" if source is None else "unknown"
+        reason, message = problem.reason, problem.public_message
     else:
-        state = "authenticated"
-        source = "api_key" if credentials.api_keys else resolved.source if resolved else None
+        if source is None:
+            # Optional credentials allow preparation while still reporting signed out.
+            state = "unauthenticated"
+            missing = credentials.missing()
+            reason, message = missing.reason, missing.public_message
+        else:
+            state = "authenticated"
     return CredentialStatus(
         kind=kind,
         state=state,

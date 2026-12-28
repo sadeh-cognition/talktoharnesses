@@ -177,8 +177,10 @@ Tuning environment:
   so `prime-agent` and `prime_agent` both work) whose sandboxes start without
   any host credential, for a free model or a provider the project configures
   itself. Unset, it is `opencode`, whose free models need none; set it, even
-  blank, to change that. A configured auth file that does not exist still
-  fails. An unknown kind fails startup. Installers read these
+  blank, to change that. A missing configured auth file still blocks
+  preparation, and a present login is subject to the
+  [local expiry policy](../llm-wiki/wiki/requirements/sign-in-to-providers.md#local-expiry).
+  An unknown kind fails startup. Installers read these
   defaults from `python -m talktoharnesses.remote.credential_table`, one
   `kind|auth file variable|login under $HOME|API key variables` line per kind,
   which runs in the proxy image without Django settings.

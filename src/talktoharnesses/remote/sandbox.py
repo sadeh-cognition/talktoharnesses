@@ -408,9 +408,10 @@ def harness_kind(name: str, variable: str) -> HarnessKind:
 def credentialed_kinds(
     environ: Mapping[str, str], *, ignore_sandbox_auth_overrides: bool = False
 ) -> list[HarnessKind]:
-    """The kinds whose sandboxes can start under ``environ``, in :class:`HarnessKind`
-    order: they find a usable provider credential (``HOME`` there locates the
-    default logins), or ``TTH_SANDBOX_CREDENTIAL_OPTIONAL`` lets them start without.
+    """Kinds that pass the credential presence check, in :class:`HarnessKind` order.
+
+    This checks for a credential under ``environ`` or permission to run without one.
+    It does not read login files or assess whether the credentials are usable.
 
     With ``ignore_sandbox_auth_overrides=True``, evaluates unsandboxed host
     credentials (ignoring Docker ``ManagedLogins`` and

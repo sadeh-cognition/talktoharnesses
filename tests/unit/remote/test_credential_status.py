@@ -2,23 +2,22 @@ from __future__ import annotations
 
 import base64
 import json
-import time
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
-from uuid import uuid4
 
 import pytest
-from tth_types.credentials import CredentialStatus
+from tth_types.credentials import (
+    CredentialReason,
+    CredentialSource,
+    CredentialState,
+    CredentialStatus,
+)
 from tth_types.enums import ErrorCode, HarnessKind
-from tth_types.errors import DomainError
 from tth_types.public_messages import public_message
-from tth_types.sandbox import SandboxPolicy, SandboxPolicyRef, SandboxPolicyRevision
 
 from talktoharnesses.remote.credential_status import credential_statuses
-from talktoharnesses.remote.isolated_sandbox import IsolatedSandbox
-from talktoharnesses.remote.mount_plan import MountPlan
 from talktoharnesses.remote.sandbox import SandboxConfig
+from talktoharnesses.remote.sandbox_auth import CredentialAdmissionError
 
 _CODEX_LOGIN = {"tokens": {"access_token": "a", "refresh_token": "r", "account_id": "acct"}}
 
@@ -163,93 +162,129 @@ def test_unsupported_api_key_reports_api_key_source_with_or_without_auth_file(
     )
 
 
-class _Admitted(Exception):
-    """Stop preparation at its first network operation after credential admission."""
+_PAST = 1_577_836_800
+_EXPIRED_CLAIMS = base64.urlsafe_b64encode(json.dumps({"exp": _PAST}).encode()).decode().rstrip("=")
+_ENDED = {"tokens": {"access_token": "", "loginEnded": "time_limit"}}
+_EXPIRED = {"tokens": {"access_token": "a", "expiresAt": _PAST}}
+_REJECTED = ("unknown", "configured_file", "credential_expired", ErrorCode.SANDBOX_UNAVAILABLE)
+_WITH_API_KEY = ("authenticated", "api_key", None, None)
 
 
 @pytest.mark.parametrize(
-    ("scenario", "use_key", "rejected"),
+    ("document", "api_keys", "expected"),
     [
-        pytest.param("ended", False, True, id="ended"),
-        pytest.param("timestamp", False, True, id="timestamp-expired"),
-        pytest.param("jwt", False, True, id="access-only-jwt"),
-        pytest.param("refreshable", False, False, id="refreshable"),
-        pytest.param("timestamp", True, False, id="timestamp-expired-with-api-key"),
-        pytest.param("ended", True, False, id="ended-with-api-key"),
+        pytest.param(_ENDED, {}, _REJECTED, id="ended"),
+        pytest.param(_EXPIRED, {}, _REJECTED, id="timestamp-expired"),
+        pytest.param(
+            {"tokens": {"access_token": f"eyJhbGciOiJSUzI1NiJ9.{_EXPIRED_CLAIMS}.sig"}},
+            {},
+            _REJECTED,
+            id="access-only-jwt",
+        ),
+        pytest.param(
+            {"tokens": {"access_token": "a", "expiresAt": _PAST, "refresh_token": "r"}},
+            {},
+            ("authenticated", "configured_file", None, None),
+            id="refreshable",
+        ),
+        pytest.param(_EXPIRED, {"OPENAI_API_KEY": "key"}, _WITH_API_KEY, id="expired-with-api-key"),
+        pytest.param(_ENDED, {"OPENAI_API_KEY": "key"}, _WITH_API_KEY, id="ended-with-api-key"),
     ],
 )
 def test_status_and_sandbox_start_agree_on_login_admission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, use_key: bool, rejected: bool
+    tmp_path: Path,
+    document: dict[str, Any],
+    api_keys: dict[str, str],
+    expected: tuple[
+        CredentialState, CredentialSource | None, CredentialReason | None, ErrorCode | None
+    ],
 ) -> None:
-    now = int(time.time())
-    claims = base64.urlsafe_b64encode(json.dumps({"exp": now - 60}).encode()).decode().rstrip("=")
-    document = {
-        "ended": {"tokens": {"access_token": "", "loginEnded": "time_limit"}},
-        "timestamp": {"tokens": {"access_token": "a", "expiresAt": now - 60}},
-        "jwt": {"tokens": {"access_token": f"eyJhbGciOiJSUzI1NiJ9.{claims}.sig"}},
-        "refreshable": {
-            "tokens": {
-                "access_token": "a",
-                "expiresAt": now - 60,
-                "refresh_token": "r",
-                "refreshTokenExpiresAt": now + 3600,
-            }
-        },
-    }[scenario]
     path = _write(tmp_path / "configured.json", document)
-    environ = {"HOME": str(tmp_path), "TTH_SANDBOX_CODEX_AUTH_FILE": str(path)}
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    if use_key:
-        environ["OPENAI_API_KEY"] = "sk-test"
-    for name, value in environ.items():
-        monkeypatch.setenv(name, value)
+    environ = {"HOME": str(tmp_path), "TTH_SANDBOX_CODEX_AUTH_FILE": str(path), **api_keys}
+    kind = HarnessKind.CODEX
+    status = _statuses(environ)[kind]
+    credentials = SandboxConfig.from_env(environ).host_credentials(kind, environ)
 
-    reads = 0
-    read_text = Path.read_text
+    try:
+        credentials.admit(seed="test")
+    except CredentialAdmissionError as error:
+        admitted = ("unknown" if error.source else "unauthenticated", error.source, error.reason)
+        code, message = error.code, error.public_message
+    else:
+        admitted = ("authenticated", credentials.source, None)
+        code = message = None
+    assert (status.state, status.source, status.reason) == admitted == expected[:3]
+    assert (code, message) == (expected[3], status.message)
+
+
+def test_each_admission_decision_reads_the_login_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write(tmp_path / "configured.json", _CODEX_LOGIN)
+    environ = {"HOME": str(tmp_path), "TTH_SANDBOX_CODEX_AUTH_FILE": str(path)}
+    config = SandboxConfig.from_env(environ)
+    original_read = Path.read_text
+    reads = []
 
     def count_reads(self: Path, *args: Any, **kwargs: Any) -> str:
-        nonlocal reads
         if self == path:
-            reads += 1
-        return read_text(self, *args, **kwargs)
+            reads.append(self)
+        return original_read(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", count_reads)
-    status = _statuses(environ)[HarnessKind.CODEX]
-    status_reads = reads
+    _statuses(environ)
+    assert reads == [path]
+    reads.clear()
+    config.host_credentials(HarnessKind.CODEX, environ).admit(seed="test")
+    assert reads == [path]
 
-    config = SandboxConfig.from_env(environ)
-    manager = IsolatedSandbox(
-        config,
-        store=None,
-        revision=SandboxPolicyRevision(
-            ref=SandboxPolicyRef(id=uuid4(), revision=1),
-            policy=SandboxPolicy(project_root=str(tmp_path)),
-        ),
-        name="scope",
-        mount_plan=MountPlan.for_roots((str(tmp_path),), ()),
-        state_root=tmp_path / "private",
-    )
-    client = Mock()
-    monkeypatch.setattr(manager, "_docker_client", Mock(return_value=client))
-    monkeypatch.setattr(manager, "_ensure_gateway_image", Mock())
-    client.networks.get.side_effect = _Admitted
-    if rejected:
-        with pytest.raises(DomainError) as refused:
-            manager._ensure_container(HarnessKind.CODEX, "control")
-        assert (status.state, status.source, status.reason) == (
-            "unknown",
+
+@pytest.mark.parametrize(
+    ("source", "relative_path", "fix"),
+    [
+        ("host_login", ".codex/auth.json", "sign in again so that ~/.codex/auth.json is updated"),
+        (
             "configured_file",
-            "credential_expired",
-        )
-        failure = refused.value
-        assert failure.code == ErrorCode.SANDBOX_UNAVAILABLE
-        assert failure.details["reason"] == status.reason
-        assert public_message(failure.code, details=failure.details) == status.message
-        client.networks.get.assert_not_called()
-    else:
-        source = "api_key" if use_key else "configured_file"
-        assert (status.state, status.source, status.reason) == ("authenticated", source, None)
-        with pytest.raises(_Admitted):
-            manager._ensure_container(HarnessKind.CODEX, "control")
-    assert status_reads == 1
-    assert reads - status_reads == 1
+            "configured.json",
+            "update the credential file that TTH_SANDBOX_CODEX_AUTH_FILE names",
+        ),
+        ("managed_login", "managed/codex/auth.json", "sign in again through TalkToHarnesses"),
+    ],
+)
+def test_expired_login_guidance_follows_its_source(
+    tmp_path: Path, source: str, relative_path: str, fix: str
+) -> None:
+    _write(tmp_path / ".codex" / "auth.json", _CODEX_LOGIN)
+    path = _write(tmp_path / relative_path, _EXPIRED)
+    environ = {"HOME": str(tmp_path), "TTH_LOGIN_DIR": str(tmp_path / "managed")}
+    if source == "configured_file":
+        environ["TTH_SANDBOX_CODEX_AUTH_FILE"] = str(path)
+    kind = HarnessKind.CODEX
+    status = _statuses(environ)[kind]
+    assert (status.state, status.source, status.reason) == ("unknown", source, "credential_expired")
+    assert status.message is not None and fix in status.message
+    assert str(tmp_path) not in status.message
+    credentials = SandboxConfig.from_env(environ).host_credentials(kind, environ)
+    with pytest.raises(CredentialAdmissionError) as refused:
+        credentials.admit(seed="test")
+    assert public_message(refused.value.code, details=refused.value.details) == status.message
+
+
+def test_optional_kind_refuses_a_present_expired_login(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path / ".local/share/opencode/auth.json",
+        {"openai": {"type": "oauth", "access": "stale", "expires": _PAST}},
+    )
+    environ = {"HOME": str(tmp_path)}
+    kind = HarnessKind.OPENCODE
+    config = SandboxConfig.from_env(environ)
+    status = _statuses(environ)[kind]
+    assert (status.required, status.state, status.reason) == (
+        False,
+        "unknown",
+        "credential_expired",
+    )
+    with pytest.raises(CredentialAdmissionError, match="have expired"):
+        config.host_credentials(kind, environ).admit(seed="test")
+    path.unlink()
+    assert config.host_credentials(kind, environ).admit(seed="test") == ({}, None)

@@ -727,6 +727,31 @@ def _credential_scope(tmp_path: Path, config: SandboxConfig) -> IsolatedSandbox:
     )
 
 
+def test_preparation_refuses_expired_login_before_creating_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "codex.json"
+    path.write_text('{"tokens": {"access_token": "old", "expiresAt": 1577836800}}')
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("TTH_SANDBOX_CODEX_AUTH_FILE", str(path))
+    config = SandboxConfig(auth_files={HarnessKind.CODEX: str(path)})
+    manager = _credential_scope(tmp_path, config)
+    client = Mock()
+    monkeypatch.setattr(manager, "_docker_client", Mock(return_value=client))
+    monkeypatch.setattr(manager, "_ensure_gateway_image", Mock())
+
+    with pytest.raises(DomainError) as refused:
+        manager._ensure_container(HarnessKind.CODEX, "control")
+    assert refused.value.code is ErrorCode.SANDBOX_UNAVAILABLE
+    assert refused.value.details["reason"] == "credential_expired"
+    message = public_message(refused.value.code, details=refused.value.details)
+    assert "update the credential file that TTH_SANDBOX_CODEX_AUTH_FILE names" in message
+    assert str(tmp_path) not in message
+    client.networks.get.assert_not_called()
+    client.networks.create.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("kind", "name", "api_keys", "login", "fixes"),
     [

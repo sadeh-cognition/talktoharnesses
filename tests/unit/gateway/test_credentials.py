@@ -14,6 +14,7 @@ from talktoharnesses.gateway.credentials import (
     CredentialVault,
     ExpiredLogin,
     MissingLogin,
+    UnsupportedApiKey,
     UnsupportedCredential,
     atomic_json,
 )
@@ -25,6 +26,7 @@ _EXPIRED_JWT = (
     + ".sig"
 )
 _CLOSED_CLAUDE = {"accessToken": "", "refreshToken": "", "expiresAt": 0}
+_OLD_ANTIGRAVITY = {"access_token": "a", "expiry": "2020-01-01T00:00:00Z"}
 _OLD_OPENCODE = {"type": "oauth", "access": "old", "expires": (_NOW - 60) * 1000}
 
 
@@ -43,39 +45,77 @@ def test_cleared_claude_login(tmp_path: Path) -> None:
     assert type(problem.value) is MissingLogin
 
 
-@pytest.mark.parametrize("ended", [False, True], ids=["cleared", "ended"])
-def test_cleared_claude_login_falls_back_to_api_key(tmp_path: Path, ended: bool) -> None:
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param({**_CLOSED_CLAUDE, "idToken": "id-only"}, id="cleared"),
+        pytest.param({**_CLOSED_CLAUDE, "loginEnded": "time_limit"}, id="ended"),
+        pytest.param({"accessToken": "a", "expiresAt": _NOW - 60}, id="expired"),
+    ],
+)
+def test_rejected_claude_login_leaves_only_the_api_key(
+    tmp_path: Path, entry: dict[str, Any]
+) -> None:
     path = tmp_path / "auth.json"
-    entry = {**_CLOSED_CLAUDE, **({"loginEnded": "time_limit"} if ended else {})}
     atomic_json(path, {"claudeAiOauth": entry})
-    env, document = CredentialVault(
+    vault = CredentialVault(
         kind=HarnessKind.CLAUDE,
         seed="scope",
         auth_file=path,
         api_keys={"ANTHROPIC_API_KEY": "real-key"},
-    ).snapshot()
+    )
+    env, document = vault.admit(now=_NOW)
     assert document is None and list(env) == ["ANTHROPIC_API_KEY"]
+    assert set(vault._handles) == set(env.values())
 
 
-def test_unknown_field_in_ended_claude_login_fails_with_api_key(tmp_path: Path) -> None:
+def test_claude_id_token_alone_is_not_a_login(tmp_path: Path) -> None:
     path = tmp_path / "auth.json"
-    atomic_json(
-        path,
-        {
-            "claudeAiOauth": {
-                **_CLOSED_CLAUDE,
-                "loginEnded": "time_limit",
-                "custom_secret": "never-allow",
-            }
-        },
+    atomic_json(path, {"claudeAiOauth": {"idToken": "id-only"}})
+    with pytest.raises(MissingLogin):
+        CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path).admit(now=_NOW)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(_CLOSED_CLAUDE, id="cleared"),
+        pytest.param({**_CLOSED_CLAUDE, "loginEnded": "time_limit"}, id="ended"),
+        pytest.param({"accessToken": "a", "expiresAt": _NOW - 60}, id="expired"),
+    ],
+)
+def test_rejected_login_with_unknown_field_fails_closed(
+    tmp_path: Path, entry: dict[str, Any]
+) -> None:
+    path = tmp_path / "auth.json"
+    atomic_json(path, {"claudeAiOauth": {**entry, "custom_secret": "never-allow"}})
+    vault = CredentialVault(
+        kind=HarnessKind.CLAUDE, seed="scope", auth_file=path, api_keys={"ANTHROPIC_API_KEY": "key"}
     )
     with pytest.raises(UnsupportedCredential, match="unsupported field"):
-        CredentialVault(
-            kind=HarnessKind.CLAUDE,
-            seed="scope",
-            auth_file=path,
-            api_keys={"ANTHROPIC_API_KEY": "real-key"},
-        ).admit(now=_NOW)
+        vault.admit(now=_NOW)
+
+
+def test_unroutable_key_fails_before_expired_login_is_judged(tmp_path: Path) -> None:
+    path = tmp_path / "auth.json"
+    atomic_json(path, {"openai": _OLD_OPENCODE})
+    vault = CredentialVault(
+        kind=HarnessKind.OPENCODE, seed="scope", auth_file=path, api_keys={"CUSTOM_API_KEY": "key"}
+    )
+    with pytest.raises(UnsupportedApiKey):
+        vault.admit(now=_NOW)
+
+
+def test_failed_read_restores_handles_from_the_last_good_read(tmp_path: Path) -> None:
+    path = tmp_path / "auth.json"
+    atomic_json(path, {"tokens": {"access_token": "live"}})
+    vault = CredentialVault(kind=HarnessKind.CODEX, seed="scope", auth_file=path)
+    vault.snapshot()
+    previous = vault._handles.copy()
+    atomic_json(path, {"tokens": {"access_token": _EXPIRED_JWT}})
+    with pytest.raises(ExpiredLogin):
+        vault.admit(now=_NOW)
+    assert vault._handles == previous
 
 
 @pytest.mark.parametrize(
@@ -93,6 +133,48 @@ def test_login_expiry_uses_refresh_skew(
 @pytest.mark.parametrize(
     ("kind", "document", "expired"),
     [
+        pytest.param(
+            HarnessKind.ANTIGRAVITY,
+            {"token": _OLD_ANTIGRAVITY, "auth_method": "consumer"},
+            True,
+            id="antigravity-expired",
+        ),
+        pytest.param(
+            HarnessKind.ANTIGRAVITY,
+            {"token": {**_OLD_ANTIGRAVITY, "refresh_token": "r"}, "auth_method": "consumer"},
+            False,
+            id="antigravity-refreshable",
+        ),
+        pytest.param(
+            HarnessKind.CODEX,
+            {"OPENAI_API_KEY": None, "tokens": {"access_token": _EXPIRED_JWT}},
+            True,
+            id="jwt-with-null-root-key",
+        ),
+        pytest.param(
+            HarnessKind.CODEX,
+            {"tokens": {"loginEnded": "time_limit"}},
+            True,
+            id="ended-codex",
+        ),
+        pytest.param(
+            HarnessKind.CODEX,
+            {"OPENAI_API_KEY": None, "tokens": {"loginEnded": "time_limit"}},
+            True,
+            id="ended-codex-with-null-root-key",
+        ),
+        pytest.param(
+            HarnessKind.CODEX,
+            {"OPENAI_API_KEY": "key", "tokens": {"access_token": _EXPIRED_JWT}},
+            False,
+            id="jwt-with-live-root-key",
+        ),
+        pytest.param(
+            HarnessKind.OPENCODE,
+            {"openai": _OLD_OPENCODE, "anthropic": {"type": "oauth", "access": ""}},
+            True,
+            id="expired-and-cleared-providers",
+        ),
         pytest.param(
             HarnessKind.CODEX,
             {"tokens": {"access_token": _EXPIRED_JWT}},

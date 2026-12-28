@@ -3541,3 +3541,10 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 ## [2026-12-28] implement | Use the same credential expiry check for status and preparation
 
 [Provider status](requirements/sign-in-to-providers.md) and [sandbox preparation](requirements/project-sandbox-policies.md) now use the same local login admission rules. An expired login retains its credential source.
+
+## [2026-12-28] repair | Classify nested logins and clarify optional credentials
+
+[Provider sign-in](requirements/sign-in-to-providers.md) now points to the shared
+admission code and documents expiry for optional kinds. The
+[sandbox policy page](requirements/project-sandbox-policies.md) distinguishes
+credential presence from admission.

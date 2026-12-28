@@ -39,7 +39,7 @@ class CredentialStatus(BaseModel):
     with ``source`` naming it; an API key that is set is used over a login.
     TalkToHarnesses inspects the local credential file (including local expiry
     timestamps and ended-login markers) without asking the provider whether it
-    is still valid. ``unauthenticated`` when there is none, a configured login
+    is still valid. ``unauthenticated`` when there is none, or a configured login
     file is gone. ``unknown`` when the resolved credential cannot be used,
     including an expired login. Its ``source`` still names the credential.
 

@@ -258,20 +258,29 @@ def _credential_message(details: Mapping[str, Any]) -> str | None:
     api_keys = _safe_list(_SAFE_VARIABLE, details.get("api_key_variables", []))
     if variable is None or api_keys is None:
         return None
+    expired = reason == "credential_expired"
+    source = details.get("source")
     fixes: list[str] = []
-    raw_login = details.get("login")
-    if raw_login is not None:
-        login = _safe(_SAFE_LOGIN, raw_login)
-        if login is None or ".." in login.split("/"):
+    if expired and source == "configured_file":
+        fixes.append(f"update the credential file that {variable} names")
+    elif expired and source == "managed_login":
+        fixes.append("sign in again through TalkToHarnesses")
+    else:
+        if expired and source != "host_login":
             return None
-        if reason == "credential_expired":
-            fixes.append(f"sign in again so that ~/{login} is updated")
-        else:
-            fixes.append(f"log in so that ~/{login} exists")
+        raw_login = details.get("login")
+        if raw_login is not None:
+            login = _safe(_SAFE_LOGIN, raw_login)
+            if login is None or ".." in login.split("/"):
+                return None
+            if expired:
+                fixes.append(f"sign in again so that ~/{login} is updated")
+            else:
+                fixes.append(f"log in so that ~/{login} exists")
     fixes.append(f"set {variable} to a credential file")
     fixes.extend(f"set {key}" for key in api_keys)
     alternatives = fixes[0] if len(fixes) == 1 else ", ".join(fixes[:-1]) + ", or " + fixes[-1]
-    if reason == "credential_expired":
+    if expired:
         return f"the {harness} credentials on the TalkToHarnesses host have expired: {alternatives}"
     return f"no {harness} credentials on the TalkToHarnesses host: {alternatives}"
 

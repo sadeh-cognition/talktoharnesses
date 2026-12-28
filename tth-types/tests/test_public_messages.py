@@ -396,19 +396,32 @@ def test_an_unusable_directory_is_not_called_missing(
     assert public_message(code, details=details) == generic
 
 
-def test_an_expired_credential_names_the_harness_and_remedies() -> None:
+@pytest.mark.parametrize(
+    ("source", "fix"),
+    [
+        ("host_login", "sign in again so that ~/.claude/.credentials.json is updated"),
+        ("configured_file", "update the credential file that TTH_SANDBOX_CLAUDE_AUTH_FILE names"),
+        ("managed_login", "sign in again through TalkToHarnesses"),
+    ],
+)
+def test_an_expired_credential_names_the_harness_and_remedies(source: str, fix: str) -> None:
     details = {
         "kind": "claude",
         "reason": "credential_expired",
+        "source": source,
         "login": ".claude/.credentials.json",
+        "auth_file": "/private/host/.credentials.json",
         "auth_file_variable": "TTH_SANDBOX_CLAUDE_AUTH_FILE",
         "api_key_variables": ["ANTHROPIC_API_KEY"],
     }
     assert public_message(ErrorCode.SANDBOX_UNAVAILABLE, details=details) == (
-        "the Claude credentials on the TalkToHarnesses host have expired: "
-        "sign in again so that ~/.claude/.credentials.json is updated, "
+        f"the Claude credentials on the TalkToHarnesses host have expired: {fix}, "
         "set TTH_SANDBOX_CLAUDE_AUTH_FILE to a credential file, or set ANTHROPIC_API_KEY"
     )
-    assert public_message(
-        ErrorCode.SANDBOX_UNAVAILABLE, details={"reason": "credential_expired"}
-    ) == ("provider credential for this harness has expired on the TalkToHarnesses host")
+    assert (
+        public_message(
+            ErrorCode.SANDBOX_UNAVAILABLE,
+            details={**details, "source": "unexpected"},
+        )
+        == "provider credential for this harness has expired on the TalkToHarnesses host"
+    )

@@ -5,15 +5,15 @@ from __future__ import annotations
 import base64
 import json
 import math
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, TypeGuard
+from typing import Any, Literal, TypeGuard
 
-_ACCESS_KEYS = frozenset(
+ACCESS_KEYS = frozenset(
     {"token", "access", "accesstoken", "key", "apikey", "openaiapikey", "anthropicapikey"}
 )
-_REFRESH_KEYS = frozenset({"refresh", "refreshtoken"})
+REFRESH_KEYS = frozenset({"refresh", "refreshtoken"})
 ACCESS_EXPIRY_KEYS = frozenset({"expiresat", "expires", "expiry", "expiration"})
 REFRESH_EXPIRY_KEYS = frozenset({"refreshtokenexpiresat", "refreshexpiresat", "refreshexpiry"})
 LOGIN_ENDED = "loginended"
@@ -86,8 +86,12 @@ class LoginExpiry:
     refresh_expires_at: float | None
 
     @property
+    def has_tokens(self) -> bool:
+        return self.has_access or self.has_refresh
+
+    @property
     def ended_without_tokens(self) -> bool:
-        return self.ended and not (self.has_access or self.has_refresh)
+        return self.ended and not self.has_tokens
 
     def is_expired(self, now: float) -> bool:
         if self.ended_without_tokens:
@@ -102,59 +106,60 @@ class LoginExpiry:
         return self.access_expires_at is not None and self.access_expires_at <= now + skew
 
 
-def login_entries(value: Any, secret_keys: frozenset[str]) -> Iterator[tuple[LoginExpiry, bool]]:
-    """Normalize native entries and record whether each contains any gateway secret.
-
-    Shared-file callers supply their own entry roots. For other native layouts,
-    descend through wrappers until the login fields are found.
-    """
+def login_entries(value: Any) -> Iterator[LoginExpiry]:
+    """Descend through native wrappers until a token or ended marker is found."""
     if isinstance(value, list):
         for child in value:
-            yield from login_entries(child, secret_keys)
+            yield from login_entries(child)
         return
     if not isinstance(value, dict):
         return
 
-    has_access = has_refresh = has_secret = ended = is_entry = False
+    has_access = has_refresh = ended = False
     access_expiry = refresh_expiry = jwt_expiry = None
     children = []
     for field, raw in value.items():
         key = key_name(field)
         if isinstance(raw, (dict, list)):
             children.append(raw)
-        if isinstance(raw, str) and raw and key in secret_keys:
-            has_secret = True
-        if key in _ACCESS_KEYS:
-            is_entry = True
-            if isinstance(raw, str) and raw:
-                has_access = True
-                if jwt_expiry is None:
-                    jwt_expiry = _jwt_expiry(raw)
-        elif key in _REFRESH_KEYS:
-            is_entry = True
+        if key in ACCESS_KEYS and isinstance(raw, str) and raw:
+            has_access = True
+            if jwt_expiry is None:
+                jwt_expiry = _jwt_expiry(raw)
+        elif key in REFRESH_KEYS:
             has_refresh |= isinstance(raw, str) and bool(raw)
         elif key == LOGIN_ENDED:
-            is_entry = True
             ended |= isinstance(raw, str) and bool(raw)
         elif key in ACCESS_EXPIRY_KEYS and access_expiry is None:
             access_expiry = _parse_timestamp(raw)
         elif key in REFRESH_EXPIRY_KEYS and refresh_expiry is None:
             refresh_expiry = _parse_timestamp(raw)
 
-    if is_entry or has_secret:
-        yield (
-            LoginExpiry(
-                has_access,
-                has_refresh,
-                ended,
-                access_expiry if access_expiry is not None else jwt_expiry,
-                refresh_expiry,
-            ),
-            has_secret,
+    if has_access or has_refresh or ended:
+        yield LoginExpiry(
+            has_access,
+            has_refresh,
+            ended,
+            access_expiry if access_expiry is not None else jwt_expiry,
+            refresh_expiry,
         )
     else:
         for child in children:
-            yield from login_entries(child, secret_keys)
+            yield from login_entries(child)
+
+
+ExpiryRule = Callable[[LoginExpiry], bool]
+
+
+def classify_login(
+    roots: Iterable[Any], *, is_expired: ExpiryRule
+) -> Literal["usable", "missing", "expired"]:
+    entries = [entry for root in roots for entry in login_entries(root)]
+    if entries and all(is_expired(entry) for entry in entries):
+        return "expired"
+    if any(entry.has_tokens for entry in entries):
+        return "usable"
+    return "missing"
 
 
 @dataclass(frozen=True, slots=True)

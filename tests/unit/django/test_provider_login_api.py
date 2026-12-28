@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -25,7 +26,11 @@ from tth_types.logins import (
 )
 
 from talktoharnesses.application.service import TalkToHarnessesService
+from talktoharnesses.django.api.errors import domain_error_response
 from talktoharnesses.django.auth import issue_token_sync
+from talktoharnesses.remote.credential_status import credential_statuses
+from talktoharnesses.remote.sandbox import SandboxConfig
+from talktoharnesses.remote.sandbox_auth import CredentialAdmissionError
 
 
 def _now() -> datetime:
@@ -55,7 +60,9 @@ def _post_json(client: Client, path: str, payload: dict[str, Any], **headers: st
 
 
 @pytest.mark.django_db(transaction=True)
-def test_credentials_route(service: TalkToHarnessesService, auth_header: str) -> None:
+def test_credentials_route(
+    service: TalkToHarnessesService, auth_header: str, tmp_path: Path
+) -> None:
     client = Client()
     path = "/api/v1/credentials"
 
@@ -63,6 +70,16 @@ def test_credentials_route(service: TalkToHarnessesService, auth_header: str) ->
     # Without a sandbox layer no credential is resolved for any kind.
     empty = client.get(path, HTTP_AUTHORIZATION=auth_header)
     assert (empty.status_code, empty.json()) == (200, [])
+
+    login = tmp_path / "claude.json"
+    login.write_text('{"claudeAiOauth": {"loginEnded": "time_limit"}}')
+    environ = {"HOME": str(tmp_path), "TTH_SANDBOX_CLAUDE_AUTH_FILE": str(login)}
+    config = SandboxConfig.from_env(environ)
+    claude = next(
+        status
+        for status in credential_statuses(config, environ)
+        if status.kind is HarnessKind.CLAUDE
+    )
 
     statuses = (
         CredentialStatus(
@@ -80,6 +97,7 @@ def test_credentials_route(service: TalkToHarnessesService, auth_header: str) ->
             message="no OpenCode credentials on the TalkToHarnesses host",
             login_file=".local/share/opencode/auth.json",
         ),
+        claude,
     )
 
     async def read() -> tuple[CredentialStatus, ...]:
@@ -89,6 +107,14 @@ def test_credentials_route(service: TalkToHarnessesService, auth_header: str) ->
     listed = client.get(path, HTTP_AUTHORIZATION=auth_header)
     assert listed.status_code == 200, listed.content
     assert listed.json() == [status.model_dump(mode="json") for status in statuses]
+    credentials = config.host_credentials(HarnessKind.CLAUDE, environ)
+    with pytest.raises(CredentialAdmissionError) as refused:
+        credentials.admit(seed="test")
+    failure = domain_error_response(refused.value)
+    message = listed.json()[-1]["message"]
+    assert message == json.loads(failure.content)["message"]
+    assert "update the credential file that TTH_SANDBOX_CLAUDE_AUTH_FILE names" in message
+    assert str(tmp_path) not in message
 
 
 class _RecordingLogins:
