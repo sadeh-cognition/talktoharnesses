@@ -130,7 +130,7 @@ unless the host intentionally terminates TLS elsewhere.
 Lifespan startup failure is reported to the ASGI server so traffic is not served
 without a worker. Use:
 
-- `GET /api/v1/health` — liveness
+- `GET /api/v1/health` — liveness, and when the process started (`started_at`)
 - `GET /api/v1/ready` — generic readiness (fails closed when lifespan/startup is incomplete)
 
 Graceful termination, within the shared shutdown budget, closes the idle

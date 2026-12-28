@@ -165,6 +165,10 @@ def test_health_and_ready_public(service: TalkToHarnessesService) -> None:
     health = client.get("/api/v1/health")
     assert health.status_code == 200
     assert health.json()["status"] == "ok"
+    # The same for as long as the process runs.
+    started_at = datetime.fromisoformat(health.json()["started_at"])
+    assert started_at <= datetime.now(UTC)
+    assert client.get("/api/v1/health").json() == health.json()
 
     ready = client.get("/api/v1/ready")
     # Without a fresh harness probe the process is not ready.

@@ -3496,3 +3496,12 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - [Steer, interrupt and switch harness](requirements/steer-interrupt-and-switch-harness.md)
   cites the tests that replaced the two removed with the mode for a CLI that
   reports no lifecycle. Its behavior and acceptance criteria are unchanged.
+
+## [2026-12-28] update | Health says when the process started
+
+- `GET /api/v1/health` answers `started_at` beside `status`. A client that keeps
+  the models a harness advertised can tell that they were read before an
+  upgrade, which always restarts the process, and probe again. Agentbahn does.
+- Pages: [HTTP and SSE API](interfaces/http-and-sse-api.md).
+  Evidence: `src/talktoharnesses/django/asgi.py` (`STARTED_AT`),
+  `tests/unit/django/test_api.py`.

@@ -20,7 +20,7 @@ Django Ninja serves the versioned API at `/api/v1`. Schemas live with the routes
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/health` | Liveness |
+| `GET` | `/health` | Liveness, and since 2026-12-28 when the process started (`started_at`): what a harness advertised in a probe before then may be out of date, as after an upgrade |
 | `GET` | `/ready` | Database and service readiness |
 | `GET` | `/docs`, `/openapi.json` | OpenAPI |
 

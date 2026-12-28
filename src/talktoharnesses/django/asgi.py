@@ -66,6 +66,11 @@ Receive = Callable[[], Awaitable[Message]]
 Send = Callable[[Message], Awaitable[None]]
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
+# When this process started, before any harness was probed in it. A client that
+# keeps what a probe advertised reads it again when it is older than this: the
+# harnesses of an upgraded proxy may offer other models.
+STARTED_AT = datetime.now(UTC)
+
 # How often a starting proxy asks again for a lease a killed one left behind.
 _LEASE_POLL_SECONDS = 1.0
 
