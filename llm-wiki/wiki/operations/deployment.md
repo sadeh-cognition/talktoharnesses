@@ -40,7 +40,7 @@ stripped content), then the plain variable, then a generated file in
 `TTH_SECRETS_DIR`, and only then falls back to fixed local-development keys,
 which it refuses when `TTH_DEBUG` is off. A blank variable counts as unset.
 It serves the admin's static files itself, also with `TTH_DEBUG` off
-(`host/urls.py`, `tests/unit/test_host_urls.py`).
+(`host/asgi.py`, `tests/unit/test_host_asgi.py`).
 `TALKTOHARNESSES_TOKEN_TTL_DAYS` (default 30, a positive whole number) sets
 the token lifetime.
 

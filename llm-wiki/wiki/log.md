@@ -3502,3 +3502,9 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
 - The repository's host serves the admin's static files itself; with
   `TTH_DEBUG` off, as in the `tth-proxy` image and Agentbahn's production
   stack, its pages had none. Updated [Deployment](operations/deployment.md).
+
+## [2026-12-28] change | Production stack review, round 1
+
+- Django's own handler around the host's ASGI application serves the static
+  files, at `STATIC_URL`, in place of a URL route. Updated the evidence in
+  [Deployment](operations/deployment.md).
