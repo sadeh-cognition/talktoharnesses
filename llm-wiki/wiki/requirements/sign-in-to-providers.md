@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/http
   - status/partially-implemented
-last_verified: 2026-12-10
-verified_against_commit: 53bc6bf7b04421ee2977bd838170d3c21ef0fc15
+last_verified: 2026-12-29
+verified_against_commit: 8b9167bffbfd3cf063bc5e43e365f13caf462b1f
 sources:
   - raw/engineering/adr-0010-provider-login.md
   - raw/engineering/provider-login-flows.md
@@ -39,28 +39,60 @@ still never enters an agent sandbox
 
 - `state`: `authenticated` when the kind has a credential its sandboxes can
   use; `unauthenticated` when it has none, or a configured login file is gone;
-  `unknown` when a login is there that the gateway cannot use (an unreadable
-  file, or a form it does not support). TalkToHarnesses reads the credential
-  and does not ask the provider whether it is still valid.
+  `unknown` when the resolved credential cannot be used, including an
+  expired login, an unreadable file or an unsupported format.
 - `source`: `api_key`, `configured_file` (`TTH_SANDBOX_<KIND>_AUTH_FILE`),
   `managed_login` (a login made through a sign-in) or `host_login` (the kind's
-  login under `$HOME`). An API key that is set is named over a login, as
-  sandboxes use it.
-- `reason` (`credential_missing`, `auth_file_missing`, `unsupported_login`) and
-  `message`, for a kind that is not `authenticated`. The message is the one a
-  failed sandbox preparation gives and names the fixes.
-- `required`: false for a kind whose sandboxes start without a credential
-  (`TTH_SANDBOX_CREDENTIAL_OPTIONAL`, OpenCode by default).
+  login under `$HOME`). An expired login keeps its source when admission
+  refuses it. An unreadable or unsupported login file is reported with its
+  own source and blocks preparation even with a valid API key. See
+  [Local expiry](#local-expiry) for when a key takes over.
+- `reason` (`credential_missing`, `credential_expired`, `auth_file_missing`,
+  `unsupported_login`) and `message`, for a kind that is not `authenticated`.
+  The message gives the same guidance as a failed sandbox preparation.
+- `required`: false for kinds that may start without a credential
+  (`TTH_SANDBOX_CREDENTIAL_OPTIONAL`, OpenCode by default). A
+  `credential_missing` result can also mean that a resolved file holds no
+  login and blocks preparation. See [Local expiry](#local-expiry).
 - `login_file` (relative to the home directory) and `api_key_variables`.
 - `can_sign_in`: whether a sign-in would become the kind's login. False where
-  the host keeps no managed logins or `TTH_SANDBOX_<KIND>_AUTH_FILE` fixes the
-  kind's login file.
+  the host keeps no managed logins, `TTH_SANDBOX_<KIND>_AUTH_FILE` fixes the
+  kind's login file, or the host has an API key set for the kind.
 - `has_managed_login`: whether a managed login is kept, in use or not.
 
-A status never carries a secret or an absolute host path. The read validates
-each login file the way a sandbox's gateway does and starts no container. Any
-authenticated user may read it, and the answer is the same for every user. A
-service composed without the sandbox layer answers with an empty list.
+A status never carries a secret or an absolute host path. Any authenticated
+user may read it, and the answer is the same for every user. A service composed
+without the sandbox layer answers with an empty list.
+
+#### Local expiry
+
+Status and sandbox preparation use the same host-side check. The check reads
+the selected login file once and uses only local information. Preparation
+checks before building images, then checks again before creating the sandbox
+so that a login lost or expired during the build is caught. A cleared login with an ended marker is expired. A live refresh token
+keeps a login usable even after its access deadline. With no refresh token,
+access expires at the stored deadline or the JWT's expiry claim when no file
+deadline is available. If refresh has already expired, access must have more
+than five minutes left when its deadline is known. A multi-provider file is
+expired only when every login in it has expired.
+
+For kinds that can use a standalone API key, an admitted key is used over a
+usable login and can take over when a resolved file lacks a login or its login
+has ended or expired. Prime Agent reads its key from its login file. A
+passthrough API key alone never admits Prime Agent, whether the file is absent
+or contains a missing or expired login. When no key can take over from an
+expired login, preparation fails with
+`credential_expired` and status reports `unknown` with the login's source.
+Unreadable files and unsupported formats block preparation even with a valid key.
+
+`TTH_SANDBOX_CREDENTIAL_OPTIONAL` allows a kind to start without credentials
+only when no login file resolves. A present file whose login is expired,
+unsupported or missing still blocks preparation unless an admitted key can take
+over under the rule above. For example, Claude Code may leave a file with only
+MCP server logins after signing out. Renew or fix the login, remove the file, or
+use an admitted key where supported. If removing a configured login file, clear
+its `TTH_SANDBOX_<KIND>_AUTH_FILE` override too. A running gateway applies no
+timestamp cutoff on its per-request credential read.
 
 ### Sign-in flows
 
@@ -193,6 +225,9 @@ The official client has `list_credentials`, `start_login`, `list_logins`,
 - `tth-<kind>/src/tth_<kind>/login.py` and `shared/login_cli.py` in every
   split package
 - `src/talktoharnesses/remote/credential_status.py` (`credential_statuses`)
+- `src/talktoharnesses/remote/sandbox_auth.py` (`HostCredentials.admit`)
+- `src/talktoharnesses/gateway/credentials.py` (`CredentialVault.admit`, `snapshot`)
+- `src/talktoharnesses/gateway/credential_expiry.py` (`LoginExpiry`)
 - `src/talktoharnesses/remote/managed_logins.py` (`ManagedLogins`)
 - `src/talktoharnesses/remote/login_containers.py` (`DockerLoginContainers`)
 - `src/talktoharnesses/remote/login_flows.py` (`LoginFlows`)
@@ -218,6 +253,17 @@ The official client has `list_credentials`, `start_login`, `list_logins`,
 - `tth-<kind>/tests/test_login.py` and `tth-<kind>/tests/test_login_cli.py`
   in every split package
 - `tests/unit/remote/test_credential_status.py`
+  (`test_status_and_sandbox_start_agree_on_login_admission`,
+  `test_optional_kind_refuses_a_present_expired_login`,
+  `test_optional_kind_refuses_a_file_without_its_own_login`,
+  `test_prime_agent_credentials_come_from_its_login_file`,
+  `test_standalone_api_key_is_admitted`)
+- `tests/unit/remote/test_isolated_sandbox.py`
+  (`test_prerequisites_fail_before_any_image_build_or_container`,
+  `test_preparation_rechecks_login_after_building_the_image`)
+- `tests/unit/gateway/test_credentials.py` covers local token deadlines and refresh writes.
+- `tests/unit/gateway/test_gateway_http.py`
+  (`test_running_gateway_admits_access_inside_the_refresh_window`)
 - `tests/unit/remote/test_managed_logins.py`
 - `tests/unit/remote/test_login_containers.py` (against a stand-in for the
   Docker daemon)
@@ -227,7 +273,7 @@ The official client has `list_credentials`, `start_login`, `list_logins`,
   (`test_credentials_follow_the_proxy_environment`)
 - `tests/unit/application/test_service.py`
   (`test_credentials_are_read_through_the_sandbox_layer`)
-- `tests/unit/django/test_api.py` (`test_credentials_route`,
+- `tests/unit/django/test_provider_login_api.py` (`test_credentials_route`,
   `test_provider_sign_in_routes`)
 - `tests/unit/django/test_issue_token_command.py`
 - `tests/unit/test_client.py`

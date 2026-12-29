@@ -24,7 +24,12 @@ __all__ = [
 CredentialState = Literal["authenticated", "unauthenticated", "unknown"]
 # ``managed_login`` is a login TalkToHarnesses made itself (ADR 0010).
 CredentialSource = Literal["api_key", "configured_file", "host_login", "managed_login"]
-CredentialReason = Literal["credential_missing", "auth_file_missing", "unsupported_login"]
+CredentialReason = Literal[
+    "credential_missing",
+    "credential_expired",
+    "auth_file_missing",
+    "unsupported_login",
+]
 
 
 class CredentialStatus(BaseModel):
@@ -32,10 +37,11 @@ class CredentialStatus(BaseModel):
 
     ``authenticated`` when the kind has a credential its sandboxes can use,
     with ``source`` naming it; an API key that is set is used over a login.
-    TalkToHarnesses reads the credential and does not ask the provider whether
-    it is still valid. ``unauthenticated`` when there is none, or a configured
-    login file is gone. ``unknown`` when a login is there that TalkToHarnesses
-    cannot use, such as a login file in a form it does not support.
+    TalkToHarnesses inspects the local credential file (including local expiry
+    timestamps and ended-login markers) without asking the provider whether it
+    is still valid. ``unauthenticated`` when there is none, or a configured login
+    file is gone. ``unknown`` when the resolved credential cannot be used,
+    including an expired login. Its ``source`` still names the credential.
 
     ``reason`` and ``message`` say why a kind is not ``authenticated``.
     ``required`` is false for a kind whose sandboxes start without a

@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -117,6 +118,33 @@ async def test_credentials_only_substituted_for_provider_authentication(tmp_path
     )
     await proxy.requestheaders(wrong_endpoint)
     assert wrong_endpoint.response and wrong_endpoint.response.status_code == 403
+
+
+async def test_running_gateway_admits_access_inside_the_refresh_window(tmp_path: Path) -> None:
+    now = time.time()
+    proxy = gateway(
+        tmp_path,
+        auth_data={
+            "tokens": {
+                "access_token": "real-access",
+                "refresh_token": "expired-refresh",
+                "expiresAt": now + 120,
+                "refreshTokenExpiresAt": now - 3600,
+            }
+        },
+    )
+    _, virtual = proxy.vault.admit(now=now - 600)
+    assert virtual is not None
+    request = flow(
+        "https://api.openai.com/v1/responses",
+        "POST",
+        Authorization="Bearer " + virtual["tokens"]["access_token"],
+    )
+    await proxy.requestheaders(request)
+    proxy.request(request)
+
+    assert request.response is None
+    assert request.request.headers["Authorization"] == "Bearer real-access"
 
 
 async def test_control_route_requires_distinct_host_token(tmp_path: Path) -> None:
@@ -1138,7 +1166,7 @@ async def test_gateway_credential_denial_is_not_overwritten_by_response_hook(
     ],
 )
 async def test_oauth_token_exchange_error_preserves_allowlisted_code_only(
-    tmp_path: Path, body: str, expected_error: str
+    tmp_path: Path, body: str, expected_error: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     proxy = gateway(
         tmp_path,
@@ -1159,9 +1187,14 @@ async def test_oauth_token_exchange_error_preserves_allowlisted_code_only(
     await proxy.requestheaders(exchange)
     proxy.request(exchange)
     exchange.response = http.Response.make(400, body.encode(), {"Content-Type": "application/json"})
-    proxy.response(exchange)
+    with caplog.at_level(logging.WARNING, logger="talktoharnesses.gateway.server"):
+        proxy.response(exchange)
     assert exchange.response.json() == {"error": expected_error, "status": 400}
     assert "refresh_lock" not in exchange.metadata
+    assert f"credential_exchange_failed provider=xai status=400 error={expected_error}" in (
+        caplog.text
+    )
+    assert "secret-upstream-detail" not in caplog.text
 
 
 async def test_non_refresh_routes_still_mask_oauth_error_codes(tmp_path: Path) -> None:

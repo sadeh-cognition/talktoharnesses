@@ -15,6 +15,13 @@ verified_against_commit: 78003994d9fe93108ce5a6bc3591ab2e2ef904d9
 
 Entries are appended using `## [YYYY-MM-DD] operation | Title`.
 
+## [2026-12-28] repair | Clarify when a local login blocks sandbox preparation
+
+- Updated [Sign in to Providers](requirements/sign-in-to-providers.md) and
+  [Project Sandbox Policies](requirements/project-sandbox-policies.md) with
+  pre-build admission, API key takeover, and the rule for optional kinds with
+  a resolved login file.
+
 ## [2026-12-12] repair | Emit per-turn Claude usage and cost deltas across turns and resume
 
 - Claude Code's `modelUsage` and `total_cost_usd` are session-cumulative across
@@ -607,7 +614,6 @@ retry recovery, capacity failures, and duplicate completion delivery. See
 - Inspected baseline: `95f006ecec870bd6b22549fd96755f723776970e`.
 - Updated [Isolated Harness Runtimes](capabilities/isolated-harness-runtimes.md)
   and the deployment guide.
-
 ## Related
 
 - [Wiki index](index.md)
@@ -3555,3 +3561,19 @@ evidence in `tests/unit/remote/test_sandbox_and_registry.py`.
   (`conflicted_inputs`), `src/talktoharnesses/remote/sandbox_workspace.py`,
   `tests/unit/remote/test_workspace_runner.py`,
   `tests/unit/remote/test_sandbox_workspace.py`.
+
+## [2026-12-28] implement | Use the same credential expiry check for status and preparation
+
+[Provider status](requirements/sign-in-to-providers.md) and [sandbox preparation](requirements/project-sandbox-policies.md) now use the same local login admission rules. An expired login retains its credential source.
+
+## [2026-12-28] repair | Classify nested logins and clarify optional credentials
+
+[Provider sign-in](requirements/sign-in-to-providers.md) now points to the shared
+admission code and documents expiry for optional kinds. The
+[sandbox policy page](requirements/project-sandbox-policies.md) distinguishes
+credential presence from admission.
+
+## [2026-12-29] repair | Apply Prime Agent login requirements to host credential status
+
+The [provider sign-in requirement](requirements/sign-in-to-providers.md)
+covers Prime Agent with no login file and points to the host admission tests.

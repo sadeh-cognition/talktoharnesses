@@ -508,6 +508,7 @@ def test_claude_login_leaves_the_hosts_mcp_server_logins_out_of_the_sandbox(
         api_keys={"ANTHROPIC_API_KEY": "real-key"},
     ).snapshot()
     assert document is None and list(env) == ["ANTHROPIC_API_KEY"]
+
     atomic_json(path, ["claudeAiOauth"])
     with pytest.raises(UnsupportedCredential, match="Claude Code credential file"):
         CredentialVault(kind=HarnessKind.CLAUDE, seed="scope", auth_file=path).snapshot()

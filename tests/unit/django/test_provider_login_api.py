@@ -80,6 +80,15 @@ def test_credentials_route(service: TalkToHarnessesService, auth_header: str) ->
             message="no OpenCode credentials on the TalkToHarnesses host",
             login_file=".local/share/opencode/auth.json",
         ),
+        CredentialStatus(
+            kind=HarnessKind.CLAUDE,
+            state="unknown",
+            source="configured_file",
+            reason="credential_expired",
+            message="Renew the configured Claude login.",
+            login_file=".claude/.credentials.json",
+            api_key_variables=("ANTHROPIC_API_KEY",),
+        ),
     )
 
     async def read() -> tuple[CredentialStatus, ...]:

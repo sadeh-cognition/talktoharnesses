@@ -61,13 +61,24 @@ def sandbox(
     from docker.errors import NotFound
 
     name = f"tth-live-workspace-{uuid4().hex[:12]}"
-    credential = next(iter(DEFAULT_ENV_PASSTHROUGH[_KIND]), "PRIME_API_KEY")
-    monkeypatch.setenv(credential, "test-only-provider-key")
+    auth_files: dict[HarnessKind, str] = {}
+    env_passthrough: dict[HarnessKind, tuple[str, ...]] = {}
+    if _KIND is HarnessKind.PRIME_AGENT:
+        login = tmp_path / "prime-auth.json"
+        login.write_text(
+            '{"prime-inference": {"type": "api_key", "key": "test-only-provider-key"}}'
+        )
+        auth_files[_KIND] = str(login)
+    else:
+        credential = next(iter(DEFAULT_ENV_PASSTHROUGH[_KIND]), "PRIME_API_KEY")
+        monkeypatch.setenv(credential, "test-only-provider-key")
+        env_passthrough[_KIND] = (credential,)
     config = SandboxConfig.from_env({}).model_copy(
         update={
             "image_tag": os.environ.get("TTH_SANDBOX_IMAGE_TAG", "latest"),
             "mount_roots": (str(tmp_path),),
-            "env_passthrough": {_KIND: (credential,)},
+            "auth_files": auth_files,
+            "env_passthrough": env_passthrough,
             "prepare_grace": 1800.0,
             "workspace_setup_timeout": 600.0,
         }

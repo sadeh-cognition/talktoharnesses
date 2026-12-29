@@ -30,6 +30,7 @@ from tth_types.errors import DomainError
 from tth_types.sandbox import SandboxStatus
 
 from talktoharnesses.domain.errors import SandboxReplacementDeferred
+from talktoharnesses.gateway.credentials import KIND_CREDENTIAL_SPECS
 from talktoharnesses.remote import docker_ops, sandbox_auth, sandbox_rtk, sandbox_workspace
 from talktoharnesses.remote.container_spec import BindMountSpec as BindMountSpec
 from talktoharnesses.remote.container_spec import ContainerSpec as ContainerSpec
@@ -252,15 +253,20 @@ class SandboxConfig(BaseModel):
         )
 
     def host_credentials(self, kind: HarnessKind, environ: Mapping[str, str]) -> HostCredentials:
-        """``kind``'s credential sources: its auth file and the passthrough API keys
-        ``environ`` sets (``HOME`` there locates the default login).
+        """``kind``'s auth file and, where supported, its passthrough API keys.
+
+        ``HOME`` in ``environ`` locates the default login.
 
         A blank variable is no credential: Compose files pass optional keys as
         ``KEY: ${KEY:-}``, and a blank API key would replace the host login.
         """
-        names = tuple(
-            name for name in self.env_passthrough.get(kind, ()) if name != SPLIT_ADAPTER_FACTORY_ENV
-        )
+        names = ()
+        if KIND_CREDENTIAL_SPECS[kind].api_key_without_login:
+            names = tuple(
+                name
+                for name in self.env_passthrough.get(kind, ())
+                if name != SPLIT_ADAPTER_FACTORY_ENV
+            )
         spec = sandbox_auth.AUTH_FILE_DEFAULTS.get(kind)
         return HostCredentials(
             kind=kind,
@@ -408,9 +414,10 @@ def harness_kind(name: str, variable: str) -> HarnessKind:
 def credentialed_kinds(
     environ: Mapping[str, str], *, ignore_sandbox_auth_overrides: bool = False
 ) -> list[HarnessKind]:
-    """The kinds whose sandboxes can start under ``environ``, in :class:`HarnessKind`
-    order: they find a usable provider credential (``HOME`` there locates the
-    default logins), or ``TTH_SANDBOX_CREDENTIAL_OPTIONAL`` lets them start without.
+    """Kinds that pass the credential presence check, in :class:`HarnessKind` order.
+
+    This checks for a credential under ``environ`` or permission to run without one.
+    It does not read login files or assess whether the credentials are usable.
 
     With ``ignore_sandbox_auth_overrides=True``, evaluates unsandboxed host
     credentials (ignoring Docker ``ManagedLogins`` and

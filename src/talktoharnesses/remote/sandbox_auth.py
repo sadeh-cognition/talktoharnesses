@@ -13,10 +13,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from tth_types.credentials import CredentialSource
 from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.public_messages import public_message
 
+from talktoharnesses.gateway.credentials import (
+    CredentialVault,
+    ExpiredLogin,
+    MissingLogin,
+    UnsupportedApiKey,
+)
 from talktoharnesses.remote import docker_ops
 from talktoharnesses.remote.local_environment import env_get
 from talktoharnesses.remote.sandbox_specs import HARNESS_SANDBOX_SPECS, AuthFileSpec
@@ -118,16 +125,32 @@ def default_auth_file(env: Mapping[str, str], spec: AuthFileSpec) -> Path | None
     return Path(home) / spec.default_relative_path if home else None
 
 
-def _credential_error(details: dict[str, Any], path: str | None) -> DomainError:
-    """A credential failure whose message is its public one, so the host log
-    and API clients name the same fixes (rendered by :func:`public_message`).
-    Only the host log adds the absolute ``path``."""
-    message = public_message(ErrorCode.SANDBOX_UNAVAILABLE, details=details)
-    return DomainError(
-        ErrorCode.SANDBOX_UNAVAILABLE,
-        f"{message} ({path})" if path is not None else message,
-        details=details,
-    )
+_AdmissionFailure = (
+    tuple[Literal["auth_file_missing", "credential_missing"], None]
+    | tuple[Literal["credential_expired", "unsupported_login"], CredentialSource]
+)
+
+
+class CredentialAdmissionError(DomainError):
+    """Why admission failed and which credential, if any, was rejected."""
+
+    def __init__(
+        self,
+        code: ErrorCode,
+        *,
+        failure: _AdmissionFailure,
+        details: Mapping[str, Any],
+        path: str | None = None,
+    ) -> None:
+        reason, source = failure
+        self.reason = reason
+        self.source = source
+        error_details = {**details, "reason": reason}
+        if source is not None:
+            error_details["source"] = source
+        self.public_message = public_message(code, details=error_details)
+        message = f"{self.public_message} ({path})" if path is not None else self.public_message
+        super().__init__(code, message, details=error_details)
 
 
 @dataclass(frozen=True)
@@ -153,8 +176,14 @@ class HostCredentials:
     def auth_file(self) -> str | None:
         return self.resolved_auth_file.path if self.resolved_auth_file is not None else None
 
-    def problem(self) -> DomainError | None:
-        """Why the kind's sandboxes cannot start on this host, or ``None``.
+    @property
+    def source(self) -> CredentialSource | None:
+        if self.api_keys:
+            return "api_key"
+        return self.resolved_auth_file.source if self.resolved_auth_file else None
+
+    def problem(self) -> CredentialAdmissionError | None:
+        """Check credential presence without reading the login file.
 
         A configured login file must exist even when an API key is set, or
         when the credential is optional: a path that is gone is reported, never
@@ -166,30 +195,61 @@ class HostCredentials:
         if self.auth_file is not None:
             if Path(self.auth_file).is_file():
                 return None
-            return _credential_error(
-                {
+            return CredentialAdmissionError(
+                ErrorCode.SANDBOX_UNAVAILABLE,
+                failure=("auth_file_missing", None),
+                details={
                     "kind": self.kind.value,
-                    "reason": "auth_file_missing",
                     "path": self.auth_file,
                     "variable": spec.environment_variable if spec is not None else None,
                 },
-                self.auth_file,
+                path=self.auth_file,
             )
         if self.api_keys or self.optional:
             return None
         return self.missing()
 
-    def missing(self) -> DomainError:
-        """The kind has no credential here: names the login to create and the
-        variables to set. Also the answer for a login file that is there but
-        holds no login of the kind, which only reading it finds out."""
+    def admit(self, *, seed: str) -> tuple[dict[str, str], Any | None]:
+        """Check the host credential and produce the virtual sandbox inputs."""
+        if (problem := self.problem()) is not None:
+            raise problem
+        resolved = self.resolved_auth_file
+        if resolved is None and not self.api_keys:
+            return {}, None
+        vault = CredentialVault(
+            kind=self.kind,
+            seed=seed,
+            auth_file=Path(resolved.path) if resolved else None,
+            api_keys=self.api_keys,
+        )
+        source: CredentialSource = resolved.source if resolved is not None else "api_key"
+        try:
+            return vault.admit()
+        except ExpiredLogin as exc:
+            raise self._credential_problem(("credential_expired", source)) from exc
+        except MissingLogin as exc:
+            raise self.missing() from exc
+        except UnsupportedApiKey as exc:
+            raise self._unsupported("api_key") from exc
+        except (OSError, ValueError) as exc:
+            raise self._unsupported(source) from exc
+
+    @staticmethod
+    def _unsupported(source: CredentialSource) -> CredentialAdmissionError:
+        return CredentialAdmissionError(
+            ErrorCode.CREDENTIAL_PROXY_UNSUPPORTED,
+            failure=("unsupported_login", source),
+            details={},
+        )
+
+    def _credential_problem(self, failure: _AdmissionFailure) -> CredentialAdmissionError:
         spec = AUTH_FILE_DEFAULTS.get(self.kind)
         default = str(self.default_auth_file) if self.default_auth_file is not None else None
-        return _credential_error(
-            {
+        return CredentialAdmissionError(
+            ErrorCode.SANDBOX_UNAVAILABLE,
+            failure=failure,
+            details={
                 "kind": self.kind.value,
-                "reason": "credential_missing",
-                "auth_file": default,
                 "login": (
                     spec.default_relative_path.as_posix()
                     if spec is not None and default is not None
@@ -198,8 +258,12 @@ class HostCredentials:
                 "auth_file_variable": spec.environment_variable if spec is not None else None,
                 "api_key_variables": list(self.api_key_variables),
             },
-            self.auth_file or default,
+            path=self.auth_file or default,
         )
+
+    def missing(self) -> CredentialAdmissionError:
+        """Name the remedies when no login is available, even if a file exists."""
+        return self._credential_problem(("credential_missing", None))
 
 
 def configured_auth_files(env: Mapping[str, str]) -> dict[HarnessKind, str]:
