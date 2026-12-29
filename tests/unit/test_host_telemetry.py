@@ -98,5 +98,5 @@ def test_asgi_import_respects_opt_out(tmp_path: Path) -> None:
         "names = [type(h).__name__ for h in logging.getLogger().handlers]\n"
         "assert 'LoggingHandler' not in names, names\n"
     )
-    result = run_host_script(tmp_path, script)
+    result = run_host_script(tmp_path, script, OTEL_EXPORTER_OTLP_ENDPOINT="0")
     assert result.returncode == 0, result.stderr

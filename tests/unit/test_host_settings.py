@@ -45,6 +45,7 @@ def test_host_settings_module_import_smoke(tmp_path: Path) -> None:
         _PRINT_SETTINGS,
         TTH_ENV_FILE="",
         AGENTBAHN_ENV_FILE=str(env_file),
+        TTH_DB_PATH=str(tmp_path / "tth.sqlite3"),
     )
     assert result.returncode == 0, result.stderr
     values = json.loads(result.stdout.strip().splitlines()[-1])
@@ -196,11 +197,17 @@ def test_root_is_refused_over_the_service_users_data(tmp_path: Path) -> None:
     )
 
     # Subprocess check: host.settings refuses root before configure_logging creates TTH_LOG_FILE.
+    log_file = tmp_path / "tth.log"
     as_root = "import os\nos.geteuid = lambda: 0\n"
-    result = run_host_script(tmp_path, as_root + _PRINT_SETTINGS)
+    result = run_host_script(
+        tmp_path,
+        as_root + _PRINT_SETTINGS,
+        TTH_DB_PATH=str(tmp_path / "db.sqlite3"),
+        TTH_LOG_FILE=str(log_file),
+    )
     assert result.returncode != 0
     assert f"running as root, but {tmp_path} (TTH_DB_PATH) belongs to uid" in result.stderr
-    assert not (tmp_path / "tth.log").exists()
+    assert not log_file.exists()
 
 
 @pytest.mark.parametrize("url", [None, "", "  "])
