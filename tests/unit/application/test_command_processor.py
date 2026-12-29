@@ -39,6 +39,7 @@ from talktoharnesses.domain import (
     append_events,
     apply_steer,
     complete_turn,
+    edit_queued_prompt,
     new_conversation_state,
     start_turn,
     submit_turn,
@@ -1422,66 +1423,128 @@ async def test_submit_checkpoint_order_claim_to_delivered() -> None:
     assert positions == sorted(positions)
 
 
-class _FailingSubmitAdapter(_Adapter):
-    """A split whose submit raises ``error``."""
-
-    def __init__(self, error: DomainError) -> None:
+class _ScriptedSubmitAdapter(_Adapter):
+    def __init__(self, outcomes: tuple[DomainError | None, ...]) -> None:
         super().__init__()
-        self.error = error
+        self.outcomes = iter(outcomes)
+        self.sessions: list[HarnessSession] = []
         self.while_submitting: Callable[[], None] = lambda: None
 
     async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
-        self.submissions.append(request)
+        self.sessions.append(session)
+        await super().submit(session, request)
         self.while_submitting()
-        raise self.error
+        error = next(self.outcomes)
+        if error is not None:
+            raise error
+
+
+class _ScriptedResumeRuntime(_Runtime):
+    def __init__(
+        self,
+        persistence: MemoryPersistence,
+        adapter: _Adapter,
+        outcomes: tuple[ErrorCode | None, ...],
+    ) -> None:
+        super().__init__(persistence, adapter)
+        self.outcomes = iter(outcomes)
+        self.resume_count = 0
+        self.while_resuming: Callable[[], None] = lambda: None
+
+    async def resume(self, **kwargs: Any) -> HarnessSession:
+        self.resume_count += 1
+        self.while_resuming()
+        code = next(self.outcomes)
+        if code is not None:
+            raise DomainError(code, "resume failed")
+        return await super().resume(**kwargs)
 
 
 @dataclass
-class _FailedSubmit:
+class _SubmitResult:
     conversation_id: UUID
     command: Command
     queued: Command
-    adapter: _FailingSubmitAdapter
-    runtime: _Runtime
+    adapter: _ScriptedSubmitAdapter
+    runtime: _ScriptedResumeRuntime
     publisher: RecordingPublisher
     persistence: MemoryPersistence
+    raised: DomainError | None
 
     async def payloads(self) -> list[Any]:
         return [event.payload for event in self.persistence.events[self.conversation_id]]
 
 
-async def _submit_failing_with(error: DomainError, *, draining: bool = False) -> _FailedSubmit:
-    """Deliver the active turn's submit, raising ``error``, with the next
-    turn's submit deferred behind it (and the worker beginning to drain while
-    the submit is under way, with ``draining``)."""
+async def _submit_with_outcomes(
+    *outcomes: DomainError | None,
+    draining: bool = False,
+    resume_outcomes: tuple[ErrorCode | None, ...] = (),
+    drain_on_resume: bool = False,
+    handle_stale_owner: bool = False,
+    edited_prompt: str | None = None,
+) -> _SubmitResult:
+    from talktoharnesses.application.command_processor import _ProcessorRunning
+
     now, state = _bound_state()
+    assert state.binding is not None
+    if resume_outcomes:
+        state = state.model_copy(
+            update={"binding": state.binding.model_copy(update={"native_session_id": "original"})}
+        )
     first = submit_turn(state, prompt="one", idempotency_key="one", now=now)
-    started = start_turn(first.state, now=now)
-    second = submit_turn(started.state, prompt="two", idempotency_key="two", now=now)
+    # Recover a coalesced queued prompt. Other delivery failures also exercise
+    # what happens to a distinct next turn deferred behind the active one.
+    waiting = first.state if resume_outcomes else start_turn(first.state, now=now).state
+    second = submit_turn(waiting, prompt="two", idempotency_key="two", now=now)
     assert first.command is not None and second.command is not None
+    queued_state = (
+        edit_queued_prompt(second.state, prompt=edited_prompt, now=now).state
+        if edited_prompt is not None
+        else second.state
+    )
     persistence = MemoryPersistence()
-    persistence.seed(second.state)
+    persistence.seed(queued_state)
     claimed, queued = _claimed(first.command, now), _claimed(second.command, now)
     persistence.commands[claimed.id] = claimed
     persistence.commands[queued.id] = queued
-    adapter = _FailingSubmitAdapter(error)
-    runtime = _Runtime(persistence, adapter)
+    adapter = _ScriptedSubmitAdapter(outcomes)
+    runtime = _ScriptedResumeRuntime(persistence, adapter, resume_outcomes)
+    if resume_outcomes:
+        runtime.attach(queued_state, native_session_id="original")
     publisher = RecordingPublisher()
-    from talktoharnesses.application.command_processor import _ProcessorRunning
-
-    processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
+    processor = CommandProcessor(
+        persistence,
+        publisher,
+        runtime,  # type: ignore[arg-type]
+        poll_interval=0.001,
+        idle_poll_interval=0.001,
+    )
     processor._worker_id = "worker-1"
     processor._state = _ProcessorRunning()
     if draining:
         adapter.while_submitting = processor.begin_shutdown
-    # Settled, then raised again for the command's handler to log.
-    with pytest.raises(DomainError) as excinfo:
-        await processor._execute_command(claimed)
-    assert excinfo.value is error
-    assert len(adapter.submissions) == 1
-    return _FailedSubmit(
-        state.conversation.id, claimed, queued, adapter, runtime, publisher, persistence
+    if drain_on_resume:
+        runtime.while_resuming = processor.begin_shutdown
+    raised = None
+    try:
+        if handle_stale_owner:
+            await processor._handle_command(claimed)
+        else:
+            await processor._execute_command(claimed)
+    except DomainError as exc:
+        raised = exc
+    finally:
+        await processor.stop()
+    return _SubmitResult(
+        state.conversation.id, claimed, queued, adapter, runtime, publisher, persistence, raised
     )
+
+
+async def _submit_failing_with(error: DomainError, *, draining: bool = False) -> _SubmitResult:
+    failed = await _submit_with_outcomes(error, draining=draining)
+    assert failed.raised is error
+    assert len(failed.adapter.submissions) == 1
+    return failed
 
 
 @pytest.mark.asyncio
@@ -1548,77 +1611,101 @@ async def test_a_refused_submit_fails_the_turn_with_the_refusal() -> None:
     assert failed.persistence.commands[failed.queued.id].status is CommandStatus.ACCEPTED
 
 
-class _LostSessionAdapter(_Adapter):
-    """A split that no longer holds the session for its first ``losses`` submits."""
-
-    def __init__(self, losses: int) -> None:
-        super().__init__()
-        self.losses = losses
-        self.attempts: list[TurnRequest] = []
-
-    async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
-        self.attempts.append(request)
-        if len(self.attempts) <= self.losses:
-            raise DomainError(ErrorCode.NOT_FOUND, "split session not found")
-        await super().submit(session, request)
-
-
-async def _submit_to_lost_session(
-    losses: int,
-) -> tuple[_LostSessionAdapter, _Runtime, MemoryPersistence, Command, DomainError | None]:
-    from talktoharnesses.application.command_processor import _ProcessorRunning
-
-    now, state = _bound_state()
-    submitted = submit_turn(state, prompt="one", idempotency_key="one", now=now)
-    assert submitted.command is not None
-    persistence = MemoryPersistence()
-    persistence.seed(submitted.state)
-    claimed = _claimed(submitted.command, now)
-    persistence.commands[claimed.id] = claimed
-    adapter = _LostSessionAdapter(losses)
-    runtime = _Runtime(persistence, adapter)
-    # An idle runtime from before, whose split session has gone since.
-    runtime.attach(submitted.state)
-    processor = CommandProcessor(persistence, RecordingPublisher(), runtime)  # type: ignore[arg-type]
-    processor._state = _ProcessorRunning()
-    raised: DomainError | None = None
-    try:
-        await processor._execute_command(claimed)
-    except DomainError as exc:
-        raised = exc
-    finally:
-        await processor.stop()
-    return adapter, runtime, persistence, claimed, raised
-
-
 @pytest.mark.asyncio
-async def test_a_submit_to_a_lost_split_session_resumes_it_and_is_sent_once_more() -> None:
-    """Regression: the first prompt of a fork whose split session had expired
-    ended as delivery_ambiguous although its harness never got it."""
-    adapter, runtime, persistence, command, raised = await _submit_to_lost_session(1)
+@pytest.mark.parametrize(
+    ("retryable", "edited_prompt"),
+    [
+        (None, None),
+        (ErrorCode.SANDBOX_PREPARING, None),
+        (ErrorCode.CONVERSATION_BUSY, None),
+        (ErrorCode.SANDBOX_PREPARING, "edited prompt"),
+    ],
+)
+async def test_a_submit_to_a_lost_split_session_resumes_it_and_is_sent_once_more(
+    retryable: ErrorCode | None,
+    edited_prompt: str | None,
+) -> None:
+    lost = DomainError(ErrorCode.NOT_FOUND, "split session not found")
+    resume_outcomes = (retryable, None) if retryable is not None else (None,)
+    result = await _submit_with_outcomes(
+        lost, None, resume_outcomes=resume_outcomes, edited_prompt=edited_prompt
+    )
 
-    assert raised is None
-    assert runtime.closed_replaced_reason == "split_session_lost"
-    # The same turn, so nothing of it is recorded twice.
-    assert len(adapter.attempts) == 2
-    assert adapter.attempts[0] == adapter.attempts[1]
-    assert persistence.commands[command.id].status in {
-        CommandStatus.DELIVERED,
-        CommandStatus.SETTLED,
-    }
-    payloads = [event.payload for event in persistence.events[command.conversation_id]]
-    assert not any(isinstance(p, TurnOutcomeUnknownPayload) for p in payloads)
+    assert result.raised is None
+    assert result.runtime.closed_replaced_reason == "split_session_lost"
+    assert result.runtime.resume_count == len(resume_outcomes)
+    assert [session.native_session_id for session in result.adapter.sessions] == [
+        "original",
+        "session-1",
+    ]
+    first, resent = result.adapter.submissions
+    assert first == resent
+    assert resent.prompt == (edited_prompt if edited_prompt is not None else "one\ntwo")
+    assert result.persistence.commands[result.command.id].status is CommandStatus.DELIVERED
+    assert not any(
+        isinstance(p, TurnOutcomeUnknownPayload | TurnFailedPayload)
+        for p in await result.payloads()
+    )
 
 
 @pytest.mark.asyncio
 async def test_a_submit_whose_resumed_session_is_lost_too_ends_the_turn() -> None:
-    adapter, _runtime, persistence, command, raised = await _submit_to_lost_session(2)
+    lost = DomainError(ErrorCode.NOT_FOUND, "split session not found")
+    result = await _submit_with_outcomes(lost, lost, resume_outcomes=(None,))
 
-    assert raised is not None and raised.code is ErrorCode.NOT_FOUND
-    assert len(adapter.attempts) == 2
-    assert persistence.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
-    final = await persistence.get_worker_snapshot(command.conversation_id)
+    assert result.raised is lost
+    assert len(result.adapter.submissions) == 2
+    assert result.runtime.resume_count == 1
+    assert result.persistence.commands[result.command.id].status is CommandStatus.OUTCOME_UNKNOWN
+    [ended] = [p for p in await result.payloads() if isinstance(p, TurnOutcomeUnknownPayload)]
+    assert ended.message == "delivery_ambiguous"
+    final = await result.persistence.get_worker_snapshot(result.conversation_id)
     assert final.active_turn is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resume_outcomes",
+    [(ErrorCode.INVALID_STATE,), (ErrorCode.CONVERSATION_BUSY,) * MAX_TRANSIENT_STARTUP_ATTEMPTS],
+)
+async def test_lost_session_replacement_failure_is_a_startup_failure(
+    resume_outcomes: tuple[ErrorCode, ...],
+) -> None:
+    result = await _submit_with_outcomes(
+        DomainError(ErrorCode.NOT_FOUND, "split session not found"), resume_outcomes=resume_outcomes
+    )
+
+    assert result.raised is None
+    assert len(result.adapter.submissions) == 1
+    assert result.runtime.resume_count == len(resume_outcomes)
+    assert result.persistence.commands[result.command.id].status is CommandStatus.SETTLED
+    [ended] = [p for p in await result.payloads() if isinstance(p, TurnFailedPayload)]
+    assert ended.error_code == resume_outcomes[-1].value
+    assert not any(isinstance(p, TurnOutcomeUnknownPayload) for p in await result.payloads())
+    assert any(isinstance(event.payload, TurnFailedPayload) for event in result.publisher.events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [None, ErrorCode.INVALID_STATE, ErrorCode.STALE_OWNER])
+async def test_lost_session_replacement_leaves_the_turn_for_recovery(
+    code: ErrorCode | None,
+) -> None:
+    stale = code is ErrorCode.STALE_OWNER
+    result = await _submit_with_outcomes(
+        DomainError(ErrorCode.NOT_FOUND, "split session not found"),
+        resume_outcomes=(code,),
+        drain_on_resume=not stale,
+        handle_stale_owner=stale,
+    )
+
+    assert result.raised is None
+    assert result.runtime.let_go_reasons == (["stale_owner"] if stale else [])
+    assert len(result.adapter.submissions) == 1
+    assert result.persistence.commands[result.command.id].status is CommandStatus.DELIVERY_STARTED
+    assert not any(
+        isinstance(p, TurnOutcomeUnknownPayload | TurnFailedPayload)
+        for p in await result.payloads()
+    )
 
 
 @pytest.mark.asyncio

@@ -373,9 +373,8 @@ class RecoveryExecutor:
         # After terminalization status may be idle; still promote if caller needed observation.
         # For idle recovery, close candidate while retaining durable resume identity.
         if needs_observation:
-            await self._runtime.promote_candidate(conversation_id, binding.id)
             self._processor.set_fence(conversation_id, lease.fence)
-            self._processor.ensure_pump(conversation_id)
+            await self._processor.adopt_candidate(conversation_id, binding.id)
         else:
             await self._runtime.close_candidate(binding.id)
         await self.complete_attempt(

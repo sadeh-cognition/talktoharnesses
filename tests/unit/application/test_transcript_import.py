@@ -72,12 +72,13 @@ def _service(
     workdir: Path,
     *,
     seed_reply: SeedReply = "completed",
+    adapter_type: type[_ImportAdapter] = _ImportAdapter,
 ) -> tuple[TalkToHarnessesService, MemoryPersistence, RecordingPublisher, list[_ImportAdapter]]:
     persistence = MemoryPersistence()
     adapters: list[_ImportAdapter] = []
 
     def factory(kind: HarnessKind) -> _ImportAdapter:
-        adapter = _ImportAdapter(kind, seed_reply=seed_reply)
+        adapter = adapter_type(kind, seed_reply=seed_reply)
         adapters.append(adapter)
         return adapter
 

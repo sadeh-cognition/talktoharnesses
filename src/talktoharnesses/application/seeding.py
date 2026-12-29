@@ -61,14 +61,15 @@ class ConversationSeeder:
         publish: EventPublisher,
         clock: Callable[[], datetime],
         resolve_configuration: ConfigurationResolver,
-        ensure_pump: Callable[[UUID], None],
+        *,
+        adopt_candidate: Callable[[UUID, UUID], Awaitable[None]],
     ) -> None:
         self._persistence = persistence
         self._runtime = runtime
         self._publish = publish
         self._clock = clock
         self._resolve_configuration = resolve_configuration
-        self._ensure_pump = ensure_pump
+        self._adopt_candidate = adopt_candidate
         # Keyed imports and forks in flight on this worker, with their waiter count.
         self._locks: dict[UUID, tuple[asyncio.Lock, int]] = {}
 
@@ -359,9 +360,5 @@ class ConversationSeeder:
             logger.exception(
                 "publisher failed after transcript import commit; events remain durable"
             )
-        await self._runtime.promote_candidate(conversation_id, binding_id)
-        # Seeding let go of the session's event stream. A split closes a session
-        # nothing subscribes to once its detach grace runs out, so it is
-        # followed from here on, not from its first prompt.
-        self._ensure_pump(conversation_id)
+        await self._adopt_candidate(conversation_id, binding_id)
         return await self._persistence.get_conversation_snapshot(conversation_id, owner_id)

@@ -57,6 +57,7 @@ from talktoharnesses.domain.errors import (
     delivery_refused,
     not_attempted,
     public_message,
+    session_lost,
 )
 from talktoharnesses.domain.events import (
     ConversationEvent,
@@ -428,6 +429,15 @@ class CommandProcessor:
         """
         self._slot(conversation_id).lose_fence()
 
+    async def adopt_candidate(self, conversation_id: UUID, binding_id: UUID) -> None:
+        """Install the committed runtime and follow its events immediately.
+
+        A split starts its detach grace when a subscriber leaves, as after a
+        seeding turn. Follow even candidates that needed no seeding.
+        """
+        await self._runtime.promote_candidate(conversation_id, binding_id)
+        self.ensure_pump(conversation_id)
+
     def ensure_pump(self, conversation_id: UUID) -> None:
         if self.is_draining:
             return
@@ -634,39 +644,16 @@ class CommandProcessor:
             await self._switch_executor.execute(command)
             return
 
-        if await self._runtime.ensure_binding_current(command.conversation_id, state) is None:
-            # A cold sandbox start can outlive the claim lease; keep it
-            # renewed so the claim loop cannot hand this command out again.
-            lease_task = self.spawn_lease_keepalive(command)
-            try:
-                await self._ensure_runtime(state)
-            except Exception as exc:
-                # Stop renewing before settling: a renew tick landing after
-                # the settle commit fails with "lease not found" and cancels
-                # this task between the durable write and the live publish.
-                await self.cancel_lease_keepalive(lease_task)
-                lease_task = None
-                if _startup_error_is_retryable(exc, command):
-                    raise
-                logger.exception("runtime startup failed for command %s", command.id)
-                error = (
-                    exc
-                    if isinstance(exc, DomainError)
-                    else DomainError(ErrorCode.INVALID_STATE, "runtime startup failed")
-                )
-                await self._fail_undeliverable_command(command, error)
+        managed = await self._runtime.ensure_binding_current(command.conversation_id, state)
+        if managed is None:
+            managed = await self._start_command_runtime(command)
+            if managed is None:
                 return
-            finally:
-                await self.cancel_lease_keepalive(lease_task)
             state = await self._persistence.get_worker_snapshot(command.conversation_id)
             if command.id not in state.commands:
                 commands = dict(state.commands)
                 commands[command.id] = command
                 state = state.model_copy(update={"commands": commands})
-
-        managed = self._runtime.get_runtime(command.conversation_id)
-        if managed is None:
-            raise DomainError(ErrorCode.INVALID_STATE, "failed to obtain runtime")
 
         # Queued next-turn SUBMIT must wait until the active turn finishes.
         if (
@@ -720,11 +707,10 @@ class CommandProcessor:
         if self.is_draining:
             return
 
-        adapter = managed.adapter
-        session = managed.session
-
         if command.kind == CommandKind.ANSWER_INTERACTION:
-            await self._execute_answer_delivery(started_cmd, state, adapter, session)
+            await self._execute_answer_delivery(
+                started_cmd, state, managed.adapter, managed.session
+            )
             self.ensure_pump(command.conversation_id)
             return
 
@@ -738,22 +724,11 @@ class CommandProcessor:
             request = TurnRequest(
                 turn_id=turn_id,
                 command_id=command.id,
-                prompt=queued_prompt or command.payload.prompt,
+                prompt=queued_prompt if queued_prompt is not None else command.payload.prompt,
                 model=command.payload.model,
             )
-            try:
-                try:
-                    await adapter.submit(session, request)
-                except DomainError as exc:
-                    if exc.code is not ErrorCode.NOT_FOUND or self._letting_go(
-                        command.conversation_id
-                    ):
-                        raise
-                    managed = await self._replace_lost_session(started_cmd, managed)
-                    await managed.adapter.submit(managed.session, request)
-            except Exception as exc:
-                await _finish_delivery_cleanup(self._fail_delivery(started_cmd, exc))
-                raise
+            if not await self._execute_submit_delivery(started_cmd, managed, request):
+                return
         elif command.kind == CommandKind.STEER:
             assert isinstance(command.payload, SteerPayload)
             turn_id = (
@@ -761,8 +736,8 @@ class CommandProcessor:
             )
             if turn_id is None:
                 raise DomainError(ErrorCode.NO_ACTIVE_TURN, "steer has no target turn")
-            ok = await adapter.steer(
-                session,
+            ok = await managed.adapter.steer(
+                managed.session,
                 SteerRequest(
                     turn_id=turn_id,
                     command_id=command.id,
@@ -789,7 +764,7 @@ class CommandProcessor:
                 command.id,
                 state.active_turn.id if state.active_turn is not None else None,
             )
-            await adapter.interrupt(session)
+            await managed.adapter.interrupt(managed.session)
             logger.info(
                 "conversation %s: interrupt command %s acknowledged by adapter",
                 command.conversation_id,
@@ -823,29 +798,90 @@ class CommandProcessor:
 
         self.ensure_pump(command.conversation_id)
 
-    async def _replace_lost_session(
-        self, command: Command, managed: ManagedRuntime
-    ) -> ManagedRuntime:
-        """A runtime resuming the native session of ``managed``, whose split
-        answered NOT_FOUND to a turn: it no longer holds the session (its detach
-        grace ran out, or it restarted), so its harness never got the turn."""
+    async def _start_command_runtime(
+        self, command: Command, *, replacing_lost_session: bool = False
+    ) -> ManagedRuntime | None:
+        """Start under the claim lease and apply the startup failure policy.
+
+        A cold start can be reclaimed after its lease expires. A replacement
+        already has a delivery marker, so retry under the same claim and keep
+        the original request in memory.
+        """
         conversation_id = command.conversation_id
+        retries_remaining = MAX_TRANSIENT_STARTUP_ATTEMPTS - 1 if replacing_lost_session else 0
+        lease_task = self.spawn_lease_keepalive(command)
+        try:
+            while True:
+                if self._letting_go(conversation_id):
+                    return None
+                try:
+                    state = await self._persistence.get_worker_snapshot(conversation_id)
+                    if self._letting_go(conversation_id):
+                        return None
+                    await self._ensure_runtime(state)
+                    managed = self._runtime.get_runtime(conversation_id)
+                    if managed is None:
+                        raise DomainError(ErrorCode.INVALID_STATE, "failed to obtain runtime")
+                    return None if self._letting_go(conversation_id) else managed
+                except Exception as exc:
+                    if isinstance(exc, DomainError) and exc.code is ErrorCode.STALE_OWNER:
+                        raise
+                    if self._letting_go(conversation_id):
+                        return None
+                    if _startup_error_is_retryable(exc, command):
+                        if not replacing_lost_session:
+                            raise
+                        if retries_remaining:
+                            retries_remaining -= 1
+                            await asyncio.sleep(self._idle_poll_interval)
+                            continue
+                    logger.exception("runtime startup failed for command %s", command.id)
+                    error = (
+                        exc
+                        if isinstance(exc, DomainError)
+                        else DomainError(ErrorCode.INVALID_STATE, "runtime startup failed")
+                    )
+                    break
+        finally:
+            # A renew after settlement can cancel the command before publication.
+            await self.cancel_lease_keepalive(lease_task)
+        await self._fail_undeliverable_command(command, error)
+        return None
+
+    async def _execute_submit_delivery(
+        self, command: Command, managed: ManagedRuntime, request: TurnRequest
+    ) -> bool:
+        """Send the turn, replacing a lost split session at most once."""
+        conversation_id = command.conversation_id
+        try:
+            await managed.adapter.submit(managed.session, request)
+            return True
+        except Exception as exc:
+            if not session_lost(exc):
+                await _finish_delivery_cleanup(self._fail_delivery(command, exc))
+                raise
+
+        if self._letting_go(conversation_id):
+            return False
         logger.warning(
             "split session lost; resuming it for command=%s conversation=%s",
             command.id,
             conversation_id,
         )
         await self.quiesce_pump(conversation_id)
+        if self._letting_go(conversation_id):
+            return False
         await self._runtime.close_replaced_runtime(managed, reason="split_session_lost")
-        lease_task = self.spawn_lease_keepalive(command)
+        resumed = await self._start_command_runtime(command, replacing_lost_session=True)
+        if resumed is None or self._letting_go(conversation_id):
+            return False
+
         try:
-            await self._ensure_runtime(await self._persistence.get_worker_snapshot(conversation_id))
-        finally:
-            await self.cancel_lease_keepalive(lease_task)
-        resumed = self._runtime.get_runtime(conversation_id)
-        if resumed is None:
-            raise DomainError(ErrorCode.INVALID_STATE, "failed to obtain runtime")
-        return resumed
+            await resumed.adapter.submit(resumed.session, request)
+        except Exception as exc:
+            await _finish_delivery_cleanup(self._fail_delivery(command, exc))
+            raise
+        return True
 
     async def _execute_answer_delivery(
         self,
@@ -917,10 +953,9 @@ class CommandProcessor:
 
         After a refusal (:func:`delivery_refused`) the runtime stays: a turn
         fails with the split's code, an answer is left outcome unknown and its
-        turn goes on. Any other failure (a gateway 502 outlasting the adapter's
-        retries, a split's internal error) may come after the harness got the
-        delivery, so the turn it carries or that waits on it is abandoned: the
-        pump stops, the runtime is retired and the turn ends outcome unknown.
+        turn goes on. Other delivery failures can leave the outcome unknown.
+        A second lost session uses the same settlement so clients can resubmit.
+        The pump stops and the runtime is retired when abandoning the turn.
         A worker letting the conversation go leaves that to recovery.
         """
         conversation_id = command.conversation_id
@@ -1025,6 +1060,8 @@ class CommandProcessor:
         outcome instead of leaving the turn RUNNING or WAITING forever.
         """
         state = await self._persistence.get_worker_snapshot(command.conversation_id)
+        if self._letting_go(command.conversation_id):
+            return
         base_version = state.conversation.version
         now = self._clock()
         events: list[ConversationEvent] = []

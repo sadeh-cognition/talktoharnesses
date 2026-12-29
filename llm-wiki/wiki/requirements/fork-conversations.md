@@ -10,7 +10,7 @@ tags:
   - capability/conversations
   - status/implemented
 last_verified: 2026-12-26
-verified_against_commit: 9048be713e570bd769ba9aba9c0a8791696846ed
+verified_against_commit: a0167020385bc02844346ad0d82fa2eeb30dc39c
 sources:
   - raw/product/fork-conversations-requirements.md
 ---
@@ -25,7 +25,7 @@ An owner can fork a conversation: a new conversation that begins with a copy of 
 
 `POST /conversations/{conversation_id}/fork` with `{"harness_id", "through_turn_id", "approval_subject"}` answers `201` with the new conversation's snapshot. The copy is the source's retained messages and tool results of the turns that have ended in any way, in order, under new turn, message and tool ids; a turn still queued, running or waiting is left out, with every row of it. `through_turn_id`, when given, names the last turn to copy: the turns after it are left out too. A turn the source does not have is not found, and one that has not ended is refused as an invalid state. System messages, which no transcript carries either, are left out. The source is read in one transaction and is not changed; it may be archived or busy.
 
-The fork is created as an [import](export-and-import-transcripts.md) is: a candidate session starts on the named harness, is told the rendered handoff in one seeding turn (nothing, for a source without ended turns), and the conversation, its copied rows as completed turns, its binding and one `transcript_imported` event are committed together. The copied history is not limited to a transcript document's 5,000 entries. A failed seed closes the candidate and creates nothing. Once committed, the session's event stream is followed at once (`ensure_pump`), as after a harness switch: a split closes a session nothing subscribes to when its detach grace (120 seconds) runs out, which until 2026-12-29 lost the session of a fork or import whose first prompt came later than that.
+The fork is created as an [import](export-and-import-transcripts.md) is: a candidate session starts on the named harness, is told the rendered handoff in one seeding turn (nothing, for a source without ended turns), and the conversation, its copied rows as completed turns, its binding and one `transcript_imported` event are committed together. The copied history is not limited to a transcript document's 5,000 entries. A failed seed closes the candidate and creates nothing. The fork follows the [same event-stream rule after commit](export-and-import-transcripts.md) as an import.
 
 The fork has its own binding, native session, turns and event log, and no link to its source: TalkToHarnesses stores none. It has no manual title; `title_derived` comes from the first prompt it received itself, and from its earliest copied prompt until then, so a new fork is titled as its source's first prompt and takes its own title with its first turn. `approval_subject`, when given, is the fork's.
 
@@ -62,7 +62,7 @@ This is not a provider-native thread fork, which stays out of scope: the fork's 
 
 ## Test evidence
 
-- `tests/unit/application/test_conversation_fork.py` (`test_a_fork_follows_its_session_before_its_first_prompt`, for the session outliving the detach grace)
+- `tests/unit/application/test_conversation_fork.py` (`test_a_fork_follows_its_session_before_its_first_prompt`, for subscribing again after seeding)
 - `tests/test_fork_persistence.py`
 - `tests/unit/django/test_api_fork.py`
 - `tests/unit/test_client.py` (`test_fork_conversation_is_keyed_and_outlasts_the_seed`)

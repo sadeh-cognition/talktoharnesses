@@ -3587,3 +3587,13 @@ covers Prime Agent with no login file and points to the host admission tests.
 - [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md):
   a turn refused with `not_found` resumes the native session and is sent once
   more, unless an earlier attempt may have reached the split.
+
+## [2026-12-29] repair | Apply startup failure policy when replacing a lost session
+
+- [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md)
+  uses the command startup policy during replacement, with bounded retries
+  under the same claim so the resend keeps the full prompt.
+- [Fork Conversations](requirements/fork-conversations.md) and
+  [Export and Import Transcripts](requirements/export-and-import-transcripts.md)
+  share the follow-after-commit rule. The fork test observes a second
+  subscription after the seeding stream.

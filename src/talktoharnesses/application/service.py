@@ -221,14 +221,6 @@ class TalkToHarnessesService:
         # Propagate into a pre-built runtime (production ASGI constructs it first).
         runtime_manager._fault_callback = fault_callback
         self._broker = InteractionBroker(persistence, publisher, clock=clock)
-        self._seeder = ConversationSeeder(
-            persistence,
-            runtime_manager,
-            self._publish,
-            clock,
-            lambda owner_id, config: self._sandbox_configuration(owner_id, config, latest=True),
-            lambda conversation_id: self._processor.ensure_pump(conversation_id),
-        )
         self._processor = CommandProcessor(
             persistence,
             publisher,
@@ -237,6 +229,14 @@ class TalkToHarnessesService:
             interaction_broker=self._broker,
             lease_seconds=runtime_manager._policy.lease_duration,
             fault_callback=fault_callback,
+        )
+        self._seeder = ConversationSeeder(
+            persistence,
+            runtime_manager,
+            self._publish,
+            clock,
+            lambda owner_id, config: self._sandbox_configuration(owner_id, config, latest=True),
+            adopt_candidate=self._processor.adopt_candidate,
         )
         self._coordinator = WorkerCoordinator(
             persistence,

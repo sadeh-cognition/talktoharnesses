@@ -81,6 +81,8 @@ class _SwitchHost(Protocol):
 
     def ensure_pump(self, conversation_id: UUID) -> None: ...
 
+    async def adopt_candidate(self, conversation_id: UUID, binding_id: UUID) -> None: ...
+
 
 class SwitchCommandExecutor:
     """Executes durable harness-switch commands: candidate first, commit under OCC, promote."""
@@ -258,7 +260,7 @@ class SwitchCommandExecutor:
             fault_callback=self._fault_callback,
         )
         previous = self._runtime.get_runtime(conversation_id)
-        await self._runtime.promote_candidate(conversation_id, binding_id)
+        await self._host.adopt_candidate(conversation_id, binding_id)
         if previous is not None:
             try:
                 await self._runtime.close_replaced_runtime(previous)
@@ -267,7 +269,6 @@ class SwitchCommandExecutor:
                     "failed to close replaced runtime conversation=%s",
                     conversation_id,
                 )
-        self._host.ensure_pump(conversation_id)
 
     async def _release_to_accepted(self, command: Command, state: ConversationState) -> None:
         """Return a claimed command to the accepted pool without executing it."""

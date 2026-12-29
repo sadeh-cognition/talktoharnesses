@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/conversations
   - status/implemented
-last_verified: 2026-08-20
-verified_against_commit: bb3d2b755500fc663816d6cbd1a7cd7947a8920b
+last_verified: 2026-12-29
+verified_against_commit: a0167020385bc02844346ad0d82fa2eeb30dc39c
 sources:
   - raw/engineering/search-retention-transcripts.md
 ---
@@ -24,6 +24,11 @@ An owner can export a canonical transcript document and import one onto a harnes
 ## Current behavior
 
 `GET /conversations/{id}/transcript` returns `TranscriptDocument`. `POST /conversations/import` creates a conversation from a document and harness id, emitting a transcript-imported event. Import does not resume a provider-native session.
+
+Once the import is committed, the proxy follows the new session's event
+stream while it waits for its first prompt. The split's detach grace starts
+when a subscriber leaves, as after a seeding turn. Following the session
+after commit keeps it open past that grace.
 
 A document's tool names are at most 255 characters, the length of the stored
 tool name. Tool events now shorten a longer name to that length, ending it

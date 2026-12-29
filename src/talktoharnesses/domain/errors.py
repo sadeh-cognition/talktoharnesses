@@ -34,11 +34,9 @@ def not_attempted(error: BaseException) -> bool:
 # What a split refuses a turn or an interaction answer with before its harness
 # is asked: the session cannot take it now (no pending interaction, a turn
 # already running), the harness cannot run the turn's model, or the split holds
-# a different request under the same id. Every other failure of a delivery,
-# including a split's own internal error, may come after the harness got the
-# request, so its outcome is unknown. (For a session start, CONVERSATION_BUSY
-# is in NOT_ATTEMPTED instead: no runtime slot is free, and the start is tried
-# again.)
+# a different request under the same id. Apart from a lost session (see
+# session_lost), other delivery failures may come after the harness got the
+# request. For a session start, CONVERSATION_BUSY is in NOT_ATTEMPTED instead.
 DELIVERY_REFUSALS = frozenset(
     {
         ErrorCode.INVALID_STATE,
@@ -53,6 +51,17 @@ def delivery_refused(error: BaseException) -> TypeGuard[DomainError]:
     """Whether a turn's or answer's delivery failed because the harness was
     never asked (see :data:`DELIVERY_REFUSALS`)."""
     return isinstance(error, DomainError) and error.code in DELIVERY_REFUSALS
+
+
+def session_lost(error: BaseException) -> bool:
+    """Whether a turn submit found that the split no longer holds the session.
+
+    The split checks for the session before handing the turn to its harness.
+    After an uncertain attempt the adapter raises SplitDeliveryUncertain
+    instead. A second session loss is settled as delivery_ambiguous so clients
+    can resubmit the turn.
+    """
+    return isinstance(error, DomainError) and error.code is ErrorCode.NOT_FOUND
 
 
 class SandboxReplacementDeferred(DomainError):
