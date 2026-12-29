@@ -123,20 +123,7 @@ TRANSIENT_STARTUP_ERRORS = frozenset(
 MAX_TRANSIENT_STARTUP_ATTEMPTS = 3
 
 
-def _startup_error_is_retryable(exc: BaseException, command: Command) -> bool:
-    """Whether the command stays claimed and is delivered again.
-
-    A start that was not attempted (preparation, ownership, contention) can
-    recover without failing the turn. Other startup failures must reach
-    clients instead of retrying indefinitely.
-    """
-    if not isinstance(exc, DomainError):
-        return False
-    if not_attempted(exc):
-        return True
-    return (
-        exc.code in TRANSIENT_STARTUP_ERRORS and command.attempts < MAX_TRANSIENT_STARTUP_ATTEMPTS
-    )
+REPLACEMENT_START_RETRY_DELAYS = (1.0, 2.0)
 
 
 _PendingHarnessInput = tuple[HarnessEvent, datetime, EventOrigin]
@@ -646,9 +633,27 @@ class CommandProcessor:
 
         managed = await self._runtime.ensure_binding_current(command.conversation_id, state)
         if managed is None:
-            managed = await self._start_command_runtime(command)
-            if managed is None:
+            if self._letting_go(command.conversation_id):
                 return
+            try:
+                managed = await self._start_runtime(command, state)
+            except Exception as exc:
+                if isinstance(exc, DomainError) and exc.code is ErrorCode.STALE_OWNER:
+                    raise
+                if self._letting_go(command.conversation_id):
+                    return
+                if not_attempted(exc) or (
+                    isinstance(exc, DomainError)
+                    and exc.code in TRANSIENT_STARTUP_ERRORS
+                    and command.attempts < MAX_TRANSIENT_STARTUP_ATTEMPTS
+                ):
+                    raise
+                await self._settle_startup_failure(command, exc)
+                return
+            if self._letting_go(command.conversation_id):
+                return
+            if managed is None:
+                raise DomainError(ErrorCode.INVALID_STATE, "failed to obtain runtime")
             state = await self._persistence.get_worker_snapshot(command.conversation_id)
             if command.id not in state.commands:
                 commands = dict(state.commands)
@@ -798,54 +803,61 @@ class CommandProcessor:
 
         self.ensure_pump(command.conversation_id)
 
-    async def _start_command_runtime(
-        self, command: Command, *, replacing_lost_session: bool = False
+    async def _start_runtime(
+        self, command: Command, state: ConversationState
     ) -> ManagedRuntime | None:
-        """Start under the claim lease and apply the startup failure policy.
-
-        A cold start can be reclaimed after its lease expires. A replacement
-        already has a delivery marker, so retry under the same claim and keep
-        the original request in memory.
-        """
-        conversation_id = command.conversation_id
-        retries_remaining = MAX_TRANSIENT_STARTUP_ATTEMPTS - 1 if replacing_lost_session else 0
         lease_task = self.spawn_lease_keepalive(command)
         try:
-            while True:
-                if self._letting_go(conversation_id):
-                    return None
-                try:
-                    state = await self._persistence.get_worker_snapshot(conversation_id)
-                    if self._letting_go(conversation_id):
-                        return None
-                    await self._ensure_runtime(state)
-                    managed = self._runtime.get_runtime(conversation_id)
-                    if managed is None:
-                        raise DomainError(ErrorCode.INVALID_STATE, "failed to obtain runtime")
-                    return None if self._letting_go(conversation_id) else managed
-                except Exception as exc:
-                    if isinstance(exc, DomainError) and exc.code is ErrorCode.STALE_OWNER:
-                        raise
-                    if self._letting_go(conversation_id):
-                        return None
-                    if _startup_error_is_retryable(exc, command):
-                        if not replacing_lost_session:
-                            raise
-                        if retries_remaining:
-                            retries_remaining -= 1
-                            await asyncio.sleep(self._idle_poll_interval)
-                            continue
-                    logger.exception("runtime startup failed for command %s", command.id)
-                    error = (
-                        exc
-                        if isinstance(exc, DomainError)
-                        else DomainError(ErrorCode.INVALID_STATE, "runtime startup failed")
-                    )
-                    break
+            await self._ensure_runtime(state)
+            return self._runtime.get_runtime(command.conversation_id)
         finally:
             # A renew after settlement can cancel the command before publication.
             await self.cancel_lease_keepalive(lease_task)
+
+    async def _settle_startup_failure(self, command: Command, exc: Exception) -> None:
+        if isinstance(exc, DomainError) and exc.code is ErrorCode.STALE_OWNER:
+            raise exc
+        if self._letting_go(command.conversation_id):
+            return
+        logger.error("runtime startup failed for command %s", command.id, exc_info=exc)
+        error = (
+            exc
+            if isinstance(exc, DomainError)
+            else DomainError(ErrorCode.INVALID_STATE, "runtime startup failed")
+        )
         await self._fail_undeliverable_command(command, error)
+
+    async def _start_replacement_runtime(self, command: Command) -> ManagedRuntime | None:
+        """Retry under the same claim since the delivery marker prevents reclaim."""
+        conversation_id = command.conversation_id
+        for delay in (*REPLACEMENT_START_RETRY_DELAYS, None):
+            if self._letting_go(conversation_id):
+                return None
+            try:
+                state = await self._persistence.get_worker_snapshot(conversation_id)
+            except Exception as exc:
+                # The marked command cannot be reclaimed. Settle using a fresh read.
+                await self._settle_startup_failure(command, exc)
+                return None
+            if self._letting_go(conversation_id):
+                return None
+            try:
+                managed = await self._start_runtime(command, state)
+                if managed is None:
+                    raise DomainError(ErrorCode.INVALID_STATE, "failed to obtain runtime")
+                return managed
+            except Exception as exc:
+                if isinstance(exc, DomainError) and exc.code is ErrorCode.STALE_OWNER:
+                    raise
+                if self._letting_go(conversation_id):
+                    return None
+                if delay is None or not (
+                    not_attempted(exc)
+                    or (isinstance(exc, DomainError) and exc.code in TRANSIENT_STARTUP_ERRORS)
+                ):
+                    await self._settle_startup_failure(command, exc)
+                    return None
+            await asyncio.sleep(delay)
         return None
 
     async def _execute_submit_delivery(
@@ -871,8 +883,14 @@ class CommandProcessor:
         await self.quiesce_pump(conversation_id)
         if self._letting_go(conversation_id):
             return False
-        await self._runtime.close_replaced_runtime(managed, reason="split_session_lost")
-        resumed = await self._start_command_runtime(command, replacing_lost_session=True)
+        try:
+            await self._runtime.close_replaced_runtime(managed, reason="split_session_lost")
+        except Exception as exc:
+            if isinstance(exc, DomainError) and exc.code is ErrorCode.STALE_OWNER:
+                raise
+            # Runtime teardown frees the slot even when the lifecycle write fails.
+            logger.exception("failed to retire lost runtime conversation=%s", conversation_id)
+        resumed = await self._start_replacement_runtime(command)
         if resumed is None or self._letting_go(conversation_id):
             return False
 

@@ -25,6 +25,7 @@ from tth_types.model_calls import (
 
 from talktoharnesses.application.command_processor import (
     MAX_TRANSIENT_STARTUP_ATTEMPTS,
+    REPLACEMENT_START_RETRY_DELAYS,
     TRANSIENT_STARTUP_ERRORS,
     CommandProcessor,
 )
@@ -1065,6 +1066,43 @@ async def test_retryable_startup_error_keeps_command_claimed_below_attempt_cap(
 
 
 @pytest.mark.asyncio
+async def test_cold_start_snapshot_read_error_keeps_command_claimed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now, state = _bound_state()
+    submitted = submit_turn(state, prompt="hello", idempotency_key="k1", now=now)
+    assert submitted.command is not None
+    persistence = MemoryPersistence()
+    persistence.seed(submitted.state)
+    claimed = _claimed(submitted.command, now)
+    persistence.commands[claimed.id] = claimed
+    runtime = _Runtime(persistence, _Adapter())
+    publisher = RecordingPublisher()
+    processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
+    snapshot = persistence.get_worker_snapshot
+    reads = 0
+
+    async def read(conversation_id: UUID) -> ConversationState:
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            raise ConnectionError("snapshot read failed")
+        return await snapshot(conversation_id)
+
+    async def start(**kwargs: Any) -> None:
+        runtime.attach(state, native_session_id="session-1")
+
+    monkeypatch.setattr(persistence, "get_worker_snapshot", read)
+    monkeypatch.setattr(runtime, "start", start)
+    with pytest.raises(ConnectionError, match="snapshot read failed"):
+        await processor._execute_command(claimed)
+
+    assert persistence.commands[claimed.id].status is CommandStatus.CLAIMED
+    assert (await snapshot(state.conversation.id)).queued_turn is not None
+    assert publisher.events == []
+
+
+@pytest.mark.asyncio
 async def test_startup_failure_fails_active_turn_for_non_turn_command() -> None:
     """INTERRUPT against a runtime that can never start must still terminalize
     the active turn instead of settling silently and leaving it RUNNING."""
@@ -1482,6 +1520,10 @@ async def _submit_with_outcomes(
     drain_on_resume: bool = False,
     handle_stale_owner: bool = False,
     edited_prompt: str | None = None,
+    attempts: int = 1,
+    close_error: Exception | None = None,
+    drain_on_close: bool = False,
+    after_close: Callable[[CommandProcessor, MemoryPersistence], None] | None = None,
 ) -> _SubmitResult:
     from talktoharnesses.application.command_processor import _ProcessorRunning
 
@@ -1504,7 +1546,8 @@ async def _submit_with_outcomes(
     )
     persistence = MemoryPersistence()
     persistence.seed(queued_state)
-    claimed, queued = _claimed(first.command, now), _claimed(second.command, now)
+    claimed = _claimed(first.command, now, attempts=attempts)
+    queued = _claimed(second.command, now)
     persistence.commands[claimed.id] = claimed
     persistence.commands[queued.id] = queued
     adapter = _ScriptedSubmitAdapter(outcomes)
@@ -1525,6 +1568,18 @@ async def _submit_with_outcomes(
         adapter.while_submitting = processor.begin_shutdown
     if drain_on_resume:
         runtime.while_resuming = processor.begin_shutdown
+    close = runtime.close_replaced_runtime
+
+    async def retire(managed: Any, *, reason: str) -> None:
+        await close(managed, reason=reason)
+        if after_close is not None:
+            after_close(processor, persistence)
+        if drain_on_close:
+            processor.begin_shutdown()
+        if close_error is not None:
+            raise close_error
+
+    runtime.close_replaced_runtime = retire
     raised = None
     try:
         if handle_stale_owner:
@@ -1644,6 +1699,142 @@ async def test_a_submit_to_a_lost_split_session_resumes_it_and_is_sent_once_more
     assert result.persistence.commands[result.command.id].status is CommandStatus.DELIVERED
     assert not any(
         isinstance(p, TurnOutcomeUnknownPayload | TurnFailedPayload)
+        for p in await result.payloads()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("close_error", "startup_error", "draining"),
+    [
+        (ConnectionError("lifecycle write failed"), None, False),
+        (ConnectionError("lifecycle write failed"), ErrorCode.INVALID_STATE, False),
+        (DomainError(ErrorCode.STALE_OWNER, "ownership lost"), None, False),
+        (ConnectionError("lifecycle write failed"), None, True),
+    ],
+)
+async def test_lost_session_retirement_failure(
+    close_error: Exception, startup_error: ErrorCode | None, draining: bool
+) -> None:
+    stale = isinstance(close_error, DomainError)
+    result = await _submit_with_outcomes(
+        DomainError(ErrorCode.NOT_FOUND, "split session not found"),
+        None,
+        resume_outcomes=(startup_error,),
+        close_error=close_error,
+        drain_on_close=draining,
+        handle_stale_owner=stale,
+    )
+    assert result.raised is None
+    assert result.runtime.closed_replaced_reason == "split_session_lost"
+    assert result.runtime.let_go_reasons == (["stale_owner"] if stale else [])
+    failures = [p for p in await result.payloads() if isinstance(p, TurnFailedPayload)]
+    stored = result.persistence.commands[result.command.id]
+    if stale or draining:
+        assert result.runtime.resume_count == 0
+        assert len(result.adapter.submissions) == 1
+        assert stored.status is CommandStatus.DELIVERY_STARTED
+        assert not failures
+    elif startup_error is not None:
+        assert result.runtime.resume_count == 1
+        assert len(result.adapter.submissions) == 1
+        assert stored.status is CommandStatus.SETTLED
+        assert [p.error_code for p in failures] == [startup_error.value]
+        assert (
+            await result.persistence.get_worker_snapshot(result.conversation_id)
+        ).active_turn is None
+    else:
+        assert result.runtime.resume_count == 1
+        assert [s.native_session_id for s in result.adapter.sessions] == ["original", "session-1"]
+        assert stored.status is CommandStatus.DELIVERED
+        assert not failures
+    assert not any(isinstance(p, TurnOutcomeUnknownPayload) for p in await result.payloads())
+
+
+@pytest.mark.asyncio
+async def test_replacement_snapshot_read_failure_settles_the_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_next_read(processor: CommandProcessor, persistence: MemoryPersistence) -> None:
+        snapshot = persistence.get_worker_snapshot
+
+        async def fail(conversation_id: UUID) -> ConversationState:
+            monkeypatch.setattr(persistence, "get_worker_snapshot", snapshot)
+            raise ConnectionError("snapshot read failed")
+
+        monkeypatch.setattr(persistence, "get_worker_snapshot", fail)
+
+    result = await _submit_with_outcomes(
+        DomainError(ErrorCode.NOT_FOUND, "split session not found"),
+        resume_outcomes=(None,),
+        after_close=fail_next_read,
+    )
+    assert result.runtime.resume_count == 0
+    assert result.persistence.commands[result.command.id].status is CommandStatus.SETTLED
+    [failure] = [p for p in await result.payloads() if isinstance(p, TurnFailedPayload)]
+    assert failure.error_code == ErrorCode.INVALID_STATE.value
+    assert (
+        await result.persistence.get_worker_snapshot(result.conversation_id)
+    ).active_turn is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [ErrorCode.PROTOCOL_ERROR, ErrorCode.RUNTIME_TIMEOUT])
+async def test_replacement_retry_budget_is_independent_of_claim_attempts(
+    code: ErrorCode,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waits: list[float] = []
+    sleep = asyncio.sleep
+
+    async def record_wait(delay: float) -> None:
+        if delay in REPLACEMENT_START_RETRY_DELAYS:
+            waits.append(delay)
+        else:
+            await sleep(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", record_wait)
+    result = await _submit_with_outcomes(
+        DomainError(ErrorCode.NOT_FOUND, "split session not found"),
+        None,
+        resume_outcomes=(code, code, None),
+        attempts=MAX_TRANSIENT_STARTUP_ATTEMPTS,
+    )
+    assert waits == [1, 2]
+    assert result.runtime.resume_count == 3
+    assert len(result.adapter.submissions) == 2
+    assert result.persistence.commands[result.command.id].status is CommandStatus.DELIVERED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lose_fence", [False, True])
+async def test_replacement_wait_leaves_turn_for_recovery_when_worker_lets_go(
+    lose_fence: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def leave_during_wait(processor: CommandProcessor, persistence: MemoryPersistence) -> None:
+        sleep = asyncio.sleep
+
+        async def wait(delay: float) -> None:
+            if delay != REPLACEMENT_START_RETRY_DELAYS[0]:
+                await sleep(delay)
+            elif lose_fence:
+                processor._lose_fence(next(iter(persistence.states)))
+            else:
+                processor.begin_shutdown()
+
+        monkeypatch.setattr(asyncio, "sleep", wait)
+
+    result = await _submit_with_outcomes(
+        DomainError(ErrorCode.NOT_FOUND, "split session not found"),
+        resume_outcomes=(ErrorCode.CONVERSATION_BUSY, None),
+        after_close=leave_during_wait,
+    )
+    assert result.runtime.resume_count == 1
+    assert len(result.adapter.submissions) == 1
+    assert result.persistence.commands[result.command.id].status is CommandStatus.DELIVERY_STARTED
+    assert not any(
+        isinstance(p, TurnFailedPayload | TurnOutcomeUnknownPayload)
         for p in await result.payloads()
     )
 

@@ -3597,3 +3597,9 @@ covers Prime Agent with no login file and points to the host admission tests.
   [Export and Import Transcripts](requirements/export-and-import-transcripts.md)
   share the follow-after-commit rule. The fork test observes a second
   subscription after the seeding stream.
+
+## [2026-12-29] repair | Settle or retry submits after a lost split session
+
+- [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md)
+  describes recovery after a failed lifecycle write, the existing snapshot
+  used on cold starts, and the separate replacement retry budget.
