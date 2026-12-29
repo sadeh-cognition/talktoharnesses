@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from tests.runtime.fakes import SeedReply
+from tests.runtime.fakes import FollowingAdapter
 from tests.runtime.memory_persistence import MemoryPersistence
-from tests.unit.application.test_transcript_import import _config, _ImportAdapter, _service
+from tests.unit.application.test_transcript_import import _config, _service
 
 from talktoharnesses.application.handoff import (
     HandoffDocument,
@@ -29,10 +28,8 @@ from talktoharnesses.domain import (
     ToolOutcome,
     TurnStatus,
 )
-from talktoharnesses.domain.events import HarnessEvent
 from talktoharnesses.domain.models import CanonicalToolResult, Message, Turn
 from talktoharnesses.domain.turn_summaries import TurnSummaryQuery
-from talktoharnesses.providers import HarnessSession
 
 
 def _now() -> datetime:
@@ -472,31 +469,15 @@ async def test_fork_records_last_copied_source_turn_id_skipping_empty_and_system
     await service.stop()
 
 
-class _FollowingAdapter(_ImportAdapter):
-    def __init__(self, kind: HarnessKind, *, seed_reply: SeedReply = "completed") -> None:
-        super().__init__(kind, seed_reply=seed_reply)
-        self.subscribed = asyncio.Event()
-        self.sessions: list[HarnessSession] = []
-
-    async def events(self, session: HarnessSession) -> AsyncIterator[HarnessEvent]:
-        self.sessions.append(session)
-        if len(self.sessions) == 1:
-            async for event in super().events(session):
-                yield event
-            return
-        self.subscribed.set()
-        await asyncio.Future[None]()
-
-
 @pytest.mark.asyncio
 async def test_a_fork_follows_its_session_before_its_first_prompt(tmp_path: Path) -> None:
-    service, persistence, _publisher, adapters = _service(tmp_path, adapter_type=_FollowingAdapter)
+    service, persistence, _publisher, adapters = _service(tmp_path, adapter_type=FollowingAdapter)
     try:
         harness_id, source_id = await _source(service, persistence, tmp_path)
         snapshot = await service.fork_conversation("owner", source_id, harness_id)
 
         adapter = adapters[-1]
-        assert isinstance(adapter, _FollowingAdapter)
+        assert isinstance(adapter, FollowingAdapter)
         await asyncio.wait_for(adapter.subscribed.wait(), timeout=1)
         seed, follow = adapter.sessions
         assert seed == follow

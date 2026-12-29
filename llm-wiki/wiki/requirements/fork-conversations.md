@@ -9,7 +9,7 @@ tags:
   - type/requirement
   - capability/conversations
   - status/implemented
-last_verified: 2026-12-26
+last_verified: 2026-12-29
 verified_against_commit: a0167020385bc02844346ad0d82fa2eeb30dc39c
 sources:
   - raw/product/fork-conversations-requirements.md

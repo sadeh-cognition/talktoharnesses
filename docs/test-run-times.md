@@ -42,3 +42,5 @@ WSL2, unless the note says otherwise.
 | 2026-11-15 21:40 | 08e034b+dirty | tth-claude | 319 | 16.3 | same-load A/B, loadavg 55; user CPU 6.2 s |
 | 2026-11-15 21:40 | 08e034b (unoptimized) | tth-opencode | 217 | 23.0 | same-load A/B, loadavg 47; user CPU 6.4 s |
 | 2026-11-15 21:40 | 08e034b+dirty | tth-opencode | 218 | 11.3 | same-load A/B, loadavg 45; user CPU 4.0 s |
+| 2026-12-29 21:12 | 11940b2 | command processor | 70 | 9.35 | Isolated review workspace, focused pytest run with the existing virtualenv, production replacement waits |
+| 2026-12-29 21:12 | 11940b2+dirty | command processor | 78 | 3.75 | Isolated review workspace, focused pytest run with the existing virtualenv, replacement waits intercepted |

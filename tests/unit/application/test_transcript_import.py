@@ -9,7 +9,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from tests.runtime.fakes import FakeAdapter, SeedReply
+from tests.runtime.fakes import FakeAdapter, FollowingAdapter, SeedReply
 from tests.runtime.memory_persistence import MemoryPersistence
 from tests.unit.application.service_doubles import RecordingPublisher
 
@@ -72,12 +72,12 @@ def _service(
     workdir: Path,
     *,
     seed_reply: SeedReply = "completed",
-    adapter_type: type[_ImportAdapter] = _ImportAdapter,
-) -> tuple[TalkToHarnessesService, MemoryPersistence, RecordingPublisher, list[_ImportAdapter]]:
+    adapter_type: type[_ImportAdapter] | type[FollowingAdapter] = _ImportAdapter,
+) -> tuple[TalkToHarnessesService, MemoryPersistence, RecordingPublisher, list[FakeAdapter]]:
     persistence = MemoryPersistence()
-    adapters: list[_ImportAdapter] = []
+    adapters: list[FakeAdapter] = []
 
-    def factory(kind: HarnessKind) -> _ImportAdapter:
+    def factory(kind: HarnessKind) -> FakeAdapter:
         adapter = adapter_type(kind, seed_reply=seed_reply)
         adapters.append(adapter)
         return adapter

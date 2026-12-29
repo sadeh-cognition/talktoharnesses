@@ -5,18 +5,20 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Coroutine, Sequence
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
-from tests.runtime.fakes import ResumingSdkAdapter
+from tests.runtime.fakes import FollowingAdapter, ResumingSdkAdapter
 from tests.runtime.memory_persistence import MemoryPersistence
 from tests.unit.application.service_doubles import RecordingPublisher
 
 from talktoharnesses.application.command_processor import CommandProcessor
-from talktoharnesses.application.persistence import RecoveryAttempt
+from talktoharnesses.application.persistence import ConversationLease, RecoveryAttempt, WorkerFence
+from talktoharnesses.application.recovery import RecoveryDecision, RecoveryDecisionKind
 from talktoharnesses.application.worker_coordinator import WorkerCoordinator, _Recovered
 from talktoharnesses.domain.enums import (
     CommandKind,
@@ -42,7 +44,7 @@ from talktoharnesses.domain.models import (
     SubmitTurnPayload,
     Turn,
 )
-from talktoharnesses.domain.transitions import new_conversation_state
+from talktoharnesses.domain.transitions import new_conversation_state, submit_turn
 from talktoharnesses.providers.registry import AdapterRegistry
 from talktoharnesses.runtime.manager import ManagedRuntime, RuntimeManager
 from talktoharnesses.runtime.policy import RuntimePolicy
@@ -177,8 +179,6 @@ def _own(
     coordinator._processor.initialize_worker(worker_id)
     fence = 1
     # MemoryPersistence ownership checks use wall-clock now(), not the coordinator clock.
-    from talktoharnesses.application.persistence import ConversationLease
-
     persistence.ownership[conversation_id] = ConversationLease(
         worker_id,
         fence,
@@ -539,6 +539,59 @@ async def test_recovery_falls_through_to_handoff(
     # The rotated session's own model and seed usage replace the old session's.
     assert binding.session_model == session_model
     assert binding.session_usage == seed_usage
+
+
+@pytest.mark.asyncio
+async def test_recovery_handoff_follows_the_candidate_under_the_recovery_fence(
+    tmp_path: Path,
+) -> None:
+    coordinator, persistence, runtime = _coordinator()
+    cid, _, _ = _seed_live_state(persistence, requires_recreation=True)
+    state = await persistence.get_worker_snapshot(cid)
+    assert state.binding is not None
+    config = state.binding.configuration.model_copy(update={"working_directory": str(tmp_path)})
+    state = state.model_copy(
+        update={"binding": state.binding.model_copy(update={"configuration": config})}
+    )
+    queued = submit_turn(state, now=_now(), prompt="next", idempotency_key="next")
+    persistence.seed(queued.state)
+
+    lease = WorkerFence(worker_id="worker-a", fence=1)
+    persistence.ownership[cid] = ConversationLease(
+        lease.worker_id, lease.fence, datetime.now(UTC) + timedelta(hours=1)
+    )
+    processor = coordinator._processor
+    processor.initialize_worker(lease.worker_id)
+    assert processor.worker_fence(cid) is None
+    adapter = FollowingAdapter(HarnessKind.GROK)
+    observed_fences: list[WorkerFence | None] = []
+    adapter.on_follow = lambda session: observed_fences.append(
+        processor.worker_fence(session.conversation_id)
+    )
+    runtime._registry.register(HarnessKind.GROK, lambda: adapter)  # type: ignore[arg-type]
+    decision = RecoveryDecision(
+        kind=RecoveryDecisionKind.HANDOFF_FALLBACK,
+        action=RecoveryAction.HANDOFF_FALLBACK,
+        reason_code=RecoveryReasonCode.RECOVERY_FALLBACK,
+        observed_delivery_phase=ObservedDeliveryPhase.DELIVERED,
+    )
+    loop = asyncio.get_running_loop()
+    previous_factory = loop.get_task_factory()
+    try:
+        # A pump that subscribes immediately must already have the recovery fence.
+        loop.set_task_factory(asyncio.eager_task_factory)  # type: ignore[attr-defined]
+        await coordinator._executor.apply_handoff_fallback(
+            queued.state, decision, lease=lease, attempt_id=None, trigger=RecoveryTrigger.STARTUP
+        )
+        await asyncio.wait_for(adapter.subscribed.wait(), timeout=1)
+        assert observed_fences == [lease]
+        promoted = runtime.get_runtime(cid)
+        assert promoted is not None
+        assert adapter.sessions[-1] == promoted.session
+    finally:
+        loop.set_task_factory(previous_factory)
+        await processor.stop()
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio

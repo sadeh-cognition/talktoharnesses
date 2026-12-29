@@ -9,7 +9,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from tests.runtime.fakes import FakeAdapter, SeedReply
+from tests.runtime.fakes import FakeAdapter, FollowingAdapter, SeedReply
 from tests.runtime.memory_persistence import MemoryPersistence
 from tests.unit.application.service_doubles import RecordingPublisher
 from tth_types.public_messages import public_message
@@ -65,13 +65,15 @@ def _service(
     workdir: Path,
     *,
     target_seed: SeedReply = "completed",
+    target_adapter: type[_SwitchAdapter] | type[FollowingAdapter] = _SwitchAdapter,
     sandbox_policies: SandboxPolicyStore | None = None,
-) -> tuple[TalkToHarnessesService, MemoryPersistence, RecordingPublisher, list[_SwitchAdapter]]:
+) -> tuple[TalkToHarnessesService, MemoryPersistence, RecordingPublisher, list[FakeAdapter]]:
     persistence = MemoryPersistence()
-    adapters: list[_SwitchAdapter] = []
+    adapters: list[FakeAdapter] = []
 
-    def factory(kind: HarnessKind, seed_reply: SeedReply) -> _SwitchAdapter:
-        adapter = _SwitchAdapter(kind, seed_reply=seed_reply)
+    def factory(kind: HarnessKind, seed_reply: SeedReply) -> FakeAdapter:
+        adapter_type = target_adapter if kind is HarnessKind.CODEX else _SwitchAdapter
+        adapter = adapter_type(kind, seed_reply=seed_reply)
         adapters.append(adapter)
         return adapter
 
@@ -225,56 +227,61 @@ async def test_switch_target_requires_successful_probe(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_worker_switch_commits_new_binding_and_promotes_candidate(tmp_path: Path) -> None:
-    service, persistence, publisher, adapters = _service(tmp_path)
-    cid, target_id = await _conversation_on_grok(service, tmp_path)
-    _seed_retained_turn(persistence, cid)
+    service, persistence, publisher, adapters = _service(tmp_path, target_adapter=FollowingAdapter)
+    try:
+        cid, target_id = await _conversation_on_grok(service, tmp_path)
+        _seed_retained_turn(persistence, cid)
 
-    state = await persistence.get_worker_snapshot(cid)
-    assert state.binding is not None
-    previous_binding = state.binding
-    await service._runtime.start(
-        conversation_id=cid,
-        owner_id="owner",
-        configuration=previous_binding.configuration,
-    )
-    previous_runtime = service._runtime.get_runtime(cid)
-    assert previous_runtime is not None
+        state = await persistence.get_worker_snapshot(cid)
+        assert state.binding is not None
+        previous_binding = state.binding
+        await service._runtime.start(
+            conversation_id=cid,
+            owner_id="owner",
+            configuration=previous_binding.configuration,
+        )
+        previous_runtime = service._runtime.get_runtime(cid)
+        assert previous_runtime is not None
 
-    await service.switch_harness("owner", cid, harness_id=target_id, idempotency_key="k1")
-    claimed = await _claim(persistence, CommandKind.SWITCH_HARNESS)
-    service.processor._worker_id = "worker-1"
-    created = len(adapters)
-    await service.processor._execute_command(claimed)
+        await service.switch_harness("owner", cid, harness_id=target_id, idempotency_key="k1")
+        claimed = await _claim(persistence, CommandKind.SWITCH_HARNESS)
+        service.processor._worker_id = "worker-1"
+        created = len(adapters)
+        await service.processor._execute_command(claimed)
 
-    switched = await persistence.get_worker_snapshot(cid)
-    assert switched.binding is not None
-    assert switched.binding.kind is HarnessKind.CODEX
-    assert switched.binding.id != previous_binding.id
-    assert switched.binding.harness_instance_id == target_id
-    assert switched.conversation.current_binding_id == switched.binding.id
-    # A new binding never carries the previous native session identity.
-    assert switched.binding.native_session_id is not None
-    assert switched.binding.native_session_id != previous_binding.native_session_id
+        switched = await persistence.get_worker_snapshot(cid)
+        assert switched.binding is not None
+        assert switched.binding.kind is HarnessKind.CODEX
+        assert switched.binding.id != previous_binding.id
+        assert switched.binding.harness_instance_id == target_id
+        assert switched.conversation.current_binding_id == switched.binding.id
+        # A new binding never carries the previous native session identity.
+        assert switched.binding.native_session_id is not None
+        assert switched.binding.native_session_id != previous_binding.native_session_id
 
-    assert [e.type for e in publisher.events if e.type.startswith("harness_switch")] == [
-        "harness_switched"
-    ]
-    assert persistence.commands[claimed.id].status is CommandStatus.SETTLED
+        assert [e.type for e in publisher.events if e.type.startswith("harness_switch")] == [
+            "harness_switched"
+        ]
+        assert persistence.commands[claimed.id].status is CommandStatus.SETTLED
 
-    promoted = service._runtime.get_runtime(cid)
-    assert promoted is not None
-    assert promoted.session.binding_id == switched.binding.id
-    assert promoted is not previous_runtime
-    assert previous_runtime.closed is True
+        promoted = service._runtime.get_runtime(cid)
+        assert promoted is not None
+        assert promoted.session.binding_id == switched.binding.id
+        assert promoted is not previous_runtime
+        assert previous_runtime.closed is True
 
-    # The candidate received exactly the rendered retained handoff.
-    (candidate_adapter,) = adapters[created:]
-    assert candidate_adapter.kind is HarnessKind.CODEX
-    assert [r.prompt.splitlines()[2:-2] for r in candidate_adapter.submissions] == [
-        ["[user]: build the thing"]
-    ]
+        # The candidate received exactly the rendered retained handoff.
+        (candidate_adapter,) = adapters[created:]
+        assert candidate_adapter.kind is HarnessKind.CODEX
+        assert [r.prompt.splitlines()[2:-2] for r in candidate_adapter.submissions] == [
+            ["[user]: build the thing"]
+        ]
 
-    await service.stop()
+        assert isinstance(candidate_adapter, FollowingAdapter)
+        await asyncio.wait_for(candidate_adapter.subscribed.wait(), timeout=1)
+        assert candidate_adapter.sessions == [promoted.session, promoted.session]
+    finally:
+        await service.stop()
 
 
 @pytest.mark.asyncio
@@ -343,7 +350,7 @@ async def _switch_over_a_commit_while_seeding(
     change: Callable[[MemoryPersistence, ConversationState], ConversationState],
     warning: ProviderWarningPayload,
 ) -> tuple[
-    TalkToHarnessesService, MemoryPersistence, UUID, ConversationState, list[str], _SwitchAdapter
+    TalkToHarnessesService, MemoryPersistence, UUID, ConversationState, list[str], FakeAdapter
 ]:
     """Run a switch whose candidate is seeded while ``change`` and ``warning`` commit.
 

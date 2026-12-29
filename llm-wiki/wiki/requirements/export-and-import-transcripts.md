@@ -10,7 +10,7 @@ tags:
   - capability/conversations
   - status/implemented
 last_verified: 2026-12-29
-verified_against_commit: a0167020385bc02844346ad0d82fa2eeb30dc39c
+verified_against_commit: 11940b237c1dcacdd3005f73fa9fa2261d1514c3
 sources:
   - raw/engineering/search-retention-transcripts.md
 ---
@@ -54,9 +54,11 @@ No gap remains against the documented portability contract.
 - `src/talktoharnesses/application/service.py` (`export_transcript`, `import_transcript`)
 - `src/talktoharnesses/domain/transcripts.py`
 - `src/talktoharnesses/application/transcripts.py`
+- `src/talktoharnesses/application/seeding.py` (`ConversationSeeder`) commits the import before calling `CommandProcessor.adopt_candidate` in `src/talktoharnesses/application/command_processor.py`.
 
 ## Test evidence
 
+- `tests/unit/application/test_conversation_fork.py` (`test_a_fork_follows_its_session_before_its_first_prompt` exercises the shared fork and import seeding path.)
 - `tests/unit/application/test_transcript_import.py` (`test_export_shortens_a_tool_name_over_the_transcript_limit`)
 - `tth-types/tests/test_events.py`
 - `tests/unit/domain/test_transcripts.py`

@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 from uuid import UUID
 
+from talktoharnesses.application._helpers import settle_command
 from talktoharnesses.application.event_dispatcher import apply_outcome_unknown
 from talktoharnesses.application.recovery import (
     delivery_ambiguous,
@@ -108,6 +109,40 @@ def refused_delivery(command_id: UUID, error: DomainError, *, now: datetime) -> 
         return state.model_copy(
             update={"commands": {**state.commands, settled.id: settled}}
         ), events
+
+    return transition
+
+
+def startup_failure(command: Command, error: DomainError, *, now: datetime) -> TurnEnding:
+    """Fail the active turn and any queued turn carried by the failed command.
+
+    The runtime manager records its own lifecycle failures. Without a runtime,
+    a failed interrupt or steer also leaves the active turn unable to progress.
+    """
+    message = public_message(error.code, details=error.details)
+
+    def transition(
+        state: ConversationState,
+    ) -> tuple[ConversationState, Sequence[ConversationEvent]] | None:
+        current = state.commands.get(command.id, command)
+        if current.status not in {CommandStatus.CLAIMED, CommandStatus.DELIVERY_STARTED}:
+            return None
+        events: list[ConversationEvent] = []
+        commands = {current.id: settle_command(current, now=now)}
+        queued = state.queued_turn
+        for turn in (state.active_turn, queued):
+            if turn is None or (turn is queued and turn.command_id != current.id):
+                continue
+            result = fail_turn(
+                state, now=now, turn_id=turn.id, error_code=error.code.value, message=message
+            )
+            state = result.state
+            events.extend(result.events)
+            if turn.command_id is not None and turn.command_id != current.id:
+                turn_command = state.commands.get(turn.command_id)
+                if turn_command is not None:
+                    commands[turn_command.id] = settle_command(turn_command, now=now)
+        return state.model_copy(update={"commands": {**state.commands, **commands}}), events
 
     return transition
 

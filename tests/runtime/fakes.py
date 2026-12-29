@@ -6,7 +6,8 @@ A regular module rather than the conftest, so every test imports the same
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -109,12 +110,8 @@ class FakeAdapter:
 
     async def start(self, request: StartSessionRequest) -> HarnessSession:
         if self.hang_start:
-            import asyncio
-
             await asyncio.sleep(3600)
         if self.start_delay:
-            import asyncio
-
             await asyncio.sleep(self.start_delay)
         return HarnessSession(
             conversation_id=request.conversation_id,
@@ -129,8 +126,6 @@ class FakeAdapter:
     async def resume(self, request: ResumeSessionRequest) -> HarnessSession:
         self.resume_requests.append(request)
         if self.hang_start:
-            import asyncio
-
             await asyncio.sleep(3600)
         return HarnessSession(
             conversation_id=request.conversation_id,
@@ -149,8 +144,6 @@ class FakeAdapter:
     async def interrupt(self, session: HarnessSession) -> None:
         self.interrupt_calls += 1
         if self.hang_interrupt:
-            import asyncio
-
             await asyncio.sleep(3600)
 
     async def answer_interaction(
@@ -168,8 +161,6 @@ class FakeAdapter:
             for event in self._seed_events(self.submissions[-1].turn_id):
                 yield event
             if self.seed_reply == "hang":
-                import asyncio
-
                 await asyncio.sleep(3600)
 
         return _gen()
@@ -201,10 +192,29 @@ class FakeAdapter:
 
     async def close(self, session: HarnessSession) -> None:
         if self.hang_close:
-            import asyncio
-
             await asyncio.sleep(3600)
         self.closed = True
+
+
+class FollowingAdapter(FakeAdapter):
+    """Reply to seeding once, then record and hold the live subscription."""
+
+    def __init__(self, kind: HarnessKind, *, seed_reply: SeedReply = "completed") -> None:
+        super().__init__(seed_reply=seed_reply)
+        self.kind = kind
+        self.subscribed = asyncio.Event()
+        self.sessions: list[HarnessSession] = []
+        self.on_follow: Callable[[HarnessSession], None] = lambda session: None
+
+    async def events(self, session: HarnessSession) -> AsyncIterator[HarnessEvent]:
+        self.sessions.append(session)
+        if len(self.sessions) == 1 and self.submissions:
+            async for event in super().events(session):
+                yield event
+            return
+        self.on_follow(session)
+        self.subscribed.set()
+        await asyncio.Future[None]()
 
 
 class ResumingSdkAdapter(FakeAdapter):

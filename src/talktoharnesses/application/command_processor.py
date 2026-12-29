@@ -14,7 +14,6 @@ from uuid import UUID
 from talktoharnesses.application._helpers import (
     public_failure_message,
     safe_publish,
-    settle_command,
 )
 from talktoharnesses.application.conflict_retry import retry_on_conflict
 from talktoharnesses.application.delta_batcher import DeltaBatcher
@@ -50,6 +49,7 @@ from talktoharnesses.application.turn_endings import (
     delivery_outcome_unknown,
     refused_delivery,
     release_queued_submit,
+    startup_failure,
 )
 from talktoharnesses.domain.enums import CommandKind, CommandStatus, ErrorCode
 from talktoharnesses.domain.errors import (
@@ -75,7 +75,6 @@ from talktoharnesses.domain.models import (
 from talktoharnesses.domain.transitions import (
     ConversationState,
     apply_steer,
-    fail_turn,
     start_turn,
 )
 from talktoharnesses.providers.adapter import (
@@ -124,6 +123,19 @@ MAX_TRANSIENT_STARTUP_ATTEMPTS = 3
 
 
 REPLACEMENT_START_RETRY_DELAYS = (1.0, 2.0)
+
+
+class _RuntimeDisappeared(DomainError):
+    """Startup returned successfully, but no runtime is registered."""
+
+
+def _startup_error_is_retryable(error: Exception, *, attempts: int | None = None) -> bool:
+    if not_attempted(error):
+        return True
+    return (attempts is None or attempts < MAX_TRANSIENT_STARTUP_ATTEMPTS) and (
+        isinstance(error, _RuntimeDisappeared)
+        or (isinstance(error, DomainError) and error.code in TRANSIENT_STARTUP_ERRORS)
+    )
 
 
 _PendingHarnessInput = tuple[HarnessEvent, datetime, EventOrigin]
@@ -636,24 +648,22 @@ class CommandProcessor:
             if self._letting_go(command.conversation_id):
                 return
             try:
-                managed = await self._start_runtime(command, state)
+                lease_task = self.spawn_lease_keepalive(command)
+                try:
+                    managed = await self._start_runtime(command, state)
+                finally:
+                    await self.cancel_lease_keepalive(lease_task)
             except Exception as exc:
                 if isinstance(exc, DomainError) and exc.code is ErrorCode.STALE_OWNER:
                     raise
                 if self._letting_go(command.conversation_id):
                     return
-                if not_attempted(exc) or (
-                    isinstance(exc, DomainError)
-                    and exc.code in TRANSIENT_STARTUP_ERRORS
-                    and command.attempts < MAX_TRANSIENT_STARTUP_ATTEMPTS
-                ):
+                if _startup_error_is_retryable(exc, attempts=command.attempts):
                     raise
                 await self._settle_startup_failure(command, exc)
                 return
             if self._letting_go(command.conversation_id):
                 return
-            if managed is None:
-                raise DomainError(ErrorCode.INVALID_STATE, "failed to obtain runtime")
             state = await self._persistence.get_worker_snapshot(command.conversation_id)
             if command.id not in state.commands:
                 commands = dict(state.commands)
@@ -803,67 +813,69 @@ class CommandProcessor:
 
         self.ensure_pump(command.conversation_id)
 
-    async def _start_runtime(
-        self, command: Command, state: ConversationState
-    ) -> ManagedRuntime | None:
-        lease_task = self.spawn_lease_keepalive(command)
-        try:
-            await self._ensure_runtime(state)
-            return self._runtime.get_runtime(command.conversation_id)
-        finally:
-            # A renew after settlement can cancel the command before publication.
-            await self.cancel_lease_keepalive(lease_task)
+    async def _start_runtime(self, command: Command, state: ConversationState) -> ManagedRuntime:
+        await self._ensure_runtime(state)
+        managed = self._runtime.get_runtime(command.conversation_id)
+        if managed is None:
+            raise _RuntimeDisappeared(ErrorCode.INVALID_STATE, "failed to obtain runtime")
+        return managed
 
     async def _settle_startup_failure(self, command: Command, exc: Exception) -> None:
-        if isinstance(exc, DomainError) and exc.code is ErrorCode.STALE_OWNER:
-            raise exc
-        if self._letting_go(command.conversation_id):
-            return
         logger.error("runtime startup failed for command %s", command.id, exc_info=exc)
         error = (
             exc
             if isinstance(exc, DomainError)
             else DomainError(ErrorCode.INVALID_STATE, "runtime startup failed")
         )
-        await self._fail_undeliverable_command(command, error)
+        fail = startup_failure(command, error, now=self._clock())
+
+        def ending(
+            state: ConversationState,
+        ) -> tuple[ConversationState, Sequence[ConversationEvent]] | None:
+            if self._letting_go(command.conversation_id):
+                return None
+            return fail(state)
+
+        if await self._commit_turn_ending(command.conversation_id, ending):
+            get_observability().record_command(kind=command.kind, outcome="failed")
 
     async def _start_replacement_runtime(self, command: Command) -> ManagedRuntime | None:
-        """Retry under the same claim since the delivery marker prevents reclaim."""
+        """Return None when the turn was settled or left for recovery."""
         conversation_id = command.conversation_id
-        for delay in (*REPLACEMENT_START_RETRY_DELAYS, None):
+        # A marked delivery cannot be reclaimed. The conversation fence guards its writes.
+        last_error: Exception | None = None
+        for delay in (0.0, *REPLACEMENT_START_RETRY_DELAYS):
+            if delay:
+                await asyncio.sleep(delay)
             if self._letting_go(conversation_id):
                 return None
+            reading_snapshot = True
             try:
                 state = await self._persistence.get_worker_snapshot(conversation_id)
-            except Exception as exc:
-                # The marked command cannot be reclaimed. Settle using a fresh read.
-                await self._settle_startup_failure(command, exc)
-                return None
-            if self._letting_go(conversation_id):
-                return None
-            try:
-                managed = await self._start_runtime(command, state)
-                if managed is None:
-                    raise DomainError(ErrorCode.INVALID_STATE, "failed to obtain runtime")
-                return managed
+                if self._letting_go(conversation_id):
+                    return None
+                reading_snapshot = False
+                return await self._start_runtime(command, state)
             except Exception as exc:
                 if isinstance(exc, DomainError) and exc.code is ErrorCode.STALE_OWNER:
                     raise
-                if self._letting_go(conversation_id):
-                    return None
-                if delay is None or not (
-                    not_attempted(exc)
-                    or (isinstance(exc, DomainError) and exc.code in TRANSIENT_STARTUP_ERRORS)
+                last_error = exc
+                if not (
+                    _startup_error_is_retryable(exc)
+                    or (reading_snapshot and not isinstance(exc, DomainError))
                 ):
-                    await self._settle_startup_failure(command, exc)
-                    return None
-            await asyncio.sleep(delay)
+                    break
+        assert last_error is not None  # The first attempt has no delay.
+        await self._settle_startup_failure(command, last_error)
         return None
 
     async def _execute_submit_delivery(
         self, command: Command, managed: ManagedRuntime, request: TurnRequest
     ) -> bool:
-        """Send the turn, replacing a lost split session at most once."""
+        """Send the turn, replacing a lost split session at most once.
+
+        Return False when the turn was settled or left for recovery.
+        """
         conversation_id = command.conversation_id
         try:
             await managed.adapter.submit(managed.session, request)
@@ -1064,62 +1076,6 @@ class CommandProcessor:
             lease=self.worker_fence(command.conversation_id),
         )
         await self._safe_publish(committed, state=next_state)
-
-    async def _fail_undeliverable_command(self, command: Command, exc: DomainError) -> None:
-        """Settle a command whose runtime can never start.
-
-        Left CLAIMED, the command would be reclaimed after every lease expiry
-        and retried forever against the same permanent sandbox failure; the
-        session-failure event is already persisted by the runtime manager, so
-        only the command and the turns that depended on the runtime still need
-        resolving. Without a runtime the active turn can never progress, so it
-        fails alongside any queued turn this command carried; a non-turn
-        command (interrupt, steer) therefore still produces a client-visible
-        outcome instead of leaving the turn RUNNING or WAITING forever.
-        """
-        state = await self._persistence.get_worker_snapshot(command.conversation_id)
-        if self._letting_go(command.conversation_id):
-            return
-        base_version = state.conversation.version
-        now = self._clock()
-        events: list[ConversationEvent] = []
-        message = public_failure_message(exc, ErrorCode.INVALID_STATE)
-        doomed = [
-            turn
-            for turn in (state.active_turn, state.queued_turn)
-            if turn is not None and (turn is state.active_turn or turn.command_id == command.id)
-        ]
-        rows: dict[UUID, Command] = {}
-        for turn in doomed:
-            result = fail_turn(
-                state,
-                now=now,
-                turn_id=turn.id,
-                error_code=exc.code.value,
-                message=message,
-            )
-            state = result.state
-            events.extend(result.events)
-            turn_command = (
-                state.commands.get(turn.command_id) if turn.command_id is not None else None
-            )
-            if turn_command is not None and turn_command.id != command.id:
-                rows[turn_command.id] = settle_command(turn_command, now=now)
-        settled = settle_command(state.commands.get(command.id, command), now=now)
-        rows[settled.id] = settled
-        commands = dict(state.commands)
-        commands.update(rows)
-        state = state.model_copy(update={"commands": commands})
-        get_observability().record_command(kind=command.kind, outcome="failed")
-        committed = await self._persistence.commit_turn_batch(
-            command.conversation_id,
-            base_version,
-            state,
-            tuple(events),
-            tuple(rows.values()),
-            lease=self.worker_fence(command.conversation_id),
-        )
-        await self._safe_publish(committed, state=state)
 
     async def quiesce_pump(self, conversation_id: UUID) -> None:
         """Stop the current event pump and flush its pending delta batch.
@@ -1339,9 +1295,11 @@ class CommandProcessor:
             logger.exception("runtime close failed conversation=%s", conversation_id)
         await self._commit_turn_ending(conversation_id, abandonment.ending)
 
-    async def _commit_turn_ending(self, conversation_id: UUID, ending: TurnEnding) -> None:
-        """Commit ``ending`` on the latest snapshot together with the release
-        of a deferred queued submit, which the claim loop is woken for."""
+    async def _commit_turn_ending(self, conversation_id: UUID, ending: TurnEnding) -> bool:
+        """Commit the ending and release a deferred queued submit.
+
+        Return whether the ending committed.
+        """
 
         async def commit() -> (
             tuple[ConversationState, Sequence[ConversationEvent], Command | None] | None
@@ -1363,11 +1321,13 @@ class CommandProcessor:
             return next_state, committed, released
 
         result = await retry_on_conflict(commit)
-        if result is not None:
-            state, committed, released = result
-            await self._safe_publish(committed, state=state)
-            if released is not None:
-                self.wake()
+        if result is None:
+            return False
+        state, committed, released = result
+        await self._safe_publish(committed, state=state)
+        if released is not None:
+            self.wake()
+        return True
 
     async def _on_harness_event(
         self,

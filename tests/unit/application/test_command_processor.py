@@ -23,6 +23,7 @@ from tth_types.model_calls import (
     section_digest,
 )
 
+from talktoharnesses.application import command_processor
 from talktoharnesses.application.command_processor import (
     MAX_TRANSIENT_STARTUP_ATTEMPTS,
     REPLACEMENT_START_RETRY_DELAYS,
@@ -1488,6 +1489,11 @@ class _ScriptedResumeRuntime(_Runtime):
         self.outcomes = iter(outcomes)
         self.resume_count = 0
         self.while_resuming: Callable[[], None] = lambda: None
+        self.after_close: Callable[[], None] = lambda: None
+
+    async def close_replaced_runtime(self, managed: Any, *, reason: str) -> None:
+        await super().close_replaced_runtime(managed, reason=reason)
+        self.after_close()
 
     async def resume(self, **kwargs: Any) -> HarnessSession:
         self.resume_count += 1
@@ -1507,96 +1513,108 @@ class _SubmitResult:
     runtime: _ScriptedResumeRuntime
     publisher: RecordingPublisher
     persistence: MemoryPersistence
-    raised: DomainError | None
+    processor: CommandProcessor
+    raised: DomainError | None = None
 
     async def payloads(self) -> list[Any]:
         return [event.payload for event in self.persistence.events[self.conversation_id]]
 
 
-async def _submit_with_outcomes(
-    *outcomes: DomainError | None,
-    draining: bool = False,
+def _submit_case(
+    state: ConversationState,
+    first: Command,
+    now: datetime,
+    outcomes: tuple[DomainError | None, ...],
+    *,
     resume_outcomes: tuple[ErrorCode | None, ...] = (),
-    drain_on_resume: bool = False,
-    handle_stale_owner: bool = False,
     edited_prompt: str | None = None,
     attempts: int = 1,
-    close_error: Exception | None = None,
-    drain_on_close: bool = False,
-    after_close: Callable[[CommandProcessor, MemoryPersistence], None] | None = None,
 ) -> _SubmitResult:
-    from talktoharnesses.application.command_processor import _ProcessorRunning
-
-    now, state = _bound_state()
-    assert state.binding is not None
-    if resume_outcomes:
-        state = state.model_copy(
-            update={"binding": state.binding.model_copy(update={"native_session_id": "original"})}
-        )
-    first = submit_turn(state, prompt="one", idempotency_key="one", now=now)
-    # Recover a coalesced queued prompt. Other delivery failures also exercise
-    # what happens to a distinct next turn deferred behind the active one.
-    waiting = first.state if resume_outcomes else start_turn(first.state, now=now).state
-    second = submit_turn(waiting, prompt="two", idempotency_key="two", now=now)
-    assert first.command is not None and second.command is not None
-    queued_state = (
-        edit_queued_prompt(second.state, prompt=edited_prompt, now=now).state
-        if edited_prompt is not None
-        else second.state
-    )
+    second = submit_turn(state, prompt="two", idempotency_key="two", now=now)
+    assert second.command is not None
+    state = second.state
+    if edited_prompt is not None:
+        state = edit_queued_prompt(state, prompt=edited_prompt, now=now).state
     persistence = MemoryPersistence()
-    persistence.seed(queued_state)
-    claimed = _claimed(first.command, now, attempts=attempts)
+    persistence.seed(state)
+    claimed = _claimed(first, now, attempts=attempts)
     queued = _claimed(second.command, now)
     persistence.commands[claimed.id] = claimed
     persistence.commands[queued.id] = queued
     adapter = _ScriptedSubmitAdapter(outcomes)
     runtime = _ScriptedResumeRuntime(persistence, adapter, resume_outcomes)
-    if resume_outcomes:
-        runtime.attach(queued_state, native_session_id="original")
     publisher = RecordingPublisher()
-    processor = CommandProcessor(
-        persistence,
-        publisher,
-        runtime,  # type: ignore[arg-type]
-        poll_interval=0.001,
-        idle_poll_interval=0.001,
-    )
+    processor = CommandProcessor(persistence, publisher, runtime)  # type: ignore[arg-type]
     processor._worker_id = "worker-1"
-    processor._state = _ProcessorRunning()
-    if draining:
-        adapter.while_submitting = processor.begin_shutdown
-    if drain_on_resume:
-        runtime.while_resuming = processor.begin_shutdown
-    close = runtime.close_replaced_runtime
+    processor._state = command_processor._ProcessorRunning()
+    return _SubmitResult(
+        state.conversation.id, claimed, queued, adapter, runtime, publisher, persistence, processor
+    )
 
-    async def retire(managed: Any, *, reason: str) -> None:
-        await close(managed, reason=reason)
-        if after_close is not None:
-            after_close(processor, persistence)
-        if drain_on_close:
-            processor.begin_shutdown()
-        if close_error is not None:
-            raise close_error
 
-    runtime.close_replaced_runtime = retire
-    raised = None
+def _started_submit(*outcomes: DomainError | None) -> _SubmitResult:
+    now, state = _bound_state()
+    first = submit_turn(state, prompt="one", idempotency_key="one", now=now)
+    assert first.command is not None
+    return _submit_case(start_turn(first.state, now=now).state, first.command, now, outcomes)
+
+
+def _lost_submit(
+    next_outcome: DomainError | None = None,
+    *,
+    resume_outcomes: tuple[ErrorCode | None, ...] = (None,),
+    edited_prompt: str | None = None,
+    attempts: int = 1,
+) -> _SubmitResult:
+    now, state = _bound_state()
+    assert state.binding is not None
+    state = state.model_copy(
+        update={"binding": state.binding.model_copy(update={"native_session_id": "original"})}
+    )
+    first = submit_turn(state, prompt="one", idempotency_key="one", now=now)
+    assert first.command is not None
+    lost = DomainError(ErrorCode.NOT_FOUND, "split session not found")
+    case = _submit_case(
+        first.state,
+        first.command,
+        now,
+        (lost, next_outcome),
+        resume_outcomes=resume_outcomes,
+        edited_prompt=edited_prompt,
+        attempts=attempts,
+    )
+    case.runtime.attach(case.persistence.states[case.conversation_id], native_session_id="original")
+    return case
+
+
+async def _run_submit(case: _SubmitResult, *, handle_stale_owner: bool = False) -> _SubmitResult:
     try:
         if handle_stale_owner:
-            await processor._handle_command(claimed)
+            await case.processor._handle_command(case.command)
         else:
-            await processor._execute_command(claimed)
+            await case.processor._execute_command(case.command)
     except DomainError as exc:
-        raised = exc
+        case.raised = exc
     finally:
-        await processor.stop()
-    return _SubmitResult(
-        state.conversation.id, claimed, queued, adapter, runtime, publisher, persistence, raised
+        await case.processor.stop()
+    return case
+
+
+@pytest.fixture
+def immediate_replacement_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        command_processor,
+        "REPLACEMENT_START_RETRY_DELAYS",
+        (0.0,) * len(REPLACEMENT_START_RETRY_DELAYS),
     )
 
 
 async def _submit_failing_with(error: DomainError, *, draining: bool = False) -> _SubmitResult:
-    failed = await _submit_with_outcomes(error, draining=draining)
+    failed = _started_submit(error)
+    failed.runtime.attach(failed.persistence.states[failed.conversation_id])
+    if draining:
+        failed.adapter.while_submitting = failed.processor.begin_shutdown
+    await _run_submit(failed)
     assert failed.raised is error
     assert len(failed.adapter.submissions) == 1
     return failed
@@ -1667,6 +1685,7 @@ async def test_a_refused_submit_fails_the_turn_with_the_refusal() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("immediate_replacement_retries")
 @pytest.mark.parametrize(
     ("retryable", "edited_prompt"),
     [
@@ -1680,10 +1699,9 @@ async def test_a_submit_to_a_lost_split_session_resumes_it_and_is_sent_once_more
     retryable: ErrorCode | None,
     edited_prompt: str | None,
 ) -> None:
-    lost = DomainError(ErrorCode.NOT_FOUND, "split session not found")
     resume_outcomes = (retryable, None) if retryable is not None else (None,)
-    result = await _submit_with_outcomes(
-        lost, None, resume_outcomes=resume_outcomes, edited_prompt=edited_prompt
+    result = await _run_submit(
+        _lost_submit(resume_outcomes=resume_outcomes, edited_prompt=edited_prompt)
     )
 
     assert result.raised is None
@@ -1703,79 +1721,227 @@ async def test_a_submit_to_a_lost_split_session_resumes_it_and_is_sent_once_more
     )
 
 
+def _fail_runtime_retirement() -> None:
+    raise ConnectionError("lifecycle write failed")
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("close_error", "startup_error", "draining"),
-    [
-        (ConnectionError("lifecycle write failed"), None, False),
-        (ConnectionError("lifecycle write failed"), ErrorCode.INVALID_STATE, False),
-        (DomainError(ErrorCode.STALE_OWNER, "ownership lost"), None, False),
-        (ConnectionError("lifecycle write failed"), None, True),
-    ],
-)
-async def test_lost_session_retirement_failure(
-    close_error: Exception, startup_error: ErrorCode | None, draining: bool
-) -> None:
-    stale = isinstance(close_error, DomainError)
-    result = await _submit_with_outcomes(
-        DomainError(ErrorCode.NOT_FOUND, "split session not found"),
-        None,
-        resume_outcomes=(startup_error,),
-        close_error=close_error,
-        drain_on_close=draining,
-        handle_stale_owner=stale,
+async def test_lost_session_retirement_failure_still_resends() -> None:
+    case = _lost_submit()
+    case.runtime.after_close = _fail_runtime_retirement
+    await _run_submit(case)
+
+    assert case.runtime.closed_replaced_reason == "split_session_lost"
+    assert case.runtime.resume_count == 1
+    assert [s.native_session_id for s in case.adapter.sessions] == ["original", "session-1"]
+    assert case.persistence.commands[case.command.id].status is CommandStatus.DELIVERED
+    assert not any(
+        isinstance(p, TurnFailedPayload | TurnOutcomeUnknownPayload) for p in await case.payloads()
     )
-    assert result.raised is None
-    assert result.runtime.closed_replaced_reason == "split_session_lost"
-    assert result.runtime.let_go_reasons == (["stale_owner"] if stale else [])
-    failures = [p for p in await result.payloads() if isinstance(p, TurnFailedPayload)]
-    stored = result.persistence.commands[result.command.id]
-    if stale or draining:
-        assert result.runtime.resume_count == 0
-        assert len(result.adapter.submissions) == 1
-        assert stored.status is CommandStatus.DELIVERY_STARTED
-        assert not failures
-    elif startup_error is not None:
-        assert result.runtime.resume_count == 1
-        assert len(result.adapter.submissions) == 1
-        assert stored.status is CommandStatus.SETTLED
-        assert [p.error_code for p in failures] == [startup_error.value]
-        assert (
-            await result.persistence.get_worker_snapshot(result.conversation_id)
-        ).active_turn is None
-    else:
-        assert result.runtime.resume_count == 1
-        assert [s.native_session_id for s in result.adapter.sessions] == ["original", "session-1"]
-        assert stored.status is CommandStatus.DELIVERED
-        assert not failures
-    assert not any(isinstance(p, TurnOutcomeUnknownPayload) for p in await result.payloads())
 
 
 @pytest.mark.asyncio
-async def test_replacement_snapshot_read_failure_settles_the_turn(
+async def test_lost_session_retirement_failure_can_end_in_startup_failure() -> None:
+    case = _lost_submit(resume_outcomes=(ErrorCode.INVALID_STATE,))
+    case.runtime.after_close = _fail_runtime_retirement
+    await _run_submit(case)
+
+    assert case.runtime.resume_count == 1
+    assert len(case.adapter.submissions) == 1
+    assert case.persistence.commands[case.command.id].status is CommandStatus.SETTLED
+    [failure] = [p for p in await case.payloads() if isinstance(p, TurnFailedPayload)]
+    assert failure.error_code == ErrorCode.INVALID_STATE.value
+    assert (await case.persistence.get_worker_snapshot(case.conversation_id)).active_turn is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_owner", [True, False], ids=["stale-owner", "draining"])
+async def test_lost_session_retirement_failure_can_leave_turn_for_recovery(
+    stale_owner: bool,
+) -> None:
+    case = _lost_submit()
+
+    def lose_owner() -> None:
+        raise DomainError(ErrorCode.STALE_OWNER, "ownership lost")
+
+    def drain() -> None:
+        case.processor.begin_shutdown()
+        _fail_runtime_retirement()
+
+    case.runtime.after_close = lose_owner if stale_owner else drain
+    await _run_submit(case, handle_stale_owner=stale_owner)
+
+    assert case.raised is None
+    assert case.runtime.let_go_reasons == (["stale_owner"] if stale_owner else [])
+    assert case.runtime.resume_count == 0
+    assert len(case.adapter.submissions) == 1
+    assert case.persistence.commands[case.command.id].status is CommandStatus.DELIVERY_STARTED
+    assert not any(
+        isinstance(p, TurnFailedPayload | TurnOutcomeUnknownPayload) for p in await case.payloads()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("immediate_replacement_retries")
+@pytest.mark.parametrize("exhausted", [False, True], ids=["transient", "exhausted"])
+async def test_replacement_snapshot_read_failures_are_retried(
+    exhausted: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail_next_read(processor: CommandProcessor, persistence: MemoryPersistence) -> None:
-        snapshot = persistence.get_worker_snapshot
+    case = _lost_submit()
+    snapshot = case.persistence.get_worker_snapshot
+    failures = iter(range(len(REPLACEMENT_START_RETRY_DELAYS) + 1 if exhausted else 2))
 
-        async def fail(conversation_id: UUID) -> ConversationState:
-            monkeypatch.setattr(persistence, "get_worker_snapshot", snapshot)
+    async def read(conversation_id: UUID) -> ConversationState:
+        if next(failures, None) is not None:
             raise ConnectionError("snapshot read failed")
+        return await snapshot(conversation_id)
 
-        monkeypatch.setattr(persistence, "get_worker_snapshot", fail)
+    def fail_reads() -> None:
+        monkeypatch.setattr(case.persistence, "get_worker_snapshot", read)
 
-    result = await _submit_with_outcomes(
-        DomainError(ErrorCode.NOT_FOUND, "split session not found"),
-        resume_outcomes=(None,),
-        after_close=fail_next_read,
+    case.runtime.after_close = fail_reads
+    await _run_submit(case)
+    stored = case.persistence.commands[case.command.id]
+    if exhausted:
+        assert stored.status is CommandStatus.SETTLED
+        assert (await snapshot(case.conversation_id)).active_turn is None
+        [failure] = [p for p in await case.payloads() if isinstance(p, TurnFailedPayload)]
+        assert failure.error_code == ErrorCode.INVALID_STATE.value
+    else:
+        assert stored.status is CommandStatus.DELIVERED
+        assert case.runtime.resume_count == 1
+        assert len(case.adapter.submissions) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handoff", [None, "draining", "lost_fence"])
+async def test_replacement_failure_settlement_retries_conflict(
+    handoff: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = _lost_submit(resume_outcomes=(ErrorCode.INVALID_STATE,))
+    commit = case.persistence.commit_turn_batch
+    conflicts = 0
+
+    async def conflict_once(*args: Any, **kwargs: Any):
+        nonlocal conflicts
+        if any(isinstance(e.payload, TurnFailedPayload) for e in args[3]) and not conflicts:
+            conflicts += 1
+            if handoff == "draining":
+                case.processor.begin_shutdown()
+            if handoff == "lost_fence":
+                case.processor._lose_fence(case.conversation_id)
+            raise DomainError(ErrorCode.OPTIMISTIC_CONFLICT, "version moved")
+        return await commit(*args, **kwargs)
+
+    monkeypatch.setattr(case.persistence, "commit_turn_batch", conflict_once)
+    await _run_submit(case)
+
+    assert conflicts == 1
+    failures = [p for p in await case.payloads() if isinstance(p, TurnFailedPayload)]
+    stored = case.persistence.commands[case.command.id]
+    active = (await case.persistence.get_worker_snapshot(case.conversation_id)).active_turn
+    if handoff is None:
+        assert stored.status is CommandStatus.SETTLED
+        assert active is None
+        assert [p.error_code for p in failures] == [ErrorCode.INVALID_STATE.value]
+    else:
+        assert stored.status is CommandStatus.DELIVERY_STARTED
+        assert active is not None
+        assert not failures
+
+
+@pytest.mark.asyncio
+async def test_failed_claim_renewal_cannot_cancel_replacement_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = _lost_submit()
+    resume = case.runtime.resume
+
+    async def slow_resume(**kwargs: Any) -> HarnessSession:
+        # Give a mistakenly spawned keepalive time to renew and cancel the task.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        return await resume(**kwargs)
+
+    async def fail_renewal(*args: Any, **kwargs: Any) -> None:
+        raise ConnectionError("claim renewal failed")
+
+    monkeypatch.setattr(case.runtime, "resume", slow_resume)
+    monkeypatch.setattr(case.persistence, "renew_command_lease", fail_renewal)
+    await _run_submit(case)
+
+    assert case.runtime.resume_count == 1
+    assert len(case.adapter.submissions) == 2
+    assert case.persistence.commands[case.command.id].status is CommandStatus.DELIVERED
+
+
+@pytest.mark.asyncio
+async def test_failed_claim_renewal_cancels_cold_start_and_command_can_be_reclaimed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = _started_submit(None)
+    runtime = _HangingRuntime()
+
+    async def fail_renewal(*args: Any, **kwargs: Any) -> None:
+        await runtime.started.wait()
+        raise ConnectionError("claim renewal failed")
+
+    monkeypatch.setattr(case.processor, "_runtime", runtime)
+    monkeypatch.setattr(case.persistence, "renew_command_lease", fail_renewal)
+    task = asyncio.create_task(_run_submit(case))
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1)
+
+    assert task.cancelled()
+    assert runtime.cancelled.is_set()
+    stored = case.persistence.commands[case.command.id]
+    assert stored.status is CommandStatus.CLAIMED
+    assert stored.delivery_started_at is None
+    case.persistence.commands[stored.id] = stored.model_copy(
+        update={"lease_expires_at": datetime.now(UTC) - timedelta(seconds=1)}
     )
-    assert result.runtime.resume_count == 0
-    assert result.persistence.commands[result.command.id].status is CommandStatus.SETTLED
-    [failure] = [p for p in await result.payloads() if isinstance(p, TurnFailedPayload)]
-    assert failure.error_code == ErrorCode.INVALID_STATE.value
-    assert (
-        await result.persistence.get_worker_snapshot(result.conversation_id)
-    ).active_turn is None
+    reclaimed = await case.persistence.claim_commands("worker-1", 10, lease_duration=30)
+    assert case.command.id in {entry.command.id for entry in reclaimed}
+
+
+@pytest.mark.asyncio
+async def test_disappearing_cold_runtime_leaves_command_claimed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = _started_submit(None)
+    def missing(conversation_id: UUID) -> None:
+        return None
+
+    monkeypatch.setattr(case.runtime, "get_runtime", missing)
+
+    await _run_submit(case)
+
+    assert case.raised is not None and case.raised.code is ErrorCode.INVALID_STATE
+    assert case.persistence.commands[case.command.id].status is CommandStatus.CLAIMED
+    assert not case.adapter.submissions
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("immediate_replacement_retries")
+async def test_disappearing_replacement_runtime_is_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = _lost_submit(resume_outcomes=(None, None))
+    get_runtime = case.runtime.get_runtime
+
+    def lookup(conversation_id: UUID):
+        if case.runtime.resume_count == 1:
+            return None
+        return get_runtime(conversation_id)
+
+    monkeypatch.setattr(case.runtime, "get_runtime", lookup)
+    await _run_submit(case)
+
+    assert case.runtime.resume_count == 2
+    assert len(case.adapter.submissions) == 2
+    assert case.persistence.commands[case.command.id].status is CommandStatus.DELIVERED
 
 
 @pytest.mark.asyncio
@@ -1794,11 +1960,8 @@ async def test_replacement_retry_budget_is_independent_of_claim_attempts(
             await sleep(delay)
 
     monkeypatch.setattr(asyncio, "sleep", record_wait)
-    result = await _submit_with_outcomes(
-        DomainError(ErrorCode.NOT_FOUND, "split session not found"),
-        None,
-        resume_outcomes=(code, code, None),
-        attempts=MAX_TRANSIENT_STARTUP_ATTEMPTS,
+    result = await _run_submit(
+        _lost_submit(resume_outcomes=(code, code, None), attempts=MAX_TRANSIENT_STARTUP_ATTEMPTS)
     )
     assert waits == [1, 2]
     assert result.runtime.resume_count == 3
@@ -1812,24 +1975,23 @@ async def test_replacement_wait_leaves_turn_for_recovery_when_worker_lets_go(
     lose_fence: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def leave_during_wait(processor: CommandProcessor, persistence: MemoryPersistence) -> None:
+    case = _lost_submit(resume_outcomes=(ErrorCode.CONVERSATION_BUSY, None))
+
+    def leave_during_wait() -> None:
         sleep = asyncio.sleep
 
         async def wait(delay: float) -> None:
             if delay != REPLACEMENT_START_RETRY_DELAYS[0]:
                 await sleep(delay)
             elif lose_fence:
-                processor._lose_fence(next(iter(persistence.states)))
+                case.processor._lose_fence(case.conversation_id)
             else:
-                processor.begin_shutdown()
+                case.processor.begin_shutdown()
 
         monkeypatch.setattr(asyncio, "sleep", wait)
 
-    result = await _submit_with_outcomes(
-        DomainError(ErrorCode.NOT_FOUND, "split session not found"),
-        resume_outcomes=(ErrorCode.CONVERSATION_BUSY, None),
-        after_close=leave_during_wait,
-    )
+    case.runtime.after_close = leave_during_wait
+    result = await _run_submit(case)
     assert result.runtime.resume_count == 1
     assert len(result.adapter.submissions) == 1
     assert result.persistence.commands[result.command.id].status is CommandStatus.DELIVERY_STARTED
@@ -1842,7 +2004,7 @@ async def test_replacement_wait_leaves_turn_for_recovery_when_worker_lets_go(
 @pytest.mark.asyncio
 async def test_a_submit_whose_resumed_session_is_lost_too_ends_the_turn() -> None:
     lost = DomainError(ErrorCode.NOT_FOUND, "split session not found")
-    result = await _submit_with_outcomes(lost, lost, resume_outcomes=(None,))
+    result = await _run_submit(_lost_submit(lost))
 
     assert result.raised is lost
     assert len(result.adapter.submissions) == 2
@@ -1855,16 +2017,18 @@ async def test_a_submit_whose_resumed_session_is_lost_too_ends_the_turn() -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("immediate_replacement_retries")
 @pytest.mark.parametrize(
     "resume_outcomes",
-    [(ErrorCode.INVALID_STATE,), (ErrorCode.CONVERSATION_BUSY,) * MAX_TRANSIENT_STARTUP_ATTEMPTS],
+    [
+        (ErrorCode.INVALID_STATE,),
+        (ErrorCode.CONVERSATION_BUSY,) * (len(REPLACEMENT_START_RETRY_DELAYS) + 1),
+    ],
 )
 async def test_lost_session_replacement_failure_is_a_startup_failure(
     resume_outcomes: tuple[ErrorCode, ...],
 ) -> None:
-    result = await _submit_with_outcomes(
-        DomainError(ErrorCode.NOT_FOUND, "split session not found"), resume_outcomes=resume_outcomes
-    )
+    result = await _run_submit(_lost_submit(resume_outcomes=resume_outcomes))
 
     assert result.raised is None
     assert len(result.adapter.submissions) == 1
@@ -1882,12 +2046,10 @@ async def test_lost_session_replacement_leaves_the_turn_for_recovery(
     code: ErrorCode | None,
 ) -> None:
     stale = code is ErrorCode.STALE_OWNER
-    result = await _submit_with_outcomes(
-        DomainError(ErrorCode.NOT_FOUND, "split session not found"),
-        resume_outcomes=(code,),
-        drain_on_resume=not stale,
-        handle_stale_owner=stale,
-    )
+    case = _lost_submit(resume_outcomes=(code,))
+    if not stale:
+        case.runtime.while_resuming = case.processor.begin_shutdown
+    result = await _run_submit(case, handle_stale_owner=stale)
 
     assert result.raised is None
     assert result.runtime.let_go_reasons == (["stale_owner"] if stale else [])
