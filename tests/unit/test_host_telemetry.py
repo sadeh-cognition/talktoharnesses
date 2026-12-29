@@ -8,14 +8,12 @@ session (observability, secret-scan) install for themselves.
 from __future__ import annotations
 
 import logging
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from host import telemetry
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
+from tests.host_process import run_host_script
 
 
 @pytest.mark.parametrize(
@@ -69,26 +67,6 @@ def test_configure_hard_fails_without_otel_packages(
     assert telemetry._telemetry_enabled is False
 
 
-def _run_asgi_import(tmp_path: Path, endpoint: str, check_script: str) -> None:
-    env = {
-        "PATH": "/usr/bin:/bin",
-        "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint,
-        "TTH_LOG_FILE": str(tmp_path / "host.log"),
-        "TTH_DB_PATH": str(tmp_path / "db.sqlite3"),
-        # Batch processors flush on exit; keep the doomed export attempt short.
-        "OTEL_EXPORTER_OTLP_TIMEOUT": "1",
-    }
-    result = subprocess.run(
-        [sys.executable, "-c", check_script],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stderr
-
-
 def test_asgi_import_enables_telemetry_and_keeps_log_sinks(tmp_path: Path) -> None:
     # Regression test for the startup ordering bug: configure_logging()'s
     # logger.remove() must not strip the OTel loguru sink.
@@ -107,7 +85,8 @@ def test_asgi_import_enables_telemetry_and_keeps_log_sinks(tmp_path: Path) -> No
         "assert 'LoggingHandler' in names, names\n"
         "import os; os._exit(0)\n"
     )
-    _run_asgi_import(tmp_path, "http://127.0.0.1:1", script)
+    result = run_host_script(tmp_path, script, OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:1")
+    assert result.returncode == 0, result.stderr
 
 
 def test_asgi_import_respects_opt_out(tmp_path: Path) -> None:
@@ -119,4 +98,5 @@ def test_asgi_import_respects_opt_out(tmp_path: Path) -> None:
         "names = [type(h).__name__ for h in logging.getLogger().handlers]\n"
         "assert 'LoggingHandler' not in names, names\n"
     )
-    _run_asgi_import(tmp_path, "0", script)
+    result = run_host_script(tmp_path, script, OTEL_EXPORTER_OTLP_ENDPOINT="0")
+    assert result.returncode == 0, result.stderr
