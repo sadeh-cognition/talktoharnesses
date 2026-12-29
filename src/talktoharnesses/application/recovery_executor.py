@@ -239,7 +239,7 @@ class RecoveryExecutor:
             )
             return False
         await self.adopt_recovered_runtime(
-            state.conversation.id, decision, reason, lease, attempt_id, trigger
+            state.conversation.id, decision, reason, attempt_id, trigger
         )
         return True
 
@@ -266,7 +266,7 @@ class RecoveryExecutor:
         )
         if reattached is Reattach.ADOPTED:
             await self.adopt_recovered_runtime(
-                state.conversation.id, decision, decision.reason_code, lease, attempt_id, trigger
+                state.conversation.id, decision, decision.reason_code, attempt_id, trigger
             )
         return reattached
 
@@ -275,12 +275,10 @@ class RecoveryExecutor:
         conversation_id: UUID,
         decision: RecoveryDecision,
         reason: RecoveryReasonCode,
-        lease: WorkerFence,
         attempt_id: UUID | None,
         trigger: RecoveryTrigger,
     ) -> None:
         """Pump the runtime recovery installed and complete the attempt."""
-        self._processor.set_fence(conversation_id, lease.fence)
         self._processor.ensure_pump(conversation_id)
         await self.complete_attempt(
             attempt_id,
@@ -373,7 +371,6 @@ class RecoveryExecutor:
         # After terminalization status may be idle; still promote if caller needed observation.
         # For idle recovery, close candidate while retaining durable resume identity.
         if needs_observation:
-            self._processor.set_fence(conversation_id, lease.fence)
             await self._processor.adopt_candidate(conversation_id, binding.id)
         else:
             await self._runtime.close_candidate(binding.id)

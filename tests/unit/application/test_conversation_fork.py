@@ -8,9 +8,8 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from tests.runtime.fakes import FollowingAdapter
 from tests.runtime.memory_persistence import MemoryPersistence
-from tests.unit.application.test_transcript_import import _config, _service
+from tests.unit.application.transcript_support import _config, _sample_document, _service
 
 from talktoharnesses.application.handoff import (
     HandoffDocument,
@@ -304,8 +303,6 @@ async def test_keyed_fork_retry_returns_the_first_fork_even_once_the_source_is_g
         assert conflict.value.code is ErrorCode.IDEMPOTENCY_CONFLICT
 
     # Fork and import namespaces are disjoint even for crafted keys containing NUL.
-    from tests.unit.application.test_transcript_import import _sample_document
-
     imported = await service.import_transcript(
         "owner",
         harness_id,
@@ -471,13 +468,12 @@ async def test_fork_records_last_copied_source_turn_id_skipping_empty_and_system
 
 @pytest.mark.asyncio
 async def test_a_fork_follows_its_session_before_its_first_prompt(tmp_path: Path) -> None:
-    service, persistence, _publisher, adapters = _service(tmp_path, adapter_type=FollowingAdapter)
+    service, persistence, _publisher, adapters = _service(tmp_path)
     try:
         harness_id, source_id = await _source(service, persistence, tmp_path)
         snapshot = await service.fork_conversation("owner", source_id, harness_id)
 
         adapter = adapters[-1]
-        assert isinstance(adapter, FollowingAdapter)
         await asyncio.wait_for(adapter.subscribed.wait(), timeout=1)
         seed, follow = adapter.sessions
         assert seed == follow

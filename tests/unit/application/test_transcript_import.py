@@ -9,9 +9,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from tests.runtime.fakes import FakeAdapter, FollowingAdapter, SeedReply
-from tests.runtime.memory_persistence import MemoryPersistence
-from tests.unit.application.service_doubles import RecordingPublisher
+from tests.unit.application.transcript_support import _config, _sample_document, _service
 
 from talktoharnesses.application.handoff import (
     HANDOFF_BEGIN,
@@ -23,7 +21,6 @@ from talktoharnesses.application.handoff import (
     HandoffTool,
     render_handoff,
 )
-from talktoharnesses.application.service import TalkToHarnessesService
 from talktoharnesses.application.transcripts import (
     handoff_to_transcript,
     redact_transcript,
@@ -32,7 +29,6 @@ from talktoharnesses.application.transcripts import (
 from talktoharnesses.domain import (
     DomainError,
     ErrorCode,
-    HarnessConfiguration,
     HarnessKind,
     MessageRole,
     ToolOutcome,
@@ -47,75 +43,10 @@ from talktoharnesses.domain.transcripts import (
     TranscriptTool,
     TranscriptTurn,
 )
-from talktoharnesses.providers.registry import AdapterRegistry
-from talktoharnesses.runtime.manager import RuntimeManager
-from talktoharnesses.runtime.policy import RuntimePolicy
 
 
 def _now() -> datetime:
     return datetime(2026, 8, 9, 12, 0, 0, tzinfo=UTC)
-
-
-class _ImportAdapter(FakeAdapter):
-    sdk_managed = True
-
-    def __init__(self, kind: HarnessKind, *, seed_reply: SeedReply = "completed") -> None:
-        super().__init__(seed_reply=seed_reply)
-        self.kind = kind
-
-
-def _config(kind: HarnessKind, workdir: Path) -> HarnessConfiguration:
-    return HarnessConfiguration(kind=kind, working_directory=str(workdir))
-
-
-def _service(
-    workdir: Path,
-    *,
-    seed_reply: SeedReply = "completed",
-    adapter_type: type[_ImportAdapter] | type[FollowingAdapter] = _ImportAdapter,
-) -> tuple[TalkToHarnessesService, MemoryPersistence, RecordingPublisher, list[FakeAdapter]]:
-    persistence = MemoryPersistence()
-    adapters: list[FakeAdapter] = []
-
-    def factory(kind: HarnessKind) -> FakeAdapter:
-        adapter = adapter_type(kind, seed_reply=seed_reply)
-        adapters.append(adapter)
-        return adapter
-
-    registry = AdapterRegistry()
-    registry.register(HarnessKind.GROK, lambda: factory(HarnessKind.GROK))  # type: ignore[arg-type]
-    registry.register(HarnessKind.CODEX, lambda: factory(HarnessKind.CODEX))  # type: ignore[arg-type]
-    publisher = RecordingPublisher()
-    runtime = RuntimeManager(
-        persistence,
-        registry,
-        policy=RuntimePolicy(start_resume_timeout=2.0, graceful_close_timeout=0.3),
-        clock=_now,
-    )
-    service = TalkToHarnessesService(persistence, registry, publisher, _now, runtime)
-    return service, persistence, publisher, adapters
-
-
-def _sample_document() -> TranscriptDocument:
-    return TranscriptDocument(
-        format="talktoharnesses.canonical-transcript",
-        version=1,
-        title="Portable",
-        turns=(
-            TranscriptTurn(
-                entries=(
-                    TranscriptMessage(role="user", text="build the thing"),
-                    TranscriptMessage(role="assistant", text="done"),
-                    TranscriptTool(
-                        tool_name="shell",
-                        arguments={"cmd": "make"},
-                        outcome=ToolOutcome.SUCCESS,
-                        output_tail="ok",
-                    ),
-                )
-            ),
-        ),
-    )
 
 
 def test_converter_round_trip_preserves_content() -> None:
@@ -293,8 +224,10 @@ async def test_import_seeds_candidate_then_commits(tmp_path: Path) -> None:
         HANDOFF_END,
         HANDOFF_FOOTER,
     ]
-    assert any(event.type == "transcript_imported" for event in publisher.events)
     (adapter,) = adapters[created:]
+    await asyncio.wait_for(adapter.subscribed.wait(), timeout=1)
+    assert [event.type for event in persistence.events[imported_id]] == ["transcript_imported"]
+    assert any(event.type == "transcript_imported" for event in publisher.events)
     assert adapter.submissions
     assert "[user]: build the thing" in adapter.submissions[0].prompt
     promoted = service._runtime.get_runtime(imported_id)

@@ -15,13 +15,6 @@ verified_against_commit: 78003994d9fe93108ce5a6bc3591ab2e2ef904d9
 
 Entries are appended using `## [YYYY-MM-DD] operation | Title`.
 
-## [2026-12-29] repair | Retry failed replacement startup and document seeding evidence
-
-- Updated [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md)
-  with the retry schedule for snapshot reads and conflict-safe startup failure settlement.
-- Added shared seeding evidence to [Export and Import Transcripts](requirements/export-and-import-transcripts.md)
-  and updated the verification date on [Fork Conversations](requirements/fork-conversations.md).
-
 ## [2026-12-28] repair | Clarify when a local login blocks sandbox preparation
 
 - Updated [Sign in to Providers](requirements/sign-in-to-providers.md) and
@@ -3610,3 +3603,16 @@ covers Prime Agent with no login file and points to the host admission tests.
 - [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md)
   describes recovery after a failed lifecycle write, the existing snapshot
   used on cold starts, and the separate replacement retry budget.
+
+## [2026-12-29] repair | Retry failed replacement startup and document seeding evidence
+
+- Updated [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md)
+  with the retry schedule for snapshot reads and conflict-safe startup failure settlement.
+- Added shared seeding evidence to [Export and Import Transcripts](requirements/export-and-import-transcripts.md)
+  and updated the verification date on [Fork Conversations](requirements/fork-conversations.md).
+
+## [2026-12-29] repair | Align replacement startup retries and recovery evidence
+
+- Documented pre-launch database retries and cited the dedicated submit-delivery
+  suite in [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md).
+- Corrected the verification baseline for [Fork Conversations](requirements/fork-conversations.md).

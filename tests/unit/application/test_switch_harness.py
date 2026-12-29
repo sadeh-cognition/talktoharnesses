@@ -9,7 +9,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from tests.runtime.fakes import FakeAdapter, FollowingAdapter, SeedReply
+from tests.runtime.fakes import FollowingAdapter, SeedReply
 from tests.runtime.memory_persistence import MemoryPersistence
 from tests.unit.application.service_doubles import RecordingPublisher
 from tth_types.public_messages import public_message
@@ -47,16 +47,6 @@ def _now() -> datetime:
     return datetime(2026, 8, 9, 12, 0, 0, tzinfo=UTC)
 
 
-class _SwitchAdapter(FakeAdapter):
-    """SDK-managed fake so switching needs no child process or executable."""
-
-    sdk_managed = True
-
-    def __init__(self, kind: HarnessKind, *, seed_reply: SeedReply = "completed") -> None:
-        super().__init__(seed_reply=seed_reply)
-        self.kind = kind
-
-
 def _config(kind: HarnessKind, workdir: Path) -> HarnessConfiguration:
     return HarnessConfiguration(kind=kind, working_directory=str(workdir))
 
@@ -65,15 +55,13 @@ def _service(
     workdir: Path,
     *,
     target_seed: SeedReply = "completed",
-    target_adapter: type[_SwitchAdapter] | type[FollowingAdapter] = _SwitchAdapter,
     sandbox_policies: SandboxPolicyStore | None = None,
-) -> tuple[TalkToHarnessesService, MemoryPersistence, RecordingPublisher, list[FakeAdapter]]:
+) -> tuple[TalkToHarnessesService, MemoryPersistence, RecordingPublisher, list[FollowingAdapter]]:
     persistence = MemoryPersistence()
-    adapters: list[FakeAdapter] = []
+    adapters: list[FollowingAdapter] = []
 
-    def factory(kind: HarnessKind, seed_reply: SeedReply) -> FakeAdapter:
-        adapter_type = target_adapter if kind is HarnessKind.CODEX else _SwitchAdapter
-        adapter = adapter_type(kind, seed_reply=seed_reply)
+    def factory(kind: HarnessKind, seed_reply: SeedReply) -> FollowingAdapter:
+        adapter = FollowingAdapter(kind, seed_reply=seed_reply)
         adapters.append(adapter)
         return adapter
 
@@ -227,7 +215,7 @@ async def test_switch_target_requires_successful_probe(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_worker_switch_commits_new_binding_and_promotes_candidate(tmp_path: Path) -> None:
-    service, persistence, publisher, adapters = _service(tmp_path, target_adapter=FollowingAdapter)
+    service, persistence, publisher, adapters = _service(tmp_path)
     try:
         cid, target_id = await _conversation_on_grok(service, tmp_path)
         _seed_retained_turn(persistence, cid)
@@ -277,7 +265,6 @@ async def test_worker_switch_commits_new_binding_and_promotes_candidate(tmp_path
             ["[user]: build the thing"]
         ]
 
-        assert isinstance(candidate_adapter, FollowingAdapter)
         await asyncio.wait_for(candidate_adapter.subscribed.wait(), timeout=1)
         assert candidate_adapter.sessions == [promoted.session, promoted.session]
     finally:
@@ -350,7 +337,7 @@ async def _switch_over_a_commit_while_seeding(
     change: Callable[[MemoryPersistence, ConversationState], ConversationState],
     warning: ProviderWarningPayload,
 ) -> tuple[
-    TalkToHarnessesService, MemoryPersistence, UUID, ConversationState, list[str], FakeAdapter
+    TalkToHarnessesService, MemoryPersistence, UUID, ConversationState, list[str], FollowingAdapter
 ]:
     """Run a switch whose candidate is seeded while ``change`` and ``warning`` commit.
 

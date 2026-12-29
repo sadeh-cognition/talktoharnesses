@@ -122,20 +122,12 @@ TRANSIENT_STARTUP_ERRORS = frozenset(
 MAX_TRANSIENT_STARTUP_ATTEMPTS = 3
 
 
+# These waits follow the delivery marker, after which the command cannot be claimed again.
 REPLACEMENT_START_RETRY_DELAYS = (1.0, 2.0)
 
 
-class _RuntimeDisappeared(DomainError):
-    """Startup returned successfully, but no runtime is registered."""
-
-
-def _startup_error_is_retryable(error: Exception, *, attempts: int | None = None) -> bool:
-    if not_attempted(error):
-        return True
-    return (attempts is None or attempts < MAX_TRANSIENT_STARTUP_ATTEMPTS) and (
-        isinstance(error, _RuntimeDisappeared)
-        or (isinstance(error, DomainError) and error.code in TRANSIENT_STARTUP_ERRORS)
-    )
+def _startup_error_is_transient(error: Exception) -> bool:
+    return isinstance(error, DomainError) and error.code in TRANSIENT_STARTUP_ERRORS
 
 
 _PendingHarnessInput = tuple[HarnessEvent, datetime, EventOrigin]
@@ -658,7 +650,12 @@ class CommandProcessor:
                     raise
                 if self._letting_go(command.conversation_id):
                     return
-                if _startup_error_is_retryable(exc, attempts=command.attempts):
+                # Leave the command claimed when startup was refused before launch
+                # or a transient error has retries left. Settle other failures for clients.
+                if not_attempted(exc) or (
+                    _startup_error_is_transient(exc)
+                    and command.attempts < MAX_TRANSIENT_STARTUP_ATTEMPTS
+                ):
                     raise
                 await self._settle_startup_failure(command, exc)
                 return
@@ -817,7 +814,7 @@ class CommandProcessor:
         await self._ensure_runtime(state)
         managed = self._runtime.get_runtime(command.conversation_id)
         if managed is None:
-            raise _RuntimeDisappeared(ErrorCode.INVALID_STATE, "failed to obtain runtime")
+            raise DomainError(ErrorCode.PROTOCOL_ERROR, "failed to obtain runtime")
         return managed
 
     async def _settle_startup_failure(self, command: Command, exc: Exception) -> None:
@@ -849,20 +846,19 @@ class CommandProcessor:
                 await asyncio.sleep(delay)
             if self._letting_go(conversation_id):
                 return None
-            reading_snapshot = True
             try:
                 state = await self._persistence.get_worker_snapshot(conversation_id)
                 if self._letting_go(conversation_id):
                     return None
-                reading_snapshot = False
                 return await self._start_runtime(command, state)
             except Exception as exc:
                 if isinstance(exc, DomainError) and exc.code is ErrorCode.STALE_OWNER:
                     raise
                 last_error = exc
-                if not (
-                    _startup_error_is_retryable(exc)
-                    or (reading_snapshot and not isinstance(exc, DomainError))
+                # RuntimeManager maps unexpected launch errors to RUNTIME_START_FAILED.
+                # Raw errors here come from before launch and can be retried.
+                if isinstance(exc, DomainError) and not (
+                    not_attempted(exc) or _startup_error_is_transient(exc)
                 ):
                     break
         assert last_error is not None  # The first attempt has no delay.

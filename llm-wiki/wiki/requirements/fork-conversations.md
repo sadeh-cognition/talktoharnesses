@@ -10,7 +10,7 @@ tags:
   - capability/conversations
   - status/implemented
 last_verified: 2026-12-29
-verified_against_commit: a0167020385bc02844346ad0d82fa2eeb30dc39c
+verified_against_commit: 11940b237c1dcacdd3005f73fa9fa2261d1514c3
 sources:
   - raw/product/fork-conversations-requirements.md
 ---
@@ -27,7 +27,7 @@ An owner can fork a conversation: a new conversation that begins with a copy of 
 
 The fork is created as an [import](export-and-import-transcripts.md) is: a candidate session starts on the named harness, is told the rendered handoff in one seeding turn (nothing, for a source without ended turns), and the conversation, its copied rows as completed turns, its binding and one `transcript_imported` event are committed together. The copied history is not limited to a transcript document's 5,000 entries. A failed seed closes the candidate and creates nothing. The fork follows the [same event-stream rule after commit](export-and-import-transcripts.md) as an import.
 
-The fork has its own binding, native session, turns and event log, and no link to its source: TalkToHarnesses stores none. It has no manual title; `title_derived` comes from the first prompt it received itself, and from its earliest copied prompt until then, so a new fork is titled as its source's first prompt and takes its own title with its first turn. `approval_subject`, when given, is the fork's.
+The fork has its own binding, native session, turns and event log. TalkToHarnesses records the requested cutoff and the last copied source turn ID in `fork_through_turn_id` and `fork_last_copied_turn_id`. It has no manual title; `title_derived` comes from the first prompt it received itself, and from its earliest copied prompt until then, so a new fork is titled as its source's first prompt and takes its own title with its first turn. `approval_subject`, when given, is the fork's.
 
 An `Idempotency-Key` works as for an import, per source conversation (in a namespace disjoint from imports): a retry returns the fork the first attempt made, without reading the source again, and a retry naming another harness, `approval_subject`, or `through_turn_id` is an idempotency conflict. The official client's `fork_conversation` sends a key (a generated one when none is given) and waits at least `IMPORT_TIMEOUT_SECONDS`.
 
@@ -52,13 +52,13 @@ This is not a provider-native thread fork, which stays out of scope: the fork's 
 
 ## Implementation evidence
 
-- `src/talktoharnesses/application/seeding.py` (`ConversationSeeder`, delegated from `application/service.py`)
+- `src/talktoharnesses/application/seeding.py` (`ConversationSeeder`, delegated from `src/talktoharnesses/application/service.py`)
 - `src/talktoharnesses/application/transcripts.py` (`copied_handoff`)
 - `src/talktoharnesses/application/persistence.py`, `src/talktoharnesses/django/persistence.py` (`read_retained_handoff(..., ended_only=True, through_turn_id=...)`, bulk-materialized import/fork rows, canonical snapshot ordering)
-- `src/talktoharnesses/django/materialize.py` (`_recompute_derived_title`, `_next_item_order_index`)
-- `src/talktoharnesses/django/models.py`, `migrations/0010_turn_copied.py` (`TurnRecord.copied`), which `_query_turn_summaries` and `_conversation_usage` in `django/persistence.py` leave out
-- `src/talktoharnesses/django/api/routes.py`, `schemas.py` (`fork_conversation`, `ForkConversationBody`), `src/talktoharnesses/client.py` (`fork_conversation`)
-- `src/talktoharnesses/domain/models.py` and `src/talktoharnesses/django/projections.py` (`TurnProjection.copied`, `order_index`)
+- `src/talktoharnesses/django/materialize.py` uses `recompute_derived_title` from `src/talktoharnesses/django/search_materialize.py` and `ItemOrderAllocator` from `src/talktoharnesses/django/_materialize_handlers.py`.
+- `src/talktoharnesses/django/models.py`, `src/talktoharnesses/django/migrations/0010_turn_copied.py` (`TurnRecord.copied`), which `_query_turn_summaries` and `_conversation_usage` in `src/talktoharnesses/django/persistence.py` leave out
+- `src/talktoharnesses/django/api/routes.py`, `src/talktoharnesses/django/api/schemas.py` (`fork_conversation`, `ForkConversationBody`), `src/talktoharnesses/client.py` (`fork_conversation`)
+- `src/talktoharnesses/domain/projections.py` and `src/talktoharnesses/django/projections.py` (`TurnProjection.copied`, `order_index`)
 
 ## Test evidence
 

@@ -17,8 +17,12 @@ from tests.runtime.memory_persistence import MemoryPersistence
 from tests.unit.application.service_doubles import RecordingPublisher
 
 from talktoharnesses.application.command_processor import CommandProcessor
-from talktoharnesses.application.persistence import ConversationLease, RecoveryAttempt, WorkerFence
-from talktoharnesses.application.recovery import RecoveryDecision, RecoveryDecisionKind
+from talktoharnesses.application.persistence import (
+    ConversationLease,
+    ConversationOwnership,
+    RecoveryAttempt,
+    WorkerFence,
+)
 from talktoharnesses.application.worker_coordinator import WorkerCoordinator, _Recovered
 from talktoharnesses.domain.enums import (
     CommandKind,
@@ -171,7 +175,6 @@ def _own(
     worker_id: str = "worker-a",
 ) -> int:
     """Mark ownership without starting the heartbeat loop (avoids async teardown hangs)."""
-    from talktoharnesses.application.worker_coordinator import _OwnedConversation
 
     coordinator._worker_id = worker_id
     coordinator._lease_healthy = True
@@ -179,13 +182,11 @@ def _own(
     coordinator._processor.initialize_worker(worker_id)
     fence = 1
     # MemoryPersistence ownership checks use wall-clock now(), not the coordinator clock.
-    persistence.ownership[conversation_id] = ConversationLease(
-        worker_id,
-        fence,
-        datetime.now(UTC) + timedelta(hours=1),
+    expires_at = datetime.now(UTC) + timedelta(hours=1)
+    persistence.ownership[conversation_id] = ConversationLease(worker_id, fence, expires_at)
+    coordinator._remember_ownership(
+        ConversationOwnership(conversation_id, worker_id, fence, expires_at)
     )
-    coordinator._owned[conversation_id] = _OwnedConversation(fence=fence)
-    coordinator._processor.set_fence(conversation_id, fence)
     return fence
 
 
@@ -556,40 +557,21 @@ async def test_recovery_handoff_follows_the_candidate_under_the_recovery_fence(
     queued = submit_turn(state, now=_now(), prompt="next", idempotency_key="next")
     persistence.seed(queued.state)
 
-    lease = WorkerFence(worker_id="worker-a", fence=1)
-    persistence.ownership[cid] = ConversationLease(
-        lease.worker_id, lease.fence, datetime.now(UTC) + timedelta(hours=1)
-    )
+    fence = _own(coordinator, persistence, cid)
     processor = coordinator._processor
-    processor.initialize_worker(lease.worker_id)
-    assert processor.worker_fence(cid) is None
     adapter = FollowingAdapter(HarnessKind.GROK)
-    observed_fences: list[WorkerFence | None] = []
-    adapter.on_follow = lambda session: observed_fences.append(
-        processor.worker_fence(session.conversation_id)
-    )
     runtime._registry.register(HarnessKind.GROK, lambda: adapter)  # type: ignore[arg-type]
-    decision = RecoveryDecision(
-        kind=RecoveryDecisionKind.HANDOFF_FALLBACK,
-        action=RecoveryAction.HANDOFF_FALLBACK,
-        reason_code=RecoveryReasonCode.RECOVERY_FALLBACK,
-        observed_delivery_phase=ObservedDeliveryPhase.DELIVERED,
-    )
-    loop = asyncio.get_running_loop()
-    previous_factory = loop.get_task_factory()
     try:
-        # A pump that subscribes immediately must already have the recovery fence.
-        loop.set_task_factory(asyncio.eager_task_factory)  # type: ignore[attr-defined]
-        await coordinator._executor.apply_handoff_fallback(
-            queued.state, decision, lease=lease, attempt_id=None, trigger=RecoveryTrigger.STARTUP
+        await coordinator._recover_owned(
+            cid, fence, attempt_id=None, trigger=RecoveryTrigger.STARTUP
         )
         await asyncio.wait_for(adapter.subscribed.wait(), timeout=1)
-        assert observed_fences == [lease]
+        assert processor.worker_fence(cid) == WorkerFence(worker_id="worker-a", fence=fence)
         promoted = runtime.get_runtime(cid)
         assert promoted is not None
-        assert adapter.sessions[-1] == promoted.session
+        seed, follow = adapter.sessions
+        assert seed == follow == promoted.session
     finally:
-        loop.set_task_factory(previous_factory)
         await processor.stop()
         await runtime.shutdown()
 

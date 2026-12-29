@@ -7,7 +7,7 @@ A regular module rather than the conftest, so every test imports the same
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -204,7 +204,6 @@ class FollowingAdapter(FakeAdapter):
         self.kind = kind
         self.subscribed = asyncio.Event()
         self.sessions: list[HarnessSession] = []
-        self.on_follow: Callable[[HarnessSession], None] = lambda session: None
 
     async def events(self, session: HarnessSession) -> AsyncIterator[HarnessEvent]:
         self.sessions.append(session)
@@ -212,7 +211,6 @@ class FollowingAdapter(FakeAdapter):
             async for event in super().events(session):
                 yield event
             return
-        self.on_follow(session)
         self.subscribed.set()
         await asyncio.Future[None]()
 
