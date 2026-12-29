@@ -11,8 +11,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -24,6 +22,7 @@ from host.config import (
     refuse_root_in_service_data,
     resolve_env_file,
 )
+from tests.host_process import run_host_script
 
 from talktoharnesses.django.database_url import postgres_database
 
@@ -35,52 +34,17 @@ _PRINT_SETTINGS = (
     "print(json.dumps({'secret': s.SECRET_KEY, 'jwt': s.TALKTOHARNESSES_JWT_SIGNING_KEY,"
     " 'ttl_days': s.TALKTOHARNESSES_TOKEN_TTL.days, 'db': s.DATABASES['default']}))\n"
 )
-_NAMES = (
-    "TTH_DATABASE_URL",
-    "TTH_DB_PATH",
-    "TTH_SECRET_KEY",
-    "TTH_SECRET_KEY_FILE",
-    "TALKTOHARNESSES_JWT_SIGNING_KEY",
-    "TALKTOHARNESSES_JWT_SIGNING_KEY_FILE",
-    "TALKTOHARNESSES_TOKEN_TTL_DAYS",
-    "TTH_SECRETS_DIR",
-    "TTH_DEBUG",
-)
-
-
-def _settings_subprocess(
-    tmp_path: Path, *, prelude: str = "", **overrides: str
-) -> subprocess.CompletedProcess[str]:
-    env_file = tmp_path / "empty.env"
-    env_file.touch()
-    env = {key: value for key, value in os.environ.items() if key not in _NAMES}
-    env.update(
-        {
-            "TTH_ENV_FILE": str(env_file),
-            "TTH_LOG_FILE": str(tmp_path / "tth.log"),
-            "OTEL_EXPORTER_OTLP_ENDPOINT": "false",
-            **overrides,
-        }
-    )
-    return subprocess.run(
-        [sys.executable, "-c", prelude + _PRINT_SETTINGS],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
 
 
 def test_host_settings_module_import_smoke(tmp_path: Path) -> None:
     """Import ``host.settings`` end-to-end, verifying ``AGENTBAHN_ENV_FILE`` loading."""
     env_file = tmp_path / "agentbahn.env"
     env_file.write_text("TTH_SECRET_KEY=from-agentbahn-env\n")
-    result = _settings_subprocess(
+    result = run_host_script(
         tmp_path,
+        _PRINT_SETTINGS,
         TTH_ENV_FILE="",
         AGENTBAHN_ENV_FILE=str(env_file),
-        TTH_DB_PATH=str(tmp_path / "tth.sqlite3"),
     )
     assert result.returncode == 0, result.stderr
     values = json.loads(result.stdout.strip().splitlines()[-1])
@@ -233,9 +197,7 @@ def test_root_is_refused_over_the_service_users_data(tmp_path: Path) -> None:
 
     # Subprocess check: host.settings refuses root before configure_logging creates TTH_LOG_FILE.
     as_root = "import os\nos.geteuid = lambda: 0\n"
-    result = _settings_subprocess(
-        tmp_path, prelude=as_root, TTH_DB_PATH=str(tmp_path / "db.sqlite3")
-    )
+    result = run_host_script(tmp_path, as_root + _PRINT_SETTINGS)
     assert result.returncode != 0
     assert f"running as root, but {tmp_path} (TTH_DB_PATH) belongs to uid" in result.stderr
     assert not (tmp_path / "tth.log").exists()
