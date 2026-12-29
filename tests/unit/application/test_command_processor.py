@@ -1548,6 +1548,79 @@ async def test_a_refused_submit_fails_the_turn_with_the_refusal() -> None:
     assert failed.persistence.commands[failed.queued.id].status is CommandStatus.ACCEPTED
 
 
+class _LostSessionAdapter(_Adapter):
+    """A split that no longer holds the session for its first ``losses`` submits."""
+
+    def __init__(self, losses: int) -> None:
+        super().__init__()
+        self.losses = losses
+        self.attempts: list[TurnRequest] = []
+
+    async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
+        self.attempts.append(request)
+        if len(self.attempts) <= self.losses:
+            raise DomainError(ErrorCode.NOT_FOUND, "split session not found")
+        await super().submit(session, request)
+
+
+async def _submit_to_lost_session(
+    losses: int,
+) -> tuple[_LostSessionAdapter, _Runtime, MemoryPersistence, Command, DomainError | None]:
+    from talktoharnesses.application.command_processor import _ProcessorRunning
+
+    now, state = _bound_state()
+    submitted = submit_turn(state, prompt="one", idempotency_key="one", now=now)
+    assert submitted.command is not None
+    persistence = MemoryPersistence()
+    persistence.seed(submitted.state)
+    claimed = _claimed(submitted.command, now)
+    persistence.commands[claimed.id] = claimed
+    adapter = _LostSessionAdapter(losses)
+    runtime = _Runtime(persistence, adapter)
+    # An idle runtime from before, whose split session has gone since.
+    runtime.attach(submitted.state)
+    processor = CommandProcessor(persistence, RecordingPublisher(), runtime)  # type: ignore[arg-type]
+    processor._state = _ProcessorRunning()
+    raised: DomainError | None = None
+    try:
+        await processor._execute_command(claimed)
+    except DomainError as exc:
+        raised = exc
+    finally:
+        await processor.stop()
+    return adapter, runtime, persistence, claimed, raised
+
+
+@pytest.mark.asyncio
+async def test_a_submit_to_a_lost_split_session_resumes_it_and_is_sent_once_more() -> None:
+    """Regression: the first prompt of a fork whose split session had expired
+    ended as delivery_ambiguous although its harness never got it."""
+    adapter, runtime, persistence, command, raised = await _submit_to_lost_session(1)
+
+    assert raised is None
+    assert runtime.closed_replaced_reason == "split_session_lost"
+    # The same turn, so nothing of it is recorded twice.
+    assert len(adapter.attempts) == 2
+    assert adapter.attempts[0] == adapter.attempts[1]
+    assert persistence.commands[command.id].status in {
+        CommandStatus.DELIVERED,
+        CommandStatus.SETTLED,
+    }
+    payloads = [event.payload for event in persistence.events[command.conversation_id]]
+    assert not any(isinstance(p, TurnOutcomeUnknownPayload) for p in payloads)
+
+
+@pytest.mark.asyncio
+async def test_a_submit_whose_resumed_session_is_lost_too_ends_the_turn() -> None:
+    adapter, _runtime, persistence, command, raised = await _submit_to_lost_session(2)
+
+    assert raised is not None and raised.code is ErrorCode.NOT_FOUND
+    assert len(adapter.attempts) == 2
+    assert persistence.commands[command.id].status is CommandStatus.OUTCOME_UNKNOWN
+    final = await persistence.get_worker_snapshot(command.conversation_id)
+    assert final.active_turn is None
+
+
 @pytest.mark.asyncio
 async def test_a_submit_failing_while_the_worker_drains_is_left_for_recovery() -> None:
     """A worker letting the conversation go abandons no turn: the shutdown

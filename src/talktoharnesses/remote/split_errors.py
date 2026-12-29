@@ -47,7 +47,12 @@ async def deliver_with_retries(
     acknowledgement can be retried without another native submission. Only
     :class:`SplitDeliveryUncertain` is retried: provider refusals, including
     INVALID_STATE, remain failures.
+
+    NOT_FOUND says the split no longer holds the session, and so that its
+    harness never got the request, unless an earlier attempt may have reached
+    it: the delivery is then uncertain.
     """
+    uncertain = False
     for delay in (*DELIVERY_RETRY_DELAYS, None):
         try:
             await post()
@@ -55,6 +60,7 @@ async def deliver_with_retries(
         except SplitDeliveryUncertain as error:
             if delay is None:
                 raise
+            uncertain = True
             logger.warning(
                 "%s may not have reached the split; retrying in %ss error=%s",
                 what,
@@ -62,6 +68,14 @@ async def deliver_with_retries(
                 error.message,
             )
             await sleep(delay)
+        except DomainError as error:
+            if uncertain and error.code is ErrorCode.NOT_FOUND:
+                raise SplitDeliveryUncertain(
+                    ErrorCode.PROTOCOL_ERROR,
+                    f"{what} may have reached a split session that is gone",
+                    details=error.details,
+                ) from error
+            raise
 
 
 def raise_split_error(response: httpx.Response) -> None:

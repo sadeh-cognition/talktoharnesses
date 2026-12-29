@@ -735,16 +735,22 @@ class CommandProcessor:
             )
             if turn_id is None:
                 raise DomainError(ErrorCode.NO_ACTIVE_TURN, "submit has no target turn")
+            request = TurnRequest(
+                turn_id=turn_id,
+                command_id=command.id,
+                prompt=queued_prompt or command.payload.prompt,
+                model=command.payload.model,
+            )
             try:
-                await adapter.submit(
-                    session,
-                    TurnRequest(
-                        turn_id=turn_id,
-                        command_id=command.id,
-                        prompt=queued_prompt or command.payload.prompt,
-                        model=command.payload.model,
-                    ),
-                )
+                try:
+                    await adapter.submit(session, request)
+                except DomainError as exc:
+                    if exc.code is not ErrorCode.NOT_FOUND or self._letting_go(
+                        command.conversation_id
+                    ):
+                        raise
+                    managed = await self._replace_lost_session(started_cmd, managed)
+                    await managed.adapter.submit(managed.session, request)
             except Exception as exc:
                 await _finish_delivery_cleanup(self._fail_delivery(started_cmd, exc))
                 raise
@@ -816,6 +822,30 @@ class CommandProcessor:
         )
 
         self.ensure_pump(command.conversation_id)
+
+    async def _replace_lost_session(
+        self, command: Command, managed: ManagedRuntime
+    ) -> ManagedRuntime:
+        """A runtime resuming the native session of ``managed``, whose split
+        answered NOT_FOUND to a turn: it no longer holds the session (its detach
+        grace ran out, or it restarted), so its harness never got the turn."""
+        conversation_id = command.conversation_id
+        logger.warning(
+            "split session lost; resuming it for command=%s conversation=%s",
+            command.id,
+            conversation_id,
+        )
+        await self.quiesce_pump(conversation_id)
+        await self._runtime.close_replaced_runtime(managed, reason="split_session_lost")
+        lease_task = self.spawn_lease_keepalive(command)
+        try:
+            await self._ensure_runtime(await self._persistence.get_worker_snapshot(conversation_id))
+        finally:
+            await self.cancel_lease_keepalive(lease_task)
+        resumed = self._runtime.get_runtime(conversation_id)
+        if resumed is None:
+            raise DomainError(ErrorCode.INVALID_STATE, "failed to obtain runtime")
+        return resumed
 
     async def _execute_answer_delivery(
         self,

@@ -465,3 +465,26 @@ async def test_fork_records_last_copied_source_turn_id_skipping_empty_and_system
     assert empty_fork.detail.fork_last_copied_turn_id is None
     assert empty_fork.detail.fork_through_turn_id is None
     await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_fork_follows_its_session_before_its_first_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: nothing subscribed to a fork's session after its seeding, so
+    its split closed it 120 seconds later and the first prompt was lost."""
+    service, persistence, _publisher, _adapters = _service(tmp_path)
+    harness_id, source_id = await _source(service, persistence, tmp_path)
+    followed: list[tuple[UUID, bool]] = []
+
+    def follow(conversation_id: UUID) -> None:
+        promoted = service._runtime.get_runtime(conversation_id) is not None
+        followed.append((conversation_id, promoted))
+
+    monkeypatch.setattr(service._processor, "ensure_pump", follow)
+
+    snapshot = await service.fork_conversation("owner", source_id, harness_id)
+
+    # Once, with the promoted runtime there to follow.
+    assert followed == [(snapshot.detail.conversation.id, True)]
+    await service.stop()

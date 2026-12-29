@@ -1111,6 +1111,12 @@ def _no_pending_interaction() -> httpx.Response:
             )
         ),
         pytest.param(
+            [_split_error(404, ErrorCode.NOT_FOUND.value, "split session not found")],
+            (DomainError, ErrorCode.NOT_FOUND, "split session not found"),
+            [],
+            id="lost-session-is-not-sent-again",
+        ),
+        pytest.param(
             [_no_pending_interaction()],
             (DomainError, ErrorCode.INVALID_STATE, "no pending interaction for answer"),
             [],
@@ -1151,6 +1157,22 @@ async def test_delivery_retries_only_uncertain_attempts(
 
     assert split.attempts == len(responses)
     assert split.sleeps == sleeps
+
+
+async def test_a_session_lost_after_an_uncertain_attempt_leaves_the_turn_uncertain() -> None:
+    """The first attempt may have reached the harness before the session went,
+    so the turn must not look like one that never did."""
+    split = _DeliverySplit(
+        "turns",
+        httpx.ReadError("connection reset"),
+        _split_error(404, ErrorCode.NOT_FOUND.value, "split session not found"),
+    )
+
+    with pytest.raises(SplitDeliveryUncertain) as excinfo:
+        await split.deliver()
+
+    assert excinfo.value.code is ErrorCode.PROTOCOL_ERROR
+    assert split.attempts == 2
 
 
 async def test_force_terminate_marks_forced_and_posts() -> None:

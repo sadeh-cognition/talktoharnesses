@@ -227,6 +227,7 @@ class TalkToHarnessesService:
             self._publish,
             clock,
             lambda owner_id, config: self._sandbox_configuration(owner_id, config, latest=True),
+            lambda conversation_id: self._processor.ensure_pump(conversation_id),
         )
         self._processor = CommandProcessor(
             persistence,

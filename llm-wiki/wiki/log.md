@@ -3577,3 +3577,13 @@ credential presence from admission.
 
 The [provider sign-in requirement](requirements/sign-in-to-providers.md)
 covers Prime Agent with no login file and points to the host admission tests.
+
+## [2026-12-29] repair | Keep a fork's session until its first prompt
+
+- [Fork Conversations](requirements/fork-conversations.md): a fork or import
+  follows its session's event stream as soon as it is committed. Before, the
+  split closed the session 120 seconds after the seeding turn, and a first
+  prompt sent later ended as `delivery_ambiguous`.
+- [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md):
+  a turn refused with `not_found` resumes the native session and is sent once
+  more, unless an earlier attempt may have reached the split.
