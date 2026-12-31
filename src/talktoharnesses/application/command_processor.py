@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal, NamedTuple
 from uuid import UUID
 
+from talktoharnesses._tasks import create_detached_task
 from talktoharnesses.application._helpers import (
     public_failure_message,
     safe_publish,
@@ -435,7 +436,7 @@ class CommandProcessor:
         slot = self._slot(conversation_id)
         if slot.pump is not None and not slot.pump.done():
             return
-        slot.pump = asyncio.create_task(
+        slot.pump = create_detached_task(
             self._event_pump(conversation_id),
             name=f"event-pump-{conversation_id}",
         )

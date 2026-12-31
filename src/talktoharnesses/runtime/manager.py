@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 from tth_types.usage import SessionUsageTotals
 
+from talktoharnesses._tasks import create_detached_task
 from talktoharnesses.application.faults import FaultCallback, FaultPoint, checkpoint
 from talktoharnesses.application.model_calls import CLOSE_GRACE_SECONDS
 from talktoharnesses.application.observability import get_observability
@@ -1817,7 +1818,7 @@ class RuntimeManager:
         conversation_id = managed.conversation_id
         if managed.process is not None:
             managed.tasks.append(
-                asyncio.create_task(
+                create_detached_task(
                     self._lifecycle_pump(managed),
                     name=f"lifecycle-{conversation_id}",
                 )
@@ -1850,7 +1851,7 @@ class RuntimeManager:
             except asyncio.CancelledError:
                 return
 
-        self._idle_tasks[conversation_id] = asyncio.create_task(
+        self._idle_tasks[conversation_id] = create_detached_task(
             _idle(),
             name=f"idle-reap-{conversation_id}",
         )

@@ -44,6 +44,7 @@ from tth_types.logins import (
 )
 from tth_types.public_messages import public_message
 
+from talktoharnesses._tasks import create_detached_task
 from talktoharnesses.gateway.credentials import MissingLogin
 from talktoharnesses.remote.managed_logins import ManagedLogins
 from talktoharnesses.remote.sandbox import SandboxConfig
@@ -470,7 +471,10 @@ class LoginFlows:
             unread_since=now,
         )
         self._flows[flow.id] = flow
-        flow.task = asyncio.create_task(self._run(flow))
+        flow.task = create_detached_task(
+            self._run(flow),
+            name=f"login-{kind.value}-{flow.id}",
+        )
         logger.info("sign-in %s of %s started", flow.id, kind.value)
         return self._snapshot(flow)
 

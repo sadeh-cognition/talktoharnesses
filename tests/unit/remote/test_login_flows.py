@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import json
 import queue
 import stat
@@ -805,4 +806,31 @@ async def test_resize_terminal_is_ignored_outside_terminal_waiting_phase(host: H
         monkeypatch.undo()
 
     await host.flows.cancel(flow.kind, flow.id)
+    assert terminal.closed.is_set()
+
+
+async def test_sign_in_task_runs_in_a_detached_context(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request_marker: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+        "request_marker", default=None
+    )
+    observed: list[str | None] = []
+    original_open = host.terminals.open
+
+    def open_and_record(kind: HarnessKind, *, columns: int, rows: int) -> ScriptedTerminal:
+        observed.append(request_marker.get())
+        return original_open(kind, columns=columns, rows=rows)
+
+    monkeypatch.setattr(host.terminals, "open", open_and_record)
+    token = request_marker.set("request-scope")
+    try:
+        flow, terminal = await host.begin(HarnessKind.CODEX)
+    finally:
+        request_marker.reset(token)
+
+    try:
+        assert observed == [None]
+    finally:
+        await host.flows.cancel(flow.kind, flow.id)
     assert terminal.closed.is_set()

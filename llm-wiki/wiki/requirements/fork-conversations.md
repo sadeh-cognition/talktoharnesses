@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/conversations
   - status/implemented
-last_verified: 2026-12-29
-verified_against_commit: 11940b237c1dcacdd3005f73fa9fa2261d1514c3
+last_verified: 2026-12-31
+verified_against_commit: b918e0b275a647d4c4cadaac50cef1a3441471d9
 sources:
   - raw/product/fork-conversations-requirements.md
 ---
@@ -64,7 +64,7 @@ This is not a provider-native thread fork, which stays out of scope: the fork's 
 
 - `tests/unit/application/test_conversation_fork.py` (`test_a_fork_follows_its_session_before_its_first_prompt`, for subscribing again after seeding)
 - `tests/test_fork_persistence.py`
-- `tests/unit/django/test_api_fork.py`
+- `tests/unit/django/test_api_fork.py` (`test_first_turn_completes_after_the_fork_request_returns` forks over HTTP and verifies the first turn completes after the response returns.)
 - `tests/unit/test_client.py` (`test_fork_conversation_is_keyed_and_outlasts_the_seed`)
 
 ## Related

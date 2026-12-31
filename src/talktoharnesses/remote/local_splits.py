@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import contextvars
 import logging
 import os
 import secrets
@@ -34,6 +33,7 @@ from tth_types.errors import DomainError
 from tth_types.harness import HarnessConfiguration
 from tth_types.sandbox import SandboxStatus
 
+from talktoharnesses._tasks import create_detached_task
 from talktoharnesses.remote import local_split_runner, local_venv, sandbox_workspace
 from talktoharnesses.remote.credential_status import credential_statuses
 from talktoharnesses.remote.docker_ops import kind_slug
@@ -354,10 +354,9 @@ class LocalSplits:
                 self._ensure_not_closing(kind)
                 return None
             self._ensure_not_closing(kind)
-            # A fresh context, as in SandboxManager: the request that starts
-            # the split is answered long before a first installation ends.
-            split.starting = asyncio.create_task(
-                self._bring_up(kind, split), context=contextvars.Context()
+            split.starting = create_detached_task(
+                self._bring_up(kind, split),
+                name=f"local-split-start-{kind.value}",
             )
             split.starting.add_done_callback(_retrieve_outcome)
             return split.starting

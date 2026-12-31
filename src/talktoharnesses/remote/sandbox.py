@@ -11,7 +11,6 @@ running when the proxy shuts down.
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import logging
 import os
 import re
@@ -29,6 +28,7 @@ from tth_types.enums import ErrorCode, HarnessKind
 from tth_types.errors import DomainError
 from tth_types.sandbox import SandboxStatus
 
+from talktoharnesses._tasks import create_detached_task
 from talktoharnesses.domain.errors import SandboxReplacementDeferred
 from talktoharnesses.gateway.credentials import KIND_CREDENTIAL_SPECS
 from talktoharnesses.remote import docker_ops, sandbox_auth, sandbox_rtk, sandbox_workspace
@@ -606,10 +606,10 @@ class SandboxManager:
                 self._endpoints.pop(kind, None)
             task = self._prepare_tasks.get(kind)
             if task is None or task.done():
-                # A fresh context: the request that starts it is answered long
-                # before it ends, and asgiref would run its store calls on
-                # that request's thread, which is gone by then.
-                task = asyncio.create_task(self._prepare(kind), context=contextvars.Context())
+                task = create_detached_task(
+                    self._prepare(kind),
+                    name=f"sandbox-prepare-{kind.value}",
+                )
                 # Nobody may await it (a caller that started it and left):
                 # retrieving the outcome keeps a failure from being reported
                 # as never retrieved; status() reads it from the task.

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
+from asgiref.sync import async_to_sync, sync_to_async
 from tests.runtime.fakes import (
     FakeAdapter,
     MemoryPersistence,
@@ -19,8 +21,11 @@ from tests.runtime.fakes import (
 
 from talktoharnesses.domain import DomainError, ErrorCode, HarnessKind
 from talktoharnesses.domain.enums import ProcessStatus
-from talktoharnesses.providers import AdapterRegistry
+from talktoharnesses.domain.transitions import ConversationState
+from talktoharnesses.providers import AdapterRegistry, HarnessSession, StartSessionRequest
+from talktoharnesses.remote.handle import ProcessFrame, ProcessSnapshot, RemoteProcessHandle
 from talktoharnesses.runtime import RuntimeManager, RuntimePolicy
+from talktoharnesses.runtime.events import ProcessExitedEvent
 
 
 class FakeSdkAdapter(FakeAdapter):
@@ -274,3 +279,139 @@ async def test_seed_waits_for_its_own_budget_not_the_start_timeout(
     assert exc.value.code is ErrorCode.RUNTIME_TIMEOUT
     assert asyncio.get_running_loop().time() - started >= 0.08
     await mgr.close_candidate(candidate.session.binding_id)
+
+
+class _ThreadSensitivePersistence(MemoryPersistence):
+    """Routes persistence calls through ``sync_to_async(..., thread_sensitive=True)``,
+    matching ``DjangoPersistence``'s ``CurrentThreadExecutor`` sensitivity."""
+
+    async def get_snapshot(self, *args: Any, **kwargs: Any) -> Any:
+        await sync_to_async(lambda: None, thread_sensitive=True)()
+        return await super().get_snapshot(*args, **kwargs)
+
+    async def get_worker_snapshot(self, *args: Any, **kwargs: Any) -> Any:
+        await sync_to_async(lambda: None, thread_sensitive=True)()
+        return await super().get_worker_snapshot(*args, **kwargs)
+
+    async def commit_runtime_lifecycle(self, *args: Any, **kwargs: Any) -> Any:
+        await sync_to_async(lambda: None, thread_sensitive=True)()
+        return await super().commit_runtime_lifecycle(*args, **kwargs)
+
+
+class _ProcessCandidateAdapter(FakeSdkAdapter):
+    """Candidate adapter exposing a remote supervised process handle."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.process_handle: RemoteProcessHandle | None = None
+
+    async def start(self, request: StartSessionRequest) -> HarnessSession:
+        session = await super().start(request)
+
+        async def _terminate(_reason: str | None) -> None:
+            return None
+
+        self.process_handle = RemoteProcessHandle(pid=4242, terminate=_terminate)
+        return session
+
+
+async def _promote_candidate_in_request(mgr: RuntimeManager, state: ConversationState) -> None:
+    """Start and promote a candidate inside a short-lived ``CurrentThreadExecutor``."""
+    assert state.binding is not None
+    binding = state.binding
+    binding_id = uuid4()
+
+    async def promote_in_request() -> None:
+        await mgr.start_candidate(
+            conversation_id=state.conversation.id,
+            owner_id=state.conversation.owner_id,
+            binding_id=binding_id,
+            configuration=binding.configuration,
+        )
+        await mgr.promote_candidate(state.conversation.id, binding_id)
+
+    def request() -> None:
+        async_to_sync(promote_in_request)()
+
+    await sync_to_async(request, thread_sensitive=True)()
+
+
+@pytest.mark.asyncio
+async def test_promoted_candidate_idle_reap_outlives_request_executor(
+    workdir: Path, now: datetime
+) -> None:
+    store = _ThreadSensitivePersistence()
+    state = make_state(now=now, workdir=workdir)
+    store.seed(state)
+    cid = state.conversation.id
+    release_idle = asyncio.Event()
+    current_time = now
+
+    async def gated_sleep(_delay: float) -> None:
+        await release_idle.wait()
+        release_idle.clear()
+
+    policy = RuntimePolicy(idle_reap=1.0)
+    mgr = RuntimeManager(
+        store,
+        _registry(FakeSdkAdapter),
+        policy=policy,
+        clock=lambda: current_time,
+        sleep=gated_sleep,
+    )
+    try:
+        await _promote_candidate_in_request(mgr, state)
+        idle_task = mgr._idle_tasks[cid]
+        current_time = now + timedelta(seconds=5)
+        release_idle.set()
+        await asyncio.wait_for(idle_task, timeout=2.0)
+
+        assert mgr.get_runtime(cid) is None
+        assert "session_reaped" in {event.type for event in store.events[cid]}
+    finally:
+        await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_promoted_candidate_lifecycle_pump_outlives_request_executor(
+    workdir: Path, now: datetime
+) -> None:
+    store = _ThreadSensitivePersistence()
+    state = make_state(now=now, workdir=workdir)
+    store.seed(state)
+    cid = state.conversation.id
+    mgr = RuntimeManager(
+        store,
+        _registry(_ProcessCandidateAdapter),
+        policy=RuntimePolicy(idle_reap=60.0),
+        clock=lambda: now,
+    )
+    try:
+        await _promote_candidate_in_request(mgr, state)
+        managed = mgr.get_runtime(cid)
+        assert managed is not None and isinstance(managed.process, RemoteProcessHandle)
+        process_id = managed.process_record.id
+        tasks = list(managed.tasks)
+
+        managed.process.on_frame(
+            ProcessFrame(
+                event=ProcessExitedEvent(process_id=process_id, exit_code=17),
+                snapshot=ProcessSnapshot(
+                    pid=4242,
+                    returncode=17,
+                    forced=False,
+                    forced_reason=None,
+                    redacted_stderr_tail="boom",
+                    stderr_truncated=False,
+                    retained_stderr_bytes=4,
+                ),
+            )
+        )
+        managed.process.mark_stream_closed()
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=2.0)
+
+        assert mgr.get_runtime(cid) is None
+        assert "process_exited" in {event.type for event in store.events[cid]}
+        assert store.processes[process_id].status is ProcessStatus.FAILED
+    finally:
+        await mgr.shutdown()

@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from asgiref.sync import async_to_sync
+from asgiref.sync import async_to_sync, sync_to_async
 from django.contrib.auth import get_user_model
 from django.test import Client
-from tests.http_service import install_service
+from tests.http_service import install_service, json_request
 from tests.phase8_fixtures import commit_turn
 from tests.runtime.fakes import FakeAdapter
 from tests.worker_fixtures import mark_worker_ready
@@ -25,6 +26,9 @@ from talktoharnesses.django.auth import (
 )
 from talktoharnesses.django.persistence import DjangoPersistence
 from talktoharnesses.domain import HarnessConfiguration, HarnessKind
+from talktoharnesses.domain.enums import TurnStatus
+from talktoharnesses.domain.events import HarnessEvent, TurnCompletedPayload
+from talktoharnesses.providers.adapter import HarnessSession, TurnRequest
 from talktoharnesses.providers.registry import AdapterRegistry
 
 
@@ -198,3 +202,95 @@ def test_fork_route_makes_a_conversation_with_the_sources_history(
     assert unknown.status_code == 404
     assert unknown.json()["code"] == "not_found"
     assert _fork(client, source_id, {"harness_id": str(harness_id)}).status_code == 401
+
+
+class _LiveForkAdapter(FakeAdapter):
+    """Holds the adopted session's stream open and completes each live turn."""
+
+    sdk_managed = True
+    kind = HarnessKind.GROK
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._events: asyncio.Queue[HarnessEvent | None] = asyncio.Queue()
+
+    async def submit(self, session: HarnessSession, request: TurnRequest) -> None:
+        await super().submit(session, request)
+        await self._events.put(
+            TurnCompletedPayload(turn_id=request.turn_id, terminal_reason="end_turn")
+        )
+
+    def events(self, session: HarnessSession) -> AsyncIterator[HarnessEvent]:
+        del session
+
+        async def _gen() -> AsyncIterator[HarnessEvent]:
+            while True:
+                event = await self._events.get()
+                if event is None:
+                    return
+                yield event
+
+        return _gen()
+
+    async def close(self, session: HarnessSession) -> None:
+        await super().close(session)
+        await self._events.put(None)
+
+
+@pytest.fixture
+def live_service(db: Any) -> Iterator[TalkToHarnessesService]:
+    registry = AdapterRegistry()
+    registry.register(HarnessKind.GROK, _LiveForkAdapter)  # type: ignore[arg-type]
+    yield from install_service(registry, clock=_now, worker_id="test", prepare=mark_worker_ready)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.asyncio
+async def test_first_turn_completes_after_the_fork_request_returns(
+    live_service: TalkToHarnessesService, auth_header: str, tmp_path: Any
+) -> None:
+    owner = await sync_to_async(
+        lambda: owner_id_for_user(authenticate_bearer_sync(auth_header)),
+        thread_sensitive=True,
+    )()
+    try:
+        harness = await live_service.create_harness(
+            owner,
+            name="fork",
+            configuration=HarnessConfiguration(
+                kind=HarnessKind.GROK, working_directory=str(tmp_path)
+            ),
+        )
+        source = await live_service.create_conversation(owner, harness.id)
+        # The sync client runs the async view on this loop, but its database
+        # executor ends with the request, just as with synchronous middleware.
+        response = await sync_to_async(json_request)(
+            Client(),
+            "post",
+            f"/api/v1/conversations/{source.detail.conversation.id}/fork",
+            {"harness_id": str(harness.id)},
+            HTTP_AUTHORIZATION=auth_header,
+        )
+        assert response.status_code == 201, response.content
+        fork_id = UUID(response.json()["detail"]["conversation"]["id"])
+
+        submitted = await live_service.submit_turn(
+            owner, fork_id, prompt="hello", idempotency_key="first"
+        )
+        claimed = await live_service._persistence.claim_commands("test", 8, lease_duration=30.0)
+        selected = next(item for item in claimed if item.command.id == submitted.command.id)
+        live_service.processor.set_fence(fork_id, selected.fence)
+        await asyncio.wait_for(
+            live_service.processor._execute_command(selected.command), timeout=5.0
+        )
+
+        for _ in range(100):
+            fork = await live_service.get_conversation(owner, fork_id)
+            if fork.detail.turns and fork.detail.turns[-1].status is TurnStatus.COMPLETED:
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("first turn after fork did not complete")
+    finally:
+        await live_service.processor.stop()
+        await live_service._runtime.shutdown()

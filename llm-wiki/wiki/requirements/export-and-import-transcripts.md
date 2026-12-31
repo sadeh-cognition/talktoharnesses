@@ -9,8 +9,8 @@ tags:
   - type/requirement
   - capability/conversations
   - status/implemented
-last_verified: 2026-12-29
-verified_against_commit: 11940b237c1dcacdd3005f73fa9fa2261d1514c3
+last_verified: 2026-12-31
+verified_against_commit: b918e0b275a647d4c4cadaac50cef1a3441471d9
 sources:
   - raw/engineering/search-retention-transcripts.md
 ---
@@ -29,6 +29,12 @@ Once the import is committed, the proxy follows the new session's event
 stream while it waits for its first prompt. The split's detach grace starts
 when a subscriber leaves, as after a seeding turn. Following the session
 after commit keeps it open past that grace.
+
+The session's background tasks run independently of the HTTP request that
+created the import or [fork](fork-conversations.md). They can still save
+events and close an idle session after Django releases the request's database
+executor. Previously the first event could fail with
+`CurrentThreadExecutor already quit or is broken` and leave the turn running.
 
 A document's tool names are at most 255 characters, the length of the stored
 tool name. Tool events now shorten a longer name to that length, ending it
@@ -55,10 +61,13 @@ No gap remains against the documented portability contract.
 - `src/talktoharnesses/domain/transcripts.py`
 - `src/talktoharnesses/application/transcripts.py`
 - `src/talktoharnesses/application/seeding.py` (`ConversationSeeder`) commits the import before calling `CommandProcessor.adopt_candidate` in `src/talktoharnesses/application/command_processor.py`.
+- `CommandProcessor.ensure_pump` and `src/talktoharnesses/runtime/manager.py` (`_install_runtime`, `_arm_idle_timer`) start each session task through `create_detached_task` in `src/talktoharnesses/_tasks.py` with a fresh `contextvars.Context`.
 
 ## Test evidence
 
 - `tests/unit/application/test_conversation_fork.py` (`test_a_fork_follows_its_session_before_its_first_prompt` exercises the shared fork and import seeding path.)
+- `tests/unit/django/test_api_fork.py` (`test_first_turn_completes_after_the_fork_request_returns` verifies the adopted event pump persists the first turn after the HTTP fork request's executor exits.)
+- `tests/runtime/test_candidate_runtime.py` (`test_promoted_candidate_idle_reap_outlives_request_executor` and `test_promoted_candidate_lifecycle_pump_outlives_request_executor` verify idle reaping and process-exit persistence after the promoting request's executor exits.)
 - `tests/unit/application/test_transcript_import.py` (`test_export_shortens_a_tool_name_over_the_transcript_limit`)
 - `tth-types/tests/test_events.py`
 - `tests/unit/domain/test_transcripts.py`

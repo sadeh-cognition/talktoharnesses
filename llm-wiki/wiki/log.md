@@ -3616,3 +3616,10 @@ covers Prime Agent with no login file and points to the host admission tests.
 - Documented pre-launch database retries and cited the dedicated submit-delivery
   suite in [Submit Turns and Stream Events](requirements/submit-turns-and-stream-events.md).
 - Corrected the verification baseline for [Fork Conversations](requirements/fork-conversations.md).
+
+## [2026-12-31] repair | Keep session tasks running after a fork request ends
+
+- Documented how [imports](requirements/export-and-import-transcripts.md) and
+  [forks](requirements/fork-conversations.md) keep database access after
+  Django returns the HTTP response. The regression test reproduces the
+  expired executor and verifies that the first turn now completes.
